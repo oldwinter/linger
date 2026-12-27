@@ -1506,6 +1506,7 @@ class ModelQueueTraceHarness {
   #gateHalfOpenHolder: "none" | "op" | "live" | "bg" = "none";
   #fgQuiet = false;
   #chainKept = false;
+  #keptChain: AbortController | undefined;
   #seqCounter = 0;
 
   constructor(
@@ -1577,8 +1578,8 @@ class ModelQueueTraceHarness {
     return this.#lane()?.probing_concurrency != null;
   }
 
-  get hasActiveChainBg(): boolean {
-    return this.#bgLeases.some((entry) => entry.chain !== undefined);
+  get keptChain(): AbortController | undefined {
+    return this.#chainKept ? this.#keptChain : undefined;
   }
 
   record(action: string, outcome?: StepOutcomeFields): void {
@@ -1600,6 +1601,9 @@ class ModelQueueTraceHarness {
       quietRemainingMs <= CHAIN_NEXT_STEP_MS;
     this.#fgQuiet = fgQuiet;
     this.#chainKept = chainKept;
+    if (!chainKept) {
+      this.#keptChain = undefined;
+    }
 
     this.steps.push({
       action,
@@ -1642,6 +1646,46 @@ class ModelQueueTraceHarness {
     this.record("ConnectFresh");
     this.#connPhase = "ready";
     this.record("ReconcileComplete");
+  }
+
+  async reconnectAndReconcile(): Promise<void> {
+    const nextEpoch = this.#gwLastEpoch + 1;
+    this.#gwLastEpoch = nextEpoch;
+    this.#connEpoch = nextEpoch;
+    this.#connPhase = "reconciling";
+    this.record("ConnectFresh");
+    this.#connPhase = "ready";
+    if (
+      this.#opLease &&
+      this.#gwOpState === "running" &&
+      this.#gwOpPhase === "running" &&
+      this.#opLeaseState === "suspended"
+    ) {
+      let settled = false;
+      const p = this.#opLease.resume().then(
+        () => {
+          settled = true;
+          this.#opLeaseState = "active";
+          if (
+            this.#gateState === "half_open" &&
+            this.#gateHalfOpenHolder === "none"
+          ) {
+            this.#gateHalfOpenHolder = "op";
+          }
+        },
+        () => undefined,
+      );
+      void p;
+      await flushMicrotasks();
+      if (!settled) {
+        this.#opLeaseState = "resuming";
+      }
+      await this.#checkLiveWaiterAdmitted();
+    }
+    this.record("ReconcileComplete");
+    if (this.#gwOpState === "running") {
+      this.record("DaemonHandleStart");
+    }
   }
 
   async startOpAndAccept(): Promise<void> {
@@ -2093,6 +2137,7 @@ class ModelQueueTraceHarness {
       bgSucceeded: succeeded,
       isChainCall,
     });
+    this.#keptChain = this.#chainKept && isChainCall ? item.chain : undefined;
   }
 
   async expireChainKeep(): Promise<void> {
@@ -2514,7 +2559,7 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
     ).toHaveLength(20);
   });
 
-  it("records 12 deterministic ModelQueue & AdaptiveLimit traces across all 4 strategies", async () => {
+  it("records 14 deterministic ModelQueue & AdaptiveLimit traces across all 4 strategies", async () => {
     await recordQueueScenario(
       "21-latency-full-probe-wave-drain",
       "latency",
@@ -2710,11 +2755,82 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
       },
     );
 
+    await recordQueueScenario(
+      "33-latency-chain-kept-cleared-by-interactive-op-and-waiter",
+      "latency",
+      async (h) => {
+        h.connectAndReconcile();
+
+        // 1. Chain background call completes -> keeps chain warm place (`chainKept=true`).
+        const chain1 = new AbortController();
+        await h.startBackgroundCall({ chain: chain1 });
+        await h.finishBackgroundCall({ succeeded: true });
+        expect(h.chainKept).toBe(true);
+
+        // Interactive op starts while chain warm place is held -> ModelPlaces.occupy clears chainKept.
+        await h.startOpAndAccept();
+        expect(h.chainKept).toBe(false);
+
+        // 2. Suspend op, run a second chain call -> keeps chain warm place (`chainKept=true`).
+        await h.suspendOp();
+        const chain2 = new AbortController();
+        await h.startBackgroundCall({ chain: chain2 });
+        await h.finishBackgroundCall({ succeeded: true });
+        expect(h.chainKept).toBe(true);
+
+        // Second interactive waiter arrives while chain warm place is held -> admitted, clears chainKept.
+        await h.queueLiveWaiter();
+        expect(h.liveWaiter).toBe("admitted");
+        expect(h.chainKept).toBe(false);
+        await h.releaseLiveWaiter(false);
+
+        // 3. Third chain call completes -> keeps chain warm place (`chainKept=true`).
+        const chain3 = new AbortController();
+        await h.startBackgroundCall({ chain: chain3 });
+        await h.finishBackgroundCall({ succeeded: true });
+        expect(h.chainKept).toBe(true);
+
+        // Suspended op resumes while chain warm place is held -> admitted, clears chainKept.
+        await h.resumeOp();
+        expect(h.opLeaseState).toBe("active");
+        expect(h.chainKept).toBe(false);
+
+        await h.finishOp(true);
+        await h.expireFgQuiet();
+        h.markQuiescent();
+      },
+    );
+
+    await recordQueueScenario(
+      "34-batch-tps-chain-finish-with-waiting-interactive-clears-chain-keep",
+      "batch_tps",
+      async (h) => {
+        h.connectAndReconcile();
+        await h.startOpAndAccept();
+        await h.suspendOp();
+
+        // Chain background call runs while op resumes and queues behind it.
+        const chain = new AbortController();
+        await h.startBackgroundCall({ chain, batchKey: "mem" });
+        await h.resumeOp();
+        expect(h.opLeaseState).toBe("resuming");
+
+        // Chain call completes with succeeded=true, isChainCall=true -> #drain immediately admits resuming op
+        // and ModelPlaces.occupy clears the chain warm place so chainKept=false.
+        await h.finishBackgroundCall({ succeeded: true });
+        expect(h.opLeaseState).toBe("active");
+        expect(h.chainKept).toBe(false);
+
+        await h.finishOp(true);
+        h.markQuiescent();
+      },
+    );
+
     expect(
       [...recordedTraces.keys()].filter(
-        (k) => Number(k.slice(0, 2)) >= 21 && Number(k.slice(0, 2)) <= 32,
+        (k) => Number(k.slice(0, 2)) >= 21 && Number(k.slice(0, 2)) <= 34,
       ),
-    ).toHaveLength(12);
+    ).toHaveLength(14);
   });
 
   it("records 12 deterministic seeded-random traces across all 4 ModelQueue strategies", async () => {
@@ -2724,7 +2840,7 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
       "pinned_local",
       "passthrough",
     ];
-    let traceIdx = 32;
+    let traceIdx = 34;
 
     for (const strategy of strategies) {
       for (let variant = 1; variant <= 3; variant += 1) {
@@ -2759,7 +2875,6 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
 
             if (
               !opStarted &&
-              !h.chainKept &&
               h.gwOpState === "none" &&
               (strategy === "passthrough" ||
                 (h.bgCount === 0 &&
@@ -2780,19 +2895,12 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
                 h.gwOpPhase === "waiting_background" &&
                 h.opLeaseState === "suspended"
               ) {
-                if (!h.chainKept && !h.hasActiveChainBg) {
-                  choices.push(() => h.resumeOp());
-                }
+                choices.push(() => h.resumeOp());
                 choices.push(() => h.finishOp(rand() < 0.7));
               }
             }
 
-            if (
-              h.gwOpState !== "none" &&
-              h.liveWaiter === "none" &&
-              !h.chainKept &&
-              !h.hasActiveChainBg
-            ) {
+            if (h.gwOpState !== "none" && h.liveWaiter === "none") {
               choices.push(() => h.queueLiveWaiter());
             }
             if (h.liveWaiter === "admitted") {
@@ -2810,14 +2918,17 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
                   h.liveWaiter === "none" &&
                   h.gateState === "none")
             ) {
-              choices.push(() =>
-                h.startBackgroundCall({
+              choices.push(() => {
+                const chain =
+                  h.keptChain ??
+                  (strategy !== "passthrough" && rand() < 0.4
+                    ? new AbortController()
+                    : undefined);
+                return h.startBackgroundCall({
                   ...(strategy === "batch_tps" ? { batchKey: "mem" } : {}),
-                  ...(strategy !== "passthrough" && rand() < 0.4
-                    ? { chain: new AbortController() }
-                    : {}),
-                }),
-              );
+                  ...(chain ? { chain } : {}),
+                });
+              });
             }
 
             if (
@@ -2873,7 +2984,7 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
               choices.push(async () => {
                 droppedOnce = true;
                 await h.connectionDrop();
-                h.connectAndReconcile();
+                await h.reconnectAndReconcile();
               });
             }
 
@@ -2911,6 +3022,6 @@ describe("runner-operation-lifecycle real-code crosscheck trace recorder", () =>
       }
     }
 
-    expect(recordedTraces.size).toBeGreaterThanOrEqual(44);
+    expect(recordedTraces.size).toBeGreaterThanOrEqual(46);
   });
 });
