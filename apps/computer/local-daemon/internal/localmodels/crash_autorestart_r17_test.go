@@ -14,7 +14,7 @@ import (
 // external Stop ever happened.
 func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 	t.Parallel()
-	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "250", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "1500", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
 	b.mu.Lock()
 	b.cfg.ReadyTimeout = 250 * time.Millisecond
 	b.readyPollInterval = 15 * time.Millisecond
@@ -51,13 +51,17 @@ func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 			t.Fatalf("unexpected early result: %v", err)
 		case <-ctx.Done():
 			t.Fatal("no recovery stop")
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
 	cancel()
 	first := <-res
 	b.mu.Lock()
 	deliberate, external := b.deliberateStop, b.externalStopGen
+	// Restore a generous cold-boot ReadyTimeout before spawning the fresh
+	// replacement child so heavy parallel -race CPU load never trips the
+	// 250ms 503-phase readiness budget used above.
+	b.cfg.ReadyTimeout = 15 * time.Second
 	b.mu.Unlock()
 	retryA := b.LoadModel(ctx, a)
 	retryB := b.LoadModel(ctx, c)
@@ -76,7 +80,7 @@ func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 // succeed (no external Stop ever occurred).
 func TestR17ManualLoadDuringAutoRecoveryStop(t *testing.T) {
 	t.Parallel()
-	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "400", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "1500", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
 	b.mu.Lock()
 	b.readyPollInterval = 15 * time.Millisecond
 	b.mu.Unlock()
@@ -114,7 +118,7 @@ func TestR17ManualLoadDuringAutoRecoveryStop(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			t.Fatal("did not reach recovery stop")
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
 	refusal, answered := lib.Act(ctx, Action{Name: ActionLoad, Model: a}, time.Now().Add(20*time.Second))

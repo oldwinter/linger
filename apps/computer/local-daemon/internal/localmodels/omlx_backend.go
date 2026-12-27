@@ -584,6 +584,7 @@ type omlxAsyncLoadOp struct {
 
 type omlxUnconfirmedAsyncTimeout struct {
 	gen    uint64
+	seq    uint64
 	exited chan struct{}
 }
 
@@ -646,10 +647,13 @@ type OMLXBackend struct {
 	asyncLoads map[string]*omlxAsyncLoadOp
 	// unconfirmedAsyncTimeouts records models whose HTTP 202 async load
 	// tracker expired without confirmed server termination, scoped to the
-	// processGeneration (and child exit channel) that accepted the load.
-	// Cleared on confirmed loaded/failed state, reload success, child exit,
-	// or process generation advance.
-	unconfirmedAsyncTimeouts map[string]omlxUnconfirmedAsyncTimeout
+	// processGeneration (and child exit channel) that accepted the load and
+	// tagged with a monotonic sequence number so older probes cannot clear a
+	// newer marker. Managed markers clear on child exit or new managed spawn;
+	// external (unmanaged) markers persist across Stop until a live probe
+	// started after the marker confirms terminal loaded/failed state.
+	unconfirmedAsyncTimeoutSeq uint64
+	unconfirmedAsyncTimeouts   map[string]omlxUnconfirmedAsyncTimeout
 	// lastAsyncOps retains the most recently settled async operation per
 	// wire model so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
@@ -1286,13 +1290,13 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 		return errors.New("omlx backend is nil")
 	}
 	b.mu.Lock()
-	if b.running {
-		b.mu.Unlock()
-		return nil
-	}
 	if requireGeneration && b.processGeneration != expectGeneration {
 		b.mu.Unlock()
 		return errOMLXGenerationChanged
+	}
+	if b.running {
+		b.mu.Unlock()
+		return nil
 	}
 	cmd, err := b.cfg.BuildServeCommand(context.Background(), baseEnv)
 	if err != nil {
@@ -1328,6 +1332,7 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 	b.deliberateStop = false
 	b.unexpectedExit = false
 	b.consecutiveUnhealthy = 0
+	clear(b.unconfirmedAsyncTimeouts)
 	b.advanceGenerationLocked()
 	spawnedGen := b.processGeneration
 	if baseEnv != nil {
@@ -1359,9 +1364,9 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 				b.genCancel = nil
 				b.genCtx = nil
 			}
+			clear(b.unconfirmedAsyncTimeouts)
 			close(exited)
 			b.failAsyncOpsForGenerationLocked(spawnedGen, errOMLXProcessExited)
-			clear(b.unconfirmedAsyncTimeouts)
 		} else {
 			close(exited)
 		}
@@ -1403,14 +1408,20 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	cmd := b.cmd
 	exited := b.exited
 	running := b.running
-	// Deliberate intent is recorded even when the process is already down,
-	// so a readiness waiter racing a replacement spawn always loses. The
-	// external intent is stamped with its own generation so recovery can
-	// tell it apart from its internal stop.
-	b.deliberateStop = true
+	managed := b.isManagedLocked()
+	// Deliberate intent is recorded for managed backends even when the
+	// process is already down, so a readiness waiter racing a replacement
+	// spawn always loses. External (unmanaged) servers are not terminated by
+	// Stop, so their unconfirmed async timeout markers stay intact.
+	if managed {
+		b.deliberateStop = true
+	}
 	b.advanceGenerationLocked()
 	b.externalStopGen = b.processGeneration
 	b.cancelInflightRequestsLocked()
+	if managed && (!running || cmd == nil || cmd.Process == nil) {
+		clear(b.unconfirmedAsyncTimeouts)
+	}
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
 	if !running || cmd == nil || cmd.Process == nil {
@@ -1442,6 +1453,9 @@ func (b *OMLXBackend) stopForRecovery(ctx context.Context, expectGen uint64) (ui
 	b.advanceGenerationLocked()
 	b.recoveryStopGen = b.processGeneration
 	b.cancelInflightRequestsLocked()
+	if !running || cmd == nil || cmd.Process == nil {
+		clear(b.unconfirmedAsyncTimeouts)
+	}
 	genAfter := b.processGeneration
 	gracefulTimeout := b.cfg.EffectiveGracefulShutdownTimeout()
 	b.mu.Unlock()
@@ -1518,6 +1532,10 @@ func (b *OMLXBackend) failStaleAsyncOpsLocked(opErr error) {
 	}
 }
 
+func (b *OMLXBackend) isManagedLocked() bool {
+	return strings.TrimSpace(b.cfg.BinaryPath) != ""
+}
+
 func (b *OMLXBackend) advanceGenerationLocked() {
 	if b.genCancel != nil {
 		b.genCancel()
@@ -1531,11 +1549,10 @@ func (b *OMLXBackend) advanceGenerationLocked() {
 	staleErr := errOMLXGenerationChanged
 	if b.backendClosedLocked() {
 		staleErr = errOMLXBackendClosed
-	} else if b.deliberateStop && strings.TrimSpace(b.cfg.BinaryPath) != "" {
+	} else if b.deliberateStop && b.isManagedLocked() {
 		staleErr = errOMLXDeliberateStop
 	}
 	b.failStaleAsyncOpsLocked(staleErr)
-	clear(b.unconfirmedAsyncTimeouts)
 }
 
 // backendShutdownCh returns the backend-lifetime shutdown channel
@@ -1861,7 +1878,7 @@ func omlxAsyncModelKey(served string) string {
 	return strings.TrimSpace(served)
 }
 
-func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxAsyncLoadOp, bool) {
+func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxAsyncLoadOp, bool, error) {
 	wireID := omlxAsyncModelKey(served)
 	slot := asyncBindingSlotFromCtx(ctx)
 	b.mu.Lock()
@@ -1874,17 +1891,23 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxA
 			if slot != nil {
 				slot.gen, slot.exited, slot.done = op.gen, op.exited, op.done
 			}
-			return op, true
+			return op, true, nil
 		}
 		staleErr := errOMLXGenerationChanged
 		if b.backendClosedLocked() {
 			staleErr = errOMLXBackendClosed
-		} else if b.deliberateStop && strings.TrimSpace(b.cfg.BinaryPath) != "" {
+		} else if b.deliberateStop && b.isManagedLocked() {
 			staleErr = errOMLXDeliberateStop
 		} else if exitedClosed(op.exited) {
 			staleErr = errOMLXProcessExited
 		}
 		b.resolveAsyncOpLocked(op, false, false, staleErr, true)
+	}
+	// Block submitting a duplicate load for a model whose earlier HTTP 202
+	// async load timed out unconfirmed in the same server process; sibling
+	// models without an unconfirmed marker remain unaffected.
+	if _, _, hasUnconfirmed := b.lookupUnconfirmedAsyncTimeoutLocked(wireID, served, 0); hasUnconfirmed {
+		return nil, false, ErrOMLXAsyncLoadUnconfirmed
 	}
 	genCtx := b.ensureGenCtxLocked()
 	if b.genChangedCh == nil {
@@ -1903,7 +1926,7 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxA
 	if slot != nil {
 		slot.gen, slot.exited, slot.done = op.gen, op.exited, op.done
 	}
-	return op, false
+	return op, false, nil
 }
 
 // acceptAsyncLoad starts the settlement tracker for an admitted operation
@@ -1935,9 +1958,6 @@ func (b *OMLXBackend) resolveAsyncOpLocked(op *omlxAsyncLoadOp, loaded, unsuppor
 	if !op.reportedSet {
 		if loaded && !b.asyncOpStillCurrentLocked(op) {
 			loaded, unsupported, opErr = false, false, nil
-		}
-		if loaded {
-			b.clearUnconfirmedAsyncTimeoutLocked(op.served, op.gen)
 		}
 		op.loaded, op.unsupported, op.err, op.reportedSet = loaded, unsupported, opErr, true
 		close(op.reported)
@@ -2001,8 +2021,10 @@ func (b *OMLXBackend) settleAsyncOpTimedOut(op *omlxAsyncLoadOp) bool {
 		if b.unconfirmedAsyncTimeouts == nil {
 			b.unconfirmedAsyncTimeouts = make(map[string]omlxUnconfirmedAsyncTimeout)
 		}
+		b.unconfirmedAsyncTimeoutSeq++
 		b.unconfirmedAsyncTimeouts[key] = omlxUnconfirmedAsyncTimeout{
 			gen:    op.gen,
+			seq:    b.unconfirmedAsyncTimeoutSeq,
 			exited: op.exited,
 		}
 	}
@@ -2011,9 +2033,10 @@ func (b *OMLXBackend) settleAsyncOpTimedOut(op *omlxAsyncLoadOp) bool {
 }
 
 func (b *OMLXBackend) lookupUnconfirmedAsyncTimeoutLocked(modelID, served string, expectGen uint64) (string, omlxUnconfirmedAsyncTimeout, bool) {
-	if len(b.unconfirmedAsyncTimeouts) == 0 {
+	if len(b.unconfirmedAsyncTimeouts) == 0 || b.backendClosedLocked() {
 		return "", omlxUnconfirmedAsyncTimeout{}, false
 	}
+	managed := b.isManagedLocked()
 	candidates := []string{
 		omlxAsyncModelKey(served),
 		omlxAsyncModelKey(modelID),
@@ -2031,31 +2054,62 @@ func (b *OMLXBackend) lookupUnconfirmedAsyncTimeoutLocked(modelID, served string
 		if !ok {
 			continue
 		}
-		if rec.gen != b.processGeneration || exitedClosed(rec.exited) || b.backendClosedLocked() ||
-			(strings.TrimSpace(b.cfg.BinaryPath) != "" && b.deliberateStop) {
-			delete(b.unconfirmedAsyncTimeouts, key)
-			continue
-		}
-		if expectGen != 0 && rec.gen != expectGen {
-			continue
+		if managed {
+			if rec.gen != b.processGeneration || exitedClosed(rec.exited) || b.deliberateStop {
+				delete(b.unconfirmedAsyncTimeouts, key)
+				continue
+			}
+			if expectGen != 0 && rec.gen != expectGen {
+				continue
+			}
 		}
 		return key, rec, true
 	}
 	return "", omlxUnconfirmedAsyncTimeout{}, false
 }
 
-func (b *OMLXBackend) clearUnconfirmedAsyncTimeoutLocked(modelOrServed string, expectGen uint64) {
-	if len(b.unconfirmedAsyncTimeouts) == 0 {
+func (b *OMLXBackend) snapshotUnconfirmedSeqsLocked(expectGen uint64) map[string]uint64 {
+	if len(b.unconfirmedAsyncTimeouts) == 0 || b.backendClosedLocked() {
+		return nil
+	}
+	managed := b.isManagedLocked()
+	if managed && (b.processGeneration != expectGen || b.deliberateStop) {
+		return nil
+	}
+	var out map[string]uint64
+	for key, rec := range b.unconfirmedAsyncTimeouts {
+		if managed && (rec.gen != expectGen || exitedClosed(rec.exited)) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]uint64, len(b.unconfirmedAsyncTimeouts))
+		}
+		out[key] = rec.seq
+	}
+	return out
+}
+
+func (b *OMLXBackend) clearUnconfirmedAsyncTimeoutIfSeqLocked(modelOrServed string, expectGen uint64, observedSeqs map[string]uint64) {
+	if len(b.unconfirmedAsyncTimeouts) == 0 || len(observedSeqs) == 0 {
 		return
 	}
+	managed := b.isManagedLocked()
 	for _, key := range []string{omlxAsyncModelKey(modelOrServed), strings.TrimSpace(modelOrServed)} {
 		if key == "" {
 			continue
 		}
-		if rec, ok := b.unconfirmedAsyncTimeouts[key]; ok {
-			if expectGen == 0 || rec.gen == expectGen {
-				delete(b.unconfirmedAsyncTimeouts, key)
+		observedSeq, existedBeforeProbe := observedSeqs[key]
+		if !existedBeforeProbe || observedSeq == 0 {
+			continue
+		}
+		if cur, ok := b.unconfirmedAsyncTimeouts[key]; ok {
+			if cur.seq != observedSeq {
+				continue
 			}
+			if managed && cur.gen != expectGen {
+				continue
+			}
+			delete(b.unconfirmedAsyncTimeouts, key)
 		}
 	}
 }
@@ -2069,6 +2123,39 @@ func (b *OMLXBackend) hasUnconfirmedAsyncLoadTimeout(modelID string, expectGen u
 	defer b.mu.Unlock()
 	_, _, ok := b.lookupUnconfirmedAsyncTimeoutLocked(modelID, served, expectGen)
 	return ok
+}
+
+func (b *OMLXBackend) confirmedAsyncLoadLoaded(modelID string, expectGen uint64, expectDone chan struct{}) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	checkOp := func(op *omlxAsyncLoadOp) bool {
+		if op == nil || !op.loaded {
+			return false
+		}
+		if expectGen != 0 && op.gen != expectGen {
+			return false
+		}
+		if expectDone != nil && op.done != expectDone {
+			return false
+		}
+		return true
+	}
+	if op := b.lookupAsyncLoadLocked(modelID); checkOp(op) {
+		return true
+	}
+	wireID := normalizeOMLXWireModelID(modelID)
+	if checkOp(b.lastAsyncOps[wireID]) {
+		return true
+	}
+	if served, ok := b.servedModels[strings.TrimSpace(modelID)]; ok {
+		if checkOp(b.lastAsyncOps[normalizeOMLXWireModelID(served)]) {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseAsyncAdmission resolves an admitted operation that will not be
@@ -2240,7 +2327,7 @@ func (b *OMLXBackend) legacyModelState(ctx context.Context, servedID string) leg
 
 // asyncOpStillCurrentLocked revalidates an operation; caller holds b.mu.
 func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
-	if b.processGeneration != op.gen || b.deliberateStop || b.backendClosedLocked() {
+	if b.processGeneration != op.gen || (b.isManagedLocked() && b.deliberateStop) || b.backendClosedLocked() {
 		return false
 	}
 	if op.exited != nil {
@@ -2547,11 +2634,13 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 				return errOMLXDeliberateStop
 			}
 			b.mu.Lock()
-			b.unexpectedExit = true
+			if b.processGeneration == gen && !b.deliberateStop && !b.running {
+				b.unexpectedExit = true
+			}
 			b.mu.Unlock()
 			return fmt.Errorf("restart omlx after unexpected exit: %w", err)
 		}
-		return b.pollManagedReady(ctx)
+		return b.pollManagedReadyForGen(ctx, gen+1)
 	}
 	// Process running: when failure is already confirmed persistent (3+
 	// consecutive unhealthy reads), run one bounded immediate health probe to
@@ -2560,9 +2649,13 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	// against persistent 503s. For non-persistent states, pollManagedReady
 	// probes immediately on iteration 0 under the same ReadyTimeout deadline.
 	if persistent {
+		b.mu.Lock()
+		exitedCh := b.exited
+		genChangedCh := b.genChangedCh
+		b.mu.Unlock()
 		probeDeadline := time.Now().Add(b.readyTimeout())
 		probeCtx, probeCancel := context.WithDeadline(ctx, probeDeadline)
-		healthy := probeCtx.Err() == nil && b.Healthy(probeCtx) && probeCtx.Err() == nil && !time.Now().After(probeDeadline)
+		healthy := b.probeHealthyBounded(probeCtx, probeDeadline, exitedCh, genChangedCh)
 		matched := false
 		if healthy {
 			matched = b.clearManagedFailureIfMatching(probeCtx, gen)
@@ -2591,7 +2684,7 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 			}
 		}
 	} else {
-		err := b.pollManagedReady(ctx)
+		err := b.pollManagedReadyForGen(ctx, gen)
 		if err == nil {
 			return nil
 		}
@@ -2601,8 +2694,8 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	}
 	// Still unhealthy after the readiness window (or already confirmed
 	// persistently unhealthy): restart a hung process only when failure is
-	// persistent/confirmed; otherwise surface the not-ready error (the attempt
-	// is charged once, after the barrier).
+	// persistent/confirmed AND the generation captured before health probing is
+	// still active; otherwise reject cross-generation recovery.
 	b.mu.Lock()
 	needsRestart := b.unexpectedExit || b.consecutiveUnhealthy >= 3
 	deliberateNow := b.deliberateStop
@@ -2615,7 +2708,7 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if closedNow {
 		return errOMLXBackendClosed
 	}
-	if persistent && genNow != gen {
+	if genNow != gen {
 		return errOMLXGenerationChanged
 	}
 	if ctx.Err() != nil {
@@ -2628,9 +2721,9 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 		return errors.New("omlx managed process not ready")
 	}
 	// Private generation-checked stop: never public Stop(), never an
-	// unconditional deliberateStop clear. Pass genNow captured with
-	// needsRestart so a concurrent replacement spawn cannot be stopped.
-	genAfterStop, stopped, stopErr := b.stopForRecovery(ctx, genNow)
+	// unconditional deliberateStop clear. Pass gen captured before health
+	// probing so a newer healthy generation can never be killed.
+	genAfterStop, stopped, stopErr := b.stopForRecovery(ctx, gen)
 	if !stopped {
 		return errOMLXGenerationChanged
 	}
@@ -2670,12 +2763,14 @@ func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 			return err
 		}
 		b.mu.Lock()
-		b.unexpectedExit = true
-		b.consecutiveUnhealthy = 3
+		if b.processGeneration == genAfterStop && !b.deliberateStop && !b.running {
+			b.unexpectedExit = true
+			b.consecutiveUnhealthy = 3
+		}
 		b.mu.Unlock()
 		return fmt.Errorf("restart omlx after persistent unhealthy: %w", err)
 	}
-	return b.pollManagedReady(ctx)
+	return b.pollManagedReadyForGen(ctx, genAfterStop+1)
 }
 
 // cancellationCause maps a transport/context POST failure to the typed
@@ -2771,19 +2866,19 @@ func (b *OMLXBackend) clearManagedFailureIfMatching(ctx context.Context, expectG
 	return true
 }
 
-func (b *OMLXBackend) pollManagedReadyCallerCancelled(ctx context.Context) error {
+func (b *OMLXBackend) pollManagedReadyCallerCancelled(ctx context.Context, expectGen uint64) error {
 	b.mu.Lock()
-	deliberateNow := b.deliberateStop
-	closedNow := b.backendClosedLocked()
-	runningNow := b.running
-	b.mu.Unlock()
-	if deliberateNow {
+	defer b.mu.Unlock()
+	if b.deliberateStop {
 		return errOMLXDeliberateStop
 	}
-	if closedNow {
+	if b.backendClosedLocked() {
 		return errOMLXBackendClosed
 	}
-	if runningNow {
+	if b.processGeneration != expectGen {
+		return errOMLXGenerationChanged
+	}
+	if b.running {
 		// Caller cancellation while the child is alive and the backend is not
 		// stopped: propagate the caller's cancellation WITHOUT marking
 		// persistent failure — recovery must never kill a healthy shared
@@ -2791,41 +2886,84 @@ func (b *OMLXBackend) pollManagedReadyCallerCancelled(ctx context.Context) error
 		// readiness probe.
 		return ctx.Err()
 	}
-	b.mu.Lock()
 	b.unexpectedExit = true
 	b.consecutiveUnhealthy = 3
-	b.mu.Unlock()
 	return ctx.Err()
 }
 
-func (b *OMLXBackend) pollManagedReadyTimedOut() error {
+func (b *OMLXBackend) pollManagedReadyTimedOut(expectGen uint64) error {
 	b.mu.Lock()
-	deliberateNow := b.deliberateStop
-	closedNow := b.backendClosedLocked()
-	b.mu.Unlock()
-	if deliberateNow {
+	defer b.mu.Unlock()
+	if b.deliberateStop {
 		return errOMLXDeliberateStop
 	}
-	if closedNow {
+	if b.backendClosedLocked() {
 		return errOMLXBackendClosed
 	}
-	b.mu.Lock()
+	if b.processGeneration != expectGen {
+		return errOMLXGenerationChanged
+	}
 	b.unexpectedExit = true
 	b.consecutiveUnhealthy = 3
-	b.mu.Unlock()
 	return errors.New("omlx did not become healthy after restart")
 }
 
+// probeHealthyBounded runs a single health check in a bounded goroutine with a
+// buffered result channel so callers return promptly at deadline, ctx cancel,
+// child exit, or generation change even if a custom RoundTripper ignores
+// req.Context() cancellation.
+func (b *OMLXBackend) probeHealthyBounded(ctx context.Context, deadline time.Time, exitedCh, genChangedCh chan struct{}) bool {
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		return false
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	probeCtx, probeCancel := context.WithDeadline(ctx, deadline)
+	defer probeCancel()
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- b.Healthy(probeCtx)
+	}()
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case ok := <-resCh:
+		return ok && ctx.Err() == nil && !time.Now().After(deadline)
+	case <-exitedCh:
+		return false
+	case <-genChangedCh:
+		return false
+	case <-b.backendShutdownCh():
+		return false
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
 // pollManagedReady waits boundedly (ReadyTimeout, default 45s, or ctx) for the
-// managed process to report healthy. Caller holds restartMu (not b.mu). Every
-// health probe is bound to ReadyTimeout so a late probe returning after the
-// deadline is never accepted as ready. A deliberate Stop at any point aborts
-// immediately with errOMLXDeliberateStop and never marks the exit unexpected;
-// a process generation change (external restart/stop) is adopted and rechecked.
+// current managed process generation to report healthy. Caller holds restartMu.
 func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 	b.mu.Lock()
 	gen0 := b.processGeneration
+	b.mu.Unlock()
+	return b.pollManagedReadyForGen(ctx, gen0)
+}
+
+// pollManagedReadyForGen waits boundedly (ReadyTimeout, default 45s, or ctx)
+// for process generation gen0 to report healthy. At most one health probe runs
+// in flight at a time inside a bounded goroutine so a custom RoundTripper that
+// ignores req.Context() cancellation cannot stall past ReadyTimeout. Every
+// failure write checks b.processGeneration == gen0 under b.mu so a stale
+// probe never marks or kills a newer generation.
+func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) error {
+	b.mu.Lock()
 	readyPoll := b.readyPollInterval
+	exitedCh := b.exited
+	genChangedCh := b.genChangedCh
 	b.mu.Unlock()
 	readyTimeout := b.readyTimeout()
 	if readyPoll <= 0 {
@@ -2834,55 +2972,120 @@ func (b *OMLXBackend) pollManagedReady(ctx context.Context) error {
 	readyDeadline := time.Now().Add(readyTimeout)
 	readyCtx, readyCancel := context.WithDeadline(ctx, readyDeadline)
 	defer readyCancel()
+	readyTimer := time.NewTimer(readyTimeout)
+	defer readyTimer.Stop()
 	ticker := time.NewTicker(readyPoll)
 	defer ticker.Stop()
-	for {
-		if readyCtx.Err() == nil && b.Healthy(readyCtx) && readyCtx.Err() == nil && !time.Now().After(readyDeadline) {
-			if b.clearManagedFailureIfMatching(readyCtx, gen0) {
-				return nil
-			}
+
+	var (
+		probeCh     chan bool
+		probeCancel context.CancelFunc
+	)
+	defer func() {
+		if probeCancel != nil {
+			probeCancel()
 		}
+	}()
+
+	checkProcessState := func() error {
 		b.mu.Lock()
-		deliberate := b.deliberateStop
-		closedNow := b.backendClosedLocked()
-		running := b.running
-		genNow := b.processGeneration
-		b.mu.Unlock()
-		if deliberate {
+		defer b.mu.Unlock()
+		if b.deliberateStop {
 			return errOMLXDeliberateStop
 		}
-		if closedNow {
+		if b.backendClosedLocked() {
 			return errOMLXBackendClosed
 		}
-		if !running {
-			if genNow != gen0 {
-				// Process was replaced/stopped by another actor: adopt
-				// the new generation and keep waiting on it.
-				gen0 = genNow
-			} else {
-				b.mu.Lock()
-				b.unexpectedExit = true
-				b.consecutiveUnhealthy = 3
-				b.mu.Unlock()
-				return errors.New("omlx process exited during restart")
-			}
-		} else if genNow != gen0 {
-			gen0 = genNow
+		if b.processGeneration != gen0 {
+			return errOMLXGenerationChanged
+		}
+		if !b.running {
+			b.unexpectedExit = true
+			b.consecutiveUnhealthy = 3
+			return errors.New("omlx process exited during restart")
+		}
+		return nil
+	}
+
+	for {
+		if err := checkProcessState(); err != nil {
+			return err
 		}
 		if ctx.Err() != nil {
-			return b.pollManagedReadyCallerCancelled(ctx)
+			return b.pollManagedReadyCallerCancelled(ctx, gen0)
 		}
 		if readyCtx.Err() != nil || !time.Now().Before(readyDeadline) {
-			return b.pollManagedReadyTimedOut()
+			return b.pollManagedReadyTimedOut(gen0)
+		}
+		if probeCh == nil {
+			ch := make(chan bool, 1)
+			pCtx, pCancel := context.WithDeadline(ctx, readyDeadline)
+			probeCh = ch
+			probeCancel = pCancel
+			go func() {
+				ch <- b.Healthy(pCtx)
+			}()
 		}
 		select {
-		case <-ctx.Done():
-			return b.pollManagedReadyCallerCancelled(ctx)
-		case <-readyCtx.Done():
-			if ctx.Err() != nil {
-				return b.pollManagedReadyCallerCancelled(ctx)
+		case healthy := <-probeCh:
+			probeCancel()
+			probeCancel = nil
+			probeCh = nil
+			if healthy && readyCtx.Err() == nil && !time.Now().After(readyDeadline) {
+				if b.clearManagedFailureIfMatching(readyCtx, gen0) {
+					return nil
+				}
 			}
-			return b.pollManagedReadyTimedOut()
+		case <-exitedCh:
+			if err := checkProcessState(); err != nil {
+				return err
+			}
+			return errOMLXGenerationChanged
+		case <-genChangedCh:
+			if err := checkProcessState(); err != nil {
+				return err
+			}
+			return errOMLXGenerationChanged
+		case <-b.backendShutdownCh():
+			return errOMLXBackendClosed
+		case <-ctx.Done():
+			return b.pollManagedReadyCallerCancelled(ctx, gen0)
+		case <-readyTimer.C:
+			if ctx.Err() != nil {
+				return b.pollManagedReadyCallerCancelled(ctx, gen0)
+			}
+			return b.pollManagedReadyTimedOut(gen0)
+		}
+
+		if err := checkProcessState(); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return b.pollManagedReadyCallerCancelled(ctx, gen0)
+		}
+		if readyCtx.Err() != nil || !time.Now().Before(readyDeadline) {
+			return b.pollManagedReadyTimedOut(gen0)
+		}
+		select {
+		case <-exitedCh:
+			if err := checkProcessState(); err != nil {
+				return err
+			}
+			return errOMLXGenerationChanged
+		case <-genChangedCh:
+			if err := checkProcessState(); err != nil {
+				return err
+			}
+			return errOMLXGenerationChanged
+		case <-b.backendShutdownCh():
+			return errOMLXBackendClosed
+		case <-ctx.Done():
+			return b.pollManagedReadyCallerCancelled(ctx, gen0)
+		case <-readyTimer.C:
+			if ctx.Err() != nil {
+				return b.pollManagedReadyCallerCancelled(ctx, gen0)
+			}
+			return b.pollManagedReadyTimedOut(gen0)
 		case <-ticker.C:
 		}
 	}
@@ -3011,9 +3214,39 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		return errors.New("omlx load requires a model ID")
 	}
 
+	// If an earlier HTTP 202 async load for this same model timed out
+	// unconfirmed in the same server process, verify live status first and
+	// block submitting a duplicate load while it remains unresolved.
+	b.mu.Lock()
+	expectGen := b.processGeneration
+	exitedAtEntry := b.exited
+	b.mu.Unlock()
+	reconcileState, reconcileErr := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, expectGen, exitedAtEntry)
+	if reconcileErr != nil {
+		return reconcileErr
+	}
+	if reconcileState == omlxUnconfirmedStateCommitted {
+		if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
+			return cause
+		}
+		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
+			return err
+		}
+		if slot := asyncBindingSlotFromCtx(ctx); slot != nil {
+			done := make(chan struct{})
+			close(done)
+			slot.gen, slot.exited, slot.done = expectGen, exitedAtEntry, done
+		}
+		b.setCachedEmbeddingState(served, "loaded")
+		return nil
+	}
+
 	// Single admission BEFORE POST: joiners wait on the existing operation
 	// instead of issuing a second HTTP load.
-	op, joined := b.admitAsyncLoad(ctx, served)
+	op, joined, admitErr := b.admitAsyncLoad(ctx, served)
+	if admitErr != nil {
+		return admitErr
+	}
 	if joined {
 		// Joiners consume the ONE validated result published by the
 		// sole settlement tracker, independent of this caller's
@@ -3348,8 +3581,15 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	// server settlement may still commit server-side. Verify the server's live
 	// status before issuing an unload so UnloadModel never acknowledges idle
 	// while a queued load is about to flip the model back to loaded.
-	if err := b.reconcileUnconfirmedAsyncTimeoutBeforeUnload(ctx, modelID, served, expectGen, exitedAtEntry); err != nil {
+	if _, err := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, expectGen, exitedAtEntry); err != nil {
 		return err
+	}
+	b.mu.Lock()
+	_, _, newUnconfirmed := b.lookupUnconfirmedAsyncTimeoutLocked(modelID, served, expectGen)
+	newPending := b.lookupAsyncLoadLocked(modelID) != nil
+	b.mu.Unlock()
+	if newUnconfirmed || newPending {
+		return ErrOMLXAsyncLoadUnconfirmed
 	}
 	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
 	if validatedLoopbackURL(endpoint) == "" {
@@ -3375,11 +3615,27 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
+	checkPostUnloadUnconfirmed := func() error {
+		b.mu.Lock()
+		_, _, postUnconfirmed := b.lookupUnconfirmedAsyncTimeoutLocked(modelID, served, expectGen)
+		b.mu.Unlock()
+		if postUnconfirmed {
+			return ErrOMLXAsyncLoadUnconfirmed
+		}
+		return nil
+	}
+
 	if resp.StatusCode == http.StatusNotFound {
+		if err := checkPostUnloadUnconfirmed(); err != nil {
+			return err
+		}
 		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode == http.StatusBadRequest && isOMLXAlreadyUnloadedBody(body) {
+		if err := checkPostUnloadUnconfirmed(); err != nil {
+			return err
+		}
 		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
@@ -3390,11 +3646,17 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 		if err := b.waitModelLoadedState(reqCtx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false, expectGen, exitedAtEntry); err != nil {
 			return err
 		}
+		if err := checkPostUnloadUnconfirmed(); err != nil {
+			return err
+		}
 		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &omlxHTTPStatusError{op: "unload", statusCode: resp.StatusCode}
+	}
+	if err := checkPostUnloadUnconfirmed(); err != nil {
+		return err
 	}
 	b.setCachedEmbeddingState(served, "idle")
 	return nil
@@ -3510,46 +3772,56 @@ func (b *OMLXBackend) probeUnconfirmedLoadState(ctx context.Context, servedID st
 	return classifyUnconfirmedOMLXEntries(legacyEntries, servedID)
 }
 
-func (b *OMLXBackend) reconcileUnconfirmedAsyncTimeoutBeforeUnload(ctx context.Context, modelID, served string, expectGen uint64, exitedAtEntry chan struct{}) error {
+func (b *OMLXBackend) reconcileUnconfirmedAsyncTimeout(ctx context.Context, modelID, served string, expectGen uint64, exitedAtEntry chan struct{}) (omlxUnconfirmedLoadProbeState, error) {
 	b.mu.Lock()
 	key, rec, hasUnconfirmed := b.lookupUnconfirmedAsyncTimeoutLocked(modelID, served, expectGen)
-	b.mu.Unlock()
-	if !hasUnconfirmed {
-		return nil
-	}
-	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
-		return cause
-	}
 	probeTimeout := defaultOMLXProbeTimeout
-	b.mu.Lock()
 	if b.cfg.RequestTimeout > 0 && b.cfg.RequestTimeout < probeTimeout {
 		probeTimeout = b.cfg.RequestTimeout
 	}
 	b.mu.Unlock()
+	if !hasUnconfirmed {
+		return omlxUnconfirmedStateUnresolved, nil
+	}
+	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
+		return omlxUnconfirmedStateUnresolved, cause
+	}
 	probeBaseCtx, probeBaseCancel := context.WithTimeout(ctx, probeTimeout)
 	defer probeBaseCancel()
 	probeCtx, probeDone, guardErr := b.beginManagedRequest(probeBaseCtx, expectGen, true)
 	if guardErr != nil {
-		return guardErr
+		return omlxUnconfirmedStateUnresolved, guardErr
 	}
 	state := b.probeUnconfirmedLoadState(probeCtx, served, expectGen, exitedAtEntry)
 	probeDone()
 	if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
-		return cause
+		return omlxUnconfirmedStateUnresolved, cause
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.processGeneration != expectGen {
+		return omlxUnconfirmedStateUnresolved, errOMLXGenerationChanged
+	}
+	curKey, curRec, stillHas := b.lookupUnconfirmedAsyncTimeoutLocked(modelID, served, expectGen)
+	// A newer unconfirmed timeout marker was recorded while this probe was in
+	// flight: never clear it and reject the caller with ErrOMLXAsyncLoadUnconfirmed.
+	if stillHas && (curKey != key || curRec.seq != rec.seq || curRec.gen != rec.gen) {
+		return omlxUnconfirmedStateUnresolved, ErrOMLXAsyncLoadUnconfirmed
 	}
 	switch state {
 	case omlxUnconfirmedStateCommitted, omlxUnconfirmedStateFailed:
-		b.mu.Lock()
-		if cur, ok := b.unconfirmedAsyncTimeouts[key]; ok && cur.gen == rec.gen {
+		if stillHas && curKey == key && curRec.seq == rec.seq && curRec.gen == rec.gen {
 			delete(b.unconfirmedAsyncTimeouts, key)
 		}
-		b.mu.Unlock()
-		return nil
+		if b.lookupAsyncLoadLocked(modelID) != nil {
+			return omlxUnconfirmedStateUnresolved, ErrOMLXAsyncLoadUnconfirmed
+		}
+		return state, nil
 	default:
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return omlxUnconfirmedStateUnresolved, ctx.Err()
 		}
-		return ErrOMLXAsyncLoadUnconfirmed
+		return omlxUnconfirmedStateUnresolved, ErrOMLXAsyncLoadUnconfirmed
 	}
 }
 
@@ -4268,8 +4540,11 @@ func clampOMLXContextTokens(nativeTokens, totalMemoryBytes, modelBytes uint64, m
 
 // cacheLoadedSnapshot remembers the loaded rows (and host/pools) of a
 // healthy snapshot for unexpected-exit crash reporting. A healthy snapshot
-// also clears the unexpected-exit flag: the server demonstrably answered.
-func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
+// also clears unexpectedExit and consecutiveUnhealthy ONLY when the backend is
+// still on expectGen (captured before the health/snapshot probe started), so a
+// stale pre-restart snapshot can never overwrite a newer generation's failure
+// counters or crash state.
+func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot, expectGen uint64) {
 	if b == nil {
 		return
 	}
@@ -4287,6 +4562,14 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
 		loaded = append(loaded, row)
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.processGeneration != expectGen || b.backendClosedLocked() {
+		return
+	}
+	managed := b.isManagedLocked()
+	if managed && (!b.running || b.deliberateStop || exitedClosed(b.exited)) {
+		return
+	}
 	b.lastLoaded = loaded
 	b.lastCrashIDs = nil
 	if snapshot.Host != nil {
@@ -4299,40 +4582,43 @@ func (b *OMLXBackend) cacheLoadedSnapshot(snapshot wire.LocalModelsSnapshot) {
 		poolCopy.Holders = append([]wire.LocalModelPoolHolder(nil), pool.Holders...)
 		b.lastPools = append(b.lastPools, poolCopy)
 	}
-	if strings.TrimSpace(b.cfg.BinaryPath) == "" || (b.running && !b.deliberateStop) {
-		b.unexpectedExit = false
-		b.consecutiveUnhealthy = 0
-	}
-	b.mu.Unlock()
+	b.unexpectedExit = false
+	b.consecutiveUnhealthy = 0
 }
 
 // unexpectedExitSnapshot builds a structured transient-crash snapshot for
 // the cached loaded models when the managed process exited unexpectedly.
 // It reports false for attached servers, deliberate stops, a still-running
-// process (isolated probe miss), or when nothing was loaded.
-func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time) (wire.LocalModelsSnapshot, bool) {
+// process (isolated probe miss), cross-generation snapshots, or when nothing
+// was loaded.
+func (b *OMLXBackend) unexpectedExitSnapshot(now time.Time, expectGen uint64) (wire.LocalModelsSnapshot, bool) {
 	if b == nil {
 		return wire.LocalModelsSnapshot{}, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if strings.TrimSpace(b.cfg.BinaryPath) == "" || b.deliberateStop || !b.unexpectedExit || b.running || len(b.lastLoaded) == 0 {
+	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() || b.processGeneration != expectGen || !b.unexpectedExit || b.running || len(b.lastLoaded) == 0 {
 		return wire.LocalModelsSnapshot{}, false
 	}
 	return b.buildCrashSnapshotLocked(now), true
 }
 
 // notePersistentUnhealthySnapshot counts a failed health read of a managed,
-// non-deliberately-stopped backend. At 3 consecutive failures it reports
+// non-deliberately-stopped backend on expectGen. Caller-cancelled contexts are
+// excluded so cancelling a snapshot never inflates consecutiveUnhealthy or
+// triggers a spurious managed restart. At 3 consecutive failures it reports
 // the cached loaded models as a structured transient crash (persistent 503
 // recovery), distinct from an isolated single probe blip.
-func (b *OMLXBackend) notePersistentUnhealthySnapshot(now time.Time) (wire.LocalModelsSnapshot, bool) {
+func (b *OMLXBackend) notePersistentUnhealthySnapshot(ctx context.Context, now time.Time, expectGen uint64) (wire.LocalModelsSnapshot, bool) {
 	if b == nil {
+		return wire.LocalModelsSnapshot{}, false
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return wire.LocalModelsSnapshot{}, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if strings.TrimSpace(b.cfg.BinaryPath) == "" || b.deliberateStop {
+	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() || b.processGeneration != expectGen {
 		return wire.LocalModelsSnapshot{}, false
 	}
 	b.consecutiveUnhealthy++
@@ -4408,29 +4694,49 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	if now.IsZero() {
 		now = b.now().UTC()
 	}
-	// Snapshot a consistent configuration under b.mu before any I/O: a
-	// concurrent ApplyRuntimeRestartTuning replaces b.cfg under the same
-	// mutex, and unlocked reads here would race it.
-	cfg := b.Config()
+	// Caller cancellation before probing says nothing about server health:
+	// abort before touching health counters or telemetry state.
+	if ctx != nil && ctx.Err() != nil {
+		return wire.LocalModelsSnapshot{}, nil, ctx.Err()
+	}
+	// Snapshot a consistent configuration and processGeneration under b.mu
+	// BEFORE any health or catalog I/O so a stale pre-restart snapshot never
+	// mutates a newer generation's failure counters or cached state.
+	b.mu.Lock()
+	cfg := b.cfg
+	snapGen := b.processGeneration
+	managed := b.isManagedLocked()
+	b.mu.Unlock()
+
 	health := b.AssessHealth(ctx)
 	if !health.Healthy {
+		// Exclude caller-initiated context cancellations (and caller-imposed
+		// deadlines when the server was merely unreachable, as distinct from
+		// internal telemetry probe timeouts where ctx.Err() stays nil) from
+		// counting toward consecutiveUnhealthy or triggering recovery.
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return wire.LocalModelsSnapshot{}, nil, ctx.Err()
+		}
+		if ctx != nil && ctx.Err() != nil && health.Reason == OMLXHealthReasonUnreachable {
+			return wire.LocalModelsSnapshot{}, nil, ctx.Err()
+		}
 		// A confirmed unexpected exit of the managed process (not an
 		// attached server, not a deliberate stop, not a single probe blip
 		// while the process still runs) reports the previously loaded
 		// models as a structured transient crash row so bounded crash
 		// auto-restart can restore them once LoadModel restarts the
 		// process and readiness returns.
-		if crashSnap, crashed := b.unexpectedExitSnapshot(now); crashed {
+		if crashSnap, crashed := b.unexpectedExitSnapshot(now, snapGen); crashed {
 			return crashSnap, nil, nil
 		}
-		if crashSnap, crashed := b.notePersistentUnhealthySnapshot(now); crashed {
+		if crashSnap, crashed := b.notePersistentUnhealthySnapshot(ctx, now, snapGen); crashed {
 			return crashSnap, nil, nil
 		}
 		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("omlx backend unhealthy: %s", health.Reason)
 	}
 
 	b.mu.Lock()
-	snapGen := b.processGeneration
+	observedUnconfirmedSeqs := b.snapshotUnconfirmedSeqsLocked(snapGen)
 	b.mu.Unlock()
 	entries, statusPoolUsedBytes, hasLoadedFlag, err := b.listCatalogModels(ctx)
 	if err != nil {
@@ -4828,37 +5134,42 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
-	// Merge (do not replace): a model temporarily omitted from the
-	// catalog (e.g. queued async load) stays resolvable/handlable.
-	if b.servedModels == nil {
-		b.servedModels = make(map[string]string, len(servedByWireID))
-	}
-	for wireID, servedID := range servedByWireID {
-		b.servedModels[wireID] = servedID
-	}
-	b.configModelTypes = configTypes
-	b.pinnedModels = pinnedByID
-	b.embeddingModels = embeddingModels
-	b.lastDescriptor = descriptor
-	b.hasDescriptor = true
-	if b.processGeneration == snapGen && !b.deliberateStop && !b.backendClosedLocked() {
-		for _, servedID := range confirmedUnconfirmedClear {
-			b.clearUnconfirmedAsyncTimeoutLocked(servedID, snapGen)
+	snapStillCurrent := b.processGeneration == snapGen && (!managed || !b.deliberateStop) && !b.backendClosedLocked()
+	if snapStillCurrent {
+		// Merge (do not replace): a model temporarily omitted from the
+		// catalog (e.g. queued async load) stays resolvable/handlable.
+		if b.servedModels == nil {
+			b.servedModels = make(map[string]string, len(servedByWireID))
 		}
-	}
-	if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {
-		contentChanged = true
+		for wireID, servedID := range servedByWireID {
+			b.servedModels[wireID] = servedID
+		}
+		b.configModelTypes = configTypes
+		b.pinnedModels = pinnedByID
+		b.embeddingModels = embeddingModels
+		b.lastDescriptor = descriptor
+		b.hasDescriptor = true
+		if len(observedUnconfirmedSeqs) > 0 {
+			for _, servedID := range confirmedUnconfirmedClear {
+				b.clearUnconfirmedAsyncTimeoutIfSeqLocked(servedID, snapGen, observedUnconfirmedSeqs)
+			}
+		}
+		if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {
+			contentChanged = true
+		}
 	}
 	b.mu.Unlock()
 
-	if descriptorPath != "" {
+	if snapStillCurrent && descriptorPath != "" {
 		wrote, writeErr := publishOMLXRuntimeDescriptor(descriptorPath, descriptor, contentChanged)
 		if writeErr != nil {
 			slog.Warn("local_models.omlx_runtime_descriptor_write_failed", "error", writeErr)
 		} else if wrote {
 			b.mu.Lock()
-			b.lastWrittenDescriptor = descriptor
-			b.hasWrittenDescriptor = true
+			if b.processGeneration == snapGen && !b.backendClosedLocked() {
+				b.lastWrittenDescriptor = descriptor
+				b.hasWrittenDescriptor = true
+			}
 			b.mu.Unlock()
 		}
 	}
@@ -4907,7 +5218,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		Pools:       pools,
 		Models:      models,
 	}
-	b.cacheLoadedSnapshot(snapshot)
+	b.cacheLoadedSnapshot(snapshot, snapGen)
 	return snapshot, specs, nil
 }
 

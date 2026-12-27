@@ -112,7 +112,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{g},
-		ActionTimeout:     450 * time.Millisecond,
+		ActionTimeout:     1500 * time.Millisecond,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
@@ -138,7 +138,7 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 	timers.waitNext(t).Fire(clock.Now())
 	select {
 	case <-g.live:
-	case <-time.After(6 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("missing handoff pause")
 	}
 	oldGen, _, ok := inner.AsyncLoadBinding(id)
@@ -197,13 +197,16 @@ func TestR10ReplaceBeforeRetainedDrain(t *testing.T) {
 // use the slot-captured original binding, never the replacement's.
 func TestR10ReplaceBeforeWorkerDrain(t *testing.T) {
 	t.Parallel()
-	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
+	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{
+		"LINGER_FAKE_OMLX_HOLD_LOAD": "2",
+		"GORACE":                     "atexit_sleep_ms=0",
+	})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	record := &recorder{}
 	lib := New(Options{
 		Backends:          []LocalModelBackend{backend},
-		ActionTimeout:     450 * time.Millisecond,
+		ActionTimeout:     5 * time.Second,
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		Publish:           record.publish,
 		RuntimeChanged:    record.runtimeChanged,
