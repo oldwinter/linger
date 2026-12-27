@@ -13,24 +13,28 @@ import (
 )
 
 type persistedHandoffRun struct {
-	OperationID       string           `json:"operationId"`
-	SourceEventID     string           `json:"sourceEventId,omitempty"`
-	Status            HandoffRunStatus `json:"status"`
-	ChainID           string           `json:"chainId"`
-	HopCount          int              `json:"hopCount"`
-	VisitedNodeIDs    []string         `json:"visitedNodeIds,omitempty"`
-	ApprovalRequestID string           `json:"approvalRequestId,omitempty"`
-	ReasonCode        string           `json:"reasonCode,omitempty"`
-	Message           string           `json:"message,omitempty"`
-	RiskFlags         []string         `json:"riskFlags,omitempty"`
-	PromptRendered    string           `json:"promptRendered,omitempty"`
-	CreatedAt         time.Time        `json:"createdAt"`
-	UpdatedAt         time.Time        `json:"updatedAt"`
-	DispatchedAt      *time.Time       `json:"dispatchedAt,omitempty"`
-	CancelledAt       *time.Time       `json:"cancelledAt,omitempty"`
-	ClaimToken        string           `json:"claimToken,omitempty"`
-	ClaimOwner        string           `json:"claimOwner,omitempty"`
-	ClaimExpiresAt    *time.Time       `json:"claimExpiresAt,omitempty"`
+	OperationID           string                  `json:"operationId"`
+	SourceEventID         string                  `json:"sourceEventId,omitempty"`
+	Status                HandoffRunStatus        `json:"status"`
+	ChainID               string                  `json:"chainId"`
+	HopCount              int                     `json:"hopCount"`
+	VisitedNodeIDs        []string                `json:"visitedNodeIds,omitempty"`
+	ApprovalRequestID     string                  `json:"approvalRequestId,omitempty"`
+	ReasonCode            string                  `json:"reasonCode,omitempty"`
+	Message               string                  `json:"message,omitempty"`
+	RiskFlags             []string                `json:"riskFlags,omitempty"`
+	PromptRendered        string                  `json:"promptRendered,omitempty"`
+	SendBackCount         int                     `json:"sendBackCount,omitempty"`
+	SendBackLimit         int                     `json:"sendBackLimit,omitempty"`
+	CircuitBreakerTripped bool                    `json:"circuitBreakerTripped,omitempty"`
+	SendBackHistory       []HandoffSendBackRecord `json:"sendBackHistory,omitempty"`
+	CreatedAt             time.Time               `json:"createdAt"`
+	UpdatedAt             time.Time               `json:"updatedAt"`
+	DispatchedAt          *time.Time              `json:"dispatchedAt,omitempty"`
+	CancelledAt           *time.Time              `json:"cancelledAt,omitempty"`
+	ClaimToken            string                  `json:"claimToken,omitempty"`
+	ClaimOwner            string                  `json:"claimOwner,omitempty"`
+	ClaimExpiresAt        *time.Time              `json:"claimExpiresAt,omitempty"`
 }
 
 type persistedHandoffWire struct {
@@ -43,6 +47,12 @@ type persistedHandoffWire struct {
 	Trigger               HandoffTrigger        `json:"trigger"`
 	HandoffPromptTemplate string                `json:"handoffPromptTemplate"`
 	RequireOwnerApproval  bool                  `json:"requireOwnerApproval"`
+	YouReview             bool                  `json:"youReview,omitempty"`
+	SendBackLimit         int                   `json:"sendBackLimit,omitempty"`
+	WorkflowTemplateID    string                `json:"workflowTemplateId,omitempty"`
+	SourceStepID          string                `json:"sourceStepId,omitempty"`
+	TargetStepID          string                `json:"targetStepId,omitempty"`
+	HandIn                string                `json:"handIn,omitempty"`
 	Enabled               bool                  `json:"enabled"`
 	MaxHops               int                   `json:"maxHops"`
 	LastRunReceipt        *HandoffRunReceipt    `json:"lastRunReceipt,omitempty"`
@@ -183,15 +193,38 @@ func (s *sidecarStore) writeHandoffStateUnlocked(tenantID string, state persiste
 }
 
 func (r persistedHandoffRun) toReceipt() HandoffRunReceipt {
+	var lastFeedback, lastReason string
+	var history []HandoffSendBackRecord
+	if len(r.SendBackHistory) > 0 {
+		history = make([]HandoffSendBackRecord, len(r.SendBackHistory))
+		for i, item := range r.SendBackHistory {
+			history[i] = HandoffSendBackRecord{
+				SendBackOperationID: item.SendBackOperationID,
+				Attempt:             item.Attempt,
+				Feedback:            SanitizeMultiline(item.Feedback, MaxSendBackFeedbackRunes),
+				Reason:              SanitizeSingleLine(item.Reason, MaxHandoffReasonRunes),
+				SentAt:              item.SentAt.UTC(),
+			}
+		}
+		last := history[len(history)-1]
+		lastFeedback = last.Feedback
+		lastReason = last.Reason
+	}
 	return HandoffRunReceipt{
-		OperationID:       r.OperationID,
-		Status:            r.Status,
-		HopCount:          r.HopCount,
-		ChainID:           r.ChainID,
-		ReasonCode:        SanitizeSingleLine(r.ReasonCode, 80),
-		Message:           SanitizeSingleLine(r.Message, MaxSummaryRunes),
-		UpdatedAt:         r.UpdatedAt.UTC(),
-		ApprovalRequestID: r.ApprovalRequestID,
+		OperationID:           r.OperationID,
+		Status:                r.Status,
+		HopCount:              r.HopCount,
+		ChainID:               r.ChainID,
+		ReasonCode:            SanitizeSingleLine(r.ReasonCode, 80),
+		Message:               SanitizeSingleLine(r.Message, MaxSummaryRunes),
+		UpdatedAt:             r.UpdatedAt.UTC(),
+		ApprovalRequestID:     r.ApprovalRequestID,
+		SendBackCount:         r.SendBackCount,
+		SendBackLimit:         r.SendBackLimit,
+		CircuitBreakerTripped: r.CircuitBreakerTripped,
+		LastSendBackFeedback:  lastFeedback,
+		LastSendBackReason:    lastReason,
+		SendBackHistory:       history,
 	}
 }
 
@@ -202,14 +235,37 @@ func cloneHandoffRunReceipt(in *HandoffRunReceipt) *HandoffRunReceipt {
 	copied := *in
 	copied.ReasonCode = SanitizeSingleLine(copied.ReasonCode, 80)
 	copied.Message = SanitizeSingleLine(copied.Message, MaxSummaryRunes)
+	copied.LastSendBackFeedback = SanitizeMultiline(copied.LastSendBackFeedback, MaxSendBackFeedbackRunes)
+	copied.LastSendBackReason = SanitizeSingleLine(copied.LastSendBackReason, MaxHandoffReasonRunes)
+	if len(in.SendBackHistory) > 0 {
+		copied.SendBackHistory = make([]HandoffSendBackRecord, len(in.SendBackHistory))
+		for i, item := range in.SendBackHistory {
+			item.SentAt = item.SentAt.UTC()
+			copied.SendBackHistory[i] = item
+		}
+	} else {
+		copied.SendBackHistory = nil
+	}
 	copied.UpdatedAt = copied.UpdatedAt.UTC()
 	return &copied
+}
+
+func isPendingHandoffRunStatus(status HandoffRunStatus) bool {
+	switch status {
+	case HandoffRunStatusQueued,
+		HandoffRunStatusAwaitingApproval,
+		HandoffRunStatusAwaitingReview,
+		HandoffRunStatusNeedsYouEscalated:
+		return true
+	default:
+		return false
+	}
 }
 
 func (w persistedHandoffWire) toDomain(tenantID string) HandoffWire {
 	pending := make([]HandoffRunReceipt, 0)
 	for _, run := range w.Runs {
-		if run.Status == HandoffRunStatusQueued || run.Status == HandoffRunStatusAwaitingApproval {
+		if isPendingHandoffRunStatus(run.Status) {
 			pending = append(pending, run.toReceipt())
 		}
 	}
@@ -230,6 +286,12 @@ func (w persistedHandoffWire) toDomain(tenantID string) HandoffWire {
 		Trigger:               w.Trigger,
 		HandoffPromptTemplate: SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
 		RequireOwnerApproval:  w.RequireOwnerApproval,
+		YouReview:             w.YouReview,
+		SendBackLimit:         clampSendBackLimit(w.SendBackLimit),
+		WorkflowTemplateID:    w.WorkflowTemplateID,
+		SourceStepID:          w.SourceStepID,
+		TargetStepID:          w.TargetStepID,
+		HandIn:                w.HandIn,
 		Enabled:               w.Enabled,
 		MaxHops:               clampHandoffHops(w.MaxHops),
 		LastRunReceipt:        cloneHandoffRunReceipt(w.LastRunReceipt),
@@ -243,12 +305,12 @@ func cloneHandoffWire(in HandoffWire) HandoffWire {
 	out := in
 	out.Source = in.Source.Normalize()
 	out.Target = in.Target.Normalize()
+	out.SendBackLimit = clampSendBackLimit(in.SendBackLimit)
 	out.LastRunReceipt = cloneHandoffRunReceipt(in.LastRunReceipt)
 	out.PendingRuns = make([]HandoffRunReceipt, len(in.PendingRuns))
 	for i := range in.PendingRuns {
-		r := in.PendingRuns[i]
-		r.UpdatedAt = r.UpdatedAt.UTC()
-		out.PendingRuns[i] = r
+		r := cloneHandoffRunReceipt(&in.PendingRuns[i])
+		out.PendingRuns[i] = *r
 	}
 	out.CreatedAt = in.CreatedAt.UTC()
 	out.UpdatedAt = in.UpdatedAt.UTC()
@@ -265,6 +327,16 @@ func clampHandoffHops(v int) int {
 	return v
 }
 
+func clampSendBackLimit(v int) int {
+	if v < MinSendBackLimit {
+		return DefaultSendBackLimit
+	}
+	if v > MaxSendBackLimit {
+		return MaxSendBackLimit
+	}
+	return v
+}
+
 func trimPersistedHandoffRuns(runs []persistedHandoffRun, maxTerminal int) []persistedHandoffRun {
 	if maxTerminal < 0 {
 		maxTerminal = 0
@@ -272,7 +344,7 @@ func trimPersistedHandoffRuns(runs []persistedHandoffRun, maxTerminal int) []per
 	active := make([]persistedHandoffRun, 0, len(runs))
 	terminal := make([]persistedHandoffRun, 0)
 	for _, r := range runs {
-		if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
+		if isPendingHandoffRunStatus(r.Status) {
 			active = append(active, r)
 		} else {
 			terminal = append(terminal, r)

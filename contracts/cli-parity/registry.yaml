@@ -6380,3 +6380,39 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Lightweight read-only priority-ordered Ops Canvas grouped outline for mobile client cards.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back
+    operation_id: sendBackOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: Human-owner-only review send-back gate with durable send_back_limit circuit breaker; agents must never bypass owner review.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/export
+    operation_id: exportOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas declarative .linger-workflow.yaml export.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/validate
+    operation_id: validateOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stateless fail-closed validation of declarative .linger-workflow.yaml templates for canvas authoring.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/import
+    operation_id: importOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven atomic instantiation of declarative .linger-workflow.yaml templates onto Ops Canvas handoff wires.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/diff
+    operation_id: diffOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Risk-tiered template update diff preview surfacing review gate removals and privilege expansions before import.

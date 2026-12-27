@@ -733,6 +733,8 @@ components:
       enum:
         - queued
         - awaiting_approval
+        - awaiting_review
+        - needs_you_escalated
         - dispatched
         - cancelled
         - blocked_max_hops
@@ -741,6 +743,8 @@ components:
       x-enum-varnames:
         - OpsCanvasHandoffRunStatusQueued
         - OpsCanvasHandoffRunStatusAwaitingApproval
+        - OpsCanvasHandoffRunStatusAwaitingReview
+        - OpsCanvasHandoffRunStatusNeedsYouEscalated
         - OpsCanvasHandoffRunStatusDispatched
         - OpsCanvasHandoffRunStatusCancelled
         - OpsCanvasHandoffRunStatusBlockedMaxHops
@@ -813,6 +817,54 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        sendBackCount:
+          type: integer
+          minimum: 0
+          maximum: 5
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+        circuitBreakerTripped:
+          type: boolean
+        lastSendBackFeedback:
+          type: string
+          maxLength: 2000
+        lastSendBackReason:
+          type: string
+          maxLength: 240
+        sendBackHistory:
+          type: array
+          maxItems: 5
+          items:
+            $ref: "#/components/schemas/OpsCanvasHandoffSendBackRecord"
+
+    OpsCanvasHandoffSendBackRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - attempt
+        - feedback
+        - sentAt
+      properties:
+        sendBackOperationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        attempt:
+          type: integer
+          minimum: 1
+          maximum: 5
+        feedback:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        reason:
+          type: string
+          maxLength: 240
+        sentAt:
+          type: string
+          format: date-time
 
     OpsCanvasNullableHandoffRunReceipt:
       oneOf:
@@ -857,6 +909,28 @@ components:
           maxLength: 2000
         requireOwnerApproval:
           type: boolean
+        youReview:
+          type: boolean
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+        workflowTemplateId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        sourceStepId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        targetStepId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        handIn:
+          type: string
+          minLength: 1
+          maxLength: 32
         enabled:
           type: boolean
         maxHops:
@@ -914,6 +988,14 @@ components:
         requireOwnerApproval:
           type: boolean
           default: true
+        youReview:
+          type: boolean
+          default: false
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+          default: 3
         enabled:
           type: boolean
           default: true
@@ -951,6 +1033,12 @@ components:
           maxLength: 2000
         requireOwnerApproval:
           type: boolean
+        youReview:
+          type: boolean
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
         enabled:
           type: boolean
         maxHops:
@@ -1712,3 +1800,527 @@ components:
           maxItems: 50
           items:
             $ref: "#/components/schemas/OpsCanvasMobileOutlineItem"
+
+    OpsCanvasHandoffWireSendBackRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - operationId
+        - feedback
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        sendBackOperationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        feedback:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: Structured revision feedback sent back to the upstream step/agent.
+        reason:
+          type: string
+          maxLength: 240
+          description: Optional short category or reason for sending back.
+
+    OpsCanvasHandoffWireSendBackResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - wire
+        - receipt
+        - sendBackCount
+        - sendBackLimit
+        - remainingSendBacks
+        - circuitBreakerTripped
+        - idempotentReplay
+      properties:
+        wire:
+          $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        receipt:
+          $ref: "#/components/schemas/OpsCanvasHandoffRunReceipt"
+        sendBackCount:
+          type: integer
+          minimum: 0
+          maximum: 5
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+        remainingSendBacks:
+          type: integer
+          minimum: 0
+          maximum: 5
+        circuitBreakerTripped:
+          type: boolean
+        idempotentReplay:
+          type: boolean
+
+    OpsCanvasWorkflowHandInKind:
+      type: string
+      enum:
+        - document
+        - note
+        - outcome
+      x-enum-varnames:
+        - OpsCanvasWorkflowHandInKindDocument
+        - OpsCanvasWorkflowHandInKindNote
+        - OpsCanvasWorkflowHandInKindOutcome
+      description: Everyday collaboration deliverable kind produced by a workflow step.
+
+    OpsCanvasWorkflowDiffRiskLevel:
+      type: string
+      enum:
+        - low
+        - elevated
+      x-enum-varnames:
+        - OpsCanvasWorkflowDiffRiskLevelLow
+        - OpsCanvasWorkflowDiffRiskLevelElevated
+      description: Risk tier computed when comparing two declarative workflow templates.
+
+    OpsCanvasWorkflowStep:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - handIn
+        - youReview
+        - sendBackLimit
+        - prompt
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        agentRole:
+          type: string
+          maxLength: 80
+        assigneeHint:
+          type: string
+          maxLength: 128
+        handIn:
+          $ref: "#/components/schemas/OpsCanvasWorkflowHandInKind"
+        youReview:
+          type: boolean
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+        outcomes:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        tools:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        permissions:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+
+    OpsCanvasWorkflowHandoff:
+      type: object
+      additionalProperties: false
+      required:
+        - from
+        - to
+        - trigger
+        - maxHops
+      properties:
+        from:
+          type: string
+          minLength: 1
+          maxLength: 64
+        to:
+          type: string
+          minLength: 1
+          maxLength: 64
+        trigger:
+          $ref: "#/components/schemas/OpsCanvasHandoffTrigger"
+        prompt:
+          type: string
+          maxLength: 2000
+        youReview:
+          type: boolean
+        sendBackLimit:
+          type: integer
+          minimum: 1
+          maximum: 5
+        maxHops:
+          type: integer
+          minimum: 1
+          maximum: 5
+        whenOutcome:
+          type: string
+          maxLength: 80
+
+    OpsCanvasWorkflowTemplate:
+      type: object
+      additionalProperties: false
+      required:
+        - schemaVersion
+        - id
+        - name
+        - steps
+        - handoffs
+      properties:
+        schemaVersion:
+          type: string
+          minLength: 1
+          maxLength: 16
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 500
+        steps:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasWorkflowStep"
+        handoffs:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/OpsCanvasWorkflowHandoff"
+
+    OpsCanvasWorkflowExportResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - filename
+        - sha256
+        - sizeBytes
+        - yaml
+        - template
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 128
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        sizeBytes:
+          type: integer
+          minimum: 1
+          maximum: 262144
+        yaml:
+          type: string
+          minLength: 1
+          maxLength: 262144
+        template:
+          $ref: "#/components/schemas/OpsCanvasWorkflowTemplate"
+
+    OpsCanvasWorkflowValidationIssue:
+      type: object
+      additionalProperties: false
+      required:
+        - field
+        - code
+        - message
+      properties:
+        field:
+          type: string
+          minLength: 1
+          maxLength: 160
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        message:
+          type: string
+          minLength: 1
+          maxLength: 300
+
+    OpsCanvasWorkflowValidateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - yaml
+      properties:
+        yaml:
+          type: string
+          minLength: 1
+          maxLength: 262144
+
+    OpsCanvasWorkflowValidateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - valid
+        - sizeBytes
+        - errors
+      properties:
+        valid:
+          type: boolean
+        sizeBytes:
+          type: integer
+          minimum: 0
+          maximum: 262144
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        normalizedYaml:
+          type: string
+          maxLength: 262144
+        template:
+          $ref: "#/components/schemas/OpsCanvasWorkflowTemplate"
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasWorkflowValidationIssue"
+
+    OpsCanvasWorkflowImportRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - yaml
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        yaml:
+          type: string
+          minLength: 1
+          maxLength: 262144
+        stepBindings:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/OpsCanvasHandoffSource"
+          description: Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints.
+        replaceExisting:
+          type: boolean
+          default: false
+        dryRun:
+          type: boolean
+          default: false
+
+    OpsCanvasWorkflowImportResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - template
+        - normalizedYaml
+        - sha256
+        - wires
+        - createdWireCount
+        - updatedWireCount
+        - removedWireCount
+        - dryRun
+        - idempotentReplay
+      properties:
+        template:
+          $ref: "#/components/schemas/OpsCanvasWorkflowTemplate"
+        normalizedYaml:
+          type: string
+          minLength: 1
+          maxLength: 262144
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        wires:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        createdWireCount:
+          type: integer
+          minimum: 0
+        updatedWireCount:
+          type: integer
+          minimum: 0
+        removedWireCount:
+          type: integer
+          minimum: 0
+        dryRun:
+          type: boolean
+        idempotentReplay:
+          type: boolean
+
+    OpsCanvasWorkflowDiffRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - nextYaml
+      properties:
+        previousYaml:
+          type: string
+          maxLength: 262144
+          description: Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow.
+        nextYaml:
+          type: string
+          minLength: 1
+          maxLength: 262144
+
+    OpsCanvasWorkflowDiffReason:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - severity
+        - message
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        severity:
+          $ref: "#/components/schemas/OpsCanvasWorkflowDiffRiskLevel"
+        stepId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        handoffKey:
+          type: string
+          minLength: 1
+          maxLength: 160
+        field:
+          type: string
+          minLength: 1
+          maxLength: 64
+        message:
+          type: string
+          minLength: 1
+          maxLength: 240
+
+    OpsCanvasWorkflowDiffChange:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - riskImpact
+        - message
+      properties:
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 48
+        stepId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        handoffKey:
+          type: string
+          minLength: 1
+          maxLength: 160
+        field:
+          type: string
+          minLength: 1
+          maxLength: 64
+        beforeValue:
+          type: string
+          maxLength: 240
+        afterValue:
+          type: string
+          maxLength: 240
+        riskImpact:
+          $ref: "#/components/schemas/OpsCanvasWorkflowDiffRiskLevel"
+        message:
+          type: string
+          minLength: 1
+          maxLength: 240
+
+    OpsCanvasWorkflowDiffSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - stepsAdded
+        - stepsRemoved
+        - stepsModified
+        - handoffsAdded
+        - handoffsRemoved
+        - handoffsModified
+        - elevatedReasonCount
+      properties:
+        stepsAdded:
+          type: integer
+          minimum: 0
+        stepsRemoved:
+          type: integer
+          minimum: 0
+        stepsModified:
+          type: integer
+          minimum: 0
+        handoffsAdded:
+          type: integer
+          minimum: 0
+        handoffsRemoved:
+          type: integer
+          minimum: 0
+        handoffsModified:
+          type: integer
+          minimum: 0
+        elevatedReasonCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasWorkflowDiffResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - riskLevel
+        - previousSha256
+        - nextSha256
+        - reasons
+        - changes
+        - summary
+      properties:
+        riskLevel:
+          $ref: "#/components/schemas/OpsCanvasWorkflowDiffRiskLevel"
+        previousSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        nextSha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+        reasons:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasWorkflowDiffReason"
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasWorkflowDiffChange"
+        summary:
+          $ref: "#/components/schemas/OpsCanvasWorkflowDiffSummary"

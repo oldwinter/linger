@@ -11752,19 +11752,23 @@ func (e OpsCanvasEdgeKind) Valid() bool {
 
 // Defines values for OpsCanvasHandoffRunStatus.
 const (
-	OpsCanvasHandoffRunStatusAwaitingApproval OpsCanvasHandoffRunStatus = "awaiting_approval"
-	OpsCanvasHandoffRunStatusBlockedCycle     OpsCanvasHandoffRunStatus = "blocked_cycle"
-	OpsCanvasHandoffRunStatusBlockedMaxHops   OpsCanvasHandoffRunStatus = "blocked_max_hops"
-	OpsCanvasHandoffRunStatusCancelled        OpsCanvasHandoffRunStatus = "cancelled"
-	OpsCanvasHandoffRunStatusDispatched       OpsCanvasHandoffRunStatus = "dispatched"
-	OpsCanvasHandoffRunStatusFailed           OpsCanvasHandoffRunStatus = "failed"
-	OpsCanvasHandoffRunStatusQueued           OpsCanvasHandoffRunStatus = "queued"
+	OpsCanvasHandoffRunStatusAwaitingApproval  OpsCanvasHandoffRunStatus = "awaiting_approval"
+	OpsCanvasHandoffRunStatusAwaitingReview    OpsCanvasHandoffRunStatus = "awaiting_review"
+	OpsCanvasHandoffRunStatusBlockedCycle      OpsCanvasHandoffRunStatus = "blocked_cycle"
+	OpsCanvasHandoffRunStatusBlockedMaxHops    OpsCanvasHandoffRunStatus = "blocked_max_hops"
+	OpsCanvasHandoffRunStatusCancelled         OpsCanvasHandoffRunStatus = "cancelled"
+	OpsCanvasHandoffRunStatusDispatched        OpsCanvasHandoffRunStatus = "dispatched"
+	OpsCanvasHandoffRunStatusFailed            OpsCanvasHandoffRunStatus = "failed"
+	OpsCanvasHandoffRunStatusNeedsYouEscalated OpsCanvasHandoffRunStatus = "needs_you_escalated"
+	OpsCanvasHandoffRunStatusQueued            OpsCanvasHandoffRunStatus = "queued"
 )
 
 // Valid indicates whether the value is a known member of the OpsCanvasHandoffRunStatus enum.
 func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	switch e {
 	case OpsCanvasHandoffRunStatusAwaitingApproval:
+		return true
+	case OpsCanvasHandoffRunStatusAwaitingReview:
 		return true
 	case OpsCanvasHandoffRunStatusBlockedCycle:
 		return true
@@ -11775,6 +11779,8 @@ func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	case OpsCanvasHandoffRunStatusDispatched:
 		return true
 	case OpsCanvasHandoffRunStatusFailed:
+		return true
+	case OpsCanvasHandoffRunStatusNeedsYouEscalated:
 		return true
 	case OpsCanvasHandoffRunStatusQueued:
 		return true
@@ -11981,6 +11987,45 @@ func (e OpsCanvasViewMode) Valid() bool {
 	case OpsCanvasViewModeLanes:
 		return true
 	case OpsCanvasViewModeTopology:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowDiffRiskLevel.
+const (
+	OpsCanvasWorkflowDiffRiskLevelElevated OpsCanvasWorkflowDiffRiskLevel = "elevated"
+	OpsCanvasWorkflowDiffRiskLevelLow      OpsCanvasWorkflowDiffRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowDiffRiskLevel enum.
+func (e OpsCanvasWorkflowDiffRiskLevel) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowDiffRiskLevelElevated:
+		return true
+	case OpsCanvasWorkflowDiffRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowHandInKind.
+const (
+	OpsCanvasWorkflowHandInKindDocument OpsCanvasWorkflowHandInKind = "document"
+	OpsCanvasWorkflowHandInKindNote     OpsCanvasWorkflowHandInKind = "note"
+	OpsCanvasWorkflowHandInKindOutcome  OpsCanvasWorkflowHandInKind = "outcome"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowHandInKind enum.
+func (e OpsCanvasWorkflowHandInKind) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowHandInKindDocument:
+		return true
+	case OpsCanvasWorkflowHandInKindNote:
+		return true
+	case OpsCanvasWorkflowHandInKindOutcome:
 		return true
 	default:
 		return false
@@ -22402,11 +22447,13 @@ type CreateOpsCanvasHandoffWireRequest struct {
 	MaxHops               *int                   `json:"maxHops,omitempty"`
 	OperationId           *string                `json:"operationId,omitempty"`
 	RequireOwnerApproval  *bool                  `json:"requireOwnerApproval,omitempty"`
+	SendBackLimit         *int                   `json:"sendBackLimit,omitempty"`
 	Source                OpsCanvasHandoffSource `json:"source"`
 	Target                OpsCanvasHandoffTarget `json:"target"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
+	YouReview *bool                   `json:"youReview,omitempty"`
 }
 
 // CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
@@ -32794,12 +32841,18 @@ type OpsCanvasGroupGeometry struct {
 
 // OpsCanvasHandoffRunReceipt defines model for OpsCanvasHandoffRunReceipt.
 type OpsCanvasHandoffRunReceipt struct {
-	ApprovalRequestId *string `json:"approvalRequestId,omitempty"`
-	ChainId           *string `json:"chainId,omitempty"`
-	HopCount          int     `json:"hopCount"`
-	Message           *string `json:"message,omitempty"`
-	OperationId       string  `json:"operationId"`
-	ReasonCode        *string `json:"reasonCode,omitempty"`
+	ApprovalRequestId     *string                           `json:"approvalRequestId,omitempty"`
+	ChainId               *string                           `json:"chainId,omitempty"`
+	CircuitBreakerTripped *bool                             `json:"circuitBreakerTripped,omitempty"`
+	HopCount              int                               `json:"hopCount"`
+	LastSendBackFeedback  *string                           `json:"lastSendBackFeedback,omitempty"`
+	LastSendBackReason    *string                           `json:"lastSendBackReason,omitempty"`
+	Message               *string                           `json:"message,omitempty"`
+	OperationId           string                            `json:"operationId"`
+	ReasonCode            *string                           `json:"reasonCode,omitempty"`
+	SendBackCount         *int                              `json:"sendBackCount,omitempty"`
+	SendBackHistory       *[]OpsCanvasHandoffSendBackRecord `json:"sendBackHistory,omitempty"`
+	SendBackLimit         *int                              `json:"sendBackLimit,omitempty"`
 
 	// Status Execution lifecycle status of one handoff wire dispatch attempt.
 	Status    OpsCanvasHandoffRunStatus `json:"status"`
@@ -32808,6 +32861,15 @@ type OpsCanvasHandoffRunReceipt struct {
 
 // OpsCanvasHandoffRunStatus Execution lifecycle status of one handoff wire dispatch attempt.
 type OpsCanvasHandoffRunStatus string
+
+// OpsCanvasHandoffSendBackRecord defines model for OpsCanvasHandoffSendBackRecord.
+type OpsCanvasHandoffSendBackRecord struct {
+	Attempt             int       `json:"attempt"`
+	Feedback            string    `json:"feedback"`
+	Reason              *string   `json:"reason,omitempty"`
+	SendBackOperationId *string   `json:"sendBackOperationId,omitempty"`
+	SentAt              time.Time `json:"sentAt"`
+}
 
 // OpsCanvasHandoffSource defines model for OpsCanvasHandoffSource.
 type OpsCanvasHandoffSource struct {
@@ -32838,19 +32900,25 @@ type OpsCanvasHandoffTrigger string
 type OpsCanvasHandoffWire struct {
 	CreatedAt             time.Time                          `json:"createdAt"`
 	Enabled               bool                               `json:"enabled"`
+	HandIn                *string                            `json:"handIn,omitempty"`
 	HandoffPromptTemplate string                             `json:"handoffPromptTemplate"`
 	LastRunReceipt        OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt"`
 	MaxHops               int                                `json:"maxHops"`
 	OperationId           *string                            `json:"operationId,omitempty"`
 	PendingRuns           []OpsCanvasHandoffRunReceipt       `json:"pendingRuns"`
 	RequireOwnerApproval  bool                               `json:"requireOwnerApproval"`
+	SendBackLimit         *int                               `json:"sendBackLimit,omitempty"`
 	Source                OpsCanvasHandoffSource             `json:"source"`
+	SourceStepId          *string                            `json:"sourceStepId,omitempty"`
 	Target                OpsCanvasHandoffTarget             `json:"target"`
+	TargetStepId          *string                            `json:"targetStepId,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
-	UpdatedAt time.Time               `json:"updatedAt"`
-	WireId    string                  `json:"wireId"`
+	Trigger            OpsCanvasHandoffTrigger `json:"trigger"`
+	UpdatedAt          time.Time               `json:"updatedAt"`
+	WireId             string                  `json:"wireId"`
+	WorkflowTemplateId *string                 `json:"workflowTemplateId,omitempty"`
+	YouReview          *bool                   `json:"youReview,omitempty"`
 }
 
 // OpsCanvasHandoffWireDecisionRequest defines model for OpsCanvasHandoffWireDecisionRequest.
@@ -32875,6 +32943,28 @@ type OpsCanvasHandoffWireListResponse struct {
 type OpsCanvasHandoffWireMutationResponse struct {
 	IdempotentReplay bool                 `json:"idempotentReplay"`
 	Wire             OpsCanvasHandoffWire `json:"wire"`
+}
+
+// OpsCanvasHandoffWireSendBackRequest defines model for OpsCanvasHandoffWireSendBackRequest.
+type OpsCanvasHandoffWireSendBackRequest struct {
+	// Feedback Structured revision feedback sent back to the upstream step/agent.
+	Feedback    string `json:"feedback"`
+	OperationId string `json:"operationId"`
+
+	// Reason Optional short category or reason for sending back.
+	Reason              *string `json:"reason,omitempty"`
+	SendBackOperationId *string `json:"sendBackOperationId,omitempty"`
+}
+
+// OpsCanvasHandoffWireSendBackResponse defines model for OpsCanvasHandoffWireSendBackResponse.
+type OpsCanvasHandoffWireSendBackResponse struct {
+	CircuitBreakerTripped bool                       `json:"circuitBreakerTripped"`
+	IdempotentReplay      bool                       `json:"idempotentReplay"`
+	Receipt               OpsCanvasHandoffRunReceipt `json:"receipt"`
+	RemainingSendBacks    int                        `json:"remainingSendBacks"`
+	SendBackCount         int                        `json:"sendBackCount"`
+	SendBackLimit         int                        `json:"sendBackLimit"`
+	Wire                  OpsCanvasHandoffWire       `json:"wire"`
 }
 
 // OpsCanvasHandoffWireUpdateResponse defines model for OpsCanvasHandoffWireUpdateResponse.
@@ -33182,6 +33272,166 @@ type OpsCanvasViewport struct {
 	X    float64 `json:"x"`
 	Y    float64 `json:"y"`
 	Zoom float64 `json:"zoom"`
+}
+
+// OpsCanvasWorkflowDiffChange defines model for OpsCanvasWorkflowDiffChange.
+type OpsCanvasWorkflowDiffChange struct {
+	AfterValue  *string `json:"afterValue,omitempty"`
+	BeforeValue *string `json:"beforeValue,omitempty"`
+	Field       *string `json:"field,omitempty"`
+	HandoffKey  *string `json:"handoffKey,omitempty"`
+	Kind        string  `json:"kind"`
+	Message     string  `json:"message"`
+
+	// RiskImpact Risk tier computed when comparing two declarative workflow templates.
+	RiskImpact OpsCanvasWorkflowDiffRiskLevel `json:"riskImpact"`
+	StepId     *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffReason defines model for OpsCanvasWorkflowDiffReason.
+type OpsCanvasWorkflowDiffReason struct {
+	Code       string  `json:"code"`
+	Field      *string `json:"field,omitempty"`
+	HandoffKey *string `json:"handoffKey,omitempty"`
+	Message    string  `json:"message"`
+
+	// Severity Risk tier computed when comparing two declarative workflow templates.
+	Severity OpsCanvasWorkflowDiffRiskLevel `json:"severity"`
+	StepId   *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffRequest defines model for OpsCanvasWorkflowDiffRequest.
+type OpsCanvasWorkflowDiffRequest struct {
+	NextYaml string `json:"nextYaml"`
+
+	// PreviousYaml Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow.
+	PreviousYaml *string `json:"previousYaml,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffResponse defines model for OpsCanvasWorkflowDiffResponse.
+type OpsCanvasWorkflowDiffResponse struct {
+	Changes        []OpsCanvasWorkflowDiffChange `json:"changes"`
+	NextSha256     string                        `json:"nextSha256"`
+	PreviousSha256 string                        `json:"previousSha256"`
+	Reasons        []OpsCanvasWorkflowDiffReason `json:"reasons"`
+
+	// RiskLevel Risk tier computed when comparing two declarative workflow templates.
+	RiskLevel OpsCanvasWorkflowDiffRiskLevel `json:"riskLevel"`
+	Summary   OpsCanvasWorkflowDiffSummary   `json:"summary"`
+}
+
+// OpsCanvasWorkflowDiffRiskLevel Risk tier computed when comparing two declarative workflow templates.
+type OpsCanvasWorkflowDiffRiskLevel string
+
+// OpsCanvasWorkflowDiffSummary defines model for OpsCanvasWorkflowDiffSummary.
+type OpsCanvasWorkflowDiffSummary struct {
+	ElevatedReasonCount int `json:"elevatedReasonCount"`
+	HandoffsAdded       int `json:"handoffsAdded"`
+	HandoffsModified    int `json:"handoffsModified"`
+	HandoffsRemoved     int `json:"handoffsRemoved"`
+	StepsAdded          int `json:"stepsAdded"`
+	StepsModified       int `json:"stepsModified"`
+	StepsRemoved        int `json:"stepsRemoved"`
+}
+
+// OpsCanvasWorkflowExportResponse defines model for OpsCanvasWorkflowExportResponse.
+type OpsCanvasWorkflowExportResponse struct {
+	Filename  string                    `json:"filename"`
+	Sha256    string                    `json:"sha256"`
+	SizeBytes int                       `json:"sizeBytes"`
+	Template  OpsCanvasWorkflowTemplate `json:"template"`
+	Yaml      string                    `json:"yaml"`
+}
+
+// OpsCanvasWorkflowHandInKind Everyday collaboration deliverable kind produced by a workflow step.
+type OpsCanvasWorkflowHandInKind string
+
+// OpsCanvasWorkflowHandoff defines model for OpsCanvasWorkflowHandoff.
+type OpsCanvasWorkflowHandoff struct {
+	From          string  `json:"from"`
+	MaxHops       int     `json:"maxHops"`
+	Prompt        *string `json:"prompt,omitempty"`
+	SendBackLimit *int    `json:"sendBackLimit,omitempty"`
+	To            string  `json:"to"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger     OpsCanvasHandoffTrigger `json:"trigger"`
+	WhenOutcome *string                 `json:"whenOutcome,omitempty"`
+	YouReview   *bool                   `json:"youReview,omitempty"`
+}
+
+// OpsCanvasWorkflowImportRequest defines model for OpsCanvasWorkflowImportRequest.
+type OpsCanvasWorkflowImportRequest struct {
+	DryRun          *bool   `json:"dryRun,omitempty"`
+	OperationId     *string `json:"operationId,omitempty"`
+	ReplaceExisting *bool   `json:"replaceExisting,omitempty"`
+
+	// StepBindings Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints.
+	StepBindings *map[string]OpsCanvasHandoffSource `json:"stepBindings,omitempty"`
+	Yaml         string                             `json:"yaml"`
+}
+
+// OpsCanvasWorkflowImportResponse defines model for OpsCanvasWorkflowImportResponse.
+type OpsCanvasWorkflowImportResponse struct {
+	CreatedWireCount int                       `json:"createdWireCount"`
+	DryRun           bool                      `json:"dryRun"`
+	IdempotentReplay bool                      `json:"idempotentReplay"`
+	NormalizedYaml   string                    `json:"normalizedYaml"`
+	RemovedWireCount int                       `json:"removedWireCount"`
+	Sha256           string                    `json:"sha256"`
+	Template         OpsCanvasWorkflowTemplate `json:"template"`
+	UpdatedWireCount int                       `json:"updatedWireCount"`
+	Wires            []OpsCanvasHandoffWire    `json:"wires"`
+}
+
+// OpsCanvasWorkflowStep defines model for OpsCanvasWorkflowStep.
+type OpsCanvasWorkflowStep struct {
+	AgentRole    *string `json:"agentRole,omitempty"`
+	AssigneeHint *string `json:"assigneeHint,omitempty"`
+	Description  *string `json:"description,omitempty"`
+
+	// HandIn Everyday collaboration deliverable kind produced by a workflow step.
+	HandIn        OpsCanvasWorkflowHandInKind `json:"handIn"`
+	Id            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	Outcomes      *[]string                   `json:"outcomes,omitempty"`
+	Permissions   *[]string                   `json:"permissions,omitempty"`
+	Prompt        string                      `json:"prompt"`
+	SendBackLimit int                         `json:"sendBackLimit"`
+	Tools         *[]string                   `json:"tools,omitempty"`
+	YouReview     bool                        `json:"youReview"`
+}
+
+// OpsCanvasWorkflowTemplate defines model for OpsCanvasWorkflowTemplate.
+type OpsCanvasWorkflowTemplate struct {
+	Description   *string                    `json:"description,omitempty"`
+	Handoffs      []OpsCanvasWorkflowHandoff `json:"handoffs"`
+	Id            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	SchemaVersion string                     `json:"schemaVersion"`
+	Steps         []OpsCanvasWorkflowStep    `json:"steps"`
+}
+
+// OpsCanvasWorkflowValidateRequest defines model for OpsCanvasWorkflowValidateRequest.
+type OpsCanvasWorkflowValidateRequest struct {
+	Yaml string `json:"yaml"`
+}
+
+// OpsCanvasWorkflowValidateResponse defines model for OpsCanvasWorkflowValidateResponse.
+type OpsCanvasWorkflowValidateResponse struct {
+	Errors         []OpsCanvasWorkflowValidationIssue `json:"errors"`
+	NormalizedYaml *string                            `json:"normalizedYaml,omitempty"`
+	Sha256         *string                            `json:"sha256,omitempty"`
+	SizeBytes      int                                `json:"sizeBytes"`
+	Template       *OpsCanvasWorkflowTemplate         `json:"template,omitempty"`
+	Valid          bool                               `json:"valid"`
+}
+
+// OpsCanvasWorkflowValidationIssue defines model for OpsCanvasWorkflowValidationIssue.
+type OpsCanvasWorkflowValidationIssue struct {
+	Code    string `json:"code"`
+	Field   string `json:"field"`
+	Message string `json:"message"`
 }
 
 // OpsCanvasZoneMemberKind Entity kind eligible for dynamic membership in a Project Context Zone.
@@ -39227,11 +39477,13 @@ type UpdateOpsCanvasHandoffWireRequest struct {
 	HandoffPromptTemplate *string                 `json:"handoffPromptTemplate,omitempty"`
 	MaxHops               *int                    `json:"maxHops,omitempty"`
 	RequireOwnerApproval  *bool                   `json:"requireOwnerApproval,omitempty"`
+	SendBackLimit         *int                    `json:"sendBackLimit,omitempty"`
 	Source                *OpsCanvasHandoffSource `json:"source,omitempty"`
 	Target                *OpsCanvasHandoffTarget `json:"target,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	Trigger   *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	YouReview *bool                    `json:"youReview,omitempty"`
 }
 
 // UpdateOpsCanvasProjectZoneRequest defines model for UpdateOpsCanvasProjectZoneRequest.
@@ -42622,6 +42874,18 @@ type CreateOpsCanvasHandoffWireParams struct {
 	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
 }
 
+// SendBackOpsCanvasHandoffWireParams defines parameters for SendBackOpsCanvasHandoffWire.
+type SendBackOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body sendBackOperationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// ImportOpsCanvasWorkflowParams defines parameters for ImportOpsCanvasWorkflow.
+type ImportOpsCanvasWorkflowParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // ListOpsCanvasZonesParams defines parameters for ListOpsCanvasZones.
 type ListOpsCanvasZonesParams struct {
 	IncludeArchived *bool `form:"includeArchived,omitempty" json:"includeArchived,omitempty"`
@@ -43858,11 +44122,23 @@ type ApproveOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRe
 // RejectOpsCanvasHandoffWireJSONRequestBody defines body for RejectOpsCanvasHandoffWire for application/json ContentType.
 type RejectOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRequest
 
+// SendBackOpsCanvasHandoffWireJSONRequestBody defines body for SendBackOpsCanvasHandoffWire for application/json ContentType.
+type SendBackOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireSendBackRequest
+
 // PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
 type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
 
 // CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
 type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
+// DiffOpsCanvasWorkflowJSONRequestBody defines body for DiffOpsCanvasWorkflow for application/json ContentType.
+type DiffOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowDiffRequest
+
+// ImportOpsCanvasWorkflowJSONRequestBody defines body for ImportOpsCanvasWorkflow for application/json ContentType.
+type ImportOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowImportRequest
+
+// ValidateOpsCanvasWorkflowJSONRequestBody defines body for ValidateOpsCanvasWorkflow for application/json ContentType.
+type ValidateOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowValidateRequest
 
 // CreateOpsCanvasZoneJSONRequestBody defines body for CreateOpsCanvasZone for application/json ContentType.
 type CreateOpsCanvasZoneJSONRequestBody = CreateOpsCanvasProjectZoneRequest
