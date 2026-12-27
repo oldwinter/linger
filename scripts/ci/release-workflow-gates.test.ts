@@ -2733,6 +2733,344 @@ describe("Release workflow & packaging static gates", () => {
       expect(budgetRes.stdout).toContain(
         "::warning::Pruned 4/8 staging artifact(s) from run 850 (0 failed, 4 skipped).",
       );
+
+      // 3. R5 P2-1: Bidirectional clock-source switch regression tests (never mix epoch and SECONDS!).
+      const packPruneRun =
+        (releaseYml.jobs?.["publish-android-infer-pack"]?.steps ?? []).find(
+          (step) =>
+            step.name === "Prune published android-infer-pack staging artifact",
+        )?.run ?? "";
+      expect(packPruneRun).toBeTruthy();
+
+      const inferPackFixture = {
+        artifacts: [
+          {
+            id: 861,
+            name: "android-infer-pack-base-arm64-0.15.0",
+            expired: false,
+          },
+        ],
+      };
+      writeFileSync(
+        path.join(fixturesDir, "860.json"),
+        `${JSON.stringify(inferPackFixture)}\n`,
+        "utf8",
+      );
+
+      // 3a. `date` succeeds on first call (start_epoch=1798370000), then FAILS on all subsequent calls:
+      //     Falls back to same-source (SECONDS - start_seconds), so 2s budget STILL triggers before 16 items finish
+      //     (instead of computing negative SECONDS - epoch and never tripping).
+      const firstOkBinDir = path.join(simRoot, "date-first-ok-bin");
+      mkdirSync(firstOkBinDir, { recursive: true });
+      const firstOkCountFile = path.join(simRoot, "date-first-ok-count.txt");
+      const firstOkDatePath = path.join(firstOkBinDir, "date");
+      writeFileSync(
+        firstOkDatePath,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'count_file="$FAKE_DATE_COUNT_FILE"',
+          "count=0",
+          'if [ -f "$count_file" ]; then',
+          '  read -r count <"$count_file" || count=0',
+          "fi",
+          "count=$((count + 1))",
+          'printf "%s\\n" "$count" >"$count_file"',
+          'if [ "$count" -eq 1 ]; then',
+          '  printf "1798370000\\n"',
+          "  exit 0",
+          "fi",
+          "exit 1",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(firstOkDatePath, 0o755);
+
+      const firstOkActiveDir = path.join(simRoot, "active-first-ok");
+      mkdirSync(firstOkActiveDir, { recursive: true });
+      const firstOkLog = path.join(simRoot, "first-ok.log");
+      writeFileSync(firstOkLog, "", "utf8");
+      const firstOkRes = spawnSync(bashBin, ["-c", releasePruneRun], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${firstOkBinDir}:${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          EVENT_NAME: "workflow_dispatch",
+          RELEASE_TAG: "v0.15.0",
+          RELEASE_VERSION: "0.15.0",
+          RELEASE_PUBLISH: "false",
+          RELEASE_DRY_RUN: "true",
+          RUN_ID: "800",
+          PRUNE_MAX_PARALLEL: "2",
+          PRUNE_BUDGET_SECONDS: "2",
+          FAKE_DATE_COUNT_FILE: firstOkCountFile,
+          FAKE_GH_LOG: firstOkLog,
+          FAKE_GH_ACTIVE_DIR: firstOkActiveDir,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          FAKE_GH_DELETE_DELAY: "0.75",
+        },
+      });
+      expect(firstOkRes.status, firstOkRes.stderr).toBe(0);
+      const firstOkDeletes = readFileSync(firstOkLog, "utf8")
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("DELETE:"));
+      expect(firstOkDeletes.length).toBeGreaterThanOrEqual(2);
+      expect(firstOkDeletes.length).toBeLessThan(16);
+      expect(firstOkRes.stdout).toContain(
+        "::warning::Staging artifact cleanup reached 2s time budget during run 800; skipped ",
+      );
+
+      // 3b. `date` FAILS on first call (use_epoch=0), then SUCCEEDS returning 1798370000 on all subsequent calls:
+      //     Stays on same-source (SECONDS - start_seconds), so 210s budget is NOT instantaneously exhausted
+      //     and ALL 8/8 (release) and 1/1 (publish-android-infer-pack) artifacts are pruned cleanly!
+      const firstFailBinDir = path.join(simRoot, "date-first-fail-bin");
+      mkdirSync(firstFailBinDir, { recursive: true });
+      const firstFailDatePath = path.join(firstFailBinDir, "date");
+      writeFileSync(
+        firstFailDatePath,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'count_file="$FAKE_DATE_COUNT_FILE"',
+          "count=0",
+          'if [ -f "$count_file" ]; then',
+          '  read -r count <"$count_file" || count=0',
+          "fi",
+          "count=$((count + 1))",
+          'printf "%s\\n" "$count" >"$count_file"',
+          'if [ "$count" -eq 1 ]; then',
+          "  exit 1",
+          "fi",
+          'printf "1798370000\\n"',
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(firstFailDatePath, 0o755);
+
+      const firstFailCountRelease = path.join(
+        simRoot,
+        "date-first-fail-release.txt",
+      );
+      const firstFailActiveDir = path.join(simRoot, "active-first-fail");
+      mkdirSync(firstFailActiveDir, { recursive: true });
+      const firstFailLog = path.join(simRoot, "first-fail-release.log");
+      writeFileSync(firstFailLog, "", "utf8");
+      const firstFailReleaseRes = spawnSync(bashBin, ["-c", releasePruneRun], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${firstFailBinDir}:${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          EVENT_NAME: "workflow_dispatch",
+          RELEASE_TAG: "v0.15.0",
+          RELEASE_VERSION: "0.15.0",
+          RELEASE_PUBLISH: "false",
+          RELEASE_DRY_RUN: "true",
+          RUN_ID: "850",
+          PRUNE_MAX_PARALLEL: "4",
+          PRUNE_BUDGET_SECONDS: "210",
+          FAKE_DATE_COUNT_FILE: firstFailCountRelease,
+          FAKE_GH_LOG: firstFailLog,
+          FAKE_GH_ACTIVE_DIR: firstFailActiveDir,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          FAKE_GH_DELETE_DELAY: "0",
+        },
+      });
+      expect(firstFailReleaseRes.status, firstFailReleaseRes.stderr).toBe(0);
+      expect(
+        readFileSync(firstFailLog, "utf8")
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("DELETE:")).length,
+      ).toBe(8);
+      expect(firstFailReleaseRes.stdout).toContain(
+        "Pruned 8/8 staging artifact(s) from run 850.",
+      );
+      expect(firstFailReleaseRes.stdout).not.toContain("time budget");
+
+      const firstFailCountPack = path.join(simRoot, "date-first-fail-pack.txt");
+      const firstFailPackLog = path.join(simRoot, "first-fail-pack.log");
+      writeFileSync(firstFailPackLog, "", "utf8");
+      const firstFailPackRes = spawnSync(bashBin, ["-c", packPruneRun], {
+        cwd: simRoot,
+        encoding: "utf8",
+        env: {
+          PATH: `${firstFailBinDir}:${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          GITHUB_REPOSITORY: "oldwinter/linger",
+          GH_TOKEN: "dummy",
+          RELEASE_VERSION: "0.15.0",
+          RUN_ID: "860",
+          PRUNE_BUDGET_SECONDS: "210",
+          FAKE_DATE_COUNT_FILE: firstFailCountPack,
+          FAKE_GH_LOG: firstFailPackLog,
+          FAKE_GH_ACTIVE_DIR: firstFailActiveDir,
+          FAKE_GH_FIXTURES_DIR: fixturesDir,
+          FAKE_GH_DELETE_DELAY: "0",
+        },
+      });
+      expect(firstFailPackRes.status, firstFailPackRes.stderr).toBe(0);
+      expect(
+        readFileSync(firstFailPackLog, "utf8")
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("DELETE:")).length,
+      ).toBe(1);
+      expect(firstFailPackRes.stdout).toContain(
+        "Pruned 1/1 android-infer-pack staging artifact(s) from run 860.",
+      );
+      expect(firstFailPackRes.stdout).not.toContain("time budget");
+    },
+  );
+
+  it(
+    "keeps release tail cleanup non-fatal for read-only non-sensitive RUNNER_TEMP while failing closed on undeletable update.pem",
+    { timeout: 15_000 },
+    () => {
+      const releaseYml = readWorkflow(".github/workflows/release.yml");
+      const releaseSteps = releaseYml.jobs?.release?.steps ?? [];
+      const releasePruneRun =
+        releaseSteps.find(
+          (step) => step.name === "Prune published staging artifacts",
+        )?.run ?? "";
+      const releaseCleanupRun =
+        releaseSteps.find(
+          (step) => step.name === "Clean up release staging artifacts",
+        )?.run ?? "";
+      expect(releasePruneRun).toBeTruthy();
+      expect(releaseCleanupRun).toBeTruthy();
+
+      const bashBin = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+      const simRoot = makeTempDir("linger-release-tail-0555-");
+      const fakeBinDir = path.join(simRoot, "bin");
+      const fixturesDir = path.join(simRoot, "fixtures");
+      mkdirSync(fakeBinDir, { recursive: true });
+      mkdirSync(fixturesDir, { recursive: true });
+
+      const fakeTimeoutPath = path.join(fakeBinDir, "timeout");
+      writeFileSync(fakeTimeoutPath, '#!/bin/sh\nshift\nexec "$@"\n', "utf8");
+      chmodSync(fakeTimeoutPath, 0o755);
+
+      writeFileSync(
+        path.join(fixturesDir, "900.json"),
+        `${JSON.stringify({
+          artifacts: [
+            { id: 901, name: "LingerX-0.15.0-macos-arm64.dmg", expired: false },
+            {
+              id: 902,
+              name: "android-infer-pack-base-arm64-0.15.0",
+              expired: false,
+            },
+          ],
+        })}\n`,
+        "utf8",
+      );
+
+      const fakeGhPath = path.join(fakeBinDir, "gh");
+      writeFileSync(
+        fakeGhPath,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'endpoint=""',
+          'for arg in "$@"; do endpoint="$arg"; done',
+          'case "$endpoint" in',
+          '  */actions/runs/900/artifacts*) cat "$FAKE_GH_FIXTURES_DIR/900.json" ;;',
+          "  */actions/runs/900) printf '{\"workflow_id\":999}\\n' ;;",
+          '  */actions/workflows/999/runs) printf \'{"workflow_runs":[{"id":900,"event":"push"}]}\\n\' ;;',
+          "  *) exit 0 ;;",
+          "esac",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(fakeGhPath, 0o755);
+
+      // 1. RUNNER_TEMP=0555 with non-sensitive release-notes & release-summary and NO update.pem:
+      //    Both `Prune published staging artifacts` AND `Clean up release staging artifacts` emit ::warning:: and exit 0,
+      //    so `release` stays green and downstream `publish-android-infer-pack` is NOT blocked!
+      const okWorkDir = path.join(simRoot, "work-no-key");
+      const roTempNoKey = path.join(simRoot, "ro-temp-no-key");
+      mkdirSync(path.join(okWorkDir, "release"), { recursive: true });
+      mkdirSync(path.join(roTempNoKey, "release-notes"), { recursive: true });
+      mkdirSync(path.join(roTempNoKey, "release-summary"), { recursive: true });
+      writeFileSync(path.join(okWorkDir, "release", "asset.dmg"), "dmg");
+      writeFileSync(
+        path.join(roTempNoKey, "release-notes", "RELEASE_NOTES.md"),
+        "notes",
+      );
+      writeFileSync(
+        path.join(roTempNoKey, "release-summary", "manifest.json"),
+        "{}",
+      );
+
+      try {
+        chmodSync(roTempNoKey, 0o555);
+        const pruneTailRes = spawnSync(bashBin, ["-c", releasePruneRun], {
+          cwd: okWorkDir,
+          encoding: "utf8",
+          env: {
+            PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            GITHUB_REPOSITORY: "oldwinter/linger",
+            GH_TOKEN: "dummy",
+            EVENT_NAME: "push",
+            RELEASE_TAG: "v0.15.0",
+            RELEASE_VERSION: "0.15.0",
+            RELEASE_PUBLISH: "true",
+            RELEASE_DRY_RUN: "false",
+            RUN_ID: "900",
+            RUNNER_TEMP: roTempNoKey,
+            TMPDIR: roTempNoKey,
+            FAKE_GH_FIXTURES_DIR: fixturesDir,
+          },
+        });
+        expect(pruneTailRes.status, pruneTailRes.stderr).toBe(0);
+        expect(pruneTailRes.stdout).toContain(
+          "::warning::Failed to create temporary result directory for run 900",
+        );
+
+        const cleanupTailRes = spawnSync(bashBin, ["-c", releaseCleanupRun], {
+          cwd: okWorkDir,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            RUNNER_TEMP: roTempNoKey,
+          },
+        });
+        expect(cleanupTailRes.status, cleanupTailRes.stderr).toBe(0);
+        expect(cleanupTailRes.stdout).toContain(
+          "::warning::Failed to remove non-sensitive release temp artifacts",
+        );
+        expect(existsSync(path.join(okWorkDir, "release"))).toBe(false);
+      } finally {
+        chmodSync(roTempNoKey, 0o755);
+      }
+
+      // 2. RUNNER_TEMP=0555 WITH undeletable sensitive `update.pem`:
+      //    `Clean up release staging artifacts` MUST fail closed (exit 1 + ::error::).
+      const keyWorkDir = path.join(simRoot, "work-with-key");
+      const roTempWithKey = path.join(simRoot, "ro-temp-with-key");
+      mkdirSync(path.join(keyWorkDir, "release"), { recursive: true });
+      mkdirSync(path.join(roTempWithKey, "release-notes"), { recursive: true });
+      writeFileSync(path.join(roTempWithKey, "update.pem"), "SECRET-KEY");
+
+      try {
+        chmodSync(roTempWithKey, 0o555);
+        const failClosedRes = spawnSync(bashBin, ["-c", releaseCleanupRun], {
+          cwd: keyWorkDir,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            RUNNER_TEMP: roTempWithKey,
+          },
+        });
+        expect(failClosedRes.status).toBe(1);
+        expect(failClosedRes.stdout).toContain(
+          "::error::Failed to remove sensitive signing key ",
+        );
+        expect(existsSync(path.join(roTempWithKey, "update.pem"))).toBe(true);
+      } finally {
+        chmodSync(roTempWithKey, 0o755);
+      }
     },
   );
 });

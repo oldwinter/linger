@@ -802,24 +802,31 @@ jobs:
             max_parallel=4
           fi
 
-          now_epoch_seconds() {
-            local now=""
-            if now="$(date +%s 2>/dev/null)" && [[ "$now" =~ ^[0-9]+$ ]]; then
-              printf '%s\n' "$now"
+          start_seconds="$SECONDS"
+          start_epoch=""
+          use_epoch=0
+          if start_epoch="$(date +%s 2>/dev/null)" && [[ "$start_epoch" =~ ^[0-9]+$ ]]; then
+            use_epoch=1
+          else
+            start_epoch=""
+          fi
+
+          elapsed_seconds() {
+            local now_epoch=""
+            if [ "$use_epoch" -eq 1 ] && now_epoch="$(date +%s 2>/dev/null)" && [[ "$now_epoch" =~ ^[0-9]+$ ]] && [ "$now_epoch" -ge "$start_epoch" ]; then
+              printf '%s\n' "$((now_epoch - start_epoch))"
             else
-              printf '%s\n' "$SECONDS"
+              local elapsed=$((SECONDS - start_seconds))
+              if [ "$elapsed" -lt 0 ]; then
+                elapsed=0
+              fi
+              printf '%s\n' "$elapsed"
             fi
           }
 
-          start_epoch="$(now_epoch_seconds)"
-
           remaining_budget_seconds() {
-            local now
-            now="$(now_epoch_seconds)"
-            local elapsed=$((now - start_epoch))
-            if [ "$elapsed" -lt 0 ]; then
-              elapsed=0
-            fi
+            local elapsed
+            elapsed="$(elapsed_seconds)"
             local rem=$((budget_seconds - elapsed))
             if [ "$rem" -lt 0 ]; then
               rem=0
@@ -1134,9 +1141,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf release
+          if ! rm -rf release; then
+            echo "::warning::Failed to remove local release staging directory."
+          fi
           if [ -n "${RUNNER_TEMP:-}" ]; then
-            rm -rf "$RUNNER_TEMP/release-notes" "$RUNNER_TEMP/release-summary" "$RUNNER_TEMP/update.pem"
+            if ! rm -rf "$RUNNER_TEMP/release-notes" "$RUNNER_TEMP/release-summary"; then
+              echo "::warning::Failed to remove non-sensitive release temp artifacts in $RUNNER_TEMP."
+            fi
+            if ! rm -f "$RUNNER_TEMP/update.pem" || [ -e "$RUNNER_TEMP/update.pem" ] || [ -L "$RUNNER_TEMP/update.pem" ]; then
+              echo "::error::Failed to remove sensitive signing key $RUNNER_TEMP/update.pem."
+              exit 1
+            fi
           fi
 
   publish-android-infer-pack:
@@ -1231,24 +1246,31 @@ jobs:
             max_parallel=4
           fi
 
-          now_epoch_seconds() {
-            local now=""
-            if now="$(date +%s 2>/dev/null)" && [[ "$now" =~ ^[0-9]+$ ]]; then
-              printf '%s\n' "$now"
+          start_seconds="$SECONDS"
+          start_epoch=""
+          use_epoch=0
+          if start_epoch="$(date +%s 2>/dev/null)" && [[ "$start_epoch" =~ ^[0-9]+$ ]]; then
+            use_epoch=1
+          else
+            start_epoch=""
+          fi
+
+          elapsed_seconds() {
+            local now_epoch=""
+            if [ "$use_epoch" -eq 1 ] && now_epoch="$(date +%s 2>/dev/null)" && [[ "$now_epoch" =~ ^[0-9]+$ ]] && [ "$now_epoch" -ge "$start_epoch" ]; then
+              printf '%s\n' "$((now_epoch - start_epoch))"
             else
-              printf '%s\n' "$SECONDS"
+              local elapsed=$((SECONDS - start_seconds))
+              if [ "$elapsed" -lt 0 ]; then
+                elapsed=0
+              fi
+              printf '%s\n' "$elapsed"
             fi
           }
 
-          start_epoch="$(now_epoch_seconds)"
-
           remaining_budget_seconds() {
-            local now
-            now="$(now_epoch_seconds)"
-            local elapsed=$((now - start_epoch))
-            if [ "$elapsed" -lt 0 ]; then
-              elapsed=0
-            fi
+            local elapsed
+            elapsed="$(elapsed_seconds)"
             local rem=$((budget_seconds - elapsed))
             if [ "$rem" -lt 0 ]; then
               rem=0
