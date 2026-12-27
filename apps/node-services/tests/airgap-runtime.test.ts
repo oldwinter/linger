@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { createJsonLogger, serviceCredential } from "@linger/service-kit/node";
 import { AirgapBlockedError } from "@linger/service-kit/airgap";
+import { Agent, type Dispatcher } from "undici";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -22,6 +23,8 @@ import {
 import {
   createAirgapGuardedLookup,
   createSsrfGuardedLookup,
+  wrapDispatcherWithAirgapGuard,
+  type AirgapGuardableDispatcher,
 } from "../src/agent/runner-gateway/local-mcp-relay-network.js";
 import { LocalMcpRelay } from "../src/agent/runner-gateway/local-mcp-relay.js";
 import { startHttpHost } from "../src/http-host.js";
@@ -513,6 +516,150 @@ describe("node-services Air-Gapped Mode runtime", () => {
       await relay.close();
       await httpHost.close();
       await streamSrv.close();
+    }
+  });
+
+  it("wraps dispatchers without .compose (Bun/tear shim) while preserving fail-closed airgap and lifecycle delegation", async () => {
+    class ComposeFreeDispatcher {
+      #closed = false;
+      #destroyed = false;
+      readonly dispatched: {
+        readonly receiver: unknown;
+        readonly closedAtDispatch: boolean;
+        readonly options: Dispatcher.DispatchOptions;
+        readonly handler: Dispatcher.DispatchHandler;
+      }[] = [];
+      closeCalls = 0;
+      destroyReasons: unknown[] = [];
+      nextReturn = true;
+
+      get closed(): boolean {
+        return this.#closed;
+      }
+
+      get destroyed(): boolean {
+        return this.#destroyed;
+      }
+
+      dispatch(
+        options: Dispatcher.DispatchOptions,
+        handler: Dispatcher.DispatchHandler,
+      ): boolean {
+        this.dispatched.push({
+          receiver: this,
+          closedAtDispatch: this.#closed,
+          options,
+          handler,
+        });
+        return this.nextReturn;
+      }
+
+      async close(): Promise<void> {
+        this.closeCalls += 1;
+        this.#closed = true;
+      }
+
+      async destroy(err?: Error | null): Promise<void> {
+        this.destroyReasons.push(err);
+        this.#destroyed = true;
+      }
+    }
+
+    const underlying = new ComposeFreeDispatcher();
+    expect("compose" in underlying).toBe(false);
+
+    const wrapped = wrapDispatcherWithAirgapGuard(underlying);
+    const handler: Dispatcher.DispatchHandler = {};
+    const remoteOpts: Dispatcher.DispatchOptions = {
+      origin: "https://mcp.example.com",
+      path: "/sse",
+      method: "POST",
+    };
+    const loopbackOpts: Dispatcher.DispatchOptions = {
+      origin: "http://127.0.0.1:4319",
+      path: "/mcp",
+      method: "POST",
+    };
+
+    // Airgap OFF: forwards dispatch with exact this binding and boolean return value.
+    underlying.nextReturn = true;
+    expect(wrapped.dispatch(remoteOpts, handler)).toBe(true);
+    underlying.nextReturn = false;
+    expect(wrapped.dispatch(remoteOpts, handler)).toBe(false);
+    expect(underlying.dispatched).toHaveLength(2);
+    expect(underlying.dispatched[0]?.receiver).toBe(underlying);
+    expect(underlying.dispatched[0]?.closedAtDispatch).toBe(false);
+    expect(underlying.dispatched[0]?.options).toBe(remoteOpts);
+    expect(underlying.dispatched[0]?.handler).toBe(handler);
+
+    // Airgap ON: blocks remote targets fail-closed without calling underlying dispatch.
+    setNodeAirgapEnabled(true, "test", false);
+    const blockedBefore = getNodeAirgapSnapshot().blocked_count;
+    expect(() => wrapped.dispatch(remoteOpts, handler)).toThrow(
+      AirgapBlockedError,
+    );
+    expect(underlying.dispatched).toHaveLength(2);
+    expect(getNodeAirgapSnapshot().blocked_count).toBe(blockedBefore + 1);
+
+    // Airgap ON: strict loopback still delegates cleanly.
+    underlying.nextReturn = true;
+    expect(wrapped.dispatch(loopbackOpts, handler)).toBe(true);
+    expect(underlying.dispatched).toHaveLength(3);
+    expect(underlying.dispatched[2]?.receiver).toBe(underlying);
+
+    // Pending sync state also fails closed for remote targets.
+    setNodeAirgapEnabled(false, "test", false);
+    setNodeAirgapSyncState("pending");
+    expect(() => wrapped.dispatch(remoteOpts, handler)).toThrow(
+      AirgapBlockedError,
+    );
+    expect(underlying.dispatched).toHaveLength(3);
+
+    // Lifecycle methods and getters forward cleanly with underlying `this`.
+    expect(wrapped.closed).toBe(false);
+    expect(wrapped.destroyed).toBe(false);
+    await wrapped.close();
+    expect(underlying.closeCalls).toBe(1);
+    expect(wrapped.closed).toBe(true);
+    expect(underlying.closed).toBe(true);
+    const teardownError = new Error("teardown");
+    await wrapped.destroy(teardownError);
+    expect(underlying.destroyReasons).toEqual([teardownError]);
+    expect(wrapped.destroyed).toBe(true);
+    expect(underlying.destroyed).toBe(true);
+
+    // Bare Bun-like stub lacking both .compose and .dispatch wraps cleanly and still fails closed.
+    const bareStub: AirgapGuardableDispatcher = {};
+    const wrappedStub = wrapDispatcherWithAirgapGuard(bareStub);
+    setNodeAirgapEnabled(true, "test", false);
+    expect(() => wrappedStub.dispatch?.(remoteOpts, handler)).toThrow(
+      AirgapBlockedError,
+    );
+    setNodeAirgapEnabled(false, "test", false);
+    expect(() => wrappedStub.dispatch?.(loopbackOpts, handler)).toThrow(
+      TypeError,
+    );
+
+    // Real Undici Agent cannot bypass the airgap guard via Dispatcher.prototype.request or .compose.
+    const realAgent = new Agent({ allowH2: true });
+    const wrappedReal = wrapDispatcherWithAirgapGuard(realAgent);
+    try {
+      setNodeAirgapEnabled(true, "test", false);
+      await expect(
+        wrappedReal.request({
+          origin: "https://mcp.example.com",
+          path: "/sse",
+          method: "GET",
+        }),
+      ).rejects.toThrow(AirgapBlockedError);
+      const furtherComposed = wrappedReal.compose(
+        (dispatch) => (opts, h) => dispatch(opts, h),
+      );
+      expect(() => furtherComposed.dispatch(remoteOpts, handler)).toThrow(
+        AirgapBlockedError,
+      );
+    } finally {
+      await wrappedReal.destroy();
     }
   });
 });

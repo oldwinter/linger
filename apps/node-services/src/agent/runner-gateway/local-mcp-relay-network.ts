@@ -12,7 +12,7 @@ import {
   normalizeHost,
   validatePublicHostSyntax,
 } from "@linger/service-kit/netaddr";
-import type { Agent, Dispatcher } from "undici";
+import type { Dispatcher } from "undici";
 
 import {
   isNodeAirgapBlockingOutbound,
@@ -73,9 +73,23 @@ const resolveDispatcherTargetUrl = (
   }
 };
 
-/** Wraps an Undici Agent so every dispatch checks Air-Gapped Mode fail-closed. */
-export const wrapDispatcherWithAirgapGuard = (agent: Agent): Dispatcher =>
-  agent.compose((dispatch) => (options, handler) => {
+export interface AirgapGuardableDispatcher {
+  readonly dispatch?: Dispatcher["dispatch"];
+  readonly close?: (...args: never[]) => unknown;
+  readonly destroy?: (...args: never[]) => unknown;
+  readonly closed?: boolean;
+  readonly destroyed?: boolean;
+}
+
+/**
+ * Wraps an Undici Dispatcher/Agent so every dispatch checks Air-Gapped Mode
+ * fail-closed without relying on `Dispatcher.prototype.compose` (omitted by
+ * Bun's undici shim).
+ */
+export function wrapDispatcherWithAirgapGuard<
+  T extends AirgapGuardableDispatcher,
+>(agent: T): T {
+  const guardedDispatch: Dispatcher["dispatch"] = (options, handler) => {
     if (isNodeAirgapBlockingOutbound()) {
       const targetUrl = resolveDispatcherTargetUrl(options);
       if (!isAirgapPermittedUrl(targetUrl)) {
@@ -85,8 +99,31 @@ export const wrapDispatcherWithAirgapGuard = (agent: Agent): Dispatcher =>
         );
       }
     }
-    return dispatch(options, handler);
+    const baseDispatch = agent.dispatch;
+    if (typeof baseDispatch !== "function") {
+      throw new TypeError(
+        "Underlying Undici dispatcher does not implement dispatch()",
+      );
+    }
+    return baseDispatch.call(agent, options, handler);
+  };
+
+  return new Proxy(agent, {
+    get(target, prop) {
+      if (prop === "dispatch") {
+        return guardedDispatch;
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      if (
+        (prop === "close" || prop === "destroy") &&
+        typeof value === "function"
+      ) {
+        return value.bind(target);
+      }
+      return value;
+    },
   });
+}
 
 const tryStrictLoopbackLookup = (
   hostname: string,
