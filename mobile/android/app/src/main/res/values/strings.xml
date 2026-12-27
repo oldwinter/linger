@@ -633,4 +633,37 @@
     <string name="shortcut_approvals_long">Open Approvals Inbox</string>
     <string name="shortcut_room_redacted_label">LingerX Room</string>
     <string name="shortcut_room_disabled_message">Unlock LingerX to open this room.</string>
+
+    <!-- Phase 4: Flagship native craft (OLED true-black, secure share target, foldable posture, briefing playback) -->
+    <string name="ux_pref_oled_true_black_label">OLED true black</string>
+    <string name="ux_pref_oled_true_black_subtitle">Use pure #000000 backgrounds and crisp hairline borders in dark mode.</string>
+    <string name="share_target_sheet_title">Share to Room</string>
+    <string name="share_target_sheet_subtitle">Choose a room to prefill this shared content.</string>
+    <string name="share_target_preview_heading">Shared preview</string>
+    <string name="share_target_attachments_count">%1$d attachment(s)</string>
+    <string name="share_target_more_attachments">+%1$d more</string>
+    <string name="share_target_text_truncated_notice">Shared text was truncated to keep the composer responsive.</string>
+    <string name="share_target_unsafe_uris_skipped">Skipped %1$d unsupported or restricted item(s).</string>
+    <string name="share_target_attachment_cap_notice">Attached the first 8 items; skipped %1$d extra item(s).</string>
+    <string name="share_target_rooms_heading">Select writable room</string>
+    <string name="share_target_no_writable_rooms">No writable rooms are available right now.</string>
+    <string name="share_target_never_autosend_note">Shared content is placed into the composer draft for review and is never sent automatically.</string>
+    <string name="share_target_confirm_action">Prefill composer</string>
+    <string name="share_target_sign_in_required">Sign in to a workspace before sharing content to a room.</string>
+    <string name="share_target_all_uris_rejected_toast">Could not accept the shared item because its URI is unsupported.</string>
+    <string name="share_target_room_pinned_badge">Pinned</string>
+    <string name="share_target_draft_overflow_notice">Adding this to %1$s exceeds the draft limit by %2$d characters. Choose how to proceed:</string>
+    <string name="share_target_overflow_truncate_append">Truncate &amp; append</string>
+    <string name="share_target_overflow_replace">Replace draft</string>
+    <string name="share_target_overflow_copy">Copy shared text</string>
+    <string name="docs_editor_split_view_badge">Split view</string>
+    <string name="fold_workspace_select_item_body">Select a file or git diff on the left to inspect it beside your tree.</string>
+    <string name="briefing_notif_channel_name">Audio briefing playback</string>
+    <string name="briefing_notif_channel_desc">Background playback controls while listening to Commute Briefing.</string>
+    <string name="briefing_notif_public_title">LingerX &#183; Audio Briefing</string>
+    <string name="briefing_notif_public_body">Unlock to view details</string>
+    <string name="briefing_notif_action_play">Play</string>
+    <string name="briefing_notif_action_pause">Pause</string>
+    <string name="briefing_notif_action_next">Next</string>
+    <string name="briefing_notif_action_stop">Stop</string>
 </resources>

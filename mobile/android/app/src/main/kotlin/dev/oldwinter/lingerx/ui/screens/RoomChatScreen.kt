@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imeNestedScroll
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -121,6 +123,7 @@ import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
 import dev.oldwinter.lingerx.ui.components.MobileEmptyChatStarters
 import dev.oldwinter.lingerx.ui.components.ModeMenuRow
+import dev.oldwinter.lingerx.ui.components.PredictiveBackContainer
 import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.StatusAction
@@ -211,6 +214,7 @@ internal fun insertMentionIntoDraft(
  * badges and 44dp action targets, Room Options and Attach/Reference bottom sheets, and
  * Desktop minimal floating composer with AnimatedContent voice/send transition.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RoomChatScreen(
     detail: RoomDetailScopeDto,
@@ -605,7 +609,9 @@ fun RoomChatScreen(
                     ) {
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imeNestedScroll(),
                             contentPadding = PaddingValues(horizontal = streamHorizontalPadding, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -973,38 +979,44 @@ fun RoomChatScreen(
     }
 
     val tabletopTop = adaptive.tabletopTopHeight
-    if (adaptive.isTabletop && tabletopTop != null && !adaptive.supportsTwoPane) {
-        TownTabletopLayout(
-            topHalfHeight = tabletopTop,
-            hingeGap = adaptive.tabletopHingeGap,
-            seamColor = colors.canvas,
-            modifier = modifier
-                .fillMaxSize()
-                .background(colors.canvasChat)
-                .imePadding(),
-            topPane = {
-                chatHeaderAndStream(Modifier.fillMaxSize())
-            },
-            bottomPane = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.canvas),
-                    contentAlignment = Alignment.BottomCenter,
-                ) {
-                    composerDeck()
-                }
-            },
-        )
-    } else {
-        Column(
-            modifier = modifier
-                .fillMaxSize()
-                .background(colors.canvasChat)
-                .imePadding(),
-        ) {
-            chatHeaderAndStream(Modifier.weight(1f))
-            composerDeck()
+    PredictiveBackContainer(
+        enabled = showBackButton,
+        onBack = onBack,
+        modifier = modifier,
+    ) {
+        if (adaptive.isTabletop && tabletopTop != null && !adaptive.supportsTwoPane) {
+            TownTabletopLayout(
+                topHalfHeight = tabletopTop,
+                hingeGap = adaptive.tabletopHingeGap,
+                seamColor = colors.canvas,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.canvasChat)
+                    .imePadding(),
+                topPane = {
+                    chatHeaderAndStream(Modifier.fillMaxSize())
+                },
+                bottomPane = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.canvas),
+                        contentAlignment = Alignment.BottomCenter,
+                    ) {
+                        composerDeck()
+                    }
+                },
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.canvasChat)
+                    .imePadding(),
+            ) {
+                chatHeaderAndStream(Modifier.weight(1f))
+                composerDeck()
+            }
         }
     }
 

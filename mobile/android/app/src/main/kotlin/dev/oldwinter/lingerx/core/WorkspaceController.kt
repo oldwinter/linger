@@ -48,6 +48,7 @@ data class WorkspaceUiState(
     // Files browser
     val treePath: String = "",
     val treeQuery: String = "",
+    val filesSearchOpen: Boolean = false,
     val treeData: WorkspaceTreeResponseDto? = null,
     val treeLoading: Boolean = false,
     val treeError: String? = null,
@@ -104,11 +105,48 @@ class WorkspaceController(
     private val fileGen = AtomicLong(0L)
     private val gitGen = AtomicLong(0L)
     private val diffGen = AtomicLong(0L)
+    private var inFlightEntryToken: Long = -1L
+    private var lastLoadedEntryToken: Long = -1L
+    private var lastConsumedDefaultCwd: String? = null
 
-    fun loadWorkspaces(initialCwd: String? = null) {
+    /**
+     * Loads workspaces and consumes [initialCwd] strictly ONCE per navigation entry ([entryToken]),
+     * deduplicating both in-flight and completed loads for the SAME [entryToken], while always
+     * refreshing the workspace list when a NEW positive [entryToken] arrives (even with `initialCwd == null`,
+     * P2-6 + D7).
+     */
+    fun ensureWorkspacesLoaded(initialCwd: String? = null, entryToken: Long = 0L) {
+        val cur = _state.value
+        val cleanCwd = initialCwd?.trim().orEmpty()
+        if (entryToken > 0L) {
+            if (entryToken == inFlightEntryToken || entryToken == lastLoadedEntryToken) {
+                return
+            }
+            inFlightEntryToken = entryToken
+            loadWorkspaces(initialCwd = initialCwd, entryToken = entryToken)
+            return
+        }
+        if (((cur.workspacesLoaded && cur.activeWorkspace != null) || cur.loadingWorkspaces) &&
+            (cleanCwd.isEmpty() || cleanCwd == lastConsumedDefaultCwd)
+        ) {
+            return
+        }
+        if (cleanCwd.isNotEmpty()) {
+            lastConsumedDefaultCwd = cleanCwd
+        }
+        loadWorkspaces(initialCwd = initialCwd, entryToken = 0L)
+    }
+
+    fun setFilesSearchOpen(open: Boolean) {
+        _state.update { it.copy(filesSearchOpen = open) }
+    }
+
+    fun loadWorkspaces(initialCwd: String? = null, entryToken: Long = 0L) {
         val cleanedCwd = initialCwd?.trim().orEmpty()
         if (cleanedCwd.isNotEmpty()) {
             _state.update { it.copy(preferredCwd = cleanedCwd) }
+        } else if (entryToken > 0L) {
+            _state.update { it.copy(preferredCwd = "") }
         }
         val gen = listGen.incrementAndGet()
         _state.update {
@@ -122,6 +160,9 @@ class WorkspaceController(
             withContext(mainDispatcher) {
                 if (listGen.get() != gen) return@withContext
                 if (!resp.ok) {
+                    if (entryToken > 0L && inFlightEntryToken == entryToken) {
+                        inFlightEntryToken = -1L
+                    }
                     applyListFailure(resp)
                     return@withContext
                 }
@@ -141,6 +182,12 @@ class WorkspaceController(
                     nextSelected = parsed.workspaces.firstOrNull()?.id.orEmpty()
                 }
                 val changedWorkspace = nextSelected != cur.selectedWorkspaceId
+                if (entryToken > 0L) {
+                    lastLoadedEntryToken = entryToken
+                    if (inFlightEntryToken == entryToken) {
+                        inFlightEntryToken = -1L
+                    }
+                }
 
                 _state.update {
                     it.copy(

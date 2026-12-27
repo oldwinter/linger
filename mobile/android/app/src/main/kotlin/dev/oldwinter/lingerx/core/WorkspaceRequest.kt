@@ -63,6 +63,20 @@ internal fun LingerUiState.canAccessContent(type: String): Boolean {
     }
 }
 
+/**
+ * Non-UI draft persistence settlement predicate (P1-1):
+ * permits plain background suspension (`core.suspended == true` with biometric lock OFF and
+ * unchanged owner), while strictly failing closed on host/account/tenant/workspace change,
+ * sign-out, expiry, unpair, biometric lock, restriction, workspace block, or host switch (`busy`).
+ */
+internal fun LingerUiState.canSettleContentVisit(origin: WorkIdentityScopeKey): Boolean {
+    if (!nativeCoreActive || workspaceBlocked || restricted || busy || core.biometricLocked) return false
+    if (core.pairingEnded || core.phase == "expired") return false
+    if (identityKey() != origin) return false
+    if (core.demoMode) return true
+    return core.hasWorkspaceOwner()
+}
+
 internal fun WorkIdentityScopeKey.usesWorkspaceContract(): Boolean =
     !demoMode && (workspaceVerified != null || workspaceScope != null || workspaceGeneration != null)
 
@@ -152,6 +166,21 @@ internal fun CoroutineScope.captureWorkspaceOnLaunch(): CoroutineScope = object 
 
 internal fun staleAction(id: String?) = ActionResponseDto(id = id, code = "STALE_SCOPE")
 
+/**
+ * Splits a content dispatch result into:
+ * - [uiResponse]: strictly filtered by `canAccessContent` (so ordinary UI/content delivery stays
+ *   fail-closed during suspension or revocation);
+ * - [settlementResponse] + [settlementAllowed]: preserves the raw native JNI disposition for
+ *   non-UI draft persistence settlement during plain background suspension (`biometricLocked == false`,
+ *   same runtime & owner, and `raw.code != "WORKSPACE_CHANGED"`, P1-1).
+ */
+internal data class ContentDispatchOutcome(
+    val uiResponse: ActionResponseDto,
+    val settlementResponse: ActionResponseDto,
+    val settlementAllowed: Boolean,
+    val dispatchedToNative: Boolean,
+)
+
 internal inline fun dispatchContent(
     visit: WorkspaceVisit,
     type: String,
@@ -231,6 +260,36 @@ internal inline fun dispatchVoiceRefresh(
     if (visit == null || !isLockedVoiceRefreshAction(type) || !canRefresh(visit)) return staleAction(id)
     val result = send(visit.request(type, payload, id))
     return if (canRefresh(visit) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
+}
+
+internal inline fun dispatchContentWithSettlement(
+    visit: WorkspaceVisit,
+    type: String,
+    payload: JsonElement?,
+    id: String?,
+    current: (WorkspaceVisit, String) -> Boolean,
+    canSettleAfterReturn: (WorkspaceVisit) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+): ContentDispatchOutcome {
+    if (!current(visit, type)) {
+        val stale = staleAction(id)
+        return ContentDispatchOutcome(
+            uiResponse = stale,
+            settlementResponse = stale,
+            settlementAllowed = canSettleAfterReturn(visit),
+            dispatchedToNative = false,
+        )
+    }
+    val raw = send(visit.request(type, payload, id))
+    val uiOk = current(visit, type) && raw.code != "WORKSPACE_CHANGED"
+    val uiResp = if (uiOk) raw else staleAction(id)
+    val settleAllowed = raw.code != "WORKSPACE_CHANGED" && canSettleAfterReturn(visit)
+    return ContentDispatchOutcome(
+        uiResponse = uiResp,
+        settlementResponse = raw,
+        settlementAllowed = settleAllowed,
+        dispatchedToNative = true,
+    )
 }
 
 internal inline fun dispatchTeardown(
