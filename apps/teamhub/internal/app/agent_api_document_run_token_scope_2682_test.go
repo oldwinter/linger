@@ -36,7 +36,7 @@ type spyAgentCLIDocuments struct {
 	assetBytes     []byte
 }
 
-func (s *spyAgentCLIDocuments) ListAgentFiles(_ context.Context, _, _, _ string, _ int, _ bool) ([]document.AgentFileEntry, error) {
+func (s *spyAgentCLIDocuments) ListAgentFilesWithInput(_ context.Context, _ document.ListAgentFilesInput) ([]document.AgentFileEntry, error) {
 	s.listFilesCalls.Add(1)
 	if len(s.fileEntries) > 0 {
 		return append([]document.AgentFileEntry(nil), s.fileEntries...), nil
@@ -887,6 +887,77 @@ func TestDocumentRunTokenScope2682SiblingSemanticAndCommentRoutes(t *testing.T) 
 			"segments":      []map[string]any{{"type": "text", "content": "same doc"}},
 		}); rec.Code != http.StatusOK {
 			t.Fatalf("same-doc reply status=%d want 200; body=%s", rec.Code, rec.Body.String())
+		}
+
+		// Empty, whitespace, or padded ContextID (and legacy empty DocumentID) must fail closed
+		// with 403 before touching GetThreadForAgent, ReplyForAgent, or ApplyCommentTextReplacement.
+		malformedAuths := []struct {
+			name string
+			auth agentauth.Authorization
+		}{
+			{"empty_context_id", makeDocumentScopedRunAuth(agentcredential.ContextKindDocument, "", "", agentcredential.PolicyModeDefault)},
+			{"whitespace_context_id", makeDocumentScopedRunAuth(agentcredential.ContextKindDocument, "   ", "", agentcredential.PolicyModeDefault)},
+			{"padded_context_id", makeDocumentScopedRunAuth(agentcredential.ContextKindDocument, " doc_primary ", "doc_primary", agentcredential.PolicyModeDefault)},
+			{
+				name: "legacy_empty_document_id",
+				auth: agentauth.Authorization{
+					Principal:  makeNonDocumentAuth("", "", false).Principal,
+					Target:     agentauth.Target{Kind: agentcredential.ContextKindDocument, ID: ""},
+					DocumentID: "",
+					PolicyMode: agentcredential.PolicyModeDefault,
+				},
+			},
+		}
+		for _, mc := range malformedAuths {
+			t.Run("malformed/"+mc.name, func(t *testing.T) {
+				t.Parallel()
+				malformedBackend := &spyCommentBackend{threads: backend.threads}
+				malformedTool := agentdocument.NewCommentTool(&fakeMcpContextService{
+					authorize: func(_ context.Context, _ string, _ string) (agentauth.Authorization, error) {
+						return mc.auth, nil
+					},
+				}, malformedBackend, malformedBackend)
+				malformedApp := &App{agentDocumentComments: malformedTool}
+				malformedRouter := newAgentAPITargetRouter()
+				malformedRouter.POST("/api/agent/v1/document-comments/thread", malformedApp.getAgentDocumentCommentThread)
+				malformedRouter.POST("/api/agent/v1/document-comments/replies", malformedApp.replyAgentDocumentComment)
+				malformedRouter.POST("/api/agent/v1/document-comments/text-replacements", malformedApp.replaceAgentDocumentCommentText)
+
+				postMalformed := func(path string, payload map[string]any) *httptest.ResponseRecorder {
+					raw, err := json.Marshal(payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+					req.Header.Set("Authorization", "Bearer th_run_synthetic_token")
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					malformedRouter.ServeHTTP(rec, req)
+					return rec
+				}
+
+				if rec := postMalformed("/api/agent/v1/document-comments/thread", map[string]any{"thread_id": "thread_primary"}); rec.Code != http.StatusForbidden {
+					t.Fatalf("malformed thread read status=%d want 403; body=%s", rec.Code, rec.Body.String())
+				}
+				if rec := postMalformed("/api/agent/v1/document-comments/replies", map[string]any{
+					"thread_id":     "thread_primary",
+					"invocation_id": "agent-invocation-sha256:" + strings.Repeat("1", 64),
+					"segments":      []map[string]any{{"type": "text", "content": "denied"}},
+				}); rec.Code != http.StatusForbidden {
+					t.Fatalf("malformed reply status=%d want 403; body=%s", rec.Code, rec.Body.String())
+				}
+				if rec := postMalformed("/api/agent/v1/document-comments/text-replacements", map[string]any{
+					"thread_id":     "thread_primary",
+					"replace_str":   "denied",
+					"invocation_id": "agent-invocation-sha256:" + strings.Repeat("2", 64),
+				}); rec.Code != http.StatusForbidden {
+					t.Fatalf("malformed text replacement status=%d want 403; body=%s", rec.Code, rec.Body.String())
+				}
+				if malformedBackend.getCalls.Load() != 0 || malformedBackend.replyCalls.Load() != 0 || malformedBackend.replaceCalls.Load() != 0 {
+					t.Fatalf("malformed document scope reached comment backend: get=%d reply=%d replace=%d",
+						malformedBackend.getCalls.Load(), malformedBackend.replyCalls.Load(), malformedBackend.replaceCalls.Load())
+				}
+			})
 		}
 	})
 }

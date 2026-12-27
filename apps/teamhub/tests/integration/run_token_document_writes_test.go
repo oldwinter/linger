@@ -577,10 +577,96 @@ func TestRunTokenDocumentWritesEndToEnd(t *testing.T) {
 	if code, body := doRawHTTP(http.MethodGet, crossDocFileDownloadPath, docToken.AccessToken, "", nil); code != http.StatusForbidden {
 		t.Fatalf("cross-doc file download status=%d want 403 body=%s", code, body)
 	}
-	if code, body := doRawHTTP(http.MethodGet, "/api/agent/v1/files", docToken.AccessToken, "", nil); code != http.StatusOK {
-		t.Fatalf("doc-scoped file list status=%d want 200 body=%s", code, body)
-	} else if strings.Contains(string(body), secondaryDoc.ID) || !strings.Contains(string(body), primaryDoc.ID) {
-		t.Fatalf("doc-scoped file list leaked secondary doc or omitted primary: %s", body)
+	doRawHTTPWithHeaders := func(method, path, token, contentType string, headers map[string]string, body []byte) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, env.server.URL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := env.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out
+	}
+
+	listFileIDs := func(token string, headers map[string]string, limit int, afterID string) []string {
+		t.Helper()
+		path := fmt.Sprintf("/api/agent/v1/files?limit=%d", limit)
+		if afterID != "" {
+			path += "&after_id=" + url.QueryEscape(afterID)
+		}
+		code, body := doRawHTTPWithHeaders(http.MethodGet, path, token, "", headers, nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s status=%d want 200 body=%s", path, code, body)
+		}
+		var payload struct {
+			Files []struct {
+				DocumentID string `json:"document_id"`
+			} `json:"files"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode file list %s: %v", body, err)
+		}
+		ids := make([]string, 0, len(payload.Files))
+		for _, f := range payload.Files {
+			ids = append(ids, f.DocumentID)
+		}
+		return ids
+	}
+
+	walkFileIDs := func(token string, headers map[string]string, pageLimit int) []string {
+		t.Helper()
+		var collected []string
+		after := ""
+		for range 16 {
+			page := listFileIDs(token, headers, pageLimit, after)
+			if len(page) == 0 {
+				break
+			}
+			collected = append(collected, page...)
+			after = page[len(page)-1]
+		}
+		return collected
+	}
+
+	if got := listFileIDs(docToken.AccessToken, nil, 500, ""); !slices.Equal(got, []string{primaryDoc.ID}) {
+		t.Fatalf("doc-scoped run token file list (limit=500) = %v, want [%s]", got, primaryDoc.ID)
+	}
+	if walked := walkFileIDs(docToken.AccessToken, nil, 1); !slices.Equal(walked, []string{primaryDoc.ID}) {
+		t.Fatalf("doc-scoped run token file list (limit=1 walk) = %v, want [%s]", walked, primaryDoc.ID)
+	}
+
+	// Legacy th_agent_* credential with Document Context targeting the later of
+	// primaryDoc and secondaryDoc must return identical exact document IDs under
+	// both limit=500 and limit=1 cursor pagination.
+	laterDocID := primaryDoc.ID
+	if secondaryDoc.ID > laterDocID {
+		laterDocID = secondaryDoc.ID
+	}
+	legacyDocHeaders := map[string]string{
+		"X-TeamHub-Context-Kind": "document",
+		"X-TeamHub-Context-Id":   laterDocID,
+	}
+	legacyFullIDs := listFileIDs(bootstrap.AccessToken, legacyDocHeaders, 500, "")
+	if !slices.Equal(legacyFullIDs, []string{laterDocID}) {
+		t.Fatalf("legacy doc-context file list (limit=500) = %v, want [%s]", legacyFullIDs, laterDocID)
+	}
+	legacyWalkedIDs := walkFileIDs(bootstrap.AccessToken, legacyDocHeaders, 1)
+	if !slices.Equal(legacyWalkedIDs, legacyFullIDs) {
+		t.Fatalf("legacy doc-context file list (limit=1 walk) = %v, want %v", legacyWalkedIDs, legacyFullIDs)
 	}
 	sameDocAssetDownloadPath := fmt.Sprintf("/api/agent/v1/files/%s/assets/%s/content",
 		url.PathEscape(primaryDoc.ID), url.PathEscape(assetResp.AssetID))

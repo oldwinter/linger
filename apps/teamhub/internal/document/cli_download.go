@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -23,18 +24,39 @@ type AgentFileDownload struct {
 	NotModified          bool
 }
 
+// ListAgentFilesInput describes a paginated Agent file listing request,
+// optionally confined to one authorized Document ID before SQL LIMIT applies.
+type ListAgentFilesInput struct {
+	TenantID         string
+	AgentID          string
+	AfterID          string
+	Limit            int
+	SharedOnly       bool
+	ScopedDocumentID string
+}
+
 // ListAgentFiles lists every active Document the Agent reads, which is every
 // Document its Human reads. sharedOnly keeps the Documents someone shared
 // with the Agent, which a share asks it to look at.
 func (s *Service) ListAgentFiles(ctx context.Context, tenantID, agentID, afterID string, limit int, sharedOnly bool) ([]AgentFileEntry, error) {
-	var scopedDocumentID string
-	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok && principal.IsDocumentScopedRunToken() {
-		scopedDocumentID = principal.ScopedDocumentID()
-		if scopedDocumentID == "" {
-			return nil, ErrNotFound
-		}
+	return s.ListAgentFilesWithInput(ctx, ListAgentFilesInput{
+		TenantID:   tenantID,
+		AgentID:    agentID,
+		AfterID:    afterID,
+		Limit:      limit,
+		SharedOnly: sharedOnly,
+	})
+}
+
+// ListAgentFilesWithInput lists active Documents readable by the Agent,
+// applying any single-Document scope in SQL before LIMIT so cursor pagination
+// remains exact for both signed Run Tokens and legacy Document Contexts.
+func (s *Service) ListAgentFilesWithInput(ctx context.Context, input ListAgentFilesInput) ([]AgentFileEntry, error) {
+	scopedDocumentID, err := resolveScopedListDocumentID(ctx, input.ScopedDocumentID)
+	if err != nil {
+		return nil, err
 	}
-	if s == nil || s.pool == nil || tenantID == "" || agentID == "" || limit < 1 || limit > 500 {
+	if s == nil || s.pool == nil || input.TenantID == "" || input.AgentID == "" || input.Limit < 1 || input.Limit > 500 {
 		return nil, ErrInvalidInput
 	}
 	rows, err := s.pool.Query(ctx, `WITH registration AS MATERIALIZED (
@@ -59,7 +81,7 @@ func (s *Service) ListAgentFiles(ctx context.Context, tenantID, agentID, afterID
         AND collaborator.target_actor_id=registration.actor_id AND collaborator.status='active') shared
   ) shared
   WHERE document.id>$3 AND document.status='active' AND (NOT $5 OR shared.shared) AND ($6='' OR document.id=$6)
-  ORDER BY document.id LIMIT $4`, tenantID, agentID, afterID, limit, sharedOnly, scopedDocumentID)
+  ORDER BY document.id LIMIT $4`, input.TenantID, input.AgentID, input.AfterID, input.Limit, input.SharedOnly, scopedDocumentID)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +97,28 @@ func (s *Service) ListAgentFiles(ctx context.Context, tenantID, agentID, afterID
 		result = append(result, entry)
 	}
 	return result, rows.Err()
+}
+
+func resolveScopedListDocumentID(ctx context.Context, requestedScopedID string) (string, error) {
+	scopedID := ""
+	if requestedScopedID != "" {
+		trimmed := strings.TrimSpace(requestedScopedID)
+		if trimmed == "" || trimmed != requestedScopedID {
+			return "", ErrForbidden
+		}
+		scopedID = trimmed
+	}
+	if principal, ok := agentcredential.PrincipalFromContext(ctx); ok && principal.IsDocumentScopedRunToken() {
+		principalScopedID := principal.ScopedDocumentID()
+		if principalScopedID == "" {
+			return "", ErrForbidden
+		}
+		if scopedID != "" && scopedID != principalScopedID {
+			return "", ErrForbidden
+		}
+		scopedID = principalScopedID
+	}
+	return scopedID, nil
 }
 
 func (d AgentFileDownload) CacheTag() string {

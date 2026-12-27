@@ -15,7 +15,7 @@ import (
 )
 
 type agentCLIDocumentService interface {
-	ListAgentFiles(ctx context.Context, tenantID, agentID, afterID string, limit int, sharedOnly bool) ([]document.AgentFileEntry, error)
+	ListAgentFilesWithInput(ctx context.Context, input document.ListAgentFilesInput) ([]document.AgentFileEntry, error)
 	DownloadAgentFileConditional(ctx context.Context, tenantID, agentID, documentID, format, ifNoneMatch string) (document.AgentFileDownload, error)
 	ReplaceAgentDocumentBody(ctx context.Context, input document.ReplaceAgentDocumentBodyInput) (document.ReplaceAgentDocumentBodyResult, error)
 	CreateAgentAsset(ctx context.Context, input document.CreateAgentAssetInput) (document.AgentAssetResult, error)
@@ -112,7 +112,14 @@ func (a *App) publicListAgentCLIFiles(c *gin.Context) {
 		after = *params.AfterId
 	}
 	sharedOnly := params.SharedWithMe != nil && *params.SharedWithMe
-	files, err := a.agentCLIDocumentStore().ListAgentFiles(c.Request.Context(), p.TenantID, p.AgentID, after, limit, sharedOnly)
+	files, err := a.agentCLIDocumentStore().ListAgentFilesWithInput(c.Request.Context(), document.ListAgentFilesInput{
+		TenantID:         p.TenantID,
+		AgentID:          p.AgentID,
+		AfterID:          after,
+		Limit:            limit,
+		SharedOnly:       sharedOnly,
+		ScopedDocumentID: scopedDocumentID,
+	})
 	if a.writeAgentCLIFileError(c, err) {
 		return
 	}
