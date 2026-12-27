@@ -35,7 +35,7 @@ type opsCanvasService interface {
 	ArchiveZone(ctx context.Context, scope opscanvas.Scope, zoneID string) (opscanvas.ProjectZoneArchiveResult, error)
 	GetMountedContext(ctx context.Context, scope opscanvas.Scope, kind opscanvas.ZoneMemberKind, targetID string) (opscanvas.MountedContextResult, error)
 	GetMobileOutline(ctx context.Context, scope opscanvas.Scope) (opscanvas.MobileOutline, error)
-	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
+	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, accountID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
 	IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
@@ -92,11 +92,11 @@ func (a *App) registerOpsCanvas() {
 	}
 }
 
-func (a *App) resolveOpsCanvasAgentZoneContext(ctx context.Context, tenantID, agentActorID string) ([]agentregistry.ZoneKnowledgeSource, error) {
-	if a == nil || a.opsCanvas == nil {
+func (a *App) resolveOpsCanvasAgentZoneContext(ctx context.Context, tenantID, accountID, agentActorID string) ([]agentregistry.ZoneKnowledgeSource, error) {
+	if a == nil || a.opsCanvas == nil || strings.TrimSpace(accountID) == "" {
 		return nil, nil
 	}
-	slots, err := a.opsCanvas.ResolveMountedZoneContextForAgent(ctx, tenantID, agentActorID)
+	slots, err := a.opsCanvas.ResolveMountedZoneContextForAgent(ctx, tenantID, accountID, agentActorID)
 	if err != nil || len(slots) == 0 {
 		return nil, err
 	}
