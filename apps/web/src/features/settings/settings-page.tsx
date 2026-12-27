@@ -1,7 +1,6 @@
 import {
   AiChipIcon,
   BubbleChatIcon,
-  DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
   KeyboardIcon,
@@ -499,27 +498,9 @@ export function SettingsLayout() {
   const everydayItems = everydayGroups
     .flatMap((group) => group.items)
     .filter(visible);
-  const everydaySearchExtras: readonly SettingsNavItem[] = [
-    {
-      icon: <Icon icon={DatabaseSync01Icon} size={14} />,
-      keywords: [
-        "data",
-        "migration",
-        "export",
-        "import",
-        "backup",
-        "transfer",
-        "\u6570\u636e",
-        "\u8fc1\u79fb",
-        "\u5bfc\u51fa",
-        "\u5bfc\u5165",
-        "\u5907\u4efd",
-        "\u6362\u673a",
-      ],
-      label: t(settingsMessages.dataMigration),
-      to: "data",
-    },
-  ].filter(visible);
+  const everydaySearchExtras = engineeringItems.filter(
+    (item) => item.to === "data",
+  );
   const searchableItems = isEverydaySettings
     ? [...everydayItems, ...everydaySearchExtras]
     : engineeringItems;

@@ -107,6 +107,8 @@ export function AgentPackageTrialModal({
       sendInFlightRef.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
+      setPendingUserPrompt(null);
+      setBusy(false);
     };
   }, []);
 
@@ -178,7 +180,7 @@ export function AgentPackageTrialModal({
 
   async function sendTurn(rawText: string) {
     const trimmed = rawText.trim();
-    if (!trimmed || sendInFlightRef.current || busy || trialComplete) return;
+    if (!trimmed || sendInFlightRef.current || trialComplete) return;
     if (trimmed.length > MAX_AGENT_PACKAGE_PREVIEW_MESSAGE_CHARS) return;
 
     sendInFlightRef.current = true;
@@ -204,7 +206,7 @@ export function AgentPackageTrialModal({
         (MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS * 3) / 4,
       );
       if (file.size > maxDecodedBytes) {
-        if (mountedRef.current) {
+        if (mountedRef.current && sendEpochRef.current === epoch) {
           setDraft(trimmed);
           setErrorMessage(t(m.trialErrorTooLarge));
         }
@@ -214,14 +216,27 @@ export function AgentPackageTrialModal({
       let encoded = archiveBase64Ref.current;
       if (!encoded) {
         encoded = await encodeArchiveFileToBase64(file);
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          sendEpochRef.current !== epoch
+        ) {
+          return;
+        }
         if (encoded.length > MAX_AGENT_PACKAGE_ARCHIVE_BASE64_CHARS) {
-          if (mountedRef.current) {
-            setDraft(trimmed);
-            setErrorMessage(t(m.trialErrorTooLarge));
-          }
+          setDraft(trimmed);
+          setErrorMessage(t(m.trialErrorTooLarge));
           return;
         }
         archiveBase64Ref.current = encoded;
+      }
+
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        sendEpochRef.current !== epoch
+      ) {
+        return;
       }
 
       const outcome = await previewChatAgentPackage(
@@ -249,19 +264,34 @@ export function AgentPackageTrialModal({
       }
 
       const { response } = outcome;
-      setManifest(
-        isPlainRecord(response?.manifest_summary)
-          ? response.manifest_summary
-          : null,
+      const replyText = isPlainRecord(response)
+        ? trimmedString(response.reply)
+        : "";
+      if (!replyText) {
+        setDraft(trimmed);
+        setErrorMessage(t(m.trialErrorGeneric));
+        return;
+      }
+
+      if (isPlainRecord(response.manifest_summary)) {
+        setManifest(response.manifest_summary);
+      }
+      setMaxTurns(
+        typeof response.max_turns === "number" &&
+          Number.isInteger(response.max_turns) &&
+          response.max_turns > 0
+          ? response.max_turns
+          : MAX_AGENT_PACKAGE_PREVIEW_TURNS,
       );
-      setMaxTurns(response?.max_turns || MAX_AGENT_PACKAGE_PREVIEW_TURNS);
       setTurnsUsed(
-        typeof response?.turn_index === "number"
+        typeof response.turn_index === "number" &&
+          Number.isInteger(response.turn_index) &&
+          response.turn_index >= 0
           ? response.turn_index
           : turnsUsed + 1,
       );
       if (
-        Array.isArray(response?.sandbox_guarantees) &&
+        Array.isArray(response.sandbox_guarantees) &&
         response.sandbox_guarantees.length > 0
       ) {
         setGuarantees(response.sandbox_guarantees);
@@ -270,7 +300,8 @@ export function AgentPackageTrialModal({
         ...nextPayload,
         {
           role: "assistant",
-          content: typeof response?.reply === "string" ? response.reply : "",
+          content:
+            typeof response.reply === "string" ? response.reply : replyText,
         },
       ]);
     } catch (error) {
@@ -303,7 +334,24 @@ export function AgentPackageTrialModal({
     const prompt = initialPrompt?.trim();
     if (!prompt || autoSentInitialRef.current) return;
     autoSentInitialRef.current = true;
-    void sendTurn(prompt);
+    let settled = false;
+    const runEpoch = sendEpochRef.current + 1;
+    void sendTurn(prompt).finally(() => {
+      settled = true;
+    });
+    return () => {
+      if (!settled) {
+        autoSentInitialRef.current = false;
+        if (sendEpochRef.current === runEpoch) {
+          sendEpochRef.current += 1;
+          sendInFlightRef.current = false;
+          abortRef.current?.abort();
+          abortRef.current = null;
+          setPendingUserPrompt(null);
+          setBusy(false);
+        }
+      }
+    };
     // Intentionally fires once when launched from a starter prompt chip.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialPrompt]);

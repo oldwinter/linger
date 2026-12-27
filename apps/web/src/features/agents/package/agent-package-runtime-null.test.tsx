@@ -25,6 +25,7 @@ import { AgentPackageImportAgentCard } from "./agent-package-import-agent-card";
 import { AgentPackageImportCompleteView } from "./agent-package-import-complete";
 import { AgentPackageImportView } from "./agent-package-import-view";
 import {
+  hasReadyComputerRuntime,
   InlineRuntimeSelector,
   resolveDraftForComputer,
   runtimeDisplayLabel,
@@ -1042,5 +1043,430 @@ describe("AgentPackageImport null runtime_resolution resilience (#1284)", () => 
     );
     fireEvent.click(primaryButton);
     expect(screen.getByTestId("navigated-chat-room")).toBeVisible();
+  });
+
+  it("blocks Confirm Import for malformed agents without a real submission slug and prevents non-ASCII slug-less collisions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let payloadMode:
+      | "resolved-only"
+      | "slugless-non-ascii"
+      | "duplicate-slugs"
+      | "real-slug-null-manifest" = "resolved-only";
+    let commitCalls = 0;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        if (!dryRun) {
+          commitCalls += 1;
+          return new Response(
+            JSON.stringify({
+              dry_run: false,
+              package_kind: "linger-agent",
+              agents: [
+                {
+                  slug: "real-agent",
+                  imported_agent: {
+                    actor_id: "actor-real-1",
+                    name: "real-agent",
+                    action: "created",
+                    direct_room_id: "room-real-1",
+                  },
+                },
+              ],
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (payloadMode === "resolved-only") {
+          return new Response(
+            JSON.stringify({
+              dry_run: true,
+              package_kind: "linger-agent",
+              available_computers: [readyComputer],
+              agents: [{ runtime_resolution: { status: "resolved" } }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (payloadMode === "slugless-non-ascii") {
+          return new Response(
+            JSON.stringify({
+              dry_run: true,
+              package_kind: "linger-agent-bundle",
+              available_computers: [readyComputer],
+              agents: [
+                {
+                  manifest: { name: "\u52a9\u624b\u4e00" },
+                  runtime_resolution: { status: "resolved" },
+                },
+                {
+                  manifest: { name: "\u52a9\u624b\u4e8c" },
+                  runtime_resolution: { status: "resolved" },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        if (payloadMode === "duplicate-slugs") {
+          return new Response(
+            JSON.stringify({
+              dry_run: true,
+              package_kind: "linger-agent-bundle",
+              available_computers: [readyComputer],
+              agents: [
+                {
+                  slug: "dup-agent",
+                  manifest: { name: "Duplicate One" },
+                  runtime_resolution: { status: "resolved" },
+                },
+                {
+                  slug: "dup-agent",
+                  manifest: { name: "Duplicate Two" },
+                  runtime_resolution: { status: "resolved" },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            dry_run: true,
+            package_kind: "linger-agent",
+            manifest: null,
+            available_computers: [readyComputer],
+            agents: [
+              {
+                slug: "real-agent",
+                agent_type: "general",
+                conflict_detected: false,
+                effective_conflict_policy: "rename",
+                manifest: null,
+                runtime_resolution: {
+                  status: "resolved",
+                  match_kind: "exact",
+                  computer_id: "comp-1",
+                  computer_display_name: "Mac Studio",
+                  workspace_grant_id: "grant-1",
+                  runtime_type: "claude",
+                  model: "claude-sonnet-4-5",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/data`]}>
+            <Routes>
+              <Route
+                element={<AgentPackageImportView tenantId={tenantId} />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const fileInput = screen.getByTestId("agent-package-file-input");
+
+    // (a) Malformed entry with only runtime_resolution: { status: "resolved" } must block Confirm Import.
+    payloadMode = "resolved-only";
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "a.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+    expect(
+      await screen.findByTestId("agent-package-invalid-agents-notice"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+
+    // (b) Two slug-less non-ASCII agents must keep distinct UI keys/drafts and stay blocked.
+    payloadMode = "slugless-non-ascii";
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "b.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+    const card1 = await screen.findByTestId("import-agent-card-agent-1");
+    const card2 = screen.getByTestId("import-agent-card-agent-2");
+    expect(card1).toHaveTextContent("\u52a9\u624b\u4e00");
+    expect(card2).toHaveTextContent("\u52a9\u624b\u4e8c");
+    const nameInputs =
+      screen.getAllByPlaceholderText<HTMLInputElement>("Keep package name");
+    expect(nameInputs).toHaveLength(2);
+    fireEvent.change(nameInputs[0]!, { target: { value: "First Custom" } });
+    expect(nameInputs[0]!.value).toBe("First Custom");
+    expect(nameInputs[1]!.value).toBe("");
+    expect(
+      screen.getByTestId("agent-package-invalid-agents-notice"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+
+    // Duplicate real slugs in a bundle must also remain distinct in UI and stay blocked.
+    payloadMode = "duplicate-slugs";
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "dup.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+    expect(
+      await screen.findByTestId("import-agent-card-dup-agent"),
+    ).toBeVisible();
+    expect(screen.getByTestId("import-agent-card-dup-agent-2")).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+
+    // (c) Valid real-slug agent with empty/null manifest still renders and imports cleanly.
+    payloadMode = "real-slug-null-manifest";
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "real.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+    const realCard = await screen.findByTestId("import-agent-card-real-agent");
+    expect(realCard).toBeVisible();
+    expect(
+      screen.queryByTestId("agent-package-invalid-agents-notice"),
+    ).toBeNull();
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+    expect(confirmBtn).toBeEnabled();
+    fireEvent.click(confirmBtn);
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+    expect(commitCalls).toBe(1);
+  });
+
+  it("rejects non-boolean workspace_preview flags and invalid numeric counts instead of enabling Confirm Import", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let caseIndex = 0;
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      () => {
+        caseIndex += 1;
+        if (caseIndex === 1) {
+          return new Response(
+            JSON.stringify({
+              dry_run: true,
+              package_kind: "linger-agent-bundle",
+              agents: [],
+              workspace_preview: {
+                has_personal_profile: "false",
+                has_user_memory: 1,
+                has_my_rules: "false",
+                my_rules_count: "3",
+                has_account_profile: "true",
+                has_voice_settings: {},
+                system_model_routes_count: -2,
+                has_privacy_router: [],
+                has_client_preferences: "0",
+                shared_mcps_count: 1.5,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return {
+          dry_run: true,
+          package_kind: "linger-agent-bundle",
+          agents: [],
+          workspace_preview: {
+            has_personal_profile: false,
+            has_user_memory: false,
+            has_my_rules: "false",
+            my_rules_count: Number.NaN,
+            has_account_profile: false,
+            has_voice_settings: false,
+            system_model_routes_count: Number.POSITIVE_INFINITY,
+            has_privacy_router: false,
+            has_client_preferences: false,
+            shared_mcps_count: -1,
+          },
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/data`]}>
+            <Routes>
+              <Route
+                element={<AgentPackageImportView tenantId={tenantId} />}
+                path="/t/:tenantId/settings/data"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const fileInput = screen.getByTestId("agent-package-file-input");
+
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "ws-1.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-empty-preview"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("agent-package-workspace-preview")).toBeNull();
+    expect(screen.queryByTestId("import-workspace-rules-checkbox")).toBeNull();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([new Uint8Array([80, 75, 3, 4])], "ws-2.linger-agent.zip", {
+            type: "application/zip",
+          }),
+        ],
+      },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-empty-preview"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("import-workspace-rules-checkbox")).toBeNull();
+    expect(
+      screen.getByTestId("agent-package-confirm-import-button"),
+    ).toBeDisabled();
+  });
+
+  it("filters blank runtime types, blank models, and ID-less authorizations from readiness and selector resolution", () => {
+    const malformedComputers = [
+      {
+        computer_id: "   ",
+        display_name: "Blank ID Host",
+        status: "online",
+        workspace_grants: [
+          { grant_id: "grant-1", label: "Work", mode: "read_write" },
+        ],
+        runtimes: [
+          {
+            type: "claude",
+            status: "ready",
+            default_model: "claude-sonnet-4-5",
+            models: ["claude-sonnet-4-5"],
+          },
+        ],
+      },
+      {
+        computer_id: "comp-blank-grants",
+        display_name: "No Valid Grant",
+        status: "online",
+        workspace_grants: [
+          { grant_id: "   ", label: "Blank Grant", mode: "read_write" },
+          {} as unknown as AgentPackageTargetComputer["workspace_grants"][number],
+        ],
+        runtimes: [
+          {
+            type: "claude",
+            status: "ready",
+            default_model: "claude-sonnet-4-5",
+            models: ["claude-sonnet-4-5"],
+          },
+        ],
+      },
+      {
+        computer_id: "comp-blank-runtimes",
+        display_name: "Blank Runtime & Models",
+        status: "online",
+        workspace_grants: [
+          { grant_id: "grant-valid", label: "Work", mode: "read_write" },
+        ],
+        runtimes: [
+          {
+            type: "   ",
+            status: "ready",
+            default_model: "claude-sonnet-4-5",
+            models: ["claude-sonnet-4-5"],
+          },
+          {
+            type: "claude",
+            status: "ready",
+            default_model: "   ",
+            models: ["", "   "],
+          },
+        ],
+      },
+    ] as unknown as AgentPackageTargetComputer[];
+
+    expect(hasReadyComputerRuntime(malformedComputers)).toBe(false);
+
+    const resolvedMalformed = resolveDraftForComputer(malformedComputers, {});
+    expect(resolvedMalformed.workspaceGrantId).toBeUndefined();
+
+    const resolvedWithReady = resolveDraftForComputer(
+      [...malformedComputers, readyComputer],
+      {},
+    );
+    expect(resolvedWithReady).toEqual({
+      computerId: "comp-1",
+      workspaceGrantId: "grant-1",
+      runtimeType: "claude",
+      model: "claude-sonnet-4-5",
+      reasoningEffort: undefined,
+    });
+    expect(
+      hasReadyComputerRuntime([...malformedComputers, readyComputer]),
+    ).toBe(true);
   });
 });

@@ -1438,6 +1438,8 @@
     "importCompleteTitle": "导入完成",
     "importEmptyPreviewBody": "该文件未包含有效的 Agent 清单或个人工作区配置，请重新选择备份文件或在原设备重新导出。",
     "importEmptyPreviewTitle": "此预览中未检测到可导入内容",
+    "importInvalidAgentsBody": "此预览中有一个或多个 Agent 缺少有效标识或存在重复标识，请在原设备重新导出后再导入。",
+    "importInvalidAgentsTitle": "预览中的 Agent 标识无效",
     "importLookAroundOption": "主动巡检配置（导入后默认关闭）",
     "importMcpOption": "MCP 服务声明（已剥离密钥）",
     "importMemoryOption": "工作记忆、摘要与月度日志",

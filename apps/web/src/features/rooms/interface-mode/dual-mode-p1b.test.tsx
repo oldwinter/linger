@@ -361,9 +361,19 @@ describe("Phase 1B: Everyday 3-group 8-item Settings & complete bilingual search
       </QueryClientProvider>,
     );
 
+    const directoriesDisclosure = await screen.findByTestId(
+      "about-everyday-directories-disclosure",
+    );
+    expect(directoriesDisclosure).not.toHaveAttribute("open");
+    const disclosureSummary = directoriesDisclosure.querySelector("summary");
+    expect(disclosureSummary).not.toBeNull();
+    fireEvent.click(disclosureSummary!);
+    expect(directoriesDisclosure).toHaveAttribute("open");
+
     const migrationLink = await screen.findByTestId(
       "about-data-migration-link",
     );
+    expect(migrationLink).toBeVisible();
     fireEvent.click(migrationLink);
 
     expect(

@@ -233,6 +233,9 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   importEmptyPreviewTitle: "No importable data found in this preview",
   importEmptyPreviewBody:
     "This archive did not include a valid Agent manifest or workspace configuration. Choose another package or re-export from the source device.",
+  importInvalidAgentsTitle: "Package preview has invalid Agent identifiers",
+  importInvalidAgentsBody:
+    "One or more Agents in this preview are missing a valid identifier or share a duplicate identifier. Re-export the package from the source device before importing.",
 
   // Import: Completed summary & Post-import Checklist
   importCompleteTitle: "Import complete",

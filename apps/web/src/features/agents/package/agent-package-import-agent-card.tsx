@@ -42,6 +42,7 @@ export interface PerAgentImportDraft {
 export function AgentPackageImportAgentCard({
   availableComputers,
   draft,
+  draftKey,
   globalRuntimeOverride,
   isMultiAgentBundle,
   item,
@@ -50,16 +51,19 @@ export function AgentPackageImportAgentCard({
 }: {
   availableComputers: readonly AgentPackageTargetComputer[];
   draft: PerAgentImportDraft;
+  draftKey?: string;
   globalRuntimeOverride: TargetRuntimeDraft;
   isMultiAgentBundle: boolean;
   item: AgentPackageImportAgentItem;
   onUpdateDraft: (
-    slug: string,
+    draftKey: string,
     updater: (current: PerAgentImportDraft) => PerAgentImportDraft,
   ) => void;
   useGlobalRuntimeOverride: boolean;
 }) {
   const t = useT();
+  const cardKey =
+    trimmedString(draftKey) || trimmedString(item.slug) || "agent";
   const manifest = isPlainRecord(item.manifest) ? item.manifest : undefined;
   const displayName =
     trimmedString(manifest?.name) || trimmedString(item.slug) || "Agent";
@@ -141,7 +145,7 @@ export function AgentPackageImportAgentCard({
         "space-y-3 rounded-2xl bg-card p-4 shadow-outline transition-opacity",
         !draft.include && "opacity-60",
       )}
-      data-testid={`import-agent-card-${item.slug}`}
+      data-testid={`import-agent-card-${cardKey}`}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -151,7 +155,7 @@ export function AgentPackageImportAgentCard({
               checked={draft.include}
               className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   include: event.target.checked,
                 }))
@@ -160,7 +164,7 @@ export function AgentPackageImportAgentCard({
             />
           ) : null}
           <ActorAvatar
-            actorId={`import:${item.slug}`}
+            actorId={`import:${cardKey}`}
             avatarKey={avatarKey}
             kind="agent"
             name={displayName}
@@ -180,7 +184,7 @@ export function AgentPackageImportAgentCard({
               {item.conflict_detected ? (
                 <span
                   className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
-                  data-testid={`import-conflict-badge-${item.slug}`}
+                  data-testid={`import-conflict-badge-${cardKey}`}
                 >
                   {t(m.conflictDetectedBadge)}
                 </span>
@@ -283,7 +287,7 @@ export function AgentPackageImportAgentCard({
               aria-label={`${displayName} ${t(m.conflictPolicyLabel)}`}
               className={PACKAGE_SELECT_FIELD_CLASS}
               onValueChange={(value) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   conflictPolicy: value as AgentPackageConflictPolicy,
                 }))
@@ -309,7 +313,7 @@ export function AgentPackageImportAgentCard({
                 className={PACKAGE_FIELD_INPUT_CLASS}
                 maxLength={120}
                 onChange={(event) =>
-                  onUpdateDraft(item.slug, (current) => ({
+                  onUpdateDraft(cardKey, (current) => ({
                     ...current,
                     name: event.target.value,
                   }))
@@ -334,7 +338,7 @@ export function AgentPackageImportAgentCard({
               className="size-3.5 cursor-pointer rounded border-border accent-primary"
               onChange={(event) => {
                 const checked = event.target.checked;
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   useCustomRuntime: checked,
                   runtime: checked
@@ -369,12 +373,12 @@ export function AgentPackageImportAgentCard({
             <InlineRuntimeSelector
               computers={availableComputers}
               onChange={(nextRuntime) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   runtime: nextRuntime,
                 }))
               }
-              prefix={item.slug}
+              prefix={cardKey}
               value={draft.runtime}
             />
           ) : null}

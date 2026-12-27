@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -902,5 +903,300 @@ describe("AgentPackage concurrency locks, epoch isolation & zh-CN localization (
     expect(severityBadges).not.toContain("HIGH");
     expect(severityBadges).not.toContain("high");
     expect(severityBadges).not.toContain("CRITICAL");
+  });
+
+  it("blocks concurrent imports when a second valid file is selected while import A is still in flight", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let dryRunCount = 0;
+    let commitCalls = 0;
+    const fileACommitGate = createDeferred<Response>();
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      async ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        if (dryRun) {
+          dryRunCount += 1;
+          return new Response(
+            JSON.stringify(
+              makeReadyImportPayload(true, {
+                agentName: dryRunCount === 1 ? "File A Agent" : "File B Agent",
+              }),
+            ),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        commitCalls += 1;
+        if (commitCalls === 1) {
+          return fileACommitGate.promise;
+        }
+        return new Response(
+          JSON.stringify(
+            makeReadyImportPayload(false, { agentName: "File B Agent" }),
+          ),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const { queryClient } = renderDataMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+
+    const fileA = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "file-a.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [fileA] },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-import-plan"),
+    ).toHaveTextContent("File A Agent");
+    fireEvent.click(screen.getByTestId("agent-package-confirm-import-button"));
+    await waitFor(() => {
+      expect(commitCalls).toBe(1);
+    });
+
+    // While import A is still unresolved, drop a valid second file B.
+    const fileB = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "file-b.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.drop(screen.getByTestId("agent-package-dropzone"), {
+      dataTransfer: { files: [fileB] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("agent-package-import-plan")).toHaveTextContent(
+        "File B Agent",
+      );
+    });
+
+    // Confirm Import must stay disabled and never fire a concurrent import while import A is in flight.
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.click(confirmBtn);
+    expect(commitCalls).toBe(1);
+
+    // Once import A settles, stale completion must not hijack File B, and the write lock releases cleanly.
+    await act(async () => {
+      fileACommitGate.resolve(
+        new Response(
+          JSON.stringify(
+            makeReadyImportPayload(false, {
+              agentName: "File A Agent",
+              theme: "dark",
+            }),
+          ),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId("agent-package-import-complete")).toBeNull();
+    expect(getThemePreference()).not.toBe("dark");
+    expect(screen.getByTestId("agent-package-import-plan")).toHaveTextContent(
+      "File B Agent",
+    );
+
+    await waitFor(() => {
+      expect(confirmBtn).toBeEnabled();
+    });
+    fireEvent.click(confirmBtn);
+
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+    expect(commitCalls).toBe(2);
+
+    queryClient.clear();
+  });
+
+  it("recovers cleanly from React.StrictMode double-mount with initialPrompt and keeps controls interactive", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let previewChatCalls = 0;
+
+    const manifest = {
+      schema_version: "1.1",
+      package_kind: "linger-agent",
+      name: "StrictMode Reviewer",
+      description: "Verifies StrictMode double-mount safety.",
+      demo_prompts: ["Check launch readiness", "Summarize risks"],
+      has_memory: false,
+      memory_files: [],
+      skills: [],
+      schedules_count: 0,
+      mcp_servers_count: 0,
+    };
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/package-preview-chat",
+      async ({ body }) => {
+        previewChatCalls += 1;
+        const req = body as {
+          messages: Array<{ role: "user" | "assistant"; content: string }>;
+        };
+        const userTurns = req.messages.filter((m) => m.role === "user").length;
+        return new Response(
+          JSON.stringify({
+            manifest_summary: manifest,
+            reply: `StrictMode reply #${userTurns}`,
+            turn_index: userTurns,
+            remaining_turns: Math.max(0, 3 - userTurns),
+            max_turns: 3,
+            sandbox_guarantees: [
+              "zero_persistence",
+              "zero_tools",
+              "zero_personal_data",
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4, 1, 2])],
+      "strict-mode.linger-agent.zip",
+      { type: "application/zip" },
+    );
+
+    render(
+      <StrictMode>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentPackageTrialModal
+            canImport={true}
+            file={file}
+            initialManifest={manifest}
+            initialPrompt="Check launch readiness"
+            onClose={() => {}}
+            onConfirmImport={() => {}}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("StrictMode reply #1")).toBeVisible();
+    expect(previewChatCalls).toBe(1);
+
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Trial message");
+    await waitFor(() => {
+      expect(input).toBeEnabled();
+    });
+
+    // Resetting returns to interactive preset prompt chips (not stuck on busy).
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    const starterChip = screen.getByTestId("agent-package-trial-starter-1");
+    expect(starterChip).toBeEnabled();
+    fireEvent.click(starterChip);
+
+    expect(await screen.findByText("StrictMode reply #1")).toBeVisible();
+    expect(previewChatCalls).toBe(2);
+  });
+
+  it("treats empty trial API replies as retryable errors without consuming turns or inserting blank messages", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let callCount = 0;
+
+    const manifest = {
+      schema_version: "1.1",
+      package_kind: "linger-agent",
+      name: "Retryable Reviewer",
+      description: "Checks empty-reply handling.",
+      demo_prompts: ["Review this diff"],
+      has_memory: false,
+      memory_files: [],
+      skills: [],
+      schedules_count: 0,
+      mcp_servers_count: 0,
+    };
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/package-preview-chat",
+      () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              manifest_summary: manifest,
+              reply: "   ",
+              turn_index: 1,
+              remaining_turns: 2,
+              max_turns: 3,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            manifest_summary: manifest,
+            reply: "Recovered valid reply",
+            turn_index: 1,
+            remaining_turns: 2,
+            max_turns: 3,
+            sandbox_guarantees: [
+              "zero_persistence",
+              "zero_tools",
+              "zero_personal_data",
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const file = new File(
+      [new Uint8Array([80, 75, 3, 4, 1, 2])],
+      "retryable.linger-agent.zip",
+      { type: "application/zip" },
+    );
+
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <AgentPackageTrialModal
+          canImport={true}
+          file={file}
+          initialManifest={manifest}
+          onClose={() => {}}
+          onConfirmImport={() => {}}
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("agent-package-trial-starter-0"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not get a sandbox reply",
+    );
+    expect(
+      screen.getByTestId("agent-package-trial-turn-counter"),
+    ).toHaveTextContent("0 / 3 turns used");
+    expect(document.querySelectorAll('[data-role="assistant"]')).toHaveLength(
+      0,
+    );
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Trial message");
+    expect(input.value).toBe("Review this diff");
+
+    // Retrying with the preserved draft succeeds cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Recovered valid reply")).toBeVisible();
+    expect(
+      screen.getByTestId("agent-package-trial-turn-counter"),
+    ).toHaveTextContent("1 / 3 turns used");
+    expect(callCount).toBe(2);
   });
 });
