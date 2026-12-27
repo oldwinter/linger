@@ -751,17 +751,18 @@ func TestBrowserEnvGlobalCookieJarClearPreventsRollbackResurrectionR3(t *testing
 }
 
 func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
-	// [P2-1] Explicit historical past Expires (<= now) normalizes to deletion
-	// sentinel 1 both in parsed records and on the CDP wire, while future
-	// Expires, Max-Age precedence, and session cookies remain intact.
-	nowUnix := float64(time.Now().Unix())
+	// [P2-1 / R5 P3-1] Explicit historical past Expires (<= now) normalizes to
+	// deletion sentinel 1 both in parsed records and on the CDP wire, while
+	// future Expires, Max-Age precedence, and session cookies remain intact
+	// under a fixed reference clock (wall-clock independent).
+	const fixedNowUnix int64 = 1798329600 // 2026-12-27T00:00:00Z
 
 	for _, payload := range []string{
 		"Set-Cookie: sid=old; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
 		"Set-Cookie: sid=old_dash; Expires=Wed, 21-Oct-2015 07:28:00 GMT; Path=/",
 		"Set-Cookie: sid=bad_maxage; Max-Age=notanumber; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
 	} {
-		preview, cookies, err := ParseManualCookiesForDomain("github.com", payload)
+		preview, cookies, err := parseManualCookiesForDomainAt("github.com", payload, fixedNowUnix)
 		if err != nil || !preview.CanImport || len(cookies) != 1 {
 			t.Fatalf("payload %q failed: preview=%+v err=%v", payload, preview, err)
 		}
@@ -771,9 +772,10 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 	}
 
 	// Future Expires stays verbatim.
-	futurePreview, futureCookies, err := ParseManualCookiesForDomain(
+	futurePreview, futureCookies, err := parseManualCookiesForDomainAt(
 		"github.com",
 		"Set-Cookie: sid=future; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/",
+		fixedNowUnix,
 	)
 	if err != nil || !futurePreview.CanImport || len(futureCookies) != 1 {
 		t.Fatalf("future Expires failed: preview=%+v err=%v", futurePreview, err)
@@ -783,15 +785,16 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 	}
 
 	// Max-Age takes precedence over historical past Expires per RFC 6265.
-	maxAgePreview, maxAgeCookies, err := ParseManualCookiesForDomain(
+	maxAgePreview, maxAgeCookies, err := parseManualCookiesForDomainAt(
 		"github.com",
 		"Set-Cookie: sid=maxage_wins; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+		fixedNowUnix,
 	)
 	if err != nil || !maxAgePreview.CanImport || len(maxAgeCookies) != 1 {
 		t.Fatalf("Max-Age precedence failed: preview=%+v err=%v", maxAgePreview, err)
 	}
-	if maxAgeCookies[0].Expires < nowUnix+3500 {
-		t.Fatalf("expected Max-Age=3600 to take precedence over past Expires, got %v (now=%v)", maxAgeCookies[0].Expires, nowUnix)
+	if maxAgeCookies[0].Expires != float64(fixedNowUnix+3600) {
+		t.Fatalf("expected Max-Age=3600 to take precedence over past Expires (%d), got %v", fixedNowUnix+3600, maxAgeCookies[0].Expires)
 	}
 
 	// [R4 P2-1] Non-existent calendar dates fail date parsing and import as session cookies (Expires == 0),
@@ -802,7 +805,7 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 		"Set-Cookie: sid=apr31; Expires=Thu, 31 Apr 2030 00:00:00 GMT; Path=/",
 		"Set-Cookie: sid=badhour; Expires=Wed, 21 Oct 2030 25:00:00 GMT; Path=/",
 	} {
-		invPreview, invCookies, invErr := ParseManualCookiesForDomain("github.com", invalidDatePayload)
+		invPreview, invCookies, invErr := parseManualCookiesForDomainAt("github.com", invalidDatePayload, fixedNowUnix)
 		if invErr != nil || !invPreview.CanImport || len(invCookies) != 1 {
 			t.Fatalf("invalid-date payload %q failed: preview=%+v err=%v", invalidDatePayload, invPreview, invErr)
 		}
@@ -811,9 +814,10 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 		}
 	}
 
-	pastLeapPreview, pastLeapCookies, err := ParseManualCookiesForDomain(
+	pastLeapPreview, pastLeapCookies, err := parseManualCookiesForDomainAt(
 		"github.com",
 		"Set-Cookie: sid=leap2024; Expires=Thu, 29 Feb 2024 00:00:00 GMT; Path=/",
+		fixedNowUnix,
 	)
 	if err != nil || !pastLeapPreview.CanImport || len(pastLeapCookies) != 1 {
 		t.Fatalf("valid past leap day failed: preview=%+v err=%v", pastLeapPreview, err)
@@ -822,9 +826,10 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 		t.Fatalf("expected valid past leap day normalized to %v, got %v", expiredCookieUnixTimestamp, pastLeapCookies[0].Expires)
 	}
 
-	futureLeapPreview, futureLeapCookies, err := ParseManualCookiesForDomain(
+	futureLeapPreview, futureLeapCookies, err := parseManualCookiesForDomainAt(
 		"github.com",
 		"Set-Cookie: sid=leap2028; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
+		fixedNowUnix,
 	)
 	if err != nil || !futureLeapPreview.CanImport || len(futureLeapCookies) != 1 {
 		t.Fatalf("valid future leap day failed: preview=%+v err=%v", futureLeapPreview, err)

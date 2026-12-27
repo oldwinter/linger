@@ -301,15 +301,56 @@ const HTTP_MONTH_INDEX = new Map<string, number>([
   ["dec", 11],
 ]);
 
-const HTTP_DATE_RFC_PATTERN =
-  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s*)?(\d{2})([ -])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\2(\d{2}|\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC|[+-]\d{4})$/i;
-
+// Exact 4 HTTP-date layouts kept 1:1 identical with Go parseSetCookieDate.
+const HTTP_DATE_RFC1123_PATTERN =
+  /^(?:(?:mon|tue|wed|thu|fri|sat|sun), +)?([0-9]{1,2}) +(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec) +([0-9]{4}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$/;
+const HTTP_DATE_HYPHEN4_PATTERN =
+  /^(?:(?:mon|tue|wed|thu|fri|sat|sun), +)?([0-9]{1,2})-(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)-([0-9]{4}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$/;
+const HTTP_DATE_RFC850_PATTERN =
+  /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday), +([0-9]{2})-(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)-([0-9]{2}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$/;
 const HTTP_DATE_ANSIC_PATTERN =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$/i;
+  /^(?:mon|tue|wed|thu|fri|sat|sun) +(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec) {1,2}([0-9]{1,2}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +([0-9]{4})$/;
 
-function parseSetCookieDate(raw: string, nowUnix: number): number | undefined {
-  const val = raw.trim();
-  if (!val) return undefined;
+function isValidCalendarDate(
+  year: number,
+  monthIdx: number,
+  day: number,
+): boolean {
+  if (monthIdx < 0 || monthIdx > 11 || day < 1) return false;
+  if (monthIdx === 1) {
+    const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return day <= (isLeap ? 29 : 28);
+  }
+  const maxDay =
+    monthIdx === 3 || monthIdx === 5 || monthIdx === 8 || monthIdx === 10
+      ? 30
+      : 31;
+  return day <= maxDay;
+}
+
+function parseHttpDateTimezoneOffset(tz: string): number | undefined {
+  if (tz === "gmt" || tz === "utc") return 0;
+  if (tz.length !== 5 || (tz[0] !== "+" && tz[0] !== "-")) return undefined;
+  const tzH = Number(tz.slice(1, 3));
+  const tzM = Number(tz.slice(3, 5));
+  if (tzH > 23 || tzM > 59) return undefined;
+  if (tzH === 0 && tzM === 0) return 0;
+  const offset = tzH * 3600 + tzM * 60;
+  return tz[0] === "-" ? -offset : offset;
+}
+
+/**
+ * Parses an HTTP Set-Cookie Expires date using the exact same 4 strict layouts
+ * and calendar checks as the Go local-daemon parser, normalizing timestamps at
+ * or before nowUnix to EXPIRED_COOKIE_UNIX_TIMESTAMP (1).
+ */
+export function parseSetCookieDate(
+  raw: string,
+  nowUnix: number = Math.floor(Date.now() / 1000),
+): number | undefined {
+  const val = raw.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (!val || !/^[\x20-\x7e]+$/.test(val)) return undefined;
+  const lower = val.toLowerCase();
 
   let day: number;
   let monthIdx: number | undefined;
@@ -319,41 +360,36 @@ function parseSetCookieDate(raw: string, nowUnix: number): number | undefined {
   let second: number;
   let tzOffsetSec = 0;
 
-  const rfcMatch = HTTP_DATE_RFC_PATTERN.exec(val);
-  if (rfcMatch) {
-    day = Number(rfcMatch[1]);
-    monthIdx = HTTP_MONTH_INDEX.get((rfcMatch[3] ?? "").toLowerCase());
-    const rawYear = rfcMatch[4] ?? "";
-    year = Number(rawYear);
-    if (rawYear.length === 2) {
-      year = year >= 69 ? 1900 + year : 2000 + year;
-    }
-    hour = Number(rfcMatch[5]);
-    minute = Number(rfcMatch[6]);
-    second = Number(rfcMatch[7]);
-    const tz = (rfcMatch[8] ?? "").toUpperCase();
-    if (tz !== "GMT" && tz !== "UTC") {
-      const sign = tz.startsWith("-") ? -1 : 1;
-      const tzH = Number(tz.slice(1, 3));
-      const tzM = Number(tz.slice(3, 5));
-      if (tzH > 23 || tzM > 59) return undefined;
-      tzOffsetSec = sign * (tzH * 3600 + tzM * 60);
-    }
+  const m1 = HTTP_DATE_RFC1123_PATTERN.exec(lower);
+  const m2 = m1 ? null : HTTP_DATE_HYPHEN4_PATTERN.exec(lower);
+  const m3 = m1 || m2 ? null : HTTP_DATE_RFC850_PATTERN.exec(lower);
+  const m4 = m1 || m2 || m3 ? null : HTTP_DATE_ANSIC_PATTERN.exec(lower);
+  const rfc = m1 ?? m2 ?? m3;
+  if (rfc) {
+    day = Number(rfc[1]);
+    monthIdx = HTTP_MONTH_INDEX.get(rfc[2] ?? "");
+    const rawYear = Number(rfc[3]);
+    year = m3 ? (rawYear >= 69 ? 1900 + rawYear : 2000 + rawYear) : rawYear;
+    hour = Number(rfc[4]);
+    minute = Number(rfc[5]);
+    second = Number(rfc[6]);
+    const parsedTz = parseHttpDateTimezoneOffset(rfc[7] ?? "");
+    if (parsedTz === undefined) return undefined;
+    tzOffsetSec = parsedTz;
+  } else if (m4) {
+    monthIdx = HTTP_MONTH_INDEX.get(m4[1] ?? "");
+    day = Number(m4[2]);
+    hour = Number(m4[3]);
+    minute = Number(m4[4]);
+    second = Number(m4[5]);
+    year = Number(m4[6]);
   } else {
-    const ansicMatch = HTTP_DATE_ANSIC_PATTERN.exec(val);
-    if (!ansicMatch) return undefined;
-    monthIdx = HTTP_MONTH_INDEX.get((ansicMatch[1] ?? "").toLowerCase());
-    day = Number(ansicMatch[2]);
-    hour = Number(ansicMatch[3]);
-    minute = Number(ansicMatch[4]);
-    second = Number(ansicMatch[5]);
-    year = Number(ansicMatch[6]);
+    return undefined;
   }
 
   if (
     monthIdx === undefined ||
-    day < 1 ||
-    day > 31 ||
+    !isValidCalendarDate(year, monthIdx, day) ||
     hour < 0 ||
     hour > 23 ||
     minute < 0 ||
@@ -364,23 +400,9 @@ function parseSetCookieDate(raw: string, nowUnix: number): number | undefined {
     return undefined;
   }
 
-  // Strictly validate real calendar dates via UTC round-trip so JS Date
-  // rollover (e.g., 29 Feb 2025 -> 1 Mar 2025, 31 Feb 2031 -> 3 Mar 2031) is
-  // rejected identically to Go time.Parse / RFC 6265 section 5.1.1.
   const check = new Date(0);
   check.setUTCFullYear(year, monthIdx, day);
   check.setUTCHours(hour, minute, second, 0);
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== monthIdx ||
-    check.getUTCDate() !== day ||
-    check.getUTCHours() !== hour ||
-    check.getUTCMinutes() !== minute ||
-    check.getUTCSeconds() !== second
-  ) {
-    return undefined;
-  }
-
   const secs = Math.floor(check.getTime() / 1000) - tzOffsetSec;
   if (!Number.isFinite(secs)) return undefined;
   return secs > nowUnix ? secs : EXPIRED_COOKIE_UNIX_TIMESTAMP;

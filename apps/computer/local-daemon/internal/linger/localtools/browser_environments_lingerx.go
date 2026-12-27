@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1094,36 +1093,143 @@ func isSetCookieAttrSegment(segment string) bool {
 	}
 }
 
+var (
+	httpDateRFC1123Pattern = regexp.MustCompile(`^(?:(?:mon|tue|wed|thu|fri|sat|sun), +)?([0-9]{1,2}) +(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec) +([0-9]{4}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$`)
+	httpDateHyphen4Pattern = regexp.MustCompile(`^(?:(?:mon|tue|wed|thu|fri|sat|sun), +)?([0-9]{1,2})-(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)-([0-9]{4}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$`)
+	httpDateRFC850Pattern  = regexp.MustCompile(`^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday), +([0-9]{2})-(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)-([0-9]{2}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +(gmt|utc|[+-][0-9]{4})$`)
+	httpDateANSICPattern   = regexp.MustCompile(`^(?:mon|tue|wed|thu|fri|sat|sun) +(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec) {1,2}([0-9]{1,2}) +([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})? +([0-9]{4})$`)
+)
+
+var httpDateMonthNumber = map[string]int{
+	"jan": 1, "feb": 2, "mar": 3, "apr": 4,
+	"may": 5, "jun": 6, "jul": 7, "aug": 8,
+	"sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+func isValidCalendarDate(year, month, day int) bool {
+	if month < 1 || month > 12 || day < 1 {
+		return false
+	}
+	var maxDay int
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		maxDay = 31
+	case 4, 6, 9, 11:
+		maxDay = 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			maxDay = 29
+		} else {
+			maxDay = 28
+		}
+	default:
+		return false
+	}
+	return day <= maxDay
+}
+
+func parseHTTPDateTimezoneOffset(tz string) (int64, bool) {
+	if tz == "gmt" || tz == "utc" {
+		return 0, true
+	}
+	if len(tz) != 5 || (tz[0] != '+' && tz[0] != '-') {
+		return 0, false
+	}
+	tzH, errH := strconv.Atoi(tz[1:3])
+	tzM, errM := strconv.Atoi(tz[3:5])
+	if errH != nil || errM != nil || tzH > 23 || tzM > 59 {
+		return 0, false
+	}
+	if tzH == 0 && tzM == 0 {
+		return 0, true
+	}
+	offset := int64(tzH*3600 + tzM*60)
+	if tz[0] == '-' {
+		offset = -offset
+	}
+	return offset, true
+}
+
 func parseSetCookieDate(raw string, nowUnix int64) (float64, bool) {
-	val := strings.TrimSpace(raw)
+	val := strings.Trim(raw, " \t")
 	if val == "" {
 		return 0, false
 	}
-	if t, err := http.ParseTime(val); err == nil {
-		if unix := t.Unix(); unix > nowUnix {
-			return float64(unix), true
+	var b strings.Builder
+	b.Grow(len(val))
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		if ch < 0x20 || ch > 0x7e {
+			return 0, false
 		}
-		return expiredCookieUnixTimestamp, true
-	}
-	for _, layout := range []string{
-		"Mon, 02-Jan-2006 15:04:05 MST",
-		"Mon, 02-Jan-2006 15:04:05 GMT",
-		"Monday, 02-Jan-2006 15:04:05 MST",
-		"Monday, 02-Jan-2006 15:04:05 GMT",
-		"02-Jan-2006 15:04:05 MST",
-		"02-Jan-2006 15:04:05 GMT",
-		time.RFC1123,
-		time.RFC1123Z,
-		time.RFC850,
-	} {
-		if t, err := time.Parse(layout, val); err == nil {
-			if unix := t.Unix(); unix > nowUnix {
-				return float64(unix), true
-			}
-			return expiredCookieUnixTimestamp, true
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
 		}
+		b.WriteByte(ch)
 	}
-	return 0, false
+	lower := b.String()
+
+	var (
+		year, month, day     int
+		hour, minute, second int
+		tzOffsetSec          int64
+		matched              bool
+	)
+	if m := httpDateRFC1123Pattern.FindStringSubmatch(lower); m != nil {
+		day, _ = strconv.Atoi(m[1])
+		month = httpDateMonthNumber[m[2]]
+		year, _ = strconv.Atoi(m[3])
+		hour, _ = strconv.Atoi(m[4])
+		minute, _ = strconv.Atoi(m[5])
+		second, _ = strconv.Atoi(m[6])
+		var tzOK bool
+		tzOffsetSec, tzOK = parseHTTPDateTimezoneOffset(m[7])
+		matched = tzOK
+	} else if m := httpDateHyphen4Pattern.FindStringSubmatch(lower); m != nil {
+		day, _ = strconv.Atoi(m[1])
+		month = httpDateMonthNumber[m[2]]
+		year, _ = strconv.Atoi(m[3])
+		hour, _ = strconv.Atoi(m[4])
+		minute, _ = strconv.Atoi(m[5])
+		second, _ = strconv.Atoi(m[6])
+		var tzOK bool
+		tzOffsetSec, tzOK = parseHTTPDateTimezoneOffset(m[7])
+		matched = tzOK
+	} else if m := httpDateRFC850Pattern.FindStringSubmatch(lower); m != nil {
+		day, _ = strconv.Atoi(m[1])
+		month = httpDateMonthNumber[m[2]]
+		yr2, _ := strconv.Atoi(m[3])
+		if yr2 >= 69 {
+			year = 1900 + yr2
+		} else {
+			year = 2000 + yr2
+		}
+		hour, _ = strconv.Atoi(m[4])
+		minute, _ = strconv.Atoi(m[5])
+		second, _ = strconv.Atoi(m[6])
+		var tzOK bool
+		tzOffsetSec, tzOK = parseHTTPDateTimezoneOffset(m[7])
+		matched = tzOK
+	} else if m := httpDateANSICPattern.FindStringSubmatch(lower); m != nil {
+		month = httpDateMonthNumber[m[1]]
+		day, _ = strconv.Atoi(m[2])
+		hour, _ = strconv.Atoi(m[3])
+		minute, _ = strconv.Atoi(m[4])
+		second, _ = strconv.Atoi(m[5])
+		year, _ = strconv.Atoi(m[6])
+		matched = true
+	}
+	if !matched {
+		return 0, false
+	}
+	if !isValidCalendarDate(year, month, day) || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+		return 0, false
+	}
+	secs := time.Date(year, time.Month(month), day, hour, minute, second, 0, time.UTC).Unix() - tzOffsetSec
+	if secs > nowUnix {
+		return float64(secs), true
+	}
+	return expiredCookieUnixTimestamp, true
 }
 
 func parseSetCookieBoolAttr(hasEq bool, rawVal string) bool {
@@ -1331,6 +1437,10 @@ func parseHeaderCookiesForDomain(rawText, targetDomain string, nowUnix int64) []
 // Cross-domain, wildcard, public-suffix, or prefix-violating cookies are
 // rejected fail-closed so callers never inject unsafe cookies.
 func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCookieImportPreview, []parsedBrowserCookie, error) {
+	return parseManualCookiesForDomainAt(rawTargetDomain, rawText, time.Now().Unix())
+}
+
+func parseManualCookiesForDomainAt(rawTargetDomain, rawText string, nowUnix int64) (BrowserEnvCookieImportPreview, []parsedBrowserCookie, error) {
 	domain, err := normalizeManualCookieTargetDomain(rawTargetDomain)
 	if err != nil {
 		return BrowserEnvCookieImportPreview{
@@ -1434,7 +1544,7 @@ func ParseManualCookiesForDomain(rawTargetDomain, rawText string) (BrowserEnvCoo
 
 	default:
 		format = "header"
-		rawItems = parseHeaderCookiesForDomain(rawText, domain, time.Now().Unix())
+		rawItems = parseHeaderCookiesForDomain(rawText, domain, nowUnix)
 	}
 
 	if len(rawItems) == 0 {

@@ -3,6 +3,7 @@
 import type { Cookie, CookiesSetDetails, Session } from "electron";
 import { describe, expect, it, vi } from "vitest";
 
+import { parseSetCookieDate } from "./browser-environments-cookies-lingerx.js";
 import {
   importManualCookiesToSession,
   normalizeManageableDomain,
@@ -492,20 +493,27 @@ describe("browser-environments-cookies-lingerx (#2683 hardening)", () => {
       expect(invSetMock.mock.calls[0]?.[0]?.expirationDate).toBeUndefined();
     }
 
-    // Valid leap-day past -> deletion sentinel 1; valid leap-day future -> exact timestamp.
-    const validPastLeap = parseManualCookiesForDomain(
-      "github.com",
-      "Set-Cookie: sid=leap2024; Expires=Thu, 29 Feb 2024 00:00:00 GMT; Path=/",
-    );
-    expect(validPastLeap.ok).toBe(true);
-    expect(validPastLeap.cookies[0]?.expirationDate).toBe(1);
+    // Valid leap-day past -> deletion sentinel 1; valid leap-day future -> exact timestamp
+    // under a fixed UTC clock so the assertion is wall-clock independent ([R5 P3-1]).
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-27T00:00:00Z"));
+      const validPastLeap = parseManualCookiesForDomain(
+        "github.com",
+        "Set-Cookie: sid=leap2024; Expires=Thu, 29 Feb 2024 00:00:00 GMT; Path=/",
+      );
+      expect(validPastLeap.ok).toBe(true);
+      expect(validPastLeap.cookies[0]?.expirationDate).toBe(1);
 
-    const validFutureLeap = parseManualCookiesForDomain(
-      "github.com",
-      "Set-Cookie: sid=leap2028; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
-    );
-    expect(validFutureLeap.ok).toBe(true);
-    expect(validFutureLeap.cookies[0]?.expirationDate).toBe(1835395200);
+      const validFutureLeap = parseManualCookiesForDomain(
+        "github.com",
+        "Set-Cookie: sid=leap2028; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
+      );
+      expect(validFutureLeap.ok).toBe(true);
+      expect(validFutureLeap.cookies[0]?.expirationDate).toBe(1835395200);
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Omitted Max-Age and Expires remains a session cookie (expirationDate omitted).
     const sessionCookie = parseManualCookiesForDomain(
@@ -522,6 +530,78 @@ describe("browser-environments-cookies-lingerx (#2683 hardening)", () => {
     );
     const sessDetails = sessSetMock.mock.calls[0]?.[0];
     expect(sessDetails?.expirationDate).toBeUndefined();
+  });
+
+  it("[R5 P2-1 / P3-1] matches Go parseSetCookieDate 1:1 across strict HTTP-date layouts under a fixed clock", () => {
+    const fixedNowUnix = 1798329600; // 2026-12-27T00:00:00Z
+    const matrix: ReadonlyArray<readonly [string, number | undefined]> = [
+      // Fractional seconds (truncated toward zero, never rounding up)
+      ["Wed, 21 Oct 2015 07:28:00.000 GMT", 1],
+      ["Wed Jan  2 15:04:05.50 2030", 1893596645],
+      ["Wed, 21 Oct 2030 07:28:00.999 GMT", 1918798080],
+      // Valid RFC 850 (strictly full weekday + hyphenated 2-digit year)
+      ["Wednesday, 21-Oct-15 07:28:00 GMT", 1],
+      ["Tuesday, 29-Feb-28 00:00:00 GMT", 1835395200],
+      // Valid 4-digit hyphenated Netscape/RFC cookie date
+      ["Wed, 21-Oct-2015 07:28:00 GMT", 1],
+      ["Tue, 29-Feb-2028 00:00:00 GMT", 1835395200],
+      ["21-Oct-2015 07:28:00 GMT", 1],
+      // Numeric timezone offsets
+      ["Wed, 21 Oct 2030 15:28:00 +0800", 1918798080],
+      ["Wed, 21 Oct 2015 07:28:00 -0700", 1],
+      ["Wed, 21 Oct 2030 07:28:00 +2500", undefined],
+      ["Wed, 21 Oct 2030 07:28:00 +0860", undefined],
+      // Hybrid weekday/separator/year-width rejections
+      ["Wed, 21-Oct-15 07:28:00 GMT", undefined],
+      ["Wednesday, 21 Oct 2015 07:28:00 GMT", undefined],
+      ["Wed, 21 Oct 15 07:28:00 GMT", undefined],
+      ["21-Oct-15 07:28:00 GMT", undefined],
+      // Single-digit hour & ambiguous named non-GMT/UTC zones
+      ["Wed, 21 Oct 2015 7:28:00 GMT", undefined],
+      ["Wed, 21 Oct 2015 07:28:00 MST", undefined],
+      ["Wed, 21 Oct 2015 07:28:00 PST", undefined],
+      ["Wed, 21 Oct 2015 07:28:00 EST", undefined],
+      // Calendar rollovers & out-of-range fields
+      ["Sat, 29 Feb 2025 00:00:00 GMT", undefined],
+      ["Mon, 31 Feb 2031 00:00:00 GMT", undefined],
+      ["Thu, 31 Apr 2030 00:00:00 GMT", undefined],
+      ["Mon, 29 Feb 2100 00:00:00 GMT", undefined],
+      ["Wed, 00 Oct 2030 07:28:00 GMT", undefined],
+      ["Wed, 32 Oct 2030 07:28:00 GMT", undefined],
+      ["Wed, 21 Oct 2030 24:00:00 GMT", undefined],
+      ["Wed, 21 Oct 2030 00:60:00 GMT", undefined],
+      // Valid leap days
+      ["Thu, 29 Feb 2024 00:00:00 GMT", 1],
+      ["Tue, 29 Feb 2028 00:00:00 GMT", 1835395200],
+    ];
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-27T00:00:00Z"));
+      for (const [raw, wantExp] of matrix) {
+        expect(parseSetCookieDate(raw, fixedNowUnix), raw).toBe(wantExp);
+        const res = parseManualCookiesForDomain(
+          "github.com",
+          `Set-Cookie: sid=v; Expires=${raw}; Path=/`,
+        );
+        expect(res.ok, raw).toBe(true);
+        expect(res.cookies[0]?.expirationDate, raw).toBe(wantExp);
+      }
+
+      // Boundary check: at 2028-02-29T00:00:00Z, Expires == now normalizes to 1.
+      vi.setSystemTime(new Date("2028-02-29T00:00:00Z"));
+      expect(
+        parseSetCookieDate("Tue, 29 Feb 2028 00:00:00 GMT", 1835395200),
+      ).toBe(1);
+      const boundaryRes = parseManualCookiesForDomain(
+        "github.com",
+        "Set-Cookie: sid=v; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
+      );
+      expect(boundaryRes.ok).toBe(true);
+      expect(boundaryRes.cookies[0]?.expirationDate).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("checks domain consistency before dropping malformed or control-character cookies", () => {
