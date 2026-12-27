@@ -109,6 +109,7 @@ export default function PocketTheatre({
     // Only hand off the provisional stage or a surface that just went away.
     if (
       active === document.body ||
+      active === root.current?.closest("dialog[open]") ||
       active === root.current ||
       active === canvas.current ||
       active === film.current?.parentElement

@@ -37,16 +37,18 @@ class SceneBoundary extends Component<{
 }
 
 // The same modal stays open when a scene or the desk notification disappears.
-// Repair a detached focus target before paint, never replace a user's choice.
+// A cabinet tap opens on pointerup. Its trailing click can focus the dialog
+// itself. Hand off that placeholder, never a control chosen by the user.
 function useSceneFocus() {
   const container = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const root = container.current;
-    if (
-      document.activeElement !== document.body ||
-      !root?.closest("dialog[open]")
-    )
-      return;
+    const dialog = root?.closest("dialog[open]");
+    if (!root || !dialog) return;
+    const needsFocus = () =>
+      document.activeElement === document.body ||
+      document.activeElement === dialog;
+    if (!needsFocus()) return;
     const target = root.querySelector<HTMLElement>(
       '[data-autofocus], [role="combobox"], [role="slider"]',
     );
@@ -57,7 +59,7 @@ function useSceneFocus() {
       !target.closest('[hidden], .hidden, [inert], [aria-hidden="true"]')
     )
       target.focus({ preventScroll: true });
-    if (document.activeElement === document.body)
+    if (needsFocus())
       (
         root.querySelector<HTMLElement>("button[data-voice-close]") ?? root
       ).focus({ preventScroll: true });

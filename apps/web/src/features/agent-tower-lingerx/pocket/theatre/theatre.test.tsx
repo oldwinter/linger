@@ -67,6 +67,39 @@ it.each(["live", "film"] as const)(
   },
 );
 
+it.each(["live", "film"] as const)(
+  "hands keyboard control from the native dialog to the ready %s surface",
+  (mode) => {
+    const venue = vi.mocked(openVenue).mockImplementationOnce(() => vi.fn());
+    render(
+      <dialog open tabIndex={-1}>
+        <PocketTheatre
+          guest="beat_12"
+          season="spring"
+          reduce
+          onClose={vi.fn()}
+        />
+      </dialog>,
+    );
+    const dialog = screen.getByRole("dialog");
+    dialog.focus();
+    expect(dialog).toHaveFocus();
+    const controller = { act: vi.fn(), dispose: vi.fn(), configure: vi.fn() };
+    act(() => venue.mock.calls[0]![4](mode, controller));
+    const surface = screen.getByRole("button", {
+      name: mode === "live" ? "Pocket Ensemble" : /3D is unavailable/,
+    });
+    expect(surface).toHaveFocus();
+    if (mode === "live") {
+      fireEvent.keyDown(surface, { code: "Space" });
+      expect(controller.act).toHaveBeenCalledWith("toggle", expect.any(Number));
+    } else {
+      fireEvent.click(surface);
+      expect(controller.act).toHaveBeenCalledWith("toggle", undefined);
+    }
+  },
+);
+
 it("passes focus from a discarded live surface to the film control", () => {
   const { controller } = mount();
   const publish = vi.mocked(openVenue).mock.calls[0]![4];
@@ -74,6 +107,15 @@ it("passes focus from a discarded live surface to the film control", () => {
   expect(
     screen.getByRole("button", { name: /3D is unavailable/ }),
   ).toHaveFocus();
+});
+
+it("does not take focus from another dialog when a live stage becomes a film", () => {
+  const { controller } = mount();
+  render(<dialog open tabIndex={-1} aria-label="Another dialog" />);
+  const other = screen.getByRole("dialog", { name: "Another dialog" });
+  other.focus();
+  act(() => vi.mocked(openVenue).mock.calls[0]![4]("film", controller));
+  expect(other).toHaveFocus();
 });
 it("offers just the theatre exit to voice control without moving stage focus", () => {
   const { container, close } = mount();

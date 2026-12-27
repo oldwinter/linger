@@ -46,6 +46,45 @@ function holdImport() {
 const button = (name: string) => screen.getByRole("button", { name });
 const photo = () => screen.getByRole("slider", { name: "Group portrait" });
 
+it("moves from the native dialog to the photo after a cabinet tap", async () => {
+  const pending = holdImport();
+  render(<PocketDialog {...props()} />);
+  const dialog = screen.getByRole("dialog");
+  // Chromium may focus the dialog itself on the click following pointerup.
+  // jsdom needs an explicit tab index to reproduce that native focus target.
+  dialog.tabIndex = -1;
+  dialog.focus();
+  expect(dialog).toHaveFocus();
+  await pending.reveal();
+  expect(photo()).toHaveFocus();
+});
+
+it("does not take focus from a different open dialog when the album arrives", async () => {
+  const pending = holdImport();
+  render(<PocketDialog {...props()} />);
+  render(<dialog open tabIndex={-1} aria-label="Another dialog" />);
+  const other = screen.getByRole("dialog", { name: "Another dialog" });
+  other.focus();
+  await pending.reveal();
+  expect(photo()).toBeVisible();
+  expect(other).toHaveFocus();
+});
+
+it("keeps the selected retry or exit when the notification changes", async () => {
+  vi.spyOn(preload, "withLocalPreloadRetry").mockRejectedValueOnce(
+    new Error("Offline"),
+  );
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} />);
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  retry.focus();
+  rerender(<PocketDialog {...initial} notify />);
+  expect(retry).toHaveFocus();
+  button("Close").focus();
+  rerender(<PocketDialog {...initial} />);
+  expect(button("Close")).toHaveFocus();
+});
+
 it("hands focus to the exit when a scene replaces the active control and on retry", async () => {
   const initial = props();
   const { rerender } = render(<PocketDialog {...initial} />);
