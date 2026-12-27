@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -831,4 +832,118 @@ func TestPostPauseSweepFailureNeverResurrectsStalePrePauseApprovalAfterResume(t 
 			t.Fatalf("dispatched=%d, want 0", dispatched)
 		}
 	})
+}
+
+func TestCancelledZonePausedApproveRetryScopedToBoundZones(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+
+	reader := &fakeZoneReader{
+		raw: map[string]RawState{
+			"ten_retry": {
+				Rooms:  []RoomRecord{{ID: "room_out", Name: "Out", UpdatedAt: now}},
+				Agents: []AgentRecord{{ActorID: "agent_shared", DisplayName: "Shared Agent", UpdatedAt: now}},
+			},
+		},
+	}
+	dispatched := 0
+	svc := New(Config{
+		Reader:              reader,
+		ZoneContextResolver: newFakeZoneContextResolver(),
+		DataRoot:            t.TempDir(),
+		HandoffRiskAssessor: &safeTestRiskAssessor{},
+		HandoffDispatchCallback: func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+			dispatched++
+			return HandoffDispatchReceipt{MessageID: "msg_" + ev.OperationID}, nil
+		},
+		Now: func() time.Time { return now },
+	})
+	scope := Scope{AccountID: "acc_1", TenantID: "ten_retry", HumanActorID: "human_1"}
+
+	zoneB, err := svc.CreateZone(ctx, scope, CreateProjectZoneInput{
+		Title:          "Zone B",
+		MemberAgentIDs: []string{"agent_shared"},
+	})
+	if err != nil {
+		t.Fatalf("CreateZone B: %v", err)
+	}
+	reqTrue := true
+	wireRes, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "agent_shared"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_out"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Zone B approval wire",
+		RequireOwnerApproval:  &reqTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateHandoffWire: %v", err)
+	}
+	recs, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      "ten_retry",
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "agent_shared"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "ev-zone-b-retry",
+	})
+	if err != nil || len(recs) != 1 || recs[0].Status != HandoffRunStatusAwaitingApproval {
+		t.Fatalf("TriggerHandoff: recs=%+v err=%v", recs, err)
+	}
+	opID := recs[0].OperationID
+
+	// Pause Zone B -> cancels run; retrying Approve while Zone B is paused returns ErrZonePaused naming Zone B.
+	if _, err := svc.PauseZone(ctx, scope, zoneB.Zone.ZoneID); err != nil {
+		t.Fatalf("PauseZone B: %v", err)
+	}
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, opID); !errors.Is(err, ErrZonePaused) || !strings.Contains(err.Error(), zoneB.Zone.ZoneID) {
+		t.Fatalf("expected ErrZonePaused naming Zone B (%s), got %v", zoneB.Zone.ZoneID, err)
+	}
+
+	// Resume Zone B -> retrying Approve returns ErrWireCut.
+	if _, err := svc.ResumeZone(ctx, scope, zoneB.Zone.ZoneID); err != nil {
+		t.Fatalf("ResumeZone B: %v", err)
+	}
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, opID); !errors.Is(err, ErrWireCut) {
+		t.Fatalf("expected ErrWireCut after Zone B resume, got %v", err)
+	}
+
+	// Pause & resume an unrelated overlapping Zone A -> retry on cancelled Zone B run MUST stay ErrWireCut (never ErrZonePaused(Zone A)).
+	zoneA, err := svc.CreateZone(ctx, scope, CreateProjectZoneInput{
+		Title:          "Overlapping Zone A",
+		MemberAgentIDs: []string{"agent_shared"},
+	})
+	if err != nil {
+		t.Fatalf("CreateZone A: %v", err)
+	}
+	if _, err := svc.PauseZone(ctx, scope, zoneA.Zone.ZoneID); err != nil {
+		t.Fatalf("PauseZone A: %v", err)
+	}
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, opID); !errors.Is(err, ErrWireCut) {
+		t.Fatalf("unrelated overlapping Zone A pause must not turn cancelled Zone B run retry into ErrZonePaused, got %v", err)
+	}
+	// Attributed 0-binding cancelled run also returns ErrWireCut while overlapping Zone A is paused.
+	if err := svc.store.withWireLock("ten_retry", func() error {
+		st, readErr := svc.store.readHandoffStateUnlocked("ten_retry")
+		if readErr != nil {
+			return readErr
+		}
+		st.Wires[0].Runs = append(st.Wires[0].Runs, persistedHandoffRun{
+			OperationID: "op_zero_bind_cancelled", Status: HandoffRunStatusCancelled,
+			ChainID: "hchain_zero", HopCount: 1, ZoneAttributionRecorded: true,
+			ReasonCode: "zone_paused", CreatedAt: now, UpdatedAt: now,
+		})
+		return svc.store.writeHandoffStateUnlocked("ten_retry", st)
+	}); err != nil {
+		t.Fatalf("seed zero-binding cancelled run: %v", err)
+	}
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, "op_zero_bind_cancelled"); !errors.Is(err, ErrWireCut) {
+		t.Fatalf("attributed 0-binding cancelled run must return ErrWireCut, got %v", err)
+	}
+	if _, err := svc.ResumeZone(ctx, scope, zoneA.Zone.ZoneID); err != nil {
+		t.Fatalf("ResumeZone A: %v", err)
+	}
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireRes.Wire.WireID, opID); !errors.Is(err, ErrWireCut) {
+		t.Fatalf("expected ErrWireCut after Zone A resume, got %v", err)
+	}
+	if dispatched != 0 {
+		t.Fatalf("dispatched=%d, want 0", dispatched)
+	}
 }

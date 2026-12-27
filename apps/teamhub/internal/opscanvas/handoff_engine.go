@@ -1017,8 +1017,6 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					}
 					zoneBindings = resolvedBindings
 				}
-				mountedZoneIDs, mountedZoneMembers := summarizeZoneBindings(zoneBindings)
-
 				// Persist unclaimed queued run so a concurrent Cut-to-Cancel during
 				// unlocked risk evaluation cancels it deterministically with 0 dispatches.
 				run := persistedHandoffRun{
@@ -1030,8 +1028,6 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					VisitedNodeIDs:          visited,
 					ZoneAttributionRecorded: true,
 					ZoneBindings:            zoneBindings,
-					MountedZoneIDs:          mountedZoneIDs,
-					MountedZoneMembers:      mountedZoneMembers,
 					PromptRendered:          SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
 					Message:                 "Queued for risk evaluation and handoff dispatch",
 					CreatedAt:               now,
@@ -1419,7 +1415,19 @@ func (e *handoffWireEngine) ApproveRun(
 		switch r.Status {
 		case HandoffRunStatusCancelled:
 			if r.ReasonCode == "zone_paused" {
-				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+				if r.ZoneAttributionRecorded {
+					if len(r.ZoneBindings) > 0 {
+						if validator := e.getZoneAttributionValidator(); validator != nil {
+							invalidZoneID, _, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target)
+							if valErr != nil {
+								return valErr
+							}
+							if currentlyPaused {
+								return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, invalidZoneID)
+							}
+						}
+					}
+				} else if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
 					if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
 						return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
 					}
@@ -2292,7 +2300,7 @@ func (e *handoffWireEngine) CancelPendingForZone(
 }
 
 // CancelPendingForZoneWithReason transitions pending queued and
-// awaiting_approval handoff runs attributed to zoneID (via MountedZoneIDs) on
+// awaiting_approval handoff runs attributed to zoneID (via ZoneBindings) on
 // wires owned by scope.AccountID to cancelled with the given reasonCode while
 // leaving unrelated zones' runs and currently running executions untouched.
 // A blank zoneID fails closed as a no-op.

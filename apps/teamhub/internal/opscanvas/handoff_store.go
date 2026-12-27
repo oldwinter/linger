@@ -28,8 +28,6 @@ type persistedHandoffRun struct {
 	VisitedNodeIDs          []string                      `json:"visitedNodeIds,omitempty"`
 	ZoneAttributionRecorded bool                          `json:"zone_attribution_recorded,omitempty"`
 	ZoneBindings            []persistedHandoffZoneBinding `json:"zone_bindings,omitempty"`
-	MountedZoneIDs          []string                      `json:"mounted_zone_ids,omitempty"`
-	MountedZoneMembers      map[string][]string           `json:"mounted_zone_members,omitempty"`
 	ApprovalRequestID       string                        `json:"approvalRequestId,omitempty"`
 	ReasonCode              string                        `json:"reasonCode,omitempty"`
 	Message                 string                        `json:"message,omitempty"`

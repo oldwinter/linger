@@ -368,29 +368,6 @@ func (e *projectZoneEngine) HasStalePausedZoneForLegacyRun(
 	return zoneID, currentlyPaused, err
 }
 
-func summarizeZoneBindings(bindings []persistedHandoffZoneBinding) ([]string, map[string][]string) {
-	if len(bindings) == 0 {
-		return nil, nil
-	}
-	zoneIDs := make([]string, 0, len(bindings))
-	members := make(map[string][]string, len(bindings))
-	for _, b := range bindings {
-		zoneIDs = append(zoneIDs, b.ZoneID)
-		var canonical []string
-		for _, rid := range b.RoomIDs {
-			canonical = append(canonical, RoomNodeID(rid))
-		}
-		for _, aid := range b.AgentIDs {
-			canonical = append(canonical, AgentNodeID(aid))
-		}
-		sort.Strings(canonical)
-		if len(canonical) > 0 {
-			members[b.ZoneID] = canonical
-		}
-	}
-	return zoneIDs, members
-}
-
 func unionStrings(a, b []string) []string {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
