@@ -62,21 +62,50 @@ func safeShouldYield(shouldYield func() bool) (yield bool) {
 	return shouldYield()
 }
 
-func evalShouldYield(ctx context.Context, shouldYield func() bool) bool {
+func (l *Library) enterPrefetchYield() {
+	l.mu.Lock()
+	l.prefetchYieldInFlight++
+	l.mu.Unlock()
+}
+
+func (l *Library) leavePrefetchYield() {
+	l.mu.Lock()
+	if l.prefetchYieldInFlight > 0 {
+		l.prefetchYieldInFlight--
+	}
+	l.mu.Unlock()
+}
+
+func (l *Library) evalShouldYield(ctx context.Context, shouldYield func() bool) bool {
 	if shouldYield == nil {
 		return false
 	}
 	if ctx.Err() != nil {
 		return true
 	}
+	l.enterPrefetchYield()
 	resCh := make(chan bool, 1)
 	go func() {
-		resCh <- safeShouldYield(shouldYield)
+		yield := true
+		defer func() {
+			l.leavePrefetchYield()
+			resCh <- yield
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		yield = safeShouldYield(shouldYield)
 	}()
 	select {
 	case yield := <-resCh:
 		return yield
 	case <-ctx.Done():
+		timer := time.NewTimer(enginePrefetchYieldJoinTimeout)
+		defer timer.Stop()
+		select {
+		case <-resCh:
+		case <-timer.C:
+		}
 		return true
 	}
 }
@@ -132,7 +161,7 @@ func (l *Library) StageDriftedEnginesBackground(
 	}
 
 	l.mu.Lock()
-	if l.prefetchActive || l.isBackgroundPrefetchBlockedLocked() || (l.ctx != nil && l.ctx.Err() != nil) {
+	if l.prefetchActive || l.prefetchYieldInFlight > 0 || l.isBackgroundPrefetchBlockedLocked() || (l.ctx != nil && l.ctx.Err() != nil) {
 		l.mu.Unlock()
 		report.Preempted = true
 		return report
@@ -168,7 +197,7 @@ func (l *Library) StageDriftedEnginesBackground(
 		if blocked {
 			return true
 		}
-		return evalShouldYield(runCtx, shouldYield)
+		return l.evalShouldYield(runCtx, shouldYield)
 	}
 
 	if isBusy() {
@@ -252,8 +281,10 @@ func (l *Library) StageDriftedEnginesBackground(
 		if shouldYield != nil {
 			watchDone := make(chan struct{})
 			watcherExited := make(chan struct{})
+			l.enterPrefetchYield()
 			go func() {
 				defer close(watcherExited)
+				defer l.leavePrefetchYield()
 				ticker := time.NewTicker(enginePrefetchYieldPollInterval)
 				defer ticker.Stop()
 				for {
@@ -263,9 +294,29 @@ func (l *Library) StageDriftedEnginesBackground(
 					case <-stageCtx.Done():
 						return
 					case <-ticker.C:
+						select {
+						case <-watchDone:
+							return
+						case <-stageCtx.Done():
+							return
+						default:
+						}
+						if runCtx.Err() != nil {
+							return
+						}
 						if safeShouldYield(shouldYield) {
 							yieldedByWatcher.Store(true)
 							stageCancel()
+							return
+						}
+						select {
+						case <-watchDone:
+							return
+						case <-stageCtx.Done():
+							return
+						default:
+						}
+						if runCtx.Err() != nil {
 							return
 						}
 					}

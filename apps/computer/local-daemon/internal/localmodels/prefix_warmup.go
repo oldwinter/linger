@@ -733,7 +733,11 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 				}
 			}
 			l.wg.Add(1)
-			warmupCtx, warmupCancel := context.WithCancel(l.ctx)
+			parentCtx := l.launchCtx
+			if parentCtx == nil {
+				parentCtx = l.ctx
+			}
+			warmupCtx, warmupCancel := context.WithCancel(parentCtx)
 			done := make(chan struct{})
 			active := &activePrefixWarmup{fp: pending.fp, cancel: warmupCancel, done: done}
 			l.prefixWarmups[id] = active
@@ -767,8 +771,38 @@ func (l *Library) reconcilePrefixWarmupsWithOpts(
 	// replacement cannot Reserve/Commit before the stale invalidation runs.
 	l.notifyPrefixWarmupInvalidatedModels(invalidated)
 	for _, item := range toLaunch {
-		go l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.auth, item.fp, item.runner, expectedStopGen)
+		go l.runPrefixWarmup(item.ctx, item.active, item.waitFor, item.target, item.auth, item.fp, item.runner, expectedStopGen, verifyLive)
 	}
+}
+
+func (l *Library) canExecutePrefixWarmup(
+	ctx context.Context,
+	active *activePrefixWarmup,
+	target PrefixWarmupTarget,
+	fp prefixWarmupFingerprint,
+	expectedStopGen uint64,
+	verifyLive bool,
+) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+		return false
+	}
+	if l.prefixWarmups[target.ModelID] != active {
+		return false
+	}
+	if !l.canLaunchPrefixWarmupLocked(target.ModelID, fp, verifyLive) {
+		return false
+	}
+	if target.WarmupMode == PrefixWarmupModeOMLXPrefill {
+		if act := l.activity[target.ModelID]; act != nil && act.activeLeases > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Library) runPrefixWarmup(
@@ -780,6 +814,7 @@ func (l *Library) runPrefixWarmup(
 	fp prefixWarmupFingerprint,
 	runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error),
 	expectedStopGen uint64,
+	verifyLive bool,
 ) {
 	defer l.wg.Done()
 	defer active.cancel()
@@ -811,7 +846,7 @@ func (l *Library) runPrefixWarmup(
 			return
 		}
 	}
-	if ctx.Err() != nil {
+	if !l.canExecutePrefixWarmup(ctx, active, target, fp, expectedStopGen, verifyLive) {
 		return
 	}
 	if target.EndpointAPIKey == "" {
@@ -823,7 +858,7 @@ func (l *Library) runPrefixWarmup(
 			auth.specAPIKeyFile,
 		)
 	}
-	if ctx.Err() != nil {
+	if !l.canExecutePrefixWarmup(ctx, active, target, fp, expectedStopGen, verifyLive) {
 		return
 	}
 	done, err := runner(ctx, target)
@@ -1046,8 +1081,10 @@ func (l *Library) cancelPrefixWarmupLocked(modelID string) []string {
 		if active.fp.PiModel != "" && !slices.Contains(piModels, active.fp.PiModel) {
 			piModels = append(piModels, active.fp.PiModel)
 		}
-		active.cancel()
 		delete(l.prefixWarmups, modelID)
+		if active.cancel != nil {
+			active.cancel()
+		}
 	}
 	for _, cancel := range l.takeIdlePreemptLocked(modelID) {
 		cancel()
@@ -1083,8 +1120,10 @@ func (l *Library) cancelAllPrefixWarmups() {
 // Daemon restarts).
 func (l *Library) stopAllPrefixWarmupsLocked() {
 	for id, active := range l.prefixWarmups {
-		active.cancel()
 		delete(l.prefixWarmups, id)
+		if active.cancel != nil {
+			active.cancel()
+		}
 	}
 	for id := range l.idlePreempt {
 		for _, cancel := range l.takeIdlePreemptLocked(id) {

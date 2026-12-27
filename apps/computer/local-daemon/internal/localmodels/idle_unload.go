@@ -559,9 +559,28 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	if len(leased) == 0 {
 		return "", func() {}, false
 	}
-	unlock()
-	for _, cancel := range preemptCancels {
-		cancel()
+	if len(preemptCancels) > 0 {
+		hadSnapshot := l.current != nil
+		expectedInstances := make(map[string]*PiModelInstance, len(leased))
+		expectedEndpoints := make(map[string]string, len(leased))
+		for _, id := range leased {
+			if inst := l.piInstances[id]; inst != nil {
+				expectedInstances[id] = inst
+			}
+			if l.current != nil {
+				if row := l.rowByIDLocked(id); row != nil && row.Endpoint != nil {
+					expectedEndpoints[id] = row.Endpoint.BaseURL
+				}
+			}
+		}
+		unlock()
+		for _, cancel := range preemptCancels {
+			cancel()
+		}
+		lock()
+		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints) {
+			return "", func() {}, false
+		}
 	}
 
 	var once sync.Once
@@ -664,6 +683,48 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	}
 	committed = true
 	return leasedPiModel, release, true
+}
+
+func (l *Library) verifyLeasedModelsLocked(
+	trimmedSelector string,
+	startStopGen uint64,
+	hadSnapshot bool,
+	leased []string,
+	expectedInstances map[string]*PiModelInstance,
+	expectedEndpoints map[string]string,
+) bool {
+	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
+		return false
+	}
+	if isDefaultPiSelector(trimmedSelector) && l.hasPendingLifecycleTransitionLocked() {
+		return false
+	}
+	if hadSnapshot && (l.current == nil || !l.current.Available) {
+		return false
+	}
+	for _, id := range leased {
+		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+			return false
+		}
+		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
+			return false
+		}
+		if l.current != nil {
+			if !l.current.Available {
+				return false
+			}
+			row := l.rowByIDLocked(id)
+			if row == nil || row.State != "loaded" {
+				return false
+			}
+			if wantEndpoint := expectedEndpoints[id]; wantEndpoint != "" {
+				if row.Endpoint == nil || row.Endpoint.BaseURL != wantEndpoint {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // IsStandbyModel reports whether piModel names a catalog-eligible local

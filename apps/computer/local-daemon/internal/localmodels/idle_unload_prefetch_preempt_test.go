@@ -1686,3 +1686,813 @@ func TestStageDriftedEnginesBackgroundPanickingAndBlockingShouldYield(t *testing
 		assertPrefetchPreemptZero(t, lib, "after blocking pre-stage shouldYield cancelled")
 	})
 }
+
+func TestAcquireUseCheckedRejectsStaleLeaseAfterFullStopAllDuringPreemptCancel(t *testing.T) {
+	t.Run("full_stop_all_completes_during_unlocked_preempt_cancel", func(t *testing.T) {
+		for _, selector := range []string{"localmodels-lib/qwen-preempt-stopall", ""} {
+			name := "named"
+			if selector == "" {
+				name = "default"
+			}
+			t.Run(name, func(t *testing.T) {
+				const (
+					modelID     = "qwen-preempt-stopall"
+					piModel     = "localmodels-lib/qwen-preempt-stopall"
+					endpointURL = "http://127.0.0.1:18301/v1"
+				)
+				lib, fake := newDriftedPrefetchTestLibrary(t, modelID, piModel, fastStageDoneScript())
+				fake.write("stack-down-all.json", map[string]any{
+					"schema": stackDownSchema,
+					"scope":  "all",
+					"ok":     true,
+					"parts": []any{
+						map[string]any{"name": modelID, "task": "library", "action": "stopped", "detail": ""},
+					},
+					"notes": []any{},
+					"subsystems": map[string]any{
+						"stack":    map[string]any{"stopped": []any{}, "skipped": []any{}, "errors": []any{}},
+						"library":  map[string]any{"stopped": []any{modelID}, "skipped": []any{}, "errors": []any{}},
+						"sidecars": map[string]any{"stopped": []any{}, "skipped": []any{"speech", "tts"}, "errors": []any{}},
+					},
+				})
+
+				var stopErr error
+				var stopOK bool
+				var stoppingAfter int
+				var stopGenAfter uint64
+				lib.mu.Lock()
+				lib.current.Models[0].Endpoint = &wire.LocalModelEndpoint{BaseURL: endpointURL}
+				lib.observePiModelLocked(modelID, piModel, endpointURL)
+				startStopGen := lib.stopGen
+				lib.idlePreempt[modelID] = []*idleWarmupHandle{
+					{
+						cancel: func() {
+							res, err := lib.StopAll(t.Context(), StopOptions{Timeout: 5 * time.Second})
+							stopOK, stopErr = res.OK, err
+							lib.mu.Lock()
+							stoppingAfter = lib.stoppingCount
+							stopGenAfter = lib.stopGen
+							lib.mu.Unlock()
+						},
+					},
+				}
+				lib.mu.Unlock()
+
+				leasedModel, release, ok := lib.AcquireUseChecked(selector)
+				if stopErr != nil || !stopOK {
+					if ok {
+						release()
+					}
+					t.Fatalf("StopAll inside preempt cancel = (ok=%v, err=%v), want ok/nil", stopOK, stopErr)
+				}
+				if stoppingAfter != 0 || stopGenAfter <= startStopGen {
+					if ok {
+						release()
+					}
+					t.Fatalf("expected full StopAll completion (stoppingCount=%d stopGen=%d startStopGen=%d)", stoppingAfter, stopGenAfter, startStopGen)
+				}
+				if ok || leasedModel != "" {
+					release()
+					t.Fatalf("AcquireUseChecked(%q) after full StopAll during preempt cancel = (%q, _, %v), want (\"\", _, false)", selector, leasedModel, ok)
+				}
+				release()
+				release()
+				if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+					t.Fatalf("ActiveInferenceLeaseCount after stale lease rejection = %d, want 0", got)
+				}
+				assertPrefetchPreemptZero(t, lib, "after stale lease rejected post-StopAll")
+			})
+		}
+	})
+
+	t.Run("model_reloaded_or_idled_during_unlocked_preempt_cancel", func(t *testing.T) {
+		const (
+			modelID     = "qwen-preempt-epoch"
+			piModel     = "localmodels-lib/qwen-preempt-epoch"
+			endpointURL = "http://127.0.0.1:18302/v1"
+		)
+		lib, _ := newDriftedPrefetchTestLibrary(t, modelID, piModel, fastStageDoneScript())
+		lib.mu.Lock()
+		lib.current.Models[0].Endpoint = &wire.LocalModelEndpoint{BaseURL: endpointURL}
+		lib.observePiModelLocked(modelID, piModel, endpointURL)
+		lib.idlePreempt[modelID] = []*idleWarmupHandle{
+			{
+				cancel: func() {
+					// Simulate an unload+reload changing the continuous load identity
+					// without bumping stopGen while AcquireUseChecked is unlocked.
+					lib.mu.Lock()
+					lib.current.Models[0].Endpoint = &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18399/v1"}
+					lib.observePiModelLocked(modelID, piModel, "http://127.0.0.1:18399/v1")
+					lib.mu.Unlock()
+				},
+			},
+		}
+		lib.mu.Unlock()
+
+		leasedModel, release, ok := lib.AcquireUseChecked(piModel)
+		if ok || leasedModel != "" {
+			release()
+			t.Fatalf("AcquireUseChecked after epoch swap during preempt cancel = (%q, _, %v), want (\"\", _, false)", leasedModel, ok)
+		}
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount after epoch mismatch = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after epoch mismatch during preempt cancel")
+	})
+}
+
+func TestEngineUpgradeErrorHoldsOccupancyUntilChildExits(t *testing.T) {
+	t.Run("direct_stage_only_error_blocks_second_stage_only_until_child_exits", func(t *testing.T) {
+		const (
+			modelID = "qwen-upgrade-err-direct"
+			piModel = "localmodels-lib/qwen-upgrade-err-direct"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		exitGate := filepath.Join(fake.state, "gate-direct-error-exit")
+		if err := os.WriteFile(exitGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(exitGate) })
+
+		// Emit an immediate error event, then hold the child process open until
+		// exitGate is removed so we can deterministically verify occupancy while
+		// the failing child is still tearing down.
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"error","code":"DOWNLOAD_FAILED","detail":"staging mirror interrupted"}`)},
+				{WaitFile: "gate-direct-error-exit", Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":false,"upgraded":[],"failed":["` + modelID + `"],"rolled_back":[]}`)},
+			},
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		lib.Refresh(t.Context())
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !answered || refusal == nil || refusal.Code != "DOWNLOAD_FAILED" {
+			t.Fatalf("Act(upgrade_engine) = (%+v, %v), want DOWNLOAD_FAILED refusal", refusal, answered)
+		}
+
+		// Even though the error refusal was delivered, child #1 has not exited.
+		// Occupancy must remain held and block both background prefetch and any
+		// second direct upgrade --stage-only call.
+		waitFor(t, "pre-launch exited while upgrade launch slot stays held", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 1 && lib.activeUpgradeModels[modelID] == 1
+		})
+		if got := lib.ActiveJobCount(); got != 1 {
+			t.Fatalf("ActiveJobCount while failing upgrade child is still running = %d, want 1", got)
+		}
+
+		for range 8 {
+			if rep := lib.StageDriftedEnginesBackground(t.Context(), "darwin", nil); !rep.Preempted || len(rep.Staged) > 0 {
+				t.Fatalf("background prefetch launched second --stage-only before first child exited: %+v", rep)
+			}
+		}
+		secondRefusal, secondAnswered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !secondAnswered || secondRefusal == nil || secondRefusal.Code != "JOB_RUNNING" {
+			t.Fatalf("second Act while first child still exiting = (%+v, %v), want JOB_RUNNING", secondRefusal, secondAnswered)
+		}
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("stage-only calls before first child exited = %d, want 1; calls=%v", got, fake.calls())
+		}
+
+		// Allow child #1 to finish exiting; occupancy must then drop cleanly to 0.
+		if err := os.Remove(exitGate); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "failing direct upgrade child exits and releases occupancy", func() bool {
+			lib.mu.Lock()
+			cleared := lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0
+		})
+		assertPrefetchPreemptZero(t, lib, "after failing direct upgrade child exited")
+
+		// A fresh background prefetch pass now succeeds cleanly.
+		fake.script("upgrade-stage", fastStageDoneScript())
+		rep := lib.StageDriftedEnginesBackground(t.Context(), "darwin", nil)
+		if rep.Preempted || len(rep.Staged) != 1 || rep.Staged[0] != modelID {
+			t.Fatalf("StageDriftedEnginesBackground after child exit = %+v, want Staged=[%s]", rep, modelID)
+		}
+	})
+
+	t.Run("deferred_stage_only_error_blocks_second_stage_only_until_child_exits", func(t *testing.T) {
+		const (
+			modelID = "qwen-upgrade-err-deferred"
+			piModel = "localmodels-lib/qwen-upgrade-err-deferred"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		exitGate := filepath.Join(fake.state, "gate-deferred-error-exit")
+		if err := os.WriteFile(exitGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Remove(exitGate) })
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"error","code":"DOWNLOAD_FAILED","detail":"deferred staging mirror interrupted"}`)},
+				{WaitFile: "gate-deferred-error-exit", Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":false,"upgraded":[],"failed":["` + modelID + `"],"rolled_back":[]}`)},
+			},
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		lib.Refresh(t.Context())
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(upgrade_engine, defer_until_idle) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		releaseLease()
+		waitForStageOnlyCall(t, fake, modelID, 1)
+		waitFor(t, "deferred upgrade entered activeUpgradeLaunches", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 1 && lib.activeUpgradeModels[modelID] == 1
+		})
+
+		// Hammer both background prefetch and direct upgrade past multiple tail
+		// poll intervals while the error event has been consumed and the child is
+		// still alive on exitGate.
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if rep := lib.StageDriftedEnginesBackground(t.Context(), "darwin", nil); !rep.Preempted || len(rep.Staged) > 0 {
+				t.Fatalf("background prefetch slipped in while deferred error child still running: %+v", rep)
+			}
+			r, ans := lib.Act(t.Context(), Action{Name: ActionUpgradeEngine, Model: modelID}, soon())
+			if !ans || r == nil || r.Code != "JOB_RUNNING" {
+				t.Fatalf("direct Act slipped in while deferred error child still running: (%+v, %v)", r, ans)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("stage-only calls before deferred child exited = %d, want 1; calls=%v", got, fake.calls())
+		}
+
+		if err := os.Remove(exitGate); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "deferred failing child exits and records failure notice", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			cleared := lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0 && row != nil && row.EngineUpdate != nil && row.EngineUpdate.UpgradeState == engineUpgradeStateFailed
+		})
+	})
+}
+
+func TestStageDriftedEnginesBackgroundDetachedPredicateNeverStealsNextPassOneShotCAS(t *testing.T) {
+	t.Run("detached_watcher_never_loops_or_steals_pass2_oneshot_cas", func(t *testing.T) {
+		const (
+			modelID = "qwen-detached-watcher-cas"
+			piModel = "localmodels-lib/qwen-detached-watcher-cas"
+		)
+		slowScript := fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"progress"}`)},
+				{DelayMS: 30000, Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"done","staged":true}`)},
+			},
+		}
+		lib, fake := newDriftedPrefetchTestLibrary(t, modelID, piModel, slowScript)
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+
+		var (
+			oneShot          atomic.Bool
+			armPass1Block    atomic.Bool
+			pass1WatcherCall atomic.Int32
+			pass1ExtraCalls  atomic.Int32
+			pass1StoleCAS    atomic.Bool
+			pass2Consumed    atomic.Bool
+			pass2Invoked     atomic.Int32
+		)
+		pass1Blocked := make(chan struct{})
+		unblockPass1 := make(chan struct{})
+		var blockOnce sync.Once
+		unblockOnce := sync.OnceFunc(func() { close(unblockPass1) })
+		defer unblockOnce()
+
+		pass1ShouldYield := func() bool {
+			if !armPass1Block.Load() {
+				return false
+			}
+			n := pass1WatcherCall.Add(1)
+			if n == 1 {
+				blockOnce.Do(func() { close(pass1Blocked) })
+				<-unblockPass1
+				return false
+			}
+			// A buggy detached watcher looping after its slow call returned false
+			// would arrive here and steal Pass 2's one-shot CAS signal.
+			pass1ExtraCalls.Add(1)
+			if oneShot.CompareAndSwap(true, false) {
+				pass1StoleCAS.Store(true)
+				return true
+			}
+			return false
+		}
+		pass2ShouldYield := func() bool {
+			pass2Invoked.Add(1)
+			if oneShot.CompareAndSwap(true, false) {
+				pass2Consumed.Store(true)
+				return true
+			}
+			return false
+		}
+
+		pass1Done := make(chan EnginePrefetchReport, 1)
+		go func() {
+			pass1Done <- lib.StageDriftedEnginesBackground(ctx1, "darwin", pass1ShouldYield)
+		}()
+		waitForStageOnlyCall(t, fake, modelID, 1)
+		armPass1Block.Store(true)
+
+		select {
+		case <-pass1Blocked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Pass 1 watcher to block inside shouldYield")
+		}
+
+		// Cancel Pass 1; it must detach promptly while its old watcher goroutine
+		// is still blocked in shouldYield.
+		cancel1()
+		select {
+		case rep1 := <-pass1Done:
+			if !rep1.Preempted || len(rep1.Failed) != 0 {
+				t.Fatalf("Pass 1 report = %+v, want Preempted=true Failed=[]", rep1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Pass 1 stalled waiting on blocking watcher")
+		}
+		assertPrefetchPreemptZero(t, lib, "immediately after Pass 1 detached")
+
+		// While Pass 1's detached predicate is still in flight, Pass 2 must fail
+		// closed without starting or invoking its predicate.
+		if repOverlap := lib.StageDriftedEnginesBackground(t.Context(), "darwin", pass2ShouldYield); !repOverlap.Preempted {
+			t.Fatalf("overlapping Pass 2 while Pass 1 predicate still in flight = %+v, want Preempted=true", repOverlap)
+		}
+		if got := pass2Invoked.Load(); got != 0 {
+			t.Fatalf("overlapping Pass 2 invoked shouldYield %d times, want 0", got)
+		}
+
+		// Unblock Pass 1's slow call; it must exit without making any second
+		// shouldYield call even if a tick accumulated while it was blocked.
+		unblockOnce()
+		waitFor(t, "Pass 1 detached watcher exits", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.prefetchYieldInFlight == 0
+		})
+		if got := pass1ExtraCalls.Load(); got != 0 {
+			t.Fatalf("detached Pass 1 watcher invoked shouldYield %d extra times after cancel, want 0", got)
+		}
+
+		// Start Pass 2 and arm the one-shot CAS; Pass 2 alone must consume it.
+		pass2Done := make(chan EnginePrefetchReport, 1)
+		go func() {
+			pass2Done <- lib.StageDriftedEnginesBackground(t.Context(), "darwin", pass2ShouldYield)
+		}()
+		waitForStageOnlyCall(t, fake, modelID, 2)
+		oneShot.Store(true)
+
+		select {
+		case rep2 := <-pass2Done:
+			if !rep2.Preempted || len(rep2.Failed) != 0 {
+				t.Fatalf("Pass 2 report = %+v, want Preempted=true Failed=[]", rep2)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Pass 2 did not observe its own one-shot CAS signal")
+		}
+		if pass1StoleCAS.Load() {
+			t.Fatal("detached Pass 1 watcher stole Pass 2 one-shot CAS signal")
+		}
+		if !pass2Consumed.Load() {
+			t.Fatal("expected Pass 2 to consume its own one-shot CAS signal")
+		}
+		assertPrefetchPreemptZero(t, lib, "after Pass 2 consumed one-shot CAS")
+	})
+
+	t.Run("detached_prestage_eval_fences_pass2_and_never_steals_cas", func(t *testing.T) {
+		const (
+			modelID = "qwen-detached-eval-cas"
+			piModel = "localmodels-lib/qwen-detached-eval-cas"
+		)
+		slowScript := fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"progress"}`)},
+				{DelayMS: 30000, Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"done","staged":true}`)},
+			},
+		}
+		lib, fake := newDriftedPrefetchTestLibrary(t, modelID, piModel, slowScript)
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+
+		var (
+			oneShot       atomic.Bool
+			pass1StoleCAS atomic.Bool
+			pass2Consumed atomic.Bool
+			pass2Invoked  atomic.Int32
+		)
+		pass1Entered := make(chan struct{})
+		unblockPass1 := make(chan struct{})
+		var enterOnce sync.Once
+		unblockOnce := sync.OnceFunc(func() { close(unblockPass1) })
+		defer unblockOnce()
+
+		pass1ShouldYield := func() bool {
+			enterOnce.Do(func() { close(pass1Entered) })
+			<-unblockPass1
+			if oneShot.CompareAndSwap(true, false) {
+				pass1StoleCAS.Store(true)
+				return true
+			}
+			return false
+		}
+		pass2ShouldYield := func() bool {
+			pass2Invoked.Add(1)
+			if oneShot.CompareAndSwap(true, false) {
+				pass2Consumed.Store(true)
+				return true
+			}
+			return false
+		}
+
+		pass1Done := make(chan EnginePrefetchReport, 1)
+		go func() {
+			pass1Done <- lib.StageDriftedEnginesBackground(ctx1, "darwin", pass1ShouldYield)
+		}()
+		select {
+		case <-pass1Entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Pass 1 pre-stage evalShouldYield to block")
+		}
+
+		cancel1()
+		select {
+		case rep1 := <-pass1Done:
+			if !rep1.Preempted {
+				t.Fatalf("Pass 1 report = %+v, want Preempted=true", rep1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Pass 1 stalled on blocking pre-stage shouldYield")
+		}
+
+		// Pass 2 must be fenced while Pass 1's detached evalShouldYield goroutine
+		// is still running, so Pass 1 cannot unblock into Pass 2 and steal CAS.
+		if repOverlap := lib.StageDriftedEnginesBackground(t.Context(), "darwin", pass2ShouldYield); !repOverlap.Preempted {
+			t.Fatalf("overlapping Pass 2 = %+v, want Preempted=true", repOverlap)
+		}
+		if got := pass2Invoked.Load(); got != 0 {
+			t.Fatalf("overlapping Pass 2 invoked shouldYield %d times, want 0", got)
+		}
+
+		unblockOnce()
+		waitFor(t, "Pass 1 detached evalShouldYield exits", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.prefetchYieldInFlight == 0
+		})
+
+		pass2Done := make(chan EnginePrefetchReport, 1)
+		go func() {
+			pass2Done <- lib.StageDriftedEnginesBackground(t.Context(), "darwin", pass2ShouldYield)
+		}()
+		waitForStageOnlyCall(t, fake, modelID, 1)
+		oneShot.Store(true)
+
+		select {
+		case rep2 := <-pass2Done:
+			if !rep2.Preempted || len(rep2.Failed) != 0 {
+				t.Fatalf("Pass 2 report = %+v, want Preempted=true Failed=[]", rep2)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Pass 2 did not observe one-shot CAS after Pass 1 exited")
+		}
+		if pass1StoleCAS.Load() {
+			t.Fatal("Pass 1 stole Pass 2 one-shot CAS")
+		}
+		if !pass2Consumed.Load() {
+			t.Fatal("expected Pass 2 to consume its own one-shot CAS")
+		}
+	})
+}
+
+func TestQueuedPrefixWarmupRetryAbortsWhenStopAllStartsWhileWaitingOnPredecessor(t *testing.T) {
+	setupQueuedRetry := func(t *testing.T) (*Library, string, func(), *atomic.Int32) {
+		t.Helper()
+		const (
+			modelA = "omlx-queued-stopall"
+			piA    = "localmodels-lib/omlx-queued-stopall"
+		)
+		w1Entered := make(chan struct{})
+		releaseW1 := make(chan struct{})
+		var w1Once sync.Once
+		releaseOnce := sync.OnceFunc(func() { close(releaseW1) })
+		t.Cleanup(releaseOnce)
+
+		var calls atomic.Int32
+		lib := New(Options{
+			WarmupOMLXPrefix: func(_ context.Context, _ PrefixWarmupTarget) (bool, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					w1Once.Do(func() { close(w1Entered) })
+					<-releaseW1
+					return false, context.Canceled
+				}
+				return true, nil
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		now := time.Now()
+		snap := &wire.LocalModelsSnapshot{
+			Available:   true,
+			ToolVersion: "0.2.10",
+			Models: []wire.LocalModel{
+				{
+					ID:       modelA,
+					PiModel:  piA,
+					State:    "loaded",
+					Engine:   EngineOMLX,
+					Endpoint: &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18401/v1"},
+				},
+			},
+		}
+		fpA := prefixWarmupFingerprintFor(snap.ToolVersion, PrefixWarmupTarget{
+			ModelID:         modelA,
+			PiModel:         piA,
+			Engine:          EngineOMLX,
+			WarmupMode:      PrefixWarmupModeOMLXPrefill,
+			EndpointBaseURL: "http://127.0.0.1:18401/v1",
+		})
+		lib.mu.Lock()
+		lib.current = snap
+		lib.prefixWarmupRetries[modelA] = prefixWarmupRetryState{
+			fp:          fpA,
+			attempts:    1,
+			nextRetryAt: now.Add(-time.Second),
+			stopGen:     lib.stopGen,
+		}
+		stopGen := lib.stopGen
+		lib.mu.Unlock()
+
+		// Launch predecessor W1 and hold it inside WarmupOMLXPrefix.
+		lib.reconcilePrefixWarmups(snap, stopGen)
+		select {
+		case <-w1Entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for predecessor warmup W1 to start")
+		}
+
+		// AcquireUse preempts W1 (removing it from prefixWarmups and marking
+		// retry awaitingIdle) while W1 is still unwinding before closing done.
+		_, releaseLease, ok := lib.AcquireUseChecked(piA)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		// Release lease to queue retry W2 waiting on W1's done channel.
+		releaseLease()
+		waitFor(t, "queued retry W2 waiting on predecessor W1", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return len(lib.prefixWarmupInFlight[modelA]) == 2
+		})
+		return lib, modelA, releaseOnce, &calls
+	}
+
+	t.Run("stop_all_begins_while_queued_retry_waits_on_predecessor", func(t *testing.T) {
+		lib, modelA, releaseW1, calls := setupQueuedRetry(t)
+
+		endStop := lib.beginStopAll()
+		releaseW1()
+
+		waitFor(t, "predecessor and aborted retry exit cleanly", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return len(lib.prefixWarmups) == 0 && len(lib.prefixWarmupInFlight[modelA]) == 0
+		})
+		endStop()
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("WarmupOMLXPrefix call count = %d, want 1 (queued retry must not launch during StopAll)", got)
+		}
+	})
+
+	t.Run("full_stop_all_cycle_completes_before_predecessor_exits", func(t *testing.T) {
+		lib, modelA, releaseW1, calls := setupQueuedRetry(t)
+
+		// Even if StopAll completes (stoppingCount back to 0, stopGen bumped)
+		// before W1 exits, queued retry W2 must abort cleanly.
+		endStop := lib.beginStopAll()
+		endStop()
+		releaseW1()
+
+		waitFor(t, "predecessor and aborted retry exit cleanly after StopAll cycle", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return len(lib.prefixWarmups) == 0 && len(lib.prefixWarmupInFlight[modelA]) == 0
+		})
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("WarmupOMLXPrefix call count = %d, want 1 (queued retry must not launch after StopAll)", got)
+		}
+	})
+
+	t.Run("unload_reservation_while_waiting_aborts_without_context_cancel", func(t *testing.T) {
+		lib, modelA, releaseW1, calls := setupQueuedRetry(t)
+
+		// tryReserveUnloadLocked does not cancel W2's context directly, so W2
+		// wakes strictly from <-prevDone and must re-check live state under l.mu.
+		lib.mu.Lock()
+		releaseUnload, err := lib.tryReserveUnloadLocked([]string{modelA}, false)
+		lib.mu.Unlock()
+		if err != nil {
+			t.Fatalf("tryReserveUnloadLocked failed: %v", err)
+		}
+		defer releaseUnload()
+
+		releaseW1()
+		waitFor(t, "predecessor and aborted retry exit cleanly during unload", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return len(lib.prefixWarmups) == 0 && len(lib.prefixWarmupInFlight[modelA]) == 0
+		})
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("WarmupOMLXPrefix call count = %d, want 1 (queued retry must not launch during unload)", got)
+		}
+	})
+}
+
+func TestDeferredEngineUpgradeCancelPanicBeforeHandoffRollsBackPreLaunchAndActiveJobs(t *testing.T) {
+	t.Run("idle_preempt_cancel_panic_inside_prepare_rolls_back", func(t *testing.T) {
+		const (
+			modelA = "qwen-panic-handoff-a"
+			piA    = "localmodels-lib/qwen-panic-handoff-a"
+			modelB = "qwen-panic-handoff-b"
+			piB    = "localmodels-lib/qwen-panic-handoff-b"
+		)
+		lib, _ := newDriftedPrefetchTestLibrary(t, modelA, piA, fastStageDoneScript())
+		lib.mu.Lock()
+		lib.current.Models = append(lib.current.Models, wire.LocalModel{
+			ID:      modelB,
+			PiModel: piB,
+			State:   "loaded",
+			Engine:  "llama.cpp",
+		})
+		lib.mu.Unlock()
+
+		_, release, ok := lib.AcquireUseChecked("")
+		if !ok {
+			t.Fatal("AcquireUseChecked(\"\") failed")
+		}
+
+		// Queue staged deferred upgrades on both models; modelA succeeds
+		// prepareDeferredEngineUpgradeLocked while modelB panics inside
+		// cancelPrefixWarmupLocked before descriptor handoff completes.
+		lib.mu.Lock()
+		lib.pendingEngineUpgrades[modelA] = pendingEngineUpgrade{
+			action: Action{Name: ActionUpgradeEngine, Model: modelA, DeferUntilIdle: true},
+			staged: true,
+		}
+		lib.pendingEngineUpgrades[modelB] = pendingEngineUpgrade{
+			action: Action{Name: ActionUpgradeEngine, Model: modelB, DeferUntilIdle: true},
+			staged: true,
+		}
+		lib.idlePreempt[modelB] = []*idleWarmupHandle{
+			{cancel: func() { panic("injected cancel panic before descriptor handoff") }},
+		}
+		lib.mu.Unlock()
+
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			release()
+		}()
+		if !panicked {
+			t.Fatal("expected release() to propagate injected cancel panic")
+		}
+
+		lib.mu.Lock()
+		preLaunch := lib.activePreLaunch
+		preLaunchZeroNil := lib.preLaunchZero == nil
+		upgradesLen := len(lib.engineUpgrades)
+		jobsLen := len(lib.jobs)
+		lib.mu.Unlock()
+
+		if preLaunch != 0 || !preLaunchZeroNil {
+			t.Fatalf("after panic: activePreLaunch=%d preLaunchZeroNil=%v, want 0/true", preLaunch, preLaunchZeroNil)
+		}
+		if upgradesLen != 0 || jobsLen != 0 {
+			t.Fatalf("after panic: engineUpgrades=%d jobs=%d, want 0/0", upgradesLen, jobsLen)
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount after cancel panic before handoff = %d, want 0", got)
+		}
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount after cancel panic = %d, want 0", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload after cancel panic = true, want false")
+		}
+		assertPrefetchPreemptZero(t, lib, "after cancel panic before descriptor handoff")
+
+		// Background prefetch must remain completely unblocked.
+		rep := lib.StageDriftedEnginesBackground(t.Context(), "darwin", nil)
+		if rep.Preempted || len(rep.Staged) != 1 || rep.Staged[0] != modelA {
+			t.Fatalf("StageDriftedEnginesBackground after cancel panic = %+v, want Staged=[%s]", rep, modelA)
+		}
+	})
+
+	t.Run("prefix_warmup_cancel_panic_inside_prepare_rolls_back", func(t *testing.T) {
+		const (
+			modelID = "qwen-panic-warmup-cancel"
+			piModel = "localmodels-lib/qwen-panic-warmup-cancel"
+		)
+		lib, _ := newDriftedPrefetchTestLibrary(t, modelID, piModel, fastStageDoneScript())
+
+		_, release, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+
+		lib.mu.Lock()
+		lib.pendingEngineUpgrades[modelID] = pendingEngineUpgrade{
+			action: Action{Name: ActionUpgradeEngine, Model: modelID, DeferUntilIdle: true},
+			staged: true,
+		}
+		lib.prefixWarmups[modelID] = &activePrefixWarmup{
+			fp:     prefixWarmupFingerprint{PiModel: piModel, WarmupMode: PrefixWarmupModeStrataPin},
+			cancel: func() { panic("injected prefix warmup cancel panic") },
+			done:   make(chan struct{}),
+		}
+		lib.mu.Unlock()
+
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			release()
+		}()
+		if !panicked {
+			t.Fatal("expected release() to propagate injected prefix warmup cancel panic")
+		}
+
+		lib.mu.Lock()
+		preLaunch := lib.activePreLaunch
+		preLaunchZeroNil := lib.preLaunchZero == nil
+		warmupsLen := len(lib.prefixWarmups)
+		lib.mu.Unlock()
+
+		if preLaunch != 0 || !preLaunchZeroNil {
+			t.Fatalf("after panic: activePreLaunch=%d preLaunchZeroNil=%v, want 0/true", preLaunch, preLaunchZeroNil)
+		}
+		if warmupsLen != 0 {
+			t.Fatalf("after panic: prefixWarmups=%d, want 0", warmupsLen)
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount after prefix warmup cancel panic = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after prefix warmup cancel panic")
+	})
+}

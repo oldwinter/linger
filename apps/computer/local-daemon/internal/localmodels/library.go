@@ -223,6 +223,7 @@ type Library struct {
 	onPrefixWarmupInvalidated    func(piModel string)
 	prefetchCancel               context.CancelFunc
 	prefetchActive               bool
+	prefetchYieldInFlight        int
 	prefetchUserPreempt          int
 	stagedPrefetchTargets        map[string]string
 	prefixWarmupInFlight         map[string][]<-chan struct{}
@@ -276,8 +277,10 @@ type Library struct {
 	engineUpgradeNotices map[string]*engineUpgradeNotice
 	engineUpgradeSeq     uint64
 	// activeUpgradeLaunches counts started engine-upgrade processes after
-	// leavePreLaunch until superviseEngineUpgrade claims engineUpgrades or exits.
+	// leavePreLaunch until superviseEngineUpgrade claims engineUpgrades or
+	// exits; activeUpgradeModels tracks the same occupancy per model ID.
 	activeUpgradeLaunches int
+	activeUpgradeModels   map[string]int
 	// healthURLs caches validated explicit loopback health_url endpoints from
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
@@ -425,6 +428,7 @@ func New(options Options) *Library {
 		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
 		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
 		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
+		activeUpgradeModels:   make(map[string]int),
 		healthURLs:            make(map[string]cachedHealthEndpoint),
 		diskEngines:           make(map[string]string),
 		thinkingControls:      make(map[string]string),
@@ -517,9 +521,9 @@ func (l *Library) ActiveInferenceLeaseCount() int {
 }
 
 func (l *Library) cancelBackgroundPrefetchLocked() {
-	if l.prefetchCancel != nil {
-		l.prefetchCancel()
+	if cancel := l.prefetchCancel; cancel != nil {
 		l.prefetchCancel = nil
+		cancel()
 	}
 }
 
@@ -727,13 +731,19 @@ func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelAct
 	return l.enterPreLaunchLocked()
 }
 
-func (l *Library) leavePreLaunch() {
-	l.mu.Lock()
-	l.activePreLaunch--
+func (l *Library) leavePreLaunchLocked() {
+	if l.activePreLaunch > 0 {
+		l.activePreLaunch--
+	}
 	if l.activePreLaunch == 0 && l.preLaunchZero != nil {
 		close(l.preLaunchZero)
 		l.preLaunchZero = nil
 	}
+}
+
+func (l *Library) leavePreLaunch() {
+	l.mu.Lock()
+	l.leavePreLaunchLocked()
 	l.mu.Unlock()
 }
 
@@ -759,6 +769,16 @@ func (l *Library) beginStopAll() func() {
 	l.cancelStartupRestoreLocked()
 	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
+	for id, active := range l.prefixWarmups {
+		delete(l.prefixWarmups, id)
+		if active.cancel != nil {
+			active.cancel()
+		}
+	}
+	for id := range l.prefixWarmupRetries {
+		l.clearPrefixWarmupRetryLocked(id)
+	}
+	clear(l.prefixWarmed)
 	stopCrashLogs := l.crashAutoRestartCancelAllLocked("stop_all")
 	l.stoppingCount++
 	l.stopGen++
