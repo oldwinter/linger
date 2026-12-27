@@ -1128,71 +1128,96 @@ function OpsCanvasWorkspace({
             setGeometries(next);
           };
 
-          const ops: Promise<{
-            readonly mode: "add" | "remove";
-            readonly mountedRefCount: number;
-            readonly revokedRefCount: number;
-          }>[] = [];
+          const enteredToRun: string[] = [];
+          const leftToRun: string[] = [];
+          const lockedKeys: string[] = [];
 
           for (const zoneId of diff.enteredZoneIds) {
             const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
             if (zoneMemberInFlightRef.current.has(lockKey)) continue;
             zoneMemberInFlightRef.current.add(lockKey);
-            ops.push(
-              addZoneMemberMutation
-                .mutateAsync({
-                  member: memberRef,
-                  tenantId: requestedTenantId,
-                  zoneId,
-                })
-                .then((res) => ({
-                  mode: "add" as const,
-                  mountedRefCount: res?.mountedRefCount ?? 0,
-                  revokedRefCount: res?.revokedRefCount ?? 0,
-                }))
-                .finally(() => {
-                  zoneMemberInFlightRef.current.delete(lockKey);
-                }),
-            );
+            lockedKeys.push(lockKey);
+            enteredToRun.push(zoneId);
           }
 
           for (const zoneId of diff.leftZoneIds) {
             const lockKey = `${zoneId}:${memberRef.kind}:${memberRef.id}`;
             if (zoneMemberInFlightRef.current.has(lockKey)) continue;
             zoneMemberInFlightRef.current.add(lockKey);
-            ops.push(
-              removeZoneMemberMutation
-                .mutateAsync({
-                  member: memberRef,
-                  tenantId: requestedTenantId,
-                  zoneId,
-                })
-                .then((res) => ({
-                  mode: "remove" as const,
-                  mountedRefCount: res?.mountedRefCount ?? 0,
-                  revokedRefCount: res?.revokedRefCount ?? 0,
-                }))
-                .finally(() => {
-                  zoneMemberInFlightRef.current.delete(lockKey);
-                }),
-            );
+            lockedKeys.push(lockKey);
+            leftToRun.push(zoneId);
           }
 
-          if (ops.length > 0) {
+          if (enteredToRun.length > 0 || leftToRun.length > 0) {
             pendingDragCoordsRef.current.set(nodeId, droppedPos);
             reportActionError(null);
-            void Promise.all(ops)
-              .then((results) => {
+            void (async () => {
+              const succeededEnteredZoneIds: string[] = [];
+              let totalMounted = 0;
+              let totalRevoked = 0;
+              const rollbackOnFailure = async (err: unknown) => {
+                // Best-effort rollback of any newly-entered mount before reverting position.
+                if (succeededEnteredZoneIds.length > 0) {
+                  await Promise.allSettled(
+                    succeededEnteredZoneIds.map((enteredId) =>
+                      removeZoneMemberMutation.mutateAsync({
+                        member: memberRef,
+                        tenantId: requestedTenantId,
+                        zoneId: enteredId,
+                      }),
+                    ),
+                  );
+                }
                 pendingDragCoordsRef.current.delete(nodeId);
                 if (!isStillCurrent()) return;
-                const totalMounted = results.reduce(
-                  (sum, r) => sum + r.mountedRefCount,
-                  0,
+                rollbackNodePosition();
+                reportActionError(extractOpsCanvasError(err));
+              };
+              try {
+                // Phase 1: Mount newly entered zones FIRST; abort before revoking
+                // any left zone if a target zone rejects (e.g. HTTP 409).
+                const enterResults = await Promise.allSettled(
+                  enteredToRun.map(async (zoneId) => {
+                    const res = await addZoneMemberMutation.mutateAsync({
+                      member: memberRef,
+                      tenantId: requestedTenantId,
+                      zoneId,
+                    });
+                    return { res, zoneId };
+                  }),
                 );
-                const totalRevoked = results.reduce(
-                  (sum, r) => sum + r.revokedRefCount,
-                  0,
+                let firstEnterError: unknown = null;
+                for (const outcome of enterResults) {
+                  if (outcome.status === "fulfilled") {
+                    succeededEnteredZoneIds.push(outcome.value.zoneId);
+                    totalMounted += outcome.value.res?.mountedRefCount ?? 0;
+                    totalRevoked += outcome.value.res?.revokedRefCount ?? 0;
+                  } else if (firstEnterError === null) {
+                    firstEnterError = outcome.reason;
+                  }
+                }
+                if (firstEnterError !== null) {
+                  await rollbackOnFailure(firstEnterError);
+                  return;
+                }
+
+                // Phase 2: Only after ALL enters succeed, revoke left zones.
+                const leaveResults = await Promise.all(
+                  leftToRun.map((zoneId) =>
+                    removeZoneMemberMutation.mutateAsync({
+                      member: memberRef,
+                      tenantId: requestedTenantId,
+                      zoneId,
+                    }),
+                  ),
                 );
+                for (const res of leaveResults) {
+                  totalMounted += res?.mountedRefCount ?? 0;
+                  totalRevoked += res?.revokedRefCount ?? 0;
+                }
+
+                pendingDragCoordsRef.current.delete(nodeId);
+                if (!isStillCurrent()) return;
                 if (totalMounted > 0) {
                   setStatusNotice(
                     t(m.zoneNoticeMemberMounted, { count: totalMounted }),
@@ -1219,13 +1244,14 @@ function OpsCanvasWorkspace({
                   viewportRef.current,
                   lensRef.current,
                 );
-              })
-              .catch((err: unknown) => {
-                pendingDragCoordsRef.current.delete(nodeId);
-                if (!isStillCurrent()) return;
-                rollbackNodePosition();
-                reportActionError(extractOpsCanvasError(err));
-              });
+              } catch (err: unknown) {
+                await rollbackOnFailure(err);
+              } finally {
+                for (const lockKey of lockedKeys) {
+                  zoneMemberInFlightRef.current.delete(lockKey);
+                }
+              }
+            })();
             return;
           }
         }
@@ -2347,19 +2373,6 @@ function OpsCanvasWorkspace({
   // Never hijacks system modifiers (Cmd/Ctrl/Alt), form fields, or external modals.
   const handleWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeComposition(event) || event.defaultPrevented) return;
-    const target = event.target;
-    if (
-      target instanceof Element &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        (target instanceof HTMLElement && target.isContentEditable) ||
-        Boolean(
-          target.closest('input, textarea, select, [contenteditable="true"]'),
-        ))
-    ) {
-      return;
-    }
 
     if (typeof document !== "undefined") {
       const externalDialogs = document.querySelectorAll(
@@ -2374,11 +2387,30 @@ function OpsCanvasWorkspace({
 
     if (cutConfirmWire || zoneConfirmAction) return;
 
-    if (event.key === "Escape") {
-      if (zoneCreateOpen) {
-        event.preventDefault();
+    if (event.key === "Escape" && zoneCreateOpen) {
+      event.preventDefault();
+      if (!createZoneMutation.isPending && !createZoneInFlightRef.current) {
         dispatchOverlay({ type: "close_zone_create" });
-      } else if (handoffDraft) {
+      }
+      return;
+    }
+
+    const target = event.target;
+    if (
+      target instanceof Element &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        Boolean(
+          target.closest('input, textarea, select, [contenteditable="true"]'),
+        ))
+    ) {
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (handoffDraft) {
         event.preventDefault();
         dispatchOverlay({ type: "close_handoff_draft" });
       } else if (pendingWire) {
@@ -2927,7 +2959,12 @@ function OpsCanvasWorkspace({
 
       {zoneCreateOpen ? (
         <OpsCanvasZoneDialog
-          onCancel={() => dispatchOverlay({ type: "close_zone_create" })}
+          onCancel={() => {
+            if (createZoneMutation.isPending || createZoneInFlightRef.current) {
+              return;
+            }
+            dispatchOverlay({ type: "close_zone_create" });
+          }}
           onClearServerError={() =>
             dispatchOverlay({ error: null, type: "set_zone_create_error" })
           }

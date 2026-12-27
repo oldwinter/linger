@@ -32,6 +32,7 @@ import type {
   OpsCanvasSnapshotResponse,
 } from "./ops-canvas-types";
 import OpsCanvasView from "./ops-canvas-view";
+import { OpsCanvasZoneInspector } from "./ops-canvas-zone-inspector";
 import {
   OPS_CANVAS_ZONE_PRESET_COLORS,
   buildFallbackMobileOutline,
@@ -1597,5 +1598,381 @@ describe("Ops Canvas Track A Wave A2b — Project Context Zones & Dynamic Permis
       await screen.findByTestId("ops-canvas-mobile-zone-pzone_chaos_valid"),
     ).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("renders removable draft wikiPageKeys chips and remove affordance for mounted documents outside candidate list in ZoneInspectorWikiSection (Gate R1 P1-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let patchPayloads: Array<Record<string, unknown>> = [];
+    let currentZone = makeZone({
+      sharedWikiRefs: [
+        {
+          documentId: "doc-unlisted-legacy",
+          kind: "document",
+          readOnly: true,
+          refId: "ref-unlisted",
+          title: "Legacy Archived Runbook",
+        },
+        {
+          kind: "wiki_page",
+          readOnly: true,
+          refId: "ref-page-1",
+          title: "guides/existing-runbook",
+          wikiPageKey: "guides/existing-runbook",
+        },
+      ],
+      zoneId: "pzone_wiki_edit",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeZoneSnapshot({ zones: [currentZone] }),
+    );
+    // Candidate list intentionally omits "doc-unlisted-legacy"
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/documents",
+      () => ({
+        items: [
+          {
+            id: "doc-launch-spec",
+            status: "active",
+            tenant_id: "ten-1",
+            title: "Launch Spec",
+            updated_at: "2026-12-26T09:00:00Z",
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}",
+      ({ body }) => {
+        const req = body as {
+          sharedWikiRefs?: Array<{
+            kind: "document" | "wiki_page";
+            documentId?: string;
+            wikiPageKey?: string;
+          }>;
+        };
+        patchPayloads = [...patchPayloads, req];
+        if (req.sharedWikiRefs) {
+          currentZone = {
+            ...currentZone,
+            sharedWikiRefs: req.sharedWikiRefs.map((ref, idx) => ({
+              documentId: ref.documentId,
+              kind: ref.kind,
+              readOnly: true,
+              refId: `ref-saved-${idx}`,
+              title: ref.wikiPageKey ?? ref.documentId ?? "Ref",
+              wikiPageKey: ref.wikiPageKey,
+            })),
+          };
+        }
+        return { zone: currentZone };
+      },
+    );
+
+    renderStrictCanvas({ runtime, simple: false });
+    fireEvent.click(
+      await screen.findByTestId("ops-canvas-zone-settings-pzone_wiki_edit"),
+    );
+
+    // Unlisted mounted document renders with a working remove affordance
+    expect(
+      await screen.findByTestId(
+        "ops-canvas-zone-inspector-unlisted-doc-doc-unlisted-legacy",
+      ),
+    ).toHaveTextContent("Legacy Archived Runbook");
+    // Existing wiki_page ref renders as removable chip
+    expect(
+      screen.getByTestId(
+        "ops-canvas-zone-inspector-page-key-guides/existing-runbook",
+      ),
+    ).toBeInTheDocument();
+
+    // Add a new draft wikiPageKey -> chip appears -> remove existing key & unlisted doc -> save
+    fireEvent.change(
+      screen.getByTestId("ops-canvas-zone-inspector-page-key-input"),
+      { target: { value: "ops/release-checklist" } },
+    );
+    fireEvent.click(
+      screen.getByTestId("ops-canvas-zone-inspector-page-key-add"),
+    );
+    expect(
+      screen.getByTestId(
+        "ops-canvas-zone-inspector-page-key-ops/release-checklist.md",
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByTestId(
+        "ops-canvas-zone-inspector-remove-page-key-guides/existing-runbook",
+      ),
+    );
+    expect(
+      screen.queryByTestId(
+        "ops-canvas-zone-inspector-page-key-guides/existing-runbook",
+      ),
+    ).toBeNull();
+
+    fireEvent.click(
+      screen.getByTestId(
+        "ops-canvas-zone-inspector-remove-doc-doc-unlisted-legacy",
+      ),
+    );
+    expect(
+      screen.queryByTestId(
+        "ops-canvas-zone-inspector-unlisted-doc-doc-unlisted-legacy",
+      ),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-save-refs"));
+    await waitFor(() => {
+      expect(patchPayloads).toHaveLength(1);
+    });
+    expect(patchPayloads[0]).toEqual({
+      sharedWikiRefs: [
+        { kind: "wiki_page", wikiPageKey: "ops/release-checklist.md" },
+      ],
+    });
+  });
+
+  it("blocks × and Escape close while submitting and allows IME-safe Escape from inputs when idle in OpsCanvasZoneDialog (Gate R1 P1-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveCreate: ((value: unknown) => void) | null = null;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeZoneSnapshot({ zones: [] }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/documents",
+      () => ({ items: [] }),
+    );
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/ops-canvas/zones", () => {
+      return new Promise((resolve) => {
+        resolveCreate = resolve;
+      });
+    });
+
+    renderStrictCanvas({ runtime, simple: false });
+
+    // Open dialog -> press Escape inside input WITH IME composition -> MUST stay open
+    fireEvent.click(await screen.findByTestId("ops-canvas-new-zone"));
+    const titleInput = await screen.findByTestId("ops-canvas-zone-title-input");
+    titleInput.focus();
+    fireEvent.keyDown(titleInput, { isComposing: true, key: "Escape" });
+    expect(
+      screen.getByTestId("ops-canvas-zone-create-dialog"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(titleInput, { key: "Escape", keyCode: 229 });
+    expect(
+      screen.getByTestId("ops-canvas-zone-create-dialog"),
+    ).toBeInTheDocument();
+
+    // Non-IME Escape inside input while idle -> closes dialog cleanly
+    fireEvent.keyDown(titleInput, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-zone-create-dialog")).toBeNull();
+    });
+
+    // Re-open, fill title, submit -> while in-flight, × is disabled and Escape does NOT close
+    fireEvent.click(screen.getByTestId("ops-canvas-new-zone"));
+    const nextInput = await screen.findByTestId("ops-canvas-zone-title-input");
+    fireEvent.change(nextInput, { target: { value: "In-Flight Zone" } });
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-dialog-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("ops-canvas-zone-dialog-close")).toBeDisabled();
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-dialog-close"));
+    fireEvent.keyDown(nextInput, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.getByTestId("ops-canvas-zone-create-dialog"),
+    ).toBeInTheDocument();
+
+    // Resolve in-flight create cleanly
+    await act(async () => {
+      resolveCreate?.({
+        idempotentReplay: false,
+        zone: makeZone({ title: "In-Flight Zone", zoneId: "pzone_created" }),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-zone-create-dialog")).toBeNull();
+    });
+  });
+
+  it("re-syncs clean inspector drafts when server zone snapshot updates while preserving dirty local edits (Gate R1 P2-1)", () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/documents",
+      () => ({ items: [] }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const baseZone = makeZone({
+      title: "Server Title v1",
+      zoneId: "pzone_sync",
+    });
+
+    const wrap = (zone: OpsCanvasProjectZone) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OpsCanvasZoneInspector
+              memberBusyKey={null}
+              onAddMember={vi.fn()}
+              onClearServerError={vi.fn()}
+              onClose={vi.fn()}
+              onInspectMemberContext={vi.fn()}
+              onRemoveMember={vi.fn()}
+              onRequestArchiveZone={vi.fn()}
+              onRequestDeleteZone={vi.fn()}
+              onRequestPauseZone={vi.fn()}
+              onResumeZone={vi.fn()}
+              onSaveZone={vi.fn()}
+              pausing={false}
+              projectedNodes={[]}
+              readOnly={false}
+              resuming={false}
+              saving={false}
+              serverError={null}
+              simple={false}
+              tenantId="ten-1"
+              zone={zone}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>
+    );
+
+    const { rerender } = render(wrap(baseZone));
+    const titleInput = screen.getByTestId(
+      "ops-canvas-zone-inspector-title-input",
+    );
+    expect(titleInput).toHaveValue("Server Title v1");
+
+    // 1. Clean inspector re-syncs automatically when server snapshot updates title
+    rerender(wrap({ ...baseZone, title: "Server Title v2" }));
+    expect(titleInput).toHaveValue("Server Title v2");
+
+    // 2. Dirty inspector retains unsaved local edits when server snapshot updates again
+    fireEvent.change(titleInput, { target: { value: "My Unsaved Draft" } });
+    expect(titleInput).toHaveValue("My Unsaved Draft");
+
+    rerender(wrap({ ...baseZone, title: "Server Title v3" }));
+    expect(titleInput).toHaveValue("My Unsaved Draft");
+  });
+
+  it("mounts enteredZoneIds BEFORE revoking leftZoneIds on cross-zone drag and never revokes source Zone A when target Zone B returns 409 (Gate R1 P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const zoneA = makeZone({
+      memberAgentIds: ["agent-1"],
+      memberRoomIds: ["room-1"],
+      title: "Zone A",
+      zoneId: "pzone_a",
+    });
+    const zoneB = makeZone({
+      memberAgentIds: [],
+      memberRoomIds: [],
+      title: "Zone B",
+      zoneId: "pzone_b",
+    });
+    const addCalls: string[] = [];
+    const removeCalls: string[] = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeZoneSnapshot({
+        layout: {
+          groups: [
+            {
+              color: "#2563EB",
+              height: 280,
+              id: "pzone_a",
+              label: "Zone A",
+              nodeIds: ["room:room-1", "agent:agent-1"],
+              width: 480,
+              x: 20,
+              y: 20,
+            },
+            {
+              color: "#059669",
+              height: 280,
+              id: "pzone_b",
+              label: "Zone B",
+              nodeIds: [],
+              width: 480,
+              x: 620,
+              y: 20,
+            },
+          ],
+          nodes: {
+            "agent:agent-1": { height: 144, width: 300, x: 100, y: 100 },
+            "room:room-1": { height: 144, width: 300, x: 40, y: 100 },
+          },
+          updatedAt: "2026-12-26T10:00:00Z",
+          version: 1,
+          viewMode: "topology",
+          viewport: { x: 0, y: 0, zoom: 1 },
+        },
+        zones: [zoneA, zoneB],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      ({ params }) => {
+        addCalls.push(params.zoneId ?? "");
+        return teamHubErrorResponse(
+          409,
+          "OPS_CANVAS_ZONE_LIMIT_EXCEEDED",
+          "Target zone full",
+        );
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
+      ({ params }) => {
+        removeCalls.push(params.zoneId ?? "");
+        return {
+          changed: true,
+          mountedRefCount: 0,
+          revokedRefCount: 2,
+          zone: zoneA,
+        };
+      },
+    );
+
+    renderStrictCanvas({ runtime, simple: false });
+    const stageEl = await screen.findByTestId("ops-canvas-stage");
+    const agentNode = await screen.findByTestId(
+      "ops-canvas-node-agent:agent-1",
+    );
+    expect(agentNode.style.transform).toBe("translate3d(100px, 100px, 0)");
+
+    // Drag agent-1 from Zone A (x=100) into Zone B (dx=+600 -> x=700, inside pzone_b [620..1100])
+    dragNodeBy(agentNode, stageEl, 600, 0);
+
+    await waitFor(() => {
+      expect(addCalls).toEqual(["pzone_b"]);
+    });
+    // Source Zone A MUST NOT have been revoked!
+    expect(removeCalls).toEqual([]);
+    // Node position snaps back to Zone A and Zone A badge remains intact
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-node-agent:agent-1").style.transform,
+      ).toBe("translate3d(100px, 100px, 0)");
+    });
+    expect(
+      screen.getByTestId("ops-canvas-node-zone-badge-agent:agent-1"),
+    ).toHaveTextContent("Zone A");
+    expect(
+      await screen.findByTestId("ops-canvas-error-banner"),
+    ).toBeInTheDocument();
   });
 });

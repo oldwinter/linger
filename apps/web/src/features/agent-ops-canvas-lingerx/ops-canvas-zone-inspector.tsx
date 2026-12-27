@@ -93,6 +93,7 @@ function ZoneInspectorWikiSection({
   atRefLimit,
   onAddWikiPageKey,
   onPageKeyDraftChange,
+  onRemoveWikiPageKey,
   onSaveRefs,
   onToggleDocId,
   pageKeyDraft,
@@ -101,13 +102,17 @@ function ZoneInspectorWikiSection({
   refsDirty,
   saving,
   selectedDocIdSet,
+  selectedDocIds,
   simple,
   wikiCandidates,
+  wikiPageKeys,
   zone,
 }: {
   readonly zone: OpsCanvasProjectZone;
   readonly wikiCandidates: readonly OpsCanvasZoneWikiCandidate[];
+  readonly selectedDocIds: readonly string[];
   readonly selectedDocIdSet: ReadonlySet<string>;
+  readonly wikiPageKeys: readonly string[];
   readonly atRefLimit: boolean;
   readonly refsDirty: boolean;
   readonly saving: boolean;
@@ -118,9 +123,28 @@ function ZoneInspectorWikiSection({
   readonly onToggleDocId: (documentId: string) => void;
   readonly onPageKeyDraftChange: (next: string) => void;
   readonly onAddWikiPageKey: () => void;
+  readonly onRemoveWikiPageKey: (key: string) => void;
   readonly onSaveRefs: () => void;
 }) {
   const t = useT();
+
+  const candidateDocIdSet = useMemo(
+    () => new Set(wikiCandidates.map((doc) => doc.documentId)),
+    [wikiCandidates],
+  );
+  const mountedDocTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ref of zone.sharedWikiRefs) {
+      if (ref.kind === "document" && ref.documentId) {
+        map.set(ref.documentId, ref.title || ref.documentId);
+      }
+    }
+    return map;
+  }, [zone.sharedWikiRefs]);
+  const unlistedSelectedDocIds = useMemo(
+    () => selectedDocIds.filter((docId) => !candidateDocIdSet.has(docId)),
+    [candidateDocIdSet, selectedDocIds],
+  );
 
   return (
     <section className="mt-3 space-y-2 border-t border-border pt-3">
@@ -180,6 +204,35 @@ function ZoneInspectorWikiSection({
             </div>
           ) : null}
 
+          {unlistedSelectedDocIds.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {unlistedSelectedDocIds.map((docId) => (
+                <span
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2 py-0.5 text-2xs text-app-ink"
+                  data-testid={`ops-canvas-zone-inspector-unlisted-doc-${docId}`}
+                  key={docId}
+                >
+                  <span className="truncate">
+                    {truncateCodePoints(
+                      mountedDocTitleById.get(docId) ?? docId,
+                      30,
+                    )}
+                  </span>
+                  <button
+                    aria-label={t(m.zoneInspectorRemoveMemberAction)}
+                    className="shrink-0 text-app-muted hover:text-app-ink"
+                    data-testid={`ops-canvas-zone-inspector-remove-doc-${docId}`}
+                    data-voice-risk="confirm"
+                    onClick={() => onToggleDocId(docId)}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
           {!simple ? (
             <div className="space-y-1">
               <div className="flex items-center gap-1.5">
@@ -192,6 +245,7 @@ function ZoneInspectorWikiSection({
                   value={pageKeyDraft}
                 />
                 <Button
+                  data-testid="ops-canvas-zone-inspector-page-key-add"
                   data-voice-readonly=""
                   disabled={atRefLimit}
                   onClick={onAddWikiPageKey}
@@ -207,6 +261,30 @@ function ZoneInspectorWikiSection({
                   {pageKeyError}
                 </p>
               ) : null}
+            </div>
+          ) : null}
+
+          {wikiPageKeys.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {wikiPageKeys.map((key) => (
+                <span
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2 py-0.5 font-mono text-2xs text-app-ink"
+                  data-testid={`ops-canvas-zone-inspector-page-key-${key}`}
+                  key={key}
+                >
+                  <span className="truncate">{key}</span>
+                  <button
+                    aria-label={t(m.zoneInspectorRemoveMemberAction)}
+                    className="shrink-0 text-app-muted hover:text-app-ink"
+                    data-testid={`ops-canvas-zone-inspector-remove-page-key-${key}`}
+                    data-voice-risk="confirm"
+                    onClick={() => onRemoveWikiPageKey(key)}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={10} />
+                  </button>
+                </span>
+              ))}
             </div>
           ) : null}
 
@@ -656,6 +734,93 @@ function ZoneInspectorHeaderAndLifecycle({
   );
 }
 
+interface InitialZoneRefs {
+  readonly docIds: string[];
+  readonly docIdSet: ReadonlySet<string>;
+  readonly pageKeys: string[];
+  readonly pageKeySet: ReadonlySet<string>;
+}
+
+function extractInitialZoneRefs(zone: OpsCanvasProjectZone): InitialZoneRefs {
+  const docIds: string[] = [];
+  const pageKeys: string[] = [];
+  for (const ref of zone.sharedWikiRefs) {
+    if (ref.kind === "document" && ref.documentId) {
+      docIds.push(ref.documentId);
+    } else if (ref.kind === "wiki_page" && ref.wikiPageKey) {
+      pageKeys.push(ref.wikiPageKey);
+    }
+  }
+  return {
+    docIdSet: new Set(docIds),
+    docIds,
+    pageKeySet: new Set(pageKeys),
+    pageKeys,
+  };
+}
+
+function sameZoneRefLists(
+  docIds: readonly string[],
+  pageKeys: readonly string[],
+  initial: InitialZoneRefs,
+): boolean {
+  return (
+    docIds.length === initial.docIds.length &&
+    docIds.every((id) => initial.docIdSet.has(id)) &&
+    pageKeys.length === initial.pageKeys.length &&
+    pageKeys.every((key) => initial.pageKeySet.has(key))
+  );
+}
+
+function buildZoneMemberLists(
+  zone: OpsCanvasProjectZone,
+  projectedNodes: readonly OpsCanvasProjectedNode[],
+): {
+  readonly currentMembers: ZoneMemberListEntry[];
+  readonly availableNonMembers: ZoneMemberListEntry[];
+} {
+  const titleByKey = new Map<string, string>();
+  for (const entry of projectedNodes) {
+    const member = nodeToZoneMember(entry.node);
+    if (!member) continue;
+    const key = `${member.kind}:${member.id}`;
+    if (!titleByKey.has(key)) titleByKey.set(key, entry.title);
+  }
+  const currentMembers: ZoneMemberListEntry[] = [];
+  for (const roomId of safeStringList(zone.memberRoomIds)) {
+    currentMembers.push({
+      id: roomId,
+      kind: "room",
+      title: titleByKey.get(`room:${roomId}`) ?? roomId,
+    });
+  }
+  for (const agentId of safeStringList(zone.memberAgentIds)) {
+    currentMembers.push({
+      id: agentId,
+      kind: "agent",
+      title: titleByKey.get(`agent:${agentId}`) ?? agentId,
+    });
+  }
+  const memberKeys = new Set(
+    currentMembers.map((entry) => `${entry.kind}:${entry.id}`),
+  );
+  const seen = new Set<string>();
+  const availableNonMembers: ZoneMemberListEntry[] = [];
+  for (const entry of projectedNodes) {
+    const member = nodeToZoneMember(entry.node);
+    if (!member) continue;
+    const key = `${member.kind}:${member.id}`;
+    if (memberKeys.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    availableNonMembers.push({
+      id: member.id,
+      kind: member.kind,
+      title: entry.title,
+    });
+  }
+  return { availableNonMembers, currentMembers };
+}
+
 /**
  * Right-side inspector panel for a Project Context Zone: editable title/color,
  * owner-isolated Pause/Resume, read-only Wiki ref editor, keyboard-accessible
@@ -688,35 +853,52 @@ export function OpsCanvasZoneInspector({
   const titleId = useId();
   const initialColor = normalizeZoneColor(zone.color);
 
-  const initialRefs = useMemo(() => {
-    const docIds: string[] = [];
-    const pageKeys: string[] = [];
-    for (const ref of zone.sharedWikiRefs) {
-      if (ref.kind === "document" && ref.documentId) {
-        docIds.push(ref.documentId);
-      } else if (ref.kind === "wiki_page" && ref.wikiPageKey) {
-        pageKeys.push(ref.wikiPageKey);
-      }
-    }
-    return {
-      docIdSet: new Set(docIds),
-      docIds,
-      pageKeySet: new Set(pageKeys),
-      pageKeys,
-    };
-  }, [zone.sharedWikiRefs]);
+  const initialRefs = useMemo(() => extractInitialZoneRefs(zone), [zone]);
 
-  const [titleDraft, setTitleDraft] = useState(zone.title);
-  const [colorDraft, setColorDraft] = useState(initialColor);
-  const [selectedDocIds, setSelectedDocIds] = useState<string[]>(
-    initialRefs.docIds,
-  );
-  const [wikiPageKeys, setWikiPageKeys] = useState<string[]>(
-    initialRefs.pageKeys,
-  );
+  const [metaDraft, setMetaDraft] = useState<{
+    readonly title: string;
+    readonly color: string;
+  } | null>(null);
+  const [refsDraft, setRefsDraft] = useState<{
+    readonly docIds: string[];
+    readonly pageKeys: string[];
+  } | null>(null);
   const [pageKeyDraft, setPageKeyDraft] = useState("");
   const [pageKeyError, setPageKeyError] = useState<string | null>(null);
   const [archivedExpanded, setArchivedExpanded] = useState(false);
+
+  const serverSignature = useMemo(
+    () =>
+      JSON.stringify({
+        color: initialColor,
+        docs: initialRefs.docIds,
+        keys: initialRefs.pageKeys,
+        title: zone.title,
+      }),
+    [initialColor, initialRefs.docIds, initialRefs.pageKeys, zone.title],
+  );
+  const [syncedSignature, setSyncedSignature] = useState(serverSignature);
+  if (syncedSignature !== serverSignature) {
+    setSyncedSignature(serverSignature);
+    if (
+      metaDraft &&
+      metaDraft.title.trim() === zone.title.trim() &&
+      metaDraft.color === initialColor
+    ) {
+      setMetaDraft(null);
+    }
+    if (
+      refsDraft &&
+      sameZoneRefLists(refsDraft.docIds, refsDraft.pageKeys, initialRefs)
+    ) {
+      setRefsDraft(null);
+    }
+  }
+
+  const titleDraft = metaDraft ? metaDraft.title : zone.title;
+  const colorDraft = metaDraft ? metaDraft.color : initialColor;
+  const selectedDocIds = refsDraft ? refsDraft.docIds : initialRefs.docIds;
+  const wikiPageKeys = refsDraft ? refsDraft.pageKeys : initialRefs.pageKeys;
 
   const wikiCandidatesQuery = useOpsCanvasZoneWikiCandidates(
     tenantId,
@@ -741,71 +923,22 @@ export function OpsCanvasZoneInspector({
     [selectedDocIds],
   );
 
-  const titleByMemberKey = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const entry of projectedNodes) {
-      const member = nodeToZoneMember(entry.node);
-      if (!member) continue;
-      const key = `${member.kind}:${member.id}`;
-      if (!map.has(key)) {
-        map.set(key, entry.title);
-      }
-    }
-    return map;
-  }, [projectedNodes]);
-
-  const currentMembers = useMemo<ZoneMemberListEntry[]>(() => {
-    const out: ZoneMemberListEntry[] = [];
-    for (const roomId of safeStringList(zone.memberRoomIds)) {
-      out.push({
-        id: roomId,
-        kind: "room",
-        title: titleByMemberKey.get(`room:${roomId}`) ?? roomId,
-      });
-    }
-    for (const agentId of safeStringList(zone.memberAgentIds)) {
-      out.push({
-        id: agentId,
-        kind: "agent",
-        title: titleByMemberKey.get(`agent:${agentId}`) ?? agentId,
-      });
-    }
-    return out;
-  }, [titleByMemberKey, zone.memberAgentIds, zone.memberRoomIds]);
-
-  const availableNonMembers = useMemo<ZoneMemberListEntry[]>(() => {
-    const memberKeys = new Set(
-      currentMembers.map((entry) => `${entry.kind}:${entry.id}`),
-    );
-    const seen = new Set<string>();
-    const out: ZoneMemberListEntry[] = [];
-    for (const entry of projectedNodes) {
-      const member = nodeToZoneMember(entry.node);
-      if (!member) continue;
-      const key = `${member.kind}:${member.id}`;
-      if (memberKeys.has(key) || seen.has(key)) continue;
-      seen.add(key);
-      out.push({ id: member.id, kind: member.kind, title: entry.title });
-    }
-    return out;
-  }, [currentMembers, projectedNodes]);
+  const { availableNonMembers, currentMembers } = useMemo(
+    () => buildZoneMemberLists(zone, projectedNodes),
+    [projectedNodes, zone],
+  );
 
   const titleCheck = validateZoneTitle(titleDraft);
   const titleDirty =
     titleCheck.trimmed !== zone.title.trim() || colorDraft !== initialColor;
-
-  const refsDirty = useMemo(() => {
-    const sameDocs =
-      selectedDocIds.length === initialRefs.docIds.length &&
-      selectedDocIds.every((id) => initialRefs.docIdSet.has(id));
-    const sameKeys =
-      wikiPageKeys.length === initialRefs.pageKeys.length &&
-      wikiPageKeys.every((key) => initialRefs.pageKeySet.has(key));
-    return !sameDocs || !sameKeys;
-  }, [initialRefs, selectedDocIds, wikiPageKeys]);
-
-  const totalRefsSelected = selectedDocIds.length + wikiPageKeys.length;
-  const atRefLimit = totalRefsSelected >= OPS_CANVAS_ZONE_MAX_WIKI_REFS;
+  const refsDirty = !sameZoneRefLists(
+    selectedDocIds,
+    wikiPageKeys,
+    initialRefs,
+  );
+  const atRefLimit =
+    selectedDocIds.length + wikiPageKeys.length >=
+    OPS_CANVAS_ZONE_MAX_WIKI_REFS;
 
   const handleSaveMeta = () => {
     if (readOnly || saving || !titleCheck.ok || !titleDirty) return;
@@ -839,18 +972,39 @@ export function OpsCanvasZoneInspector({
       return;
     }
     if (!wikiPageKeys.includes(checked.canonical) && !atRefLimit) {
-      setWikiPageKeys((current) => [...current, checked.canonical]);
+      const nextKeys = [...wikiPageKeys, checked.canonical];
+      setRefsDraft({ docIds: [...selectedDocIds], pageKeys: nextKeys });
     }
     setPageKeyDraft("");
     setPageKeyError(null);
   };
 
-  const handleToggleDocId = (documentId: string) => {
-    setSelectedDocIds((current) =>
-      current.includes(documentId)
-        ? current.filter((id) => id !== documentId)
-        : [...current, documentId],
+  const handleRemoveWikiPageKey = (key: string) => {
+    const nextKeys = wikiPageKeys.filter((item) => item !== key);
+    setRefsDraft(
+      sameZoneRefLists(selectedDocIds, nextKeys, initialRefs)
+        ? null
+        : { docIds: [...selectedDocIds], pageKeys: nextKeys },
     );
+  };
+
+  const handleToggleDocId = (documentId: string) => {
+    const nextDocs = selectedDocIds.includes(documentId)
+      ? selectedDocIds.filter((id) => id !== documentId)
+      : [...selectedDocIds, documentId];
+    setRefsDraft(
+      sameZoneRefLists(nextDocs, wikiPageKeys, initialRefs)
+        ? null
+        : { docIds: nextDocs, pageKeys: [...wikiPageKeys] },
+    );
+  };
+
+  const updateMetaDraft = (nextTitle: string, nextColor: string) => {
+    if (nextTitle.trim() === zone.title.trim() && nextColor === initialColor) {
+      setMetaDraft(null);
+    } else {
+      setMetaDraft({ color: nextColor, title: nextTitle });
+    }
   };
 
   return (
@@ -875,10 +1029,10 @@ export function OpsCanvasZoneInspector({
       {!readOnly ? (
         <ZoneInspectorIdentitySection
           colorDraft={colorDraft}
-          onColorChange={setColorDraft}
+          onColorChange={(nextColor) => updateMetaDraft(titleDraft, nextColor)}
           onSaveMeta={handleSaveMeta}
           onTitleChange={(next) => {
-            setTitleDraft(next);
+            updateMetaDraft(next, colorDraft);
             if (serverError) onClearServerError();
           }}
           saving={saving}
@@ -895,6 +1049,7 @@ export function OpsCanvasZoneInspector({
           setPageKeyDraft(next);
           setPageKeyError(null);
         }}
+        onRemoveWikiPageKey={handleRemoveWikiPageKey}
         onSaveRefs={handleSaveRefs}
         onToggleDocId={handleToggleDocId}
         pageKeyDraft={pageKeyDraft}
@@ -903,8 +1058,10 @@ export function OpsCanvasZoneInspector({
         refsDirty={refsDirty}
         saving={saving}
         selectedDocIdSet={selectedDocIdSet}
+        selectedDocIds={selectedDocIds}
         simple={simple}
         wikiCandidates={wikiCandidates}
+        wikiPageKeys={wikiPageKeys}
         zone={zone}
       />
 

@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   countCodePoints,
@@ -397,6 +398,64 @@ function ZoneDialogIdentityFields({
   );
 }
 
+function ZoneDialogHeader({
+  onCancel,
+  serverError,
+  simple,
+  submitting,
+}: {
+  readonly submitting: boolean;
+  readonly simple: boolean;
+  readonly serverError: OpsCanvasActionError | null;
+  readonly onCancel: () => void;
+}) {
+  const t = useT();
+
+  return (
+    <>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-app-ink">
+            {t(m.zoneDialogTitle)}
+          </h2>
+          <p className="mt-1 flex items-center gap-1.5 text-2xs text-app-muted">
+            <Icon
+              className="shrink-0 text-app-info"
+              icon={Shield01Icon}
+              size={12}
+            />
+            <span>{t(m.zoneOwnerIsolationNote)}</span>
+          </p>
+        </div>
+        <button
+          aria-label={t(m.zoneDialogCloseAria)}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          data-testid="ops-canvas-zone-dialog-close"
+          data-voice-close=""
+          disabled={submitting}
+          onClick={onCancel}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={14} />
+        </button>
+      </div>
+
+      {serverError ? (
+        <div
+          className="mt-3 flex items-start gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+          data-testid="ops-canvas-zone-dialog-error"
+          role="alert"
+        >
+          <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
+          <span className="min-w-0 flex-1 break-words">
+            {formatOpsCanvasError(serverError, t, simple)}
+          </span>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Modal dialog for creating a Project Context Zone with read-only Personal Wiki
  * references, initial Room/Agent members, compliant hex tint swatches, and
@@ -564,12 +623,27 @@ export function OpsCanvasZoneDialog({
     });
   };
 
+  const handleCancel = () => {
+    if (submitting) return;
+    onCancel();
+  };
+
   return (
     <dialog
       aria-label={t(m.zoneDialogTitle)}
       aria-modal="true"
       className="fixed inset-0 z-50 m-0 flex h-full w-full max-w-none items-center justify-center border-0 p-4 backdrop-blur-sm"
       data-testid="ops-canvas-zone-create-dialog"
+      onCancel={(event) => {
+        event.preventDefault();
+        handleCancel();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || isImeComposition(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        handleCancel();
+      }}
       open
       style={{ backgroundColor: "var(--app-overlay)" }}
     >
@@ -577,44 +651,12 @@ export function OpsCanvasZoneDialog({
         className="w-full max-w-lg overflow-y-auto rounded-2xl border border-border bg-app-surface p-5 text-app-ink shadow-xl"
         style={{ maxHeight: "calc(100vh - 3rem)" }}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-app-ink">
-              {t(m.zoneDialogTitle)}
-            </h2>
-            <p className="mt-1 flex items-center gap-1.5 text-2xs text-app-muted">
-              <Icon
-                className="shrink-0 text-app-info"
-                icon={Shield01Icon}
-                size={12}
-              />
-              <span>{t(m.zoneOwnerIsolationNote)}</span>
-            </p>
-          </div>
-          <button
-            aria-label={t(m.zoneDialogCloseAria)}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="ops-canvas-zone-dialog-close"
-            data-voice-close=""
-            onClick={onCancel}
-            type="button"
-          >
-            <Icon icon={Cancel01Icon} size={14} />
-          </button>
-        </div>
-
-        {serverError ? (
-          <div
-            className="mt-3 flex items-start gap-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
-            data-testid="ops-canvas-zone-dialog-error"
-            role="alert"
-          >
-            <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={14} />
-            <span className="min-w-0 flex-1 break-words">
-              {formatOpsCanvasError(serverError, t, simple)}
-            </span>
-          </div>
-        ) : null}
+        <ZoneDialogHeader
+          onCancel={handleCancel}
+          serverError={serverError}
+          simple={simple}
+          submitting={submitting}
+        />
 
         <div className="mt-4 space-y-4">
           <ZoneDialogIdentityFields
@@ -671,7 +713,7 @@ export function OpsCanvasZoneDialog({
             data-testid="ops-canvas-zone-dialog-cancel"
             data-voice-close=""
             disabled={submitting}
-            onClick={onCancel}
+            onClick={handleCancel}
             size="compact"
             tone="secondary"
             type="button"
