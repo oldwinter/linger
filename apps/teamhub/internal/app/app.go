@@ -368,6 +368,9 @@ type Deps struct {
 	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
 	// before waking an Agent.
 	ReminderPrecheckRunner reminder.PrecheckRunner
+	// ReminderQuotaGuard overrides the lock-free high-quota guard evaluated
+	// before scheduled Routine runs in tests.
+	ReminderQuotaGuard reminder.QuotaGuardEvaluator
 	// MemoryTidyTrigger dispatches manual Agent working-memory consolidation
 	// passes; nil defaults to the Node Services internal HTTP endpoint.
 	MemoryTidyTrigger agentruntimestate.MemoryTidyTrigger
@@ -785,6 +788,21 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerTasks()
 	a.registerLookAround(cfg, deps)
 	a.registerAntigravityAccounts(cfg, deps)
+	if a.reminders != nil {
+		if deps.ReminderQuotaGuard != nil {
+			a.reminders.SetQuotaGuard(deps.ReminderQuotaGuard)
+		} else if a.antigravityAccountsCaller != nil {
+			a.reminders.SetQuotaGuard(reminder.NewAntigravityQuotaGuard(reminder.AntigravityQuotaGuardConfig{
+				Pool:                      a.pool,
+				AntigravityAccountsCaller: a.antigravityAccountsCaller,
+				ThresholdPercent:          cfg.RoutinePrecheck.QuotaGuardThresholdPercent,
+				IsAirGapped: func(ctx context.Context) bool {
+					return airgap.Enabled() || a.isCompanionAirGapped(ctx)
+				},
+				Logger: a.logger,
+			}))
+		}
+	}
 	a.registerLocalMedia(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
 	a.registerNotificationPrefs()
@@ -923,6 +941,28 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service, mod
 	a.agentRuntimeState = runtimeState
 	a.typedCards = typedcard.New(a.pool)
 	a.typedCards.SetBackgroundApprovalTTL(a.cfg.BackgroundApprovalTTL)
+	if a.taskExecutions != nil {
+		a.typedCards.OnDecisionSettled(func(ctx context.Context, event typedcard.DecisionSettledEvent) error {
+			if strings.TrimSpace(event.AlterEgoTaskID) == "" {
+				return nil
+			}
+			_, err := a.taskExecutions.ExtendRunningAttemptDeadlineForHumanDecision(
+				ctx,
+				event.TenantID,
+				event.AlterEgoTaskID,
+				event.DecisionID,
+			)
+			if err != nil {
+				a.log().WarnContext(ctx, "taskexecution.human_decision_deadline_extend_failed",
+					"tenant_id", event.TenantID,
+					"task_id", event.AlterEgoTaskID,
+					"decision_id", event.DecisionID,
+					"error", err,
+				)
+			}
+			return nil
+		})
+	}
 	if a.agentConnectedApps != nil {
 		a.typedCards.SetConnectorWriteDraftEditor(a.agentConnectedApps)
 	}
