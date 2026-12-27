@@ -510,6 +510,8 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
     let fakeNow = options?.initialNowMs ?? 1_700_000_000_000;
     let activeSocket: TrackedSocket | undefined;
     const deliveredIds: string[] = [];
+    const inboundAttempts: string[] = [];
+    const fileFetchCounts = new Map<string, number>();
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = requestUrl(input);
@@ -518,6 +520,9 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
         return Response.json({ id: "dm-1", type: "D" });
       }
       if (url.includes("/files/")) {
+        const match = /\/files\/([^/?]+)/u.exec(url);
+        const fileId = match?.[1] ?? url;
+        fileFetchCounts.set(fileId, (fileFetchCounts.get(fileId) ?? 0) + 1);
         return new Response("temporary upstream error", { status: 500 });
       }
       throw new Error(`unexpected URL ${url}`);
@@ -544,6 +549,10 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
     const runPromise = adapter.start({
       signal: controller.signal,
       onInbound: async (message) => {
+        inboundAttempts.push(message.externalId);
+        if (message.text.startsWith("throw-inbound")) {
+          throw new Error("downstream inbound rejected");
+        }
         if (message.text.startsWith("fail-inbound")) {
           return false;
         }
@@ -568,7 +577,14 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
       }
     }
 
-    async function emitMediaPost(postId: string, seq = 1): Promise<void> {
+    async function emitMediaPost(
+      postId: string,
+      seq = 1,
+      opts?: {
+        readonly message?: string;
+        readonly fileIds?: readonly string[];
+      },
+    ): Promise<void> {
       activeSocket!.emit("message", {
         data: JSON.stringify({
           event: "posted",
@@ -579,8 +595,8 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
               id: postId,
               user_id: "owner-1",
               channel_id: "dm-1",
-              message: `media ${postId}`,
-              file_ids: ["file-transient"],
+              message: opts?.message ?? `media ${postId}`,
+              file_ids: opts?.fileIds ?? ["file-transient"],
             }),
           },
         }),
@@ -614,6 +630,8 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
 
     return {
       deliveredIds,
+      inboundAttempts,
+      fileFetchCounts,
       advanceMs(delta: number) {
         fakeNow += delta;
       },
@@ -722,6 +740,52 @@ describe("MattermostAdapter bounded TTL #retryAttempts tracking", () => {
       // delivers on its 3rd attempt immediately.
       await harness.emitMediaPost("fresh-keep");
       expect(harness.deliveredIds).toEqual(["fresh-keep:1"]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("stops retrying permanently failing media events once the retry cap is reached regardless of degraded onInbound outcome", async () => {
+    const harness = await startAdapterHarness();
+    try {
+      // 1. Degraded onInbound succeeds on attempt 3 -> marked completed; attempts 4..6 are ignored.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        await harness.emitMediaPost("perm-media-ok", 1, {
+          fileIds: ["file-ok-1", "file-ok-2"],
+        });
+      }
+      expect(harness.deliveredIds).toEqual(["perm-media-ok:1"]);
+      expect(
+        harness.inboundAttempts.filter((id) => id === "perm-media-ok:1"),
+      ).toHaveLength(1);
+      // Attempts 1 and 2 stop at file-ok-1; attempt 3 tries both files once and marks completed.
+      expect(harness.fileFetchCounts.get("file-ok-1")).toBe(3);
+      expect(harness.fileFetchCounts.get("file-ok-2")).toBe(1);
+
+      // 2. Degraded onInbound returns false on attempt 3 -> must NOT reset retry counter to 1.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        await harness.emitMediaPost("perm-media-false", 1, {
+          message: "fail-inbound media",
+          fileIds: ["file-false"],
+        });
+      }
+      expect(
+        harness.inboundAttempts.filter((id) => id === "perm-media-false:1"),
+      ).toHaveLength(1);
+      expect(harness.fileFetchCounts.get("file-false")).toBe(3);
+
+      // 3. Degraded onInbound throws/rejects on attempt 3 -> must NOT reset retry counter to 1.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        await harness.emitMediaPost("perm-media-throw", 1, {
+          message: "throw-inbound media",
+          fileIds: ["file-throw"],
+        });
+      }
+      expect(
+        harness.inboundAttempts.filter((id) => id === "perm-media-throw:1"),
+      ).toHaveLength(1);
+      expect(harness.fileFetchCounts.get("file-throw")).toBe(3);
+      expect(harness.deliveredIds).toEqual(["perm-media-ok:1"]);
     } finally {
       await harness.stop();
     }

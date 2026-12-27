@@ -458,8 +458,8 @@ export class MattermostAdapter implements ChannelAdapter {
     if (this.#channelId && post.channel_id !== this.#channelId) return;
     if (this.#remoteUserId && post.user_id !== this.#remoteUserId) return;
     this.#inFlight.add(externalId);
+    let retryExhausted = false;
     try {
-      let transientFailure = false;
       const text = post.message || "";
       const code = extractMattermostPairingCode(text);
       if (!this.#remoteUserId) {
@@ -520,8 +520,10 @@ export class MattermostAdapter implements ChannelAdapter {
               !(error instanceof MattermostPermanentError) &&
               (!(error instanceof MattermostApiError) || error.retryable)
             ) {
-              transientFailure = true;
-              if (!this.#transientEventResult(externalId, false)) return;
+              if (!retryExhausted) {
+                if (!this.#transientEventResult(externalId, false)) return;
+                retryExhausted = true;
+              }
             }
             // Preserve the media marker and body without allowing a caption to
             // become an approval response when the download is unavailable.
@@ -542,14 +544,23 @@ export class MattermostAdapter implements ChannelAdapter {
         ...(attachments?.length ? { attachments } : {}),
       };
       if (!(await ctx.onInbound(message))) {
-        this.#transientEventResult(externalId, false);
+        if (retryExhausted) {
+          this.#retryAttempts.delete(externalId);
+          this.#markCompleted(externalId);
+        } else {
+          this.#transientEventResult(externalId, true);
+        }
         return;
       }
-      if (transientFailure) return;
       this.#retryAttempts.delete(externalId);
       this.#markCompleted(externalId);
     } catch {
-      this.#transientEventResult(externalId, false);
+      if (retryExhausted) {
+        this.#retryAttempts.delete(externalId);
+        this.#markCompleted(externalId);
+      } else {
+        this.#transientEventResult(externalId, true);
+      }
       this.#logger.log("warn", "channels.mattermost_inbound_failed", {
         binding_id: this.#bindingId,
         error_code: "MATTERMOST_INBOUND_ERROR",
