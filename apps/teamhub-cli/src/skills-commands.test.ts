@@ -441,4 +441,351 @@ describe("teamhub skills preflight governance command", () => {
       "sandbox_passport_enforced",
     ]);
   });
+
+  it("checks backing command tier and live policy for linger:// MCP resources (P2-2)", async () => {
+    const generalFixture = createOnlineFixture({
+      actor: {
+        kind: "general",
+        agent_id: "agent_gen",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b"],
+        allowed_action_count: 60,
+        restricted_reasons: ["general_agent"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const generalRes = await generalFixture.run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      "linger://pulse/goals",
+      "--json",
+    ]);
+    expect(generalRes.code).toBe(0);
+    const generalBody = JSON.parse(generalRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+      checks: Array<{ category: string; target: string; status: string }>;
+    };
+    expect(generalBody.preflight_status).toBe("blocked");
+    expect(generalBody.required_max_tier).toBe("A");
+    expect(generalBody.missing_capabilities).toContain(
+      "policy:linger://pulse/goals",
+    );
+    expect(
+      generalBody.checks.some(
+        (c) =>
+          c.category === "live_policy" &&
+          c.target === "linger://pulse/goals" &&
+          c.status === "fail",
+      ),
+    ).toBe(true);
+
+    // AnotherMe outside Task Context passes linger://pulse/goals and linger://brief/today.
+    const anotherMeFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b", "tier_c"],
+        allowed_action_count: 100,
+        restricted_reasons: [],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const amRes = await anotherMeFixture.run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      "linger://pulse/goals,linger://brief/today",
+      "--json",
+    ]);
+    expect(amRes.code).toBe(0);
+    const amBody = JSON.parse(amRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(amBody.preflight_status).toBe("ready");
+    expect(amBody.required_max_tier).toBe("A");
+    expect(amBody.missing_capabilities).toEqual([]);
+
+    // Task Context blocks linger://wiki/memory/{entryId} (backed by wiki memory get).
+    const taskFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_task",
+        tenant_id: "tenant_1",
+        task_context: true,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b"],
+        allowed_action_count: 50,
+        restricted_reasons: ["task_context"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const taskRes = await taskFixture.run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      "linger://wiki/memory/{entryId}",
+      "--json",
+    ]);
+    expect(taskRes.code).toBe(0);
+    const taskBody = JSON.parse(taskRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(taskBody.preflight_status).toBe("blocked");
+    expect(taskBody.required_max_tier).toBe("A");
+    expect(taskBody.missing_capabilities).toContain(
+      "policy:linger://wiki/memory/{entryId}",
+    );
+  });
+
+  it("parses valid YAML manifests with leading --- markers and flow mappings without prototype pollution (P2-3)", async () => {
+    const fakeBinDir = mkdtempSync(
+      path.join(tmpdir(), "teamhub-yaml-manifest-bin-"),
+    );
+    roots.push(fakeBinDir);
+    const jqPath = path.join(fakeBinDir, "jq");
+    writeFileSync(jqPath, "#!/bin/sh\n");
+    chmodSync(jqPath, 0o755);
+
+    const { cwd, run } = createOfflineFixture({ PATH: fakeBinDir });
+
+    // 1. YAML with leading `---` document start marker and trailing `...`
+    const docMarkerYaml = path.join(cwd, "skill-marker.yaml");
+    writeFileSync(
+      docMarkerYaml,
+      [
+        "---",
+        "requirements:",
+        "  cli_commands:",
+        "    - brief today",
+        "    - room catchup",
+        "  mcp_tools:",
+        "    - linger://brief/today",
+        "  shared_cli_tools:",
+        "    - jq",
+        "...",
+      ].join("\n"),
+    );
+    const markerRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      docMarkerYaml,
+      "--offline",
+      "--json",
+    ]);
+    expect(markerRes.code).toBe(0);
+    const markerBody = JSON.parse(markerRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(markerBody.preflight_status).toBe("ready");
+    expect(markerBody.required_max_tier).toBe("A");
+    expect(markerBody.missing_capabilities).toEqual([]);
+
+    // 2. YAML flow mapping `{ ... }` with unquoted YAML values
+    const flowYaml = path.join(cwd, "skill-flow.yml");
+    writeFileSync(
+      flowYaml,
+      "{ requirements: { cli_commands: [brief today, room update], mcp_tools: [invoke_capability], shared_cli_tools: [jq] } }\n",
+    );
+    const flowRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      flowYaml,
+      "--offline",
+      "--json",
+    ]);
+    expect(flowRes.code).toBe(0);
+    const flowBody = JSON.parse(flowRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(flowBody.preflight_status).toBe("ready");
+    expect(flowBody.required_max_tier).toBe("B");
+    expect(flowBody.missing_capabilities).toEqual([]);
+
+    // 3. YAML with leading `---` AND flow mapping
+    const combinedYaml = path.join(cwd, "skill-combined.yaml");
+    writeFileSync(
+      combinedYaml,
+      "---\n{ ai_native_requirements: { cli_commands: [brief today] } }\n",
+    );
+    const combinedRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      combinedYaml,
+      "--offline",
+      "--json",
+    ]);
+    expect(combinedRes.code).toBe(0);
+    const combinedBody = JSON.parse(combinedRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+    };
+    expect(combinedBody.preflight_status).toBe("ready");
+    expect(combinedBody.required_max_tier).toBe("A");
+
+    // 4. Prototype-pollution key in YAML flow mapping is rejected with exit 2
+    const pollutedYaml = path.join(cwd, "skill-polluted.yaml");
+    writeFileSync(
+      pollutedYaml,
+      "{ requirements: { constructor: { polluted: true }, cli_commands: [brief today] } }\n",
+    );
+    const pollutedRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      pollutedYaml,
+      "--offline",
+      "--json",
+    ]);
+    expect(pollutedRes.code).toBe(2);
+  });
+
+  it("propagates caller AbortSignal cancellation instead of downgrading to degraded/exit 0 (P2-4)", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-skills-abort-cwd-"));
+    const cfgDir = mkdtempSync(
+      path.join(tmpdir(), "teamhub-skills-abort-cfg-"),
+    );
+    roots.push(cwd, cfgDir);
+    const env = writeCliConfig(cfgDir, {
+      url: "https://teamhub.test",
+      token: "th_agent_skills_abort_secret",
+      scope: { kind: "room", id: "room_one" },
+    });
+
+    const controller = new AbortController();
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        const abortNow = () => {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        if (init?.signal?.aborted) {
+          abortNow();
+          return;
+        }
+        init?.signal?.addEventListener("abort", abortNow, { once: true });
+        setTimeout(() => controller.abort(), 15);
+      });
+    });
+
+    const exitCode = await runCli(
+      ["skills", "preflight", "--commands", "brief today", "--json"],
+      {
+        cwd,
+        env,
+        fetch: fetcher,
+        signal: controller.signal,
+        stdout: (chunk) => {
+          stdout.push(chunk);
+        },
+        stderr: (chunk) => {
+          stderr.push(chunk);
+        },
+      },
+    );
+
+    expect(exitCode).not.toBe(0);
+    expect(stdout.join("")).toBe("");
+    const errPayload = JSON.parse(stderr.join("")) as {
+      error: { code: string; retryable: boolean };
+    };
+    expect(errPayload.error.code).toBe("connection_failed");
+    expect(errPayload.error.retryable).toBe(true);
+  });
+
+  it("clamps long unknown target names cleanly within output schema bounds (P3)", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    const { run } = createOfflineFixture();
+    const longUnknownResource = `linger://unknown/${"x".repeat(250)}`;
+    const res = await run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      longUnknownResource,
+      "--offline",
+      "--json",
+    ]);
+    expect(res.code).toBe(0);
+    const body = JSON.parse(res.stdout) as {
+      preflight_status: string;
+      checks: Array<{ target: string; reason?: string }>;
+      missing_capabilities: string[];
+    };
+    expect(validate(body), ajv.errorsText(validate.errors)).toBe(true);
+    expect(body.preflight_status).toBe("blocked");
+    expect(body.checks[0]!.target.length).toBeLessThanOrEqual(256);
+    expect(body.missing_capabilities[0]!.length).toBeLessThanOrEqual(256);
+    expect(body.missing_capabilities[0]).toMatch(/^mcp_resource:linger:\/\//u);
+  });
 });

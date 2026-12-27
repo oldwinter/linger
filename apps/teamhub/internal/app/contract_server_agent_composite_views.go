@@ -36,11 +36,11 @@ const (
 
 type agentCompositeViewReader interface {
 	ListAgentBriefActiveWorkItems(ctx context.Context, scope collaboration.AgentBriefScope, limit int) (collaboration.AgentBriefWorkItemsPage, error)
-	ListAgentBriefFailedRuns(ctx context.Context, scope collaboration.AgentBriefScope, since time.Time, limit int) (collaboration.AgentBriefFailedRunsPage, error)
+	ListAgentBriefFailedRuns(ctx context.Context, scope collaboration.AgentBriefScope, since, until time.Time, limit int) (collaboration.AgentBriefFailedRunsPage, error)
 	GetAgentCatchupRoom(ctx context.Context, tenantID, agentActorID, roomID string) (collaboration.AgentCatchupRoomInfo, error)
 	ListAgentRoomCatchupMessages(ctx context.Context, tenantID, agentActorID, roomID string, since, until time.Time, limit int) (collaboration.AgentCatchupHighlightsPage, error)
 	ListAgentRoomCatchupWorkItems(ctx context.Context, tenantID, agentActorID, roomID string, limit int) ([]collaboration.AgentBriefWorkItemRecord, error)
-	ListAgentRoomCatchupRuns(ctx context.Context, tenantID, agentActorID, roomID string, since time.Time, limit int) ([]collaboration.AgentCatchupRunRecord, error)
+	ListAgentRoomCatchupRuns(ctx context.Context, tenantID, agentActorID, roomID string, since, until time.Time, limit int) ([]collaboration.AgentCatchupRunRecord, error)
 }
 
 var _ agentCompositeViewReader = (*collaboration.Service)(nil)
@@ -153,7 +153,7 @@ func (a *App) getAgentTodayBrief(c *gin.Context) {
 		return
 	}
 
-	failedRunsPage, err := viewReader.ListAgentBriefFailedRuns(ctx, scope, since, limit)
+	failedRunsPage, err := viewReader.ListAgentBriefFailedRuns(ctx, scope, since, now, limit)
 	if err != nil {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Recent failed runs lookup is temporarily unavailable")
 		return
@@ -178,34 +178,35 @@ func (a *App) getAgentTodayBrief(c *gin.Context) {
 				"tenant_id", tenantID,
 				"error", goalErr,
 			)
-		} else {
-			totalGoals = len(goalRes.Items)
-			if totalGoals > limit {
-				goalsTruncated = true
+			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Personal goals lookup is temporarily unavailable")
+			return
+		}
+		totalGoals = len(goalRes.Items)
+		if totalGoals > limit {
+			goalsTruncated = true
+		}
+		activeGoals = make([]teamhubagentapi.AgentBriefGoal, 0, min(totalGoals, limit))
+		for idx, g := range goalRes.Items {
+			if idx >= limit {
+				break
 			}
-			activeGoals = make([]teamhubagentapi.AgentBriefGoal, 0, min(totalGoals, limit))
-			for idx, g := range goalRes.Items {
-				if idx >= limit {
-					break
-				}
-				progress := g.ProgressPercent
-				if progress < 0 {
-					progress = 0
-				} else if progress > 100 {
-					progress = 100
-				}
-				goalItem := teamhubagentapi.AgentBriefGoal{
-					Id:              sanitizeCompositeIdentifier(g.ID),
-					Title:           sanitizeCompositeText(g.Title, 240),
-					Status:          sanitizeCompositeStatus(g.Status, "active"),
-					Health:          sanitizeCompositeStatus(g.Health, "on_track"),
-					ProgressPercent: progress,
-				}
-				if td := sanitizeCompositeText(g.TargetDate, 64); td != "" {
-					goalItem.TargetDate = &td
-				}
-				activeGoals = append(activeGoals, goalItem)
+			progress := g.ProgressPercent
+			if progress < 0 {
+				progress = 0
+			} else if progress > 100 {
+				progress = 100
 			}
+			goalItem := teamhubagentapi.AgentBriefGoal{
+				Id:              sanitizeCompositeIdentifier(g.ID),
+				Title:           sanitizeCompositeText(g.Title, 240),
+				Status:          sanitizeCompositeStatus(g.Status, "active"),
+				Health:          sanitizeCompositeStatus(g.Health, "on_track"),
+				ProgressPercent: progress,
+			}
+			if td := sanitizeCompositeText(g.TargetDate, 64); td != "" {
+				goalItem.TargetDate = &td
+			}
+			activeGoals = append(activeGoals, goalItem)
 		}
 	}
 
@@ -335,7 +336,7 @@ func (a *App) getAgentRoomCatchup(c *gin.Context) {
 		return
 	}
 
-	runsRaw, err := viewReader.ListAgentRoomCatchupRuns(ctx, tenantID, agentActorID, roomID, since, agentCatchupSubSectionMaxItems)
+	runsRaw, err := viewReader.ListAgentRoomCatchupRuns(ctx, tenantID, agentActorID, roomID, since, until, agentCatchupSubSectionMaxItems)
 	if err != nil {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Room runs lookup is temporarily unavailable")
 		return

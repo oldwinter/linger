@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +33,8 @@ type stubCompositeViewReader struct {
 	lastBriefScope    collaboration.AgentBriefScope
 	lastBriefLimit    int
 	lastBriefSince    time.Time
+	lastBriefUntil    time.Time
+	lastCatchupUntil  time.Time
 	lastCatchupRoomID string
 	messagesReadCount int
 	workItemsCount    int
@@ -72,22 +75,36 @@ func (s *stubCompositeViewReader) ListAgentBriefActiveWorkItems(
 func (s *stubCompositeViewReader) ListAgentBriefFailedRuns(
 	_ context.Context,
 	scope collaboration.AgentBriefScope,
-	since time.Time,
+	since, until time.Time,
 	limit int,
 ) (collaboration.AgentBriefFailedRunsPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastBriefScope = scope
 	s.lastBriefSince = since
+	s.lastBriefUntil = until
 	s.lastBriefLimit = limit
-	if len(s.failedRuns.Items) > limit {
-		return collaboration.AgentBriefFailedRunsPage{
-			Items:      append([]collaboration.AgentBriefFailedRunRecord(nil), s.failedRuns.Items[:limit]...),
-			TotalCount: max(s.failedRuns.TotalCount, len(s.failedRuns.Items)),
-			Truncated:  true,
-		}, nil
+	var inWindow []collaboration.AgentBriefFailedRunRecord
+	for _, r := range s.failedRuns.Items {
+		if r.UpdatedAt.Before(since) || r.UpdatedAt.After(until) {
+			continue
+		}
+		inWindow = append(inWindow, r)
 	}
-	return s.failedRuns, nil
+	total := len(inWindow)
+	truncated := false
+	if len(inWindow) > limit {
+		inWindow = inWindow[:limit]
+		truncated = true
+	}
+	if inWindow == nil {
+		inWindow = []collaboration.AgentBriefFailedRunRecord{}
+	}
+	return collaboration.AgentBriefFailedRunsPage{
+		Items:      inWindow,
+		TotalCount: total,
+		Truncated:  truncated,
+	}, nil
 }
 
 func (s *stubCompositeViewReader) GetAgentCatchupRoom(
@@ -137,13 +154,21 @@ func (s *stubCompositeViewReader) ListAgentRoomCatchupWorkItems(
 func (s *stubCompositeViewReader) ListAgentRoomCatchupRuns(
 	_ context.Context,
 	_, _, _ string,
-	_ time.Time,
+	since, until time.Time,
 	_ int,
 ) ([]collaboration.AgentCatchupRunRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runsReadCount++
-	return append([]collaboration.AgentCatchupRunRecord(nil), s.catchupRuns...), nil
+	s.lastCatchupUntil = until
+	out := make([]collaboration.AgentCatchupRunRecord, 0, len(s.catchupRuns))
+	for _, r := range s.catchupRuns {
+		if r.UpdatedAt.Before(since) || r.UpdatedAt.After(until) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 type scopedConfirmationRecord struct {
@@ -199,6 +224,7 @@ type stubBriefPersonalPulse struct {
 	personalPulseService
 	mu    sync.Mutex
 	goals []personalpulse.Goal
+	err   error
 	calls int
 }
 
@@ -210,6 +236,9 @@ func (s *stubBriefPersonalPulse) ListGoals(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
+	if s.err != nil {
+		return personalpulse.GoalListResult{}, s.err
+	}
 	return personalpulse.GoalListResult{
 		Items: append([]personalpulse.Goal(nil), s.goals...),
 	}, nil
@@ -248,6 +277,13 @@ func TestGetAgentTodayBriefAggregatesScrubsAndEnforcesPolicy(t *testing.T) {
 				Status:       "failed",
 				ErrorSummary: "Timeout calling /Users/alice/private/key with Bearer sk-secret-token-1234567890",
 				UpdatedAt:    now.Add(-5 * time.Minute),
+			},
+			{
+				RunID:        "run_fail_future",
+				RoomID:       "room_eng",
+				Status:       "failed",
+				ErrorSummary: "After generated_at must be excluded",
+				UpdatedAt:    now.Add(5 * time.Minute),
 			},
 		},
 		TotalCount: 1,
@@ -554,6 +590,13 @@ func TestGetAgentRoomCatchupAuthIsolationSanitizationAndValidation(t *testing.T)
 			Summary:      "Auth error with Bearer sk-secret-999999999",
 			UpdatedAt:    now.Add(-5 * time.Minute),
 		},
+		{
+			RunID:        "run_room_after_until",
+			AgentActorID: "actor_agent_1",
+			Status:       "completed",
+			Summary:      "After window.until must be excluded",
+			UpdatedAt:    now.Add(5 * time.Minute),
+		},
 	}
 
 	confReader := &stubPendingConfirmationsReader{
@@ -812,5 +855,85 @@ func TestGetAgentRoomCatchupAuthIsolationSanitizationAndValidation(t *testing.T)
 		if recBad.Code != http.StatusBadRequest {
 			t.Fatalf("url %q status=%d, want 400 body=%s", badURL, recBad.Code, recBad.Body.String())
 		}
+	}
+}
+
+func TestGetAgentTodayBriefFailsClosed503OnPersonalPulseErrorWhileGeneralAgentReturns200(t *testing.T) {
+	t.Parallel()
+
+	viewReader := newStubCompositeViewReader()
+	confReader := &stubPendingConfirmationsReader{}
+	pulseStub := &stubBriefPersonalPulse{
+		err: errors.New("postgres connection refused at /var/run/postgresql"),
+	}
+
+	a := &App{
+		agentCompositeViewReader:        viewReader,
+		agentPendingConfirmationsReader: confReader,
+		personalPulse:                   pulseStub,
+		agentAuth: funcAgentAuthorizer(func(_ context.Context, token, _ string) (agentauth.Authorization, error) {
+			switch token {
+			case "th_agent_anotherme_err_123456":
+				return agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID:                 "tenant_1",
+						AgentID:                  "agent_anotherme_1",
+						AgentActorID:             "actor_anotherme_1",
+						AgentType:                "anotherme",
+						SponsorActorID:           "actor_human_1",
+						UserArtifactOwnerActorID: "actor_human_1",
+					},
+					PolicyMode: agentcredential.PolicyModeDefault,
+				}, nil
+			case "th_agent_general_ok_123456":
+				return agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID:       "tenant_1",
+						AgentID:        "agent_general_1",
+						AgentActorID:   "actor_general_1",
+						AgentType:      "general",
+						SponsorActorID: "actor_human_1",
+					},
+					PolicyMode: agentcredential.PolicyModeDefault,
+				}, nil
+			default:
+				return agentauth.Authorization{}, agentauth.ErrCredentialInvalid
+			}
+		}),
+	}
+	handler := newAgentAPIContractEngineWithTarget(a)
+
+	// 1. Authorized AnotherMe hitting a genuine Personal Pulse backend error MUST fail closed with 503 (never 200 + []).
+	recErr := httptest.NewRecorder()
+	reqErr := httptest.NewRequest(http.MethodGet, "/api/agent/v1/brief/today", nil)
+	reqErr.Header.Set("Authorization", "Bearer th_agent_anotherme_err_123456")
+	handler.ServeHTTP(recErr, reqErr)
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when personalPulse fails for authorized caller, got %d body=%s", recErr.Code, recErr.Body.String())
+	}
+	if strings.Contains(recErr.Body.String(), "postgres") || strings.Contains(recErr.Body.String(), "/var/run") {
+		t.Fatalf("503 response leaked raw backend error internals: %s", recErr.Body.String())
+	}
+	if pulseStub.calls != 1 {
+		t.Fatalf("expected 1 ListGoals call for authorized caller, got %d", pulseStub.calls)
+	}
+
+	// 2. Unauthorized General Agent MUST still succeed with 200 + active_goals: [] without calling ListGoals.
+	recGen := httptest.NewRecorder()
+	reqGen := httptest.NewRequest(http.MethodGet, "/api/agent/v1/brief/today", nil)
+	reqGen.Header.Set("Authorization", "Bearer th_agent_general_ok_123456")
+	handler.ServeHTTP(recGen, reqGen)
+	if recGen.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthorized general agent, got %d body=%s", recGen.Code, recGen.Body.String())
+	}
+	var genBrief teamhubagentapi.AgentTodayBriefResponse
+	if err := json.Unmarshal(recGen.Body.Bytes(), &genBrief); err != nil {
+		t.Fatalf("unmarshal general brief: %v", err)
+	}
+	if len(genBrief.ActiveGoals) != 0 || genBrief.SummaryCounts.ActiveGoals != 0 {
+		t.Fatalf("expected empty active_goals for general agent, got %+v", genBrief.ActiveGoals)
+	}
+	if pulseStub.calls != 1 {
+		t.Fatalf("general agent must not call ListGoals, got %d calls", pulseStub.calls)
 	}
 }

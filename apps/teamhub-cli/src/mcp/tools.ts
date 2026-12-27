@@ -6,7 +6,11 @@ import {
   resolveCommandApprovalForArgs,
   resolveCommandTier,
 } from "../command-manifest.js";
-import { EXIT_CODE_PENDING_CONFIRMATION } from "../confirmation-contract.js";
+import {
+  EXIT_CODE_PENDING_CONFIRMATION,
+  LEGACY_CONFIRM_STATUSES,
+  PENDING_CONFIRMATION_STATUS,
+} from "../confirmation-contract.js";
 import {
   commandDefinitions,
   commandOptions,
@@ -181,6 +185,29 @@ const MAX_ARGS_ITEMS = 128;
 const MAX_MCP_EVENTS_TAIL_EVENTS = 50;
 const MAX_MCP_EVENTS_TAIL_TIMEOUT_MS = 30_000;
 const MAX_FIELDS_LENGTH = 512;
+
+const PENDING_APPROVAL_OUTCOME_STATUSES: ReadonlySet<string> = new Set([
+  PENDING_CONFIRMATION_STATUS,
+  ...LEGACY_CONFIRM_STATUSES,
+  "approval_required",
+]);
+
+function isPendingApprovalStructuredPayload(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (
+    typeof value.status === "string" &&
+    PENDING_APPROVAL_OUTCOME_STATUSES.has(value.status)
+  ) {
+    return true;
+  }
+  if (
+    isPlainObject(value.confirmation) &&
+    value.confirmation.status === "pending"
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Commands marked `readOnly: true` for remote TeamHub API semantics that still
@@ -515,10 +542,17 @@ function convertObjectArgsToArgv(
       readonly json?: string;
     }
   >;
+  const schemaProperties =
+    def.inputSchema &&
+    isPlainObject(def.inputSchema) &&
+    isPlainObject(def.inputSchema.properties)
+      ? def.inputSchema.properties
+      : undefined;
   const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
   const flagTokens: string[] = [];
+  const emittedFlagNames = new Set<string>();
 
   for (const [key, value] of Object.entries(rawArgs)) {
     if (value === undefined) continue;
@@ -553,6 +587,11 @@ function convertObjectArgsToArgv(
     }
 
     const flagName = keyToFlagName(key);
+    const normalizedKey = key
+      .replace(/^--/u, "")
+      .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+      .replaceAll("-", "_")
+      .toLowerCase();
     if (RESERVED_META_FLAGS.has(flagName) || flagName === "--json") {
       throw new McpProtocolError(
         JSONRPC_ERROR.INVALID_PARAMS,
@@ -561,6 +600,12 @@ function convertObjectArgsToArgv(
     }
 
     if (Object.hasOwn(allowedOptions, flagName)) {
+      if (emittedFlagNames.has(flagName)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for flag "${flagName}".`,
+        );
+      }
       const opt = allowedOptions[flagName]!;
       if (opt.boolean) {
         if (typeof value !== "boolean") {
@@ -569,6 +614,7 @@ function convertObjectArgsToArgv(
             `Flag "${flagName}" expects a boolean value.`,
           );
         }
+        emittedFlagNames.add(flagName);
         if (value) {
           flagTokens.push(flagName);
         }
@@ -589,6 +635,11 @@ function convertObjectArgsToArgv(
         flagTokens.push(`${flagName}=${str}`);
       };
 
+      const propSchema =
+        schemaProperties && isPlainObject(schemaProperties[normalizedKey])
+          ? schemaProperties[normalizedKey]
+          : undefined;
+
       if (opt.repeatable && Array.isArray(value)) {
         if (value.length > 64) {
           throw new McpProtocolError(
@@ -596,16 +647,95 @@ function convertObjectArgsToArgv(
             `Flag "${flagName}" exceeds maximum repeatable length (64).`,
           );
         }
+        emittedFlagNames.add(flagName);
         for (const item of value) {
           emitValue(item);
         }
+      } else if (
+        opt.json === undefined &&
+        !opt.repeatable &&
+        Array.isArray(value) &&
+        propSchema?.type === "array"
+      ) {
+        if (value.length > 64) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Flag "${flagName}" exceeds maximum list length (64).`,
+          );
+        }
+        if (value.length === 0) {
+          if (
+            typeof propSchema.minItems === "number" &&
+            propSchema.minItems > 0
+          ) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Flag "${flagName}" requires at least ${propSchema.minItems} item(s).`,
+            );
+          }
+          emittedFlagNames.add(flagName);
+          continue;
+        }
+        const csvItems: string[] = [];
+        for (const item of value) {
+          const itemStr = scalarToCliString(item, key).trim();
+          if (!itemStr) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Argument "${key}" array entries must be non-empty.`,
+            );
+          }
+          if (itemStr.includes(",")) {
+            throw new McpProtocolError(
+              JSONRPC_ERROR.INVALID_PARAMS,
+              `Argument "${key}" array entries must not contain commas.`,
+            );
+          }
+          csvItems.push(itemStr);
+        }
+        emittedFlagNames.add(flagName);
+        flagTokens.push(`${flagName}=${csvItems.join(",")}`);
       } else {
+        emittedFlagNames.add(flagName);
         emitValue(value);
       }
       continue;
     }
 
-    const normalizedKey = key.replaceAll("-", "_").toLowerCase();
+    if (normalizedKey.endsWith("_ms") && normalizedKey.length > 3) {
+      const baseKey = normalizedKey.slice(0, -3);
+      const baseFlagName = keyToFlagName(baseKey);
+      const baseOpt = Object.hasOwn(allowedOptions, baseFlagName)
+        ? allowedOptions[baseFlagName]
+        : undefined;
+      if (
+        baseOpt &&
+        !baseOpt.boolean &&
+        schemaProperties &&
+        isPlainObject(schemaProperties[normalizedKey])
+      ) {
+        if (emittedFlagNames.has(baseFlagName)) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Conflicting arguments: do not pass both "${baseKey}" and "${key}".`,
+          );
+        }
+        if (
+          typeof value !== "number" ||
+          !Number.isSafeInteger(value) ||
+          value <= 0
+        ) {
+          throw new McpProtocolError(
+            JSONRPC_ERROR.INVALID_PARAMS,
+            `Argument "${key}" must be a positive integer number of milliseconds.`,
+          );
+        }
+        emittedFlagNames.add(baseFlagName);
+        flagTokens.push(`${baseFlagName}=${value}ms`);
+        continue;
+      }
+    }
+
     const posIndex = positionalNames.indexOf(normalizedKey);
     if (posIndex >= 0) {
       const str = scalarToCliString(value, key);
@@ -1278,6 +1408,7 @@ async function handleInvokeCapability(
 
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
+  let lastRawProjected: Record<string, unknown> | undefined;
 
   const exitCode = await runCli(finalArgv, {
     cwd: runtime.cwd,
@@ -1288,6 +1419,9 @@ async function handleInvokeCapability(
     },
     stderr: (chunk) => {
       stderrChunks.push(chunk);
+    },
+    onResult: (projected) => {
+      lastRawProjected = projected;
     },
     ...(runtime.timing ? { timing: runtime.timing } : {}),
     ...(runtime.lookupHost ? { lookupHost: runtime.lookupHost } : {}),
@@ -1306,9 +1440,14 @@ async function handleInvokeCapability(
   }
 
   if (exitCode === 0) {
+    const parsedStdout = parseCapturedStdout(rawStdout, def.streaming);
+    const pendingApproval =
+      !def.readOnly &&
+      (isPendingApprovalStructuredPayload(lastRawProjected) ||
+        isPendingApprovalStructuredPayload(parsedStdout));
     return toolSuccessWithReceipt(
-      parseCapturedStdout(rawStdout, def.streaming),
-      makeReceipt("succeeded", 0),
+      parsedStdout,
+      makeReceipt(pendingApproval ? "approval_required" : "succeeded", 0),
     );
   }
 

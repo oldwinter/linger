@@ -42,6 +42,9 @@ interface ParsedSkillManifestRequirements {
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_LIST_ITEMS = 64;
 const LIVE_PROBE_TIMEOUT_MS = 5_000;
+const MAX_CHECK_TARGET_LEN = 220;
+const MAX_CHECK_REASON_LEN = 512;
+const MAX_MISSING_CAPABILITY_LEN = 256;
 const SHARED_CLI_NAME_RE = /^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,63}$/u;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DISALLOWED_STDIN_PATHS = new Set([
@@ -56,6 +59,17 @@ const MCP_META_TOOL_NAMES = new Set([
   "discover_capabilities",
   "describe_capability",
   "invoke_capability",
+]);
+
+const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
+  "inbox list",
+  "inbox snooze",
+  "inbox unsnooze",
+  "wiki preview",
+  "wiki graph",
+  "wiki annotations list",
+  "wiki memory list",
+  "wiki memory get",
 ]);
 
 const ANOTHERME_ONLY_COMMANDS = new Set([
@@ -183,6 +197,30 @@ function maxTier(
   return TIER_RANK[candidate] > TIER_RANK[current] ? candidate : current;
 }
 
+function formatMissingCapability(prefix: string, target: string): string {
+  const maxTargetLen = Math.max(
+    1,
+    MAX_MISSING_CAPABILITY_LEN - prefix.length - 1,
+  );
+  return `${prefix}:${sanitizeSingleLine(target, maxTargetLen)}`;
+}
+
+function isCallerAbort(
+  callerSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+  error?: unknown,
+): boolean {
+  if (callerSignal?.aborted) return true;
+  if (
+    !timeoutSignal.aborted &&
+    error instanceof Error &&
+    error.name === "AbortError"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function hasForbiddenObjectKey(value: unknown, depth = 0): boolean {
   if (depth > 16 || value === null || typeof value !== "object") {
     return false;
@@ -190,7 +228,7 @@ function hasForbiddenObjectKey(value: unknown, depth = 0): boolean {
   if (Array.isArray(value)) {
     return value.some((entry) => hasForbiddenObjectKey(entry, depth + 1));
   }
-  for (const key of Object.keys(value)) {
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_KEYS.has(key)) return true;
     if (
       hasForbiddenObjectKey((value as Record<string, unknown>)[key], depth + 1)
@@ -269,6 +307,14 @@ function extractFrontmatterBlock(markdown: string): string | undefined {
   return normalized.slice(4, endIdx);
 }
 
+function tryExtractClosedFrontmatter(text: string): string | undefined {
+  const normalized = text.replace(/\r\n/gu, "\n");
+  if (!normalized.startsWith("---\n")) return undefined;
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) return undefined;
+  return normalized.slice(4, endIdx);
+}
+
 async function readSkillManifestRequirements(
   rawPath: string,
   cwd: string,
@@ -344,11 +390,12 @@ async function readSkillManifestRequirements(
     );
   }
 
-  const trimmed = text.trim();
+  const normalizedText = text.replace(/\r\n/gu, "\n");
+  const trimmed = normalizedText.trim();
   const ext = path.extname(resolvedPath).toLowerCase();
   let parsed: unknown;
 
-  if (ext === ".json" || trimmed.startsWith("{")) {
+  if (ext === ".json") {
     try {
       parsed = JSON.parse(trimmed);
     } catch {
@@ -358,22 +405,62 @@ async function readSkillManifestRequirements(
         "manifest JSON syntax is invalid.",
       );
     }
-  } else {
-    const frontmatter = extractFrontmatterBlock(text);
-    const yamlSource =
-      frontmatter !== undefined ? frontmatter : ext === ".md" ? "" : text;
-    if (!yamlSource.trim()) {
+  } else if (ext === ".yaml" || ext === ".yml") {
+    if (!trimmed) {
       return { cliCommands: [], mcpTools: [], sharedCliTools: [] };
     }
     const { parse: parseYaml } = await import("yaml");
     try {
-      parsed = parseYaml(yamlSource);
+      parsed = parseYaml(normalizedText, { maxAliasCount: 32 });
     } catch {
       throw invalidFlag(
         "--manifest",
         "invalid_value",
-        "manifest YAML or frontmatter syntax is invalid.",
+        "manifest YAML syntax is invalid.",
       );
+    }
+  } else if (ext === ".md" || ext === ".markdown") {
+    const frontmatter = extractFrontmatterBlock(normalizedText);
+    if (frontmatter === undefined || !frontmatter.trim()) {
+      return { cliCommands: [], mcpTools: [], sharedCliTools: [] };
+    }
+    const { parse: parseYaml } = await import("yaml");
+    try {
+      parsed = parseYaml(frontmatter, { maxAliasCount: 32 });
+    } catch {
+      throw invalidFlag(
+        "--manifest",
+        "invalid_value",
+        "manifest frontmatter YAML syntax is invalid.",
+      );
+    }
+  } else {
+    if (!trimmed) {
+      return { cliCommands: [], mcpTools: [], sharedCliTools: [] };
+    }
+    let parsedAsJson = false;
+    if (trimmed.startsWith("{")) {
+      try {
+        parsed = JSON.parse(trimmed);
+        parsedAsJson = true;
+      } catch {
+        // Fall through to YAML parser so flow mappings `{ ... }` still work.
+      }
+    }
+    if (!parsedAsJson) {
+      const { parse: parseYaml } = await import("yaml");
+      const frontmatter = tryExtractClosedFrontmatter(normalizedText);
+      const yamlSource =
+        frontmatter !== undefined ? frontmatter : normalizedText;
+      try {
+        parsed = parseYaml(yamlSource, { maxAliasCount: 32 });
+      } catch {
+        throw invalidFlag(
+          "--manifest",
+          "invalid_value",
+          "manifest JSON/YAML syntax is invalid.",
+        );
+      }
     }
   }
 
@@ -732,6 +819,13 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
       };
     },
     async offlineExecute(input, context) {
+      if (context.signal?.aborted) {
+        throw new CliError(
+          "connection_failed",
+          "Skill preflight was cancelled before completion.",
+          { aborted: true, retryable: true },
+        );
+      }
       const offline = input.offline === true;
       let requiresSandbox = input.requires_sandbox_enforced === true;
 
@@ -770,11 +864,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
       const [
         { commandDefinitions },
         { resolveCommandApproval, resolveCommandTier },
-        {
-          STATIC_MCP_RESOURCES,
-          MCP_RESOURCE_TEMPLATES,
-          parseLingerResourceUri,
-        },
+        { resolveMcpResourceBackingCommand },
       ] = await Promise.all([
         import("./domain-commands.js"),
         import("./command-manifest.js"),
@@ -785,19 +875,15 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
       for (const def of commandDefinitions) {
         commandByPath.set(def.command.join(" "), def);
       }
-      const staticResourceUris = new Set(
-        STATIC_MCP_RESOURCES.map((res) => res.uri),
-      );
-      const resourceTemplates = new Set(
-        MCP_RESOURCE_TEMPLATES.map((tpl) => tpl.uriTemplate),
-      );
 
       const checks: PreflightCheck[] = [];
       const missingCapabilities: string[] = [];
-      const resolvedCommands: Array<{
+      const resolvedPolicyTargets: Array<{
+        readonly target: string;
         readonly command: string;
         readonly def: CommandDefinition;
         readonly tier: CommandTier;
+        readonly isResource: boolean;
       }> = [];
 
       let requiredMaxTier: CommandTier | null = manifestReq.minTier ?? null;
@@ -807,7 +893,10 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
         const normalized = normalizeCommandString(rawCmd);
         const def = normalized ? commandByPath.get(normalized) : undefined;
         if (!def) {
-          const target = sanitizeSingleLine(normalized || rawCmd, 128);
+          const target = sanitizeSingleLine(
+            normalized || rawCmd,
+            MAX_CHECK_TARGET_LEN,
+          );
           checks.push({
             category: "cli_command",
             target,
@@ -815,12 +904,18 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             reason: "Command is not registered in this teamhub CLI build.",
             next_action: "discover_capabilities",
           });
-          missingCapabilities.push(`cli:${target}`);
+          missingCapabilities.push(formatMissingCapability("cli", target));
           continue;
         }
         const tier = resolveCommandTier(def, resolveCommandApproval(def));
         requiredMaxTier = maxTier(requiredMaxTier, tier);
-        resolvedCommands.push({ command: normalized, def, tier });
+        resolvedPolicyTargets.push({
+          target: normalized,
+          command: normalized,
+          def,
+          tier,
+          isResource: false,
+        });
         checks.push({
           category: "cli_command",
           target: normalized,
@@ -829,54 +924,69 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
         });
       }
 
-      // 2. MCP meta-tool & linger:// resource checks (offline).
+      // 2. MCP meta-tool & linger:// resource checks (offline + backing command policy resolution).
       for (const rawTarget of mcpToolInputs) {
-        const target = sanitizeSingleLine(rawTarget, 256);
-        if (target.startsWith("linger://")) {
-          let validResource =
-            staticResourceUris.has(target) || resourceTemplates.has(target);
-          if (!validResource) {
-            try {
-              parseLingerResourceUri(target);
-              validResource = true;
-            } catch {
-              validResource = false;
-            }
-          }
-          if (validResource) {
+        const rawTrimmed = rawTarget.trim();
+        const displayTarget =
+          sanitizeSingleLine(rawTrimmed, MAX_CHECK_TARGET_LEN) || "unknown";
+        if (rawTrimmed.startsWith("linger://")) {
+          const backingCommand = resolveMcpResourceBackingCommand(rawTrimmed);
+          const backingDef = backingCommand
+            ? commandByPath.get(backingCommand)
+            : undefined;
+          if (backingCommand && backingDef) {
+            const tier = resolveCommandTier(
+              backingDef,
+              resolveCommandApproval(backingDef),
+            );
+            requiredMaxTier = maxTier(requiredMaxTier, tier);
+            resolvedPolicyTargets.push({
+              target: displayTarget,
+              command: backingCommand,
+              def: backingDef,
+              tier,
+              isResource: true,
+            });
             checks.push({
               category: "mcp_resource",
-              target,
+              target: displayTarget,
               status: "ok",
-              reason: "Registered read-only linger:// MCP resource.",
+              reason: sanitizeSingleLine(
+                `Registered read-only linger:// MCP resource (Tier ${tier}, backed by "${backingCommand}").`,
+                MAX_CHECK_REASON_LEN,
+              ),
             });
           } else {
             checks.push({
               category: "mcp_resource",
-              target,
+              target: displayTarget,
               status: "fail",
               reason: "Unknown or malformed linger:// MCP resource URI.",
               next_action: "check_capabilities",
             });
-            missingCapabilities.push(`mcp_resource:${target}`);
+            missingCapabilities.push(
+              formatMissingCapability("mcp_resource", displayTarget),
+            );
           }
-        } else if (MCP_META_TOOL_NAMES.has(target)) {
+        } else if (MCP_META_TOOL_NAMES.has(rawTrimmed)) {
           checks.push({
             category: "mcp_tool",
-            target,
+            target: displayTarget,
             status: "ok",
             reason: "Registered MCP progressive-discovery meta-tool.",
           });
         } else {
           checks.push({
             category: "mcp_tool",
-            target,
+            target: displayTarget,
             status: "fail",
             reason:
               "Unknown MCP tool; expected discover_capabilities, describe_capability, or invoke_capability.",
             next_action: "check_capabilities",
           });
-          missingCapabilities.push(`mcp_tool:${target}`);
+          missingCapabilities.push(
+            formatMissingCapability("mcp_tool", displayTarget),
+          );
         }
       }
 
@@ -899,7 +1009,9 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             reason: "Executable was not found on PATH.",
             next_action: "install_shared_cli",
           });
-          missingCapabilities.push(`shared_cli:${binaryName}`);
+          missingCapabilities.push(
+            formatMissingCapability("shared_cli", binaryName),
+          );
         }
       }
 
@@ -918,6 +1030,13 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           missingCapabilities.push("sandbox_passport_enforced");
         }
       } else {
+        if (context.signal?.aborted) {
+          throw new CliError(
+            "connection_failed",
+            "Skill preflight was cancelled before completion.",
+            { aborted: true, retryable: true },
+          );
+        }
         let loadedConfig: TeamHubConfig | undefined;
         try {
           loadedConfig = await loadConfig(env, context.timing);
@@ -972,6 +1091,13 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             const whoami = await teamHubData(
               client.api.GET("/api/agent/v1/whoami/capabilities"),
             );
+            if (context.signal?.aborted) {
+              throw new CliError(
+                "connection_failed",
+                "Skill preflight was cancelled before completion.",
+                { aborted: true, retryable: true },
+              );
+            }
 
             const allowedTiers = new Set<string>(
               whoami.policy?.allowed_tiers ?? [],
@@ -981,7 +1107,10 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             const taskContext = whoami.actor?.task_context === true;
 
             let policyBlockedCount = 0;
-            for (const entry of resolvedCommands) {
+            for (const entry of resolvedPolicyTargets) {
+              const label = entry.isResource
+                ? `Resource "${entry.target}" (backed by "${entry.command}")`
+                : `Command "${entry.command}"`;
               const policyKey = TIER_TO_POLICY_KEY[entry.tier];
               if (
                 (readOnlySweep && entry.tier !== "A") ||
@@ -990,14 +1119,19 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
-                  target: entry.command,
+                  target: entry.target,
                   status: "fail",
-                  reason: readOnlySweep
-                    ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} command "${entry.command}".`
-                    : `Effective policy does not allow Tier ${entry.tier} command "${entry.command}".`,
+                  reason: sanitizeSingleLine(
+                    readOnlySweep
+                      ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`
+                      : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
                   next_action: "check_capabilities",
                 });
-                missingCapabilities.push(`policy:${entry.command}`);
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
                 continue;
               }
               if (
@@ -1007,24 +1141,38 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
-                  target: entry.command,
+                  target: entry.target,
                   status: "fail",
-                  reason: `Command "${entry.command}" requires an AnotherMe identity (current actor is ${actorKind}).`,
+                  reason: sanitizeSingleLine(
+                    `${label} requires an AnotherMe identity (current actor is ${actorKind}).`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
                   next_action: "check_capabilities",
                 });
-                missingCapabilities.push(`policy:${entry.command}`);
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
                 continue;
               }
-              if (taskContext && entry.def.unavailableInTask) {
+              if (
+                taskContext &&
+                (Boolean(entry.def.unavailableInTask) ||
+                  TASK_CONTEXT_BLOCKED_COMMANDS.has(entry.command))
+              ) {
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
-                  target: entry.command,
+                  target: entry.target,
                   status: "fail",
-                  reason: `Command "${entry.command}" is unavailable inside a Task Context.`,
+                  reason: sanitizeSingleLine(
+                    `${label} is unavailable inside a Task Context.`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
                   next_action: "switch_context",
                 });
-                missingCapabilities.push(`policy:${entry.command}`);
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
               }
             }
 
@@ -1055,7 +1203,10 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 category: "live_policy",
                 target: "whoami/capabilities",
                 status: "ok",
-                reason: `Live policy mode "${whoami.policy?.mode ?? "default"}" permits requested capabilities.`,
+                reason: sanitizeSingleLine(
+                  `Live policy mode "${whoami.policy?.mode ?? "default"}" permits requested capabilities.`,
+                  MAX_CHECK_REASON_LEN,
+                ),
               });
             }
 
@@ -1068,7 +1219,10 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   category: "sandbox_passport",
                   target: "sandbox_passport_enforced",
                   status: "ok",
-                  reason: `SandboxPassport enforced via backend "${passport.backend}".`,
+                  reason: sanitizeSingleLine(
+                    `SandboxPassport enforced via backend "${passport.backend}".`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
                 });
               } else {
                 const detail = passport?.degraded_reason
@@ -1078,7 +1232,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   category: "sandbox_passport",
                   target: "sandbox_passport_enforced",
                   status: "fail",
-                  reason: detail,
+                  reason: sanitizeSingleLine(detail, MAX_CHECK_REASON_LEN),
                   next_action: "check_capabilities",
                 });
                 missingCapabilities.push("sandbox_passport_enforced");
@@ -1089,21 +1243,39 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   category: "sandbox_passport",
                   target: "sandbox_passport_enforced",
                   status: "ok",
-                  reason: `SandboxPassport enforced via backend "${passport.backend}".`,
+                  reason: sanitizeSingleLine(
+                    `SandboxPassport enforced via backend "${passport.backend}".`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
                 });
               } else {
                 checks.push({
                   category: "sandbox_passport",
                   target: "sandbox_passport_enforced",
                   status: "warn",
-                  reason: passport.degraded_reason
-                    ? `SandboxPassport is degraded (${passport.degraded_reason}).`
-                    : "SandboxPassport is present but not enforced.",
+                  reason: sanitizeSingleLine(
+                    passport.degraded_reason
+                      ? `SandboxPassport is degraded (${passport.degraded_reason}).`
+                      : "SandboxPassport is present but not enforced.",
+                    MAX_CHECK_REASON_LEN,
+                  ),
                   next_action: "check_capabilities",
                 });
               }
             }
           } catch (error) {
+            if (
+              isCallerAbort(context.signal, timeoutController.signal, error)
+            ) {
+              if (error instanceof CliError) {
+                throw error;
+              }
+              throw new CliError(
+                "connection_failed",
+                "Skill preflight was cancelled before completion.",
+                { aborted: true, retryable: true },
+              );
+            }
             const isAuthError =
               error instanceof CliError &&
               (error.code === "unauthenticated" ||

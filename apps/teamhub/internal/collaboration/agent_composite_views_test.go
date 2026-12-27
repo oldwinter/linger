@@ -3,6 +3,7 @@ package collaboration
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +173,103 @@ func TestExtractAgentRunSummaryPrefersFailureDetailThenFallbacks(t *testing.T) {
 	}
 	if got := extractAgentRunSummary("completed", nil, ""); got != "completed" {
 		t.Fatalf("got %q, want completed", got)
+	}
+}
+
+type timeFilteringRunsQuerier struct {
+	briefRows   [][]any
+	catchupRows [][]any
+	lastSQL     string
+	lastArgs    []any
+}
+
+func (q *timeFilteringRunsQuerier) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
+	return fakeCompositeRow{err: pgx.ErrNoRows}
+}
+
+func (q *timeFilteringRunsQuerier) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	q.lastSQL = sql
+	q.lastArgs = args
+	if len(q.briefRows) > 0 {
+		since := args[2].(time.Time)
+		until := args[3].(time.Time)
+		hasUpper := strings.Contains(sql, "coalesce(run.finished_at, run.updated_at) <= $4")
+		var matched [][]any
+		for _, row := range q.briefRows {
+			ts := row[5].(pgtype.Timestamptz).Time
+			if ts.Before(since) {
+				continue
+			}
+			if hasUpper && ts.After(until) {
+				continue
+			}
+			matched = append(matched, row)
+		}
+		out := make([][]any, 0, len(matched))
+		for _, row := range matched {
+			cloned := append([]any(nil), row...)
+			cloned[6] = len(matched)
+			out = append(out, cloned)
+		}
+		return &fakeCompositeRows{data: out}, nil
+	}
+	since := args[3].(time.Time)
+	until := args[4].(time.Time)
+	hasUpper := strings.Contains(sql, "coalesce(run.finished_at, run.updated_at) <= $5")
+	var matched [][]any
+	for _, row := range q.catchupRows {
+		ts := row[5].(pgtype.Timestamptz).Time
+		if ts.Before(since) {
+			continue
+		}
+		if hasUpper && ts.After(until) {
+			continue
+		}
+		matched = append(matched, row)
+	}
+	return &fakeCompositeRows{data: matched}, nil
+}
+
+func TestListAgentBriefFailedRunsAndCatchupRunsEnforceUpperTimeBound(t *testing.T) {
+	t.Parallel()
+
+	since := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
+	briefQ := &timeFilteringRunsQuerier{
+		briefRows: [][]any{
+			{"run_after_cutoff", "room_1", "failed", []byte(`{"error":"late"}`), "", pgtype.Timestamptz{Time: until.Add(time.Second), Valid: true}, 0},
+			{"run_at_cutoff", "room_1", "failed", []byte(`{"error":"in window"}`), "", pgtype.Timestamptz{Time: until, Valid: true}, 0},
+		},
+	}
+	briefPage, err := listAgentBriefFailedRuns(context.Background(), briefQ, AgentBriefScope{
+		TenantID:     "tenant_1",
+		AgentActorID: "actor_1",
+	}, since, until, 10)
+	if err != nil {
+		t.Fatalf("listAgentBriefFailedRuns error = %v", err)
+	}
+	if !strings.Contains(briefQ.lastSQL, "coalesce(run.finished_at, run.updated_at) <= $4") {
+		t.Fatalf("brief failed runs SQL missing upper time bound <= $4: %s", briefQ.lastSQL)
+	}
+	if briefPage.TotalCount != 1 || len(briefPage.Items) != 1 || briefPage.Items[0].RunID != "run_at_cutoff" {
+		t.Fatalf("expected only run_at_cutoff within [since, until], got %+v", briefPage)
+	}
+
+	catchupQ := &timeFilteringRunsQuerier{
+		catchupRows: [][]any{
+			{"run_future", "actor_1", "completed", []byte(nil), "Future run", pgtype.Timestamptz{Time: until.Add(2 * time.Second), Valid: true}},
+			{"run_inside", "actor_1", "completed", []byte(nil), "In-window run", pgtype.Timestamptz{Time: until.Add(-time.Minute), Valid: true}},
+		},
+	}
+	catchupRuns, err := listAgentRoomCatchupRuns(context.Background(), catchupQ, "tenant_1", "actor_1", "room_1", since, until, 10)
+	if err != nil {
+		t.Fatalf("listAgentRoomCatchupRuns error = %v", err)
+	}
+	if !strings.Contains(catchupQ.lastSQL, "coalesce(run.finished_at, run.updated_at) <= $5") {
+		t.Fatalf("room catchup runs SQL missing upper time bound <= $5: %s", catchupQ.lastSQL)
+	}
+	if len(catchupRuns) != 1 || catchupRuns[0].RunID != "run_inside" {
+		t.Fatalf("expected only run_inside within [since, until], got %+v", catchupRuns)
 	}
 }

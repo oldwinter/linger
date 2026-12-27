@@ -247,25 +247,25 @@ func listAgentBriefActiveWorkItems(
 	}, nil
 }
 
-// ListAgentBriefFailedRuns lists recent failed Agent Runs within [since, now]
+// ListAgentBriefFailedRuns lists recent failed Agent Runs within [since, until]
 // strictly inside Rooms authorized for the authenticated Agent.
 func (s *Service) ListAgentBriefFailedRuns(
 	ctx context.Context,
 	scope AgentBriefScope,
-	since time.Time,
+	since, until time.Time,
 	limit int,
 ) (AgentBriefFailedRunsPage, error) {
 	if s == nil || s.pool == nil {
 		return AgentBriefFailedRunsPage{Items: []AgentBriefFailedRunRecord{}}, nil
 	}
-	return listAgentBriefFailedRuns(ctx, s.pool, scope, since, limit)
+	return listAgentBriefFailedRuns(ctx, s.pool, scope, since, until, limit)
 }
 
 func listAgentBriefFailedRuns(
 	ctx context.Context,
 	q agentEventQuerier,
 	scope AgentBriefScope,
-	since time.Time,
+	since, until time.Time,
 	limit int,
 ) (AgentBriefFailedRunsPage, error) {
 	empty := AgentBriefFailedRunsPage{Items: []AgentBriefFailedRunRecord{}}
@@ -305,15 +305,16 @@ func listAgentBriefFailedRuns(
    AND membership.actor_id = $2
  WHERE run.status = 'failed'
    AND coalesce(run.finished_at, run.updated_at) >= $3
-   AND ($4 = '' OR r.id = $4)
+   AND coalesce(run.finished_at, run.updated_at) <= $4
+   AND ($5 = '' OR r.id = $5)
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
    AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
  ORDER BY coalesce(run.finished_at, run.updated_at) DESC, run.run_id DESC
- LIMIT $5`,
-		tenantID, agentActorID, since.UTC(), roomID, limit,
+ LIMIT $6`,
+		tenantID, agentActorID, since.UTC(), until.UTC(), roomID, limit,
 	)
 	if err != nil {
 		return empty, err
@@ -577,25 +578,25 @@ func (s *Service) ListAgentRoomCatchupWorkItems(
 	return page.Items, nil
 }
 
-// ListAgentRoomCatchupRuns lists recent Agent Runs inside roomID since the
-// lookback timestamp when agentActorID is authorized on roomID.
+// ListAgentRoomCatchupRuns lists recent Agent Runs inside roomID within
+// [since, until] when agentActorID is authorized on roomID.
 func (s *Service) ListAgentRoomCatchupRuns(
 	ctx context.Context,
 	tenantID, agentActorID, roomID string,
-	since time.Time,
+	since, until time.Time,
 	limit int,
 ) ([]AgentCatchupRunRecord, error) {
 	if s == nil || s.pool == nil {
 		return []AgentCatchupRunRecord{}, nil
 	}
-	return listAgentRoomCatchupRuns(ctx, s.pool, tenantID, agentActorID, roomID, since, limit)
+	return listAgentRoomCatchupRuns(ctx, s.pool, tenantID, agentActorID, roomID, since, until, limit)
 }
 
 func listAgentRoomCatchupRuns(
 	ctx context.Context,
 	q agentEventQuerier,
 	tenantID, agentActorID, roomID string,
-	since time.Time,
+	since, until time.Time,
 	limit int,
 ) ([]AgentCatchupRunRecord, error) {
 	tenantID = strings.TrimSpace(tenantID)
@@ -633,14 +634,15 @@ func listAgentRoomCatchupRuns(
    AND membership.actor_id = $2
  WHERE r.id = $3
    AND coalesce(run.finished_at, run.updated_at) >= $4
+   AND coalesce(run.finished_at, run.updated_at) <= $5
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
    AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
  ORDER BY coalesce(run.finished_at, run.updated_at) DESC, run.run_id DESC
- LIMIT $5`,
-		tenantID, agentActorID, roomID, since.UTC(), limit,
+ LIMIT $6`,
+		tenantID, agentActorID, roomID, since.UTC(), until.UTC(), limit,
 	)
 	if err != nil {
 		return nil, err

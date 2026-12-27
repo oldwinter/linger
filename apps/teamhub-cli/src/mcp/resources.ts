@@ -116,6 +116,42 @@ export type ParsedLingerUri =
   | { readonly kind: "doc"; readonly docId: string }
   | { readonly kind: "wiki_memory"; readonly entryId: string };
 
+const MCP_RESOURCE_KIND_TO_COMMAND: Readonly<
+  Record<ParsedLingerUri["kind"], string>
+> = {
+  whoami_capabilities: "whoami",
+  models_status: "models status",
+  rooms: "sidebar show",
+  pulse_goals: "pulse goals",
+  brief_today: "brief today",
+  room_recent: "message read",
+  doc: "docs get",
+  wiki_memory: "wiki memory get",
+};
+
+const MCP_RESOURCE_TEMPLATE_TO_COMMAND: Readonly<Record<string, string>> = {
+  "linger://rooms/{roomId}/recent": "message read",
+  "linger://docs/{docId}": "docs get",
+  "linger://wiki/memory/{entryId}": "wiki memory get",
+};
+
+export function resolveMcpResourceBackingCommand(
+  rawUri: string,
+): string | undefined {
+  if (typeof rawUri !== "string") return undefined;
+  const trimmed = rawUri.trim();
+  if (!trimmed) return undefined;
+  if (Object.hasOwn(MCP_RESOURCE_TEMPLATE_TO_COMMAND, trimmed)) {
+    return MCP_RESOURCE_TEMPLATE_TO_COMMAND[trimmed];
+  }
+  try {
+    const parsed = parseLingerResourceUri(trimmed);
+    return MCP_RESOURCE_KIND_TO_COMMAND[parsed.kind];
+  } catch {
+    return undefined;
+  }
+}
+
 function decodeSegmentOnce(rawSegment: string): string {
   let decoded: string;
   try {

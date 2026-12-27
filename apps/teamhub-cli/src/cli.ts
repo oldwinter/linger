@@ -57,6 +57,8 @@ export interface CliDependencies {
   readonly lookupHost?: HostLookupFn;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
+  /** Invoked with the projected structured payload before output-budget trimming. */
+  readonly onResult?: (projected: Record<string, unknown>) => void;
 }
 
 // These failures prove an external write was not dispatched. Provider
@@ -256,6 +258,7 @@ export async function runCli(
       });
       if (selected.streaming) return 0;
       const projected = selected.project ? selected.project(result) : result;
+      dependencies.onResult?.(projected);
       const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
       const output = emitJson
         ? formatJsonWithBudget(projected, command.outputBudget)
@@ -374,6 +377,7 @@ export async function runCli(
         const projected = selected!.project
           ? selected!.project(result)
           : result;
+        dependencies.onResult?.(projected);
         const pendingConfirmation =
           !selected!.readOnly && isPendingConfirmationResult(projected);
         const dryRunPlan = !selected!.readOnly && isDryRunPlanResult(projected);

@@ -115,6 +115,7 @@ func listAgentPendingConfirmations(
    AND decider_actor_id = $3
    AND coalesce(alter_ego_task_id, '') = $4
    AND ($5 = '' OR room_id = $5)
+   AND kind IN ('cli_action_confirmation', 'connector_write', 'agent_change')
    AND status IN ('pending', 'authorizing')
    AND (expires_at IS NULL OR expires_at > $6)
    AND (kind <> 'cli_action_confirmation' OR coalesce(request->>'sponsor_actor_id', '') = $3)
@@ -156,6 +157,9 @@ func listAgentPendingConfirmations(
 		}
 		if rowTotal > totalCount {
 			totalCount = rowTotal
+		}
+		if !decisionRuns(kind) {
+			continue
 		}
 		if kind == DecisionKindCliActionConfirmation {
 			var cliReq CliActionConfirmationRequest

@@ -1,4 +1,10 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -914,5 +920,250 @@ describe("MCP progressive discovery and governed invocation", () => {
 
     await runReceiptCheck("mcp_stdio");
     await runReceiptCheck("mcp_http");
+  });
+
+  it("classifies exit-0 confirmation_pending and pending_approval responses as approval_required even when --fields/--compact strip status (P1)", async () => {
+    const { callTool } = createConfiguredServer(async (url) => {
+      const urlText = requestUrlText(url);
+      if (urlText.includes("/api/agent/v1/agents/updates")) {
+        return Response.json({
+          status: "confirmation_pending",
+          room_id: "room_one",
+          message_id: "msg_confirm_1",
+          interaction_id: "inter_confirm_1",
+        });
+      }
+      if (urlText.includes("/api/agent/v1/creation-approval-requests")) {
+        return Response.json({
+          accepted: true,
+          status: "pending_approval",
+          creation_approval_request_id: "req_room_create_1",
+          message_id: "msg_room_create_1",
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // 1. agent update -> status: "confirmation_pending" (exit 0)
+    const agentPending = await callTool("invoke_capability", {
+      command: "agent update",
+      args: { prompt: "Updated instructions" },
+    });
+    expect(agentPending.isError).toBe(false);
+    expect(agentPending.parsed).toEqual({
+      status: "confirmation_pending",
+      room_id: "room_one",
+      message_id: "msg_confirm_1",
+      interaction_id: "inter_confirm_1",
+    });
+    const agentReceipt = (
+      agentPending.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(agentReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "agent update",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    // 2. agent update with --fields + --compact stripping `status` from trimmed output
+    const agentPendingTrimmed = await callTool("invoke_capability", {
+      command: "agent update",
+      args: { prompt: "Updated instructions" },
+      fields: "message_id,interaction_id",
+      compact: true,
+    });
+    expect(agentPendingTrimmed.isError).toBe(false);
+    expect(agentPendingTrimmed.parsed).toEqual({
+      message_id: "msg_confirm_1",
+      interaction_id: "inter_confirm_1",
+    });
+    const agentTrimmedReceipt = (
+      agentPendingTrimmed.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(agentTrimmedReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "agent update",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    // 3. room create -> status: "pending_approval" (exit 0), untrimmed and with --fields stripping `status`
+    const roomPending = await callTool("invoke_capability", {
+      command: "room create",
+      args: {
+        name: "Ops Room",
+        member_id: ["actor_two"],
+        content: "Coordinate rollout",
+      },
+    });
+    expect(roomPending.isError).toBe(false);
+    expect(roomPending.parsed).toEqual({
+      accepted: true,
+      status: "pending_approval",
+      creation_approval_request_id: "req_room_create_1",
+      message_id: "msg_room_create_1",
+    });
+    const roomUntrimmedReceipt = (
+      roomPending.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(roomUntrimmedReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "room create",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+
+    const roomPendingTrimmed = await callTool("invoke_capability", {
+      command: "room create",
+      args: {
+        name: "Ops Room",
+        member_id: ["actor_two"],
+        content: "Coordinate rollout",
+      },
+      fields: "creation_approval_request_id,message_id",
+      compact: true,
+    });
+    expect(roomPendingTrimmed.isError).toBe(false);
+    expect(roomPendingTrimmed.parsed).toEqual({
+      creation_approval_request_id: "req_room_create_1",
+      message_id: "msg_room_create_1",
+    });
+    const roomReceipt = (
+      roomPendingTrimmed.raw as {
+        result: { action_receipt?: Record<string, unknown> };
+      }
+    ).result.action_receipt;
+    expect(roomReceipt).toMatchObject({
+      receipt_version: "v1",
+      command: "room create",
+      outcome: "approval_required",
+      exit_code: 0,
+    });
+  });
+
+  it("supports describe_capability array args on skills preflight and since_ms on room catchup via invoke_capability (P2-1)", async () => {
+    const fakeBinDir = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-bin-"));
+    roots.push(fakeBinDir);
+    const toolPath = path.join(fakeBinDir, "my-mcp-bin");
+    writeFileSync(toolPath, "#!/bin/sh\n");
+    chmodSync(toolPath, 0o755);
+
+    const seenCatchupUrls: string[] = [];
+    const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-cwd-"));
+    const cfgDir = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-p21-cfg-"));
+    roots.push(cwd, cfgDir);
+    const env = {
+      ...writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: "th_agent_p21_secret",
+        scope: { kind: "room", id: "room_one" },
+      }),
+      PATH: fakeBinDir,
+    };
+    const server = createMcpServer({
+      cwd,
+      env,
+      fetch: async (url) => {
+        const urlText = requestUrlText(url);
+        if (urlText.includes("/api/agent/v1/rooms/room_one/catchup")) {
+          seenCatchupUrls.push(urlText);
+          return Response.json({
+            room: { id: "room_one", name: "Ops Room", kind: "room" },
+            window: {
+              since: "2026-12-27T07:30:00Z",
+              until: "2026-12-27T08:00:00Z",
+              message_count: 0,
+              truncated: false,
+            },
+            highlights: [],
+            open_work_items: [],
+            pending_confirmations: [],
+            recent_runs: [],
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+      readOnly: true,
+    });
+
+    const invoke = async (toolArgs: Record<string, unknown>) =>
+      (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "invoke_capability", arguments: toolArgs },
+        }),
+      )) as {
+        result?: {
+          content: Array<{ text: string }>;
+          isError?: boolean;
+          action_receipt?: Record<string, unknown>;
+        };
+        error?: { code: number; message: string };
+      };
+
+    // 1. skills preflight with schema-advertised array args
+    const preflightRes = await invoke({
+      command: "skills preflight",
+      args: {
+        commands: ["pulse goals", "brief today"],
+        mcp_tools: ["invoke_capability", "linger://brief/today"],
+        shared_cli: ["my-mcp-bin"],
+        offline: true,
+      },
+    });
+    expect(preflightRes.error).toBeUndefined();
+    expect(preflightRes.result?.isError).not.toBe(true);
+    const preflightParsed = JSON.parse(
+      preflightRes.result!.content[0]!.text,
+    ) as {
+      preflight_status: string;
+      required_max_tier: string;
+      missing_capabilities: string[];
+    };
+    expect(preflightParsed.preflight_status).toBe("ready");
+    expect(preflightParsed.required_max_tier).toBe("A");
+    expect(preflightParsed.missing_capabilities).toEqual([]);
+
+    // 2. room catchup with schema-advertised since_ms (30m = 1800000ms -> since=<RFC3339>)
+    const catchupSubHour = await invoke({
+      command: "room catchup",
+      args: { room_id: "room_one", since_ms: 1_800_000, limit: 15 },
+    });
+    expect(catchupSubHour.error).toBeUndefined();
+    expect(catchupSubHour.result?.isError).not.toBe(true);
+    expect(seenCatchupUrls[0]).toContain("since=");
+    expect(seenCatchupUrls[0]).toContain("limit=15");
+
+    // 3. room catchup with whole-hour since_ms (2h = 7200000ms -> since_hours=2)
+    const catchupWholeHour = await invoke({
+      command: "room catchup",
+      args: { room_id: "room_one", since_ms: 7_200_000 },
+    });
+    expect(catchupWholeHour.error).toBeUndefined();
+    expect(catchupWholeHour.result?.isError).not.toBe(true);
+    expect(seenCatchupUrls[1]).toContain("since_hours=2");
+
+    // 4. Invalid since_ms (0, negative, non-integer, or conflicting with since) -> -32602
+    for (const badArgs of [
+      { room_id: "room_one", since_ms: 0 },
+      { room_id: "room_one", since_ms: -60_000 },
+      { room_id: "room_one", since_ms: 1.5 },
+      { room_id: "room_one", since: "2h", since_ms: 7_200_000 },
+    ]) {
+      const badRes = await invoke({
+        command: "room catchup",
+        args: badArgs,
+      });
+      expect(badRes.error?.code, JSON.stringify(badArgs)).toBe(-32602);
+    }
   });
 });
