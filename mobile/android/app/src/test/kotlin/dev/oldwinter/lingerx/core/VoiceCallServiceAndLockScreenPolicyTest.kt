@@ -1862,4 +1862,268 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertTrue(stopped)
         assertFalse(coordinator.serviceRunning)
     }
+
+    // --- Codex R3 Audit Regressions (P1-A, P1-C, P2-B, P2-G2) ---
+
+    @Test
+    fun `R4 P1-A SafeLockFrameCommitGate stays false until commit rejects stale or unredacted frames and fails closed`() {
+        val gate = SafeLockFrameCommitGate()
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 1. Callback registration failure (detached view / dead VTO / thrown exception) fails closed
+        assertFalse(gate.requestSafeFrameCommit(requiresRedacted = true) { false })
+        assertFalse(gate.isSafeFrameCommitted)
+        assertNull(gate.pendingToken)
+
+        assertFalse(gate.requestSafeFrameCommit(requiresRedacted = true) { throw IllegalStateException("dead vto") })
+        assertFalse(gate.isSafeFrameCommitted)
+        assertNull(gate.pendingToken)
+
+        // 2. Pending before frame commit MUST keep showWhenLocked=false
+        var token1 = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true) { tok -> token1 = tok; true })
+        assertFalse(gate.isSafeFrameCommitted)
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = false,
+                safeVoiceLockFrameCommitted = gate.isSafeFrameCommitted,
+            ),
+        )
+
+        // 3. Invalidating (onStop / screen-off / route exit) invalidates token1; stale callback is ignored
+        assertTrue(gate.invalidate())
+        assertFalse(gate.completeCommit(token = token1, stillAllowed = true, currentlyKeyguardLocked = true))
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 4. An unredacted frame (scheduled while unlocked) completing AFTER keyguard locked MUST be rejected
+        var unredactedToken = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = false) { tok -> unredactedToken = tok; true })
+        assertFalse(gate.completeCommit(token = unredactedToken, stillAllowed = true, currentlyKeyguardLocked = true))
+        assertFalse(gate.isSafeFrameCommitted)
+
+        // 5. Valid redacted frame commit with matching token and live safety enables showWhenLocked=true
+        var redactedToken = -1L
+        assertTrue(gate.requestSafeFrameCommit(requiresRedacted = true) { tok -> redactedToken = tok; true })
+        assertTrue(gate.completeCommit(token = redactedToken, stillAllowed = true, currentlyKeyguardLocked = true))
+        assertTrue(gate.isSafeFrameCommitted)
+        assertTrue(gate.committedRedacted)
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = true, turnScreenOn = true),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = false,
+                safeVoiceLockFrameCommitted = gate.isSafeFrameCommitted && gate.committedRedacted,
+            ),
+        )
+    }
+
+    @Test
+    fun `R4 P1-C atomic Main unlock check and NativeBiometricLockSyncTracker reject stale unlock after onStop`() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { io ->
+                val tracker = NativeBiometricLockSyncTracker()
+                val initialLockSeq = tracker.beginSync(locked = true)
+                tracker.markDispatched(initialLockSeq, locked = true, ok = true)
+
+                val lockGen = AtomicLong(1L)
+                val appInBackground = AtomicBoolean(false)
+                val unlockedCallbackCount = AtomicInteger(0)
+                val dispatchedLocks = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+                val ioUnlockDispatched = CountDownLatch(1)
+                val relockDispatched = CountDownLatch(1)
+                val mainTurnDone = CountDownLatch(1)
+
+                val uiState = java.util.concurrent.atomic.AtomicReference(
+                    LingerUiState(
+                        nativeCoreActive = true,
+                        core = CoreScopeDto(
+                            biometricLocked = true,
+                            suspended = false, // Active voice call keeps core awake
+                            prefs = AppPreferencesDto(biometricLock = true),
+                        ),
+                    ),
+                )
+                val scope = CoroutineScope(SupervisorJob() + main)
+                try {
+                    val controller = SettingsController(
+                        scope = scope,
+                        currentState = { uiState.get() },
+                        updateState = { transform -> uiState.set(transform(uiState.get())) },
+                        refresh = {},
+                        showMessage = { _, _ -> },
+                        strings = { "" },
+                        onHostSwitched = {},
+                        onSignedOut = {},
+                        onBiometricUnlocked = { unlockedCallbackCount.incrementAndGet() },
+                        dispatch = { type, payload ->
+                            if (type == "lifecycle.setBiometricLocked") {
+                                val locked = (payload as? JsonObject)?.get("locked")?.toString()?.toBooleanStrictOrNull() ?: false
+                                dispatchedLocks += locked
+                                if (!locked) {
+                                    ioUnlockDispatched.countDown()
+                                } else {
+                                    relockDispatched.countDown()
+                                }
+                            }
+                            ActionResponseDto(ok = true)
+                        },
+                        ioDispatcher = io,
+                        mainDispatcher = main,
+                        hostGeneration = { lockGen.get() },
+                        isAppInBackground = { appInBackground.get() },
+                        currentNativeLockSyncSeq = { tracker.currentSeq() },
+                        commitNativeUnlockedIfUninterrupted = { expectedSeq ->
+                            tracker.markUnlockedIfUninterrupted(expectedSeq)
+                        },
+                    )
+
+                    // Launch unlock on Main and hold the single-threaded Main executor until IO
+                    // completes lifecycle.setBiometricLocked(false), passes its post-IO check,
+                    // and enqueues withContext(mainDispatcher) behind this Main turn; THEN run
+                    // onStop() atomically on Main right before the queued unlock commit runs!
+                    val onStopSeq = AtomicLong(0L)
+                    main.executor.execute {
+                        controller.reportBiometricUnlocked(promptGeneration = 1L)
+                        assertTrue(ioUnlockDispatched.await(2, TimeUnit.SECONDS))
+                        Thread.sleep(30L)
+                        appInBackground.set(true)
+                        lockGen.incrementAndGet()
+                        onStopSeq.set(tracker.beginSync(locked = true))
+                        mainTurnDone.countDown()
+                    }
+                    assertTrue(mainTurnDone.await(3, TimeUnit.SECONDS))
+
+                    // Wait for IO re-lock after Main rejects the stale unlock
+                    assertTrue("Expected Go re-lock after stale Main unlock rejection", relockDispatched.await(2, TimeUnit.SECONDS))
+
+                    // Verify UI stayed locked, callback did not fire, tracker STILL wants locked,
+                    // and onStop's syncSeq is STILL eligible to dispatch!
+                    assertTrue(uiState.get().core.biometricLocked)
+                    assertEquals(0, unlockedCallbackCount.get())
+                    assertTrue(tracker.isDesiredLocked)
+                    assertTrue(tracker.shouldDispatch(onStopSeq.get(), locked = true, currentUiLocked = true))
+                    assertEquals(listOf(false, true), dispatchedLocks.toList())
+                } finally {
+                    scope.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `R4 P2-B BiometricPromptRoundTripTracker preserves single API 26-28 credential stop and rejects second stop or unresolved return`() {
+        val tracker = BiometricPromptRoundTripTracker()
+
+        // 1. API 28: single ConfirmDeviceCredential Activity onStop() preserves launched generation G1
+        tracker.onPromptLaunched(generation = 1L, sdkInt = 28)
+        assertFalse("First API 28 credential stop must not bump generation", tracker.onActivityStop(isChangingConfigurations = false))
+        assertTrue(tracker.isAwaitingCredentialReturn())
+        assertEquals(1L, tracker.onPromptFinished(succeeded = true))
+        assertFalse(tracker.promptInFlight)
+
+        // 2. API 28: second onStop() (e.g. Home bounce) MUST bump generation and invalidate prompt
+        tracker.onPromptLaunched(generation = 5L, sdkInt = 28)
+        assertFalse(tracker.onActivityStop(isChangingConfigurations = false))
+        assertTrue("Second onStop must bump generation", tracker.onActivityStop(isChangingConfigurations = false))
+        assertNull("Stale callback after second onStop must be rejected", tracker.onPromptFinished(succeeded = true))
+
+        // 3. API 28: user leaves credential screen and returns to onResume() with NO success callback -> expires & bumps
+        tracker.onPromptLaunched(generation = 9L, sdkInt = 28)
+        assertFalse(tracker.onActivityStop(isChangingConfigurations = false))
+        assertTrue(tracker.isAwaitingCredentialReturn())
+        assertTrue("Unresolved return must expire and bump generation", tracker.expireUnresolvedCredentialReturn())
+        assertNull("Callback after unresolved return must be rejected", tracker.onPromptFinished(succeeded = true))
+
+        // 4. API 29+: every onStop() bumps generation immediately (no separate credential Activity handoff)
+        tracker.onPromptLaunched(generation = 12L, sdkInt = 29)
+        assertTrue("API 29 onStop must immediately bump generation", tracker.onActivityStop(isChangingConfigurations = false))
+        assertNull(tracker.onPromptFinished(succeeded = true))
+    }
+
+    @Test
+    fun `R4 P2-G2 dispatchVoicePrepare withholds grant and dispatches voice endSession when Kotlin visit locks mid-IO`() {
+        val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+        val aliceId = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-alice"),
+        )
+        val unlocked = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                activeHost = host,
+                tenantId = "tenant-1",
+                phase = "connected",
+                online = true,
+                identity = aliceId,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+            ),
+        )
+        var currentState = unlocked
+        val originVisit = WorkspaceVisit(unlocked.identityKey(), runtime = 1L)
+        val sentRequests = mutableListOf<ActionRequestDto>()
+
+        val preparedDto = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "vs_orphan_g2",
+            roomId = "room-1",
+            endpoint = "wss://livekit.example",
+            token = "secret-livekit-jwt",
+            demo = false,
+        )
+
+        val resp = dispatchVoicePrepare(
+            visit = originVisit,
+            payload = JsonObject(mapOf("room_id" to JsonPrimitive("room-1"), "purpose" to JsonPrimitive("live"))),
+            id = "prep-g2",
+            canCommit = { visit, type ->
+                currentState.identityKey() == visit.owner && currentState.canAccessContent(type)
+            },
+            send = { req ->
+                sentRequests += req
+                // Simulate local onStop biometric lock scrubbing Kotlin UI right while Go HTTP returns ok!
+                currentState = currentState.withBiometricWorkspaceLock()
+                ActionResponseDto(
+                    ok = true,
+                    id = req.id,
+                    data = CoreBridgeJson.encodeToJsonElement(preparedDto),
+                )
+            },
+            onOrphanPreparedSession = { staleVisit, orphanSessionId ->
+                dispatchTeardown(
+                    visit = staleVisit,
+                    type = "voice.endSession",
+                    payload = JsonObject(mapOf("session_id" to JsonPrimitive(orphanSessionId))),
+                    id = null,
+                    canTeardown = { currentState.canTeardownVisit(it, 1L) },
+                    send = { endReq ->
+                        sentRequests += endReq
+                        ActionResponseDto(ok = true)
+                    },
+                )
+            },
+        )
+
+        // Grant MUST be withheld from LiveKit (STALE_SCOPE, data == null)
+        assertFalse(resp.ok)
+        assertEquals("STALE_SCOPE", resp.code)
+        assertNull(resp.data)
+
+        // Exact orphaned session_id MUST have been closed via voice.endSession carrying original visit stamp!
+        assertEquals(2, sentRequests.size)
+        assertEquals("voice.prepareSession", sentRequests[0].type)
+        assertEquals("voice.endSession", sentRequests[1].type)
+        assertEquals("alpha", sentRequests[1].workspaceScope)
+        assertEquals(7uL, sentRequests[1].workspaceGeneration)
+        assertTrue(sentRequests[1].payload.toString().contains("vs_orphan_g2"))
+    }
 }

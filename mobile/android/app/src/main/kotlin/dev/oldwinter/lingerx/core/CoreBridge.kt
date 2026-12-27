@@ -2,6 +2,8 @@ package dev.oldwinter.lingerx.core
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.nio.charset.StandardCharsets
 
 /**
@@ -92,8 +94,54 @@ object CoreBridge {
                 send = ::send,
             )
         }
+        if (type == "voice.prepareSession") {
+            val visit = capture(type) ?: return staleAction(id)
+            return dispatchVoicePrepare(
+                visit = visit,
+                payload = payload,
+                id = id,
+                canCommit = ::current,
+                send = ::send,
+                onOrphanPreparedSession = ::cleanupOrphanPreparedVoiceSession,
+            )
+        }
         val visit = capture(type) ?: return staleAction(id)
         return dispatchContent(visit, type, payload, id, ::current, ::send)
+    }
+
+    private fun cleanupOrphanPreparedVoiceSession(staleVisit: WorkspaceVisit, sessionId: String) {
+        dispatchTeardown(
+            visit = staleVisit,
+            type = "voice.endSession",
+            payload = buildJsonObject { put("session_id", sessionId) },
+            id = null,
+            canTeardown = ::canTeardown,
+            send = ::send,
+        )
+    }
+
+    internal fun dispatchVoicePrepare(
+        owner: WorkIdentityScopeKey,
+        payload: JsonElement? = null,
+    ): ActionResponseDto {
+        if (currentState?.invoke()?.allowsNativeAction("voice.prepareSession") == false) {
+            return staleAction(null)
+        }
+        if (!isNativeAvailable || !started) {
+            return ActionResponseDto(
+                ok = false,
+                code = "NATIVE_UNAVAILABLE",
+                message = "Native corebridge is not active",
+            )
+        }
+        return dispatchVoicePrepare(
+            visit = WorkspaceVisit(owner, runtime),
+            payload = payload,
+            id = null,
+            canCommit = ::current,
+            send = ::send,
+            onOrphanPreparedSession = ::cleanupOrphanPreparedVoiceSession,
+        )
     }
 
     internal fun dispatch(visit: WorkspaceVisit, type: String, payload: JsonElement?): ActionResponseDto =

@@ -450,3 +450,115 @@ func TestAppStoreTryLANUpgradeCancelledDuringSuspendOrResumeCycleNeverInstallsRo
 		})
 	}
 }
+
+func TestAppStoreTryLANUpgradeSuspendBetweenClientCommitAndRoutePublishEmitsZeroStaleRoute(t *testing.T) {
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failPrimary.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_cb_guard","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer lanSrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_cb_guard","host_name":"Studio","protocol_version":1}`))
+	}))
+	defer fallbackSrv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_cb_guard",
+		Name:           "Studio",
+		PrimaryURL:     lanSrv.URL,
+		TailscaleURL:   fallbackSrv.URL,
+		PreferredRoute: config.RoutePreferenceAuto,
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	var (
+		routeEvents atomic.Int32
+		notifies    atomic.Int32
+	)
+	store := NewAppStore(Options{
+		ConfigStore:  cfgStore,
+		DataDir:      t.TempDir(),
+		OnNotify:     func() { notifies.Add(1) },
+		OnRouteEvent: func(relaytransport.RouteEvent) { routeEvents.Add(1) },
+	})
+	defer store.Disconnect()
+
+	// Wire client with real production OnRouteChanged / OnRouteEvent callbacks.
+	const myGen = uint64(1)
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        lanSrv.URL,
+		FallbackURL:    fallbackSrv.URL,
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteAuto,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		OnRouteChanged: func(via, ep string) { store.handleRouteChanged(myGen, via, ep) },
+		OnRouteEvent:   func(ev relaytransport.RouteEvent) { store.handleRouteEvent(myGen, ev) },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); err != nil {
+		t.Fatalf("initial failover ProbeAndSelectEndpoint: %v", err)
+	}
+	if tier := client.ActiveRouteTier(); tier != relaytransport.RouteTailscale {
+		t.Fatalf("expected tailscale tier before upgrade, got %q", tier)
+	}
+
+	store.mu.Lock()
+	store.connGen = myGen
+	store.client = client
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.syncClientRouteLocked(client)
+	store.mu.Unlock()
+
+	routeEvents.Store(0)
+	notifies.Store(0)
+
+	// Bring LAN online and inject SetSuspended(true) right between client LAN commit
+	// and AppStore route publication.
+	failPrimary.Store(false)
+	var notifiesAfterSuspend atomic.Int32
+	store.testBeforeLANRoutePublish = func() {
+		store.SetSuspended(true)
+		notifiesAfterSuspend.Store(notifies.Load())
+	}
+
+	upgraded := store.TryLANUpgrade(context.Background())
+	if upgraded {
+		t.Fatal("expected TryLANUpgrade to return false when SetSuspended(true) landed before route publish")
+	}
+	if gotTier := store.Snapshot().ActiveRouteTier; gotTier != relaytransport.RouteTailscale {
+		t.Fatalf("expected AppStore route to stay tailscale after suspended publish, got %q", gotTier)
+	}
+	if gotEv := routeEvents.Load(); gotEv != 0 {
+		t.Fatalf("expected 0 stale OnRouteEvent callbacks after suspend, got %d", gotEv)
+	}
+	if gotNotifies := notifies.Load(); gotNotifies != notifiesAfterSuspend.Load() {
+		t.Fatalf("expected 0 stale UI notifies after SetSuspended(true), before=%d after=%d", notifiesAfterSuspend.Load(), gotNotifies)
+	}
+}

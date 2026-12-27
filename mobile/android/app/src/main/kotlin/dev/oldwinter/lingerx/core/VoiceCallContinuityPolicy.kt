@@ -73,6 +73,178 @@ object LockScreenVoicePolicy {
 }
 
 /**
+ * Single-shot compositor frame-commit gate for `showWhenLocked`.
+ *
+ * `SideEffect` alone runs immediately after Compose recomposition — BEFORE Android draws
+ * and commits the new redacted buffer to SurfaceFlinger. This gate keeps
+ * [isSafeFrameCommitted] `false` until a registered post-draw / frame-commit callback fires
+ * with a matching [activeToken] AND confirmed live safety, and fails closed on invalidation
+ * (`onStop`, screen-off, route exit, lock) or registration failure.
+ */
+internal class SafeLockFrameCommitGate {
+    var activeToken: Long = 0L
+        private set
+
+    var pendingToken: Long? = null
+        private set
+
+    var pendingRedacted: Boolean = false
+        private set
+
+    var isSafeFrameCommitted: Boolean = false
+        private set
+
+    var committedRedacted: Boolean = false
+        private set
+
+    fun invalidate(): Boolean {
+        val changed = isSafeFrameCommitted || pendingToken != null
+        activeToken += 1L
+        pendingToken = null
+        pendingRedacted = false
+        isSafeFrameCommitted = false
+        committedRedacted = false
+        return changed
+    }
+
+    /**
+     * Schedules a single-shot frame commit callback unless a safe frame satisfying
+     * [requiresRedacted] is already committed or pending. Returns `true` if a safe
+     * frame is already committed or a new commit callback was registered; returns
+     * `false` (fail-closed) when callback registration fails or throws.
+     */
+    fun requestSafeFrameCommit(
+        requiresRedacted: Boolean,
+        registerCommitCallback: (token: Long) -> Boolean,
+    ): Boolean {
+        if (isSafeFrameCommitted && (!requiresRedacted || committedRedacted)) {
+            return true
+        }
+        if (pendingToken != null && (!requiresRedacted || pendingRedacted)) {
+            return false
+        }
+        val token = ++activeToken
+        pendingToken = token
+        pendingRedacted = requiresRedacted
+        isSafeFrameCommitted = false
+        committedRedacted = false
+        val registered = runCatching { registerCommitCallback(token) }.getOrDefault(false)
+        if (!registered && pendingToken == token) {
+            pendingToken = null
+            pendingRedacted = false
+            isSafeFrameCommitted = false
+            committedRedacted = false
+        }
+        return registered
+    }
+
+    /**
+     * Completes a previously registered frame-commit callback. Returns `true` ONLY when
+     * [token] still matches [activeToken] & [pendingToken], [stillAllowed] is `true`, and
+     * (if [currentlyKeyguardLocked] is `true`) the committed frame was actually redacted.
+     */
+    fun completeCommit(
+        token: Long,
+        stillAllowed: Boolean,
+        currentlyKeyguardLocked: Boolean,
+    ): Boolean {
+        if (token <= 0L || token != activeToken || pendingToken != token) {
+            return false
+        }
+        val wasRedacted = pendingRedacted
+        pendingToken = null
+        pendingRedacted = false
+        if (!stillAllowed || (currentlyKeyguardLocked && !wasRedacted)) {
+            isSafeFrameCommitted = false
+            committedRedacted = false
+            return false
+        }
+        isSafeFrameCommitted = true
+        committedRedacted = wasRedacted
+        return true
+    }
+}
+
+/**
+ * Tracks one in-flight AndroidX `BiometricPrompt` round trip so API 26–28's separate
+ * `ConfirmDeviceCredential` Activity handoff (which triggers a single legitimate
+ * `MainActivity.onStop()` before returning `onActivityResult`) does not falsely invalidate
+ * `launchedGeneration`, while ANY second stop, API 29+ stop, cancel, or unresolved resume
+ * immediately invalidates the prompt generation.
+ */
+internal class BiometricPromptRoundTripTracker {
+    var promptInFlight: Boolean = false
+        private set
+
+    var launchedGeneration: Long = 0L
+        private set
+
+    var credentialStopConsumed: Boolean = false
+        private set
+
+    private var allowOneCredentialStop: Boolean = false
+
+    fun onPromptLaunched(generation: Long, sdkInt: Int) {
+        promptInFlight = true
+        launchedGeneration = generation
+        allowOneCredentialStop = sdkInt < ANDROID_Q_API_LEVEL
+        credentialStopConsumed = false
+    }
+
+    /**
+     * Called from `MainActivity.onStop()`. Returns `true` when the caller MUST bump
+     * `lockGeneration` (normal backgrounding, API 29+, second stop, or config change),
+     * or `false` ONLY when absorbing the single legitimate API 26–28 credential Activity stop.
+     */
+    fun onActivityStop(isChangingConfigurations: Boolean): Boolean {
+        if (promptInFlight && allowOneCredentialStop && !credentialStopConsumed && !isChangingConfigurations) {
+            credentialStopConsumed = true
+            return false
+        }
+        reset()
+        return true
+    }
+
+    /**
+     * Called when `BiometricPrompt` delivers a terminal result (`onAuthenticationSucceeded`
+     * or `onAuthenticationError`). Returns the original [launchedGeneration] ONLY when
+     * [succeeded] is `true` and the prompt was still validly in flight; otherwise returns `null`.
+     */
+    fun onPromptFinished(succeeded: Boolean): Long? {
+        val validGen = if (promptInFlight && succeeded) launchedGeneration else null
+        reset()
+        return validGen
+    }
+
+    fun isAwaitingCredentialReturn(): Boolean = promptInFlight && credentialStopConsumed
+
+    /**
+     * Expires an API 26–28 credential handoff that returned to `MainActivity.onResume()`
+     * without delivering `onAuthenticationSucceeded` (e.g. user left credential screen via
+     * recents/launcher and returned without unlocking). Returns `true` if caller MUST bump
+     * `lockGeneration`.
+     */
+    fun expireUnresolvedCredentialReturn(): Boolean {
+        if (!promptInFlight || !credentialStopConsumed) {
+            return false
+        }
+        reset()
+        return true
+    }
+
+    fun reset() {
+        promptInFlight = false
+        launchedGeneration = 0L
+        allowOneCredentialStop = false
+        credentialStopConsumed = false
+    }
+
+    companion object {
+        const val ANDROID_Q_API_LEVEL: Int = 29
+    }
+}
+
+/**
  * Pure core-suspension and background biometric-lock policy.
  *
  * Decouples biometric workspace locking from core network/media suspension:
@@ -112,6 +284,11 @@ internal class NativeBiometricLockSyncTracker {
     @Volatile
     private var confirmedLockedSeq: Long = 0L
 
+    val isDesiredLocked: Boolean
+        get() = desiredLocked
+
+    fun currentSeq(): Long = latestSeq
+
     @Synchronized
     fun beginSync(locked: Boolean): Long {
         desiredLocked = locked
@@ -120,6 +297,23 @@ internal class NativeBiometricLockSyncTracker {
             confirmedLockedSeq = 0L
         }
         return latestSeq
+    }
+
+    /**
+     * Atomically marks native lock state unlocked ONLY if no lock transition (e.g. `onStop`)
+     * occurred since [expectedSeq] was captured before unlock IO began. Returns `true` on
+     * uninterrupted commit, or `false` (preserving `desiredLocked = true` unchanged) if
+     * interrupted by a newer lock sync.
+     */
+    @Synchronized
+    fun markUnlockedIfUninterrupted(expectedSeq: Long): Boolean {
+        if (latestSeq != expectedSeq) {
+            return false
+        }
+        desiredLocked = false
+        latestSeq += 1L
+        confirmedLockedSeq = 0L
+        return true
     }
 
     fun shouldDispatch(seq: Long, locked: Boolean, currentUiLocked: Boolean): Boolean =

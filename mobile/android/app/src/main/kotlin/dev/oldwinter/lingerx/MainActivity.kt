@@ -20,7 +20,9 @@ import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.view.Choreographer
 import android.view.WindowManager
+import androidx.core.view.OneShotPreDrawListener
 import androidx.core.view.WindowCompat
 import android.provider.Settings
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -78,6 +80,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -97,6 +100,7 @@ import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricLock
+import dev.oldwinter.lingerx.core.BiometricPromptRoundTripTracker
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.LockScreenVoicePolicy
@@ -104,6 +108,7 @@ import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.SafeLockFrameCommitGate
 import dev.oldwinter.lingerx.core.VoiceCallForegroundService
 import dev.oldwinter.lingerx.core.VoiceCallServicePolicy
 import dev.oldwinter.lingerx.core.botWorkspace
@@ -210,7 +215,9 @@ class MainActivity : FragmentActivity() {
     private var activityStopped = false
     private var windowShowWhenLockedActive = false
     private var windowTurnScreenOnActive = false
-    private var safeVoiceLockFrameCommitted = false
+    private val safeLockFrameGate = SafeLockFrameCommitGate()
+    private val biometricPromptTracker = BiometricPromptRoundTripTracker()
+    private var lockFrameEpoch by mutableIntStateOf(0)
     private var deviceKeyguardLocked by mutableStateOf(true)
     private var keyguardReceiverRegistered = false
 
@@ -218,6 +225,76 @@ class MainActivity : FragmentActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val forceLocked = intent?.action == Intent.ACTION_SCREEN_OFF
             refreshKeyguardLockedState(forceLocked = forceLocked)
+        }
+    }
+
+    private fun invalidateSafeLockFrameGate() {
+        safeLockFrameGate.invalidate()
+        syncLockScreenVoiceWindowFlags()
+    }
+
+    private fun scheduleSafeLockFrameCommit(requiresRedacted: Boolean) {
+        if (safeLockFrameGate.isSafeFrameCommitted &&
+            (!requiresRedacted || safeLockFrameGate.committedRedacted)
+        ) {
+            syncLockScreenVoiceWindowFlags()
+            return
+        }
+        val registered = safeLockFrameGate.requestSafeFrameCommit(
+            requiresRedacted = requiresRedacted,
+            registerCommitCallback = { token -> registerNextSafeFrameCommit(token) },
+        )
+        if (!registered) {
+            // Fail closed: if decorView is detached, VTO is dead, or registration threw,
+            // keep showWhenLocked disabled until a real frame commit succeeds.
+            syncLockScreenVoiceWindowFlags()
+        }
+    }
+
+    private fun registerNextSafeFrameCommit(token: Long): Boolean {
+        val decor = window?.decorView ?: return false
+        if (!decor.isAttachedToWindow) return false
+        val vto = decor.viewTreeObserver
+        if (!vto.isAlive) return false
+        val onCommitted = {
+            val ui = viewModel.uiState.value
+            val voice = viewModel.voiceController.state.value
+            val stillAllowed = !activityStopped && LockScreenVoicePolicy.shouldShowOverLockScreen(
+                hasActiveVoiceCall = viewModel.isVoiceCallActive(ui, voice),
+                isVoiceScreenVisible = ui.route is AppRoute.Voice,
+                isBiometricLocked = ui.core.biometricLocked,
+                isRestricted = ui.restricted,
+            )
+            val liveKeyguardLocked = LockScreenVoicePolicy.resolveKeyguardLocked {
+                (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked
+            }
+            if (safeLockFrameGate.completeCommit(
+                    token = token,
+                    stillAllowed = stillAllowed,
+                    currentlyKeyguardLocked = deviceKeyguardLocked || liveKeyguardLocked,
+                )
+            ) {
+                syncLockScreenVoiceWindowFlags()
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                vto.registerFrameCommitCallback(Runnable { onCommitted() })
+                decor.postInvalidateOnAnimation()
+                true
+            }.getOrDefault(false)
+        } else {
+            runCatching {
+                OneShotPreDrawListener.add(decor) {
+                    runCatching {
+                        Choreographer.getInstance().postFrameCallback { onCommitted() }
+                    }.onFailure {
+                        invalidateSafeLockFrameGate()
+                    }
+                }
+                decor.postInvalidateOnAnimation()
+                true
+            }.getOrDefault(false)
         }
     }
 
@@ -232,10 +309,10 @@ class MainActivity : FragmentActivity() {
         val newlyLocked = nextLocked && !deviceKeyguardLocked
         deviceKeyguardLocked = nextLocked
         if (newlyLocked || forceLocked) {
-            // Invalidate any previously committed unredacted VoiceScreen frame until Compose
-            // commits the redacted LockScreenVoiceControlsOverlay frame.
-            safeVoiceLockFrameCommitted = false
-            syncLockScreenVoiceWindowFlags()
+            // Invalidate any previously committed unredacted VoiceScreen frame until Android
+            // draws and commits the redacted LockScreenVoiceControlsOverlay buffer.
+            invalidateSafeLockFrameGate()
+            lockFrameEpoch += 1
         }
     }
 
@@ -303,7 +380,7 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch(Dispatchers.Main.immediate) {
             combine(viewModel.uiState, viewModel.voiceController.state) { ui, voice ->
                 if (ui.route !is AppRoute.Voice || ui.core.biometricLocked || ui.restricted) {
-                    safeVoiceLockFrameCommitted = false
+                    safeLockFrameGate.invalidate()
                 }
                 LockScreenVoicePolicy.resolveWindowFlags(
                     hasActiveVoiceCall = viewModel.isVoiceCallActive(ui, voice),
@@ -311,7 +388,8 @@ class MainActivity : FragmentActivity() {
                     isBiometricLocked = ui.core.biometricLocked,
                     isRestricted = ui.restricted,
                     activityStopped = activityStopped,
-                    safeVoiceLockFrameCommitted = safeVoiceLockFrameCommitted,
+                    safeVoiceLockFrameCommitted = safeLockFrameGate.isSafeFrameCommitted &&
+                        (!deviceKeyguardLocked || safeLockFrameGate.committedRedacted),
                 )
             }
                 .distinctUntilChanged()
@@ -345,25 +423,23 @@ class MainActivity : FragmentActivity() {
                 allowOverLockScreen = allowOverLockScreen,
             )
             val flipMutedHint by viewModel.flipMutedHintActive.collectAsState()
+            // Read lockFrameEpoch so returning from onStop/screen-off re-runs SideEffect and
+            // schedules a fresh post-draw frame commit before re-enabling showWhenLocked.
+            @Suppress("UNUSED_VARIABLE")
+            val frameCommitEpoch = lockFrameEpoch
 
-            // Safe-frame gate: only allow showWhenLocked=true after Compose has committed
-            // either the redacted LockScreenVoiceControlsOverlay or an unlocked VoiceScreen
-            // frame (and synchronously clear showWhenLocked=false on any non-Voice/locked frame).
+            // Compositor frame-commit gate: NEVER enable showWhenLocked synchronously inside
+            // SideEffect before Android actually draws & commits the redacted buffer. Synchronously
+            // clear showWhenLocked=false on any non-Voice/locked frame, and register a single-shot
+            // frame commit callback when composing a safe Voice frame.
             SideEffect {
-                val safeFrame = allowOverLockScreen && (redactVoiceOverKeyguard || !deviceKeyguardLocked)
-                safeVoiceLockFrameCommitted = safeFrame
-                val flags = LockScreenVoicePolicy.resolveWindowFlags(
-                    hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
-                    isVoiceScreenVisible = state.route is AppRoute.Voice,
-                    isBiometricLocked = state.core.biometricLocked,
-                    isRestricted = state.restricted,
-                    activityStopped = activityStopped,
-                    safeVoiceLockFrameCommitted = safeVoiceLockFrameCommitted,
-                )
-                applyLockScreenVoiceWindowFlags(
-                    allowOverLockScreen = flags.showWhenLocked,
-                    allowTurnScreenOn = flags.turnScreenOn,
-                )
+                val safeToSchedule = !activityStopped && allowOverLockScreen &&
+                    (redactVoiceOverKeyguard || !deviceKeyguardLocked)
+                if (!safeToSchedule) {
+                    invalidateSafeLockFrameGate()
+                } else {
+                    scheduleSafeLockFrameCommit(requiresRedacted = deviceKeyguardLocked)
+                }
             }
 
             LaunchedEffect(osDark) {
@@ -708,7 +784,7 @@ class MainActivity : FragmentActivity() {
         val state = viewModel.uiState.value
         val voiceState = viewModel.voiceController.state.value
         if (state.route !is AppRoute.Voice || state.core.biometricLocked || state.restricted) {
-            safeVoiceLockFrameCommitted = false
+            safeLockFrameGate.invalidate()
         }
         val flags = LockScreenVoicePolicy.resolveWindowFlags(
             hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
@@ -716,7 +792,8 @@ class MainActivity : FragmentActivity() {
             isBiometricLocked = state.core.biometricLocked,
             isRestricted = state.restricted,
             activityStopped = activityStopped,
-            safeVoiceLockFrameCommitted = safeVoiceLockFrameCommitted,
+            safeVoiceLockFrameCommitted = safeLockFrameGate.isSafeFrameCommitted &&
+                (!deviceKeyguardLocked || safeLockFrameGate.committedRedacted),
         )
         applyLockScreenVoiceWindowFlags(
             allowOverLockScreen = flags.showWhenLocked,
@@ -765,6 +842,9 @@ class MainActivity : FragmentActivity() {
         refreshKeyguardLockedState()
         biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setSuspended(false)
+        if (viewModel.uiState.value.route is AppRoute.Voice && !safeLockFrameGate.isSafeFrameCommitted) {
+            lockFrameEpoch += 1
+        }
         syncLockScreenVoiceWindowFlags()
     }
 
@@ -777,9 +857,13 @@ class MainActivity : FragmentActivity() {
         biometricAvailable = true
         biometricError = null
         unlocking = true
-        // Bind the prompt strictly to the generation active at launch time so an
-        // onStop -> onStart bounce cannot reuse a stale authentication success.
+        // Bind the prompt strictly to the generation active at launch time and track
+        // API 26–28 ConfirmDeviceCredential Activity handoff cleanly.
         val launchedPromptGeneration = viewModel.currentBiometricPromptGeneration()
+        biometricPromptTracker.onPromptLaunched(
+            generation = launchedPromptGeneration,
+            sdkInt = Build.VERSION.SDK_INT,
+        )
         BiometricLock.prompt(
             activity = this,
             title = title,
@@ -790,9 +874,12 @@ class MainActivity : FragmentActivity() {
             },
         ) { success ->
             unlocking = false
-            if (success) {
+            val verifiedGeneration = biometricPromptTracker.onPromptFinished(succeeded = success)
+            if (verifiedGeneration != null) {
                 biometricError = null
-                viewModel.settings.reportBiometricUnlocked(promptGeneration = launchedPromptGeneration)
+                viewModel.settings.reportBiometricUnlocked(promptGeneration = verifiedGeneration)
+            } else if (!success) {
+                viewModel.invalidateBiometricPromptGeneration()
             }
         }
     }
@@ -808,6 +895,19 @@ class MainActivity : FragmentActivity() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
         refreshKeyguardLockedState()
         viewModel.setVoiceForeground(true)
+        if (biometricPromptTracker.isAwaitingCredentialReturn()) {
+            // ConfirmDeviceCredential delivers onActivityResult -> MainExecutor before this
+            // posted runnable runs; if the user left without authenticating, expire & bump.
+            window?.decorView?.post {
+                if (biometricPromptTracker.expireUnresolvedCredentialReturn()) {
+                    unlocking = false
+                    viewModel.invalidateBiometricPromptGeneration()
+                }
+            }
+        }
+        if (viewModel.uiState.value.route is AppRoute.Voice && !safeLockFrameGate.isSafeFrameCommitted) {
+            lockFrameEpoch += 1
+        }
         syncLockScreenVoiceWindowFlags()
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
@@ -825,8 +925,18 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         activityStopped = true
+        invalidateSafeLockFrameGate()
         refreshKeyguardLockedState()
-        viewModel.setSuspended(true)
+        val bumpPromptGeneration = biometricPromptTracker.onActivityStop(
+            isChangingConfigurations = isChangingConfigurations,
+        )
+        if (bumpPromptGeneration) {
+            unlocking = false
+        }
+        viewModel.setSuspended(
+            suspended = true,
+            preserveBiometricPromptGeneration = !bumpPromptGeneration,
+        )
         syncLockScreenVoiceWindowFlags()
         super.onStop()
     }

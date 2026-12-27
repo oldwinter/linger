@@ -537,6 +537,77 @@ internal class VoiceAudioRoutingGuard(
 }
 
 /**
+ * Owns the pre-call `AudioManager` snapshot paired with [VoiceAudioRoutingGuard].
+ *
+ * Incomplete snapshots (for example API < 31 where `audioMode` reads cleanly but
+ * `isSpeakerphoneOn` throws) are discarded immediately so [restoreIfNeeded] NEVER
+ * overwrites unrelated system audio state on teardown.
+ */
+internal class PreCallAudioStateStore(
+    private val guard: VoiceAudioRoutingGuard,
+) {
+    var savedAudioMode: Int? = null
+        private set
+
+    var savedSpeakerphoneOn: Boolean? = null
+        private set
+
+    fun capture(
+        sdkInt: Int,
+        readMode: () -> Int?,
+        readSpeakerphone: () -> Boolean?,
+    ): Boolean {
+        if (VoiceAudioRoutingGuard.isPreCallAudioStateComplete(sdkInt, savedAudioMode, savedSpeakerphoneOn)) {
+            guard.onPreCallStateCaptured()
+            return true
+        }
+        val candidateMode = savedAudioMode ?: runCatching { readMode() }.getOrNull()
+        val candidateSpeaker = savedSpeakerphoneOn ?: runCatching { readSpeakerphone() }.getOrNull()
+        val complete = VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+            sdkInt = sdkInt,
+            savedAudioMode = candidateMode,
+            savedSpeakerphoneOn = candidateSpeaker,
+        )
+        if (complete) {
+            savedAudioMode = candidateMode
+            savedSpeakerphoneOn = candidateSpeaker
+            guard.onPreCallStateCaptured()
+            return true
+        }
+        // Discard any partial capture so teardown can never write stale/incomplete fields.
+        savedAudioMode = null
+        savedSpeakerphoneOn = null
+        return false
+    }
+
+    fun restoreIfNeeded(
+        sdkInt: Int,
+        shouldRestore: Boolean,
+        clearCommunicationDevice: () -> Unit,
+        writeSpeakerphone: (Boolean) -> Unit,
+        writeMode: (Int) -> Unit,
+    ): Boolean {
+        val mode = savedAudioMode
+        val speaker = savedSpeakerphoneOn
+        savedAudioMode = null
+        savedSpeakerphoneOn = null
+        if (!shouldRestore) return false
+        if (mode == null && speaker == null && sdkInt < Build.VERSION_CODES.S) return false
+        runCatching {
+            if (sdkInt >= Build.VERSION_CODES.S) {
+                clearCommunicationDevice()
+            } else if (speaker != null) {
+                writeSpeakerphone(speaker)
+            }
+            if (mode != null) {
+                writeMode(mode)
+            }
+        }
+        return true
+    }
+}
+
+/**
  * Production LiveKit Android WebRTC [VoiceMediaController].
  *
  * - Demo sessions delegate seamlessly to [PreviewVoiceMediaController] so offline/demo
@@ -612,9 +683,7 @@ class LiveKitVoiceMediaController(
     private var microphoneJob: Job? = null
     private var meterActive: Boolean = true
     internal val audioRoutingGuard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
-
-    private var savedAudioMode: Int? = null
-    private var savedSpeakerphoneOn: Boolean? = null
+    internal val preCallAudioStore = PreCallAudioStateStore(audioRoutingGuard)
 
     override fun beginPreparing() {
         checkMediaThread()
@@ -1468,7 +1537,7 @@ class LiveKitVoiceMediaController(
         cancelRealJobsOnly()
         releaseActiveRoom()
         val shouldRestoreAudio = audioRoutingGuard.onTeardown()
-        restoreAudioManagerState(forceClearCommunicationDevice = shouldRestoreAudio)
+        restoreAudioManagerState(shouldRestore = shouldRestoreAudio)
         activeSession = null
         activeRoute = null
         activeSessionKey = null
@@ -1537,28 +1606,15 @@ class LiveKitVoiceMediaController(
     }
 
     private fun captureAudioManagerState(): Boolean {
-        val sdkInt = Build.VERSION.SDK_INT
-        if (VoiceAudioRoutingGuard.isPreCallAudioStateComplete(sdkInt, savedAudioMode, savedSpeakerphoneOn)) {
-            audioRoutingGuard.onPreCallStateCaptured()
-            return true
-        }
         val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-        if (savedAudioMode == null) {
-            savedAudioMode = runCatching { audioManager.mode }.getOrNull()
-        }
-        if (savedSpeakerphoneOn == null) {
-            @Suppress("DEPRECATION")
-            savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
-        }
-        val captured = VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
-            sdkInt = sdkInt,
-            savedAudioMode = savedAudioMode,
-            savedSpeakerphoneOn = savedSpeakerphoneOn,
+        return preCallAudioStore.capture(
+            sdkInt = Build.VERSION.SDK_INT,
+            readMode = { audioManager.mode },
+            readSpeakerphone = {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn
+            },
         )
-        if (captured) {
-            audioRoutingGuard.onPreCallStateCaptured()
-        }
-        return captured
     }
 
     private fun applySpeakerRouting(room: Room?, speakerOn: Boolean) {
@@ -1605,24 +1661,24 @@ class LiveKitVoiceMediaController(
         }
     }
 
-    private fun restoreAudioManagerState(forceClearCommunicationDevice: Boolean = false) {
-        val mode = savedAudioMode
-        val speaker = savedSpeakerphoneOn
-        if (mode == null && speaker == null && !forceClearCommunicationDevice) return
-        savedAudioMode = null
-        savedSpeakerphoneOn = null
-        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager.clearCommunicationDevice()
-            } else if (speaker != null) {
+    private fun restoreAudioManagerState(shouldRestore: Boolean) {
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        preCallAudioStore.restoreIfNeeded(
+            sdkInt = Build.VERSION.SDK_INT,
+            shouldRestore = shouldRestore && audioManager != null,
+            clearCommunicationDevice = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager?.clearCommunicationDevice()
+                }
+            },
+            writeSpeakerphone = { speaker ->
                 @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = speaker
-            }
-            if (mode != null) {
-                audioManager.mode = mode
-            }
-        }
+                audioManager?.isSpeakerphoneOn = speaker
+            },
+            writeMode = { mode ->
+                audioManager?.mode = mode
+            },
+        )
     }
 
     companion object {

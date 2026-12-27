@@ -421,9 +421,123 @@ func (r *Runtime) clearActiveVoiceLeaseByID(leaseID uint64) {
 	}
 }
 
-// tryDispatchActiveVoiceLease allows strictly scoped `voice.endSession` and
-// `voice.refreshToken` operations for the live voice session lease established
-// by `voice.prepareSession` while biometric lock is active or across same-owner
+// dispatchVoiceRefreshToken enforces a matching live activeVoiceLease (exact
+// lease.id, sessionID, scope, hostID, client) BOTH before and after HTTP IO
+// for ALL voice.refreshToken calls — including unstamped/legacy callers — so
+// ended or replaced voice calls can never return a LiveKit grant.
+func (r *Runtime) dispatchVoiceRefreshToken(
+	ctx context.Context,
+	payload json.RawMessage,
+	stamp workspaceStamp,
+) (any, string, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	sessionID := strings.TrimSpace(p.SessionID)
+	if sessionID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: voice.refreshToken requires session_id")
+	}
+	hasStamp := stamp.Scope != nil || stamp.Generation != nil
+	if !hasStamp && r.store.IsBiometricLocked() {
+		return nil, "BIOMETRIC_LOCKED", context.Canceled
+	}
+	r.mu.RLock()
+	lease := r.activeVoice
+	r.mu.RUnlock()
+	if lease == nil || lease.sessionID != sessionID || lease.scope == "" || lease.hostID == "" || lease.client == nil {
+		if hasStamp {
+			session := r.store.OutboxSession()
+			if !stamp.matches(session.Scope, session.Generation) {
+				return nil, "WORKSPACE_CHANGED", context.Canceled
+			}
+		}
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", context.Canceled
+		}
+		return nil, "VOICE_LEASE_REVOKED", context.Canceled
+	}
+	var sessionLifetime context.Context
+	if hasStamp {
+		if !stamp.matchesLeaseScope(lease.scope) {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
+	} else {
+		curOutbox := r.store.OutboxSession()
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", context.Canceled
+		}
+		if curOutbox.Scope != lease.scope || curOutbox.Client != lease.client {
+			return nil, "VOICE_LEASE_REVOKED", context.Canceled
+		}
+		sessionLifetime = curOutbox.Lifetime
+	}
+	client, activeEndpoint, connCtx, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
+	if !ok {
+		r.clearActiveVoiceLeaseByID(lease.id)
+		return nil, "VOICE_LEASE_REVOKED", context.Canceled
+	}
+	callCtx, callCancel := context.WithCancel(ctx)
+	stopLease := context.AfterFunc(lease.ctx, callCancel)
+	var stopConn func() bool
+	if connCtx != nil {
+		stopConn = context.AfterFunc(connCtx, callCancel)
+	}
+	var stopSession func() bool
+	if sessionLifetime != nil {
+		stopSession = context.AfterFunc(sessionLifetime, callCancel)
+	}
+	defer func() {
+		if stopSession != nil {
+			_ = stopSession()
+		}
+		if stopConn != nil {
+			_ = stopConn()
+		}
+		_ = stopLease()
+		callCancel()
+	}()
+
+	cred, err := client.CreateVoiceSessionCredential(callCtx, sessionID)
+	if err != nil {
+		return nil, "", err
+	}
+	r.mu.RLock()
+	cur := r.activeVoice
+	sameLease := !r.closed && cur != nil &&
+		cur.id == lease.id &&
+		cur.sessionID == lease.sessionID &&
+		cur.scope == lease.scope &&
+		cur.hostID == lease.hostID &&
+		cur.client == lease.client
+	r.mu.RUnlock()
+	if !sameLease || lease.ctx.Err() != nil || callCtx.Err() != nil {
+		return nil, "VOICE_LEASE_REVOKED", context.Canceled
+	}
+	_, curEndpoint, _, stillValid := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
+	if !stillValid {
+		r.clearActiveVoiceLeaseByID(lease.id)
+		return nil, "VOICE_LEASE_REVOKED", context.Canceled
+	}
+	if !hasStamp {
+		if r.store.IsBiometricLocked() || r.store.OutboxSession().Scope != lease.scope {
+			return nil, "VOICE_LEASE_REVOKED", context.Canceled
+		}
+	}
+	if curEndpoint != "" {
+		activeEndpoint = curEndpoint
+	}
+	if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, activeEndpoint); err != nil {
+		return nil, "INVALID_LIVEKIT_ENDPOINT", err
+	}
+	return cred, "", nil
+}
+
+// tryDispatchActiveVoiceLease allows strictly scoped `voice.endSession`
+// operations for the live voice session lease established by
+// `voice.prepareSession` while biometric lock is active or across same-owner
 // workspace generation increments (e.g. G7 -> G9). All other actions, unknown
 // session IDs, empty scopes, cross-scope/cross-account stamps, disconnected
 // hosts, replaced leases, and expired sessions fail closed.
@@ -433,6 +547,9 @@ func (r *Runtime) tryDispatchActiveVoiceLease(
 	payload json.RawMessage,
 	stamp workspaceStamp,
 ) (bool, any, string, error) {
+	if actionType != "voice.endSession" {
+		return false, nil, "", nil
+	}
 	var p struct {
 		SessionID string `json:"session_id"`
 	}
@@ -452,7 +569,7 @@ func (r *Runtime) tryDispatchActiveVoiceLease(
 	if !stamp.matchesLeaseScope(lease.scope) {
 		return false, nil, "", nil
 	}
-	client, activeEndpoint, connCtx, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
+	client, _, connCtx, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
 	if !ok {
 		r.clearActiveVoiceLeaseByID(lease.id)
 		return false, nil, "", nil
@@ -471,48 +588,12 @@ func (r *Runtime) tryDispatchActiveVoiceLease(
 		callCancel()
 	}()
 
-	switch actionType {
-	case "voice.endSession":
-		sess, err := client.CloseVoiceSession(callCtx, sessionID)
-		if err != nil {
-			return true, nil, "", err
-		}
-		r.clearActiveVoiceLeaseByID(lease.id)
-		return true, map[string]any{"closed": true, "session": sess}, "", nil
-
-	case "voice.refreshToken":
-		cred, err := client.CreateVoiceSessionCredential(callCtx, sessionID)
-		if err != nil {
-			return true, nil, "", err
-		}
-		r.mu.RLock()
-		cur := r.activeVoice
-		sameLease := !r.closed && cur != nil &&
-			cur.id == lease.id &&
-			cur.sessionID == lease.sessionID &&
-			cur.scope == lease.scope &&
-			cur.hostID == lease.hostID &&
-			cur.client == lease.client
-		r.mu.RUnlock()
-		if !sameLease || lease.ctx.Err() != nil || callCtx.Err() != nil {
-			return true, nil, "STALE_SCOPE", context.Canceled
-		}
-		_, curEndpoint, _, stillValid := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
-		if !stillValid {
-			r.clearActiveVoiceLeaseByID(lease.id)
-			return true, nil, "STALE_SCOPE", context.Canceled
-		}
-		if curEndpoint != "" {
-			activeEndpoint = curEndpoint
-		}
-		if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, activeEndpoint); err != nil {
-			return true, nil, "INVALID_LIVEKIT_ENDPOINT", err
-		}
-		return true, cred, "", nil
-
-	default:
-		return false, nil, "", nil
+	sess, err := client.CloseVoiceSession(callCtx, sessionID)
+	if err != nil {
+		return true, nil, "", err
 	}
+	r.clearActiveVoiceLeaseByID(lease.id)
+	return true, map[string]any{"closed": true, "session": sess}, "", nil
 }
 
 // Dispatch executes one JSON ActionRequest against the core runtime and always
@@ -547,7 +628,28 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	session := r.store.OutboxSession()
 	scoped := workspaceAction(req.Type) && !r.hasDemo()
 	stamp := workspaceStamp{wire.Scope, wire.Generation}
-	if (req.Type == "voice.endSession" || req.Type == "voice.refreshToken") && !r.hasDemo() {
+	if req.Type == "voice.refreshToken" && !r.hasDemo() {
+		data, code, err := r.dispatchVoiceRefreshToken(ctx, req.Payload, stamp)
+		if err != nil {
+			if code == "" {
+				code = classifyErrorCode(err)
+			}
+			return r.encodeActionErr(req.ID, code, err.Error(), data), err
+		}
+		rev := r.coalescer.Rev()
+		out, mErr := json.Marshal(ActionResponse{
+			V:    SchemaVersion,
+			ID:   req.ID,
+			OK:   true,
+			Rev:  rev,
+			Data: data,
+		})
+		if mErr != nil {
+			return r.encodeActionErr(req.ID, "MARSHAL_ERROR", mErr.Error()), mErr
+		}
+		return out, nil
+	}
+	if req.Type == "voice.endSession" && !r.hasDemo() {
 		if handled, data, code, err := r.tryDispatchActiveVoiceLease(ctx, req.Type, req.Payload, stamp); handled {
 			if err != nil {
 				if code == "" {
@@ -583,18 +685,20 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
 	if scoped {
 		current := r.store.OutboxSession()
-		if session.Generation != current.Generation || session.Scope != current.Scope {
+		lockedNow := r.store.IsBiometricLocked()
+		if lockedNow || session.Generation != current.Generation || session.Scope != current.Scope {
 			if req.Type == "voice.prepareSession" {
 				if prepared, ok := data.(VoicePreparedSessionDTO); ok && prepared.SessionID != "" {
 					r.clearActiveVoiceLease(prepared.SessionID)
 					if session.Client != nil {
-						go func(cl *api.Client, sid string) {
-							closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-							defer closeCancel()
-							_, _ = cl.CloseVoiceSession(closeCtx, sid)
-						}(session.Client, prepared.SessionID)
+						closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_, _ = session.Client.CloseVoiceSession(closeCtx, prepared.SessionID)
+						closeCancel()
 					}
 				}
+			}
+			if lockedNow {
+				return r.encodeActionErr(req.ID, "BIOMETRIC_LOCKED", "workspace locked"), context.Canceled
 			}
 			return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
 		}
@@ -1609,7 +1713,19 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 				DataTopic:       api.VoiceLiveDataTopic,
 			}, "", nil
 		}
-		sess, err := client.CreateVoiceSession(ctx, p.RoomID, decision.Purpose)
+		if r.store.IsBiometricLocked() {
+			return nil, "BIOMETRIC_LOCKED", context.Canceled
+		}
+		if ctx.Err() != nil {
+			return nil, "WORKSPACE_CHANGED", context.Canceled
+		}
+		// Run the mutating CreateVoiceSession POST with a bounded detached context
+		// anchored only to r.baseCtx (NOT workspace session.Lifetime) so a biometric
+		// lock landing after server-side creation cannot abort reading sess.ID before
+		// closeOrphan deletes the exact created session on the server.
+		createCtx, createCancel := context.WithTimeout(r.baseCtx, 10*time.Second)
+		sess, err := client.CreateVoiceSession(createCtx, p.RoomID, decision.Purpose)
+		createCancel()
 		if err != nil {
 			return nil, "", err
 		}
@@ -1617,6 +1733,15 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer closeCancel()
 			_, _ = client.CloseVoiceSession(closeCtx, sid)
+		}
+		if r.store.IsBiometricLocked() {
+			closeOrphan(sess.ID)
+			return nil, "BIOMETRIC_LOCKED", context.Canceled
+		}
+		if cur := r.store.OutboxSession(); ctx.Err() != nil ||
+			cur.Scope != prepScope || cur.Generation != prepSession.Generation || cur.Client != client {
+			closeOrphan(sess.ID)
+			return nil, "WORKSPACE_CHANGED", context.Canceled
 		}
 		cred, err := client.CreateVoiceSessionCredential(ctx, sess.ID)
 		if err != nil {
@@ -1651,25 +1776,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		}, "", nil
 
 	case "voice.refreshToken":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := decodePayload(payload, &p); err != nil {
-			return nil, "INVALID_PAYLOAD", err
-		}
-		client := r.store.SessionFor(ctx).Client
-		snap := r.store.Snapshot()
-		if client == nil {
-			return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
-		}
-		cred, err := client.CreateVoiceSessionCredential(ctx, p.SessionID)
-		if err != nil {
-			return nil, "", err
-		}
-		if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, snap.ActiveEndpoint); err != nil {
-			return nil, "INVALID_LIVEKIT_ENDPOINT", err
-		}
-		return cred, "", nil
+		return r.dispatchVoiceRefreshToken(ctx, payload, workspaceStamp{})
 
 	case "voice.endSession":
 		var p struct {

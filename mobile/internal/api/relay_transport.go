@@ -333,6 +333,18 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 // installation atomically under c.mu (and relayTransport.mu) against ctx
 // cancellation, client suspension, and an optional lock-free caller fence.
 func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (bool, relaytransport.RouteDiagnostics, error) {
+	upgraded, diag, _, err := c.tryLANUpgrade(ctx, canInstall, false)
+	return upgraded, diag, err
+}
+
+// TryLANUpgradeFenced probes Tier-1 LAN like TryLANUpgradeIf while suppressing
+// unguarded post-unlock OnRouteChanged/OnRouteEvent callbacks so callers such as
+// AppStore can publish the upgraded route atomically under their own epoch lock.
+func (c *Client) TryLANUpgradeFenced(ctx context.Context, canInstall func() bool) (bool, relaytransport.RouteDiagnostics, *relaytransport.RouteEvent, error) {
+	return c.tryLANUpgrade(ctx, canInstall, true)
+}
+
+func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, suppressRouteCallbacks bool) (bool, relaytransport.RouteDiagnostics, *relaytransport.RouteEvent, error) {
 	c.mu.RLock()
 	primary := c.primaryURL
 	mode := c.mode
@@ -346,37 +358,52 @@ func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (b
 	c.mu.RUnlock()
 
 	if ctx.Err() != nil {
-		return false, c.RouteDiagnostics(), context.Cause(ctx)
+		return false, c.RouteDiagnostics(), nil, context.Cause(ctx)
 	}
 	if suspended || (canInstall != nil && !canInstall()) {
-		return false, c.RouteDiagnostics(), context.Canceled
+		return false, c.RouteDiagnostics(), nil, context.Canceled
 	}
 	if pref != relaytransport.RouteAuto {
-		return false, c.RouteDiagnostics(), nil
+		return false, c.RouteDiagnostics(), nil, nil
 	}
 	if mode == AuthModeRelay && primary == "" {
 		if relayTr == nil {
-			return false, c.RouteDiagnostics(), errors.New("api: relay transport is not configured")
+			return false, c.RouteDiagnostics(), nil, errors.New("api: relay transport is not configured")
 		}
-		upgraded, diag, err := relayTr.TryLANUpgradeIf(ctx, canInstall)
+		var (
+			upgraded bool
+			diag     relaytransport.RouteDiagnostics
+			ev       *relaytransport.RouteEvent
+			err      error
+		)
+		if suppressRouteCallbacks {
+			upgraded, diag, ev, err = relayTr.TryLANUpgradeFenced(ctx, canInstall)
+		} else {
+			upgraded, diag, err = relayTr.TryLANUpgradeIf(ctx, canInstall)
+		}
 		if upgraded {
 			c.mu.Lock()
 			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
 				c.mu.Unlock()
-				return false, c.RouteDiagnostics(), context.Canceled
+				return false, c.RouteDiagnostics(), nil, context.Canceled
 			}
 			c.activeVia = "relay"
 			c.activeEndpoint = diag.ActiveEndpoint
 			if diag.RTTMs > 0 {
 				c.lastRTT = time.Duration(diag.RTTMs) * time.Millisecond
 			}
+			if ev != nil {
+				evCopy := *ev
+				c.lastRouteEvent = &evCopy
+				c.routeUpdatedAt = ev.Timestamp
+			}
 			c.mu.Unlock()
 		}
-		return upgraded, diag, err
+		return upgraded, diag, ev, err
 	}
 
 	if primary == "" || c.ActiveRouteTier() == relaytransport.RouteLAN {
-		return false, c.RouteDiagnostics(), nil
+		return false, c.RouteDiagnostics(), nil, nil
 	}
 	prevTier := c.ActiveRouteTier()
 	probePath := "/companion/v1/info"
@@ -386,17 +413,17 @@ func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (b
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
 	req, err := c.buildRequest(ctx, http.MethodGet, primary+probePath, nil, nil)
 	if err != nil {
-		return false, c.RouteDiagnostics(), err
+		return false, c.RouteDiagnostics(), nil, err
 	}
 	start := time.Now()
 	resp, err := directHTTP.Do(req)
 	if err != nil {
-		return false, c.RouteDiagnostics(), err
+		return false, c.RouteDiagnostics(), nil, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode >= 500 {
-		return false, c.RouteDiagnostics(), fmt.Errorf("probe status %d", resp.StatusCode)
+		return false, c.RouteDiagnostics(), nil, fmt.Errorf("probe status %d", resp.StatusCode)
 	}
 	rtt := time.Since(start)
 	now := time.Now().UTC()
@@ -414,7 +441,7 @@ func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (b
 	c.mu.Lock()
 	if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
 		c.mu.Unlock()
-		return false, c.RouteDiagnostics(), context.Canceled
+		return false, c.RouteDiagnostics(), nil, context.Canceled
 	}
 	c.baseURL = primary
 	c.activeVia = "primary"
@@ -426,13 +453,15 @@ func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (b
 	c.lastRouteEvent = &evCopy
 	c.mu.Unlock()
 
-	if via != "primary" && onRouteChanged != nil {
-		onRouteChanged("primary", primary)
+	if !suppressRouteCallbacks {
+		if via != "primary" && onRouteChanged != nil {
+			onRouteChanged("primary", primary)
+		}
+		if onRouteEvent != nil {
+			onRouteEvent(ev)
+		}
 	}
-	if onRouteEvent != nil {
-		onRouteEvent(ev)
-	}
-	return true, c.RouteDiagnostics(), nil
+	return true, c.RouteDiagnostics(), &evCopy, nil
 }
 
 // SetRelayRoutes updates the active transport after the user edits a Relay.

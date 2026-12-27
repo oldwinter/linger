@@ -598,3 +598,183 @@ func TestVoicePrepareSessionMidIOBiometricLockInstallsZeroLeaseAndClosesOrphan(t
 		t.Fatalf("expected unstamped voice.refreshToken while locked to fail closed, got %s", string(raw))
 	}
 }
+
+func TestVoiceRefreshTokenRejectsEndedAndReplacedLeaseStampedAndUnstamped(t *testing.T) {
+	rt, srv := startVoiceProxyRuntime(t, nil)
+	roomID := srv.Rooms[0].ID
+	session := rt.Store().OutboxSession()
+
+	prep := func(id string) string {
+		wire, _ := json.Marshal(map[string]any{
+			"id":                   id,
+			"type":                 "voice.prepareSession",
+			"workspace_scope":      session.Scope,
+			"workspace_generation": session.Generation,
+			"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+		})
+		raw, err := rt.Dispatch(wire)
+		if err != nil {
+			t.Fatalf("voice.prepareSession(%s): %v (%s)", id, err, string(raw))
+		}
+		var out struct {
+			Data struct {
+				SessionID string `json:"session_id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || out.Data.SessionID == "" {
+			t.Fatalf("decode prepareSession(%s): %v (%s)", id, err, string(raw))
+		}
+		return out.Data.SessionID
+	}
+
+	// 1. Prepare vs_1 -> both stamped and unstamped (Swift/legacy) refresh succeed while vs_1 is live.
+	sess1 := prep("prep_r4_1")
+	stampedRef1, _ := json.Marshal(map[string]any{
+		"id":                   "ref_stamped_live",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": sess1},
+	})
+	if raw, err := rt.Dispatch(stampedRef1); err != nil || !strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("stamped refresh while live: %v (%s)", err, string(raw))
+	}
+	unstampedRef1, _ := json.Marshal(ActionRequest{
+		ID:      "ref_unstamped_live",
+		Type:    "voice.refreshToken",
+		Payload: json.RawMessage(`{"session_id":"` + sess1 + `"}`),
+	})
+	if raw, err := rt.Dispatch(unstampedRef1); err != nil || !strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("unstamped refresh while live: %v (%s)", err, string(raw))
+	}
+
+	// 2. End vs_1 -> BOTH stamped and unstamped refresh MUST fail closed with ZERO grant returned!
+	end1, _ := json.Marshal(map[string]any{
+		"id":                   "end_r4_1",
+		"type":                 "voice.endSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": sess1},
+	})
+	if raw, err := rt.Dispatch(end1); err != nil {
+		t.Fatalf("voice.endSession: %v (%s)", err, string(raw))
+	}
+	if raw, err := rt.Dispatch(stampedRef1); err == nil || strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("stamped refresh after voice.endSession MUST fail closed, got %s (%v)", string(raw), err)
+	}
+	if raw, err := rt.Dispatch(unstampedRef1); err == nil || strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("unstamped refresh after voice.endSession MUST fail closed, got %s (%v)", string(raw), err)
+	}
+
+	// 3. Prepare vs_2, then replace lease by preparing vs_3 -> BOTH stamped and unstamped refresh
+	// for replaced vs_2 MUST fail closed!
+	sess2 := prep("prep_r4_2")
+	_ = prep("prep_r4_3")
+	stampedRef2, _ := json.Marshal(map[string]any{
+		"id":                   "ref_stamped_replaced",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": sess2},
+	})
+	unstampedRef2, _ := json.Marshal(ActionRequest{
+		ID:      "ref_unstamped_replaced",
+		Type:    "voice.refreshToken",
+		Payload: json.RawMessage(`{"session_id":"` + sess2 + `"}`),
+	})
+	if raw, err := rt.Dispatch(stampedRef2); err == nil || strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("stamped refresh for replaced lease MUST fail closed, got %s (%v)", string(raw), err)
+	}
+	if raw, err := rt.Dispatch(unstampedRef2); err == nil || strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("unstamped refresh for replaced lease MUST fail closed, got %s (%v)", string(raw), err)
+	}
+}
+
+func TestVoicePrepareSessionMidCreateBiometricLockReceivesSessionIDAndDeletesOrphan(t *testing.T) {
+	var (
+		pauseCreate atomic.Bool
+		createdCh   = make(chan struct{}, 2)
+		releaseResp = make(chan struct{})
+		createCount atomic.Int32
+		deleteCount atomic.Int32
+	)
+	rt, srv := startVoiceProxyRuntime(t, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/voice-sessions/") {
+			deleteCount.Add(1)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if pauseCreate.Load() && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/voice-sessions") {
+			// Let FakeServer ACTUALLY commit the new voice session on the server first,
+			// then hold the HTTP 200 response while biometric lock lands!
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			createCount.Add(1)
+			select {
+			case createdCh <- struct{}{}:
+			default:
+			}
+			<-releaseResp
+			for k, vals := range rec.Header() {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+	roomID := srv.Rooms[0].ID
+	session := rt.Store().OutboxSession()
+
+	pauseCreate.Store(true)
+	prepWire, _ := json.Marshal(map[string]any{
+		"id":                   "prep_mid_create_lock",
+		"type":                 "voice.prepareSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+	})
+	type dispRes struct {
+		raw []byte
+		err error
+	}
+	resCh := make(chan dispRes, 1)
+	go func() {
+		raw, dErr := rt.Dispatch(prepWire)
+		resCh <- dispRes{raw: raw, err: dErr}
+	}()
+
+	select {
+	case <-createdCh:
+	case <-time.After(3 * time.Second):
+		close(releaseResp)
+		t.Fatal("timed out waiting for server-side CreateVoiceSession commit")
+	}
+
+	// Lock arrives AFTER server created the session and BEFORE the HTTP 200 reply returns!
+	if raw, dErr := rt.Dispatch([]byte(`{"id":"lock_after_create","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); dErr != nil {
+		close(releaseResp)
+		t.Fatalf("setBiometricLocked(true): %v (%s)", dErr, string(raw))
+	}
+	close(releaseResp)
+
+	res := <-resCh
+	if res.err == nil || strings.Contains(string(res.raw), `"ok":true`) {
+		t.Fatalf("expected mid-create locked prepareSession to fail closed, got %s (%v)", string(res.raw), res.err)
+	}
+	rt.mu.RLock()
+	leakedLease := rt.activeVoice
+	rt.mu.RUnlock()
+	if leakedLease != nil {
+		t.Fatalf("expected zero activeVoice lease after mid-create lock, got %+v", leakedLease)
+	}
+	if gotCreates, gotDeletes := createCount.Load(), deleteCount.Load(); gotCreates != 1 || gotDeletes != 1 {
+		t.Fatalf("expected server creates=1 and orphan deletes=1 (openOnServer=0), got creates=%d deletes=%d", gotCreates, gotDeletes)
+	}
+	if closed := srv.ClosedVoiceSessionIDs(); len(closed) != 1 {
+		t.Fatalf("expected FakeServer to record exactly 1 closed orphan session, got %v", closed)
+	}
+}

@@ -564,4 +564,59 @@ class VoiceSensorPolicyTest {
         assertNull(guard.onProximityOverrideChanged(forceEarpiece = true))
         assertFalse(guard.audioRoutingMutated)
     }
+
+    @Test
+    fun `R4 P2-J PreCallAudioStateStore discards partial API-29 snapshot and writes zero AudioManager fields on teardown`() {
+        val guard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+        val store = PreCallAudioStateStore(guard)
+
+        // API 29: audioMode reads cleanly (0), but isSpeakerphoneOn throws -> incomplete snapshot!
+        val captured = store.capture(
+            sdkInt = 29,
+            readMode = { 0 },
+            readSpeakerphone = { throw SecurityException("oem speaker read error") },
+        )
+        assertFalse("Partial API-29 snapshot must fail capture", captured)
+        assertNull("Partial savedAudioMode must be discarded immediately", store.savedAudioMode)
+        assertNull("Partial savedSpeakerphoneOn must be null", store.savedSpeakerphoneOn)
+        assertFalse(guard.preCallStateCaptured)
+        assertFalse(guard.canMutateAudioManager())
+
+        // Teardown must NOT call writeMode, writeSpeakerphone, or clearCommunicationDevice!
+        val shouldRestore = guard.onTeardown()
+        assertFalse(shouldRestore)
+        var modeWrites = 0
+        var speakerWrites = 0
+        var clearCommCalls = 0
+        val restored = store.restoreIfNeeded(
+            sdkInt = 29,
+            shouldRestore = shouldRestore,
+            clearCommunicationDevice = { clearCommCalls += 1 },
+            writeSpeakerphone = { speakerWrites += 1 },
+            writeMode = { modeWrites += 1 },
+        )
+        assertFalse(restored)
+        assertEquals(0, modeWrites)
+        assertEquals(0, speakerWrites)
+        assertEquals(0, clearCommCalls)
+
+        // Contrast: complete API-29 snapshot retains both fields and restores cleanly on teardown
+        assertTrue(store.capture(sdkInt = 29, readMode = { 0 }, readSpeakerphone = { false }))
+        assertEquals(0, store.savedAudioMode)
+        assertEquals(false, store.savedSpeakerphoneOn)
+        assertTrue(guard.preCallStateCaptured)
+        val shouldRestoreFull = guard.onTeardown()
+        assertTrue(shouldRestoreFull)
+        val restoredFull = store.restoreIfNeeded(
+            sdkInt = 29,
+            shouldRestore = shouldRestoreFull,
+            clearCommunicationDevice = { clearCommCalls += 1 },
+            writeSpeakerphone = { speakerWrites += 1 },
+            writeMode = { modeWrites += 1 },
+        )
+        assertTrue(restoredFull)
+        assertEquals(1, modeWrites)
+        assertEquals(1, speakerWrites)
+        assertEquals(0, clearCommCalls)
+    }
 }

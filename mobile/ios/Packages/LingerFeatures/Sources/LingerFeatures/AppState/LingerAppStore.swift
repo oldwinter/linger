@@ -654,19 +654,38 @@ public final class LingerAppStore {
         self.voiceController = VoiceSessionController(
             audioSession: audioMgr,
             audioFocus: focus,
-            tokenRefresher: { [bridge] sessionId in
-                let resp = await bridge.dispatch(
-                    type: "voice.refreshToken",
-                    payload: .object(["session_id": .string(sessionId)])
-                )
+            tokenRefresher: { [weak self, bridge] sessionId in
+                let workspace = await MainActor.run { self?.currentWorkspace }
+                let resp: ActionResponseDTO
+                if let workspace {
+                    resp = await bridge.dispatch(
+                        type: "voice.refreshToken",
+                        payload: .object(["session_id": .string(sessionId)]),
+                        workspace: workspace
+                    )
+                } else {
+                    resp = await bridge.dispatch(
+                        type: "voice.refreshToken",
+                        payload: .object(["session_id": .string(sessionId)])
+                    )
+                }
                 guard resp.ok else { return nil }
                 return try? resp.data?.decode(VoiceConnectionCredentialDTO.self)
             },
-            endSessionDispatcher: { [bridge] sessionId in
-                _ = await bridge.dispatch(
-                    type: "voice.endSession",
-                    payload: .object(["session_id": .string(sessionId)])
-                )
+            endSessionDispatcher: { [weak self, bridge] sessionId in
+                let workspace = await MainActor.run { self?.currentWorkspace }
+                if let workspace {
+                    _ = await bridge.dispatch(
+                        type: "voice.endSession",
+                        payload: .object(["session_id": .string(sessionId)]),
+                        workspace: workspace
+                    )
+                } else {
+                    _ = await bridge.dispatch(
+                        type: "voice.endSession",
+                        payload: .object(["session_id": .string(sessionId)])
+                    )
+                }
             },
             demoTurnsProvider: { [weak self] in
                 Wave8DemoFixtures.demoVoiceTurns(language: self?.languagePreference ?? .system)

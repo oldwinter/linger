@@ -284,6 +284,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun currentBiometricPromptGeneration(): Long = lockGeneration.get()
 
+    fun invalidateBiometricPromptGeneration() {
+        lockGeneration.incrementAndGet()
+    }
+
     fun handleOpenVoiceNotificationTap(serviceToken: Long, sessionId: String): Boolean {
         val state = _uiState.value
         val voice = voiceController.state.value
@@ -421,6 +425,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         hostGeneration = { lockGeneration.get() },
         serializeSnapshotChange = { block -> synchronized(snapshotLock) { block() } },
         isAppInBackground = { appInBackground },
+        mainDispatcher = Dispatchers.Main.immediate,
+        currentNativeLockSyncSeq = { nativeBiometricLockTracker.currentSeq() },
+        commitNativeUnlockedIfUninterrupted = { expectedSeq ->
+            nativeBiometricLockTracker.markUnlockedIfUninterrupted(expectedSeq)
+        },
         permitsHost = ::permitsHost,
         useClient = { block -> voiceClient.start(block) },
         changeClient = { block ->
@@ -438,7 +447,6 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             voiceClient.endCall()
         },
         onBiometricUnlocked = {
-            nativeBiometricLockTracker.beginSync(locked = false)
             val cont = _lockedVoiceContinuation.value
             if (cont != null && _uiState.value.core.demoMode) {
                 val voice = voiceController.state.value
@@ -1480,10 +1488,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (latest.core.suspended || !latest.acceptsPreparation(state, voice) || !latest.canWriteRoom(cleanRoomId)) {
                 return@prepare null
             }
-            val resp = CoreBridge.dispatch("voice.prepareSession", buildJsonObject {
-                put("room_id", cleanRoomId)
-                put("purpose", "live")
-            })
+            val resp = CoreBridge.dispatchVoicePrepare(
+                owner = state.identityKey(),
+                payload = buildJsonObject {
+                    put("room_id", cleanRoomId)
+                    put("purpose", "live")
+                },
+            )
             response = resp
             resp.data?.takeIf { resp.ok }?.let { data ->
                 runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(data) }.getOrNull()
@@ -3226,9 +3237,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setSuspended(suspended: Boolean) {
+    fun setSuspended(
+        suspended: Boolean,
+        preserveBiometricPromptGeneration: Boolean = false,
+    ) {
         appInBackground = suspended
-        if (suspended) {
+        if (suspended && !preserveBiometricPromptGeneration) {
             // Unconditionally advance lockGeneration on every background transition so an
             // in-flight biometric unlock from before onStop can NEVER commit while backgrounded,
             // even when biometricLocked was already true and an active voice call keeps core awake.

@@ -648,7 +648,7 @@ func (s *AppStore) handleRouteChanged(myGen uint64, via, endpoint string) {
 
 func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) {
 	s.mu.Lock()
-	if s.connGen != myGen || s.phase == PhaseExpired {
+	if s.connGen != myGen || s.phase == PhaseExpired || (ev.Reason == "try_lan_upgrade" && s.suspended) {
 		s.mu.Unlock()
 		return
 	}
@@ -659,17 +659,19 @@ func (s *AppStore) handleRouteEvent(myGen uint64, ev relaytransport.RouteEvent) 
 	if client != nil {
 		diag := client.RouteDiagnostics()
 		s.mu.Lock()
-		if s.connGen == myGen && s.phase != PhaseExpired {
-			s.activeVia = client.ActiveVia()
-			s.activeRouteTier = client.ActiveRouteTier()
-			if diag.ActiveEndpoint != "" {
-				s.activeEndpoint = diag.ActiveEndpoint
-			}
-			s.relayEncrypted = client.IsRelayEncrypted()
-			s.routeDiag = diag
-			if !s.rttPinned && diag.RTTMs > 0 {
-				s.rttMs = int(diag.RTTMs)
-			}
+		if s.connGen != myGen || s.phase == PhaseExpired || (ev.Reason == "try_lan_upgrade" && s.suspended) {
+			s.mu.Unlock()
+			return
+		}
+		s.activeVia = client.ActiveVia()
+		s.activeRouteTier = client.ActiveRouteTier()
+		if diag.ActiveEndpoint != "" {
+			s.activeEndpoint = diag.ActiveEndpoint
+		}
+		s.relayEncrypted = client.IsRelayEncrypted()
+		s.routeDiag = diag
+		if !s.rttPinned && diag.RTTMs > 0 {
+			s.rttMs = int(diag.RTTMs)
 		}
 		s.mu.Unlock()
 	}
@@ -921,7 +923,7 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 			!s.suspendedAtomic.Load() &&
 			s.resumeEpochAtomic.Load() == targetEpoch
 	}
-	upgraded, diag, err := client.TryLANUpgradeIf(probeCtx, canInstall)
+	upgraded, diag, ev, err := client.TryLANUpgradeFenced(probeCtx, canInstall)
 	if err != nil {
 		if relaytransport.IsPhoneRevokedError(err) {
 			s.handleRelayRevoked(ah.ID, connGen, err)
@@ -931,10 +933,29 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 	if !upgraded {
 		return false
 	}
+	return s.publishUpgradedRoute(connGen, targetEpoch, client, diag, ev, ctx, probeCtx, canInstall)
+}
+
+// publishUpgradedRoute commits a fenced LAN upgrade into AppStore strictly under
+// s.mu checking !s.suspended, originating resumeEpoch, and live canInstall so a
+// suspension between client commit and route callback can never publish a stale
+// LAN route or emit UI notifications.
+func (s *AppStore) publishUpgradedRoute(
+	connGen, targetEpoch uint64,
+	client *api.Client,
+	diag relaytransport.RouteDiagnostics,
+	ev *relaytransport.RouteEvent,
+	ctx, probeCtx context.Context,
+	canInstall func() bool,
+) bool {
+	if hook := s.testBeforeLANRoutePublish; hook != nil {
+		hook()
+	}
 	s.mu.Lock()
 	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired ||
 		s.biometricLocked || s.suspended || s.resumeEpoch != targetEpoch ||
-		ctx.Err() != nil || probeCtx.Err() != nil {
+		ctx.Err() != nil || probeCtx.Err() != nil ||
+		(canInstall != nil && !canInstall()) {
 		s.mu.Unlock()
 		return false
 	}
@@ -946,7 +967,11 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 	if !s.rttPinned && diag.RTTMs > 0 {
 		s.rttMs = int(diag.RTTMs)
 	}
+	cb := s.onRouteEvent
 	s.mu.Unlock()
+	if cb != nil && ev != nil {
+		cb(*ev)
+	}
 	s.notify()
 	return true
 }

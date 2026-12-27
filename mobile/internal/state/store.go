@@ -208,13 +208,14 @@ type AppStore struct {
 	offlineGen           uint64
 	recheckIdentity      bool
 	rechecking           chan struct{}
-	suspended            bool
-	suspendedAtomic      atomic.Bool
-	suspendSeq           uint64
-	resumeEpoch          uint64
-	resumeEpochAtomic    atomic.Uint64
-	suspendApplyMu       sync.Mutex
-	resumeCancel         context.CancelFunc
+	suspended                 bool
+	suspendedAtomic           atomic.Bool
+	suspendSeq                uint64
+	resumeEpoch               uint64
+	resumeEpochAtomic         atomic.Uint64
+	suspendApplyMu            sync.Mutex
+	resumeCancel              context.CancelFunc
+	testBeforeLANRoutePublish func()
 	biometricLocked      bool
 	rttMs                int
 	rttPinned            bool

@@ -165,6 +165,35 @@ internal inline fun dispatchContent(
     return if (current(visit, type) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
 }
 
+/**
+ * Dispatches `voice.prepareSession` with post-IO orphan cleanup: if the local Kotlin visit
+ * becomes stale, suspended, or biometric-locked while Go creates a server voice session,
+ * withholds the LiveKit grant from the caller AND immediately invokes [onOrphanPreparedSession]
+ * with the exact created `session_id` so Go closes the server session and clears its lease.
+ */
+internal inline fun dispatchVoicePrepare(
+    visit: WorkspaceVisit?,
+    payload: JsonElement?,
+    id: String?,
+    canCommit: (WorkspaceVisit, String) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+    onOrphanPreparedSession: (WorkspaceVisit, String) -> Unit,
+): ActionResponseDto {
+    if (visit == null || !canCommit(visit, "voice.prepareSession")) return staleAction(id)
+    val result = send(visit.request("voice.prepareSession", payload, id))
+    if (canCommit(visit, "voice.prepareSession") && result.code != "WORKSPACE_CHANGED") {
+        return result
+    }
+    val prepared = result.data?.takeIf { result.ok }?.let { data ->
+        runCatching { CoreBridgeJson.decodeFromJsonElement<VoicePreparedSessionDto>(data) }.getOrNull()
+    }
+    val orphanSessionId = prepared?.takeIf { !it.demo }?.sessionId?.takeIf { it.isNotBlank() }
+    if (orphanSessionId != null) {
+        onOrphanPreparedSession(visit, orphanSessionId)
+    }
+    return staleAction(id)
+}
+
 internal fun LingerUiState.canRefreshVoiceVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
     if (!nativeCoreActive || restricted || workspaceBlocked || core.pairingEnded || activeRuntime != visit.runtime) {
         return false
