@@ -320,13 +320,7 @@ func TestHumanTakeoverCapsule_SummaryCapAndLocalSummarizer(t *testing.T) {
 		t.Fatalf("unexpected saved hint: %+v", saved)
 	}
 
-	fi, err := os.Stat(filepath.Join(wsDir, CUAHintsFileName))
-	if err != nil {
-		t.Fatalf("expected hints file on disk after explicit confirm: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 permissions, got %o", fi.Mode().Perm())
-	}
+	assertCUAHintsFilePrivatePermissions(t, filepath.Join(wsDir, CUAHintsFileName))
 }
 
 func TestCUAHintsStore_50LRUAndSymlinkRejection(t *testing.T) {

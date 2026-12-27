@@ -201,7 +201,7 @@ func isSensitivePathHardened(relPath string) bool {
 		if normPart == ".." {
 			return true
 		}
-		if strings.Contains(normPart, "::$data") {
+		if strings.Contains(normPart, ":") {
 			return true
 		}
 		cleaned := stripNTFSStreamAndTrailingDots(normPart)
@@ -306,6 +306,9 @@ func inspectFailedAncestorSymlink(roots []string, matchedRoot, rel string, visit
 		if aErr != nil {
 			return "", nil, false //nolint:nilerr // missing ancestor stops scan so caller handles original error
 		}
+		if aInfo.Mode()&os.ModeIrregular != 0 {
+			return "", ErrSymlinkEscapeBlocked, true
+		}
 		if aInfo.Mode()&os.ModeSymlink == 0 {
 			continue
 		}
@@ -384,6 +387,9 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			return sanitizeReadError(cause)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			if info.Mode()&os.ModeIrregular != 0 {
+				return ErrSymlinkEscapeBlocked
+			}
 			if !info.Mode().IsRegular() {
 				return ErrSensitivePathBlocked
 			}
@@ -437,6 +443,9 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		if seg == "" || seg == "." || seg == ".." {
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
+		if strings.ContainsRune(seg, ':') {
+			return nil, nil, nil, ErrSensitivePathBlocked
+		}
 	}
 
 	curRoot, err := os.OpenRoot(realRoot)
@@ -450,7 +459,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 			_ = curRoot.Close()
 			return nil, nil, nil, sanitizeReadError(lerr)
 		}
-		if segInfo.Mode()&os.ModeSymlink != 0 {
+		if segInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			_ = curRoot.Close()
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
@@ -486,7 +495,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSymlinkEscapeBlocked
 	}
@@ -494,7 +503,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
-	if hasMultipleHardLinks(linfo) {
+	if hasMultipleHardLinksPreOpen(linfo) {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrHardlinkBlocked
 	}
@@ -519,10 +528,10 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
-	if hasMultipleHardLinks(info) {
+	if err := verifyOpenedFileHandle(file, info); err != nil {
 		_ = file.Close()
 		_ = curRoot.Close()
-		return nil, nil, nil, ErrHardlinkBlocked
+		return nil, nil, nil, err
 	}
 	if info.Size() > maxBytes {
 		_ = file.Close()

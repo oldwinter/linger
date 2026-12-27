@@ -2,6 +2,7 @@ package permission
 
 import (
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strings"
 )
@@ -49,19 +50,63 @@ func CodexPatchAllowed(patch, cwd, workspace string, taskLinks ...CodexTaskLink)
 	return paths > 0
 }
 
+func isWindowsUNCOrDevicePath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
 func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLink) bool {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(cwd, path)
+	if path == "" || cwd == "" || workspace == "" || !filepath.IsAbs(workspace) || !filepath.IsAbs(cwd) {
+		return false
 	}
-	relative, err := filepath.Rel(workspace, filepath.Clean(path))
+	if strings.ContainsRune(path, '\x00') || isWindowsUNCOrDevicePath(path) {
+		return false
+	}
+	// Reject Windows root-relative ("\Windows\..."), POSIX root-relative on
+	// Windows ("/tmp/..." where filepath.IsAbs is false), and Windows
+	// drive-relative ("D:evil.txt") or cross-OS drive paths before joining cwd.
+	if strings.HasPrefix(path, `\`) {
+		return false
+	}
+	if strings.HasPrefix(path, "/") && !filepath.IsAbs(path) {
+		return false
+	}
+	if (hasWindowsDrivePrefix(path) || filepath.VolumeName(path) != "") && !filepath.IsAbs(path) {
+		return false
+	}
+
+	resolved := path
+	if !filepath.IsAbs(path) {
+		if strings.ContainsRune(path, ':') {
+			return false
+		}
+		rawSlash := strings.ReplaceAll(path, `\`, "/")
+		if hasProtectedSegment(rawSlash, false) {
+			return false
+		}
+		resolved = filepath.Join(cwd, filepath.FromSlash(rawSlash))
+	}
+
+	relative, err := filepath.Rel(workspace, filepath.Clean(resolved))
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if strings.ContainsRune(relative, ':') {
+		return false
+	}
+	slashRel := strings.ReplaceAll(relative, `\`, "/")
+	cleanSlashRel := stdpath.Clean(slashRel)
+	if cleanSlashRel == "" || cleanSlashRel == "." || cleanSlashRel == ".." ||
+		strings.HasPrefix(cleanSlashRel, "../") || strings.HasPrefix(cleanSlashRel, "/") {
+		return false
+	}
+	if filepath.Separator == '/' && strings.ContainsRune(relative, '\\') {
 		return false
 	}
 	if IsProtectedWorkspacePath(relative) {
 		return false
 	}
 	current := workspace
-	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+	for _, part := range strings.Split(cleanSlashRel, "/") {
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
 		if os.IsNotExist(err) {
