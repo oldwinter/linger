@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.15.0",
+      "publishedAt": "2026-12-27",
+      "zh": {
+        "headline": "多智能体协作画布、Android 多引擎端侧模型中心、桌面悬浮操控升级、三视图会议工作区与工具链跃升",
+        "summary": "本次里程碑更新聚焦多智能体可视化协作、端侧推理体验与日常流畅度：Live Studio 上线 2D 协作画布与 3D 房间视图，桌面端统一 macOS 悬浮操控小窗与跨平台画面预览，推出全新三视图会议工作区；Android 迎来多引擎端侧推理架构、断点续传下载、签名 ARM64 推理扩展包与触感省电优化，并与 iOS 同步补齐日常/工程双模式；同时带来 LingerPack v1 声明式打包导入、轻量独立统一网关、命令行能力自检与变更预演，以及覆盖日常模式、临时对话、隐私护盾与后台内存回收的全面打磨。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "多智能体协作画布、桌面悬浮操控小窗与三视图会议工作区",
+            "summary": "Live Studio 推出 2D 智能体协作画布，支持拓扑快照、语义缩放、冲突雷达、队列编排、连线实时交接与一键剪断取消、项目上下文分区、原地审批以及 JSON Canvas 1.0 导出，并同步上线 3D 房间视图；桌面端统一 macOS 悬浮画中画控制与跨平台电脑操控预览画面，支持人类接管示范提示与多环境彩色隔离浏览器；新增三视图会议工作区，支持转写文本修订、双语纪要模板与融合总结。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 多引擎端侧模型中心、独立统一网关与本地视觉标注",
+            "summary": "Android 端侧推理升级多引擎架构、支持断点续传的模型包下载与签名 ARM64 推理扩展包，上线全新端侧 MoE 模型中心、硬件健康卡、实时状态 HUD、细腻触感反馈与温控省电保护，并与 iOS 同步补齐日常与工程双模式；本地统一网关新增免数据库独立冷装与平滑升级，开放本地文字识别、带时间戳的语音转写、本地生图与多轮对话续接；对话内原生支持可缩放离线导出的信息图，媒体标注新增本地马赛克打码、框选识字与视频语音跳转。"
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "LingerPack v1 声明式打包、命令行工具链升级与日常模式减负",
+            "summary": "推出 LingerPack v1 纯声明式分享包格式与安全导入器，自动剔除敏感信息，配合活水收件箱文件夹规则与个人知识库无损版本回退，让配置与知识沉淀更安心；命令行与智能体工具新增 whoami 能力自检、可离线运行的 doctor 诊断、结构化排障建议、输出篇幅控制、统一 --dry-run 变更预演、原子版本防冲突守卫、事件驱动的审批等待与 NDJSON 实时事件流；同步完成日常模式全站界面减负，让核心聊天、命令面板、设置与实时中心更清爽聚焦。"
+          }
+        ],
+        "fixes": [
+          "日常对话与交互：精简日常模式下的聊天、命令面板、引导、设置与实时中心布局，新增固定提问上下文条、当前目标栏、两段式取消引导、审批防误触冷却、模型能力详情卡与思考深度记忆、节能模式、旁聊导出 Markdown，以及图片画廊 5 秒撤销恢复与 PNG 剪贴板复制",
+          "临时对话与写作：完善临时对话的停止生成、滚动锁定、复制与清空二次确认保护，修复重试历史与弹窗焦点回归，升级分层斜杠命令菜单、连缀前缀输入与表格复制公式保留",
+          "桌面操控与浏览器：统一 macOS 悬浮画中画控制与跨平台画面预览，解锁后自动恢复并清理过期画面；新增本地终端助手运行防休眠、Linux 产物与 Obsidian 知识库打开支持，并加固悬浮窗与恢复界面的稳定性",
+          "本地模型与后台内存：后台本地服务新增自适应内存调优与空闲归还系统内存机制，降低长驻占用；修复本地模型预热、显存预算边界、推理子进程回收与卷剩余空间检测，并优化语音和本地文档解析稳定性",
+          "移动端与手机配对：iOS 与 Android 移动客户端补齐日常/工程双模式并优化触感与电量控制，改版手机配对设置页，加固连接锁、二维码回退与网络监听，并强化端侧内存保护与断网待发消息排序",
+          "隐私护盾与权限隔离：隐私护盾待确认横幅按房间严格隔离并要求结构化决策回执，在护栏弹窗与操作回执中以只读方式呈现系统沙箱边界，进一步收紧文档与只读巡检令牌作用域及导入导出脱敏边界",
+          "渠道、终端与自动化：集成终端新增定时任务、权限与模型胶囊、总结快捷回复与落地标记；加固 IM 渠道指令游标、卡片并发状态、代码块安全分段、Webhook 解析与系统代理端口例外处理",
+          "本地化、手册与无障碍：补齐六处界面残留的英文文案中文化，同步最新使用手册并上架 v0.14.0 进化星图版本影片与年度回顾「地平线故事」风格；优化触屏快捷操作、键盘焦点回归、长文本防溢出与首屏资源体积"
+        ]
+      },
+      "en": {
+        "headline": "Agent Ops Canvas, Android Multi-Engine On-Device Hub, Unified Desktop CUA PiP, 3-View Meeting Workspace & CLI Upgrades",
+        "summary": "This milestone release advances visual multi-agent collaboration, on-device mobile AI, and everyday calm across every surface: Live Studio adds a 2D Agent Ops Canvas and 3D room suites, Desktop unifies floating macOS picture-in-picture Computer Use controls with a cross-platform live feed, and meetings gain a 3-view workspace with editable transcripts and bilingual templates. Android introduces a multi-engine on-device inference architecture, resumable bundle downloads, a signed ARM64 inference pack, and tactile power-aware polish alongside iOS and Android Everyday and Engineering dual-mode parity, plus LingerPack v1 declarative packs, a standalone Unified Gateway, upgraded agent CLI workflows, and broad privacy, memory, and UI refinements.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "studio",
+            "actionPath": "studio",
+            "title": "Agent Ops Canvas, unified Desktop CUA PiP & 3-view Meeting Workspace",
+            "summary": "Live Studio introduces a 2D Agent Ops Canvas with live topology snapshots, semantic zoom, conflict radar, drag-wire queue-after scheduling, live handoff wires with cut-to-cancel, Project Context Zones, in-place approvals, and JSON Canvas 1.0 export, paired with 3D Live Studio room suites. Desktop unifies macOS floating picture-in-picture controls with a cross-platform Computer Use preview feed, human-takeover guidance hints, and color-tagged isolated browser containers. Meetings gain a 3-view workspace featuring editable transcript revisions, bilingual summary templates, and fused memos."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android multi-engine on-device AI, standalone Unified Gateway & local visual tools",
+            "summary": "Android upgrades on-device AI with a multi-engine architecture, resumable bundle downloads, and a signed ARM64 inference Split APK, paired with a refreshed MoE model center, hardware health card, live HUD, tactile haptics, thermal and battery motion guards, and Everyday and Engineering dual-mode parity across the iOS and Android Mobile App. The local Unified Gateway adds zero-database standalone installs and seamless upgrades alongside local OCR, timestamped speech transcription, local image generation, and response continuation. Chat adds native zoomable offline-export infographics, while Media Annotation adds local mosaic redaction, box OCR, and video speech jump."
+          },
+          {
+            "icon": "plug",
+            "module": "computers",
+            "actionPath": "settings/tools/cli-tools",
+            "title": "LingerPack v1 declarative packs, upgraded CLI tooling & Everyday Mode declutter",
+            "summary": "Share and import setups safely with the pure declarative LingerPack v1 format featuring built-in sensitive-data redaction, complemented by Living Drop-Folder Inbox rules and lossless Personal Wiki version rollback. Agent and CLI tooling gains whoami capability introspection, offline-ready doctor diagnostics, structured recovery hints, output token budgets, unified --dry-run preview plans, atomic version-conflict guards, event-driven approval waiting, and live NDJSON event streaming. Everyday Mode also gets a calm, focused declutter across chat, the command palette, Settings, Briefing, and Live Center."
+          }
+        ],
+        "fixes": [
+          "Chat & Everyday Polish: Decluttered Everyday Mode across chat, command palette, onboarding, Settings, Briefing, and Live Center; added a sticky question strip, Active Goal Bar, two-tier cancel steering, anti-misclick approval cooldowns, a model capability card with remembered effort, power saving mode, side-chat Markdown export, and Gallery 5-second undo and PNG copy",
+          "Temporary Chat & Composer: Polished Temporary Chat with stop, scroll-lock, copy, and clear guards while preserving retry history and dialog focus; upgraded layered slash menus, chained prefixes, and formula preservation when copying rendered tables",
+          "Desktop CUA & Browser: Unified macOS floating picture-in-picture controls and cross-platform live preview feeds that resume cleanly after screen unlock; added Mac keep-awake for local terminal agents, dedicated Linux openers for artifacts and Obsidian vaults, and steadier floating and recovery windows",
+          "Local Models & Daemon Memory: Added adaptive memory pacing and idle OS memory return to the local daemon for steadier long-running footprints; improved local model warmup, memory budgeting, worker cleanup, volume free-space reporting, and local document and voice processing boundaries",
+          "Mobile App & Pairing: Completed Everyday and Engineering dual-mode parity across iOS and Android with Android tactile haptics and battery fixes; refined Paired Phone settings, hardened Pairing locks, QR fallback, and network listeners, and improved mobile memory and outbox ordering",
+          "Privacy & Isolation: Scoped Privacy Shield pending banners per room with structured decision receipts, surfaced read-only OS sandbox boundaries in guardrails and action receipts, and tightened token scoping, read-only sweep routes, and import/export redaction",
+          "Channels & Terminal: Added scheduled tasks, permission and model pills, recap quick replies, and landed indicators to the built-in terminal; hardened IM channel command cursors, card updates, safe message chunking, webhook handling, and port-specific proxy exceptions",
+          "Localization & Accessibility: Localized remaining English labels across six surfaces, refreshed the user manual, and published the v0.14.0 Evolution Atlas film alongside the Horizon Story annual summary style; improved touch quick actions in Live Center, keyboard focus recovery, overflow containment, and initial web bundle weight"
+        ]
+      }
+    },
+    {
       "version": "0.14.0",
       "publishedAt": "2026-12-26",
       "zh": {
