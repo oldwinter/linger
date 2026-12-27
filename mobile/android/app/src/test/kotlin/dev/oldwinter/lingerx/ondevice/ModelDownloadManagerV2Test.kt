@@ -1211,6 +1211,10 @@ class ModelDownloadManagerV2Test {
             "https://[64:ff9b::10.0.0.1]/model.gguf",
             "https://localhost/model.gguf",
             "https://metadata.google.internal/computeMetadata/v1/",
+            "https://127.0.0.1.invalid/model.gguf",
+            "https://127.0.0.1.invalid./model.gguf",
+            "https://foo.invalid/model.gguf",
+            "https://invalid/model.gguf",
         )
         for (badUrl in blockedHttpsUrls) {
             for (allowLoopback in listOf(false, true)) {
@@ -1243,6 +1247,9 @@ class ModelDownloadManagerV2Test {
             "/redir-v6-fe80" to "https://[fe80::1]/secret.gguf",
             "/redir-v6-unspec" to "https://[::]/secret.gguf",
             "/redir-v6-v4mapped" to "https://[::ffff:192.168.1.1]/secret.gguf",
+            "/redir-https-invalid" to "https://127.0.0.1.invalid/model.gguf",
+            "/redir-https-invalid-dot" to "https://127.0.0.1.invalid./model.gguf",
+            "/redir-https-foo-invalid" to "https://foo.invalid/model.gguf",
         )
 
         LocalHttpFixture { req, out ->
@@ -1291,7 +1298,25 @@ class ModelDownloadManagerV2Test {
                     allowLoopbackHttpForTest = true,
                 )
 
-                // Every 302 redirect to a private/ULA/link-local/metadata numeric HTTPS IP MUST fail closed.
+                // Initial reserved .invalid HTTPS URLs MUST fail closed before dialing.
+                for (badInitialHttps in listOf(
+                    "https://127.0.0.1.invalid/model.gguf",
+                    "https://127.0.0.1.invalid./model.gguf",
+                )) {
+                    val err = runCatching {
+                        storage.downloadModel(
+                            spec = makeSpec("init-invalid-${badInitialHttps.hashCode()}"),
+                            mirror = DownloadMirrorSource.HUGGINGFACE,
+                            onProgress = {},
+                            urlResolver = { m, _ ->
+                                if (m == DownloadMirrorSource.HUGGINGFACE) badInitialHttps else ""
+                            },
+                        )
+                    }.exceptionOrNull()
+                    assertTrue("Initial HTTPS URL '$badInitialHttps' must throw IOException, got $err", err is IOException)
+                }
+
+                // Every 302 redirect to a private/ULA/link-local/metadata numeric HTTPS IP or reserved .invalid host MUST fail closed.
                 for (path in privateRedirectTargets.keys) {
                     val err = runCatching {
                         storage.downloadModel(

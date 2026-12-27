@@ -1518,7 +1518,11 @@ class OnDeviceModelStorage(
             }
             when (scheme) {
                 "https" -> {
-                    if (!WorldRadioUrlGuard.isPublicHostSyntax(host)) {
+                    val trimmedHost = host.trimEnd('.')
+                    if (trimmedHost == "invalid" ||
+                        trimmedHost.endsWith(".invalid") ||
+                        !WorldRadioUrlGuard.isPublicHostSyntax(host)
+                    ) {
                         throw IOException("Model download URL must target a public host")
                     }
                     return uri
