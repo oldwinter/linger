@@ -28,6 +28,7 @@ const (
 	piAbortFakeUpstreamEnv    = "PI_ABORT_FAKE_UPSTREAM_URL"
 	piAbortFakePIDFileEnv     = "PI_ABORT_FAKE_PID_FILE"
 	piAbortFakeSigtermFileEnv = "PI_ABORT_FAKE_SIGTERM_FILE"
+	piAbortFakeEOFFileEnv     = "PI_ABORT_FAKE_EOF_FILE"
 )
 
 func init() {
@@ -212,7 +213,7 @@ func piAbortFakeMain(mode string, args []string) int {
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err == io.EOF {
-			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" {
+			if mode == "stalled-ignore-abort" || mode == "stalled-ignore-sigterm" || mode == "model-session-stalled" || mode == "eof-then-sleep-4s" {
 				// Simulate a child that ignores stdin EOF while holding the upstream socket open.
 				select {}
 			}
@@ -302,6 +303,27 @@ func piAbortFakeMain(mode string, args []string) int {
 						"delta": "settled-in-grace",
 					},
 				})
+			case "eof-then-sleep-4s":
+				go func() {
+					writeSessionHeader()
+					send(map[string]any{"type": "agent_start"})
+					send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+					send(map[string]any{
+						"type": "message_update",
+						"assistantMessageEvent": map[string]any{
+							"type":  "text_delta",
+							"delta": "before-eof",
+						},
+					})
+					outMu.Lock()
+					_ = os.Stdout.Close()
+					outMu.Unlock()
+					if eofFile := os.Getenv(piAbortFakeEOFFileEnv); eofFile != "" {
+						_ = os.WriteFile(eofFile, []byte("eof"), 0o600)
+					}
+					time.Sleep(4 * time.Second)
+					os.Exit(2)
+				}()
 			case "race-finish":
 				go func() {
 					writeSessionHeader()
@@ -1233,6 +1255,491 @@ func TestPiAbortSigtermEPERMWithExit2DoesNotReportCompleted(t *testing.T) {
 		}
 		if outcome.Status != statusFailed || !strings.Contains(outcome.Error, "exit status 2") {
 			t.Fatalf("outcome = (%q, %q), want statusFailed mentioning exit status 2", outcome.Status, outcome.Error)
+		}
+	})
+}
+
+func TestPiAbortCancelAfterStdoutEOFReturnsBoundedly(t *testing.T) {
+	t.Run("real_subprocess_eof_then_cancel_25ms_later_with_eperm", func(t *testing.T) {
+		piEnableResidency(t, DefaultResidentCap)
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error {
+			return syscall.EPERM
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		eofFile := filepath.Join(t.TempDir(), "stdout.eof")
+		h, pidFile := piAbortHarness(t, "eof-then-sleep-4s", "", true, map[string]string{
+			piAbortFakeEOFFileEnv: eofFile,
+		})
+		t.Cleanup(func() {
+			piAbortSignal.Store(prevSig)
+			if rawPID, err := os.ReadFile(pidFile); err == nil {
+				if pid, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); convErr == nil && pid > 0 {
+					if proc, findErr := os.FindProcess(pid); findErr == nil {
+						_ = proc.Kill()
+					}
+				}
+			}
+		})
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+
+		run := h.start(ctx, "eof-delay", RunSpec{})
+		waitForFirstTextEvent(t, run)
+
+		// Wait until the real child has closed stdout (EOF) while still sleeping 4s.
+		eofDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(eofDeadline) {
+			if _, err := os.Stat(eofFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := os.Stat(eofFile); err != nil {
+			t.Fatalf("child did not reach stdout EOF marker: %v", err)
+		}
+
+		// Cancel 25ms AFTER stdout EOF so finish() is already inside the post-EOF wait.
+		time.Sleep(25 * time.Millisecond)
+		cancelAt := time.Now()
+		cancel(ErrUserStop)
+
+		_, outcome := piCollect(t, run)
+		cancelLatency := time.Since(cancelAt)
+		budget := piAbortLatencyBudget()
+		t.Logf("cancel +25ms after real stdout EOF (EPERM) return latency: %v (budget=%v)", cancelLatency, budget)
+		if cancelLatency >= budget {
+			t.Fatalf("post-EOF cancel blocked too long (%v >= %v); expected bounded urgent return without waiting 4s", cancelLatency, budget)
+		}
+		if outcome.Status == statusCompleted {
+			t.Fatalf("unsettled post-EOF cancel must not report completed (outcome=%+v)", outcome)
+		}
+		if outcome.ExitConfirmed || !outcome.ExitUnconfirmed {
+			t.Fatalf("expected ExitConfirmed=false ExitUnconfirmed=true, got %+v", outcome)
+		}
+	})
+
+	t.Run("settled_turn_eof_then_cancel_25ms_later_with_eperm", func(t *testing.T) {
+		sessionDir := t.TempDir()
+		contextDir := t.TempDir()
+		header, err := json.Marshal(map[string]string{
+			"type": "session",
+			"id":   "pi-settled-eof-cancel",
+			"cwd":  contextDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sessionDir, "fixture_pi-settled-eof-cancel.jsonl"), append(header, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error {
+			return syscall.EPERM
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		t.Cleanup(func() { exitOnce.Do(func() { close(exited) }) })
+
+		proc := &piProcess{
+			sessionID:  "pi-settled-eof-cancel",
+			sessionDir: sessionDir,
+			contextDir: contextDir,
+			stdin:      stdinW,
+			closed:     closed,
+			stderrDone: stderrDone,
+			exited:     exited,
+			pending:    map[string]chan piReply{},
+		}
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		turn := newPiTurn(ctx, func() { cancel(nil) }, proc, false, releaseFence{}, nil)
+		if err := proc.bind(turn); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		turn.apply(piEventFrame{Type: "agent_start"}, now)
+		turn.apply(piAssistantEndFrame(t, "stop", "", []any{map[string]any{"type": "text", "text": "done"}}, 5), now)
+		turn.apply(piEventFrame{Type: "agent_end"}, now)
+		turn.markSettled(false)
+
+		cancelAtCh := make(chan time.Time, 1)
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancelAtCh <- time.Now()
+			cancel(ErrUserStop)
+		}()
+
+		turn.finish(time.Now(), statusCompleted, "", "", false)
+		outcome := <-turn.outcome
+		cancelLatency := time.Since(<-cancelAtCh)
+		budget := piAbortLatencyBudget()
+		if cancelLatency >= budget {
+			t.Fatalf("settled post-EOF cancel blocked too long (%v >= %v)", cancelLatency, budget)
+		}
+		if outcome.Status != statusFailed {
+			t.Fatalf("unconfirmed exit after EPERM must report statusFailed, got %+v", outcome)
+		}
+		if outcome.ExitConfirmed || !outcome.ExitUnconfirmed {
+			t.Fatalf("expected ExitConfirmed=false ExitUnconfirmed=true, got %+v", outcome)
+		}
+	})
+}
+
+func TestPiSettledTurnUnconfirmedExitAfterEPERMReportsFailed(t *testing.T) {
+	sessionDir := t.TempDir()
+	contextDir := t.TempDir()
+	header, err := json.Marshal(map[string]string{
+		"type": "session",
+		"id":   "pi-settled-unconfirmed",
+		"cwd":  contextDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "fixture_pi-settled-unconfirmed.jsonl"), append(header, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeSettledProcTurn := func(t *testing.T, exited chan struct{}) (*piProcess, *piTurn) {
+		t.Helper()
+		stdinR, stdinW, pipeErr := os.Pipe()
+		if pipeErr != nil {
+			t.Fatal(pipeErr)
+		}
+		t.Cleanup(func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+
+		proc := &piProcess{
+			sessionID:  "pi-settled-unconfirmed",
+			sessionDir: sessionDir,
+			contextDir: contextDir,
+			stdin:      stdinW,
+			closed:     closed,
+			stderrDone: stderrDone,
+			exited:     exited,
+			pending:    map[string]chan piReply{},
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		t.Cleanup(func() { cancel(nil) })
+		turn := newPiTurn(ctx, func() { cancel(nil) }, proc, false, releaseFence{}, nil)
+		if bindErr := proc.bind(turn); bindErr != nil {
+			t.Fatal(bindErr)
+		}
+		now := time.Now()
+		turn.apply(piEventFrame{Type: "agent_start"}, now)
+		turn.apply(piAssistantEndFrame(t, "stop", "", []any{map[string]any{"type": "text", "text": "settled reply"}}, 5), now)
+		turn.apply(piEventFrame{Type: "agent_end"}, now)
+		turn.markSettled(false)
+		return proc, turn
+	}
+
+	t.Run("settled_eperm_delayed_exit_2_past_confirmation_window_reports_failed", func(t *testing.T) {
+		shortenForTest(t, &piExitWait, 40*time.Millisecond)
+		shortenForTest(t, &piAbortKillWait, 40*time.Millisecond)
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error {
+			return syscall.EPERM
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		treeStub := func(_ *exec.Cmd, _ time.Duration) bool { return true }
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		proc, turn := makeSettledProcTurn(t, exited)
+		releaseExit := func() {
+			exitOnce.Do(func() {
+				proc.waitErr = errors.New("exit status 2")
+				close(exited)
+			})
+		}
+		t.Cleanup(releaseExit)
+
+		turn.finish(time.Now(), statusCompleted, "", "", false)
+		outcome := <-turn.outcome
+
+		if outcome.Status != statusFailed {
+			t.Fatalf("settled turn with EPERM and unconfirmed exit past confirmation window must report statusFailed, got %+v", outcome)
+		}
+		if outcome.ExitConfirmed || !outcome.ExitUnconfirmed {
+			t.Fatalf("expected ExitConfirmed=false ExitUnconfirmed=true, got %+v", outcome)
+		}
+		if outcome.InternalReason != "exit_unconfirmed" {
+			t.Fatalf("InternalReason = %q, want %q", outcome.InternalReason, "exit_unconfirmed")
+		}
+		if !strings.Contains(outcome.Error, "exit could not be confirmed") {
+			t.Fatalf("Error = %q, want exit confirmation failure detail", outcome.Error)
+		}
+
+		// Simulate the child finally exiting with exit 2 after the confirmation window.
+		releaseExit()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !proc.res.isConfirmedStopped() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !proc.res.isConfirmedStopped() {
+			t.Fatalf("detached reaper did not confirm delayed exit")
+		}
+	})
+
+	t.Run("settled_clean_exit_and_signaled_post_settlement_teardown_still_complete", func(t *testing.T) {
+		shortenForTest(t, &piExitWait, 40*time.Millisecond)
+
+		treeStub := func(_ *exec.Cmd, _ time.Duration) bool { return true }
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() { piTreeCheck.Store(prevTree) })
+
+		// Case A: clean exit 0 on stdin EOF.
+		cleanExited := make(chan struct{})
+		close(cleanExited)
+		_, cleanTurn := makeSettledProcTurn(t, cleanExited)
+		cleanTurn.finish(time.Now(), statusCompleted, "", "", false)
+		cleanOutcome := <-cleanTurn.outcome
+		if cleanOutcome.Status != statusCompleted || !cleanOutcome.ExitConfirmed || cleanOutcome.ExitUnconfirmed {
+			t.Fatalf("clean exit outcome = %+v, want statusCompleted with ExitConfirmed=true", cleanOutcome)
+		}
+
+		// Case B: post-settlement SIGTERM succeeds and child exits with signal: terminated.
+		sigExited := make(chan struct{})
+		var sigExitOnce sync.Once
+		sigProc, sigTurn := makeSettledProcTurn(t, sigExited)
+		signalStub := func(_ *exec.Cmd, sig syscall.Signal) error {
+			if sig == syscall.SIGTERM {
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					sigProc.waitErr = errors.New("signal: terminated")
+					sigExitOnce.Do(func() { close(sigExited) })
+				}()
+			}
+			return nil
+		}
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		sigTurn.finish(time.Now(), statusCompleted, "", "", false)
+		sigOutcome := <-sigTurn.outcome
+		if sigOutcome.Status != statusCompleted || !sigOutcome.ExitConfirmed || sigOutcome.ExitUnconfirmed {
+			t.Fatalf("post-settlement signaled teardown outcome = %+v, want statusCompleted with ExitConfirmed=true", sigOutcome)
+		}
+	})
+}
+
+func TestPiDetachedReaperAutoClearsRetiringEntryAfterDelayedGroupExit(t *testing.T) {
+	piEnableResidency(t, DefaultResidentCap)
+
+	t.Run("process_group_exiting_after_confirmation_window_auto_reaps_retiring_entry", func(t *testing.T) {
+		var (
+			allowTreeGone atomic.Bool
+			treeChecks    atomic.Int32
+		)
+		cmd := &exec.Cmd{}
+		treeStub := func(target *exec.Cmd, _ time.Duration) bool {
+			if target != cmd {
+				return true
+			}
+			treeChecks.Add(1)
+			return allowTreeGone.Load()
+		}
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() {
+			allowTreeGone.Store(true)
+			piTreeCheck.Store(prevTree)
+		})
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error { return nil }
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		stderrDone := make(chan struct{})
+		close(stderrDone)
+		exited := make(chan struct{})
+		close(exited)
+
+		var released atomic.Int32
+		sessionKey := filepath.Join(t.TempDir(), "delayed-group-session")
+		contextKey := "pi-delayed-group-ctx-" + piRandomHex(6)
+		proc := &piProcess{
+			cmd:        cmd,
+			sessionID:  "pi-delayed-group",
+			stdin:      stdinW,
+			closed:     closed,
+			stderrDone: stderrDone,
+			exited:     exited,
+			pending:    map[string]chan piReply{},
+			releaseTemp: func() error {
+				released.Add(1)
+				return nil
+			},
+		}
+		proc.res.bind(sessionKey, Profile{ContextKey: contextKey, AgentID: "agent-delayed-group"})
+		t.Cleanup(func() {
+			allowTreeGone.Store(true)
+			piResidents.forget(proc)
+		})
+
+		confirmed := proc.stopGracefulBounded(t.Context(), nil)
+		if confirmed {
+			t.Fatalf("expected initial confirmation to fail while process group is still alive")
+		}
+		piResidents.hold(proc)
+
+		if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); !ok || !retiring || gotProc != proc {
+			t.Fatalf("expected proc held in retiring state, got proc=%v retiring=%v ok=%v", gotProc, retiring, ok)
+		}
+
+		// Wait until the detached reaper has polled multiple times past the initial
+		// confirmation window (where an early-return reaper would have stopped forever).
+		pollDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(pollDeadline) && treeChecks.Load() < 4 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if treeChecks.Load() < 4 {
+			t.Fatalf("expected detached reaper to keep polling past initial confirmation timeout, got %d checks", treeChecks.Load())
+		}
+		if gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey); !ok || !retiring || gotProc != proc {
+			t.Fatalf("expected proc to remain retiring while group is still alive, got proc=%v retiring=%v ok=%v", gotProc, retiring, ok)
+		}
+		if released.Load() != 0 {
+			t.Fatalf("releaseTemp called prematurely while group still alive: %d", released.Load())
+		}
+
+		// Process group finally exits after the confirmation window with NO external retire call.
+		allowTreeGone.Store(true)
+
+		reapDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(reapDeadline) {
+			if proc.res.isConfirmedStopped() && released.Load() == 1 {
+				if _, _, ok := residentEntryOf(piResidents, sessionKey); !ok {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_, retiring, ok := residentEntryOf(piResidents, sessionKey)
+		t.Fatalf("retiring entry was not automatically reaped after delayed group exit (confirmed=%v released=%d present=%v retiring=%v)",
+			proc.res.isConfirmedStopped(), released.Load(), ok, retiring)
+	})
+
+	t.Run("delayed_reaper_never_evicts_newer_generation_handle_for_same_key", func(t *testing.T) {
+		var allowOldTreeGone atomic.Bool
+		oldCmd := &exec.Cmd{}
+		treeStub := func(target *exec.Cmd, _ time.Duration) bool {
+			if target == oldCmd {
+				return allowOldTreeGone.Load()
+			}
+			return true
+		}
+		prevTree := piTreeCheck.Swap(&treeStub)
+		t.Cleanup(func() {
+			allowOldTreeGone.Store(true)
+			piTreeCheck.Store(prevTree)
+		})
+
+		signalStub := func(_ *exec.Cmd, _ syscall.Signal) error { return nil }
+		prevSig := piAbortSignal.Swap(&signalStub)
+		t.Cleanup(func() { piAbortSignal.Store(prevSig) })
+
+		sessionKey := filepath.Join(t.TempDir(), "generation-guard-session")
+		contextKey := "pi-gen-guard-ctx-" + piRandomHex(6)
+
+		oldExited := make(chan struct{})
+		close(oldExited)
+		oldClosed := make(chan struct{})
+		close(oldClosed)
+		oldStderrDone := make(chan struct{})
+		close(oldStderrDone)
+		oldProc := &piProcess{
+			cmd:        oldCmd,
+			sessionID:  "pi-old-gen",
+			closed:     oldClosed,
+			stderrDone: oldStderrDone,
+			exited:     oldExited,
+			pending:    map[string]chan piReply{},
+		}
+		oldProc.res.bind(sessionKey, Profile{ContextKey: contextKey, AgentID: "agent-gen"})
+
+		newClosed := make(chan struct{})
+		newExited := make(chan struct{})
+		t.Cleanup(func() {
+			close(newClosed)
+			close(newExited)
+		})
+		newProc := &piProcess{
+			sessionID: "pi-new-gen",
+			closed:    newClosed,
+			exited:    newExited,
+			pending:   map[string]chan piReply{},
+		}
+		newProc.res.bind(sessionKey, Profile{ContextKey: contextKey, AgentID: "agent-gen"})
+		t.Cleanup(func() {
+			allowOldTreeGone.Store(true)
+			piResidents.forget(oldProc)
+			piResidents.forget(newProc)
+		})
+
+		// Park the newer generation handle first, then run unconfirmed teardown on oldProc.
+		fence := captureReleaseFence(Profile{ContextKey: contextKey, AgentID: "agent-gen"})
+		if !piResidents.park(newProc, fence, false, nil, nil) {
+			t.Fatalf("failed to park newer generation handle")
+		}
+		if oldProc.stopGracefulBounded(t.Context(), nil) {
+			t.Fatalf("expected oldProc teardown to be unconfirmed")
+		}
+		piResidents.hold(oldProc)
+
+		allowOldTreeGone.Store(true)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !oldProc.res.isConfirmedStopped() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !oldProc.res.isConfirmedStopped() {
+			t.Fatalf("oldProc detached reaper did not complete")
+		}
+
+		// Give forget(oldProc) a beat to execute after markConfirmed, then verify newProc is intact.
+		time.Sleep(20 * time.Millisecond)
+		gotProc, retiring, ok := residentEntryOf(piResidents, sessionKey)
+		if !ok || retiring || gotProc != newProc {
+			t.Fatalf("newer generation handle was disturbed by oldProc reaper: proc=%v retiring=%v ok=%v", gotProc, retiring, ok)
 		}
 	})
 }

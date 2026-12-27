@@ -612,6 +612,7 @@ class _SlowFakeSherpaEngine:
         self.total_chunks = total_chunks
         self.chunk_delay_s = chunk_delay_s
         self.first_chunk_emitted = threading.Event()
+        self.paused_before_second_chunk = threading.Event()
         self.allow_continue = threading.Event()
         self.chunks_generated = 0
         self.generate_calls: List[str] = []
@@ -634,18 +635,20 @@ class _SlowFakeSherpaEngine:
         try:
             for idx in range(self.total_chunks):
                 if idx == 1:
+                    self.paused_before_second_chunk.set()
                     self.allow_continue.wait(timeout=2.0)
                 elif idx > 1:
                     time.sleep(self.chunk_delay_s)
                 with self.lock:
                     self.chunks_generated += 1
                 all_samples.extend(chunk)
-                if idx == 0:
-                    self.first_chunk_emitted.set()
+                keep_going = 1
                 if callback is not None:
                     keep_going = callback(chunk, float(idx + 1) / float(self.total_chunks))
-                    if keep_going == 0:
-                        break
+                if idx == 0:
+                    self.first_chunk_emitted.set()
+                if keep_going == 0:
+                    break
         finally:
             self.finished_event.set()
         return _FakeSherpaAudio(all_samples, sample_rate=self.sample_rate)
@@ -701,6 +704,19 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
         self.thread.join(timeout=2)
         self.td.cleanup()
 
+    def _wait_for_server_disconnect(
+        self,
+        cancel_holder: List[Any],
+        *,
+        timeout: float = 1.0,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cancel_holder and cancel_holder[0]():
+                return True
+            time.sleep(0.001)
+        return bool(cancel_holder and cancel_holder[0]())
+
     def test_sherpa_stream_tts_client_disconnect_aborts_remaining_chunks(self) -> None:
         engine = _SlowFakeSherpaEngine(total_chunks=12, chunk_delay_s=0.05)
         self.backend._tts_engine = engine
@@ -708,33 +724,50 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
         self.backend._tts_fallback_reason = ""
         self.backend._active_model = MODEL_ID_KOKORO_V11
 
-        sock = _make_raw_http_post(
-            self.port,
-            "/v1/tts/synthesize",
-            self.token,
-            {
-                "text": "long multi-sentence synthesis",
-                "model": MODEL_ID_KOKORO_V11,
-                "voice": "lx_kokoro_zf_001",
-                "stream": True,
-            },
-            cancel_on_close=True,
-        )
-        disconnect_at = time.monotonic()
-        try:
-            self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0), "first TTS chunk did not emit")
-            initial = sock.recv(4096)
-            self.assertIn(b"200 OK", initial)
-            disconnect_at = time.monotonic()
-        finally:
-            sock.close()
-            engine.allow_continue.set()
+        cancel_holder: List[Any] = []
+        orig_stream = self.backend.synthesize_stream
 
+        def _tracking_stream(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("cancel_check") is not None:
+                cancel_holder.append(kwargs["cancel_check"])
+            return orig_stream(*args, **kwargs)
+
+        with mock.patch.object(self.backend, "synthesize_stream", side_effect=_tracking_stream):
+            sock = _make_raw_http_post(
+                self.port,
+                "/v1/tts/synthesize",
+                self.token,
+                {
+                    "text": "long multi-sentence synthesis",
+                    "model": MODEL_ID_KOKORO_V11,
+                    "voice": "lx_kokoro_zf_001",
+                    "stream": True,
+                },
+                cancel_on_close=True,
+            )
+            disconnect_at = time.monotonic()
+            disconnect_detected = False
+            try:
+                self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0), "first TTS chunk did not emit")
+                initial = sock.recv(4096)
+                self.assertIn(b"200 OK", initial)
+                self.assertTrue(
+                    engine.paused_before_second_chunk.wait(timeout=3.0),
+                    "Sherpa producer did not reach second-chunk barrier",
+                )
+                disconnect_at = time.monotonic()
+                sock.close()
+                disconnect_detected = self._wait_for_server_disconnect(cancel_holder, timeout=1.0)
+            finally:
+                sock.close()
+                engine.allow_continue.set()
+
+        self.assertTrue(disconnect_detected, "server did not observe client disconnect before chunk 2")
         self.assertTrue(engine.finished_event.wait(timeout=1.0), "Sherpa TTS producer did not abort")
         abort_tail = time.monotonic() - disconnect_at
         self.assertLess(abort_tail, 0.25, f"expected TTS stream abort tail < 250ms, got {abort_tail:.3f}s")
         with engine.lock:
-            self.assertLessEqual(engine.chunks_generated, 3, f"generated {engine.chunks_generated} of 12 chunks")
+            self.assertLessEqual(engine.chunks_generated, 2, f"generated {engine.chunks_generated} of 12 chunks")
 
         # Next TTS request succeeds cleanly.
         recovery_engine = _SlowFakeSherpaEngine(total_chunks=2, chunk_delay_s=0.0)
@@ -773,26 +806,43 @@ class TestAudioWorkerClientDisconnectAbort(unittest.TestCase):
         self.backend._tts_fallback_reason = ""
         self.backend._active_model = MODEL_ID_KOKORO_V11
 
-        sock = _make_raw_http_post(
-            self.port,
-            "/v1/tts/synthesize",
-            self.token,
-            {
-                "text": "buffered synthesis abort test",
-                "model": MODEL_ID_KOKORO_V11,
-                "voice": "lx_kokoro_zf_001",
-                "stream": False,
-            },
-            cancel_on_close=True,
-        )
-        disconnect_at = time.monotonic()
-        try:
-            self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0))
-            disconnect_at = time.monotonic()
-        finally:
-            sock.close()
-            engine.allow_continue.set()
+        cancel_holder: List[Any] = []
+        orig_wav = self.backend.synthesize_wav
 
+        def _tracking_wav(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("cancel_check") is not None:
+                cancel_holder.append(kwargs["cancel_check"])
+            return orig_wav(*args, **kwargs)
+
+        with mock.patch.object(self.backend, "synthesize_wav", side_effect=_tracking_wav):
+            sock = _make_raw_http_post(
+                self.port,
+                "/v1/tts/synthesize",
+                self.token,
+                {
+                    "text": "buffered synthesis abort test",
+                    "model": MODEL_ID_KOKORO_V11,
+                    "voice": "lx_kokoro_zf_001",
+                    "stream": False,
+                },
+                cancel_on_close=True,
+            )
+            disconnect_at = time.monotonic()
+            disconnect_detected = False
+            try:
+                self.assertTrue(engine.first_chunk_emitted.wait(timeout=3.0))
+                self.assertTrue(
+                    engine.paused_before_second_chunk.wait(timeout=3.0),
+                    "Sherpa buffered producer did not reach second-chunk barrier",
+                )
+                disconnect_at = time.monotonic()
+                sock.close()
+                disconnect_detected = self._wait_for_server_disconnect(cancel_holder, timeout=1.0)
+            finally:
+                sock.close()
+                engine.allow_continue.set()
+
+        self.assertTrue(disconnect_detected, "server did not observe client disconnect before chunk 2")
         self.assertTrue(engine.finished_event.wait(timeout=1.0))
         self.assertLess(time.monotonic() - disconnect_at, 0.25)
         with engine.lock:

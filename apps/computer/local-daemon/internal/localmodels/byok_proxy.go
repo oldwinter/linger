@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -198,7 +199,7 @@ func startByokPathProxyWithAirlock(
 			if r.Context().Err() != nil {
 				return
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
+			if isUpstreamTimeoutError(err) {
 				w.WriteHeader(http.StatusGatewayTimeout)
 				return
 			}
@@ -421,6 +422,20 @@ func (p *byokPathProxy) Close() {
 	if p.transport != nil {
 		p.transport.CloseIdleConnections()
 	}
+}
+
+// isUpstreamTimeoutError reports whether an upstream transport error represents
+// any timeout (context deadline, OS I/O deadline, or net.Error timeout such as
+// *net.OpError wrapping ETIMEDOUT) so proxies consistently return HTTP 504.
+func isUpstreamTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // cancelClosingRoundTripper wraps an upstream RoundTripper so that whenever

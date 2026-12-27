@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -544,6 +546,21 @@ func TestByokPathProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t *testi
 			upstreamEr: context.DeadlineExceeded,
 			wantStatus: http.StatusGatewayTimeout,
 		},
+		{
+			name:       "upstream_net_op_etimedout_returns_504",
+			upstreamEr: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT},
+			wantStatus: http.StatusGatewayTimeout,
+		},
+		{
+			name:       "upstream_os_deadline_exceeded_returns_504",
+			upstreamEr: fmt.Errorf("upstream read timed out: %w", os.ErrDeadlineExceeded),
+			wantStatus: http.StatusGatewayTimeout,
+		},
+		{
+			name:       "upstream_non_timeout_net_error_returns_502",
+			upstreamEr: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
+			wantStatus: http.StatusBadGateway,
+		},
 	}
 
 	for _, tc := range cases {
@@ -605,6 +622,16 @@ func TestExternalGatewayProxyLiveClientUpstreamCancelAndTimeoutReturn502And504(t
 		{
 			name:       "upstream_deadline_exceeded_returns_504_not_empty_200",
 			upstreamEr: context.DeadlineExceeded,
+			wantStatus: http.StatusGatewayTimeout,
+		},
+		{
+			name:       "upstream_net_op_etimedout_returns_504",
+			upstreamEr: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT},
+			wantStatus: http.StatusGatewayTimeout,
+		},
+		{
+			name:       "upstream_os_deadline_exceeded_returns_504",
+			upstreamEr: fmt.Errorf("upstream read timed out: %w", os.ErrDeadlineExceeded),
 			wantStatus: http.StatusGatewayTimeout,
 		},
 	}

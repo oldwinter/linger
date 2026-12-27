@@ -427,7 +427,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			}
 			// Secret-free, port-free fail-fast error so Magpie's real port and
 			// raw upstream transport errors never leak to sandboxed clients.
-			if errors.Is(err, context.DeadlineExceeded) {
+			if isUpstreamTimeoutError(err) {
 				writeExternalGatewayJSONError(
 					w,
 					http.StatusGatewayTimeout,
