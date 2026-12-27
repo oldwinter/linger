@@ -276,9 +276,11 @@ type Library struct {
 	// engine_update without altering model.State.
 	engineUpgradeNotices map[string]*engineUpgradeNotice
 	engineUpgradeSeq     uint64
-	// activeUpgradeLaunches counts started engine-upgrade processes after
-	// leavePreLaunch until superviseEngineUpgrade claims engineUpgrades or
-	// exits; activeUpgradeModels tracks the same occupancy per model ID.
+	// activeUpgradeModels reserves per-model engine-upgrade occupancy under
+	// l.mu before unlocking for pre-launch and holds it until
+	// superviseEngineUpgrade claims engineUpgrades or the child exits (or
+	// launch fails). activeUpgradeLaunches counts started engine-upgrade
+	// processes after leavePreLaunch until engineUpgrades or child exit.
 	activeUpgradeLaunches int
 	activeUpgradeModels   map[string]int
 	// healthURLs caches validated explicit loopback health_url endpoints from
@@ -1242,7 +1244,7 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 		l.mu.Unlock()
 		return false
 	}
-	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
+	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.activeUpgradeModels) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
 		l.mu.Unlock()
 		return false
 	}

@@ -375,6 +375,155 @@ func (l *Library) releasePrefetchPreemptionLocked() {
 	}
 }
 
+type leaseIdleHandoff struct {
+	deferred        []deferredEngineUpgradeLaunch
+	retryTargets    map[string]prefixWarmupFingerprint
+	retryStopGen    uint64
+	retryWGAdded    bool
+	publishSnapshot bool
+}
+
+// releaseLeasesLocked decrements active leases for leased models, releases the
+// matching prefetch-preemption hold, and prepares last-lease-zero handoffs
+// (deferred engine upgrades and idle-deferred prefix warmup retries) for every
+// model transitioning 1 -> 0 while still holding l.mu.
+// Caller holds l.mu.
+func (l *Library) releaseLeasesLocked(leased []string, updateLastUsed bool) (handoff leaseIdleHandoff) {
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if handoff.retryWGAdded {
+			handoff.retryWGAdded = false
+			l.wg.Done()
+		}
+		for _, item := range handoff.deferred {
+			if item.overlayID != 0 {
+				l.clearEngineUpgradeOverlayLocked(item.action.Model, item.overlayID)
+				delete(l.jobs, item.action.Model)
+				if l.jobEnded != nil {
+					l.jobEnded[item.action.Model] = l.commits
+				}
+			}
+			if item.holdsModelSlot {
+				l.releaseUpgradeModelLocked(item.action.Model)
+			}
+			if item.preLaunched {
+				l.leavePreLaunchLocked()
+				l.wg.Done()
+			}
+		}
+		handoff = leaseIdleHandoff{}
+	}()
+
+	// Release every active lease and the prefetch-preemption hold before
+	// invoking l.now() or post-idle follow-ups so a panic cannot leave
+	// remaining models' leases or counters leaked.
+	becameIdle := make([]string, 0, len(leased))
+	for _, id := range leased {
+		current := l.activity[id]
+		if current == nil {
+			continue
+		}
+		if current.activeLeases > 0 {
+			current.activeLeases--
+			if current.activeLeases == 0 {
+				becameIdle = append(becameIdle, id)
+			}
+		}
+	}
+	l.releasePrefetchPreemptionLocked()
+	if len(becameIdle) == 0 {
+		committed = true
+		return handoff
+	}
+	l.broadcastLeaseIdleLocked()
+
+	nowFn := time.Now
+	if l.now != nil {
+		nowFn = l.now
+	}
+	releasedAt := nowFn()
+	for _, id := range becameIdle {
+		if current := l.activity[id]; current != nil {
+			if updateLastUsed || current.lastUsedAt.IsZero() {
+				current.lastUsedAt = releasedAt
+			}
+		}
+		if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+			delete(l.pendingEngineUpgrades, id)
+			if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+				handoff.deferred = append(handoff.deferred, *launch)
+			} else {
+				handoff.publishSnapshot = true
+			}
+		} else if fp, ok := l.takeIdleDeferredPrefixWarmupRetryLocked(id, releasedAt); ok {
+			if handoff.retryTargets == nil {
+				handoff.retryTargets = make(map[string]prefixWarmupFingerprint, len(becameIdle))
+				handoff.retryStopGen = l.stopGen
+			}
+			handoff.retryTargets[id] = fp
+		}
+	}
+	if len(handoff.retryTargets) > 0 {
+		l.wg.Add(1)
+		handoff.retryWGAdded = true
+	}
+	committed = true
+	return handoff
+}
+
+// dispatchIdleHandoff launches post-idle follow-ups prepared by
+// releaseLeasesLocked after l.mu has been released, rolling back any unstarted
+// reservations if snapshot publication panics.
+func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
+	if !handoff.retryWGAdded && !handoff.publishSnapshot && len(handoff.deferred) == 0 {
+		return
+	}
+	retryStarted := false
+	var deferredStarted []bool
+	defer func() {
+		if handoff.retryWGAdded && !retryStarted {
+			l.wg.Done()
+		}
+		for i, item := range handoff.deferred {
+			if i < len(deferredStarted) && deferredStarted[i] {
+				continue
+			}
+			if item.overlayID != 0 {
+				l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
+			}
+			if item.holdsModelSlot {
+				l.releaseUpgradeModel(item.action.Model)
+			}
+			if item.preLaunched {
+				l.leavePreLaunch()
+				l.wg.Done()
+			}
+		}
+	}()
+
+	if len(handoff.retryTargets) > 0 {
+		retryStarted = true
+		go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
+			defer l.wg.Done()
+			l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
+		}(handoff.retryTargets, handoff.retryStopGen)
+	}
+	if handoff.publishSnapshot {
+		l.publishEngineUpgradeSnapshot(true)
+	}
+	deferredStarted = make([]bool, len(handoff.deferred))
+	for i, item := range handoff.deferred {
+		if item.overlayID != 0 {
+			l.publishEngineUpgradeSnapshot(true)
+		}
+		deferredStarted[i] = true
+		l.launchPreparedDeferredEngineUpgrade(item)
+	}
+}
+
 // AcquireUse holds an active use lease for the local library model whose
 // pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
 // uses it. An empty piModel leases every loaded library model once no unload
@@ -419,23 +568,18 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	}
 	var leased []string
 	defer func() {
+		var handoff leaseIdleHandoff
+		defer unlock()
 		if !committed {
 			lock()
-			becameIdle := false
-			for _, id := range leased {
-				if act := l.activity[id]; act != nil && act.activeLeases > 0 {
-					act.activeLeases--
-					if act.activeLeases == 0 {
-						becameIdle = true
-					}
-				}
+			if len(leased) > 0 {
+				handoff = l.releaseLeasesLocked(leased, false)
+			} else {
+				l.releasePrefetchPreemptionLocked()
 			}
-			if becameIdle {
-				l.broadcastLeaseIdleLocked()
-			}
-			l.releasePrefetchPreemptionLocked()
 		}
 		unlock()
+		l.dispatchIdleHandoff(handoff)
 	}()
 
 	var ids []string
@@ -586,99 +730,12 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			var deferred []deferredEngineUpgradeLaunch
-			var retryTargets map[string]prefixWarmupFingerprint
-			var retryStopGen uint64
-			retryWGAdded := false
-			retryStarted := false
-			var deferredStarted []bool
-
-			defer func() {
-				if retryWGAdded && !retryStarted {
-					l.wg.Done()
-				}
-				for i, item := range deferred {
-					if i < len(deferredStarted) && deferredStarted[i] {
-						continue
-					}
-					if item.overlayID != 0 {
-						l.releasePreclaimedEngineUpgrade(item.action.Model, item.overlayID)
-					}
-					if item.preLaunched {
-						l.leavePreLaunch()
-						l.wg.Done()
-					}
-				}
-			}()
-
-			func() {
-				l.mu.Lock()
+			l.mu.Lock()
+			handoff := func() leaseIdleHandoff {
 				defer l.mu.Unlock()
-				// Release every active lease and the prefetch-preemption hold
-				// before invoking l.now() or post-idle follow-ups so a panic
-				// cannot leave remaining models' leases or counters leaked.
-				becameIdle := make([]string, 0, len(leased))
-				for _, id := range leased {
-					current := l.activity[id]
-					if current == nil {
-						continue
-					}
-					if current.activeLeases > 0 {
-						current.activeLeases--
-					}
-					if current.activeLeases == 0 {
-						becameIdle = append(becameIdle, id)
-					}
-				}
-				l.releasePrefetchPreemptionLocked()
-				if len(becameIdle) == 0 {
-					return
-				}
-				l.broadcastLeaseIdleLocked()
-
-				nowFn := time.Now
-				if l.now != nil {
-					nowFn = l.now
-				}
-				releasedAt := nowFn()
-				for _, id := range becameIdle {
-					if current := l.activity[id]; current != nil {
-						current.lastUsedAt = releasedAt
-					}
-					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-						delete(l.pendingEngineUpgrades, id)
-						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-							deferred = append(deferred, *launch)
-						}
-					} else if fp, ok := l.takeIdleDeferredPrefixWarmupRetryLocked(id, releasedAt); ok {
-						if retryTargets == nil {
-							retryTargets = make(map[string]prefixWarmupFingerprint, len(becameIdle))
-							retryStopGen = l.stopGen
-						}
-						retryTargets[id] = fp
-					}
-				}
-				if len(retryTargets) > 0 {
-					l.wg.Add(1)
-					retryWGAdded = true
-				}
+				return l.releaseLeasesLocked(leased, true)
 			}()
-
-			if len(retryTargets) > 0 {
-				retryStarted = true
-				go func(targets map[string]prefixWarmupFingerprint, stopGen uint64) {
-					defer l.wg.Done()
-					l.reconcileIdleDeferredPrefixWarmupRetries(targets, stopGen)
-				}(retryTargets, retryStopGen)
-			}
-			deferredStarted = make([]bool, len(deferred))
-			for i, item := range deferred {
-				if item.overlayID != 0 {
-					l.publishEngineUpgradeSnapshot(true)
-				}
-				deferredStarted[i] = true
-				l.launchPreparedDeferredEngineUpgrade(item)
-			}
+			l.dispatchIdleHandoff(handoff)
 		})
 	}
 	committed = true

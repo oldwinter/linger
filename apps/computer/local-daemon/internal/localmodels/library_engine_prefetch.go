@@ -36,7 +36,7 @@ func (l *Library) hasActiveInferenceLeasesLocked() bool {
 }
 
 func (l *Library) hasActiveJobsLocked() bool {
-	if len(l.jobs) > 0 || l.activePreLaunch > 0 || l.activeUpgradeLaunches > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 {
+	if len(l.jobs) > 0 || l.activePreLaunch > 0 || l.activeUpgradeLaunches > 0 || len(l.activeUpgradeModels) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 {
 		return true
 	}
 	if l.current != nil {

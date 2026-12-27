@@ -2223,7 +2223,6 @@ func TestQueuedPrefixWarmupRetryAbortsWhenStopAllStartsWhileWaitingOnPredecessor
 		releaseW1 := make(chan struct{})
 		var w1Once sync.Once
 		releaseOnce := sync.OnceFunc(func() { close(releaseW1) })
-		t.Cleanup(releaseOnce)
 
 		var calls atomic.Int32
 		lib := New(Options{
@@ -2237,7 +2236,10 @@ func TestQueuedPrefixWarmupRetryAbortsWhenStopAllStartsWhileWaitingOnPredecessor
 				return true, nil
 			},
 		})
+		// Register Close before releaseOnce so LIFO t.Cleanup unblocks W1
+		// before Close waits on in-flight warmup goroutines.
 		t.Cleanup(lib.Close)
+		t.Cleanup(releaseOnce)
 
 		now := time.Now()
 		snap := &wire.LocalModelsSnapshot{
@@ -2494,5 +2496,723 @@ func TestDeferredEngineUpgradeCancelPanicBeforeHandoffRollsBackPreLaunchAndActiv
 			t.Fatalf("ActiveJobCount after prefix warmup cancel panic = %d, want 0", got)
 		}
 		assertPrefetchPreemptZero(t, lib, "after prefix warmup cancel panic")
+	})
+}
+
+func TestEngineUpgradePerModelOccupancyBlocksConcurrentStageOnly(t *testing.T) {
+	t.Run("concurrent_direct_upgrades_never_spawn_two_stage_only", func(t *testing.T) {
+		const (
+			modelID = "qwen-concurrent-direct-stage"
+			piModel = "localmodels-lib/qwen-concurrent-direct-stage"
+			callers = 8
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "polystrata"
+		afterRow["engine_label"] = "PolyStrata 0.2.20-poly.1 · CUDA"
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		stageGate := filepath.Join(fake.state, "gate-concurrent-direct-stage")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{WaitFile: "gate-concurrent-direct-stage", Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		t.Cleanup(func() { _ = os.Remove(stageGate) })
+		lib.Refresh(t.Context())
+
+		type actOutcome struct {
+			refusal  *wire.LocalModelActionRefusal
+			answered bool
+		}
+		start := make(chan struct{})
+		outcomes := make(chan actOutcome, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				refusal, answered := lib.Act(t.Context(), Action{
+					Name:  ActionUpgradeEngine,
+					Model: modelID,
+				}, soon())
+				outcomes <- actOutcome{refusal: refusal, answered: answered}
+			}()
+		}
+		close(start)
+
+		// All losing callers must be refused immediately with JOB_RUNNING while
+		// the single winning --stage-only child is still blocked on stageGate.
+		refused := 0
+		for range callers - 1 {
+			select {
+			case out := <-outcomes:
+				if !out.answered || out.refusal == nil || out.refusal.Code != "JOB_RUNNING" {
+					t.Fatalf("concurrent direct Act outcome before stage_start = (%+v, %v), want JOB_RUNNING refusal", out.refusal, out.answered)
+				}
+				refused++
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for losing direct callers to get JOB_RUNNING (got %d/%d)", refused, callers-1)
+			}
+		}
+
+		waitForStageOnlyCall(t, fake, modelID, 1)
+		waitFor(t, "single direct upgrade entered activeUpgradeLaunches", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 1 && lib.activeUpgradeModels[modelID] == 1
+		})
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("--stage-only call count while gated = %d, want 1; calls=%v", got, fake.calls())
+		}
+		if got := lib.ActiveJobCount(); got != 1 {
+			t.Fatalf("ActiveJobCount while single direct upgrade gated = %d, want 1", got)
+		}
+
+		// Unblock the single winner and verify clean completion.
+		if err := os.Remove(stageGate); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case winner := <-outcomes:
+			if !winner.answered || winner.refusal != nil {
+				t.Fatalf("winning direct Act outcome = (%+v, %v), want accepted", winner.refusal, winner.answered)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for winning direct Act to accept")
+		}
+		wg.Wait()
+
+		waitFor(t, "winning direct upgrade completes", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0 && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("final --stage-only call count = %d, want 1; calls=%v", got, fake.calls())
+		}
+		assertPrefetchPreemptZero(t, lib, "after concurrent direct upgrades settled")
+	})
+
+	t.Run("deferred_handoff_racing_direct_upgrade_never_spawns_two_stage_only", func(t *testing.T) {
+		const (
+			modelID = "qwen-deferred-race-direct"
+			piModel = "localmodels-lib/qwen-deferred-race-direct"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "polystrata"
+		afterRow["engine_label"] = "PolyStrata 0.2.20-poly.1 · CUDA"
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		stageGate := filepath.Join(fake.state, "gate-deferred-race-direct")
+		if err := os.WriteFile(stageGate, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{WaitFile: "gate-deferred-race-direct", Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		t.Cleanup(func() { _ = os.Remove(stageGate) })
+		lib.Refresh(t.Context())
+
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(upgrade_engine, defer_until_idle) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		// Race direct upgrade callers against the exact deferred release handoff
+		// window (before cmd.Start and before stage_start).
+		var (
+			stopRacers atomic.Bool
+			badResult  atomic.Int32
+			racerWG    sync.WaitGroup
+		)
+		start := make(chan struct{})
+		for range 4 {
+			racerWG.Add(1)
+			go func() {
+				defer racerWG.Done()
+				<-start
+				for !stopRacers.Load() {
+					r, ans := lib.Act(t.Context(), Action{
+						Name:  ActionUpgradeEngine,
+						Model: modelID,
+					}, soon())
+					if !ans || r == nil || r.Code != "JOB_RUNNING" {
+						badResult.Add(1)
+					}
+					runtime.Gosched()
+				}
+			}()
+		}
+
+		close(start)
+		releaseLease()
+
+		// Immediately after releaseLease returns (while deferred launch is in
+		// pre-launch), both normal and ForceTerminate direct calls must be
+		// refused with JOB_RUNNING because per-model occupancy is already held.
+		if r, ans := lib.Act(t.Context(), Action{Name: ActionUpgradeEngine, Model: modelID}, soon()); !ans || r == nil || r.Code != "JOB_RUNNING" {
+			stopRacers.Store(true)
+			racerWG.Wait()
+			t.Fatalf("immediate post-release direct Act = (%+v, %v), want JOB_RUNNING", r, ans)
+		}
+		if r, ans := lib.Act(t.Context(), Action{Name: ActionUpgradeEngine, Model: modelID, ForceTerminate: true}, soon()); !ans || r == nil || r.Code != "JOB_RUNNING" {
+			stopRacers.Store(true)
+			racerWG.Wait()
+			t.Fatalf("immediate post-release ForceTerminate direct Act = (%+v, %v), want JOB_RUNNING", r, ans)
+		}
+
+		waitForStageOnlyCall(t, fake, modelID, 1)
+		waitFor(t, "deferred upgrade entered activeUpgradeLaunches", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			return lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 1 && lib.activeUpgradeModels[modelID] == 1
+		})
+
+		stopRacers.Store(true)
+		racerWG.Wait()
+		if got := badResult.Load(); got != 0 {
+			t.Fatalf("racing direct Act slipped past deferred handoff %d times, want 0", got)
+		}
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("--stage-only call count during deferred handoff race = %d, want 1; calls=%v", got, fake.calls())
+		}
+
+		if err := os.Remove(stageGate); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "deferred upgrade finishes after handoff race", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0 && row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+		if got := countStageOnlyCalls(fake, modelID); got != 1 {
+			t.Fatalf("final --stage-only call count = %d, want 1; calls=%v", got, fake.calls())
+		}
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after deferred handoff racing direct upgrade")
+	})
+
+	t.Run("early_launch_failure_releases_per_model_occupancy", func(t *testing.T) {
+		const (
+			modelID = "qwen-early-fail-occupancy"
+			piModel = "localmodels-lib/qwen-early-fail-occupancy"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		lib.Refresh(t.Context())
+
+		// Point jobDirectory at a non-directory file so jobOutput() fails
+		// before cmd.Start() and must roll back per-model occupancy.
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origJobDir := lib.jobDirectory
+		lib.jobDirectory = blockerFile
+
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !answered || refusal == nil || refusal.Code != CodeToolFailed {
+			t.Fatalf("Act with failing jobOutput = (%+v, %v), want %s", refusal, answered, CodeToolFailed)
+		}
+
+		waitFor(t, "early launch failure releases pre-launch and per-model occupancy", func() bool {
+			lib.mu.Lock()
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0
+		})
+		assertPrefetchPreemptZero(t, lib, "after early launch failure")
+
+		// Restore jobDirectory and verify a subsequent upgrade is not stuck in JOB_RUNNING.
+		lib.jobDirectory = origJobDir
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "polystrata"
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		refusal2, answered2 := lib.Act(t.Context(), Action{
+			Name:  ActionUpgradeEngine,
+			Model: modelID,
+		}, soon())
+		if !answered2 || refusal2 != nil {
+			t.Fatalf("subsequent Act after early launch failure = (%+v, %v), want accepted", refusal2, answered2)
+		}
+		waitFor(t, "subsequent upgrade completes after early failure rollback", func() bool {
+			row := modelState(record.last(), modelID)
+			lib.mu.Lock()
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0
+			lib.mu.Unlock()
+			return cleared && lib.ActiveJobCount() == 0 && row != nil && row.EngineUpdate != nil && !row.EngineUpdate.Available
+		})
+	})
+}
+
+func TestMultiModelAcquireUseRollbackTriggersLastLeaseZeroHandoff(t *testing.T) {
+	t.Run("rollback_promotes_valid_peer_deferred_upgrade_and_allows_idle_unload", func(t *testing.T) {
+		const (
+			modelA = "qwen-rollback-handoff-a"
+			piA    = "localmodels-lib/qwen-rollback-handoff-a"
+			modelB = "qwen-rollback-handoff-b"
+			piB    = "localmodels-lib/qwen-rollback-handoff-b"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		rowALoaded := modelWithEngineUpdate(modelA, "loaded", true, "")
+		rowALoaded["pi_model"] = piA
+		rowALoaded["concurrency"] = 1
+
+		rowBLoaded := model(modelB, "loaded")
+		rowBLoaded["pi_model"] = piB
+		rowBLoaded["concurrency"] = 1
+
+		rowBIdle := model(modelB, "idle")
+		rowBIdle["pi_model"] = piB
+		rowBIdle["concurrency"] = 1
+
+		rowAUpgraded := model(modelA, "loaded")
+		rowAUpgraded["pi_model"] = piA
+		rowAUpgraded["engine"] = "polystrata"
+		rowAUpgraded["engine_label"] = "PolyStrata 0.2.20-poly.1 · CUDA"
+		rowAUpgraded["concurrency"] = 1
+		rowAUpgraded["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+
+		rowAIdle := model(modelA, "idle")
+		rowAIdle["pi_model"] = piA
+		rowAIdle["engine"] = "polystrata"
+		rowAIdle["concurrency"] = 1
+		rowAIdle["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+
+		fake.write("status.json", status(rowALoaded, rowBLoaded))
+
+		afterBUnloadStatus, _ := json.Marshal(status(rowALoaded, rowBIdle))
+		afterAUpgradeStatus, _ := json.Marshal(status(rowAUpgraded, rowBIdle))
+		afterAUnloadStatus, _ := json.Marshal(status(rowAIdle, rowBIdle))
+
+		fake.script("unload", fakeScript{
+			Lines:       []fakeLine{{Line: resultLine(modelB)}},
+			StatusAfter: afterBUnloadStatus,
+		})
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelA + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelA + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelA + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterAUpgradeStatus,
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		lib.Refresh(t.Context())
+
+		var hookErr error
+		lib.mu.Lock()
+		lib.idlePreempt[modelA] = []*idleWarmupHandle{
+			{
+				cancel: func() {
+					// During the unlocked cancel window, modelA holds activeLeases == 1
+					// so DeferUntilIdle queues waiting_for_idle, while force-unloading
+					// modelB forces the multi-model AcquireUseChecked to roll back.
+					refusal, answered := lib.Act(t.Context(), Action{
+						Name:           ActionUpgradeEngine,
+						Model:          modelA,
+						DeferUntilIdle: true,
+					}, soon())
+					if !answered || refusal != nil {
+						hookErr = context.DeadlineExceeded
+						return
+					}
+					row := modelState(record.last(), modelA)
+					if row == nil || row.EngineUpdate == nil || row.EngineUpdate.UpgradeState != engineUpgradeStateWaitingForIdle {
+						hookErr = context.Canceled
+						return
+					}
+					unloadRefusal, unloadAnswered := lib.Act(t.Context(), Action{
+						Name:  ActionUnload,
+						Model: modelB,
+						Force: true,
+					}, soon())
+					if !unloadAnswered || unloadRefusal != nil {
+						hookErr = context.DeadlineExceeded
+					}
+				},
+			},
+		}
+		lib.mu.Unlock()
+
+		leasedModel, release, ok := lib.AcquireUseChecked("")
+		if ok || leasedModel != "" {
+			release()
+			t.Fatalf("AcquireUseChecked(\"\") after modelB force-unload = (%q, _, %v), want (\"\", _, false)", leasedModel, ok)
+		}
+		if hookErr != nil {
+			t.Fatalf("unlocked cancel window setup failed: %v", hookErr)
+		}
+
+		// Rollback must trigger modelA's last-lease-zero handoff so its deferred
+		// upgrade executes and completes instead of stranding in waiting_for_idle.
+		waitFor(t, "modelA deferred upgrade completes after multi-model acquire rollback", func() bool {
+			row := modelState(record.last(), modelA)
+			lib.mu.Lock()
+			pendingLen := len(lib.pendingEngineUpgrades)
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0 && len(lib.engineUpgrades) == 0
+			lib.mu.Unlock()
+			return pendingLen == 0 &&
+				cleared &&
+				lib.ActiveJobCount() == 0 &&
+				row != nil &&
+				row.State == "loaded" &&
+				row.EngineUpdate != nil &&
+				!row.EngineUpdate.Available &&
+				row.EngineUpdate.UpgradeState == ""
+		})
+		if got := countStageOnlyCalls(fake, modelA); got != 1 {
+			t.Fatalf("--stage-only calls for modelA = %d, want 1; calls=%v", got, fake.calls())
+		}
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount after rollback = %d, want 0", got)
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount after rollback upgrade = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after multi-model rollback deferred upgrade")
+
+		// Because modelA is no longer stranded in waiting_for_idle, idle unload
+		// must now be allowed and succeed cleanly.
+		if !lib.CanUnloadIdle(modelA) {
+			t.Fatal("CanUnloadIdle(modelA) = false after rollback completed deferred upgrade, want true")
+		}
+		fake.script("unload", fakeScript{
+			Lines:       []fakeLine{{Line: resultLine(modelA)}},
+			StatusAfter: afterAUnloadStatus,
+		})
+		unloadReport := lib.UnloadIdleModels(t.Context(), modelA)
+		if unloadReport.Confirmed != 1 || unloadReport.SkippedBusy != 0 || unloadReport.Failed != 0 {
+			t.Fatalf("UnloadIdleModels(modelA) = %+v, want Confirmed=1 SkippedBusy=0 Failed=0", unloadReport)
+		}
+	})
+
+	t.Run("rollback_clears_unloading_model_deferral_and_promotes_valid_peer", func(t *testing.T) {
+		const (
+			modelA = "qwen-rollback-mixed-a"
+			piA    = "localmodels-lib/qwen-rollback-mixed-a"
+			modelB = "qwen-rollback-mixed-b"
+			piB    = "localmodels-lib/qwen-rollback-mixed-b"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		rowALoaded := modelWithEngineUpdate(modelA, "loaded", true, "")
+		rowALoaded["pi_model"] = piA
+		rowALoaded["concurrency"] = 1
+
+		rowBLoaded := modelWithEngineUpdate(modelB, "loaded", true, "")
+		rowBLoaded["pi_model"] = piB
+		rowBLoaded["concurrency"] = 1
+
+		rowAUpgraded := model(modelA, "loaded")
+		rowAUpgraded["pi_model"] = piA
+		rowAUpgraded["engine"] = "polystrata"
+		rowAUpgraded["concurrency"] = 1
+		rowAUpgraded["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+
+		fake.write("status.json", status(rowALoaded, rowBLoaded))
+		afterAUpgradeStatus, _ := json.Marshal(status(rowAUpgraded, rowBLoaded))
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelA + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelA + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelA + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterAUpgradeStatus,
+		})
+
+		record := &recorder{}
+		lib := newLibrary(t, fake, record, 10*time.Millisecond)
+		lib.Refresh(t.Context())
+
+		var releaseBUnload func()
+		var hookFailed bool
+		lib.mu.Lock()
+		lib.idlePreempt[modelA] = []*idleWarmupHandle{
+			{
+				cancel: func() {
+					if r, ans := lib.Act(t.Context(), Action{Name: ActionUpgradeEngine, Model: modelA, DeferUntilIdle: true}, soon()); !ans || r != nil {
+						hookFailed = true
+						return
+					}
+					if r, ans := lib.Act(t.Context(), Action{Name: ActionUpgradeEngine, Model: modelB, DeferUntilIdle: true}, soon()); !ans || r != nil {
+						hookFailed = true
+						return
+					}
+					lib.mu.Lock()
+					var err error
+					releaseBUnload, err = lib.tryReserveUnloadLocked([]string{modelB}, true)
+					lib.mu.Unlock()
+					if err != nil {
+						hookFailed = true
+					}
+				},
+			},
+		}
+		lib.mu.Unlock()
+
+		leasedModel, release, ok := lib.AcquireUseChecked("")
+		if releaseBUnload != nil {
+			defer releaseBUnload()
+		}
+		if ok || leasedModel != "" {
+			release()
+			t.Fatalf("AcquireUseChecked(\"\") while modelB unloading = (%q, _, %v), want (\"\", _, false)", leasedModel, ok)
+		}
+		if hookFailed {
+			t.Fatal("unlocked cancel hook setup failed")
+		}
+
+		// modelA must upgrade and finish; modelB's waiting_for_idle deferral
+		// must be cleared without launching an upgrade while modelB is unloading.
+		waitFor(t, "modelA finishes upgrade and modelB waiting_for_idle is cleared", func() bool {
+			snap := record.last()
+			rowA := modelState(snap, modelA)
+			rowB := modelState(snap, modelB)
+			lib.mu.Lock()
+			pendingLen := len(lib.pendingEngineUpgrades)
+			cleared := lib.activePreLaunch == 0 && lib.activeUpgradeLaunches == 0 && len(lib.activeUpgradeModels) == 0 && len(lib.engineUpgrades) == 0
+			lib.mu.Unlock()
+			return pendingLen == 0 &&
+				cleared &&
+				rowA != nil && rowA.EngineUpdate != nil && !rowA.EngineUpdate.Available &&
+				rowB != nil && rowB.EngineUpdate != nil && rowB.EngineUpdate.UpgradeState == ""
+		})
+		if got := countStageOnlyCalls(fake, modelA); got != 1 {
+			t.Fatalf("--stage-only calls for modelA = %d, want 1", got)
+		}
+		if got := countStageOnlyCalls(fake, modelB); got != 0 {
+			t.Fatalf("--stage-only calls for unloading modelB = %d, want 0", got)
+		}
+		if releaseBUnload != nil {
+			releaseBUnload()
+			releaseBUnload = nil
+		}
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount = %d, want 0", got)
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after mixed unloading/valid peer rollback")
+	})
+
+	t.Run("rollback_triggers_idle_deferred_warmup_retry_for_valid_peer", func(t *testing.T) {
+		const (
+			modelA = "omlx-rollback-retry-a"
+			piA    = "localmodels-lib/omlx-rollback-retry-a"
+			modelB = "omlx-rollback-retry-b"
+			piB    = "localmodels-lib/omlx-rollback-retry-b"
+		)
+		warmedA := make(chan struct{}, 1)
+		lib := New(Options{
+			WarmupOMLXPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+				if target.ModelID == modelA {
+					select {
+					case warmedA <- struct{}{}:
+					default:
+					}
+				}
+				return true, nil
+			},
+		})
+		t.Cleanup(lib.Close)
+
+		now := time.Now()
+		snap := &wire.LocalModelsSnapshot{
+			Available:   true,
+			ToolVersion: "0.2.10",
+			Models: []wire.LocalModel{
+				{
+					ID:       modelA,
+					PiModel:  piA,
+					State:    "loaded",
+					Engine:   EngineOMLX,
+					Endpoint: &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18501/v1"},
+				},
+				{
+					ID:       modelB,
+					PiModel:  piB,
+					State:    "loaded",
+					Engine:   "llama.cpp",
+					Endpoint: &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18502/v1"},
+				},
+			},
+		}
+		fpA := prefixWarmupFingerprintFor(snap.ToolVersion, PrefixWarmupTarget{
+			ModelID:         modelA,
+			PiModel:         piA,
+			Engine:          EngineOMLX,
+			WarmupMode:      PrefixWarmupModeOMLXPrefill,
+			EndpointBaseURL: "http://127.0.0.1:18501/v1",
+		})
+		doneCh := make(chan struct{})
+		close(doneCh)
+
+		lib.mu.Lock()
+		lib.current = snap
+		lib.prefixWarmupRetries[modelA] = prefixWarmupRetryState{
+			fp:          fpA,
+			attempts:    1,
+			nextRetryAt: now.Add(-time.Second),
+			stopGen:     lib.stopGen,
+		}
+		lib.prefixWarmups[modelA] = &activePrefixWarmup{
+			fp: fpA,
+			cancel: func() {
+				// Simulate modelB transitioning to idle while AcquireUseChecked("")
+				// is unlocked to run preemptCancels after marking modelA's retry
+				// awaitingIdle.
+				lib.mu.Lock()
+				lib.current.Models[1].State = "idle"
+				lib.mu.Unlock()
+			},
+			done: doneCh,
+		}
+		lib.mu.Unlock()
+
+		leasedModel, release, ok := lib.AcquireUseChecked("")
+		if ok || leasedModel != "" {
+			release()
+			t.Fatalf("AcquireUseChecked(\"\") after modelB became idle = (%q, _, %v), want (\"\", _, false)", leasedModel, ok)
+		}
+
+		select {
+		case <-warmedA:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for rollback to trigger modelA idle-deferred prefix warmup retry")
+		}
+		waitFor(t, "modelA warmup retry finishes cleanly", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			_, warmed := lib.prefixWarmed[modelA]
+			return warmed && len(lib.prefixWarmups) == 0 && len(lib.prefixWarmupRetries) == 0
+		})
+		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
+			t.Fatalf("ActiveInferenceLeaseCount = %d, want 0", got)
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount = %d, want 0", got)
+		}
+		assertPrefetchPreemptZero(t, lib, "after rollback triggered idle-deferred warmup retry")
 	})
 }
