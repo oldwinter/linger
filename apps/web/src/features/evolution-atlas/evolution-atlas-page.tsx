@@ -49,7 +49,7 @@ import {
 } from "./evolution-atlas.messages";
 import {
   EvolutionGenesisStrip,
-  buildSpineTicks,
+  buildSpineTicksWithPublishedFilms,
   type MilestoneTick,
 } from "./evolution-genesis-strip";
 import {
@@ -761,7 +761,7 @@ export function EvolutionAtlasPage() {
   const handleLocateVersionFromTheater = useCallback(
     (version: string) => {
       setActiveTheaterVersion(null);
-      const ticks = buildSpineTicks(currentVersionTag);
+      const ticks = buildSpineTicksWithPublishedFilms(currentVersionTag);
       const matchedTick =
         ticks.find((tick) => matchesSpineTickVersion(version, tick)) ?? null;
       if (matchedTick) {
