@@ -45,6 +45,7 @@ func (d *dynamicTelemetry) ReadTelemetry() edgemodel.DeviceTelemetry {
 type lifecycleTestBridge struct {
 	kind       edgemodel.BackendKind
 	details    []edgemodel.BridgeModelInfo
+	probeFn    func(ctx context.Context) (edgemodel.ProbeResult, error)
 	loadFn     func(ctx context.Context, id edgemodel.ModelID) error
 	unloadFn   func(ctx context.Context, id edgemodel.ModelID) error
 	generateFn func(ctx context.Context, req edgemodel.TextRequest) (edgemodel.TextResponse, error)
@@ -78,7 +79,10 @@ func newLifecycleTestBridge(capMB int64, details []edgemodel.BridgeModelInfo) *l
 
 func (b *lifecycleTestBridge) Name() edgemodel.BackendKind { return b.kind }
 
-func (b *lifecycleTestBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+func (b *lifecycleTestBridge) Probe(ctx context.Context) (edgemodel.ProbeResult, error) {
+	if b.probeFn != nil {
+		return b.probeFn(ctx)
+	}
 	ids := make([]string, 0, len(b.details))
 	for _, d := range b.details {
 		ids = append(ids, d.ID)
@@ -1377,12 +1381,12 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 		}
 	})
 
-	t.Run("DiscoverBridgeReplacementClearsOldReservationsWithoutCorruptingNewLeases", func(t *testing.T) {
+	t.Run("DiscoverBridgeReplacementRetainsDetachedLeaseWithoutCorruptingNewLeases", func(t *testing.T) {
 		t.Parallel()
 		oldEntered := make(chan struct{})
 		releaseOld := make(chan struct{})
 
-		oldBridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+		oldBridge := newLifecycleTestBridge(1500, []edgemodel.BridgeModelInfo{
 			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
 		})
 		oldBridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
@@ -1431,10 +1435,12 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 		}))
 		defer newSrv.Close()
 
+		// 1500 MB cap allows both detached gen1 (600 MB) and gen2 (600 MB) leases simultaneously (1200 MB <= 1500 MB)
+		// while proving they are NOT deduplicated across generations and release independently.
 		em := edgemodel.New(config.EdgeAIPreferences{
 			Enabled:           true,
 			Backend:           "auto",
-			MaxMemoryMB:       int(capMB),
+			MaxMemoryMB:       1500,
 			MinBatteryPercent: 20,
 			ThermalGuard:      "balanced",
 		})
@@ -1452,7 +1458,8 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 		}()
 		<-oldEntered
 
-		// DiscoverBridge replaces oldBridge with a newly constructed LocalBridgeEngine.
+		// DiscoverBridge replaces oldBridge with a newly constructed LocalBridgeEngine;
+		// the still-running gen1 load MUST remain charged in ReservedMemoryBytes().
 		st, err := em.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
 			Name:    "new-litert",
 			Backend: edgemodel.BackendLiteRT,
@@ -1461,11 +1468,11 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 		if err != nil || !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendLiteRT {
 			t.Fatalf("DiscoverBridge failed: st=%+v err=%v", st, err)
 		}
-		if got := em.ReservedMemoryBytes(); got != 0 {
-			t.Fatalf("expected 0 reserved bytes on newly discovered bridge, got %d", got)
+		if got := em.ReservedMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected detached gen1 lease retained (600 MB) on discovered bridge, got %d", got)
 		}
 
-		// Start a new inference lease on the discovered bridge BEFORE releasing the old bridge's load.
+		// Start a new inference lease for the SAME ModelID on gen2 BEFORE releasing gen1.
 		newNoteCh := make(chan edgemodel.StructuredPocketNote, 1)
 		go func() {
 			note, _ := em.StructurePocketNote(context.Background(), "um run on discovered bridge")
@@ -1473,13 +1480,21 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 		}()
 		<-newGenEntered
 
-		// Completing the old bridge load must NOT cancel or decrement the new bridge's active lease.
+		// Both generations' 600 MB leases must be summed (1200 MB), NOT deduplicated.
+		if got := em.ReservedMemoryBytes(); got != 1200*mb {
+			t.Fatalf("expected 1200 MB reserved across gen1+gen2 leases, got %d", got)
+		}
+
+		// Completing the old gen1 load must release only gen1's lease and NOT corrupt gen2's lease.
 		close(releaseOld)
 		if err := <-oldErrCh; !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected old bridge load superseded with context.Canceled, got %v", err)
 		}
 		if got := em.ReservedMemoryBytes(); got != 600*mb {
 			t.Fatalf("old bridge cleanup corrupted new bridge lease: ReservedMemoryBytes() = %d, want %d", got, 600*mb)
+		}
+		if got := em.ResidentMemoryBytes(); got != 0 {
+			t.Fatalf("old bridge cleanup polluted new bridge residency: ResidentMemoryBytes() = %d, want 0", got)
 		}
 
 		close(releaseNewGen)
@@ -1491,6 +1506,479 @@ func TestSetBridgeEngineSamePointerAndDiscoverBridgeNeverLeakReservations(t *tes
 			t.Fatalf("expected 0 reserved bytes after new bridge inference completes, got %d", got)
 		}
 	})
+}
+
+func TestDetachedInFlightLeasesEnforceMemoryCapAcrossLifecycleReplacements(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(600)
+
+	newBlockedSetup := func(t *testing.T) (*edgemodel.EdgeModel, *lifecycleTestBridge, chan error, chan struct{}) {
+		t.Helper()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		oldBridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		oldBridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       int(capMB),
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(oldBridge)
+		_ = em.ProbeBridge(context.Background())
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-entered
+		return em, oldBridge, errCh, release
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, em *edgemodel.EdgeModel)
+	}{
+		{
+			name: "Close",
+			mutate: func(t *testing.T, em *edgemodel.EdgeModel) {
+				t.Helper()
+				if err := em.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			},
+		},
+		{
+			name: "SetBridgeEngineNil",
+			mutate: func(_ *testing.T, em *edgemodel.EdgeModel) {
+				em.SetBridgeEngine(nil)
+			},
+		},
+		{
+			name: "SetBridgeEngineDifferent",
+			mutate: func(t *testing.T, em *edgemodel.EdgeModel) {
+				t.Helper()
+				newBridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 300, Status: edgemodel.ModelStateReady},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 300, Status: edgemodel.ModelStateReady},
+				})
+				em.SetBridgeEngine(newBridge)
+				st := em.ProbeBridge(context.Background())
+				if !st.BridgeReachable {
+					t.Fatalf("expected replacement bridge reachable, got %+v", st)
+				}
+			},
+		},
+		{
+			name: "DiscoverBridgeReplacement",
+			mutate: func(t *testing.T, em *edgemodel.EdgeModel) {
+				t.Helper()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/health":
+						_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "backend": "litert", "thermal_state": "nominal", "battery_safe": true})
+					case "/v1/models":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"backend": "litert",
+							"data": []map[string]any{
+								{"id": string(edgemodel.ModelTinyText05B), "memory_mb": 300, "status": "ready"},
+								{"id": string(edgemodel.ModelEdgeChat15B), "memory_mb": 300, "status": "ready"},
+							},
+						})
+					}
+				}))
+				t.Cleanup(srv.Close)
+				st, err := em.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
+					Name:    "replacement-litert",
+					Backend: edgemodel.BackendLiteRT,
+					URL:     srv.URL,
+				})
+				if err != nil || !st.BridgeReachable {
+					t.Fatalf("DiscoverBridge replacement failed: st=%+v err=%v", st, err)
+				}
+			},
+		},
+		{
+			name: "ConfigureSwitchToBuiltin",
+			mutate: func(_ *testing.T, em *edgemodel.EdgeModel) {
+				em.Configure(config.EdgeAIPreferences{
+					Enabled:           true,
+					Backend:           "builtin",
+					BridgeURL:         "",
+					MaxMemoryMB:       int(capMB),
+					MinBatteryPercent: 20,
+					ThermalGuard:      "balanced",
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			em, _, oldErrCh, releaseOld := newBlockedSetup(t)
+			tc.mutate(t, em)
+
+			// Detached 600 MB lease must remain charged under the 600 MB cap.
+			if got := em.ReservedMemoryBytes(); got < 600*mb {
+				t.Fatalf("expected ReservedMemoryBytes() >= 600 MB while detached loader is blocked, got %d", got)
+			}
+
+			// Loading either another catalog model or the same model ID (builtin or new bridge)
+			// must be rejected while the detached 600 MB lease is still executing.
+			if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+				t.Fatalf("expected LoadModel(1.5B) rejected with ErrMemoryBudgetExceeded under detached 600 MB lease, got %v", err)
+			}
+			if err := em.LoadModel(edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+				t.Fatalf("expected LoadModel(0.5B) rejected with ErrMemoryBudgetExceeded under detached 600 MB lease, got %v", err)
+			}
+
+			// Unblock detached loader: it must abort cleanly, release its exact leaseID,
+			// and NOT pollute the new generation's resident accounting.
+			close(releaseOld)
+			if err := <-oldErrCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected detached load to fail with context.Canceled, got %v", err)
+			}
+			if got := em.ReservedMemoryBytes(); got != 0 {
+				t.Fatalf("expected ReservedMemoryBytes() == 0 after detached load exited, got %d", got)
+			}
+			if got := em.ResidentMemoryBytes(); got != 0 {
+				t.Fatalf("detached load polluted new generation ResidentMemoryBytes() = %d, want 0", got)
+			}
+			if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State == edgemodel.ModelStateLoaded {
+				t.Fatalf("detached load polluted catalog model state: %+v", p)
+			}
+
+			// Budget is now restored, so loading ModelEdgeChat15B succeeds cleanly.
+			if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+				t.Fatalf("expected LoadModel(1.5B) to succeed after detached lease released, got %v", err)
+			}
+		})
+	}
+}
+
+func TestFailedProbeOrDiscoverStillCountsActiveInFlightLeases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("FailingProbeBridgeKeepsInFlightLeaseEnforced", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			capMB    int64
+			modelMB  int
+			reprobe  bool
+			secondMB int
+		}{
+			{name: "TightCap600MBBuiltinBlocked", capMB: 600, modelMB: 600, reprobe: false, secondMB: 600},
+			{name: "TightCap1000MBBuiltinBlocked", capMB: 1000, modelMB: 992, reprobe: false, secondMB: 600},
+			{name: "Cap1000MBFailThenRecoverBridgeBlocked", capMB: 1000, modelMB: 600, reprobe: true, secondMB: 600},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var probeFail atomic.Bool
+
+				details := []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: tc.modelMB, Status: edgemodel.ModelStateReady},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: tc.secondMB, Status: edgemodel.ModelStateReady},
+				}
+				bridge := newLifecycleTestBridge(tc.capMB, details)
+				bridge.probeFn = func(_ context.Context) (edgemodel.ProbeResult, error) {
+					if probeFail.Load() {
+						return edgemodel.ProbeResult{Reachable: false, Backend: edgemodel.BackendLlamaCpp}, errors.New("probe failed")
+					}
+					return edgemodel.ProbeResult{
+						Reachable:    true,
+						Backend:      edgemodel.BackendLlamaCpp,
+						Models:       []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+						ModelDetails: details,
+					}, nil
+				}
+				bridge.loadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+					if id == edgemodel.ModelTinyText05B {
+						close(entered)
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				}
+
+				em := edgemodel.New(config.EdgeAIPreferences{
+					Enabled:           true,
+					Backend:           "auto",
+					MaxMemoryMB:       int(tc.capMB),
+					MinBatteryPercent: 20,
+					ThermalGuard:      "balanced",
+				})
+				em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+					BatteryPercent:    95,
+					AvailableMemoryMB: 4096,
+					Thermal:           edgemodel.ThermalNominal,
+				}})
+				em.SetBridgeEngine(bridge)
+				_ = em.ProbeBridge(context.Background())
+
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+				}()
+				<-entered
+
+				// Failing ProbeBridge flips bridgeReachable=false while the load is still executing.
+				probeFail.Store(true)
+				st := em.ProbeBridge(context.Background())
+				if st.BridgeReachable {
+					t.Fatalf("expected bridgeReachable=false after failing ProbeBridge, got %+v", st)
+				}
+				if got := em.ReservedMemoryBytes(); got != int64(tc.modelMB)*mb {
+					t.Fatalf("expected ReservedMemoryBytes() == %d MB while unreachable, got %d", tc.modelMB, got)
+				}
+
+				if tc.reprobe {
+					// Even if the bridge subsequently recovers while the first load is still blocked,
+					// the retained lease must still block a second 600 MB model under the 1000 MB cap.
+					probeFail.Store(false)
+					st = em.ProbeBridge(context.Background())
+					if !st.BridgeReachable {
+						t.Fatalf("expected bridgeReachable=true after recovery probe, got %+v", st)
+					}
+				}
+
+				if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+					t.Fatalf("expected LoadModel(1.5B) rejected with ErrMemoryBudgetExceeded while first load is blocked, got %v", err)
+				}
+
+				close(release)
+				loadErr := <-errCh
+				if !tc.reprobe && !errors.Is(loadErr, context.Canceled) {
+					t.Fatalf("expected blocked load on unreachable bridge to fail with context.Canceled, got %v", loadErr)
+				}
+				if tc.reprobe {
+					if loadErr != nil {
+						t.Fatalf("expected recovered bridge load to complete cleanly, got %v", loadErr)
+					}
+					if err := em.UnloadModel(edgemodel.ModelTinyText05B); err != nil {
+						t.Fatalf("UnloadModel(0.5B): %v", err)
+					}
+				}
+				if got := em.ReservedMemoryBytes(); got != 0 {
+					t.Fatalf("expected ReservedMemoryBytes() == 0 after blocked load exited, got %d", got)
+				}
+				if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+					t.Fatalf("expected LoadModel(1.5B) to succeed after lease released, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("FailingDiscoverBridgeKeepsInFlightLeaseEnforced", func(t *testing.T) {
+		t.Parallel()
+		deadSrv := httptest.NewServer(http.NotFoundHandler())
+		deadURL := deadSrv.URL
+		deadSrv.Close()
+
+		for _, tc := range []struct {
+			name    string
+			capMB   int64
+			modelMB int
+		}{
+			{name: "Cap600MB", capMB: 600, modelMB: 600},
+			{name: "Cap1000MB", capMB: 1000, modelMB: 992},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				entered := make(chan struct{})
+				release := make(chan struct{})
+
+				bridge := newLifecycleTestBridge(tc.capMB, []edgemodel.BridgeModelInfo{
+					{ID: string(edgemodel.ModelTinyText05B), MemoryMB: tc.modelMB, Status: edgemodel.ModelStateReady},
+					{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+				})
+				bridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+					close(entered)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+
+				em := edgemodel.New(config.EdgeAIPreferences{
+					Enabled:           true,
+					Backend:           "auto",
+					MaxMemoryMB:       int(tc.capMB),
+					MinBatteryPercent: 20,
+					ThermalGuard:      "balanced",
+				})
+				em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+					BatteryPercent:    95,
+					AvailableMemoryMB: 4096,
+					Thermal:           edgemodel.ThermalNominal,
+				}})
+				em.SetBridgeEngine(bridge)
+				_ = em.ProbeBridge(context.Background())
+
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+				}()
+				<-entered
+
+				st, err := em.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
+					Name:    "dead",
+					Backend: edgemodel.BackendLlamaCpp,
+					URL:     deadURL,
+				})
+				if err == nil || st.BridgeReachable {
+					t.Fatalf("expected failing DiscoverBridge, got st=%+v err=%v", st, err)
+				}
+				if got := em.ReservedMemoryBytes(); got != int64(tc.modelMB)*mb {
+					t.Fatalf("expected ReservedMemoryBytes() == %d MB after failing DiscoverBridge, got %d", tc.modelMB, got)
+				}
+				if err := em.LoadModel(edgemodel.ModelEdgeChat15B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+					t.Fatalf("expected builtin LoadModel(1.5B) rejected with ErrMemoryBudgetExceeded, got %v", err)
+				}
+
+				close(release)
+				if err := <-errCh; !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected blocked load after failing DiscoverBridge to return context.Canceled, got %v", err)
+				}
+				if got := em.ReservedMemoryBytes(); got != 0 {
+					t.Fatalf("expected ReservedMemoryBytes() == 0 after exit, got %d", got)
+				}
+				if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+					t.Fatalf("expected LoadModel(1.5B) to succeed after lease release, got %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestCrossGenerationSameModelIDNotDeduplicated(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(1000)
+
+	gen1Entered := make(chan struct{})
+	releaseGen1 := make(chan struct{})
+	gen1Bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	gen1Bridge.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+		close(gen1Entered)
+		select {
+		case <-releaseGen1:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	var gen2GenerateCalls atomic.Int64
+	gen2Bridge := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	gen2Bridge.kind = edgemodel.BackendAppleFM
+	gen2Bridge.generateFn = func(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+		gen2GenerateCalls.Add(1)
+		return edgemodel.TextResponse{
+			Text:    `{"title":"Gen2","cleaned_text":"Active.","tags":["edge"],"todos":[]}`,
+			Backend: edgemodel.BackendAppleFM,
+		}, nil
+	}
+
+	em := edgemodel.New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       int(capMB),
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+		BatteryPercent:    95,
+		AvailableMemoryMB: 4096,
+		Thermal:           edgemodel.ThermalNominal,
+	}})
+	em.SetBridgeEngine(gen1Bridge)
+	_ = em.ProbeBridge(context.Background())
+
+	// Start blocked 600 MB load of ModelTinyText05B on gen1.
+	gen1ErrCh := make(chan error, 1)
+	go func() {
+		gen1ErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+	}()
+	<-gen1Entered
+
+	// Replace with gen2 advertising the SAME ModelTinyText05B (600 MB) under a 1000 MB cap.
+	em.SetBridgeEngine(gen2Bridge)
+	st := em.ProbeBridge(context.Background())
+	if !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendAppleFM {
+		t.Fatalf("expected gen2 reachable on apple_fm, got %+v", st)
+	}
+	if got := em.ReservedMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected gen1 detached lease (600 MB) still reserved, got %d", got)
+	}
+
+	// Same ModelID across gen1 (600 MB) + gen2 (600 MB) = 1200 MB > 1000 MB cap:
+	// must NOT be deduplicated across generations!
+	if dec := em.EvaluateBudget(edgemodel.ModelTinyText05B); dec.Allowed || dec.ReasonCode != "memory_budget_exceeded" {
+		t.Fatalf("expected EvaluateBudget(0.5B) rejected across generations (600+600 > 1000), got %+v", dec)
+	}
+	if err := em.LoadModel(edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+		t.Fatalf("expected gen2 LoadModel(0.5B) rejected while gen1 lease for 0.5B is active, got %v", err)
+	}
+	note, err := em.StructurePocketNote(context.Background(), "um check cross-gen budget")
+	if err != nil {
+		t.Fatalf("StructurePocketNote fallback: %v", err)
+	}
+	if note.Backend != edgemodel.BackendBuiltin || gen2GenerateCalls.Load() != 0 {
+		t.Fatalf("expected gen2 bridge inference blocked while gen1 lease active, backend=%s calls=%d", note.Backend, gen2GenerateCalls.Load())
+	}
+
+	// Once gen1 exits and releases its lease, gen2's 600 MB load and inference succeed cleanly.
+	close(releaseGen1)
+	if err := <-gen1ErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected gen1 load superseded with context.Canceled, got %v", err)
+	}
+	if got := em.ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes() == 0 after gen1 exited, got %d", got)
+	}
+	if got := em.ResidentMemoryBytes(); got != 0 {
+		t.Fatalf("expected gen2 ResidentMemoryBytes() == 0 before gen2 load, got %d", got)
+	}
+	if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+		t.Fatalf("expected gen2 LoadModel(0.5B) to succeed after gen1 exited, got %v", err)
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected gen2 ResidentMemoryBytes() == 600 MB, got %d", got)
+	}
+	note, err = em.StructurePocketNote(context.Background(), "run on gen2")
+	if err != nil || note.Backend != edgemodel.BackendAppleFM || gen2GenerateCalls.Load() != 1 {
+		t.Fatalf("expected gen2 apple_fm inference after gen1 release, note=%+v calls=%d err=%v", note, gen2GenerateCalls.Load(), err)
+	}
 }
 
 func TestBearerTokenValidationRejectsWhitespaceAndNonPrintableASCII(t *testing.T) {
