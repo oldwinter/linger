@@ -8,6 +8,25 @@ components:
         - PersonalPulseSynthesisModeDeterministic
       description: Whether recommendations were refined by an available model or generated purely deterministically.
 
+    PersonalPulseGenerationSource:
+      type: string
+      enum: [llm, fallback]
+      x-enum-varnames:
+        - PersonalPulseGenerationSourceLLM
+        - PersonalPulseGenerationSourceFallback
+      description: Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+
+    PersonalIdeaSuggestionCategory:
+      type: string
+      enum: [errand, connection, unblock, wiki_gap, manual]
+      x-enum-varnames:
+        - PersonalIdeaSuggestionCategoryErrand
+        - PersonalIdeaSuggestionCategoryConnection
+        - PersonalIdeaSuggestionCategoryUnblock
+        - PersonalIdeaSuggestionCategoryWikiGap
+        - PersonalIdeaSuggestionCategoryManual
+      description: Actionable human-first category of a suggested or captured Idea.
+
     PersonalIdeaOriginKind:
       type: string
       enum:
@@ -130,6 +149,16 @@ components:
           type: string
           maxLength: 32
           description: Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en).
+        suggestion_category:
+          $ref: "#/components/schemas/PersonalIdeaSuggestionCategory"
+        run_prompt:
+          type: string
+          maxLength: 1200
+          description: Ready-to-run natural language prompt for handing this Idea directly to Another Me.
+        topic_signature:
+          type: string
+          maxLength: 160
+          description: Semantic topic signature used for cross-source deduplication and negative-feedback cooldown.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
@@ -199,6 +228,11 @@ components:
           maxItems: 12
           items:
             $ref: "#/components/schemas/PersonalIdeaEvidenceItem"
+        suggestion_category:
+          $ref: "#/components/schemas/PersonalIdeaSuggestionCategory"
+        run_prompt:
+          type: string
+          maxLength: 1200
 
     UpdatePersonalIdeaRequest:
       type: object
@@ -229,6 +263,11 @@ components:
         last_run_room_id:
           type: string
           maxLength: 128
+        suggestion_category:
+          $ref: "#/components/schemas/PersonalIdeaSuggestionCategory"
+        run_prompt:
+          type: string
+          maxLength: 1200
 
     DistillPersonalIdeasRequest:
       type: object
@@ -511,6 +550,10 @@ components:
           type: string
           maxLength: 280
           description: Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence.
+        next_step_nudge:
+          type: string
+          maxLength: 280
+          description: Optional coach-style LLM next-step nudge synthesized for this active Goal.
         last_checkin_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         created_at:
@@ -866,6 +909,31 @@ components:
           type: string
           maxLength: 320
 
+    PersonalMomentRecommendedAction:
+      type: object
+      additionalProperties: false
+      required: [label, action_kind]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        action_kind:
+          type: string
+          enum: [chat, open, delegate, verify, review]
+          x-enum-varnames:
+            - PersonalMomentActionChat
+            - PersonalMomentActionOpen
+            - PersonalMomentActionDelegate
+            - PersonalMomentActionVerify
+            - PersonalMomentActionReview
+        route_path:
+          type: string
+          maxLength: 240
+        run_prompt:
+          type: string
+          maxLength: 1200
+
     PersonalMomentItem:
       type: object
       additionalProperties: false
@@ -923,6 +991,16 @@ components:
           type: integer
         goal_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        evidence_refs:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/PersonalIdeaEvidenceItem"
+        recommended_action:
+          $ref: "#/components/schemas/PersonalMomentRecommendedAction"
+        topic_signature:
+          type: string
+          maxLength: 160
 
     PersonalMomentsFocusPriority:
       type: object
@@ -1076,6 +1154,23 @@ components:
             type: string
             maxLength: 280
           description: Actionable localized editorial takeaways, blockers, and next-step cues.
+        generation_source:
+          $ref: "#/components/schemas/PersonalPulseGenerationSource"
+        generating:
+          type: boolean
+          description: True while an asynchronous synthesis job is currently refreshing this edition in the background.
+        model_name:
+          type: string
+          maxLength: 160
+        curated_count:
+          type: integer
+          minimum: 0
+          description: Number of top curated cards placed in the primary Moments stream (capped at 5).
+        overflow_moments:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalMomentItem"
+          description: Additional lower-priority Moments placed outside the curated top-5 primary stream.
 
     PersonalMomentFeedbackRequest:
       type: object
@@ -1113,6 +1208,18 @@ components:
         locale:
           type: string
           maxLength: 32
+        topic_signature:
+          type: string
+          maxLength: 160
+          description: Optional semantic topic signature for 30-day negative-feedback suppression.
+        entity_anchors:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+          description: Optional entity anchors associated with the suppressed topic.
 
     PersonalMomentFeedbackResponse:
       type: object
@@ -1149,3 +1256,102 @@ components:
       properties:
         last_seen_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    PersonalPulseCuration:
+      type: object
+      additionalProperties: false
+      required:
+        - focus_prompt
+        - muted_topics
+        - auto_nightly_enabled
+        - local_morning_hour
+        - timezone
+      properties:
+        focus_prompt:
+          type: string
+          maxLength: 400
+          description: Owner's explicit natural-language curation directive for upcoming Pulse editions.
+        muted_topics:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        auto_nightly_enabled:
+          type: boolean
+        local_morning_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    UpdatePersonalPulseCurationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        focus_prompt:
+          type: string
+          maxLength: 400
+        muted_topics:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        auto_nightly_enabled:
+          type: boolean
+        local_morning_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    PersonalPulseDreamCurationStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - active_proactive_rules
+        - shadow_proactive_rules
+        - clues_count
+        - dreaming_rules
+        - auto_nightly_enabled
+        - local_morning_hour
+        - timezone
+      properties:
+        active_proactive_rules:
+          type: integer
+          minimum: 0
+        shadow_proactive_rules:
+          type: integer
+          minimum: 0
+        clues_count:
+          type: integer
+          minimum: 0
+        dreaming_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/PersonalMomentsDreamingRule"
+        auto_nightly_enabled:
+          type: boolean
+        local_morning_hour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 64
+        last_synthesized_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        generating:
+          type: boolean

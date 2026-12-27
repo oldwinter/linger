@@ -12233,6 +12233,33 @@ func (e PersonalIdeaStatus) Valid() bool {
 	}
 }
 
+// Defines values for PersonalIdeaSuggestionCategory.
+const (
+	PersonalIdeaSuggestionCategoryConnection PersonalIdeaSuggestionCategory = "connection"
+	PersonalIdeaSuggestionCategoryErrand     PersonalIdeaSuggestionCategory = "errand"
+	PersonalIdeaSuggestionCategoryManual     PersonalIdeaSuggestionCategory = "manual"
+	PersonalIdeaSuggestionCategoryUnblock    PersonalIdeaSuggestionCategory = "unblock"
+	PersonalIdeaSuggestionCategoryWikiGap    PersonalIdeaSuggestionCategory = "wiki_gap"
+)
+
+// Valid indicates whether the value is a known member of the PersonalIdeaSuggestionCategory enum.
+func (e PersonalIdeaSuggestionCategory) Valid() bool {
+	switch e {
+	case PersonalIdeaSuggestionCategoryConnection:
+		return true
+	case PersonalIdeaSuggestionCategoryErrand:
+		return true
+	case PersonalIdeaSuggestionCategoryManual:
+		return true
+	case PersonalIdeaSuggestionCategoryUnblock:
+		return true
+	case PersonalIdeaSuggestionCategoryWikiGap:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalMomentCategory.
 const (
 	PersonalMomentCategoryAgentWork   PersonalMomentCategory = "agent_work"
@@ -12323,6 +12350,33 @@ func (e PersonalMomentKind) Valid() bool {
 	case PersonalMomentKindWorkFailed:
 		return true
 	case PersonalMomentKindWorkRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalMomentRecommendedActionActionKind.
+const (
+	PersonalMomentActionChat     PersonalMomentRecommendedActionActionKind = "chat"
+	PersonalMomentActionDelegate PersonalMomentRecommendedActionActionKind = "delegate"
+	PersonalMomentActionOpen     PersonalMomentRecommendedActionActionKind = "open"
+	PersonalMomentActionReview   PersonalMomentRecommendedActionActionKind = "review"
+	PersonalMomentActionVerify   PersonalMomentRecommendedActionActionKind = "verify"
+)
+
+// Valid indicates whether the value is a known member of the PersonalMomentRecommendedActionActionKind enum.
+func (e PersonalMomentRecommendedActionActionKind) Valid() bool {
+	switch e {
+	case PersonalMomentActionChat:
+		return true
+	case PersonalMomentActionDelegate:
+		return true
+	case PersonalMomentActionOpen:
+		return true
+	case PersonalMomentActionReview:
+		return true
+	case PersonalMomentActionVerify:
 		return true
 	default:
 		return false
@@ -12491,6 +12545,24 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	case Education:
 		return true
 	case Employment:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalPulseGenerationSource.
+const (
+	PersonalPulseGenerationSourceFallback PersonalPulseGenerationSource = "fallback"
+	PersonalPulseGenerationSourceLLM      PersonalPulseGenerationSource = "llm"
+)
+
+// Valid indicates whether the value is a known member of the PersonalPulseGenerationSource enum.
+func (e PersonalPulseGenerationSource) Valid() bool {
+	switch e {
+	case PersonalPulseGenerationSourceFallback:
+		return true
+	case PersonalPulseGenerationSourceLLM:
 		return true
 	default:
 		return false
@@ -22444,11 +22516,15 @@ type CreatePersonalIdeaRequest struct {
 
 	// OriginKind Local context source that sparked an Idea.
 	OriginKind         *PersonalIdeaOriginKind `json:"origin_kind,omitempty"`
+	RunPrompt          *string                 `json:"run_prompt,omitempty"`
 	SuggestedFirstStep *string                 `json:"suggested_first_step,omitempty"`
-	Summary            *string                 `json:"summary,omitempty"`
-	Tags               *[]string               `json:"tags,omitempty"`
-	Title              string                  `json:"title"`
-	WhyNow             *string                 `json:"why_now,omitempty"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            *string                         `json:"summary,omitempty"`
+	Tags               *[]string                       `json:"tags,omitempty"`
+	Title              string                          `json:"title"`
+	WhyNow             *string                         `json:"why_now,omitempty"`
 }
 
 // CreatePinnedWidgetRequest defines model for CreatePinnedWidgetRequest.
@@ -33298,7 +33374,10 @@ type PersonalGoal struct {
 	LastCheckinAt     *Timestamp                    `json:"last_checkin_at,omitempty"`
 	LinkedWorkItemIds []Id                          `json:"linked_work_item_ids"`
 	LinkedWorkItems   *[]PersonalGoalLinkedWorkItem `json:"linked_work_items,omitempty"`
-	Outcome           string                        `json:"outcome"`
+
+	// NextStepNudge Optional coach-style LLM next-step nudge synthesized for this active Goal.
+	NextStepNudge *string `json:"next_step_nudge,omitempty"`
+	Outcome       string  `json:"outcome"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OwnerActorId          Id                      `json:"owner_actor_id"`
@@ -33462,18 +33541,27 @@ type PersonalIdea struct {
 	OwnerActorId Id `json:"owner_actor_id"`
 
 	// PromotedGoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	PromotedGoalId *Id     `json:"promoted_goal_id,omitempty"`
-	SourceKey      *string `json:"source_key,omitempty"`
+	PromotedGoalId *Id `json:"promoted_goal_id,omitempty"`
+
+	// RunPrompt Ready-to-run natural language prompt for handing this Idea directly to Another Me.
+	RunPrompt *string `json:"run_prompt,omitempty"`
+	SourceKey *string `json:"source_key,omitempty"`
 
 	// Status Lifecycle state of an Idea card.
 	Status             PersonalIdeaStatus `json:"status"`
 	SuggestedFirstStep string             `json:"suggested_first_step"`
-	Summary            string             `json:"summary"`
-	Tags               []string           `json:"tags"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            string                          `json:"summary"`
+	Tags               []string                        `json:"tags"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id     `json:"tenant_id"`
 	Title    string `json:"title"`
+
+	// TopicSignature Semantic topic signature used for cross-source deduplication and negative-feedback cooldown.
+	TopicSignature *string `json:"topic_signature,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -33511,6 +33599,9 @@ type PersonalIdeaOriginKind string
 // PersonalIdeaStatus Lifecycle state of an Idea card.
 type PersonalIdeaStatus string
 
+// PersonalIdeaSuggestionCategory Actionable human-first category of a suggested or captured Idea.
+type PersonalIdeaSuggestionCategory string
+
 // PersonalInsight defines model for PersonalInsight.
 type PersonalInsight struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -33544,11 +33635,14 @@ type PersonalMomentFeedbackAction string
 
 // PersonalMomentFeedbackRequest defines model for PersonalMomentFeedbackRequest.
 type PersonalMomentFeedbackRequest struct {
-	Action     PersonalMomentFeedbackAction `json:"action"`
-	Locale     *string                      `json:"locale,omitempty"`
-	MomentKey  string                       `json:"moment_key"`
-	MomentKind *string                      `json:"moment_kind,omitempty"`
-	Note       *string                      `json:"note,omitempty"`
+	Action PersonalMomentFeedbackAction `json:"action"`
+
+	// EntityAnchors Optional entity anchors associated with the suppressed topic.
+	EntityAnchors *[]string `json:"entity_anchors,omitempty"`
+	Locale        *string   `json:"locale,omitempty"`
+	MomentKey     string    `json:"moment_key"`
+	MomentKind    *string   `json:"moment_kind,omitempty"`
+	Note          *string   `json:"note,omitempty"`
 
 	// PromoteToRule When true, explicitly writes a permanent human Proactive Rule instead of only recording a Dreaming clue.
 	PromoteToRule *bool `json:"promote_to_rule,omitempty"`
@@ -33559,6 +33653,9 @@ type PersonalMomentFeedbackRequest struct {
 	// SnoozeHours Optional snooze duration in hours for follow_up_later (defaults to 8 hours).
 	SnoozeHours  *int    `json:"snooze_hours,omitempty"`
 	SubjectTitle *string `json:"subject_title,omitempty"`
+
+	// TopicSignature Optional semantic topic signature for 30-day negative-feedback suppression.
+	TopicSignature *string `json:"topic_signature,omitempty"`
 }
 
 // PersonalMomentFeedbackResponse defines model for PersonalMomentFeedbackResponse.
@@ -33581,6 +33678,7 @@ type PersonalMomentFeedbackResponse struct {
 // PersonalMomentItem defines model for PersonalMomentItem.
 type PersonalMomentItem struct {
 	Category       PersonalMomentCategory        `json:"category"`
+	EvidenceRefs   *[]PersonalIdeaEvidenceItem   `json:"evidence_refs,omitempty"`
 	FeedbackAction *PersonalMomentFeedbackAction `json:"feedback_action,omitempty"`
 	FeedbackRuleId *string                       `json:"feedback_rule_id,omitempty"`
 
@@ -33588,13 +33686,14 @@ type PersonalMomentItem struct {
 	GoalId *Id `json:"goal_id,omitempty"`
 
 	// IsNew True when this Moment occurred after the Human's last seen Moments watermark.
-	IsNew         *bool                `json:"is_new,omitempty"`
-	Key           string               `json:"key"`
-	Kind          PersonalMomentKind   `json:"kind"`
-	Muted         *bool                `json:"muted,omitempty"`
-	PriorityScore *int                 `json:"priority_score,omitempty"`
-	Proof         *PersonalMomentProof `json:"proof,omitempty"`
-	RoutePath     *string              `json:"route_path,omitempty"`
+	IsNew             *bool                            `json:"is_new,omitempty"`
+	Key               string                           `json:"key"`
+	Kind              PersonalMomentKind               `json:"kind"`
+	Muted             *bool                            `json:"muted,omitempty"`
+	PriorityScore     *int                             `json:"priority_score,omitempty"`
+	Proof             *PersonalMomentProof             `json:"proof,omitempty"`
+	RecommendedAction *PersonalMomentRecommendedAction `json:"recommended_action,omitempty"`
+	RoutePath         *string                          `json:"route_path,omitempty"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
@@ -33603,8 +33702,9 @@ type PersonalMomentItem struct {
 	Summary      string     `json:"summary"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
-	Timestamp Timestamp `json:"timestamp"`
-	Title     string    `json:"title"`
+	Timestamp      Timestamp `json:"timestamp"`
+	Title          string    `json:"title"`
+	TopicSignature *string   `json:"topic_signature,omitempty"`
 }
 
 // PersonalMomentKind defines model for PersonalMomentKind.
@@ -33617,6 +33717,17 @@ type PersonalMomentProof struct {
 	Label  string  `json:"label"`
 	Status string  `json:"status"`
 }
+
+// PersonalMomentRecommendedAction defines model for PersonalMomentRecommendedAction.
+type PersonalMomentRecommendedAction struct {
+	ActionKind PersonalMomentRecommendedActionActionKind `json:"action_kind"`
+	Label      string                                    `json:"label"`
+	RoutePath  *string                                   `json:"route_path,omitempty"`
+	RunPrompt  *string                                   `json:"run_prompt,omitempty"`
+}
+
+// PersonalMomentRecommendedActionActionKind defines model for PersonalMomentRecommendedAction.ActionKind.
+type PersonalMomentRecommendedActionActionKind string
 
 // PersonalMomentsDreamingRule defines model for PersonalMomentsDreamingRule.
 type PersonalMomentsDreamingRule struct {
@@ -33631,14 +33742,23 @@ type PersonalMomentsDreamingRule struct {
 // PersonalMomentsEditionResponse defines model for PersonalMomentsEditionResponse.
 type PersonalMomentsEditionResponse struct {
 	// CluesCount Number of quiet learning clues waiting for nightly Dreaming.
-	CluesCount      *int                           `json:"clues_count,omitempty"`
+	CluesCount *int `json:"clues_count,omitempty"`
+
+	// CuratedCount Number of top curated cards placed in the primary Moments stream (capped at 5).
+	CuratedCount    *int                           `json:"curated_count,omitempty"`
 	DreamingRules   []PersonalMomentsDreamingRule  `json:"dreaming_rules"`
 	EditionSlot     PersonalMomentsEditionSlot     `json:"edition_slot"`
 	FocusPriorities []PersonalMomentsFocusPriority `json:"focus_priorities"`
 
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp `json:"generated_at"`
-	Headline    string    `json:"headline"`
+
+	// Generating True while an asynchronous synthesis job is currently refreshing this edition in the background.
+	Generating *bool `json:"generating,omitempty"`
+
+	// GenerationSource Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+	GenerationSource *PersonalPulseGenerationSource `json:"generation_source,omitempty"`
+	Headline         string                         `json:"headline"`
 
 	// HiddenCount Number of snoozed or muted Moment cards omitted from the default stream.
 	HiddenCount *int `json:"hidden_count,omitempty"`
@@ -33650,12 +33770,16 @@ type PersonalMomentsEditionResponse struct {
 	LastSeenAt *Timestamp             `json:"last_seen_at,omitempty"`
 	Locale     *string                `json:"locale,omitempty"`
 	Metrics    PersonalMomentsMetrics `json:"metrics"`
+	ModelName  *string                `json:"model_name,omitempty"`
 	Moments    []PersonalMomentItem   `json:"moments"`
 
 	// NewCount Number of visible Moments newer than last_seen_at.
-	NewCount         *int   `json:"new_count,omitempty"`
-	ReferenceDay     string `json:"reference_day"`
-	SummaryNarration string `json:"summary_narration"`
+	NewCount *int `json:"new_count,omitempty"`
+
+	// OverflowMoments Additional lower-priority Moments placed outside the curated top-5 primary stream.
+	OverflowMoments  *[]PersonalMomentItem `json:"overflow_moments,omitempty"`
+	ReferenceDay     string                `json:"reference_day"`
+	SummaryNarration string                `json:"summary_narration"`
 
 	// SynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
 	SynthesisMode *PersonalPulseSynthesisMode `json:"synthesis_mode,omitempty"`
@@ -33876,6 +34000,38 @@ type PersonalProfileTimelineEntry struct {
 
 // PersonalProfileTimelineEntryKind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
 type PersonalProfileTimelineEntryKind string
+
+// PersonalPulseCuration defines model for PersonalPulseCuration.
+type PersonalPulseCuration struct {
+	AutoNightlyEnabled bool `json:"auto_nightly_enabled"`
+
+	// FocusPrompt Owner's explicit natural-language curation directive for upcoming Pulse editions.
+	FocusPrompt      string   `json:"focus_prompt"`
+	LocalMorningHour int      `json:"local_morning_hour"`
+	MutedTopics      []string `json:"muted_topics"`
+	Timezone         string   `json:"timezone"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// PersonalPulseDreamCurationStatusResponse defines model for PersonalPulseDreamCurationStatusResponse.
+type PersonalPulseDreamCurationStatusResponse struct {
+	ActiveProactiveRules int                           `json:"active_proactive_rules"`
+	AutoNightlyEnabled   bool                          `json:"auto_nightly_enabled"`
+	CluesCount           int                           `json:"clues_count"`
+	DreamingRules        []PersonalMomentsDreamingRule `json:"dreaming_rules"`
+	Generating           *bool                         `json:"generating,omitempty"`
+
+	// LastSynthesizedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSynthesizedAt    *Timestamp `json:"last_synthesized_at,omitempty"`
+	LocalMorningHour     int        `json:"local_morning_hour"`
+	ShadowProactiveRules int        `json:"shadow_proactive_rules"`
+	Timezone             string     `json:"timezone"`
+}
+
+// PersonalPulseGenerationSource Whether a persisted Pulse edition was synthesized by an LLM or built from offline human-voice fallback templates.
+type PersonalPulseGenerationSource string
 
 // PersonalPulseSynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
 type PersonalPulseSynthesisMode string
@@ -39271,14 +39427,27 @@ type UpdatePersonalGoalRequest struct {
 // UpdatePersonalIdeaRequest defines model for UpdatePersonalIdeaRequest.
 type UpdatePersonalIdeaRequest struct {
 	LastRunRoomId *string `json:"last_run_room_id,omitempty"`
+	RunPrompt     *string `json:"run_prompt,omitempty"`
 
 	// Status Lifecycle state of an Idea card.
 	Status             *PersonalIdeaStatus `json:"status,omitempty"`
 	SuggestedFirstStep *string             `json:"suggested_first_step,omitempty"`
-	Summary            *string             `json:"summary,omitempty"`
-	Tags               *[]string           `json:"tags,omitempty"`
-	Title              *string             `json:"title,omitempty"`
-	WhyNow             *string             `json:"why_now,omitempty"`
+
+	// SuggestionCategory Actionable human-first category of a suggested or captured Idea.
+	SuggestionCategory *PersonalIdeaSuggestionCategory `json:"suggestion_category,omitempty"`
+	Summary            *string                         `json:"summary,omitempty"`
+	Tags               *[]string                       `json:"tags,omitempty"`
+	Title              *string                         `json:"title,omitempty"`
+	WhyNow             *string                         `json:"why_now,omitempty"`
+}
+
+// UpdatePersonalPulseCurationRequest defines model for UpdatePersonalPulseCurationRequest.
+type UpdatePersonalPulseCurationRequest struct {
+	AutoNightlyEnabled *bool     `json:"auto_nightly_enabled,omitempty"`
+	FocusPrompt        *string   `json:"focus_prompt,omitempty"`
+	LocalMorningHour   *int      `json:"local_morning_hour,omitempty"`
+	MutedTopics        *[]string `json:"muted_topics,omitempty"`
+	Timezone           *string   `json:"timezone,omitempty"`
 }
 
 // UpdatePinnedWidgetRequest defines model for UpdatePinnedWidgetRequest.
@@ -43878,6 +44047,9 @@ type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationC
 
 // ReplacePersonalProfileJSONRequestBody defines body for ReplacePersonalProfile for application/json ContentType.
 type ReplacePersonalProfileJSONRequestBody = PersonalProfileReplaceRequest
+
+// UpdatePersonalPulseCurationJSONRequestBody defines body for UpdatePersonalPulseCuration for application/json ContentType.
+type UpdatePersonalPulseCurationJSONRequestBody = UpdatePersonalPulseCurationRequest
 
 // CreatePersonalGoalJSONRequestBody defines body for CreatePersonalGoal for application/json ContentType.
 type CreatePersonalGoalJSONRequestBody = CreatePersonalGoalRequest

@@ -1559,7 +1559,8 @@ export interface components {
       | "triage"
       | "wiki"
       | "profile"
-      | "insight";
+      | "insight"
+      | "personal_pulse";
     /**
      * @description Stable error codes of POST /v1/model-calls.
      * @enum {string}

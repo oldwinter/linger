@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/actionhome"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalpulse"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
@@ -25,6 +26,39 @@ type personalPulseService interface {
 	DeleteGoal(ctx context.Context, tenantID, ownerActorID, goalID string) error
 	SpawnGoalWorkItem(ctx context.Context, accountID, tenantID, ownerActorID, goalID string, input personalpulse.SpawnGoalWorkItemInput) (personalpulse.SpawnGoalWorkItemResult, error)
 	ReconcileActiveGoalHealths(ctx context.Context) (int, error)
+	GetCuration(ctx context.Context, tenantID, ownerActorID string) (personalpulse.Curation, error)
+	UpdateCuration(ctx context.Context, tenantID, ownerActorID string, input personalpulse.UpdateCurationInput) (personalpulse.Curation, error)
+	GetDreamCurationStatus(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DreamCurationStatus, error)
+	SynthesizeAndPersistEdition(ctx context.Context, req personalpulse.SynthesisJobRequest) (personalpulse.SynthesisRunSummary, error)
+	EnqueueDueSynthesisJobs(ctx context.Context) (int, error)
+}
+
+type actionHomePulseMuteAdapter struct {
+	app *App
+}
+
+func (ad actionHomePulseMuteAdapter) ListMutesForPulse(tenantID, ownerActorID string) ([]personalpulse.ActionHomeMute, error) {
+	if ad.app == nil {
+		return nil, nil
+	}
+	svc := ad.app.actionHomeService()
+	if svc == nil {
+		return nil, nil
+	}
+	rules, err := svc.ListMutes(actionhome.Owner{TenantID: tenantID, ActorID: ownerActorID})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]personalpulse.ActionHomeMute, 0, len(rules))
+	for _, r := range rules {
+		out = append(out, personalpulse.ActionHomeMute{
+			RuleKey:  r.RuleKey,
+			Source:   string(r.Source),
+			Category: r.Category,
+			Label:    r.Label,
+		})
+	}
+	return out, nil
 }
 
 func (a *App) registerPersonalPulse(models *roomagent.ModelCallClient) {
@@ -41,6 +75,10 @@ func (a *App) registerPersonalPulse(models *roomagent.ModelCallClient) {
 		workItemCreator = a.workItems
 	}
 	svc := personalpulse.NewService(a.pool, proactiveBridge, memReader, workItemCreator, a.logger)
+	svc.SetActionHomeMuteReader(actionHomePulseMuteAdapter{app: a})
+	if a.pool != nil {
+		svc.SetSynthesisEnqueuer(personalpulse.NewRiverSynthesisEnqueuer(a.pool))
+	}
 
 	var primary personalpulse.Synthesizer
 	if a.batchModel != nil {
@@ -56,6 +94,7 @@ func (a *App) registerPersonalPulse(models *roomagent.ModelCallClient) {
 		svc.SetSynthesizer(&personalpulse.ChainSynthesizer{
 			Primary:  primary,
 			Fallback: fallback,
+			Logger:   a.logger,
 		})
 	}
 	a.personalPulse = svc

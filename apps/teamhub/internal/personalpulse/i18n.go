@@ -1,5 +1,6 @@
 // Bilingual Personal Pulse copy templates encoded with ASCII Unicode escapes
-// for English-only repository compliance.
+// for English-only repository compliance. All user-facing fallback copy uses
+// warm, natural human phrasing with zero audit/engineering/mystical jargon.
 
 package personalpulse
 
@@ -9,12 +10,15 @@ type pulseStrings struct {
 	sourceWorkItems                  string
 	sourceIdeasDesk                  string
 	sourceMeetings                   string
+	sourceMeetingMemo                string
 	sourcePocketNotes                string
 	sourceLifeAlchemy                string
 	sourcePersonalWiki               string
 	sourceConversations              string
 	sourceDocuments                  string
 	sourceAutomations                string
+	sourceTrackingItems              string
+	sourceCompiledMemory             string
 	priorityUrgent                   string
 	priorityHigh                     string
 	priorityMedium                   string
@@ -34,12 +38,19 @@ type pulseStrings struct {
 	slotMidday                       string
 	slotEvening                      string
 	slotLate                         string
+	greetingMorning                  string
+	greetingMidday                   string
+	greetingEvening                  string
+	greetingLate                     string
 	headlineQuiet                    string
 	headlineNeedsYouFocus            string
 	headlineGoalsMoving              string
 	headlineSparksReady              string
 	headlineEditionUpdates           string
-	narrationLead                    string
+	narrationQuiet                   string
+	narrationWarmToday               string
+	narrationWarmWithTwo             string
+	narrationWarmSingle              string
 	narrationNeedsYou                string
 	narrationTopFocus                string
 	narrationLatestMoment            string
@@ -76,6 +87,14 @@ type pulseStrings struct {
 	momentWikiProposalTitle          string
 	momentWikiProposalSummary        string
 	momentWikiProposalProofLabel     string
+	momentWikiNoteSummary            string
+	momentWikiNoteProofLabel         string
+	momentTrackingTitle              string
+	momentTrackingDueSummary         string
+	momentTrackingOpenSummary        string
+	momentTrackingProofLabel         string
+	momentCompiledFocusTitle         string
+	momentCompiledFocusProofLabel    string
 	momentAutomationFailedTitle      string
 	momentAutomationFailedSummary    string
 	momentAutomationFailedFallback   string
@@ -85,6 +104,11 @@ type pulseStrings struct {
 	momentConversationTitle          string
 	momentConversationFallbackRoom   string
 	momentConversationProofLabel     string
+	actionChat                       string
+	actionOpen                       string
+	actionDelegate                   string
+	actionVerify                     string
+	actionReview                     string
 	feedbackFallbackSubject          string
 	feedbackRuleTellSooner           string
 	feedbackRuleLater                string
@@ -105,6 +129,8 @@ type pulseStrings struct {
 	ideaMeetingWhyOpen               string
 	ideaMeetingSummaryFallback       string
 	ideaMeetingFirstStepFallback     string
+	ideaTrackingFirstStep            string
+	ideaCompiledMemoryFirstStep      string
 	ideaUndercurrentEvidenceLabel    string
 	ideaUndercurrentWhyNow           string
 	ideaUndercurrentFirstStep        string
@@ -196,387 +222,437 @@ type pulseStrings struct {
 }
 
 var pulseCopyEn = pulseStrings{
-	sourceGoalContract:               "Goal Contract",
+	sourceGoalContract:               "Goals",
 	sourceGoals:                      "Goals",
-	sourceWorkItems:                  "Work Items",
-	sourceIdeasDesk:                  "Ideas Desk",
+	sourceWorkItems:                  "Tasks",
+	sourceIdeasDesk:                  "Ideas",
 	sourceMeetings:                   "Meetings",
+	sourceMeetingMemo:                "Meeting notes",
 	sourcePocketNotes:                "Pocket Notes",
 	sourceLifeAlchemy:                "Life Alchemy",
 	sourcePersonalWiki:               "Personal Wiki",
 	sourceConversations:              "Conversations",
 	sourceDocuments:                  "Documents",
 	sourceAutomations:                "Automations",
+	sourceTrackingItems:              "Commitments",
+	sourceCompiledMemory:             "Daily Memory",
 	priorityUrgent:                   "urgent",
-	priorityHigh:                     "high",
-	priorityMedium:                   "medium",
-	priorityLow:                      "low",
+	priorityHigh:                     "high priority",
+	priorityMedium:                   "normal priority",
+	priorityLow:                      "low priority",
 	stateOpen:                        "open",
 	stateInProgress:                  "in progress",
 	stateWaiting:                     "waiting",
-	stateWaitingApproval:             "awaiting approval",
+	stateWaitingApproval:             "waiting for your okay",
 	stateRunning:                     "running",
-	stateFailed:                      "failed",
-	stateVerified:                    "verified",
+	stateFailed:                      "needs attention",
+	stateVerified:                    "done",
 	cadenceDaily:                     "daily",
 	cadenceWeekly:                    "weekly",
-	cadenceOnChange:                  "on change",
-	cadenceManual:                    "manual",
+	cadenceOnChange:                  "as things change",
+	cadenceManual:                    "when you want",
 	slotMorning:                      "morning",
 	slotMidday:                       "midday",
 	slotEvening:                      "evening",
 	slotLate:                         "late",
-	headlineQuiet:                    "Your private desk is quiet \u2014 capture a spark or lock your first Goal.",
-	headlineNeedsYouFocus:            "%d item(s) need your call \u2014 starting with %s.",
-	headlineGoalsMoving:              "%d active %s moving forward with %d host-verified %s.",
-	headlineSparksReady:              "%d fresh local %s ready on your desk alongside %d active %s.",
-	headlineEditionUpdates:           "Your %s edition brings %d verified %s across your local workspace.",
-	narrationLead:                    "Good %s. Here is your private Linger edition. You have %d active goals, %d locked contracts, %d fresh ideas, and %d active proactive rules.",
-	narrationNeedsYou:                "%d item(s) need your decision right now.",
-	narrationTopFocus:                "Top focus right now: %s.",
-	narrationLatestMoment:            "Latest high-signal update: %s.",
-	highlightNeedsYou:                "Action needed: %s (%s)",
-	highlightCheckpointReady:         "Ready to verify: %s \u2014 seal local proof on your Goal",
-	highlightGoalDrift:               "Rhythm alert: %s \u2014 %s",
-	highlightTopSpark:                "Top fresh spark: %s (%d%% fit)",
-	highlightCompletedWork:           "Completed recently: %s",
-	focusGoalSubtitle:                "%d%% verified \u00b7 %s cadence",
-	focusGoalLockedSubtitle:          "Contract v%d locked \u00b7 %s",
-	focusGoalReasonSubtitle:          "%s \u00b7 %d%% verified",
-	focusWorkItemSubtitle:            "Task #%d \u00b7 %s priority",
-	focusWorkItemApprovalSubtitle:    "Task #%d awaiting your approval \u00b7 %s priority",
-	focusWorkItemFailedSubtitle:      "Task #%d failed and needs recovery \u00b7 %s priority",
-	momentCheckpointVerifiedSummary:  "Verified against contract rev #%d (%d%% goal progress).",
-	momentCheckpointReadySummary:     "Linked task #%d (%s) completed \u2014 verify and seal local proof on this Goal.",
-	momentCheckpointReadyProofLabel:  "Task #%d completed",
-	momentCheckpointReadyProofDetail: "Verify checkpoint %[1]q against contract rev #%[2]d.",
-	momentContractRevLabel:           "Contract rev #%d",
-	momentGoalDriftFallback:          "Goal rhythm needs your steer or checkpoint evidence.",
-	momentPercentComplete:            "%d%% complete",
-	momentGoalDriftDetail:            "Cadence: %s \u00b7 Reason: %s",
-	momentTaskSummary:                "Task #%d \u00b7 %s (%s priority).",
+	greetingMorning:                  "Good morning",
+	greetingMidday:                   "Good afternoon",
+	greetingEvening:                  "Good evening",
+	greetingLate:                     "Good evening",
+	headlineQuiet:                    "Nothing urgent on your plate right now \u2014 jot down an idea or pick a focus when you are ready.",
+	headlineNeedsYouFocus:            "%d thing(s) worth a quick look first \u2014 starting with %s.",
+	headlineGoalsMoving:              "%d active %s moving steadily with %d finished %s.",
+	headlineSparksReady:              "%d fresh %s ready to act on alongside %d active %s.",
+	headlineEditionUpdates:           "Your %s brief highlights %d notable %s from your workspace.",
+	narrationQuiet:                   "%s. Things are calm right now, with nothing urgent waiting on you.",
+	narrationWarmToday:               "%s. There are %d things worth looking at first today.",
+	narrationWarmWithTwo:             "%s. Two things stand out today: %s, and %s.",
+	narrationWarmSingle:              "%s. One thing stands out first today: %s.",
+	narrationNeedsYou:                "%d item(s) could use a quick decision from you.",
+	narrationTopFocus:                "Top priority right now: %s.",
+	narrationLatestMoment:            "Most recent update: %s.",
+	highlightNeedsYou:                "Needs your look: %s (%s)",
+	highlightCheckpointReady:         "%s finished \u2014 click to mark this step done.",
+	highlightGoalDrift:               "Check-in nudge: %s \u2014 %s",
+	highlightTopSpark:                "Worth trying: %s",
+	highlightCompletedWork:           "Recently wrapped up: %s",
+	focusGoalSubtitle:                "%d%% done \u00b7 %s check-in",
+	focusGoalLockedSubtitle:          "%s \u00b7 protected steps",
+	focusGoalReasonSubtitle:          "%s \u00b7 %d%% done",
+	focusWorkItemSubtitle:            "Task #%d \u00b7 %s",
+	focusWorkItemApprovalSubtitle:    "Task #%d is waiting for your okay \u00b7 %s",
+	focusWorkItemFailedSubtitle:      "Task #%d ran into an error \u00b7 %s",
+	momentCheckpointVerifiedSummary:  "Step checked off (%d%% goal progress).",
+	momentCheckpointReadySummary:     "Task #%d (%s) is done \u2014 click to update your goal progress.",
+	momentCheckpointReadyProofLabel:  "Task #%d done",
+	momentCheckpointReadyProofDetail: "Ready to check off %q.",
+	momentContractRevLabel:           "Key step",
+	momentGoalDriftFallback:          "This goal has been quiet for a bit \u2014 want to adjust the plan?",
+	momentPercentComplete:            "%d%% done",
+	momentGoalDriftDetail:            "Rhythm: %s \u00b7 %s",
+	momentTaskSummary:                "Task #%d is %s (%s).",
 	momentTaskLabel:                  "Task #%d",
-	momentTaskDetail:                 "State: %s \u00b7 Priority: %s",
-	momentIdeaFitLabel:               "%d%% signal fit",
-	momentMeetingFallbackTitle:       "Finalized local meeting",
-	momentMeetingActionPrefix:        "Action items: %s",
-	momentMeetingFallbackSummary:     "Meeting audio transcribed and archived locally in your Library.",
-	momentLocalTranscript:            "Local transcript",
+	momentTaskDetail:                 "Status: %s \u00b7 %s",
+	momentIdeaFitLabel:               "Suggested idea",
+	momentMeetingFallbackTitle:       "Recent meeting",
+	momentMeetingActionPrefix:        "Next steps: %s",
+	momentMeetingFallbackSummary:     "Meeting notes are saved in your Library and ready for follow-up.",
+	momentLocalTranscript:            "Meeting notes",
 	momentPocketTitle:                "Pocket Note \u00b7 %s",
-	momentLocalScratchpad:            "Local scratchpad",
+	momentLocalScratchpad:            "Pocket Note",
 	momentDaysObserved:               "%d/%d days observed",
-	momentWikiProposalTitle:          "Wiki proposal: %s",
-	momentWikiProposalSummary:        "Pending update for %s \u2014 review and merge into your Personal Wiki.",
-	momentWikiProposalProofLabel:     "Pending wiki review",
-	momentAutomationFailedTitle:      "Automation failed: %s",
-	momentAutomationFailedSummary:    "Recent run failed: %s",
-	momentAutomationFailedFallback:   "Recent automation run failed and needs inspection.",
+	momentWikiProposalTitle:          "Wiki update ready: %s",
+	momentWikiProposalSummary:        "A draft update for %s is ready for a quick review.",
+	momentWikiProposalProofLabel:     "Wiki draft",
+	momentWikiNoteSummary:            "Updated notes in your Personal Wiki (%s).",
+	momentWikiNoteProofLabel:         "Personal Wiki",
+	momentTrackingTitle:              "Follow-up: %s",
+	momentTrackingDueSummary:         "Scheduled for %s \u2014 still open on your commitment list.",
+	momentTrackingOpenSummary:        "Open commitment captured from your recent notes and conversations.",
+	momentTrackingProofLabel:         "Commitment",
+	momentCompiledFocusTitle:         "From yesterday's wrap-up: %s",
+	momentCompiledFocusProofLabel:    "Daily Memory",
+	momentAutomationFailedTitle:      "Automation needs a look: %s",
+	momentAutomationFailedSummary:    "Latest run hit an error: %s",
+	momentAutomationFailedFallback:   "The latest scheduled run failed and needs a quick check.",
 	momentAutomationSucceededTitle:   "Automation finished: %s",
 	momentAutomationProofFailed:      "Run failed",
-	momentAutomationProofSucceeded:   "Run succeeded",
-	momentConversationTitle:          "Conversation highlight \u00b7 %s",
-	momentConversationFallbackRoom:   "Workspace chat",
-	momentConversationProofLabel:     "Recent discussion",
-	feedbackFallbackSubject:          "Moments update",
+	momentAutomationProofSucceeded:   "Run finished",
+	momentConversationTitle:          "From chat \u00b7 %s",
+	momentConversationFallbackRoom:   "Chat",
+	momentConversationProofLabel:     "Recent chat",
+	actionChat:                       "Chat about this",
+	actionOpen:                       "Open",
+	actionDelegate:                   "Have assistant handle",
+	actionVerify:                     "Mark step done",
+	actionReview:                     "Review",
+	feedbackFallbackSubject:          "Today's brief",
 	feedbackRuleTellSooner:           "%s -> Tell now",
 	feedbackRuleLater:                "%s -> Follow up later",
 	feedbackRuleSilent:               "%s -> Stay silent",
-	feedbackPocketPrefix:             "- [Moment] ",
-	ideaWorkItemWhyUnlinked:          "Task #%d (%s, %s priority) has no linked Goal yet.",
-	ideaWorkItemWhyFailed:            "Task #%d failed and needs a clearer recovery contract or retry step.",
-	ideaWorkItemWhyStalled:           "Task #%d has stayed %s for %d days without closing the loop.",
-	ideaWorkItemSummaryFallback:      "Turn this stalled or unlinked task into a scoped local brief with verifiable checkpoints.",
-	ideaWorkItemFirstStep:            "Define verifiable completion criteria or assign the next concrete step to Another Me.",
-	ideaWorkItemFailedFirstStep:      "Inspect the failure log on task #%d, fix the root cause, and re-run with a verification checkpoint.",
+	feedbackPocketPrefix:             "- [Pulse] ",
+	ideaWorkItemWhyUnlinked:          "Task #%d (%s, %s) is still floating without a parent goal.",
+	ideaWorkItemWhyFailed:            "Task #%d hit a snag and needs a quick retry plan.",
+	ideaWorkItemWhyStalled:           "Task #%d has been %s for %d days.",
+	ideaWorkItemSummaryFallback:      "Turn this open task into a clear small plan so it stops sitting on your list.",
+	ideaWorkItemFirstStep:            "Have your assistant draft the next concrete step and move this forward.",
+	ideaWorkItemFailedFirstStep:      "Check why task #%d failed, fix the blocker, and run it again.",
 	ideaPocketEvidenceLabel:          "Pocket Note \u00b7 %s",
-	ideaPocketSummary:                "Captured in Pocket Notes on %s. Expand this hunch into a concrete local brief or Goal.",
-	ideaPocketWhyNow:                 "Recent Pocket Note from %s not yet linked to any active Goal or task.",
-	ideaPocketFirstStep:              "Ask Another Me to gather related Wiki notes and draft a minimal 3-step execution plan.",
-	ideaMeetingFallbackTitle:         "Recent recorded meeting",
-	ideaMeetingWhyCount:              "Finalized meeting from %s surfaced %d action items awaiting follow-through.",
-	ideaMeetingWhyOpen:               "Finalized meeting from %s contains decisions and follow-ups ready to verify.",
-	ideaMeetingSummaryFallback:       "Turn the decisions and follow-ups from this meeting into verifiable checkpoints.",
-	ideaMeetingFirstStepFallback:     "Extract the top commitments from the meeting notes and verify each with local evidence.",
-	ideaUndercurrentEvidenceLabel:    "Undercurrent \u00b7 %s",
+	ideaPocketSummary:                "You jotted this down on %s. Want your assistant to turn it into a concrete next step?",
+	ideaPocketWhyNow:                 "Noted on %s and still waiting for a first move.",
+	ideaPocketFirstStep:              "Have your assistant pull related Wiki notes and sketch a quick 3-step plan.",
+	ideaMeetingFallbackTitle:         "Recent meeting",
+	ideaMeetingWhyCount:              "Your %s meeting left %d follow-up item(s) still open.",
+	ideaMeetingWhyOpen:               "Your %s meeting has decisions and follow-ups worth acting on while fresh.",
+	ideaMeetingSummaryFallback:       "Turn the key follow-ups from this meeting into quick actionable steps.",
+	ideaMeetingFirstStepFallback:     "Pull out the promises you made in this meeting and kick off the first one.",
+	ideaTrackingFirstStep:            "Have your assistant prepare a draft or reminder so you can knock this commitment out.",
+	ideaCompiledMemoryFirstStep:      "Pick up where yesterday left off and let your assistant handle the prep work.",
+	ideaUndercurrentEvidenceLabel:    "Long-term habit \u00b7 %s",
 	ideaUndercurrentWhyNow:           "Observed across %d/%d active days in Life Alchemy.",
-	ideaUndercurrentFirstStep:        "Promote to a quiet weekly Goal with calm review boundaries.",
-	ideaCrossSourceSummary:           "Multiple local sources converged on this topic across %s. Consolidate them into one actionable plan.",
-	ideaCrossSourceWhyNow:            "Cross-source overlap detected across %d local records (%s).",
-	ideaCrossSourceFirstStep:         "Ask Another Me to synthesize these linked local sources into one concise brief and first milestone.",
-	ideaWikiSemanticWhyNow:           "Semantically linked with %d related Personal Wiki pages.",
-	ideaWikiSingleWhyNow:             "Recent Personal Wiki entry ready to connect with your active Goals.",
-	ideaWikiSummaryFallback:          "Your Personal Wiki captured structured notes on this topic. Turn it into a living local brief.",
-	ideaWikiFirstStep:                "Ask Another Me to cross-link related Wiki pages and propose a concise next step.",
-	ideaWikiProposalWhyNow:           "Pending Wiki proposal on %s reflects a concrete knowledge or workflow gap.",
-	ideaWikiProposalFirstStep:        "Review and merge the pending Wiki proposal, then confirm whether follow-up tasks are needed.",
+	ideaUndercurrentFirstStep:        "Turn this steady rhythm into a gentle weekly goal.",
+	ideaCrossSourceSummary:           "This topic keeps coming up across %s. Worth pulling together into one clean action.",
+	ideaCrossSourceWhyNow:            "Connected across %d recent items (%s).",
+	ideaCrossSourceFirstStep:         "Ask your assistant to pull these notes together and propose the first concrete step.",
+	ideaWikiSemanticWhyNow:           "Connects with %d related pages in your Personal Wiki.",
+	ideaWikiSingleWhyNow:             "Recently updated in your Personal Wiki and ready for a next move.",
+	ideaWikiSummaryFallback:          "Your Personal Wiki already has good context here \u2014 easy to turn into action.",
+	ideaWikiFirstStep:                "Have your assistant summarize the related Wiki pages and start the first step.",
+	ideaWikiProposalWhyNow:           "A pending Wiki update for %s is ready to review.",
+	ideaWikiProposalFirstStep:        "Review and merge the Wiki update, then decide if any follow-up is needed.",
 	ideaConversationEvidenceLabel:    "Chat \u00b7 %s",
-	ideaConversationSummary:          "Surfaced in your recent conversation in %s. Capture the core intent before it gets buried in chat history.",
-	ideaConversationWhyNow:           "Mentioned in recent workspace chat (%s) without a linked task or Goal yet.",
-	ideaConversationFirstStep:        "Clarify the exact deliverable with Another Me and convert it into a tracked task or Goal.",
+	ideaConversationSummary:          "Came up in your recent chat in %s \u2014 capture the next step before it scrolls away.",
+	ideaConversationWhyNow:           "Discussed on %s with no follow-up task yet.",
+	ideaConversationFirstStep:        "Ask your assistant to summarize the thread and take the first step.",
 	ideaDocumentEvidenceLabel:        "Document \u00b7 %s",
-	ideaDocumentSummary:              "Recently updated workspace document ready to turn into concrete milestones.",
-	ideaDocumentWhyNow:               "Updated document (%s) has no linked active Goal yet.",
-	ideaDocumentFirstStep:            "Extract 2-3 verifiable acceptance criteria from this document and lock a Goal.",
-	ideaAutomationWhyFailed:          "Automation %q failed recently \u2014 fix its trigger or workflow to restore hands-free execution.",
-	ideaAutomationFirstStep:          "Inspect the failed run output in chat, repair the broken dependency, and verify a clean re-run.",
+	ideaDocumentSummary:              "Recently updated document ready to turn into concrete next steps.",
+	ideaDocumentWhyNow:               "Updated on %s with no linked goal yet.",
+	ideaDocumentFirstStep:            "Pull out 2-3 clear steps from this document and start the first one.",
+	ideaAutomationWhyFailed:          "Automation %q failed recently \u2014 worth fixing so it runs smoothly again.",
+	ideaAutomationFirstStep:          "Check the latest failure log, fix the cause, and verify a clean run.",
 	tagFollowUp:                      "follow-up",
 	tagTask:                          "task",
-	tagPocketNote:                    "pocket-note",
-	tagCapture:                       "capture",
+	tagPocketNote:                    "note",
+	tagCapture:                       "idea",
 	tagMeeting:                       "meeting",
-	tagCommitments:                   "commitments",
-	tagRhythm:                        "rhythm",
-	tagUndercurrent:                  "undercurrent",
+	tagCommitments:                   "commitment",
+	tagRhythm:                        "habit",
+	tagUndercurrent:                  "pattern",
 	tagWiki:                          "wiki",
-	tagSynthesis:                     "synthesis",
-	tagCrossSource:                   "cross-source",
-	tagConversation:                  "conversation",
+	tagSynthesis:                     "summary",
+	tagCrossSource:                   "connected",
+	tagConversation:                  "chat",
 	tagDocument:                      "document",
 	tagAutomation:                    "automation",
-	tagReliability:                   "reliability",
-	healthApprovalNeeded:             "A linked task is waiting for your approval.",
-	healthWorkItemFailed:             "A linked task failed and needs your review.",
-	healthWorkItemWaiting:            "A linked task is currently waiting on input.",
-	healthCheckpointReady:            "A linked task completed \u2014 verify the checkpoint with local proof.",
-	healthPastTargetDate:             "Target date %s has passed with %d%% verified.",
-	healthCadenceOverdue:             "No recent %s check-in recorded for this Goal.",
-	healthBehindSchedule:             "Progress (%d%%) is trailing behind the %s target date.",
-	goalDefaultFirstStep:             "Complete the initial local baseline check and capture evidence",
-	goalDefaultFinalCheckpoint:       "Verify final outcome with host-side local evidence",
+	tagReliability:                   "fix",
+	healthApprovalNeeded:             "A linked task is waiting for your okay.",
+	healthWorkItemFailed:             "A linked task ran into an error.",
+	healthWorkItemWaiting:            "A linked task is waiting for your input.",
+	healthCheckpointReady:            "A linked task finished \u2014 ready to check off this step.",
+	healthPastTargetDate:             "Target date %s has passed (%d%% done).",
+	healthCadenceOverdue:             "No recent %s update \u2014 want to adjust the plan?",
+	healthBehindSchedule:             "Progress (%d%%) is behind the %s target date.",
+	goalDefaultFirstStep:             "Map out the current state and pick the first concrete move",
+	goalDefaultFinalCheckpoint:       "Confirm the final result looks right",
 	goalDefaultWritePolicy:           "Draft locally; ask before sending externally",
 	goalDefaultQuietHours:            "22:00 - 08:00 local",
-	goalSpawnWritePolicy:             "Write policy: %s",
-	goalSpawnBudgetCap:               "Budget cap: %s",
+	goalSpawnWritePolicy:             "Sharing note: %s",
+	goalSpawnBudgetCap:               "Limit: %s",
 	goalSpawnQuietHours:              "Quiet hours: %s",
 	goalSpawnNotes:                   "Notes: %s",
-	goalSpawnBoundariesHeader:        "Goal contract rev #%d boundaries:\n- %s",
-	goalNextVerifyCheckpoint:         "Task #%d finished \u2014 verify checkpoint %q and seal local proof.",
-	goalNextApproveTask:              "Review and approve linked task #%d (%s) so execution can continue.",
-	goalNextReviewFailed:             "Inspect failed task #%d (%s) and dispatch a recovery step.",
-	goalNextUnblockTask:              "Provide missing input on waiting task #%d (%s) to unblock progress.",
-	goalNextMarkAchieved:             "All checkpoints are verified \u2014 mark this Goal as achieved.",
-	goalNextLockContract:             "Review your acceptance checkpoints and lock the criteria before delegating to Another Me.",
-	goalNextSpawnTask:                "Spawn a Work Item for checkpoint %q so Another Me can start executing.",
-	goalNextSpawnFirstTask:           "Break down this Goal into its first linked Work Item or add verifiable checkpoints.",
-	goalNextCheckin:                  "This Goal is drifting (%s) \u2014 send a steering update or adjust the next milestone.",
-	goalNextMonitor:                  "Linked task #%d (%s) is in progress \u2014 verify its checkpoint once completed.",
-	goalRecFromIdeaRationale:         "High-signal %s spark (%d%% fit): %s",
-	goalRecFromTasksTitle:            "Close %[1]d open tasks around %[2]s",
-	goalRecFromTasksOutcome:          "Consolidate and finish %d unlinked open/stalled tasks around this theme with clear verification proof.",
-	goalRecFromTasksRationale:        "%d active or stalled Work Items share this topic without an umbrella Goal.",
-	goalRecCheckpointAuditTasks:      "Triage linked tasks and confirm priority order",
-	goalRecCheckpointCloseTasks:      "Complete core linked Work Items with zero open failures",
-	goalRecFromSignalsRationale:      "Recurring theme across %d local sources (%s) with no active Goal yet.",
-	goalRecFromAutomationTitle:       "Stabilize recurring automation: %s",
-	goalRecFromAutomationOutcome:     "Resolve recent failures in automation %q and verify 3 consecutive clean runs.",
-	goalRecFromAutomationRationale:   "Automation %q failed recently and currently has no Goal tracking reliability fixes.",
-	goalRecAutomationCp1:             "Diagnose failure cause from recent run output",
-	goalRecAutomationCp2:             "Fix configuration or dependency and pass a manual re-run",
-	goalRecAutomationCp3:             "Verify 3 consecutive clean scheduled runs",
-	goalRecFromWikiBacklogTitle:      "Review and merge %d pending Personal Wiki proposals",
-	goalRecFromWikiBacklogOutcome:    "Clear the pending Personal Wiki proposal queue so your knowledge base reflects latest facts and decisions.",
-	goalRecFromWikiBacklogRationale:  "You have %d pending Wiki proposals awaiting review.",
-	goalRecWikiCp1:                   "Review pending Wiki proposals and accept or refine citations",
-	goalRecWikiCp2:                   "Verify published Personal Wiki reflects all accepted updates",
-	originManual:                     "Manual spark",
-	originWikiCollision:              "Wiki connection",
-	originLocalPattern:               "Local pattern",
-	originPocketNote:                 "Pocket note",
-	originUnmetPromise:               "Unmet promise",
-	originUndercurrent:               "Undercurrent",
-	originMeeting:                    "Meeting",
+	goalSpawnBoundariesHeader:        "Goal reminders (rev #%d):\n- %s",
+	goalNextVerifyCheckpoint:         "Task #%d finished \u2014 click to check off %q.",
+	goalNextApproveTask:              "Task #%d (%s) is waiting for your okay so it can continue.",
+	goalNextReviewFailed:             "Take a quick look at why task #%d (%s) failed and try again.",
+	goalNextUnblockTask:              "Share the missing detail on task #%d (%s) to get it moving again.",
+	goalNextMarkAchieved:             "All key steps are done \u2014 ready to mark this goal achieved.",
+	goalNextLockContract:             "Review your key steps so your assistant knows what done looks like.",
+	goalNextSpawnTask:                "Hand step %q to your assistant to start moving it forward.",
+	goalNextSpawnFirstTask:           "Pick the first concrete step and let your assistant get started.",
+	goalNextCheckin:                  "This goal could use a quick check-in (%s) \u2014 chat with your assistant to adjust the plan.",
+	goalNextMonitor:                  "Task #%d (%s) is already moving \u2014 check back once it wraps up.",
+	goalRecFromIdeaRationale:         "From your recent %s: %s",
+	goalRecFromTasksTitle:            "Wrap up %[1]d open tasks around %[2]s",
+	goalRecFromTasksOutcome:          "Finish the %d open tasks around this topic cleanly.",
+	goalRecFromTasksRationale:        "You have %d open tasks sharing this topic that fit nicely under one goal.",
+	goalRecCheckpointAuditTasks:      "Sort the related tasks and pick the first one to finish",
+	goalRecCheckpointCloseTasks:      "Complete the remaining tasks smoothly",
+	goalRecFromSignalsRationale:      "This theme showed up across %d places (%s) recently.",
+	goalRecFromAutomationTitle:       "Get automation %s running smoothly again",
+	goalRecFromAutomationOutcome:     "Fix recent failures in %q so it runs reliably on schedule.",
+	goalRecFromAutomationRationale:   "%q failed recently and is worth stabilizing.",
+	goalRecAutomationCp1:             "Check what caused the latest failure",
+	goalRecAutomationCp2:             "Fix the issue and run a clean test",
+	goalRecAutomationCp3:             "Confirm the next few scheduled runs succeed",
+	goalRecFromWikiBacklogTitle:      "Review %d pending Personal Wiki updates",
+	goalRecFromWikiBacklogOutcome:    "Clear pending Wiki drafts so your notes stay up to date.",
+	goalRecFromWikiBacklogRationale:  "You have %d Wiki updates waiting for a quick look.",
+	goalRecWikiCp1:                   "Review each pending Wiki draft and keep what is accurate",
+	goalRecWikiCp2:                   "Confirm your updated Wiki pages look clean",
+	originManual:                     "note",
+	originWikiCollision:              "Wiki note",
+	originLocalPattern:               "recent pattern",
+	originPocketNote:                 "Pocket Note",
+	originUnmetPromise:               "open commitment",
+	originUndercurrent:               "long-term habit",
+	originMeeting:                    "meeting",
 }
 
 var pulseCopyZhCN = pulseStrings{
-	sourceGoalContract:               "\u76ee\u6807\u6807\u51c6",                                                                                                                                                                                                                                // Goal Contract
-	sourceGoals:                      "\u76ee\u6807",                                                                                                                                                                                                                                            // Goals
-	sourceWorkItems:                  "\u5de5\u4f5c\u9879",                                                                                                                                                                                                                                      // Work Items
-	sourceIdeasDesk:                  "\u70b9\u5b50\u6848\u5934",                                                                                                                                                                                                                                // Ideas Desk
-	sourceMeetings:                   "\u672c\u5730\u4f1a\u8bae",                                                                                                                                                                                                                                // Meetings
-	sourcePocketNotes:                "\u968f\u624b\u8bb0",                                                                                                                                                                                                                                      // Pocket Notes
-	sourceLifeAlchemy:                "\u751f\u6d3b\u70bc\u91d1",                                                                                                                                                                                                                                // Life Alchemy
-	sourcePersonalWiki:               "\u4e2a\u4eba Wiki",                                                                                                                                                                                                                                       // Personal Wiki
-	sourceConversations:              "\u9891\u9053\u5bf9\u8bdd",                                                                                                                                                                                                                                // Conversations
-	sourceDocuments:                  "\u5de5\u4f5c\u533a\u6587\u6863",                                                                                                                                                                                                                          // Documents
-	sourceAutomations:                "\u81ea\u52a8\u5316",                                                                                                                                                                                                                                      // Automations
-	priorityUrgent:                   "\u7d27\u6025",                                                                                                                                                                                                                                            // urgent
-	priorityHigh:                     "\u9ad8\u4f18\u5148\u7ea7",                                                                                                                                                                                                                                // high
-	priorityMedium:                   "\u4e2d\u4f18\u5148\u7ea7",                                                                                                                                                                                                                                // medium
-	priorityLow:                      "\u4f4e\u4f18\u5148\u7ea7",                                                                                                                                                                                                                                // low
-	stateOpen:                        "\u5f85\u5904\u7406",                                                                                                                                                                                                                                      // open
-	stateInProgress:                  "\u8fdb\u884c\u4e2d",                                                                                                                                                                                                                                      // in progress
-	stateWaiting:                     "\u7b49\u5f85\u4e2d",                                                                                                                                                                                                                                      // waiting
-	stateWaitingApproval:             "\u7b49\u5f85\u6279\u51c6",                                                                                                                                                                                                                                // awaiting approval
-	stateRunning:                     "\u8fd0\u884c\u4e2d",                                                                                                                                                                                                                                      // running
-	stateFailed:                      "\u5df2\u5931\u8d25",                                                                                                                                                                                                                                      // failed
-	stateVerified:                    "\u5df2\u5b8c\u6210",                                                                                                                                                                                                                                      // verified
-	cadenceDaily:                     "\u6bcf\u65e5",                                                                                                                                                                                                                                            // daily
-	cadenceWeekly:                    "\u6bcf\u5468",                                                                                                                                                                                                                                            // weekly
-	cadenceOnChange:                  "\u53d8\u52a8\u89e6\u53d1",                                                                                                                                                                                                                                // on change
-	cadenceManual:                    "\u624b\u52a8",                                                                                                                                                                                                                                            // manual
-	slotMorning:                      "\u6668\u95f4\u7248",                                                                                                                                                                                                                                      // morning
-	slotMidday:                       "\u5348\u95f4\u7248",                                                                                                                                                                                                                                      // midday
-	slotEvening:                      "\u665a\u95f4\u7248",                                                                                                                                                                                                                                      // evening
-	slotLate:                         "\u6df1\u591c\u7248",                                                                                                                                                                                                                                      // late
-	headlineQuiet:                    "\u79c1\u4eba\u6848\u5934\u6b64\u523b\u5b89\u9759\u65e0\u6270\uff0c\u53bb\u8bb0\u4e0b\u4e00\u4e2a\u70b9\u5b50\uff0c\u6216\u9501\u5b9a\u4f60\u7684\u7b2c\u4e00\u4e2a\u76ee\u6807\u5427\u3002",                                                              // Your private desk is quiet — capture a spark or lock your first
-	headlineNeedsYouFocus:            "\u6709 %d \u9879\u5f85\u4f60\u62cd\u677f\uff0c\u4f18\u5148\u5904\u7406\u300c%s\u300d\u3002",                                                                                                                                                              // %d item(s) need your call — starting with %s.
-	headlineGoalsMoving:              "%d \u4e2a\u76ee\u6807\u7a33\u6b65\u63a8\u8fdb\uff0c\u5df2\u5b8c\u6210 %d \u9879\u672c\u5730\u6838\u9a8c\u3002",                                                                                                                                           // %d active %s moving forward with %d host-verified %s.
-	headlineSparksReady:              "\u6848\u5934\u5df2\u6709 %d \u6761\u65b0\u9c9c\u672c\u5730\u70b9\u5b50\uff0c\u53e6\u6709 %d \u4e2a\u8fdb\u884c\u4e2d\u76ee\u6807\u3002",                                                                                                                  // %d fresh local %s ready on your desk alongside %d active %s.
-	headlineEditionUpdates:           "\u672c\u671f%s\u6c47\u96c6\u4e86\u672c\u5730\u5de5\u4f5c\u533a\u7684 %d \u6761\u9ad8\u4ef7\u503c\u52a8\u6001\u3002",                                                                                                                                      // Your %s edition brings %d verified %s across your local workspac
-	narrationLead:                    "\u4f60\u597d\uff0c\u8fd9\u662f\u4f60\u7684 LingerX %s\u3002\u5f53\u524d\u6709 %d \u4e2a\u8fdb\u884c\u4e2d\u76ee\u6807\u3001%d \u9879\u5df2\u9501\u5b9a\u6807\u51c6\u3001%d \u6761\u65b0\u9c9c\u70b9\u5b50\u548c %d \u6761\u751f\u6548\u504f\u597d\u3002", // Good %s. Here is your private Linger edition. You have %d active
-	narrationNeedsYou:                "\u76ee\u524d\u6709 %d \u9879\u9700\u8981\u4f60\u5c3d\u5feb\u786e\u8ba4\u6216\u5904\u7406\u3002",                                                                                                                                                          // %d item(s) need your decision right now.
-	narrationTopFocus:                "\u5f53\u524d\u9996\u8981\u7126\u70b9\uff1a%s\u3002",                                                                                                                                                                                                      // Top focus right now: %s.
-	narrationLatestMoment:            "\u6700\u65b0\u91cd\u8981\u8fdb\u5c55\uff1a%s\u3002",                                                                                                                                                                                                      // Latest high-signal update: %s.
-	highlightNeedsYou:                "\u5f85\u4f60\u5904\u7406\uff1a%s\uff08%s\uff09",                                                                                                                                                                                                          // Action needed: %s (%s)
-	highlightCheckpointReady:         "\u5f85\u6838\u9a8c\u6210\u679c\uff1a%s \u2014\u2014 \u5173\u8054\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u53ef\u524d\u5f80\u5c01\u5b58\u8bc1\u636e",                                                                                                          // Ready to verify: %s — seal local proof on your Goal
-	highlightGoalDrift:               "\u8282\u594f\u63d0\u9192\uff1a%s \u2014\u2014 %s",                                                                                                                                                                                                        // Rhythm alert: %s — %s
-	highlightTopSpark:                "\u9ad8\u5951\u5408\u65b0\u70b9\u5b50\uff1a%s\uff08\u5951\u5408\u5ea6 %d%%\uff09",                                                                                                                                                                         // Top fresh spark: %s (%d%% fit)
-	highlightCompletedWork:           "\u8fd1\u671f\u5df2\u5b8c\u6210\uff1a%s",                                                                                                                                                                                                                  // Completed recently: %s
-	focusGoalSubtitle:                "\u5df2\u6838\u9a8c %d%% \u00b7 %s\u5de1\u68c0",                                                                                                                                                                                                           // %d%% verified · %s cadence
-	focusGoalLockedSubtitle:          "\u5df2\u9501\u6807\u51c6 v%d \u00b7 %s",                                                                                                                                                                                                                  // Contract v%d locked · %s
-	focusGoalReasonSubtitle:          "%s \u00b7 \u5df2\u6838\u9a8c %d%%",                                                                                                                                                                                                                       // %s · %d%% verified
-	focusWorkItemSubtitle:            "\u4efb\u52a1 #%d \u00b7 %s",                                                                                                                                                                                                                              // Task #%d · %s priority
-	focusWorkItemApprovalSubtitle:    "\u4efb\u52a1 #%d \u7b49\u5f85\u4f60\u7684\u6279\u51c6 \u00b7 %s",                                                                                                                                                                                         // Task #%d awaiting your approval · %s priority
-	focusWorkItemFailedSubtitle:      "\u4efb\u52a1 #%d \u6267\u884c\u5931\u8d25\u5f85\u6392\u67e5 \u00b7 %s",                                                                                                                                                                                   // Task #%d failed and needs recovery · %s priority
-	momentCheckpointVerifiedSummary:  "\u5df2\u6309\u9a8c\u6536\u6807\u51c6 v%d \u5b8c\u6210\u6838\u9a8c\uff08\u76ee\u6807\u603b\u8fdb\u5ea6 %d%%\uff09\u3002",                                                                                                                                  // Verified against contract rev #%d (%d%% goal progress).
-	momentCheckpointReadySummary:     "\u5173\u8054\u4efb\u52a1 #%d\u300c%s\u300d\u5df2\u5b8c\u6210\uff0c\u8bf7\u6838\u9a8c\u5e76\u5c01\u5b58\u672c\u5730\u8bc1\u636e\u3002",                                                                                                                    // Linked task #%d (%s) completed — verify and seal local proof on
-	momentCheckpointReadyProofLabel:  "\u4efb\u52a1 #%d \u5df2\u5b8c\u6210",                                                                                                                                                                                                                     // Task #%d completed
-	momentCheckpointReadyProofDetail: "\u8bf7\u5bf9\u7167\u6807\u51c6 v%[2]d \u6838\u9a8c\u68c0\u67e5\u70b9\u300c%[1]s\u300d\u3002",                                                                                                                                                             // Verify checkpoint %[1]q against contract rev #%[2]d.
-	momentContractRevLabel:           "\u6807\u51c6 v%d",                                                                                                                                                                                                                                        // Contract rev #%d
-	momentGoalDriftFallback:          "\u8be5\u76ee\u6807\u8282\u594f\u51fa\u73b0\u504f\u79fb\uff0c\u9700\u8981\u4f60\u8c03\u6574\u4f18\u5148\u7ea7\u6216\u8865\u5145\u6838\u9a8c\u8bc1\u636e\u3002",                                                                                            // Goal rhythm needs your steer or checkpoint evidence.
-	momentPercentComplete:            "\u5df2\u5b8c\u6210 %d%%",                                                                                                                                                                                                                                 // %d%% complete
-	momentGoalDriftDetail:            "\u5de1\u68c0\u8282\u594f\uff1a%s \u00b7 \u539f\u56e0\uff1a%s",                                                                                                                                                                                            // Cadence: %s · Reason: %s
-	momentTaskSummary:                "\u4efb\u52a1 #%d \u00b7 %s\uff08%s\uff09\u3002",                                                                                                                                                                                                          // Task #%d · %s (%s priority).
-	momentTaskLabel:                  "\u4efb\u52a1 #%d",                                                                                                                                                                                                                                        // Task #%d
-	momentTaskDetail:                 "\u72b6\u6001\uff1a%s \u00b7 \u4f18\u5148\u7ea7\uff1a%s",                                                                                                                                                                                                  // State: %s · Priority: %s
-	momentIdeaFitLabel:               "\u5951\u5408\u5ea6 %d%%",                                                                                                                                                                                                                                 // %d%% signal fit
-	momentMeetingFallbackTitle:       "\u5df2\u5f52\u6863\u672c\u5730\u4f1a\u8bae",                                                                                                                                                                                                              // Finalized local meeting
-	momentMeetingActionPrefix:        "\u884c\u52a8\u9879\uff1a%s",                                                                                                                                                                                                                              // Action items: %s
-	momentMeetingFallbackSummary:     "\u4f1a\u8bae\u5185\u5bb9\u5df2\u5728\u672c\u5730\u8f6c\u5199\u5e76\u5f52\u6863\u81f3\u8d44\u6599\u5e93\uff0c\u53ef\u63d0\u70bc\u8ddf\u8fdb\u4e8b\u9879\u3002",                                                                                            // Meeting audio transcribed and archived locally in your Library.
-	momentLocalTranscript:            "\u672c\u5730\u8f6c\u5199",                                                                                                                                                                                                                                // Local transcript
-	momentPocketTitle:                "\u968f\u624b\u8bb0 \u00b7 %s",                                                                                                                                                                                                                            // Pocket Note · %s
-	momentLocalScratchpad:            "\u672c\u5730\u968f\u624b\u8bb0",                                                                                                                                                                                                                          // Local scratchpad
-	momentDaysObserved:               "\u5df2\u89c2\u5bdf %d/%d \u5929",                                                                                                                                                                                                                         // %d/%d days observed
-	momentWikiProposalTitle:          "\u5f85\u5ba1\u6838 Wiki \u63d0\u6848\uff1a%s",                                                                                                                                                                                                            // Wiki proposal: %s
-	momentWikiProposalSummary:        "\u6d89\u53ca\u9875\u9762 %s\uff0c\u7b49\u5f85\u4f60\u5ba1\u6838\u5e76\u5408\u5e76\u5230\u4e2a\u4eba Wiki\u3002",                                                                                                                                          // Pending update for %s — review and merge into your Personal Wiki
-	momentWikiProposalProofLabel:     "\u5f85\u5ba1\u6838\u63d0\u6848",                                                                                                                                                                                                                          // Pending wiki review
-	momentAutomationFailedTitle:      "\u81ea\u52a8\u5316\u6267\u884c\u5931\u8d25\uff1a%s",                                                                                                                                                                                                      // Automation failed: %s
-	momentAutomationFailedSummary:    "\u6700\u8fd1\u4e00\u6b21\u8fd0\u884c\u5931\u8d25\uff1a%s",                                                                                                                                                                                                // Recent run failed: %s
-	momentAutomationFailedFallback:   "\u8be5\u81ea\u52a8\u5316\u6700\u8fd1\u4e00\u6b21\u8fd0\u884c\u5931\u8d25\uff0c\u9700\u8981\u6392\u67e5\u914d\u7f6e\u6216\u8f93\u5165\u6e90\u3002",                                                                                                        // Recent automation run failed and needs inspection.
-	momentAutomationSucceededTitle:   "\u81ea\u52a8\u5316\u5df2\u5b8c\u6210\uff1a%s",                                                                                                                                                                                                            // Automation finished: %s
-	momentAutomationProofFailed:      "\u8fd0\u884c\u5931\u8d25",                                                                                                                                                                                                                                // Run failed
-	momentAutomationProofSucceeded:   "\u8fd0\u884c\u5b8c\u6210",                                                                                                                                                                                                                                // Run succeeded
-	momentConversationTitle:          "\u5bf9\u8bdd\u7ebf\u7d22 \u00b7 %s",                                                                                                                                                                                                                      // Conversation highlight · %s
-	momentConversationFallbackRoom:   "\u5de5\u4f5c\u533a\u5bf9\u8bdd",                                                                                                                                                                                                                          // Workspace chat
-	momentConversationProofLabel:     "\u8fd1\u671f\u5bf9\u8bdd",                                                                                                                                                                                                                                // Recent discussion
-	feedbackFallbackSubject:          "\u52a8\u6001\u66f4\u65b0",                                                                                                                                                                                                                                // Moments update
-	feedbackRuleTellSooner:           "%s -> \u7acb\u5373\u63d0\u9192",                                                                                                                                                                                                                          // %s -> Tell now
-	feedbackRuleLater:                "%s -> \u665a\u70b9\u8ddf\u8fdb",                                                                                                                                                                                                                          // %s -> Follow up later
-	feedbackRuleSilent:               "%s -> \u4fdd\u6301\u9759\u9ed8",                                                                                                                                                                                                                          // %s -> Stay silent
-	feedbackPocketPrefix:             "- [\u52a8\u6001] ",                                                                                                                                                                                                                                       // - [Moment]
-	ideaWorkItemWhyUnlinked:          "\u4efb\u52a1 #%d\uff08%s\uff0c%s\uff09\u5c1a\u672a\u5173\u8054\u5230\u4efb\u4f55\u76ee\u6807\uff0c\u5bb9\u6613\u5728\u96f6\u6563\u5904\u7406\u4e2d\u5931\u53bb\u4e3b\u7ebf\u3002",                                                                        // Task #%d (%s, %s priority) has no linked Goal yet.
-	ideaWorkItemWhyFailed:            "\u4efb\u52a1 #%d \u6267\u884c\u5931\u8d25\uff0c\u5efa\u8bae\u62c6\u89e3\u6062\u590d\u65b9\u6848\u5e76\u8bbe\u7f6e\u53ef\u9a8c\u8bc1\u68c0\u67e5\u70b9\u3002",                                                                                             // Task #%d failed and needs a clearer recovery contract or retry s
-	ideaWorkItemWhyStalled:           "\u4efb\u52a1 #%d \u5df2\u5904\u4e8e\u300c%s\u300d\u72b6\u6001 %d \u5929\uff0c\u5c1a\u672a\u5f62\u6210\u95ed\u73af\u3002",                                                                                                                                 // Task #%d has stayed %s for %d days without closing the loop.
-	ideaWorkItemSummaryFallback:      "\u5c06\u8fd9\u9879\u672a\u95ed\u73af\u4efb\u52a1\u6c89\u6dc0\u4e3a\u6709\u660e\u786e\u5b8c\u6210\u5b9a\u4e49\u548c\u68c0\u67e5\u70b9\u7684\u65b9\u6848\uff0c\u907f\u514d\u53cd\u590d\u6401\u7f6e\u3002",                                                  // Turn this stalled or unlinked task into a scoped local brief wit
-	ideaWorkItemFirstStep:            "\u660e\u786e\u53ef\u9a8c\u8bc1\u7684\u5b8c\u6210\u6807\u51c6\uff0c\u6216\u628a\u6700\u5c0f\u53ef\u6267\u884c\u7b2c\u4e00\u6b65\u4ea4\u7ed9 Another Me \u63a8\u8fdb\u3002",                                                                                // Define verifiable completion criteria or assign the next step.
-	ideaWorkItemFailedFirstStep:      "\u67e5\u770b\u4efb\u52a1 #%d \u7684\u5931\u8d25\u539f\u56e0\uff0c\u5b9a\u4f4d\u6839\u56e0\u540e\u8865\u5145\u9a8c\u8bc1\u6b65\u9aa4\u5e76\u91cd\u65b0\u8fd0\u884c\u3002",                                                                                 // Inspect the failure log on task #%d, fix the root cause, and re-
-	ideaPocketEvidenceLabel:          "\u968f\u624b\u8bb0 \u00b7 %s",                                                                                                                                                                                                                            // Pocket Note · %s
-	ideaPocketSummary:                "\u8bb0\u5f55\u4e8e %s \u7684\u968f\u624b\u8bb0\u3002\u53ef\u5c06\u8fd9\u6761\u7075\u611f\u8fdb\u4e00\u6b65\u660e\u786e\u4e3a\u53ef\u6267\u884c\u65b9\u6848\u6216\u957f\u671f\u76ee\u6807\u3002",                                                          // Captured in Pocket Notes on %s. Expand this hunch into a plan.
-	ideaPocketWhyNow:                 "%s \u8bb0\u4e0b\u7684\u60f3\u6cd5\u5c1a\u672a\u8f6c\u5316\u4e3a\u4efb\u52a1\u6216\u76ee\u6807\uff0c\u8d81\u4e0a\u4e0b\u6587\u65b0\u9c9c\u53ca\u65f6\u843d\u5730\u3002",                                                                                   // Recent Pocket Note from %s not yet linked to any active Goal or
-	ideaPocketFirstStep:              "\u8ba9 Another Me \u68c0\u7d22\u76f8\u5173\u4e2a\u4eba Wiki \u4e0e\u8fd1\u671f\u8bb0\u5f55\uff0c\u5148\u8349\u62df\u4e00\u4e2a\u4e09\u6b65\u843d\u5730\u8ba1\u5212\u3002",                                                                                // Ask Another Me to gather related Wiki notes and draft a minimal
-	ideaMeetingFallbackTitle:         "\u8fd1\u671f\u672c\u5730\u4f1a\u8bae",                                                                                                                                                                                                                    // Recent recorded meeting
-	ideaMeetingWhyCount:              "%s \u7ed3\u675f\u7684\u4f1a\u8bae\u4ea7\u51fa %d \u9879\u5f85\u8ddf\u8fdb\u884c\u52a8\u9879\uff0c\u5c1a\u672a\u7eb3\u5165\u76ee\u6807\u8ddf\u8e2a\u3002",                                                                                                 // Finalized meeting from %s surfaced %d action items awaiting foll
-	ideaMeetingWhyOpen:               "%s \u7ed3\u675f\u7684\u4f1a\u8bae\u5305\u542b\u5f85\u843d\u5b9e\u7ed3\u8bba\u4e0e\u8ddf\u8fdb\u4e8b\u9879\u3002",                                                                                                                                         // Finalized meeting from %s contains decisions and follow-ups read
-	ideaMeetingSummaryFallback:       "\u628a\u672c\u6b21\u4f1a\u8bae\u8fbe\u6210\u7684\u7ed3\u8bba\u4e0e\u884c\u52a8\u9879\u62c6\u89e3\u4e3a\u53ef\u9a8c\u8bc1\u68c0\u67e5\u70b9\uff0c\u786e\u4fdd\u9010\u9879\u95ed\u73af\u3002",                                                              // Turn the decisions and follow-ups from this meeting into verifia
-	ideaMeetingFirstStepFallback:     "\u63d0\u53d6\u4f1a\u8bae\u7eaa\u8981\u4e2d\u7684\u6838\u5fc3\u627f\u8bfa\uff0c\u9010\u4e00\u5173\u8054\u4efb\u52a1\u5e76\u8bb0\u5f55\u5b8c\u6210\u8bc1\u636e\u3002",                                                                                      // Extract the top commitments from the meeting notes and verify ea
-	ideaUndercurrentEvidenceLabel:    "\u751f\u6d3b\u6f5c\u6d41 \u00b7 %s",                                                                                                                                                                                                                      // Undercurrent · %s
-	ideaUndercurrentWhyNow:           "\u5728\u751f\u6d3b\u70bc\u91d1\u4e2d\u8fde\u7eed\u89c2\u5bdf\u4e86 %d/%d \u4e2a\u6d3b\u8dc3\u65e5\uff0c\u5df2\u5f62\u6210\u7a33\u5b9a\u8282\u5f8b\u4fe1\u53f7\u3002",                                                                                     // Observed across %d/%d active days in Life Alchemy.
-	ideaUndercurrentFirstStep:        "\u5347\u683c\u4e3a\u6bcf\u5468\u5de1\u68c0\u76ee\u6807\uff0c\u5e76\u8bbe\u7f6e\u5b89\u9759\u65f6\u6bb5\u62a4\u680f\u4ee5\u6301\u7eed\u5de9\u56fa\u8282\u5f8b\u3002",                                                                                      // Promote to a quiet weekly Goal with calm review boundaries.
-	ideaCrossSourceSummary:           "\u6765\u81ea%s\u7684\u591a\u6761\u672c\u5730\u8bb0\u5f55\u90fd\u6307\u5411\u540c\u4e00\u4e3b\u9898\uff0c\u5efa\u8bae\u6574\u5408\u4e3a\u4e00\u4e2a\u6e05\u6670\u7684\u53ef\u6267\u884c\u65b9\u6848\u3002",                                                // Multiple local sources converged on this topic across %s. Consol
-	ideaCrossSourceWhyNow:            "\u5728 %d \u6761\u672c\u5730\u8bb0\u5f55\u4e2d\u68c0\u6d4b\u5230\u8de8\u6e90\u4e3b\u9898\u5171\u632f\uff08%s\uff09\uff0c\u8bf4\u660e\u8be5\u8bae\u9898\u503c\u5f97\u4f18\u5148\u63a8\u8fdb\u3002",                                                        // Cross-source overlap detected across %d local records (%s).
-	ideaCrossSourceFirstStep:         "\u8ba9 Another Me \u7efc\u5408\u8fd9\u4e9b\u5173\u8054\u8bb0\u5f55\uff0c\u63d0\u70bc\u95ee\u9898\u6e05\u5355\u5e76\u4ea7\u51fa\u9996\u4e2a\u53ef\u9a8c\u8bc1\u91cc\u7a0b\u7891\u3002",                                                                    // Ask Another Me to synthesize these linked local sources into one
-	ideaWikiSemanticWhyNow:           "\u4e0e\u53e6\u5916 %d \u7bc7\u4e2a\u4eba Wiki \u9875\u9762\u5b58\u5728\u4e3b\u9898\u5173\u8054\uff0c\u9002\u5408\u6c47\u603b\u4e3a\u7ed3\u6784\u5316\u4e13\u9898\u3002",                                                                                  // Semantically linked with %d related Personal Wiki pages.
-	ideaWikiSingleWhyNow:             "\u8fd1\u671f\u66f4\u65b0\u7684\u4e2a\u4eba Wiki \u4e3b\u9898\uff0c\u53ef\u8fdb\u4e00\u6b65\u8854\u63a5\u4e3a\u5177\u4f53\u76ee\u6807\u6216\u63a8\u8fdb\u4efb\u52a1\u3002",                                                                                // Recent Personal Wiki entry ready to connect with your active Goa
-	ideaWikiSummaryFallback:          "\u4e2a\u4eba Wiki \u5df2\u6c89\u6dc0\u8be5\u4e3b\u9898\u7684\u80cc\u666f\u8d44\u6599\uff0c\u53ef\u8f6c\u5316\u4e3a\u53ef\u6267\u884c\u7684\u76ee\u6807\u7b80\u62a5\u6216\u68c0\u67e5\u6e05\u5355\u3002",                                                  // Your Personal Wiki captured structured notes on this topic. Turn
-	ideaWikiFirstStep:                "\u8ba9 Another Me \u4e32\u8054\u76f8\u5173 Wiki \u9875\u9762\u5e76\u63d0\u51fa\u4e0b\u4e00\u6b65\u6700\u5c0f\u9a8c\u8bc1\u52a8\u4f5c\u3002",                                                                                                              // Ask Another Me to cross-link related Wiki pages and propose a co
-	ideaWikiProposalWhyNow:           "\u5f85\u5ba1\u6838\u7684 Wiki \u63d0\u6848\uff08%s\uff09\u6307\u51fa\u4e86\u5177\u4f53\u7684\u77e5\u8bc6\u8865\u5145\u6216\u6d41\u7a0b\u6539\u8fdb\u70b9\u3002",                                                                                          // Pending Wiki proposal on %s reflects a concrete knowledge or wor
-	ideaWikiProposalFirstStep:        "\u5148\u5ba1\u6838\u5e76\u5408\u5e76\u8fd9\u6761 Wiki \u63d0\u6848\uff0c\u518d\u786e\u8ba4\u662f\u5426\u9700\u8981\u6d3e\u751f\u540e\u7eed\u6267\u884c\u4efb\u52a1\u3002",                                                                                // Review and merge the pending Wiki proposal, then confirm whether
-	ideaConversationEvidenceLabel:    "\u5bf9\u8bdd \u00b7 %s",                                                                                                                                                                                                                                  // Chat · %s
-	ideaConversationSummary:          "\u63d0\u70bc\u81ea\u4f60\u5728\u300c%s\u300d\u4e2d\u7684\u8fd1\u671f\u5bf9\u8bdd\uff0c\u5efa\u8bae\u8d81\u4e0a\u4e0b\u6587\u6e05\u6670\u8f6c\u5316\u4e3a\u7ed3\u6784\u5316\u70b9\u5b50\u6216\u4efb\u52a1\u3002",                                          // Surfaced in your recent conversation in %s. Capture the core int
-	ideaConversationWhyNow:           "\u8fd1\u671f\u5728\u5bf9\u8bdd\uff08%s\uff09\u4e2d\u660e\u786e\u63d0\u5230\u4f46\u5c1a\u672a\u5efa\u5355\u6216\u7eb3\u5165\u76ee\u6807\u8ddf\u8fdb\u3002",                                                                                                // Mentioned in recent workspace chat (%s) without a linked task or
-	ideaConversationFirstStep:        "\u8ba9 Another Me \u6574\u7406\u5bf9\u8bdd\u4e0a\u4e0b\u6587\u5e76\u62c6\u51fa\u7b2c\u4e00\u6b65\u53ef\u6267\u884c\u4efb\u52a1\u3002",                                                                                                                    // Clarify the exact deliverable with Another Me and convert it int
-	ideaDocumentEvidenceLabel:        "\u6587\u6863 \u00b7 %s",                                                                                                                                                                                                                                  // Document · %s
-	ideaDocumentSummary:              "\u8fd1\u671f\u66f4\u65b0\u7684\u5de5\u4f5c\u533a\u6587\u6863\u5305\u542b\u5f85\u63a8\u8fdb\u65b9\u6848\uff0c\u9002\u5408\u63d0\u70bc\u51fa\u5173\u952e\u68c0\u67e5\u70b9\u6301\u7eed\u8ddf\u8e2a\u3002",                                                  // Recently updated workspace document ready to turn into concrete
-	ideaDocumentWhyNow:               "\u6587\u6863\u8fd1\u671f\u521a\u6709\u66f4\u65b0\uff08%s\uff09\uff0c\u4f46\u5c1a\u672a\u7ed1\u5b9a\u5230\u8fdb\u884c\u4e2d\u7684\u76ee\u6807\u3002",                                                                                                      // Updated document (%s) has no linked active Goal yet.
-	ideaDocumentFirstStep:            "\u4ece\u8be5\u6587\u6863\u4e2d\u63d0\u70bc 2 \u5230 3 \u6761\u53ef\u9a8c\u8bc1\u9a8c\u6536\u6807\u51c6\u5e76\u5347\u683c\u4e3a\u76ee\u6807\u3002",                                                                                                        // Extract 2-3 verifiable acceptance criteria from this document an
-	ideaAutomationWhyFailed:          "\u81ea\u52a8\u5316\u300c%s\u300d\u8fd1\u671f\u8fd0\u884c\u5931\u8d25\uff0c\u5efa\u8bae\u6392\u67e5\u6545\u969c\u5e76\u52a0\u56fa\u7a33\u5b9a\u6027\u3002",                                                                                                // Automation %q failed recently — fix its trigger or workflow to r
-	ideaAutomationFirstStep:          "\u67e5\u770b\u8be5\u81ea\u52a8\u5316\u7684\u5931\u8d25\u65e5\u5fd7\uff0c\u4fee\u590d\u4f9d\u8d56\u6216\u89c4\u5219\u540e\u624b\u52a8\u91cd\u8dd1\u9a8c\u8bc1\u3002",                                                                                      // Inspect the failed run output in chat, repair the broken depende
-	tagFollowUp:                      "\u8ddf\u8fdb",                                                                                                                                                                                                                                            // follow-up
-	tagTask:                          "\u4efb\u52a1",                                                                                                                                                                                                                                            // task
-	tagPocketNote:                    "\u968f\u624b\u8bb0",                                                                                                                                                                                                                                      // pocket-note
-	tagCapture:                       "\u7075\u611f",                                                                                                                                                                                                                                            // capture
-	tagMeeting:                       "\u4f1a\u8bae",                                                                                                                                                                                                                                            // meeting
-	tagCommitments:                   "\u627f\u8bfa\u95ed\u73af",                                                                                                                                                                                                                                // commitments
-	tagRhythm:                        "\u8282\u5f8b",                                                                                                                                                                                                                                            // rhythm
-	tagUndercurrent:                  "\u6f5c\u6d41\u89c2\u5bdf",                                                                                                                                                                                                                                // undercurrent
-	tagWiki:                          "\u77e5\u8bc6\u5e93",                                                                                                                                                                                                                                      // wiki
-	tagSynthesis:                     "\u7efc\u5408\u63d0\u70bc",                                                                                                                                                                                                                                // synthesis
-	tagCrossSource:                   "\u8de8\u6e90\u5171\u632f",                                                                                                                                                                                                                                // cross-source
-	tagConversation:                  "\u5bf9\u8bdd\u7ebf\u7d22",                                                                                                                                                                                                                                // conversation
-	tagDocument:                      "\u6587\u6863\u6c89\u6dc0",                                                                                                                                                                                                                                // document
-	tagAutomation:                    "\u81ea\u52a8\u5316",                                                                                                                                                                                                                                      // automation
-	tagReliability:                   "\u7a33\u5b9a\u6027",                                                                                                                                                                                                                                      // reliability
-	healthApprovalNeeded:             "\u6709\u5173\u8054\u4efb\u52a1\u6b63\u5728\u7b49\u5f85\u4f60\u7684\u6279\u51c6\u3002",                                                                                                                                                                    // A linked task is waiting for your approval.
-	healthWorkItemFailed:             "\u6709\u5173\u8054\u4efb\u52a1\u6267\u884c\u5931\u8d25\uff0c\u9700\u8981\u4f60\u6392\u67e5\u5904\u7406\u3002",                                                                                                                                            // A linked task failed and needs your review.
-	healthWorkItemWaiting:            "\u6709\u5173\u8054\u4efb\u52a1\u6b63\u5728\u7b49\u5f85\u8865\u5145\u4fe1\u606f\u6216\u8f93\u5165\u3002",                                                                                                                                                  // A linked task is currently waiting on input.
-	healthCheckpointReady:            "\u5173\u8054\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u8bf7\u524d\u5f80\u6838\u9a8c\u68c0\u67e5\u70b9\u5e76\u5c01\u5b58\u672c\u5730\u8bc1\u636e\u3002",                                                                                                        // A linked task completed — verify the checkpoint with local proof
-	healthPastTargetDate:             "\u5df2\u8d85\u8fc7\u76ee\u6807\u65e5\u671f %s\uff0c\u5f53\u524d\u5df2\u6838\u9a8c\u8fdb\u5ea6\u4e3a %d%%\u3002",                                                                                                                                          // Target date %s has passed with %d%% verified.
-	healthCadenceOverdue:             "\u5df2\u8d85\u8fc7\u300c%s\u300d\u5de1\u68c0\u5468\u671f\u672a\u66f4\u65b0\u8fdb\u5c55\uff0c\u5efa\u8bae\u53ca\u65f6\u590d\u76d8\u3002",                                                                                                                  // No recent %s check-in recorded for this Goal.
-	healthBehindSchedule:             "\u5f53\u524d\u5df2\u6838\u9a8c\u8fdb\u5ea6\uff08%d%%\uff09\u843d\u540e\u4e8e\u76ee\u6807\u65e5 %s \u7684\u65f6\u95f4\u7ebf\u3002",                                                                                                                        // Progress (%d%%) is trailing behind the %s target date.
-	goalDefaultFirstStep:             "\u5b8c\u6210\u524d\u671f\u73b0\u72b6\u68b3\u7406\u5e76\u8bb0\u5f55\u672c\u5730\u57fa\u7ebf\u8bc1\u636e",                                                                                                                                                  // Complete the initial local baseline check and capture evidence
-	goalDefaultFinalCheckpoint:       "\u4f7f\u7528\u672c\u5730\u53ef\u9a8c\u8bc1\u8bc1\u636e\u5b8c\u6210\u6700\u7ec8\u6210\u679c\u9a8c\u6536",                                                                                                                                                  // Verify final outcome with host-side local evidence
-	goalDefaultWritePolicy:           "\u4ec5\u672c\u5730\u8d77\u8349\uff1b\u5916\u53d1\u524d\u5148\u8be2\u95ee\u6211",                                                                                                                                                                          // Draft locally; ask before sending externally
-	goalDefaultQuietHours:            "\u672c\u5730 22:00 - 08:00",                                                                                                                                                                                                                              // 22:00 - 08:00 local
-	goalSpawnWritePolicy:             "\u5199\u5165\u4e0e\u5916\u53d1\u7b56\u7565\uff1a%s",                                                                                                                                                                                                      // Write policy: %s
-	goalSpawnBudgetCap:               "\u9884\u7b97/\u52a8\u4f5c\u4e0a\u9650\uff1a%s",                                                                                                                                                                                                           // Budget cap: %s
-	goalSpawnQuietHours:              "\u9759\u9ed8\u65f6\u6bb5\uff1a%s",                                                                                                                                                                                                                        // Quiet hours: %s
-	goalSpawnNotes:                   "\u62a4\u680f\u8bf4\u660e\uff1a%s",                                                                                                                                                                                                                        // Notes: %s
-	goalSpawnBoundariesHeader:        "\u76ee\u6807\u6807\u51c6 v%d \u6267\u884c\u8fb9\u754c\uff1a\n- %s",                                                                                                                                                                                       // Goal contract rev #%d boundaries: - %s
-	goalNextVerifyCheckpoint:         "\u5173\u8054\u4efb\u52a1 #%d \u5df2\u5b8c\u6210\uff0c\u5efa\u8bae\u7acb\u5373\u6838\u9a8c\u68c0\u67e5\u70b9\u300c%s\u300d\u5e76\u5c01\u5b58\u672c\u5730\u8bc1\u636e\u3002",                                                                               // Task #%d finished — verify checkpoint %q and seal local proof.
-	goalNextApproveTask:              "\u5173\u8054\u4efb\u52a1 #%d\u300c%s\u300d\u6b63\u5728\u7b49\u5f85\u4f60\u7684\u6279\u51c6\uff0c\u786e\u8ba4\u540e\u5373\u53ef\u7ee7\u7eed\u63a8\u8fdb\u3002",                                                                                            // Review and approve linked task #%d (%s) so execution can continu
-	goalNextReviewFailed:             "\u5173\u8054\u4efb\u52a1 #%d\u300c%s\u300d\u6267\u884c\u5931\u8d25\uff0c\u5efa\u8bae\u5148\u6392\u67e5\u5931\u8d25\u539f\u56e0\u518d\u91cd\u8dd1\u6062\u590d\u3002",                                                                                      // Inspect failed task #%d (%s) and dispatch a recovery step.
-	goalNextUnblockTask:              "\u5173\u8054\u4efb\u52a1 #%d\u300c%s\u300d\u5904\u4e8e\u7b49\u5f85\u8f93\u5165\u72b6\u6001\uff0c\u8865\u5145\u4e0a\u4e0b\u6587\u5373\u53ef\u89e3\u9664\u963b\u585e\u3002",                                                                                // Provide missing input on waiting task #%d (%s) to unblock progre
-	goalNextMarkAchieved:             "\u5168\u90e8\u68c0\u67e5\u70b9\u5df2\u6838\u9a8c\u901a\u8fc7\uff0c\u53ef\u4ee5\u5c06\u8be5\u76ee\u6807\u6807\u8bb0\u4e3a\u300c\u5df2\u8fbe\u6210\u300d\u3002",                                                                                            // All checkpoints are verified — mark this Goal as achieved.
-	goalNextLockContract:             "\u786e\u8ba4\u9a8c\u6536\u68c0\u67e5\u70b9\u4e0e\u62a4\u680f\u65e0\u8bef\u540e\uff0c\u5efa\u8bae\u5148\u9501\u5b9a\u6807\u51c6\u518d\u4ea4\u7531 Another Me \u63a8\u8fdb\u3002",                                                                          // Review your acceptance checkpoints and lock the criteria before
-	goalNextSpawnTask:                "\u4e3a\u672a\u542f\u52a8\u7684\u68c0\u67e5\u70b9\u300c%s\u300d\u6d3e\u53d1\u5de5\u4f5c\u9879\uff0c\u4ea4\u7ed9 Another Me \u5f00\u59cb\u6267\u884c\u3002",                                                                                                // Spawn a Work Item for checkpoint %q so Another Me can start exec
-	goalNextSpawnFirstTask:           "\u4e3a\u8be5\u76ee\u6807\u8865\u5145\u53ef\u9a8c\u8bc1\u68c0\u67e5\u70b9\uff0c\u6216\u76f4\u63a5\u6d3e\u53d1\u9996\u4e2a\u5de5\u4f5c\u9879\u542f\u52a8\u63a8\u8fdb\u3002",                                                                                // Break down this Goal into its first linked Work Item or add veri
-	goalNextCheckin:                  "\u8be5\u76ee\u6807\u5f53\u524d\u8fdb\u5ea6\u504f\u79bb\uff08%s\uff09\uff0c\u5efa\u8bae\u5411 Another Me \u53d1\u9001\u8f6c\u5411\u6307\u4ee4\u6216\u66f4\u65b0\u91cc\u7a0b\u7891\u3002",                                                                  // This Goal is drifting (%s) — send a steering update or adjust th
-	goalNextMonitor:                  "\u5173\u8054\u4efb\u52a1 #%d\u300c%s\u300d\u6b63\u5728\u63a8\u8fdb\u4e2d\uff0c\u5b8c\u6210\u540e\u5373\u53ef\u6838\u9a8c\u5bf9\u5e94\u68c0\u67e5\u70b9\u3002",                                                                                            // Linked task #%d (%s) is in progress — verify its checkpoint once
-	goalRecFromIdeaRationale:         "\u6765\u81ea\u300c%s\u300d\u7684\u9ad8\u5951\u5408\u70b9\u5b50\uff08\u5951\u5408\u5ea6 %d%%\uff09\uff1a%s",                                                                                                                                               // High-signal %s spark (%d%% fit): %s
-	goalRecFromTasksTitle:            "\u95ed\u73af\u300c%[2]s\u300d\u76f8\u5173\u7684 %[1]d \u9879\u5f85\u529e\u4efb\u52a1",                                                                                                                                                                    // Close %[1]d open tasks around %[2]s
-	goalRecFromTasksOutcome:          "\u5c06\u56f4\u7ed5\u8be5\u4e3b\u9898\u7684 %d \u9879\u96f6\u6563/\u505c\u6ede\u4efb\u52a1\u7edf\u4e00\u6536\u53e3\uff0c\u6309\u53ef\u9a8c\u8bc1\u6807\u51c6\u9010\u4e00\u5b8c\u6210\u95ed\u73af\u3002",                                                   // Consolidate and finish %d unlinked open/stalled tasks around thi
-	goalRecFromTasksRationale:        "\u68c0\u6d4b\u5230 %d \u9879\u56f4\u7ed5\u540c\u4e00\u4e3b\u9898\u7684\u5f85\u529e\u6216\u505c\u6ede\u4efb\u52a1\u5c1a\u672a\u7eb3\u5165\u76ee\u6807\u7edf\u7b79\u3002",                                                                                  // %d active or stalled Work Items share this topic without an umbr
-	goalRecCheckpointAuditTasks:      "\u68b3\u7406\u5173\u8054\u4efb\u52a1\u5e76\u786e\u8ba4\u4f18\u5148\u987a\u5e8f",                                                                                                                                                                          // Triage linked tasks and confirm priority order
-	goalRecCheckpointCloseTasks:      "\u5b8c\u6210\u6838\u5fc3\u5173\u8054\u4efb\u52a1\u5e76\u6e05\u96f6\u5931\u8d25\u963b\u585e\u9879",                                                                                                                                                        // Complete core linked Work Items with zero open failures
-	goalRecFromSignalsRationale:      "\u8be5\u4e3b\u9898\u5df2\u5728 %d \u4e2a\u672c\u5730\u6765\u6e90\uff08%s\uff09\u4e2d\u53cd\u590d\u51fa\u73b0\uff0c\u4f46\u5c1a\u672a\u5efa\u7acb\u5bf9\u5e94\u76ee\u6807\u3002",                                                                          // Recurring theme across %d local sources (%s) with no active Goal
-	goalRecFromAutomationTitle:       "\u7a33\u5b9a\u5316\u81ea\u52a8\u5316\u6d41\u7a0b\uff1a%s",                                                                                                                                                                                                // Stabilize recurring automation: %s
-	goalRecFromAutomationOutcome:     "\u5b9a\u4f4d\u5e76\u4fee\u590d\u81ea\u52a8\u5316\u300c%s\u300d\u7684\u8fd1\u671f\u5931\u8d25\u539f\u56e0\uff0c\u9a8c\u8bc1\u8fde\u7eed 3 \u6b21\u7a33\u5b9a\u65e0\u62a5\u9519\u8fd0\u884c\u3002",                                                         // Resolve recent failures in automation %q and verify 3 consecutiv
-	goalRecFromAutomationRationale:   "\u81ea\u52a8\u5316\u300c%s\u300d\u8fd1\u671f\u51fa\u73b0\u5931\u8d25\u8bb0\u5f55\uff0c\u5efa\u8bae\u8bbe\u4e3a\u76ee\u6807\u5f7b\u5e95\u4fee\u590d\u5e76\u8ddf\u8e2a\u7a33\u5b9a\u6027\u3002",                                                            // Automation %q failed recently and currently has no Goal tracking
-	goalRecAutomationCp1:             "\u4ece\u6700\u8fd1\u5931\u8d25\u8fd0\u884c\u8bb0\u5f55\u4e2d\u5b9a\u4f4d\u6839\u56e0",                                                                                                                                                                    // Diagnose failure cause from recent run output
-	goalRecAutomationCp2:             "\u4fee\u590d\u914d\u7f6e\u6216\u4f9d\u8d56\u5e76\u5b8c\u6210\u4e00\u6b21\u624b\u52a8\u91cd\u8dd1\u9a8c\u8bc1",                                                                                                                                            // Fix configuration or dependency and pass a manual re-run
-	goalRecAutomationCp3:             "\u6838\u9a8c\u8fde\u7eed 3 \u6b21\u5b9a\u65f6\u8fd0\u884c\u7a33\u5b9a\u6210\u529f",                                                                                                                                                                       // Verify 3 consecutive clean scheduled runs
-	goalRecFromWikiBacklogTitle:      "\u5ba1\u6838\u5e76\u5408\u5e76 %d \u6761\u5f85\u5904\u7406\u4e2a\u4eba Wiki \u63d0\u6848",                                                                                                                                                                // Review and merge %d pending Personal Wiki proposals
-	goalRecFromWikiBacklogOutcome:    "\u6e05\u7a7a\u5f53\u524d\u79ef\u538b\u7684\u4e2a\u4eba Wiki \u5199\u5165\u63d0\u6848\uff0c\u4fdd\u6301\u4e2a\u4eba\u77e5\u8bc6\u5e93\u4e0e\u6700\u65b0\u4e8b\u5b9e\u3001\u51b3\u7b56\u540c\u6b65\u3002",                                                  // Clear the pending Personal Wiki proposal queue so your knowledge
-	goalRecFromWikiBacklogRationale:  "\u5f53\u524d\u6709 %d \u6761\u5f85\u5ba1\u6838\u7684\u4e2a\u4eba Wiki \u63d0\u6848\u5c1a\u672a\u5408\u5e76\u5904\u7406\u3002",                                                                                                                            // You have %d pending Wiki proposals awaiting review.
-	goalRecWikiCp1:                   "\u9010\u6761\u6838\u5bf9 Wiki \u63d0\u6848\u5185\u5bb9\u4e0e\u5f15\u7528\u6765\u6e90",                                                                                                                                                                    // Review pending Wiki proposals and accept or refine citations
-	goalRecWikiCp2:                   "\u6838\u9a8c\u53d1\u5e03\u540e\u7684\u4e2a\u4eba Wiki \u5df2\u5b8c\u6574\u6536\u5f55\u66f4\u65b0",                                                                                                                                                        // Verify published Personal Wiki reflects all accepted updates
-	originManual:                     "\u624b\u52a8\u7075\u611f",                                                                                                                                                                                                                                // Manual spark
-	originWikiCollision:              "Wiki \u5173\u8054",                                                                                                                                                                                                                                       // Wiki connection
-	originLocalPattern:               "\u672c\u5730\u6a21\u5f0f",                                                                                                                                                                                                                                // Local pattern
-	originPocketNote:                 "\u968f\u624b\u8bb0",                                                                                                                                                                                                                                      // Pocket note
-	originUnmetPromise:               "\u672a\u95ed\u73af\u627f\u8bfa",                                                                                                                                                                                                                          // Unmet promise
-	originUndercurrent:               "\u751f\u6d3b\u6f5c\u6d41",                                                                                                                                                                                                                                // Undercurrent
-	originMeeting:                    "\u672c\u5730\u4f1a\u8bae",                                                                                                                                                                                                                                // Meeting
+	sourceGoalContract:               "\u76ee\u6807",                                                                                                                                                                             // Goals
+	sourceGoals:                      "\u76ee\u6807",                                                                                                                                                                             // Goals
+	sourceWorkItems:                  "\u4efb\u52a1",                                                                                                                                                                             // Tasks
+	sourceIdeasDesk:                  "\u70b9\u5b50",                                                                                                                                                                             // Ideas
+	sourceMeetings:                   "\u4f1a\u8bae",                                                                                                                                                                             // Meetings
+	sourceMeetingMemo:                "\u4f1a\u8bae\u624b\u8bb0",                                                                                                                                                                 // Meeting notes
+	sourcePocketNotes:                "\u968f\u624b\u8bb0",                                                                                                                                                                       // Pocket Notes
+	sourceLifeAlchemy:                "\u957f\u671f\u89c2\u5bdf",                                                                                                                                                                 // Long-term observations
+	sourcePersonalWiki:               "\u4e2a\u4eba Wiki",                                                                                                                                                                        // Personal Wiki
+	sourceConversations:              "\u8fd1\u671f\u5bf9\u8bdd",                                                                                                                                                                 // Conversations
+	sourceDocuments:                  "\u6587\u6863",                                                                                                                                                                             // Documents
+	sourceAutomations:                "\u81ea\u52a8\u5316",                                                                                                                                                                       // Automations
+	sourceTrackingItems:              "\u5f85\u8ddf\u8fdb\u627f\u8bfa",                                                                                                                                                           // Commitments
+	sourceCompiledMemory:             "\u6bcf\u65e5\u8bb0\u5fc6",                                                                                                                                                                 // Daily Memory
+	priorityUrgent:                   "\u7d27\u6025",                                                                                                                                                                             // urgent
+	priorityHigh:                     "\u8f83\u91cd\u8981",                                                                                                                                                                       // high
+	priorityMedium:                   "\u5e38\u89c4",                                                                                                                                                                             // medium
+	priorityLow:                      "\u4e0d\u6025",                                                                                                                                                                             // low
+	stateOpen:                        "\u5f85\u5904\u7406",                                                                                                                                                                       // open
+	stateInProgress:                  "\u8fdb\u884c\u4e2d",                                                                                                                                                                       // in progress
+	stateWaiting:                     "\u7b49\u4f60\u786e\u8ba4",                                                                                                                                                                 // waiting
+	stateWaitingApproval:             "\u7b49\u4f60\u70b9\u5934",                                                                                                                                                                 // awaiting approval
+	stateRunning:                     "\u8fd0\u884c\u4e2d",                                                                                                                                                                       // running
+	stateFailed:                      "\u9047\u5230\u5361\u70b9",                                                                                                                                                                 // failed
+	stateVerified:                    "\u5df2\u5b8c\u6210",                                                                                                                                                                       // done
+	cadenceDaily:                     "\u6bcf\u5929",                                                                                                                                                                             // daily
+	cadenceWeekly:                    "\u6bcf\u5468",                                                                                                                                                                             // weekly
+	cadenceOnChange:                  "\u6709\u53d8\u5316\u65f6",                                                                                                                                                                 // on change
+	cadenceManual:                    "\u968f\u65f6",                                                                                                                                                                             // manual
+	slotMorning:                      "\u6668\u95f4",                                                                                                                                                                             // morning
+	slotMidday:                       "\u5348\u95f4",                                                                                                                                                                             // midday
+	slotEvening:                      "\u665a\u95f4",                                                                                                                                                                             // evening
+	slotLate:                         "\u591c\u95f4",                                                                                                                                                                             // late
+	greetingMorning:                  "\u65e9\u4e0a\u597d",                                                                                                                                                                       // Good morning
+	greetingMidday:                   "\u4e2d\u5348\u597d",                                                                                                                                                                       // Good afternoon
+	greetingEvening:                  "\u665a\u4e0a\u597d",                                                                                                                                                                       // Good evening
+	greetingLate:                     "\u591c\u6df1\u4e86",                                                                                                                                                                       // Late evening
+	headlineQuiet:                    "\u4eca\u5929\u6ca1\u6709\u6025\u4e8b\u7b49\u7740\u4f60\uff0c\u6709\u60f3\u6cd5\u65f6\u968f\u624b\u8bb0\u4e00\u53e5\u5c31\u597d\u3002",                                                     // Quiet day
+	headlineNeedsYouFocus:            "\u4eca\u5929\u6709 %d \u4ef6\u4e8b\u503c\u5f97\u5148\u770b\u4e00\u773c\uff0c\u5148\u4ece\u300c%s\u300d\u5f00\u59cb\u3002",                                                                 // Needs you focus
+	headlineGoalsMoving:              "%d \u4e2a\u76ee\u6807\u63a8\u8fdb\u987a\u5229\uff0c\u5df2\u5b8c\u6210 %d \u4e2a\u5173\u952e\u6b65\u9aa4\u3002",                                                                            // Goals moving
+	headlineSparksReady:              "\u5e2e\u4f60\u6574\u7406\u4e86 %d \u4e2a\u53ef\u4ee5\u9a6c\u4e0a\u52a8\u624b\u7684\u70b9\u5b50\uff0c\u8fd8\u6709 %d \u4e2a\u8fdb\u884c\u4e2d\u76ee\u6807\u3002",                           // Sparks ready
+	headlineEditionUpdates:           "%s\u7b80\u62a5\u5e2e\u4f60\u6311\u51fa\u4e86 %d \u4ef6\u6700\u503c\u5f97\u7559\u610f\u7684\u8fdb\u5c55\u3002",                                                                             // Edition updates
+	narrationQuiet:                   "%s\uff0c\u4eca\u5929\u6bd4\u8f83\u5b89\u9759\uff0c\u6682\u65f6\u6ca1\u6709\u9700\u8981\u4f60\u7acb\u523b\u5904\u7406\u7684\u4e8b\u3002",                                                   // Quiet narration
+	narrationWarmToday:               "%s\uff0c\u4eca\u5929\u6709 %d \u4ef6\u4e8b\u503c\u5f97\u5148\u770b\u4e00\u773c\u3002",                                                                                                     // Warm opener
+	narrationWarmWithTwo:             "%s\uff0c\u4eca\u5929\u6709 2 \u4ef6\u4e8b\u503c\u5f97\u5148\u770b\u4e00\u773c\uff1a%s\uff0c\u4ee5\u53ca%s\u3002",                                                                          // Blueprint 3.1.4 opener
+	narrationWarmSingle:              "%s\uff0c\u4eca\u5929\u6700\u503c\u5f97\u5148\u770b\u4e00\u773c\u7684\u662f\uff1a%s\u3002",                                                                                                 // Single highlight opener
+	narrationNeedsYou:                "\u5176\u4e2d\u6709 %d \u4ef6\u9700\u8981\u4f60\u5c3d\u5feb\u786e\u8ba4\u3002",                                                                                                             // Needs decision
+	narrationTopFocus:                "\u5efa\u8bae\u4f18\u5148\u770b\u300c%s\u300d\u3002",                                                                                                                                       // Top focus
+	narrationLatestMoment:            "\u6700\u8fd1\u66f4\u65b0\uff1a%s\u3002",                                                                                                                                                   // Latest update
+	highlightNeedsYou:                "\u5148\u770b\u4e00\u773c\uff1a%s\uff08%s\uff09",                                                                                                                                           // Action needed
+	highlightCheckpointReady:         "\u300c%s\u300d\u5df2\u7ecf\u5b8c\u6210\u4e86\uff0c\u987a\u624b\u70b9\u4e00\u4e0b\u5c31\u80fd\u66f4\u65b0\u76ee\u6807\u8fdb\u5ea6\u3002",                                                   // Blueprint 3.1.4 ready
+	highlightGoalDrift:               "\u8fdb\u5ea6\u63d0\u9192\uff1a%s \u2014\u2014 %s",                                                                                                                                         // Goal drift
+	highlightTopSpark:                "\u503c\u5f97\u8bd5\u8bd5\uff1a%s",                                                                                                                                                         // Top spark
+	highlightCompletedWork:           "\u521a\u5b8c\u6210\uff1a%s",                                                                                                                                                               // Completed recently
+	focusGoalSubtitle:                "\u5df2\u5b8c\u6210 %d%% \u00b7 %s\u56de\u987e",                                                                                                                                            // Goal subtitle
+	focusGoalLockedSubtitle:          "%s \u00b7 \u5df2\u4fdd\u62a4\u5173\u952e\u6b65\u9aa4",                                                                                                                                     // Locked subtitle
+	focusGoalReasonSubtitle:          "%s \u00b7 \u5df2\u5b8c\u6210 %d%%",                                                                                                                                                        // Reason subtitle
+	focusWorkItemSubtitle:            "\u4efb\u52a1 #%d \u00b7 %s",                                                                                                                                                               // Work item subtitle
+	focusWorkItemApprovalSubtitle:    "\u4efb\u52a1 #%d \u6b63\u5728\u7b49\u4f60\u786e\u8ba4 \u00b7 %s",                                                                                                                          // Approval subtitle
+	focusWorkItemFailedSubtitle:      "\u4efb\u52a1 #%d \u9047\u5230\u5361\u70b9 \u00b7 %s",                                                                                                                                      // Failed subtitle
+	momentCheckpointVerifiedSummary:  "\u8fd9\u4e00\u6b65\u5df2\u52fe\u9009\u5b8c\u6210\uff08\u76ee\u6807\u603b\u8fdb\u5ea6 %d%%\uff09\u3002",                                                                                    // Verified summary
+	momentCheckpointReadySummary:     "\u300c%s\u300d\u5df2\u7ecf\u5b8c\u6210\u4e86\uff0c\u987a\u624b\u70b9\u4e00\u4e0b\u5c31\u80fd\u66f4\u65b0\u76ee\u6807\u8fdb\u5ea6\u3002",                                                   // Blueprint 3.1.4 checkpoint ready
+	momentCheckpointReadyProofLabel:  "\u4efb\u52a1 #%d \u5df2\u5b8c\u6210",                                                                                                                                                      // Task done
+	momentCheckpointReadyProofDetail: "\u53ef\u4ee5\u52fe\u9009\u300c%s\u300d\u66f4\u65b0\u8fdb\u5ea6\u3002",                                                                                                                     // Ready detail
+	momentContractRevLabel:           "\u5173\u952e\u6b65\u9aa4",                                                                                                                                                                 // Key step
+	momentGoalDriftFallback:          "\u8fd9\u4e2a\u76ee\u6807\u6709\u6bb5\u65f6\u95f4\u6ca1\u66f4\u65b0\u4e86\uff0c\u8981\u8c03\u6574\u4e0b\u8ba1\u5212\u5417\uff1f",                                                           // Drift fallback
+	momentPercentComplete:            "\u5df2\u5b8c\u6210 %d%%",                                                                                                                                                                  // Percent complete
+	momentGoalDriftDetail:            "\u8282\u594f\uff1a%s \u00b7 %s",                                                                                                                                                           // Drift detail
+	momentTaskSummary:                "\u4efb\u52a1 #%d \u76ee\u524d%s\uff08%s\uff09\u3002",                                                                                                                                      // Task summary
+	momentTaskLabel:                  "\u4efb\u52a1 #%d",                                                                                                                                                                         // Task label
+	momentTaskDetail:                 "\u72b6\u6001\uff1a%s \u00b7 %s",                                                                                                                                                           // Task detail
+	momentIdeaFitLabel:               "\u4e3a\u4f60\u63a8\u8350",                                                                                                                                                                 // Suggested
+	momentMeetingFallbackTitle:       "\u8fd1\u671f\u4f1a\u8bae",                                                                                                                                                                 // Recent meeting
+	momentMeetingActionPrefix:        "\u5f85\u8ddf\u8fdb\uff1a%s",                                                                                                                                                               // Meeting action prefix
+	momentMeetingFallbackSummary:     "\u4f1a\u8bae\u8bb0\u5f55\u5df2\u6574\u7406\u597d\uff0c\u53ef\u4ee5\u987a\u624b\u770b\u4e00\u773c\u5f85\u529e\u3002",                                                                       // Meeting summary fallback
+	momentLocalTranscript:            "\u4f1a\u8bae\u8bb0\u5f55",                                                                                                                                                                 // Meeting notes
+	momentPocketTitle:                "\u968f\u624b\u8bb0 \u00b7 %s",                                                                                                                                                             // Pocket note title
+	momentLocalScratchpad:            "\u968f\u624b\u8bb0",                                                                                                                                                                       // Pocket note label
+	momentDaysObserved:               "\u8fde\u7eed\u8bb0\u5f55 %d/%d \u5929",                                                                                                                                                    // Days observed
+	momentWikiProposalTitle:          "Wiki \u6709\u65b0\u66f4\u65b0\uff1a%s",                                                                                                                                                    // Wiki proposal title
+	momentWikiProposalSummary:        "%s \u6709\u4e00\u6761\u8349\u7a3f\u66f4\u65b0\uff0c\u770b\u4e00\u773c\u6ca1\u95ee\u9898\u5c31\u53ef\u4ee5\u5408\u5e76\u3002",                                                              // Wiki proposal summary
+	momentWikiProposalProofLabel:     "Wiki \u8349\u7a3f",                                                                                                                                                                        // Wiki draft
+	momentWikiNoteSummary:            "\u4f60\u7684\u4e2a\u4eba Wiki\uff08%s\uff09\u6700\u8fd1\u6709\u65b0\u8865\u5145\u7684\u5185\u5bb9\u3002",                                                                                  // Wiki note summary
+	momentWikiNoteProofLabel:         "\u4e2a\u4eba Wiki",                                                                                                                                                                        // Personal Wiki
+	momentTrackingTitle:              "\u5f85\u8ddf\u8fdb\uff1a%s",                                                                                                                                                               // Commitment title
+	momentTrackingDueSummary:         "\u8ba1\u5212\u5728 %s \u5904\u7406\uff0c\u76ee\u524d\u8fd8\u5728\u4f60\u7684\u5f85\u8ddf\u8fdb\u6e05\u5355\u91cc\u3002",                                                                   // Tracking due summary
+	momentTrackingOpenSummary:        "\u8fd9\u662f\u4f60\u6700\u8fd1\u8bb0\u4e0b\u7684\u4e00\u6761\u5f85\u8ddf\u8fdb\u4e8b\u9879\uff0c\u53ef\u4ee5\u8ba9\u52a9\u624b\u5148\u5e2e\u4f60\u51c6\u5907\u3002",                       // Tracking open summary
+	momentTrackingProofLabel:         "\u627f\u8bfa\u8ddf\u8fdb",                                                                                                                                                                 // Commitment
+	momentCompiledFocusTitle:         "\u6628\u65e5\u6536\u5c3e\u63d0\u9192\uff1a%s",                                                                                                                                             // Daily memory focus
+	momentCompiledFocusProofLabel:    "\u6bcf\u65e5\u8bb0\u5fc6",                                                                                                                                                                 // Daily memory
+	momentAutomationFailedTitle:      "\u81ea\u52a8\u5316\u9700\u8981\u770b\u4e00\u773c\uff1a%s",                                                                                                                                 // Automation failed
+	momentAutomationFailedSummary:    "\u6700\u8fd1\u4e00\u6b21\u8fd0\u884c\u62a5\u9519\uff1a%s",                                                                                                                                 // Automation error
+	momentAutomationFailedFallback:   "\u8fd9\u6761\u81ea\u52a8\u5316\u6700\u8fd1\u6ca1\u8dd1\u901a\uff0c\u53ef\u4ee5\u8ba9\u52a9\u624b\u5e2e\u4f60\u67e5\u4e00\u4e0b\u539f\u56e0\u3002",                                         // Automation fallback
+	momentAutomationSucceededTitle:   "\u81ea\u52a8\u5316\u5df2\u8dd1\u5b8c\uff1a%s",                                                                                                                                             // Automation succeeded
+	momentAutomationProofFailed:      "\u8fd0\u884c\u5931\u8d25",                                                                                                                                                                 // Run failed
+	momentAutomationProofSucceeded:   "\u8fd0\u884c\u5b8c\u6210",                                                                                                                                                                 // Run succeeded
+	momentConversationTitle:          "\u6765\u81ea\u5bf9\u8bdd \u00b7 %s",                                                                                                                                                       // Conversation highlight
+	momentConversationFallbackRoom:   "\u804a\u5929",                                                                                                                                                                             // Chat
+	momentConversationProofLabel:     "\u8fd1\u671f\u5bf9\u8bdd",                                                                                                                                                                 // Recent chat
+	actionChat:                       "\u804a\u4e00\u804a",                                                                                                                                                                       // Chat
+	actionOpen:                       "\u53bb\u770b\u770b",                                                                                                                                                                       // Open
+	actionDelegate:                   "\u4ea4\u7ed9\u52a9\u624b",                                                                                                                                                                 // Delegate
+	actionVerify:                     "\u52fe\u9009\u5b8c\u6210",                                                                                                                                                                 // Check off
+	actionReview:                     "\u53bb\u786e\u8ba4",                                                                                                                                                                       // Review
+	feedbackFallbackSubject:          "\u4eca\u65e5\u52a8\u6001",                                                                                                                                                                 // Fallback subject
+	feedbackRuleTellSooner:           "%s -> \u7acb\u5373\u63d0\u9192",                                                                                                                                                           // Tell now
+	feedbackRuleLater:                "%s -> \u665a\u70b9\u518d\u63d0\u9192",                                                                                                                                                     // Follow up later
+	feedbackRuleSilent:               "%s -> \u6682\u65f6\u522b\u63d0\u9192",                                                                                                                                                     // Stay silent
+	feedbackPocketPrefix:             "- [\u52a8\u6001] ",                                                                                                                                                                        // Pocket prefix
+	ideaWorkItemWhyUnlinked:          "\u4efb\u52a1 #%d\uff08%s\uff0c%s\uff09\u8fd8\u6ca1\u5f52\u5230\u4efb\u4f55\u76ee\u6807\u91cc\uff0c\u53ef\u4ee5\u987a\u624b\u7406\u4e00\u4e0b\u3002",                                       // Unlinked task
+	ideaWorkItemWhyFailed:            "\u4efb\u52a1 #%d \u4e0a\u6b21\u6ca1\u8dd1\u901a\uff0c\u53ef\u4ee5\u8ba9\u52a9\u624b\u5148\u5b9a\u4f4d\u539f\u56e0\u518d\u91cd\u8bd5\u3002",                                                // Failed task
+	ideaWorkItemWhyStalled:           "\u4efb\u52a1 #%d \u5df2\u7ecf\u300c%s\u300d%d \u5929\u4e86\uff0c\u8981\u4e0d\u8981\u5148\u63a8\u8fdb\u4e00\u5c0f\u6b65\uff1f",                                                             // Stalled task
+	ideaWorkItemSummaryFallback:      "\u628a\u8fd9\u4ef6\u6401\u7740\u7684\u4e8b\u62c6\u6210\u4e00\u4e2a\u5c0f\u6b65\u9aa4\uff0c\u8ba9\u52a9\u624b\u5148\u5e2e\u4f60\u5f00\u4e2a\u5934\u3002",                                   // Task fallback
+	ideaWorkItemFirstStep:            "\u8ba9\u52a9\u624b\u5148\u628a\u4e0b\u4e00\u6b65\u5177\u4f53\u8981\u505a\u7684\u4e8b\u5217\u51fa\u6765\uff0c\u76f4\u63a5\u5f00\u59cb\u63a8\u8fdb\u3002",                                   // Task first step
+	ideaWorkItemFailedFirstStep:      "\u5148\u770b\u770b\u4efb\u52a1 #%d \u62a5\u9519\u5728\u54ea\uff0c\u4fee\u597d\u540e\u91cd\u65b0\u8dd1\u4e00\u904d\u3002",                                                                  // Task failed first step
+	ideaPocketEvidenceLabel:          "\u968f\u624b\u8bb0 \u00b7 %s",                                                                                                                                                             // Pocket label
+	ideaPocketSummary:                "\u4f60\u5728 %s \u968f\u624b\u8bb0\u4e0b\u4e86\u8fd9\u4e2a\u60f3\u6cd5\uff0c\u53ef\u4ee5\u8ba9\u52a9\u624b\u5148\u5e2e\u4f60\u6574\u7406\u6210\u53ef\u6267\u884c\u7684\u8ba1\u5212\u3002", // Pocket summary
+	ideaPocketWhyNow:                 "%s \u8bb0\u4e0b\u7684\u60f3\u6cd5\u8fd8\u6ca1\u5f00\u59cb\u52a8\u624b\uff0c\u8d81\u8fd8\u8bb0\u5f97\u6e05\u695a\u53ef\u4ee5\u5148\u8d77\u4e2a\u5934\u3002",                                // Pocket why now
+	ideaPocketFirstStep:              "\u8ba9\u52a9\u624b\u7ed3\u5408\u76f8\u5173 Wiki \u7b14\u8bb0\uff0c\u5148\u5e2e\u4f60\u5217\u4e00\u4e2a 3 \u6b65\u5c0f\u8ba1\u5212\u3002",                                                  // Pocket first step
+	ideaMeetingFallbackTitle:         "\u8fd1\u671f\u4f1a\u8bae",                                                                                                                                                                 // Meeting title
+	ideaMeetingWhyCount:              "%s \u7684\u4f1a\u8bae\u91cc\u8fd8\u6709 %d \u4ef6\u5f85\u8ddf\u8fdb\u7684\u4e8b\u3002",                                                                                                    // Meeting why count
+	ideaMeetingWhyOpen:               "%s \u7684\u4f1a\u8bae\u91cc\u6709\u51e0\u4e2a\u7ed3\u8bba\u548c\u5f85\u529e\u503c\u5f97\u8d81\u70ed\u63a8\u8fdb\u3002",                                                                    // Meeting why open
+	ideaMeetingSummaryFallback:       "\u628a\u8fd9\u573a\u4f1a\u8bae\u91cc\u8bf4\u597d\u7684\u4e8b\u5217\u6210\u51e0\u4e2a\u5c0f\u6b65\u9aa4\uff0c\u7701\u5f97\u540e\u9762\u5fd8\u6389\u3002",                                   // Meeting summary
+	ideaMeetingFirstStepFallback:     "\u8ba9\u52a9\u624b\u628a\u4f1a\u8bae\u91cc\u4f60\u7b54\u5e94\u7684\u4e8b\u6574\u7406\u51fa\u6765\uff0c\u5148\u63a8\u8fdb\u7b2c\u4e00\u4ef6\u3002",                                         // Meeting first step
+	ideaTrackingFirstStep:            "\u8ba9\u52a9\u624b\u5148\u5e2e\u4f60\u51c6\u5907\u597d\u8349\u7a3f\u6216\u6e05\u5355\uff0c\u628a\u8fd9\u4ef6\u627f\u8bfa\u987a\u624b\u4e86\u7ed3\u3002",                                   // Tracking first step
+	ideaCompiledMemoryFirstStep:      "\u63a5\u7740\u6628\u5929\u7684\u8fdb\u5ea6\uff0c\u8ba9\u52a9\u624b\u5148\u5e2e\u4f60\u505a\u597d\u524d\u671f\u51c6\u5907\u3002",                                                           // Compiled memory first step
+	ideaUndercurrentEvidenceLabel:    "\u957f\u671f\u89c2\u5bdf \u00b7 %s",                                                                                                                                                       // Habit observation
+	ideaUndercurrentWhyNow:           "\u6700\u8fd1 %d/%d \u5929\u90fd\u51fa\u73b0\u4e86\u8fd9\u4e2a\u89c4\u5f8b\uff0c\u5df2\u7ecf\u5f88\u7a33\u5b9a\u4e86\u3002",                                                                // Habit why now
+	ideaUndercurrentFirstStep:        "\u53ef\u4ee5\u8bbe\u6210\u4e00\u4e2a\u8f7b\u677e\u7684\u6bcf\u5468\u76ee\u6807\uff0c\u6162\u6162\u4fdd\u6301\u8fd9\u4e2a\u8282\u594f\u3002",                                               // Habit first step
+	ideaCrossSourceSummary:           "\u4f60\u5728%s\u91cc\u90fd\u63d0\u5230\u4e86\u8fd9\u4ef6\u4e8b\uff0c\u503c\u5f97\u6536\u5230\u4e00\u5904\u96c6\u4e2d\u63a8\u8fdb\u3002",                                                   // Cross-source summary
+	ideaCrossSourceWhyNow:            "\u5728 %d \u5904\u8bb0\u5f55\u91cc\u90fd\u63d0\u5230\u4e86\u540c\u4e00\u4ef6\u4e8b\uff08%s\uff09\uff0c\u770b\u6765\u6700\u8fd1\u5f88\u5173\u952e\u3002",                                   // Cross-source why now
+	ideaCrossSourceFirstStep:         "\u8ba9\u52a9\u624b\u628a\u8fd9\u51e0\u5904\u8bb0\u5f55\u5408\u5728\u4e00\u8d77\uff0c\u5148\u7ed9\u4f60\u4e00\u4e2a\u6e05\u6670\u7684\u4e0b\u4e00\u6b65\u3002",                             // Cross-source first step
+	ideaWikiSemanticWhyNow:           "\u548c\u4f60 Wiki \u91cc\u7684\u53e6\u5916 %d \u7bc7\u7b14\u8bb0\u76f8\u5173\uff0c\u53ef\u4ee5\u4e32\u8d77\u6765\u4e00\u8d77\u770b\u3002",                                                 // Wiki semantic why now
+	ideaWikiSingleWhyNow:             "\u4f60\u6700\u8fd1\u66f4\u65b0\u4e86\u8fd9\u7bc7\u4e2a\u4eba Wiki\uff0c\u53ef\u4ee5\u987a\u624b\u63a8\u8fdb\u4e0b\u4e00\u6b65\u3002",                                                      // Wiki single why now
+	ideaWikiSummaryFallback:          "\u4f60\u7684\u4e2a\u4eba Wiki \u91cc\u5df2\u7ecf\u6709\u4e0d\u5c11\u80cc\u666f\u8d44\u6599\uff0c\u53ef\u4ee5\u76f4\u63a5\u8f6c\u6210\u884c\u52a8\u3002",                                   // Wiki summary fallback
+	ideaWikiFirstStep:                "\u8ba9\u52a9\u624b\u4e32\u8054\u76f8\u5173 Wiki \u9875\u9762\uff0c\u5e2e\u4f60\u63d0\u4e00\u4e2a\u6700\u7701\u529b\u7684\u4e0b\u4e00\u6b65\u3002",                                         // Wiki first step
+	ideaWikiProposalWhyNow:           "Wiki \u9875\u9762 %s \u6709\u4e00\u6761\u5f85\u786e\u8ba4\u7684\u8865\u5145\u5185\u5bb9\u3002",                                                                                            // Wiki proposal why now
+	ideaWikiProposalFirstStep:        "\u5148\u770b\u4e00\u773c\u5e76\u5408\u5e76\u8fd9\u6761 Wiki \u66f4\u65b0\uff0c\u518d\u770b\u8981\u4e0d\u8981\u8ddf\u8fdb\u4e0b\u4e00\u6b65\u3002",                                         // Wiki proposal first step
+	ideaConversationEvidenceLabel:    "\u5bf9\u8bdd \u00b7 %s",                                                                                                                                                                   // Conversation label
+	ideaConversationSummary:          "\u6765\u81ea\u4f60\u5728\u300c%s\u300d\u7684\u8fd1\u671f\u5bf9\u8bdd\uff0c\u53ef\u4ee5\u8d81\u8fd8\u8bb0\u5f97\u8f6c\u6210\u4e00\u4e2a\u5c0f\u4efb\u52a1\u3002",                           // Conversation summary
+	ideaConversationWhyNow:           "%s \u804a\u5230\u8fc7\u8fd9\u4ef6\u4e8b\uff0c\u4f46\u8fd8\u6ca1\u8bb0\u6210\u4efb\u52a1\u6216\u76ee\u6807\u3002",                                                                          // Conversation why now
+	ideaConversationFirstStep:        "\u8ba9\u52a9\u624b\u68b3\u7406\u4e0b\u8fd9\u6bb5\u5bf9\u8bdd\uff0c\u76f4\u63a5\u5e2e\u4f60\u8d77\u4e2a\u5934\u3002",                                                                       // Conversation first step
+	ideaDocumentEvidenceLabel:        "\u6587\u6863 \u00b7 %s",                                                                                                                                                                   // Document label
+	ideaDocumentSummary:              "\u6700\u8fd1\u66f4\u65b0\u7684\u6587\u6863\u91cc\u6709\u4e0d\u5c11\u53ef\u843d\u5730\u7684\u5185\u5bb9\uff0c\u53ef\u4ee5\u62c6\u51fa\u5173\u952e\u6b65\u9aa4\u63a8\u8fdb\u3002",           // Document summary
+	ideaDocumentWhyNow:               "\u6587\u6863\u5728 %s \u521a\u66f4\u65b0\uff0c\u8fd8\u6ca1\u5173\u8054\u5230\u76ee\u6807\u3002",                                                                                           // Document why now
+	ideaDocumentFirstStep:            "\u4ece\u6587\u6863\u91cc\u6311\u51fa 2 \u5230 3 \u4e2a\u5173\u952e\u6b65\u9aa4\uff0c\u5148\u52a8\u624b\u7b2c\u4e00\u6b65\u3002",                                                           // Document first step
+	ideaAutomationWhyFailed:          "\u81ea\u52a8\u5316\u300c%s\u300d\u6700\u8fd1\u6ca1\u8dd1\u901a\uff0c\u4fee\u597d\u540e\u5c31\u80fd\u7ee7\u7eed\u7701\u5fc3\u81ea\u52a8\u8dd1\u3002",                                       // Automation why failed
+	ideaAutomationFirstStep:          "\u8ba9\u52a9\u624b\u770b\u4e00\u4e0b\u62a5\u9519\u539f\u56e0\uff0c\u4fee\u597d\u540e\u91cd\u65b0\u8dd1\u4e00\u6b21\u3002",                                                                 // Automation first step
+	tagFollowUp:                      "\u8ddf\u8fdb",                                                                                                                                                                             // follow-up
+	tagTask:                          "\u4efb\u52a1",                                                                                                                                                                             // task
+	tagPocketNote:                    "\u968f\u624b\u8bb0",                                                                                                                                                                       // pocket-note
+	tagCapture:                       "\u7075\u611f",                                                                                                                                                                             // idea
+	tagMeeting:                       "\u4f1a\u8bae",                                                                                                                                                                             // meeting
+	tagCommitments:                   "\u5f85\u529e\u627f\u8bfa",                                                                                                                                                                 // commitments
+	tagRhythm:                        "\u4e60\u60ef",                                                                                                                                                                             // habit
+	tagUndercurrent:                  "\u957f\u671f\u89c2\u5bdf",                                                                                                                                                                 // observation
+	tagWiki:                          "\u77e5\u8bc6\u5e93",                                                                                                                                                                       // wiki
+	tagSynthesis:                     "\u6574\u7406",                                                                                                                                                                             // summary
+	tagCrossSource:                   "\u8de8\u6e90\u8054\u60f3",                                                                                                                                                                 // connected
+	tagConversation:                  "\u5bf9\u8bdd",                                                                                                                                                                             // conversation
+	tagDocument:                      "\u6587\u6863",                                                                                                                                                                             // document
+	tagAutomation:                    "\u81ea\u52a8\u5316",                                                                                                                                                                       // automation
+	tagReliability:                   "\u4fee\u590d",                                                                                                                                                                             // fix
+	healthApprovalNeeded:             "\u6709\u4e00\u4e2a\u5173\u8054\u4efb\u52a1\u6b63\u5728\u7b49\u4f60\u786e\u8ba4\u3002",                                                                                                     // Approval needed
+	healthWorkItemFailed:             "\u6709\u4e00\u4e2a\u5173\u8054\u4efb\u52a1\u9047\u5230\u4e86\u62a5\u9519\uff0c\u9700\u8981\u770b\u4e00\u773c\u3002",                                                                       // Work item failed
+	healthWorkItemWaiting:            "\u6709\u4e00\u4e2a\u5173\u8054\u4efb\u52a1\u5728\u7b49\u4f60\u8865\u5145\u4fe1\u606f\u3002",                                                                                               // Work item waiting
+	healthCheckpointReady:            "\u5173\u8054\u4efb\u52a1\u5df2\u7ecf\u5b8c\u6210\u4e86\uff0c\u987a\u624b\u70b9\u4e00\u4e0b\u5c31\u80fd\u66f4\u65b0\u76ee\u6807\u8fdb\u5ea6\u3002",                                         // Checkpoint ready
+	healthPastTargetDate:             "\u5df2\u7ecf\u8fc7\u4e86\u76ee\u6807\u65e5\u671f %s\uff0c\u76ee\u524d\u5b8c\u6210\u4e86 %d%%\u3002",                                                                                       // Past target date
+	healthCadenceOverdue:             "\u5df2\u7ecf\u6709\u4e00\u9635\u5b50\u6ca1\u66f4\u65b0\u8fd9\u4e2a%s\u76ee\u6807\u4e86\uff0c\u8981\u8c03\u6574\u4e0b\u8ba1\u5212\u5417\uff1f",                                             // Cadence overdue
+	healthBehindSchedule:             "\u76ee\u524d\u8fdb\u5ea6\uff08%d%%\uff09\u6bd4\u76ee\u6807\u65e5 %s \u7a0d\u6162\u4e00\u70b9\u3002",                                                                                       // Behind schedule
+	goalDefaultFirstStep:             "\u5148\u68b3\u7406\u4e00\u4e0b\u73b0\u72b6\uff0c\u5b9a\u4e0b\u7b2c\u4e00\u4e2a\u5177\u4f53\u52a8\u4f5c",                                                                                   // Default first step
+	goalDefaultFinalCheckpoint:       "\u786e\u8ba4\u6700\u7ec8\u6548\u679c\u8fbe\u5230\u9884\u671f",                                                                                                                             // Default final step
+	goalDefaultWritePolicy:           "\u4ec5\u672c\u5730\u8d77\u8349\uff1b\u5916\u53d1\u524d\u5148\u95ee\u6211",                                                                                                                 // Default write policy
+	goalDefaultQuietHours:            "\u672c\u5730 22:00 - 08:00",                                                                                                                                                               // Quiet hours
+	goalSpawnWritePolicy:             "\u5916\u53d1\u63d0\u9192\uff1a%s",                                                                                                                                                         // Spawn write policy
+	goalSpawnBudgetCap:               "\u4e0a\u9650\u63d0\u9192\uff1a%s",                                                                                                                                                         // Spawn budget cap
+	goalSpawnQuietHours:              "\u5b89\u9759\u65f6\u6bb5\uff1a%s",                                                                                                                                                         // Spawn quiet hours
+	goalSpawnNotes:                   "\u8865\u5145\u8bf4\u660e\uff1a%s",                                                                                                                                                         // Spawn notes
+	goalSpawnBoundariesHeader:        "\u76ee\u6807\u63d0\u9192\uff08v%d\uff09\uff1a\n- %s",                                                                                                                                      // Spawn header
+	goalNextVerifyCheckpoint:         "\u4efb\u52a1 #%d \u5df2\u7ecf\u5b8c\u6210\u4e86\uff0c\u987a\u624b\u52fe\u9009\u300c%s\u300d\u5c31\u80fd\u66f4\u65b0\u8fdb\u5ea6\u3002",                                                    // Next verify
+	goalNextApproveTask:              "\u4efb\u52a1 #%d\u300c%s\u300d\u6b63\u5728\u7b49\u4f60\u786e\u8ba4\uff0c\u70b9\u4e00\u4e0b\u5c31\u80fd\u7ee7\u7eed\u5f80\u4e0b\u8d70\u3002",                                               // Next approve
+	goalNextReviewFailed:             "\u4efb\u52a1 #%d\u300c%s\u300d\u9047\u5230\u4e86\u62a5\u9519\uff0c\u5148\u770b\u4e00\u773c\u539f\u56e0\u518d\u91cd\u8bd5\u3002",                                                           // Next review failed
+	goalNextUnblockTask:              "\u4efb\u52a1 #%d\u300c%s\u300d\u5728\u7b49\u4f60\u8865\u5145\u4e00\u70b9\u4fe1\u606f\uff0c\u8865\u4e0a\u5c31\u80fd\u7ee7\u7eed\u3002",                                                     // Next unblock
+	goalNextMarkAchieved:             "\u5173\u952e\u6b65\u9aa4\u90fd\u5b8c\u6210\u4e86\uff0c\u53ef\u4ee5\u628a\u8fd9\u4e2a\u76ee\u6807\u6807\u8bb0\u4e3a\u5df2\u8fbe\u6210\u5566\u3002",                                         // Next mark achieved
+	goalNextLockContract:             "\u770b\u4e00\u773c\u5173\u952e\u6b65\u9aa4\u6ca1\u95ee\u9898\u7684\u8bdd\uff0c\u5c31\u53ef\u4ee5\u4ea4\u7ed9\u52a9\u624b\u5f00\u59cb\u63a8\u8fdb\u3002",                                   // Next lock
+	goalNextSpawnTask:                "\u53ef\u4ee5\u628a\u300c%s\u300d\u8fd9\u4e00\u6b65\u4ea4\u7ed9\u52a9\u624b\u5148\u5f00\u59cb\u63a8\u8fdb\u3002",                                                                           // Next spawn
+	goalNextSpawnFirstTask:           "\u62c6\u51fa\u7b2c\u4e00\u4e2a\u5177\u4f53\u5c0f\u6b65\uff0c\u4ea4\u7ed9\u52a9\u624b\u5148\u52a8\u8d77\u6765\u3002",                                                                       // Next spawn first
+	goalNextCheckin:                  "\u8fd9\u4e2a\u76ee\u6807\u6700\u8fd1\u6709\u70b9\u6162\uff08%s\uff09\uff0c\u53ef\u4ee5\u548c\u52a9\u624b\u804a\u4e24\u53e5\u8c03\u6574\u4e0b\u8ba1\u5212\u3002",                           // Next checkin
+	goalNextMonitor:                  "\u4efb\u52a1 #%d\u300c%s\u300d\u6b63\u5728\u63a8\u8fdb\u4e2d\uff0c\u5b8c\u6210\u540e\u518d\u987a\u624b\u52fe\u9009\u8fd9\u4e00\u6b65\u3002",                                               // Next monitor
+	goalRecFromIdeaRationale:         "\u6765\u81ea\u4f60\u6700\u8fd1\u7684%s\uff1a%s",                                                                                                                                           // Goal rec idea rationale
+	goalRecFromTasksTitle:            "\u96c6\u4e2d\u63a8\u8fdb\u300c%[2]s\u300d\u76f8\u5173\u7684 %[1]d \u4e2a\u4efb\u52a1",                                                                                                     // Goal rec tasks title
+	goalRecFromTasksOutcome:          "\u628a\u56f4\u7ed5\u8fd9\u4ef6\u4e8b\u7684 %d \u4e2a\u4efb\u52a1\u987a\u5229\u505a\u5b8c\u3002",                                                                                           // Goal rec tasks outcome
+	goalRecFromTasksRationale:        "\u4f60\u624b\u5934\u6709 %d \u4e2a\u4efb\u52a1\u90fd\u5728\u505a\u540c\u4e00\u4ef6\u4e8b\uff0c\u5408\u6210\u4e00\u4e2a\u76ee\u6807\u8ddf\u8fdb\u66f4\u6e05\u695a\u3002",                   // Goal rec tasks rationale
+	goalRecCheckpointAuditTasks:      "\u68b3\u7406\u76f8\u5173\u4efb\u52a1\u7684\u5148\u540e\u987a\u5e8f",                                                                                                                       // Audit tasks
+	goalRecCheckpointCloseTasks:      "\u6309\u987a\u5e8f\u5b8c\u6210\u5269\u4e0b\u7684\u5173\u952e\u4efb\u52a1",                                                                                                                 // Close tasks
+	goalRecFromSignalsRationale:      "\u8fd9\u4ef6\u4e8b\u6700\u8fd1\u5728 %d \u5904\uff08%s\uff09\u53cd\u590d\u51fa\u73b0\uff0c\u503c\u5f97\u5355\u72ec\u7acb\u4e2a\u76ee\u6807\u63a8\u8fdb\u3002",                             // Signals rationale
+	goalRecFromAutomationTitle:       "\u8ba9\u81ea\u52a8\u5316\u300c%s\u300d\u6062\u590d\u7a33\u5b9a\u8fd0\u884c",                                                                                                               // Automation title
+	goalRecFromAutomationOutcome:     "\u4fee\u597d\u81ea\u52a8\u5316\u300c%s\u300d\u6700\u8fd1\u7684\u62a5\u9519\uff0c\u8ba9\u5b83\u8fde\u7eed\u7a33\u5b9a\u8dd1\u8d77\u6765\u3002",                                             // Automation outcome
+	goalRecFromAutomationRationale:   "\u81ea\u52a8\u5316\u300c%s\u300d\u6700\u8fd1\u5931\u8d25\u4e86\uff0c\u4fee\u597d\u4e4b\u540e\u80fd\u7701\u4e0d\u5c11\u5fc3\u3002",                                                         // Automation rationale
+	goalRecAutomationCp1:             "\u627e\u51fa\u6700\u8fd1\u4e00\u6b21\u5931\u8d25\u7684\u539f\u56e0",                                                                                                                       // Auto cp1
+	goalRecAutomationCp2:             "\u4fee\u597d\u95ee\u9898\u5e76\u624b\u52a8\u8dd1\u901a\u4e00\u6b21",                                                                                                                       // Auto cp2
+	goalRecAutomationCp3:             "\u786e\u8ba4\u63a5\u4e0b\u6765\u51e0\u6b21\u5b9a\u65f6\u8fd0\u884c\u90fd\u6b63\u5e38",                                                                                                     // Auto cp3
+	goalRecFromWikiBacklogTitle:      "\u6574\u7406 %d \u6761\u5f85\u786e\u8ba4\u7684\u4e2a\u4eba Wiki \u66f4\u65b0",                                                                                                             // Wiki backlog title
+	goalRecFromWikiBacklogOutcome:    "\u628a\u79ef\u538b\u7684 Wiki \u8349\u7a3f\u8fc7\u4e00\u904d\uff0c\u8ba9\u77e5\u8bc6\u5e93\u4fdd\u6301\u6700\u65b0\u3002",                                                                 // Wiki backlog outcome
+	goalRecFromWikiBacklogRationale:  "\u4f60\u6709 %d \u6761 Wiki \u66f4\u65b0\u8fd8\u5728\u7b49\u7740\u786e\u8ba4\u5408\u5e76\u3002",                                                                                           // Wiki backlog rationale
+	goalRecWikiCp1:                   "\u5feb\u901f\u770b\u4e00\u904d\u5f85\u786e\u8ba4\u7684 Wiki \u8349\u7a3f\u5e76\u4fdd\u7559\u51c6\u786e\u7684\u5185\u5bb9",                                                                 // Wiki cp1
+	goalRecWikiCp2:                   "\u786e\u8ba4\u5408\u5e76\u540e\u7684 Wiki \u9875\u9762\u6e05\u6670\u5b8c\u6574",                                                                                                           // Wiki cp2
+	originManual:                     "\u968f\u624b\u8bb0\u4e0b\u7684\u60f3\u6cd5",                                                                                                                                               // Manual
+	originWikiCollision:              "Wiki \u7b14\u8bb0",                                                                                                                                                                        // Wiki note
+	originLocalPattern:               "\u8fd1\u671f\u8bb0\u5f55",                                                                                                                                                                 // Recent pattern
+	originPocketNote:                 "\u968f\u624b\u8bb0",                                                                                                                                                                       // Pocket note
+	originUnmetPromise:               "\u5f85\u8ddf\u8fdb\u627f\u8bfa",                                                                                                                                                           // Open commitment
+	originUndercurrent:               "\u957f\u671f\u89c2\u5bdf",                                                                                                                                                                 // Long-term observation
+	originMeeting:                    "\u4f1a\u8bae\u8bb0\u5f55",                                                                                                                                                                 // Meeting
 }
 
 func pulseCopy(locale Locale) pulseStrings {
@@ -584,6 +660,20 @@ func pulseCopy(locale Locale) pulseStrings {
 		return pulseCopyZhCN
 	}
 	return pulseCopyEn
+}
+
+func localizeGreetingWord(locale Locale, slot string) string {
+	c := pulseCopy(locale)
+	switch slot {
+	case "midday":
+		return c.greetingMidday
+	case "evening":
+		return c.greetingEvening
+	case "late":
+		return c.greetingLate
+	default:
+		return c.greetingMorning
+	}
 }
 
 func localizePriorityWord(locale Locale, priority string) string {
@@ -681,6 +771,8 @@ func localizeSourceKindWord(locale Locale, kind string) string {
 		return c.sourcePocketNotes
 	case "meeting", "meetings":
 		return c.sourceMeetings
+	case "meeting_memo", "meeting_memos":
+		return c.sourceMeetingMemo
 	case "wiki", "personal_wiki", "wiki_proposal", "wiki_proposals":
 		return c.sourcePersonalWiki
 	case "undercurrent", "life_undercurrents":
@@ -691,6 +783,10 @@ func localizeSourceKindWord(locale Locale, kind string) string {
 		return c.sourceDocuments
 	case "automation", "automations":
 		return c.sourceAutomations
+	case "tracking_item", "tracking_items":
+		return c.sourceTrackingItems
+	case "compiled_memory":
+		return c.sourceCompiledMemory
 	default:
 		return kind
 	}
