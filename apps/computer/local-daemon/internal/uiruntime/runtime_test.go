@@ -48,7 +48,42 @@ type pooledRuntime struct {
 var (
 	runtimePoolMu sync.Mutex
 	runtimePool   = map[string][]*pooledRuntime{}
+
+	quickJSTestSlots    = make(chan struct{}, 2)
+	quickJSTestHeldMu   sync.Mutex
+	quickJSTestHeldName = map[string]int{}
 )
+
+// acquireQuickJSTestSlot caps concurrent QuickJS child VMs in package uiruntime
+// to 2 so 4-vCPU CI runners executing multiple packages in parallel do not
+// starve QuickJS's 100ms per-pump wall-clock deadline. Re-entrant per test and
+// ancestor so multi-runtime tests and subtests cannot deadlock.
+func acquireQuickJSTestSlot(t *testing.T) {
+	t.Helper()
+	name := t.Name()
+	quickJSTestHeldMu.Lock()
+	for held := range quickJSTestHeldName {
+		if name == held || strings.HasPrefix(name, held+"/") {
+			quickJSTestHeldMu.Unlock()
+			return
+		}
+	}
+	quickJSTestHeldMu.Unlock()
+	quickJSTestSlots <- struct{}{}
+	quickJSTestHeldMu.Lock()
+	quickJSTestHeldName[name]++
+	quickJSTestHeldMu.Unlock()
+	t.Cleanup(func() {
+		quickJSTestHeldMu.Lock()
+		if quickJSTestHeldName[name] <= 1 {
+			delete(quickJSTestHeldName, name)
+		} else {
+			quickJSTestHeldName[name]--
+		}
+		quickJSTestHeldMu.Unlock()
+		<-quickJSTestSlots
+	})
+}
 
 func TestMain(m *testing.M) {
 	code := m.Run()
@@ -89,6 +124,7 @@ func runtimePoolKey(platform string, features map[string]bool) string {
 
 func freshNodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
+	acquireQuickJSTestSlot(t)
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("bundled-compatible Node is unavailable")
@@ -124,6 +160,7 @@ func freshNodeRuntimeWithOptions(t *testing.T, platform string, features map[str
 
 func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
+	acquireQuickJSTestSlot(t)
 	if limits != (Limits{}) {
 		return freshNodeRuntimeWithOptions(t, platform, features, dispatch, limits)
 	}
@@ -423,7 +460,7 @@ func TestHardCancellationReachesDispatchedCallback(t *testing.T) {
 	}
 }
 func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
-	t.Parallel()
+	// Exercises tight 20ms PumpTimeout and 16 MiB HeapMiB OOM recovery; keep non-parallel to avoid 4-vCPU contention.
 	cases := []struct {
 		name, code string
 		limits     Limits
@@ -443,7 +480,6 @@ func TestResourceFailuresInvalidateAndRecover(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			r := nodeRuntime(t, func(context.Context, Call) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }, tc.limits)
 			generation := r.Generation()
 			_, err := r.Exec(t.Context(), t.Context(), tc.code)
@@ -867,8 +903,7 @@ func TestInvalidatedIdleChildIsReplaced(t *testing.T) {
 	}
 }
 func TestBridgeSetupIgnoresGuestCPUBudget(t *testing.T) {
-	t.Parallel()
-	// The smallest budget is shorter than the trusted bridge setup.
+	// The smallest budget (1ms PumpTimeout) is shorter than trusted bridge setup; keep non-parallel.
 	r := nodeRuntime(t, noCalls(t), Limits{PumpTimeout: time.Millisecond})
 	if got := execute(t, r, `return 1;`); string(got.Value) != "1" {
 		t.Fatalf("result=%+v", got)
@@ -1473,7 +1508,6 @@ func TestPageSPAHydrationSparseShellAndBotWallBypassFix(t *testing.T) {
 }
 
 func TestPageScreenshotDefaultsToJPEGAndActionErrorAutoContext(t *testing.T) {
-	t.Parallel()
 	var screenshotArgs []string
 	var calls []string
 	failMode := ""
@@ -3603,7 +3637,6 @@ return { ok: v.text.includes("draft_report.txt") };
 }
 
 func TestWindowCacheDeliveryOffscreenEvictionAndInputArgs(t *testing.T) {
-	t.Parallel()
 	t.Run("canDeliverComplete prevents blind auto-diff and avoids snapshot_id prefix collision", func(t *testing.T) {
 		var observeCalls []string
 		step := 0
@@ -7811,7 +7844,6 @@ return { stateType: typeof state.saved, pid: app.pid };
 }
 
 func TestSettledErrorStressAndMaskedOOMRecovery(t *testing.T) {
-	t.Parallel()
 	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Namespace + "." + c.Method {
 		case "computer.get_window_state":
@@ -8510,7 +8542,6 @@ return "ok";
 }
 
 func TestCompactInteractiveViewAdversarialBoundaries(t *testing.T) {
-	t.Parallel()
 	countEmittedTreeItems := func(text string) int {
 		n := 0
 		for _, line := range strings.Split(text, "\n") {
@@ -8791,7 +8822,6 @@ try {
 }
 
 func TestCompactInteractiveViewIsolationDisplayBudgetFallbackAndEagerWindowCompact(t *testing.T) {
-	t.Parallel()
 	// 1. WeakMap.prototype tampering by guest code cannot observe or alter internal compaction metadata.
 	var densePage strings.Builder
 	densePage.WriteString("### Page\n- Page URL: https://example.com/wm\n- Page Title: WM\n### Snapshot\n```yaml\n")
@@ -9771,7 +9801,6 @@ return await r1.view.expect("NeverArrivesEither", { timeout: 5000, interval: 50 
 }
 
 func TestPostWriteExpectRedactionIsolationAndBoundaryGuards(t *testing.T) {
-	t.Parallel()
 	pageSnap := func(url, title, body string) json.RawMessage {
 		text := "### Page\n- Page URL: " + url + "\n- Page Title: " + title + "\n### Snapshot\n```yaml\n" + body + "\n```"
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
@@ -14515,7 +14544,6 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 }
 
 func TestWindowMaskPreservesSecurityAndMacChromeWHI1637(t *testing.T) {
-	t.Parallel()
 	// 1. macOS chrome safety annotations (untitled button), dialog IDs, nested-paren
 	//    descriptions, sensitive password/subline/unnamed-cell/trailing-sibling/sibling redaction
 	//    survive slimming and small-tree/delta paths.

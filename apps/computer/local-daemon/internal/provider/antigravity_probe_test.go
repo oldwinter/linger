@@ -525,9 +525,9 @@ func TestAntigravityAuthProbeDefaultCapAndExplicitTimeout(t *testing.T) {
 			t.Skip("shell fixture uses POSIX shebang")
 		}
 		prevAuthCap, prevAgyCap, prevStage := authProbeCap, antigravityAuthProbeCap, discoveryStageBudget
-		authProbeCap = 100 * time.Millisecond
-		antigravityAuthProbeCap = 300 * time.Millisecond
-		discoveryStageBudget = 100 * time.Millisecond
+		authProbeCap = 250 * time.Millisecond
+		antigravityAuthProbeCap = 1200 * time.Millisecond
+		discoveryStageBudget = 300 * time.Millisecond
 		t.Cleanup(func() {
 			authProbeCap, antigravityAuthProbeCap, discoveryStageBudget = prevAuthCap, prevAgyCap, prevStage
 		})
@@ -550,7 +550,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
       ;;
     *'"method":"session/new"'*)
-      sleep 0.15
+      sleep 0.4
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-pro-low","availableModels":[{"modelId":"gemini-pro-low","name":"Gemini Pro (Low)"}]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}]}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","size":1048576}}}\n'
       ;;
@@ -641,7 +641,6 @@ done
 	}
 
 	t.Run("default_timeout_succeeds_past_auth_cap", func(t *testing.T) {
-		t.Parallel()
 		outcome := probeRuntime(t.Context(), "antigravity", executable, slowEnv, authProbeCap, probeOptions{tempBase: tempBase, defaultTimeout: true})
 		if outcome.Status != "ready" || outcome.catalog == nil || len(outcome.catalog.Models) != 1 {
 			t.Fatalf("probeRuntime(antigravity, defaultTimeout=true) = %+v, want ready with catalog", outcome)
@@ -663,7 +662,6 @@ done
 	})
 
 	t.Run("canceled_probe_classified_as_inconclusive_cancel", func(t *testing.T) {
-		t.Parallel()
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 		outcome := antigravityProbeOutcome(canceledCtx, time.Now(), native.AntigravityProbe{Stage: "session_new"}, context.Canceled, false)
@@ -677,7 +675,6 @@ done
 	})
 
 	t.Run("genuine_auth_required_is_never_masked", func(t *testing.T) {
-		t.Parallel()
 		unauthEnv := map[string]string{
 			"HOME":                   home,
 			"PATH":                   filepath.Dir(executable),

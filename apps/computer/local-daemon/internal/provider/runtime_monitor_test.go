@@ -171,7 +171,7 @@ fi
 }
 
 func TestRuntimeMonitorPublishesCatalogFailureImmediately(t *testing.T) {
-	t.Parallel()
+	// Uses RefreshInterval: 1ms and asserts calls == 1 before cancel(); keep non-parallel to avoid 4-vCPU scheduler races.
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "ready", Models: []RuntimeModel{{ID: "deepseek-v4.1-flash"}}}}}
 	invalid := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "error", Models: []RuntimeModel{}, ModelCatalogError: "Configured Codex model catalog is missing or unreadable", Error: &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED"}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

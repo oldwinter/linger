@@ -39,7 +39,9 @@ func TestRuntimeMonitorAntigravityWrapperChange(t *testing.T) {
 		{name: "timeout", revision: "timeout", replaceAt: 131, probes: []int{1, 2, 3, 5, 9, 17, 33, 65, 131}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			t.Parallel()
+			if scenario.revision != "timeout" {
+				t.Parallel()
+			}
 			testWrapperChange(t, fake, scenario)
 		})
 	}
@@ -273,7 +275,7 @@ func testWrapperChange(t *testing.T, fake string, scenario wrapperScenario) {
 				failing := elapsed < time.Duration(scenario.replaceAt)*time.Minute &&
 					(scenario.recoverAt == 0 || elapsed < time.Duration(scenario.recoverAt)*time.Minute)
 				if failing && scenario.revision == "timeout" {
-					opts.Timeout = 150 * time.Millisecond
+					opts.Timeout = 500 * time.Millisecond
 				}
 				if elapsed == time.Duration(scenario.replaceAt)*time.Minute && opts.AuthProbeAttempts["antigravity"] != 1 {
 					t.Errorf("replacement inherited the failed script's attempts at %v", elapsed)

@@ -176,7 +176,6 @@ func TestKitUpdaterPrivacyZeroUploadAudit(t *testing.T) {
 }
 
 func TestKitUpdaterSilentAutoUpdateStableThinKitOnly(t *testing.T) {
-	t.Parallel()
 	t.Run("auto-applies stable v2 thin kit, survives restart hydration, and acknowledges on Dismiss", func(t *testing.T) {
 		env := setupKitUpdaterTestEnv(t, "0.2.0")
 		target := CurrentKitTarget()

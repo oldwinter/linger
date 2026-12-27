@@ -1246,7 +1246,7 @@ func TestCodexFailedTurnCarriesModelRefusalOnlyFromErrorInfo(t *testing.T) {
 // it, so the caller may run it again; an RPC refusal never depends on the
 // text Codex wrote.
 func TestCodexSteerNeedsConsumptionEvidence(t *testing.T) {
-	t.Parallel()
+	// Uses a 400ms SilenceBudget with an async steer goroutine; keep non-parallel to avoid 4-vCPU starvation.
 	cases := []struct {
 		mode, effect, reason string
 		parked               bool

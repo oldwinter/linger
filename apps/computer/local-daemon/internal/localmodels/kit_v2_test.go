@@ -584,7 +584,6 @@ func TestNormalizeToolVersionPrereleases(t *testing.T) {
 }
 
 func TestKitUpdaterV4TrackFallsBackToRootWhenIneligible(t *testing.T) {
-	t.Parallel()
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kitV2 := buildRunnableV2ThinKitArchive(t, "0.2.0rc1", strings.Repeat("5", 40), rt, fakeKitPythonConfig{})
@@ -723,7 +722,6 @@ func TestKitUpdaterV4TrackFallsBackToRootWhenIneligible(t *testing.T) {
 }
 
 func TestKitUpdaterV4RolloutZeroKillSwitchDoesNotFallbackToRoot(t *testing.T) {
-	t.Parallel()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kitV4Stable := buildRunnableV2ThinKitArchive(t, "0.2.1", strings.Repeat("5", 40), rt, fakeKitPythonConfig{})
 	kitRootStable := buildRunnableKitArchive(t, "0.2.1", strings.Repeat("6", 40), fakeKitPythonConfig{})
@@ -816,7 +814,6 @@ func TestKitUpdaterV4RolloutZeroKillSwitchDoesNotFallbackToRoot(t *testing.T) {
 }
 
 func TestKitUpdaterV4RejectedVersionDoesNotBypassViaRoot(t *testing.T) {
-	t.Parallel()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kitV4 := buildRunnableV2ThinKitArchive(t, "0.2.1", strings.Repeat("5", 40), rt, fakeKitPythonConfig{})
 	kitRoot := buildRunnableKitArchive(t, "0.2.1", strings.Repeat("6", 40), fakeKitPythonConfig{})
@@ -900,7 +897,6 @@ func TestKitUpdaterV4RejectedVersionDoesNotBypassViaRoot(t *testing.T) {
 }
 
 func TestKitManifestV1ForbidsPythonRuntimeAndRejectsSchemaMismatch(t *testing.T) {
-	t.Parallel()
 	signer := newTestKitSigner(t, "test-v1-v2-key", 0x31)
 	target := CurrentKitTarget()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
@@ -1057,7 +1053,6 @@ func TestKitUpdaterApplyReusesDirectFeedCandidateAndRefreshesVoicePublishers(t *
 }
 
 func TestKitUpdaterV4InvalidSignatureFailsClosedWithoutRootOrNpmFallback(t *testing.T) {
-	t.Parallel()
 	rt := buildRunnableV2RuntimeArchive(t, "3.12.16-r20260325.1a2b3c4d", fakeKitPythonConfig{})
 	kitV4 := buildRunnableV2ThinKitArchive(t, "0.2.1", strings.Repeat("5", 40), rt, fakeKitPythonConfig{})
 	kitRoot := buildRunnableKitArchive(t, "0.2.1", strings.Repeat("6", 40), fakeKitPythonConfig{})

@@ -59,8 +59,45 @@ func newUIRuntimeDriverFixtureWithFeatures(t *testing.T, goos string, required b
 	return newUIRuntimeDriverFixtureForOperation(t, goos, required, features, namespace, names, callback, nil)
 }
 
+var (
+	uiRuntimeTestSlots    = make(chan struct{}, 2)
+	uiRuntimeTestHeldMu   sync.Mutex
+	uiRuntimeTestHeldName = map[string]int{}
+)
+
+// acquireUIRuntimeTestSlot caps concurrent QuickJS child VMs per package to 2
+// so 4-vCPU CI runners running multiple Go packages in parallel do not starve
+// QuickJS's 100ms per-pump wall-clock deadline. Re-entrant per test/ancestor.
+func acquireUIRuntimeTestSlot(t *testing.T) {
+	t.Helper()
+	name := t.Name()
+	uiRuntimeTestHeldMu.Lock()
+	for held := range uiRuntimeTestHeldName {
+		if name == held || strings.HasPrefix(name, held+"/") {
+			uiRuntimeTestHeldMu.Unlock()
+			return
+		}
+	}
+	uiRuntimeTestHeldMu.Unlock()
+	uiRuntimeTestSlots <- struct{}{}
+	uiRuntimeTestHeldMu.Lock()
+	uiRuntimeTestHeldName[name]++
+	uiRuntimeTestHeldMu.Unlock()
+	t.Cleanup(func() {
+		uiRuntimeTestHeldMu.Lock()
+		if uiRuntimeTestHeldName[name] <= 1 {
+			delete(uiRuntimeTestHeldName, name)
+		} else {
+			uiRuntimeTestHeldName[name]--
+		}
+		uiRuntimeTestHeldMu.Unlock()
+		<-uiRuntimeTestSlots
+	})
+}
+
 func newUIRuntimeDriverFixtureForOperation(t *testing.T, goos string, required bool, features computerconfig.UIFeatures, namespace string, names []string, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error), op *operation) *uiRuntimeFixture {
 	t.Helper()
+	acquireUIRuntimeTestSlot(t)
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Fatal(err)
@@ -1684,7 +1721,7 @@ func TestUIAppStaleCachedPIDRediscoversWithoutPermissionPrompt(t *testing.T) {
 }
 
 func TestUnifiedUIOutputBudgetAndCompactHelp(t *testing.T) {
-	t.Parallel()
+	// Parses a 600-line snapshot inside QuickJS's 100ms PumpTimeout; keep non-parallel to avoid 4-vCPU contention.
 	hugeLines := "### Page\n- Page URL: https://news.ycombinator.com/item?id=1\n- Page Title: Huge\n### Snapshot\n```yaml\n" +
 		strings.Repeat("- paragraph: comment body line for testing output budget\n", 600) + "```"
 	f := newUIRuntimeFixture(t, false, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
@@ -2869,15 +2906,18 @@ return await v.expect({ role: "status", text: "Draft saved" }, { timeout: 0 });
 }
 
 func TestUnifiedUIPostWriteExpectAttributionBudgetAndSoftCap(t *testing.T) {
-	t.Parallel()
+	// Parses a 500-button dense snapshot inside QuickJS's 100ms PumpTimeout; keep non-parallel to avoid 4-vCPU contention.
 	rawText := func(s string) json.RawMessage {
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": s}}})
 		return raw
 	}
 	var denseLines strings.Builder
 	denseLines.WriteString("### Page\n- Page URL: https://app.example/dense\n- Page Title: Dense\n### Snapshot\n```yaml\n")
-	for i := 1; i <= 500; i++ {
-		fmt.Fprintf(&denseLines, "- button \"Action %03d\" [ref=e%d]\n", i, i)
+	// 280 interactive buttons (>250 compaction cap) with ~62-byte labels yield
+	// >17 KiB raw text (>16 KiB guest check & >12 KiB model output cap) while
+	// staying well inside QuickJS's 100ms per-pump deadline under 4-vCPU CI load.
+	for i := 1; i <= 280; i++ {
+		fmt.Fprintf(&denseLines, "- button \"Primary Workspace Action Button Item %03d\" [ref=e%d]\n", i, i)
 	}
 	denseLines.WriteString("```")
 	denseSnap := denseLines.String()

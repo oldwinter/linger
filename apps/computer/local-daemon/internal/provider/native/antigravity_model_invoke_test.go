@@ -885,7 +885,7 @@ func TestReconcileAntigravityUsage(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
-	t.Parallel()
+	// Asserts tool_loop abort finishes in < 1.5s wall time; keep non-parallel to avoid 4-vCPU contention.
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

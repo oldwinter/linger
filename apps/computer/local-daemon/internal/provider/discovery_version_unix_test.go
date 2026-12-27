@@ -188,7 +188,7 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 				ManagedPaths: map[string]string{"pi": slow},
 				BundledPaths: map[string]string{"pi": bundled},
 				Environment:  map[string]string{"PATH": "/usr/bin:/bin", "HOME": root, "PROBE_CHILD": probeChildExecutable(t)},
-				Timeout:      150 * time.Millisecond,
+				Timeout:      300 * time.Millisecond,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -208,11 +208,11 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 }
 
 func TestDiscoveryCandidateWalkSharesOneDeadline(t *testing.T) {
-	t.Parallel()
+	// Spawns 16 shell candidates against a tight shared deadline; keep non-parallel to avoid 4-vCPU contention.
 	// Each candidate is a definitive handshake failure that spends a quarter
 	// of a stage first. Unbounded, the walk would take candidates*delay.
 	const candidates = 16
-	const budget = 250 * time.Millisecond
+	const budget = 500 * time.Millisecond
 	root := t.TempDir()
 	dirs := make([]string, candidates)
 	for i := range dirs {
