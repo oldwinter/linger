@@ -813,9 +813,6 @@ func (p *Proxy) forwardUpstream(
 	}
 
 	resp, err := p.client.Do(upReq)
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
-	}
 	if err != nil {
 		var pe *PolicyError
 		if errors.As(err, &pe) {
@@ -834,6 +831,8 @@ func (p *Proxy) forwardUpstream(
 		writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", "upstream git request failed")
 		return
 	}
+	// http.Client.Do already closes resp.Body when CheckRedirect returns a non-nil error.
+	defer resp.Body.Close()
 
 	copySafeResponseHeaders(w.Header(), resp.Header, realToken)
 	if resp.StatusCode >= 300 && realToken != "" {

@@ -133,7 +133,7 @@ func (p *Proxy) checkRedirect(req *http.Request, via []*http.Request) error {
 			return &PolicyError{Code: "redirect_git_route_denied", Message: "git redirect changed method or endpoint"}
 		}
 		if targetSubPath == "info/refs" {
-			targetService, _, qErr := validateGitInfoRefsQuery(req.URL.RawQuery, scope.readOnlySweep)
+			targetService, canonicalQuery, qErr := validateGitInfoRefsQuery(req.URL.RawQuery, scope.readOnlySweep)
 			if qErr != nil {
 				stripRedirectSensitiveHeaders(req.Header)
 				return qErr
@@ -142,6 +142,7 @@ func (p *Proxy) checkRedirect(req *http.Request, via []*http.Request) error {
 				stripRedirectSensitiveHeaders(req.Header)
 				return &PolicyError{Code: "redirect_git_service_denied", Message: "git redirect changed requested service"}
 			}
+			req.URL.RawQuery = canonicalQuery
 		} else if req.URL.RawQuery != "" {
 			stripRedirectSensitiveHeaders(req.Header)
 			return &PolicyError{Code: "invalid_git_query", Message: "query parameters are forbidden on git pack redirect"}

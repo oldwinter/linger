@@ -69,6 +69,12 @@ func TestApplyGitGatewayEnvironmentStripsDangerousGitConfigKeys(t *testing.T) {
 		{"fetch.fsckObjects", "false"},
 		{"fetch.fsck.missingEmail", "ignore"},
 		{"transfer.fsck.zeroPaddedFilemode", "ignore"},
+		// Malformed Git config key grammar (must be dropped to avoid git exit 128).
+		{"user.first_name", "bad-var"},
+		{"user.1name", "bad-var-digit"},
+		{"bad_section.name", "bad-section"},
+		{".name", "missing-section"},
+		{"user.", "missing-var"},
 	}
 
 	harmlessPairs := []struct{ key, val string }{
@@ -76,6 +82,7 @@ func TestApplyGitGatewayEnvironmentStripsDangerousGitConfigKeys(t *testing.T) {
 		{"user.email", "bot@example.invalid"},
 		{"core.autocrlf", "input"},
 		{"init.defaultBranch", "main"},
+		{"branch.feat/v1.2.description", "dotted subsection preserved"},
 	}
 
 	env := make(map[string]string)

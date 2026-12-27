@@ -179,15 +179,49 @@ func parseGitConfigKey(key string) (section, subsection, variable string, ok boo
 	if firstDot <= 0 || lastDot >= len(trimmed)-1 {
 		return "", "", "", false
 	}
-	section = strings.ToLower(trimmed[:firstDot])
-	variable = strings.ToLower(trimmed[lastDot+1:])
+	rawSection := trimmed[:firstDot]
+	rawVariable := trimmed[lastDot+1:]
+	if !isValidGitConfigSection(rawSection) || !isValidGitConfigVariable(rawVariable) {
+		return "", "", "", false
+	}
+	section = strings.ToLower(rawSection)
+	variable = strings.ToLower(rawVariable)
 	if firstDot != lastDot {
 		subsection = trimmed[firstDot+1 : lastDot]
 	}
-	if section == "" || variable == "" || strings.ContainsAny(section, " \t") || strings.ContainsAny(variable, " \t") {
-		return "", "", "", false
-	}
 	return section, subsection, variable, true
+}
+
+func isValidGitConfigSection(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitConfigVariable(s string) bool {
+	if s == "" {
+		return false
+	}
+	first := s[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func sensitiveGitConfigKey(key string) bool {

@@ -247,10 +247,12 @@ func isHardDeniedAPISubpath(sub []string) bool {
 			}
 		}
 	case "branches":
-		for _, seg := range sub[2:] {
-			switch strings.ToLower(seg) {
-			case "protection", "rename", "rules", "rulesets", "settings", "secrets", "variables", "hooks", "keys", "permissions", "collaborators", "restrictions", "enforce_admins", "required_status_checks", "required_pull_request_reviews", "required_signatures", "merge", "merges":
-				return true
+		if len(sub) >= 3 {
+			for _, seg := range sub[2:] {
+				switch strings.ToLower(seg) {
+				case "protection", "rename", "rules", "rulesets", "settings", "secrets", "variables", "hooks", "keys", "permissions", "collaborators", "restrictions", "enforce_admins", "required_status_checks", "required_pull_request_reviews", "required_signatures", "merge", "merges":
+					return true
+				}
 			}
 		}
 	}
@@ -411,6 +413,11 @@ func isValidGitRefName(ref string) bool {
 	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") ||
 		strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
 		return false
+	}
+	for _, comp := range strings.Split(ref, "/") {
+		if comp == "" || strings.HasPrefix(comp, ".") || strings.HasSuffix(comp, ".lock") {
+			return false
+		}
 	}
 	for i := 0; i < len(ref); i++ {
 		c := ref[i]

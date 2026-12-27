@@ -658,11 +658,11 @@ func TestGitInfoRefsRejectsDuplicateAndSmuggledServiceQuery(t *testing.T) {
 
 type trackedCloseBody2685 struct {
 	io.Reader
-	closed atomic.Bool
+	closes atomic.Int32
 }
 
 func (b *trackedCloseBody2685) Close() error {
-	b.closed.Store(true)
+	b.closes.Add(1)
 	return nil
 }
 
@@ -700,7 +700,138 @@ func TestBlockedRedirectClosesUpstreamResponseBody(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("status=%d, want 403", resp.StatusCode)
 	}
-	if !body.closed.Load() {
-		t.Fatal("blocked 3xx upstream response body was not closed")
+	if got := body.closes.Load(); got != 1 {
+		t.Fatalf("blocked 3xx upstream response body Close() count = %d, want 1", got)
+	}
+}
+
+func TestBranchesListRouteDoesNotPanicAndAllowsGetAndHead(t *testing.T) {
+	policy := Policy{
+		Enabled:      true,
+		AllowedRepos: []string{"oldwinter/linger"},
+	}.Normalized()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		repo, clean, err := policy.CheckAPIRoute(method, "/repos/oldwinter/linger/branches", false)
+		if err != nil || repo != "oldwinter/linger" || clean != "/repos/oldwinter/linger/branches" {
+			t.Fatalf("CheckAPIRoute(%s /branches) = (%q, %q, %v), want (oldwinter/linger, /repos/oldwinter/linger/branches, nil)", method, repo, clean, err)
+		}
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/repos/oldwinter/linger/branches" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[{"name":"main"}]`))
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	proxy, _ := newTestProxy2685(t, policy, upstream.URL+"/git-up", upstream.URL+"/api", upstream.Client().Transport)
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-branches-list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp := doProxyReq2685(t, method, lease.APIBaseURL+"/repos/oldwinter/linger/branches", lease.CapabilityToken, nil)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s /branches status=%d, want 200; body=%s", method, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestIsValidGitRefNameRejectsLeadingDotAndLockComponents(t *testing.T) {
+	for _, invalidRef := range []string{
+		"refs/heads/.topic",
+		"refs/heads/team/.topic",
+		"refs/heads/team.lock/sub",
+		"refs/heads/feat/.hidden/branch",
+		"refs/heads/feat/sub.lock/leaf",
+	} {
+		if isValidGitRefName(invalidRef) {
+			t.Fatalf("isValidGitRefName(%q) = true, want false", invalidRef)
+		}
+	}
+	for _, validRef := range []string{
+		"refs/heads/main",
+		"refs/heads/feat/v1.2",
+		"refs/heads/topic.name",
+	} {
+		if !isValidGitRefName(validRef) {
+			t.Fatalf("isValidGitRefName(%q) = false, want true", validRef)
+		}
+	}
+
+	policy := Policy{
+		Enabled:       true,
+		AllowedRepos:  []string{"oldwinter/linger"},
+		AllowPRCreate: true,
+	}.Normalized()
+
+	for _, rawPath := range []string{
+		"/repos/oldwinter/linger/branches/.topic",
+		"/repos/oldwinter/linger/branches/team%2F.topic",
+		"/repos/oldwinter/linger/branches/team.lock%2Fsub",
+	} {
+		if _, _, err := policy.CheckAPIRoute(http.MethodGet, rawPath, false); err == nil {
+			t.Fatalf("CheckAPIRoute(%q) unexpectedly succeeded", rawPath)
+		}
+	}
+	for _, badHead := range []string{
+		`{"title":"x","head":"feat/.topic","base":"main"}`,
+		`{"title":"x","head":"feat/team.lock/sub","base":"main"}`,
+	} {
+		if err := validateCreatePRBody([]byte(badHead), "oldwinter/linger", policy); err == nil {
+			t.Fatalf("validateCreatePRBody(%s) unexpectedly succeeded", badHead)
+		}
+	}
+}
+
+func TestGitInfoRefsRedirectCanonicalizesQuerySpelling(t *testing.T) {
+	var hits atomic.Int32
+	var redirectedRawQuery atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Location", "/git-up/oldwinter/linger.git/info/refs?service=git%2Dupload-pack")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		redirectedRawQuery.Store(r.URL.RawQuery)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	proxy, _ := newTestProxy2685(t, Policy{
+		Enabled:      true,
+		AllowedRepos: []string{"oldwinter/linger"},
+	}, upstream.URL+"/git-up", upstream.URL+"/api", upstream.Client().Transport)
+
+	lease, err := proxy.MintLease(OperationLeaseSpec{OperationID: "op-git-redir-canon", ReadOnlySweep: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+
+	resp := doProxyReq2685(t, http.MethodGet, lease.GitBaseURL+"/oldwinter/linger.git/info/refs?service=git-upload-pack", lease.CapabilityToken, nil)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status=%d, want 200; body=%s", resp.StatusCode, b)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("upstream hits = %d, want 2", hits.Load())
+	}
+	if got := redirectedRawQuery.Load(); got != "service=git-upload-pack" {
+		t.Fatalf("redirected upstream RawQuery = %q, want %q", got, "service=git-upload-pack")
 	}
 }
