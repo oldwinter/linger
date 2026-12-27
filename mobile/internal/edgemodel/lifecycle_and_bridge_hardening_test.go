@@ -2137,3 +2137,528 @@ func TestValidateLoopbackBridgeURLRejectsExplicitEmptyPorts(t *testing.T) {
 		}
 	}
 }
+
+type nonComparableMockBridge struct {
+	models []string
+}
+
+func (b nonComparableMockBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
+func (b nonComparableMockBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   edgemodel.BackendLlamaCpp,
+		Models:    append([]string(nil), b.models...),
+	}, nil
+}
+func (b nonComparableMockBridge) GenerateText(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	return edgemodel.TextResponse{Text: `{"title":"OK","cleaned_text":"ok"}`, Backend: edgemodel.BackendLlamaCpp}, nil
+}
+func (b nonComparableMockBridge) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+func (b nonComparableMockBridge) LoadModel(_ context.Context, _ edgemodel.ModelID) error { return nil }
+func (b nonComparableMockBridge) UnloadModel(_ context.Context, _ edgemodel.ModelID) error {
+	return nil
+}
+
+func TestABARollbackSkipsUnloadWhenSameEngineReattached(t *testing.T) {
+	t.Parallel()
+	gen1Entered := make(chan struct{})
+	releaseGen1 := make(chan struct{})
+	var loadSeq atomic.Int64
+	var unloadCalls atomic.Int64
+
+	engineA := newLifecycleTestBridge(1500, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	engineA.kind = edgemodel.BackendAppleFM
+	engineA.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+		if loadSeq.Add(1) == 1 {
+			close(gen1Entered)
+			select {
+			case <-releaseGen1:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	engineA.unloadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+		unloadCalls.Add(1)
+		return nil
+	}
+	engineA.generateFn = func(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+		return edgemodel.TextResponse{
+			Text:    `{"title":"Gen3 Alive","cleaned_text":"Intact.","tags":["aba"],"todos":[]}`,
+			Backend: edgemodel.BackendAppleFM,
+		}, nil
+	}
+
+	engineB := newLifecycleTestBridge(1500, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	engineB.kind = edgemodel.BackendLiteRT
+
+	em := edgemodel.New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       1500,
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+		BatteryPercent:    95,
+		AvailableMemoryMB: 4096,
+		Thermal:           edgemodel.ThermalNominal,
+	}})
+	em.SetBridgeEngine(engineA)
+	_ = em.ProbeBridge(context.Background())
+
+	// 1. Start blocked gen1 load on engineA.
+	gen1ErrCh := make(chan error, 1)
+	go func() {
+		gen1ErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+	}()
+	<-gen1Entered
+
+	// 2. ABA replace: A (gen1) -> B (gen2) -> A (gen3), then load ModelTinyText05B on gen3.
+	em.SetBridgeEngine(engineB)
+	em.SetBridgeEngine(engineA)
+	st := em.ProbeBridge(context.Background())
+	if !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendAppleFM {
+		t.Fatalf("expected gen3 engineA reachable, got %+v", st)
+	}
+	if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+		t.Fatalf("gen3 LoadModelContext failed: %v", err)
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected gen3 ResidentMemoryBytes() == 600 MB, got %d", got)
+	}
+
+	// 3. Unblock gen1 load: it must refuse to commit AND MUST NOT call engineA.UnloadModel.
+	close(releaseGen1)
+	if err := <-gen1ErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected stale gen1 load to fail with context.Canceled, got %v", err)
+	}
+	if got := unloadCalls.Load(); got != 0 {
+		t.Fatalf("stale gen1 rollback must NOT call UnloadModel on reattached engineA, got %d call(s)", got)
+	}
+	if got := em.ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes() == 0 after gen1 exited, got %d", got)
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected gen3 ResidentMemoryBytes() intact at 600 MB, got %d", got)
+	}
+	if p := findProfile(t, em.Status().Models, edgemodel.ModelTinyText05B); p.State != edgemodel.ModelStateLoaded {
+		t.Fatalf("expected gen3 model to stay loaded, got %+v", p)
+	}
+	note, err := em.StructurePocketNote(context.Background(), "verify gen3 inference stays intact")
+	if err != nil || note.Backend != edgemodel.BackendAppleFM || note.Title != "Gen3 Alive" {
+		t.Fatalf("expected gen3 inference intact on engineA, got note=%+v err=%v", note, err)
+	}
+}
+
+func TestABAMidFlightDetachedRollbackBarrierSerializesReattachedLoadAndInference(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(600)
+
+	gen1LoadEntered := make(chan struct{})
+	releaseGen1Load := make(chan struct{})
+	gen1UnloadEntered := make(chan struct{})
+	releaseGen1Unload := make(chan struct{})
+
+	var (
+		loadCount      atomic.Int64
+		unloadFinished atomic.Bool
+		gen3LoadOrder  atomic.Bool
+		gen3GenOrder   atomic.Bool
+		gen3GenCalls   atomic.Int64
+	)
+
+	engineA := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	engineA.kind = edgemodel.BackendAppleFM
+	engineA.loadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+		n := loadCount.Add(1)
+		if n == 1 {
+			close(gen1LoadEntered)
+			select {
+			case <-releaseGen1Load:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		// Gen3 LoadModel MUST only execute strictly after gen1's UnloadModel finishes.
+		gen3LoadOrder.Store(unloadFinished.Load())
+		return nil
+	}
+	engineA.unloadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+		close(gen1UnloadEntered)
+		select {
+		case <-releaseGen1Unload:
+			unloadFinished.Store(true)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	engineA.generateFn = func(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+		gen3GenCalls.Add(1)
+		gen3GenOrder.Store(unloadFinished.Load())
+		return edgemodel.TextResponse{
+			Text:    `{"title":"After Barrier","cleaned_text":"Ordered.","tags":["aba"],"todos":[]}`,
+			Backend: edgemodel.BackendAppleFM,
+		}, nil
+	}
+
+	engineB := newLifecycleTestBridge(capMB, []edgemodel.BridgeModelInfo{
+		{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+	})
+	engineB.kind = edgemodel.BackendLiteRT
+
+	em := edgemodel.New(config.EdgeAIPreferences{
+		Enabled:           true,
+		Backend:           "auto",
+		MaxMemoryMB:       int(capMB),
+		MinBatteryPercent: 20,
+		ThermalGuard:      "balanced",
+	})
+	em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+		BatteryPercent:    95,
+		AvailableMemoryMB: 4096,
+		Thermal:           edgemodel.ThermalNominal,
+	}})
+	em.SetBridgeEngine(engineA)
+	_ = em.ProbeBridge(context.Background())
+
+	// 1. Start blocked gen1 load on engineA.
+	gen1ErrCh := make(chan error, 1)
+	go func() {
+		gen1ErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+	}()
+	<-gen1LoadEntered
+
+	// 2. Detach engineA -> engineB, then unblock gen1 load so gen1 enters engineA.UnloadModel.
+	em.SetBridgeEngine(engineB)
+	close(releaseGen1Load)
+	<-gen1UnloadEntered
+
+	// 3. Reattach engineA (gen3) WHILE gen1's engineA.UnloadModel is still blocked!
+	// Neither SetBridgeEngine nor ProbeBridge may deadlock.
+	em.SetBridgeEngine(engineA)
+	st := em.ProbeBridge(context.Background())
+	if !st.BridgeReachable || st.ActiveBackend != edgemodel.BackendAppleFM {
+		t.Fatalf("expected gen3 engineA reachable while unload is in flight, got %+v", st)
+	}
+
+	// 4. Context cancellation while waiting on the unload barrier returns ctx.Err() with 0 leaked lease.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := em.LoadModelContext(cancelCtx, edgemodel.ModelTinyText05B); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while waiting on active unload barrier, got %v", err)
+	}
+	if loadCount.Load() != 1 {
+		t.Fatalf("cancelled waiter must not invoke gen3 LoadModel before unload finishes, loadCount=%d", loadCount.Load())
+	}
+	if got := em.ReservedMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected only gen1 lease (600 MB) reserved after waiter cancelled, got %d", got)
+	}
+
+	// 5. Start gen3 LoadModelContext AND gen3 inference concurrently while gen1 unload is still blocked.
+	gen3LoadErrCh := make(chan error, 1)
+	go func() {
+		gen3LoadErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+	}()
+	gen3NoteCh := make(chan edgemodel.StructuredPocketNote, 1)
+	go func() {
+		note, _ := em.StructurePocketNote(context.Background(), "um serialize after unload barrier")
+		gen3NoteCh <- note
+	}()
+
+	// Give both gen3 callers time to hit the unload barrier and verify neither enters engineA early.
+	time.Sleep(25 * time.Millisecond)
+	if loadCount.Load() != 1 {
+		t.Fatalf("gen3 LoadModel ran before gen1 UnloadModel finished, loadCount=%d", loadCount.Load())
+	}
+	if gen3GenCalls.Load() != 0 {
+		t.Fatalf("gen3 GenerateText ran before gen1 UnloadModel finished, genCalls=%d", gen3GenCalls.Load())
+	}
+
+	// 6. Release gen1's engineA.UnloadModel -> barrier wakes gen3 strictly after lease release + unload finish.
+	close(releaseGen1Unload)
+
+	if err := <-gen1ErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected detached gen1 load to return context.Canceled, got %v", err)
+	}
+	if err := <-gen3LoadErrCh; err != nil {
+		t.Fatalf("expected gen3 LoadModelContext to succeed after barrier + lease release under 600 MB cap, got %v", err)
+	}
+	note := <-gen3NoteCh
+	if note.Backend != edgemodel.BackendAppleFM || note.Title != "After Barrier" {
+		t.Fatalf("expected gen3 inference to run on apple_fm after barrier, got %+v", note)
+	}
+	if !gen3LoadOrder.Load() {
+		t.Fatal("strict happens-before violated: gen3 LoadModel observed unloadFinished=false")
+	}
+	if !gen3GenOrder.Load() {
+		t.Fatal("strict happens-before violated: gen3 GenerateText observed unloadFinished=false")
+	}
+	if got := em.ResidentMemoryBytes(); got != 600*mb {
+		t.Fatalf("expected gen3 ResidentMemoryBytes() == 600 MB, got %d", got)
+	}
+	if got := em.ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("expected ReservedMemoryBytes() == 0 with zero leaked leases, got %d", got)
+	}
+}
+
+func TestABAUnloadModelAndUnloadAllNeverEvictOrRaceReattachedGen3(t *testing.T) {
+	t.Parallel()
+
+	t.Run("UnloadModelContextMidFlightABASerializesGen3", func(t *testing.T) {
+		t.Parallel()
+		unloadEntered := make(chan struct{})
+		releaseUnload := make(chan struct{})
+		var (
+			unloadDone    atomic.Bool
+			loadSeq       atomic.Int64
+			gen3LoadOrder atomic.Bool
+			gen3GenOrder  atomic.Bool
+			gen3GenCalls  atomic.Int64
+		)
+
+		engineA := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		engineA.kind = edgemodel.BackendAppleFM
+		engineA.loadFn = func(_ context.Context, _ edgemodel.ModelID) error {
+			if loadSeq.Add(1) >= 2 {
+				gen3LoadOrder.Store(unloadDone.Load())
+			}
+			return nil
+		}
+		engineA.unloadFn = func(ctx context.Context, _ edgemodel.ModelID) error {
+			close(unloadEntered)
+			select {
+			case <-releaseUnload:
+				unloadDone.Store(true)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		engineA.generateFn = func(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+			gen3GenCalls.Add(1)
+			gen3GenOrder.Store(unloadDone.Load())
+			return edgemodel.TextResponse{
+				Text:    `{"title":"Post Unload","cleaned_text":"Safe.","tags":["aba"],"todos":[]}`,
+				Backend: edgemodel.BackendAppleFM,
+			}, nil
+		}
+
+		engineB := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		})
+		engineB.kind = edgemodel.BackendLiteRT
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(engineA)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("gen1 LoadModel: %v", err)
+		}
+
+		// Start gen1 UnloadModelContext and hold it inside engineA.UnloadModel.
+		gen1UnloadErrCh := make(chan error, 1)
+		go func() {
+			gen1UnloadErrCh <- em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		<-unloadEntered
+
+		// ABA: A (gen1) -> B (gen2) -> A (gen3).
+		em.SetBridgeEngine(engineB)
+		em.SetBridgeEngine(engineA)
+		_ = em.ProbeBridge(context.Background())
+
+		// Start gen3 LoadModelContext + inference while gen1's UnloadModel is blocked.
+		gen3LoadErrCh := make(chan error, 1)
+		go func() {
+			gen3LoadErrCh <- em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B)
+		}()
+		gen3NoteCh := make(chan edgemodel.StructuredPocketNote, 1)
+		go func() {
+			note, _ := em.StructurePocketNote(context.Background(), "um run after gen1 unload")
+			gen3NoteCh <- note
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		if loadSeq.Load() != 1 || gen3GenCalls.Load() != 0 {
+			t.Fatalf("gen3 raced active gen1 UnloadModel: loadSeq=%d genCalls=%d", loadSeq.Load(), gen3GenCalls.Load())
+		}
+
+		close(releaseUnload)
+		if err := <-gen1UnloadErrCh; err != nil {
+			t.Fatalf("gen1 UnloadModelContext: %v", err)
+		}
+		if err := <-gen3LoadErrCh; err != nil {
+			t.Fatalf("gen3 LoadModelContext: %v", err)
+		}
+		note := <-gen3NoteCh
+		if note.Backend != edgemodel.BackendAppleFM || !gen3LoadOrder.Load() || !gen3GenOrder.Load() {
+			t.Fatalf("expected strict post-unload ordering for gen3, note=%+v loadOrder=%v genOrder=%v",
+				note, gen3LoadOrder.Load(), gen3GenOrder.Load())
+		}
+		if got := em.ResidentMemoryBytes(); got != 600*mb {
+			t.Fatalf("expected gen3 ResidentMemoryBytes() == 600 MB, got %d", got)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected ReservedMemoryBytes() == 0, got %d", got)
+		}
+	})
+
+	t.Run("UnloadAllContextStopsBeforeEvictingReattachedGen3Models", func(t *testing.T) {
+		t.Parallel()
+		firstUnloadEntered := make(chan struct{})
+		releaseFirstUnload := make(chan struct{})
+		var (
+			firstUnloadOnce     sync.Once
+			edgeChatUnloadCalls atomic.Int64
+			gen3AnswerCalls     atomic.Int64
+		)
+
+		engineA := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 400, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 400, Status: edgemodel.ModelStateReady},
+		})
+		engineA.kind = edgemodel.BackendAppleFM
+		engineA.unloadFn = func(ctx context.Context, id edgemodel.ModelID) error {
+			if id == edgemodel.ModelTinyText05B {
+				firstUnloadOnce.Do(func() { close(firstUnloadEntered) })
+				select {
+				case <-releaseFirstUnload:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if id == edgemodel.ModelEdgeChat15B {
+				edgeChatUnloadCalls.Add(1)
+			}
+			return nil
+		}
+		engineA.generateFn = func(_ context.Context, req edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+			if req.Model == edgemodel.ModelEdgeChat15B {
+				gen3AnswerCalls.Add(1)
+				return edgemodel.TextResponse{Text: "Gen3 grounded answer [1].", Backend: edgemodel.BackendAppleFM}, nil
+			}
+			return edgemodel.TextResponse{Text: `{"title":"OK","cleaned_text":"ok"}`, Backend: edgemodel.BackendAppleFM}, nil
+		}
+
+		engineB := newLifecycleTestBridge(1000, []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 400, Status: edgemodel.ModelStateReady},
+		})
+		engineB.kind = edgemodel.BackendLiteRT
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:           true,
+			Backend:           "auto",
+			MaxMemoryMB:       1000,
+			MinBatteryPercent: 20,
+			ThermalGuard:      "balanced",
+		})
+		em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+			BatteryPercent:    95,
+			AvailableMemoryMB: 4096,
+			Thermal:           edgemodel.ThermalNominal,
+		}})
+		em.SetBridgeEngine(engineA)
+		_ = em.ProbeBridge(context.Background())
+
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("gen1 LoadModel(0.5B): %v", err)
+		}
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("gen1 LoadModel(1.5B): %v", err)
+		}
+
+		// Start gen1 UnloadAllContext; it blocks on the first model (ModelTinyText05B).
+		unloadAllErrCh := make(chan error, 1)
+		go func() {
+			unloadAllErrCh <- em.UnloadAllContext(context.Background())
+		}()
+		<-firstUnloadEntered
+
+		// ABA replace: A (gen1) -> B (gen2) -> A (gen3), then load ModelEdgeChat15B on gen3.
+		em.SetBridgeEngine(engineB)
+		em.SetBridgeEngine(engineA)
+		_ = em.ProbeBridge(context.Background())
+		if err := em.LoadModel(edgemodel.ModelEdgeChat15B); err != nil {
+			t.Fatalf("gen3 LoadModel(1.5B): %v", err)
+		}
+
+		// Release gen1's first unload: UnloadAllContext MUST detect bridgeGen changed and
+		// stop before calling engineA.UnloadModel(ModelEdgeChat15B)!
+		close(releaseFirstUnload)
+		if err := <-unloadAllErrCh; err != nil {
+			t.Fatalf("gen1 UnloadAllContext: %v", err)
+		}
+
+		if got := edgeChatUnloadCalls.Load(); got != 0 {
+			t.Fatalf("stale gen1 UnloadAllContext evicted gen3 ModelEdgeChat15B (%d calls)", got)
+		}
+		if p := findProfile(t, em.Status().Models, edgemodel.ModelEdgeChat15B); p.State != edgemodel.ModelStateLoaded {
+			t.Fatalf("expected gen3 ModelEdgeChat15B to remain loaded, got %+v", p)
+		}
+		if got := em.ResidentMemoryBytes(); got != 400*mb {
+			t.Fatalf("expected gen3 ResidentMemoryBytes() == 400 MB, got %d", got)
+		}
+		ans, err := em.AnswerOfflineEmergency(context.Background(), "Release date?", []edgemodel.GroundingItem{
+			{SourceType: "memory", SourceID: "m1", Title: "Release", Snippet: "Ships Friday"},
+		})
+		if err != nil || ans.Backend != edgemodel.BackendAppleFM || gen3AnswerCalls.Load() != 1 {
+			t.Fatalf("expected gen3 inference intact on apple_fm, ans=%+v calls=%d err=%v", ans, gen3AnswerCalls.Load(), err)
+		}
+	})
+
+	t.Run("NonComparableEngineMockNeverPanics", func(t *testing.T) {
+		t.Parallel()
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:     true,
+			Backend:     "auto",
+			MaxMemoryMB: 1024,
+		})
+		m1 := nonComparableMockBridge{models: []string{string(edgemodel.ModelTinyText05B)}}
+		m2 := nonComparableMockBridge{models: []string{string(edgemodel.ModelTinyText05B)}}
+		em.SetBridgeEngine(m1)
+		_ = em.ProbeBridge(context.Background())
+		em.SetBridgeEngine(m2)
+		_ = em.ProbeBridge(context.Background())
+		if err := em.LoadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("LoadModel on non-comparable mock: %v", err)
+		}
+		if err := em.UnloadModel(edgemodel.ModelTinyText05B); err != nil {
+			t.Fatalf("UnloadModel on non-comparable mock: %v", err)
+		}
+		if err := em.Close(); err != nil {
+			t.Fatalf("Close on non-comparable mock: %v", err)
+		}
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -88,6 +89,81 @@ type inFlightLease struct {
 	bytes   int64
 }
 
+type unloadBarrierKey struct {
+	engine  any
+	modelID ModelID
+}
+
+type unloadBarrier struct {
+	count int
+	done  chan struct{}
+}
+
+type unloadHandle struct {
+	m    *EdgeModel
+	key  unloadBarrierKey
+	b    *unloadBarrier
+	once sync.Once
+}
+
+func (h *unloadHandle) finishLocked() {
+	if h == nil || h.b == nil {
+		return
+	}
+	h.once.Do(func() {
+		if cur, ok := h.m.inFlightUnloads[h.key]; ok && cur == h.b {
+			cur.count--
+			if cur.count <= 0 {
+				delete(h.m.inFlightUnloads, h.key)
+				close(cur.done)
+			}
+		}
+	})
+}
+
+func (h *unloadHandle) finish() {
+	if h == nil || h.b == nil {
+		return
+	}
+	h.m.mu.Lock()
+	h.finishLocked()
+	h.m.mu.Unlock()
+}
+
+// bridgeEngineKey returns a panic-safe comparable map key identifying eng.
+// Comparable engine implementations (including all pointer-based engines) key
+// by exact interface value; non-comparable value-receiver mocks fall back to
+// their concrete reflect.Type so map lookups never panic.
+func bridgeEngineKey(eng Engine) any {
+	if eng == nil {
+		return nil
+	}
+	t := reflect.TypeOf(eng)
+	if t == nil {
+		return nil
+	}
+	if t.Comparable() {
+		return eng
+	}
+	return t
+}
+
+// sameBridgeEngine compares two Engine interface values without panicking on
+// non-comparable concrete implementations.
+func sameBridgeEngine(a, b Engine) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || ta == nil {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
 // mbToBytesSaturating converts megabytes to bytes without signed int64 overflow.
 // Non-positive values return 0; values above math.MaxInt64/(1024*1024) saturate to math.MaxInt64.
 func mbToBytesSaturating(mb int) int64 {
@@ -164,6 +240,7 @@ type EdgeModel struct {
 	bridgeResident     map[string]int64
 	nextLeaseID        uint64
 	inFlightLeases     map[uint64]inFlightLease
+	inFlightUnloads    map[unloadBarrierKey]*unloadBarrier
 	bridgeHealth       *BridgeHealth
 	bridgeHealthSynced time.Time
 	lastProbeAt        time.Time
@@ -188,6 +265,7 @@ func New(prefs config.EdgeAIPreferences) *EdgeModel {
 		models:          catalog,
 		catalogDefaults: defaults,
 		inFlightLeases:  make(map[uint64]inFlightLease),
+		inFlightUnloads: make(map[unloadBarrierKey]*unloadBarrier),
 		loadPaused:      make(map[ModelID]bool),
 		unloadGen:       make(map[ModelID]uint64),
 	}
@@ -267,7 +345,7 @@ func closeBridgeIfLocal(eng Engine) {
 func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 	m.mu.Lock()
 	prev := m.bridge
-	if eng != nil && prev == eng {
+	if eng != nil && sameBridgeEngine(prev, eng) {
 		m.bridgeBackend = eng.Name()
 		m.mu.Unlock()
 		return
@@ -453,14 +531,15 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		return m.Status(), err
 	}
 	prev := m.bridge
-	if prev != disc.Engine {
+	replaced := !sameBridgeEngine(prev, disc.Engine)
+	if replaced {
 		m.bridgeGen++
 		m.bridge = disc.Engine
 	}
 	m.bridgeURL = disc.Candidate.URL
 	m.applyProbeResultLocked(disc.Probe, nil)
 	m.mu.Unlock()
-	if prev != disc.Engine {
+	if replaced {
 		closeBridgeIfLocal(prev)
 	}
 	return m.Status(), nil
@@ -1047,6 +1126,71 @@ func (m *EdgeModel) releaseInFlightLocked(leaseID uint64) {
 	delete(m.inFlightLeases, leaseID)
 }
 
+func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID) *unloadHandle {
+	ek := bridgeEngineKey(eng)
+	if ek == nil {
+		return nil
+	}
+	key := unloadBarrierKey{
+		engine:  ek,
+		modelID: id,
+	}
+	if m.inFlightUnloads == nil {
+		m.inFlightUnloads = make(map[unloadBarrierKey]*unloadBarrier)
+	}
+	b := m.inFlightUnloads[key]
+	if b == nil {
+		b = &unloadBarrier{done: make(chan struct{})}
+		m.inFlightUnloads[key] = b
+	}
+	b.count++
+	return &unloadHandle{
+		m:   m,
+		key: key,
+		b:   b,
+	}
+}
+
+func (m *EdgeModel) activeUnloadDoneLocked(eng Engine, id ModelID) <-chan struct{} {
+	ek := bridgeEngineKey(eng)
+	if ek == nil || len(m.inFlightUnloads) == 0 {
+		return nil
+	}
+	if b := m.inFlightUnloads[unloadBarrierKey{engine: ek, modelID: id}]; b != nil {
+		return b.done
+	}
+	return nil
+}
+
+func (m *EdgeModel) canRollbackUnloadLocked(eng Engine, gen uint64, id ModelID, ownLeaseID uint64) bool {
+	if eng == nil {
+		return false
+	}
+	if m.bridgeGen != gen {
+		// Detached generation: never invoke UnloadModel if the same engine
+		// pointer has been reattached under a newer generation (ABA A -> B -> A).
+		return !sameBridgeEngine(m.bridge, eng)
+	}
+	// Same generation: skip rollback eviction if another current-generation
+	// load, active inference lease, or resident entry owns id.
+	if m.bridgeReachable {
+		if _, resident := m.bridgeResident[string(id)]; resident {
+			return false
+		}
+		for _, prof := range m.models {
+			if prof.ID == id && prof.State == ModelStateLoaded && m.isBridgeBackedModelLocked(prof) {
+				return false
+			}
+		}
+	}
+	for lid, lease := range m.inFlightLeases {
+		if lid != ownLeaseID && lease.gen == gen && lease.modelID == string(id) {
+			return false
+		}
+	}
+	return true
+}
+
 // cumulativeBridgeRequestBytesLocked returns the total bridge memory footprint
 // required to run modelID alongside all other currently resident and in-flight
 // reserved bridge models.
@@ -1090,139 +1234,181 @@ func (m *EdgeModel) LoadModel(id ModelID) error {
 
 // LoadModelContext loads a catalog model if it fits within active cumulative
 // memory, battery, and thermal guardrails. When the attached bridge implements
-// ModelLifecycleEngine, check-and-reserve is atomic under the mutex before the
-// asynchronous bridge load runs, and reservations are always released on failure,
-// cancellation, unload, or panic.
+// ModelLifecycleEngine, any active unload on the same (engine, modelID) is
+// awaited outside the mutex first, check-and-reserve is atomic under the mutex
+// before the asynchronous bridge load runs, and reservations are always released
+// on failure, cancellation, unload, or panic.
 func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
-	tel := m.readTelemetry()
-	m.mu.Lock()
-	idx := -1
-	for i := range m.models {
-		if m.models[i].ID == id {
-			idx = i
-			break
+	var (
+		idx           int
+		willBridge    bool
+		targetBackend BackendKind
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}
-	if idx < 0 {
-		m.mu.Unlock()
-		return fmt.Errorf("%w %q", ErrUnknownModel, id)
-	}
 
-	willBridge := m.willServeOnBridgeLocked(id)
-	reqBytes := m.effectiveRequestedBytesLocked(id)
-	_, dec, _ := m.evaluateGuardrailsLocked(true, tel, reqBytes)
-	if !dec.Allowed {
-		if m.loadPaused == nil {
-			m.loadPaused = make(map[ModelID]bool)
+		tel := m.readTelemetry()
+		m.mu.Lock()
+		idx = -1
+		for i := range m.models {
+			if m.models[i].ID == id {
+				idx = i
+				break
+			}
 		}
-		m.loadPaused[id] = true
-		m.mu.Unlock()
-		return &GuardrailError{
-			ModelID:         id,
-			ReasonCode:      dec.ReasonCode,
-			RequestedBytes:  reqBytes,
-			MaxAllowedBytes: dec.MaxRecommendedModelBytes,
+		if idx < 0 {
+			m.mu.Unlock()
+			return fmt.Errorf("%w %q", ErrUnknownModel, id)
 		}
-	}
 
-	targetBackend := BackendBuiltin
-	if willBridge {
-		if m.bridgeBackend != "" {
-			targetBackend = m.bridgeBackend
-		} else if m.bridge != nil {
-			targetBackend = m.bridge.Name()
-		} else {
-			targetBackend = BackendLlamaCpp
+		willBridge = m.willServeOnBridgeLocked(id)
+		if willBridge {
+			if waitCh := m.activeUnloadDoneLocked(m.bridge, id); waitCh != nil {
+				m.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 		}
-	}
 
-	// Idempotent reload of an already-loaded model on the active backend.
-	if m.models[idx].State == ModelStateLoaded && m.models[idx].ActiveBackend == targetBackend {
+		reqBytes := m.effectiveRequestedBytesLocked(id)
+		_, dec, _ := m.evaluateGuardrailsLocked(true, tel, reqBytes)
+		if !dec.Allowed {
+			if m.loadPaused == nil {
+				m.loadPaused = make(map[ModelID]bool)
+			}
+			m.loadPaused[id] = true
+			m.mu.Unlock()
+			return &GuardrailError{
+				ModelID:         id,
+				ReasonCode:      dec.ReasonCode,
+				RequestedBytes:  reqBytes,
+				MaxAllowedBytes: dec.MaxRecommendedModelBytes,
+			}
+		}
+
+		targetBackend = BackendBuiltin
+		if willBridge {
+			if m.bridgeBackend != "" {
+				targetBackend = m.bridgeBackend
+			} else if m.bridge != nil {
+				targetBackend = m.bridge.Name()
+			} else {
+				targetBackend = BackendLlamaCpp
+			}
+		}
+
+		// Idempotent reload of an already-loaded model on the active backend.
+		if m.models[idx].State == ModelStateLoaded && m.models[idx].ActiveBackend == targetBackend {
+			delete(m.loadPaused, id)
+			m.mu.Unlock()
+			return nil
+		}
+
+		// Asynchronous lifecycle bridge path: atomically reserve budget before releasing lock.
+		if willBridge {
+			if loader, ok := m.bridge.(ModelLifecycleEngine); ok {
+				eng := m.bridge
+				reserveBytes := m.modelMemoryBytesLocked(id)
+				gen := m.bridgeGen
+				leaseID := m.reserveInFlightLocked(string(id), reserveBytes)
+				uGen := m.unloadGen[id]
+				m.mu.Unlock()
+
+				var releaseOnce sync.Once
+				release := func() {
+					releaseOnce.Do(func() {
+						m.mu.Lock()
+						m.releaseInFlightLocked(leaseID)
+						m.mu.Unlock()
+					})
+				}
+				defer release()
+
+				if err := loader.LoadModel(ctx, id); err != nil {
+					return err
+				}
+
+				telAfter := m.readTelemetry()
+				m.mu.Lock()
+				var rollbackErr error
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					rollbackErr = ctxErr
+				} else if m.bridgeGen != gen || m.unloadGen[id] != uGen || !m.bridgeReachable || !m.willServeOnBridgeLocked(id) {
+					rollbackErr = fmt.Errorf("edgemodel: model %s load superseded by unload or bridge change: %w", id, context.Canceled)
+				} else {
+					reqAfter := m.effectiveRequestedBytesLocked(id)
+					_, decAfter, _ := m.evaluateGuardrailsLocked(true, telAfter, reqAfter)
+					if !decAfter.Allowed {
+						if m.loadPaused == nil {
+							m.loadPaused = make(map[ModelID]bool)
+						}
+						m.loadPaused[id] = true
+						rollbackErr = &GuardrailError{
+							ModelID:         id,
+							ReasonCode:      decAfter.ReasonCode,
+							RequestedBytes:  reqAfter,
+							MaxAllowedBytes: decAfter.MaxRecommendedModelBytes,
+						}
+					}
+				}
+
+				if rollbackErr == nil {
+					m.models[idx].State = ModelStateLoaded
+					m.models[idx].ActiveBackend = targetBackend
+					delete(m.loadPaused, id)
+					releaseOnce.Do(func() {
+						m.releaseInFlightLocked(leaseID)
+					})
+					m.mu.Unlock()
+					return nil
+				}
+
+				var unloadH *unloadHandle
+				shouldUnload := m.canRollbackUnloadLocked(eng, gen, id, leaseID)
+				if shouldUnload {
+					unloadH = m.beginUnloadLocked(eng, id)
+				} else {
+					releaseOnce.Do(func() {
+						m.releaseInFlightLocked(leaseID)
+					})
+				}
+				m.mu.Unlock()
+
+				if shouldUnload {
+					defer func() {
+						// Release lease before closing the unload barrier under one lock
+						// so waiters waking on the barrier immediately observe freed budget.
+						m.mu.Lock()
+						releaseOnce.Do(func() {
+							m.releaseInFlightLocked(leaseID)
+						})
+						unloadH.finishLocked()
+						m.mu.Unlock()
+					}()
+					unloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = loader.UnloadModel(unloadCtx, id)
+					cancel()
+				}
+				return rollbackErr
+			}
+		}
+
+		m.models[idx].State = ModelStateLoaded
+		m.models[idx].ActiveBackend = targetBackend
 		delete(m.loadPaused, id)
 		m.mu.Unlock()
 		return nil
 	}
-
-	// Asynchronous lifecycle bridge path: atomically reserve budget before releasing lock.
-	if willBridge {
-		if loader, ok := m.bridge.(ModelLifecycleEngine); ok {
-			reserveBytes := m.modelMemoryBytesLocked(id)
-			gen := m.bridgeGen
-			leaseID := m.reserveInFlightLocked(string(id), reserveBytes)
-			uGen := m.unloadGen[id]
-			m.mu.Unlock()
-
-			var releaseOnce sync.Once
-			release := func() {
-				releaseOnce.Do(func() {
-					m.mu.Lock()
-					m.releaseInFlightLocked(leaseID)
-					m.mu.Unlock()
-				})
-			}
-			defer release()
-
-			if err := loader.LoadModel(ctx, id); err != nil {
-				return err
-			}
-
-			telAfter := m.readTelemetry()
-			m.mu.Lock()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				m.mu.Unlock()
-				unloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = loader.UnloadModel(unloadCtx, id)
-				cancel()
-				return ctxErr
-			}
-			if m.bridgeGen != gen || m.unloadGen[id] != uGen || !m.bridgeReachable || !m.willServeOnBridgeLocked(id) {
-				m.mu.Unlock()
-				unloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = loader.UnloadModel(unloadCtx, id)
-				cancel()
-				return fmt.Errorf("edgemodel: model %s load superseded by unload or bridge change: %w", id, context.Canceled)
-			}
-			reqAfter := m.effectiveRequestedBytesLocked(id)
-			_, decAfter, _ := m.evaluateGuardrailsLocked(true, telAfter, reqAfter)
-			if !decAfter.Allowed {
-				if m.loadPaused == nil {
-					m.loadPaused = make(map[ModelID]bool)
-				}
-				m.loadPaused[id] = true
-				m.mu.Unlock()
-				unloadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = loader.UnloadModel(unloadCtx, id)
-				cancel()
-				return &GuardrailError{
-					ModelID:         id,
-					ReasonCode:      decAfter.ReasonCode,
-					RequestedBytes:  reqAfter,
-					MaxAllowedBytes: decAfter.MaxRecommendedModelBytes,
-				}
-			}
-			m.models[idx].State = ModelStateLoaded
-			m.models[idx].ActiveBackend = targetBackend
-			delete(m.loadPaused, id)
-			releaseOnce.Do(func() {
-				m.releaseInFlightLocked(leaseID)
-			})
-			m.mu.Unlock()
-			return nil
-		}
-	}
-
-	m.models[idx].State = ModelStateLoaded
-	m.models[idx].ActiveBackend = targetBackend
-	delete(m.loadPaused, id)
-	m.mu.Unlock()
-	return nil
 }
 
 // UnloadModel releases a loaded model profile back to Ready state.
@@ -1256,23 +1442,43 @@ func (m *EdgeModel) UnloadModelContext(ctx context.Context, id ModelID) error {
 	delete(m.loadPaused, id)
 	m.models[idx].State = ModelStateReady
 
-	var loader ModelLifecycleEngine
+	var (
+		eng     Engine
+		loader  ModelLifecycleEngine
+		unloadH *unloadHandle
+	)
 	gen := m.bridgeGen
 	if m.bridgeReachable && m.bridge != nil {
 		if l, ok := m.bridge.(ModelLifecycleEngine); ok {
+			eng = m.bridge
 			loader = l
+			if ctx.Err() == nil {
+				unloadH = m.beginUnloadLocked(eng, id)
+			}
 		}
 	}
 	m.mu.Unlock()
 
 	if loader != nil {
+		if err := ctx.Err(); err != nil {
+			unloadH.finish()
+			return err
+		}
+		defer unloadH.finish()
+		m.mu.RLock()
+		stillCurrent := m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng)
+		m.mu.RUnlock()
+		if !stillCurrent {
+			return nil
+		}
 		if err := loader.UnloadModel(ctx, id); err != nil {
 			return err
 		}
 		m.mu.Lock()
-		if m.bridgeGen == gen {
+		if m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng) {
 			delete(m.bridgeResident, string(id))
 		}
+		unloadH.finishLocked()
 		m.mu.Unlock()
 	}
 	return nil
@@ -1308,10 +1514,14 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 		}
 	}
 	m.loadPaused = make(map[ModelID]bool)
-	var loader ModelLifecycleEngine
+	var (
+		eng    Engine
+		loader ModelLifecycleEngine
+	)
 	gen := m.bridgeGen
 	if m.bridgeReachable && m.bridge != nil {
 		if l, ok := m.bridge.(ModelLifecycleEngine); ok {
+			eng = m.bridge
 			loader = l
 		}
 	}
@@ -1322,15 +1532,34 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 	}
 	var errs []error
 	for _, id := range toEvict {
-		if err := loader.UnloadModel(ctx, id); err != nil {
+		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
-			continue
+			break
 		}
 		m.mu.Lock()
-		if m.bridgeGen == gen {
-			delete(m.bridgeResident, string(id))
+		if m.bridgeGen != gen || !sameBridgeEngine(m.bridge, eng) {
+			m.mu.Unlock()
+			break
 		}
+		unloadH := m.beginUnloadLocked(eng, id)
 		m.mu.Unlock()
+
+		evictErr := func() error {
+			defer unloadH.finish()
+			if err := loader.UnloadModel(ctx, id); err != nil {
+				return err
+			}
+			m.mu.Lock()
+			if m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng) {
+				delete(m.bridgeResident, string(id))
+			}
+			unloadH.finishLocked()
+			m.mu.Unlock()
+			return nil
+		}()
+		if evictErr != nil {
+			errs = append(errs, evictErr)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -1460,40 +1689,58 @@ func (m *EdgeModel) activeBridgeIfAllowed(modelID ModelID) (Engine, BackendKind)
 	return bridge, backend
 }
 
-// acquireBridgeForModel atomically checks guardrails and reserves modelID's
+// acquireBridgeForModel waits for any active unload barrier on (bridge, modelID)
+// outside the mutex, then atomically checks guardrails and reserves modelID's
 // bridge memory footprint for the duration of an inference call so concurrent
-// calls for distinct models cannot overcommit MaxMemoryMB.
-func (m *EdgeModel) acquireBridgeForModel(modelID ModelID) (Engine, BackendKind, func()) {
-	tel := m.readTelemetry()
-	m.mu.Lock()
-	bridge := m.bridge
-	backend := m.bridgeBackend
-	if bridge == nil || !m.willServeOnBridgeLocked(modelID) {
-		m.mu.Unlock()
-		return nil, BackendBuiltin, nil
+// calls for distinct models cannot overcommit MaxMemoryMB or race an in-flight unload.
+func (m *EdgeModel) acquireBridgeForModel(ctx context.Context, modelID ModelID) (Engine, BackendKind, func()) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	reqBytes := m.cumulativeBridgeRequestBytesLocked(modelID)
-	_, dec, _ := m.evaluateGuardrailsLocked(true, tel, reqBytes)
-	if !dec.Allowed {
-		m.mu.Unlock()
-		return nil, BackendBuiltin, nil
-	}
-	reserveBytes := m.modelMemoryBytesLocked(modelID)
-	leaseID := m.reserveInFlightLocked(string(modelID), reserveBytes)
-	m.mu.Unlock()
-
-	if backend == "" {
-		backend = bridge.Name()
-	}
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			m.mu.Lock()
-			m.releaseInFlightLocked(leaseID)
+	for {
+		if ctx.Err() != nil {
+			return nil, BackendBuiltin, nil
+		}
+		tel := m.readTelemetry()
+		m.mu.Lock()
+		bridge := m.bridge
+		backend := m.bridgeBackend
+		if bridge == nil || !m.willServeOnBridgeLocked(modelID) {
 			m.mu.Unlock()
-		})
+			return nil, BackendBuiltin, nil
+		}
+		if waitCh := m.activeUnloadDoneLocked(bridge, modelID); waitCh != nil {
+			m.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, BackendBuiltin, nil
+			}
+		}
+		reqBytes := m.cumulativeBridgeRequestBytesLocked(modelID)
+		_, dec, _ := m.evaluateGuardrailsLocked(true, tel, reqBytes)
+		if !dec.Allowed {
+			m.mu.Unlock()
+			return nil, BackendBuiltin, nil
+		}
+		reserveBytes := m.modelMemoryBytesLocked(modelID)
+		leaseID := m.reserveInFlightLocked(string(modelID), reserveBytes)
+		m.mu.Unlock()
+
+		if backend == "" {
+			backend = bridge.Name()
+		}
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				m.mu.Lock()
+				m.releaseInFlightLocked(leaseID)
+				m.mu.Unlock()
+			})
+		}
+		return bridge, backend, release
 	}
-	return bridge, backend, release
 }
 
 // EmbedText returns a compact unit-normalized embedding vector for text using the
@@ -1514,11 +1761,11 @@ func (m *EdgeModel) EmbedTexts(ctx context.Context, texts []string) ([][]float32
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	if bridge, _, release := m.acquireBridgeForModel(ModelEmbedMultilingual); bridge != nil {
+	bCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer cancel()
+	if bridge, _, release := m.acquireBridgeForModel(bCtx, ModelEmbedMultilingual); bridge != nil {
 		defer release()
-		bCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		vecs, err := bridge.Embed(bCtx, texts)
-		cancel()
 		if err == nil && len(vecs) == len(texts) {
 			valid := true
 			for _, v := range vecs {
