@@ -917,7 +917,7 @@ func TestGitSpecColonRemainderAndWindowsDrivePaths(t *testing.T) {
 	}
 }
 
-func TestEvalSweepSymlinksRejectsRegularFileParentAndNarrowsWindowsWildcards(t *testing.T) {
+func TestReadOnlySweepEvalSymlinksRejectsRegularFileParentAndNarrowsWindowsWildcards(t *testing.T) {
 	t.Parallel()
 
 	ws := filepath.Join(t.TempDir(), "workspace")
@@ -1120,6 +1120,143 @@ func TestEvalSweepSymlinksRejectsRegularFileParentAndNarrowsWindowsWildcards(t *
 			t.Fatalf("%s: isWindowsWildcardInvalidNameErr(%q, %q, %v) = %v, want %v", tc.name, tc.goos, tc.cur, tc.err, got, tc.want)
 		}
 	}
+
+	// Deterministically exercise both the Windows ErrNotExist (ERROR_PATH_NOT_FOUND)
+	// missing-tail path and the Windows ERROR_INVALID_NAME wildcard fallback path
+	// on all hosts (macOS, Linux, Windows) so the regular-file ancestor directory
+	// guard is verified even on POSIX where EvalSymlinks returns ENOTDIR directly.
+	firstWildcardPrefix := func(p string) (string, bool) {
+		rel, relErr := filepath.Rel(ws, p)
+		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return "", false
+		}
+		cur := ws
+		for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+			cur = filepath.Join(cur, part)
+			if strings.ContainsAny(part, "*?") {
+				return cur, true
+			}
+		}
+		return "", false
+	}
+
+	windowsPathNotFoundEval := func(p string) (string, error) {
+		resolved, evalErr := filepath.EvalSymlinks(p)
+		if evalErr != nil && errors.Is(evalErr, syscall.ENOTDIR) {
+			return "", os.ErrNotExist
+		}
+		return resolved, evalErr
+	}
+
+	windowsWildcardInvalidNameEval := func(p string) (string, error) {
+		if prefix, ok := firstWildcardPrefix(p); ok {
+			return "", &os.PathError{
+				Op:   "CreateFile",
+				Path: prefix,
+				Err:  windowsErrorInvalidName,
+			}
+		}
+		return windowsPathNotFoundEval(p)
+	}
+
+	simulators := []struct {
+		name string
+		eval func(string) (string, error)
+	}{
+		{name: "windows_err_not_exist", eval: windowsPathNotFoundEval},
+		{name: "windows_wildcard_invalid_name", eval: windowsWildcardInvalidNameEval},
+	}
+
+	regularFileParentTargets := []string{
+		filepath.Join(ws, "README.md", "*.go"),
+		filepath.Join(ws, "README.md", "**", "*.go"),
+		filepath.Join(ws, "README.md", "missing", "leaf"),
+		filepath.Join(ws, "README.md", "missing", "*.go"),
+		filepath.Join(sub, "notes.txt", "*.go"),
+	}
+	if runtime.GOOS != "windows" {
+		regularFileParentTargets = append(regularFileParentTargets, filepath.Join(ws, "readme_link", "*.go"))
+	}
+
+	validTargets := []string{
+		"README.md",
+		filepath.Join("sub", "*.go"),
+		filepath.Join("sub", "file?.go"),
+		filepath.Join("sub", "missing", "leaf"),
+		filepath.Join("sub", "missing", "*.go"),
+		filepath.Join("**", "README.md"),
+	}
+
+	for _, sim := range simulators {
+		t.Run(sim.name, func(t *testing.T) {
+			for _, badTarget := range regularFileParentTargets {
+				if resolved, evalErr := evalSweepSymlinksWithMissingTailUsing(badTarget, "windows", sim.eval); evalErr == nil {
+					t.Fatalf("evalSweepSymlinksWithMissingTailUsing(%q) = %q, nil; want ENOTDIR", badTarget, resolved)
+				} else if !errors.Is(evalErr, syscall.ENOTDIR) {
+					t.Fatalf("evalSweepSymlinksWithMissingTailUsing(%q) error = %v, want ENOTDIR", badTarget, evalErr)
+				}
+			}
+
+			for _, relTarget := range validTargets {
+				got, evalErr := evalSweepSymlinksWithMissingTailUsing(filepath.Join(ws, relTarget), "windows", sim.eval)
+				if evalErr != nil {
+					t.Fatalf("evalSweepSymlinksWithMissingTailUsing(%q) unexpected error: %v", relTarget, evalErr)
+				}
+				want := filepath.Clean(filepath.Join(resolvedWS, relTarget))
+				if got != want {
+					t.Fatalf("evalSweepSymlinksWithMissingTailUsing(%q) = %q, want %q", relTarget, got, want)
+				}
+			}
+		})
+	}
+
+	// Non-wildcard / non-invalid-name errors under Windows simulation must fail
+	// closed instead of stripping wildcard segments and walking up.
+	t.Run("windows_non_wildcard_errors_fail_closed", func(t *testing.T) {
+		loopErr := errors.New("EvalSymlinks: too many links")
+		failCases := []struct {
+			name    string
+			target  string
+			evalErr error
+			wantErr error
+		}{
+			{
+				name:    "permission error",
+				target:  filepath.Join(ws, "sub", "*.go"),
+				evalErr: os.ErrPermission,
+				wantErr: os.ErrPermission,
+			},
+			{
+				name:    "symlink loop error",
+				target:  filepath.Join(ws, "sub", "*.go"),
+				evalErr: loopErr,
+				wantErr: loopErr,
+			},
+			{
+				name:   "non-wildcard invalid name before wildcard leaf",
+				target: filepath.Join(ws, "bad:name", "*.go"),
+				evalErr: &os.PathError{
+					Op:   "CreateFile",
+					Path: filepath.Join(ws, "bad:name"),
+					Err:  windowsErrorInvalidName,
+				},
+				wantErr: windowsErrorInvalidName,
+			},
+		}
+		for _, tc := range failCases {
+			evalCalls := 0
+			resolved, evalErr := evalSweepSymlinksWithMissingTailUsing(tc.target, "windows", func(string) (string, error) {
+				evalCalls++
+				return "", tc.evalErr
+			})
+			if evalErr == nil || !errors.Is(evalErr, tc.wantErr) {
+				t.Fatalf("%s: got (%q, %v), want error matching %v", tc.name, resolved, evalErr, tc.wantErr)
+			}
+			if evalCalls != 1 {
+				t.Fatalf("%s: evalSymlinks called %d times, want 1 (must not strip wildcard and retry)", tc.name, evalCalls)
+			}
+		}
+	})
 }
 
 func jsonString(t *testing.T, value string) string {

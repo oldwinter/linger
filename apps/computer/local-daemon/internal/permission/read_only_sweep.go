@@ -480,11 +480,15 @@ func isWindowsWildcardInvalidNameErr(goos, cur string, err error) bool {
 }
 
 func evalSweepSymlinksWithMissingTail(target string) (string, error) {
+	return evalSweepSymlinksWithMissingTailUsing(target, runtime.GOOS, filepath.EvalSymlinks)
+}
+
+func evalSweepSymlinksWithMissingTailUsing(target, goos string, evalSymlinks func(string) (string, error)) (string, error) {
 	cleaned := filepath.Clean(target)
 	var missing []string
 	cur := cleaned
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		resolved, err := evalSymlinks(cur)
 		if err == nil {
 			if len(missing) > 0 {
 				// On Windows, syscall.ENOTDIR aliases ERROR_PATH_NOT_FOUND, which
@@ -506,7 +510,7 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 			}
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
-		if !errors.Is(err, os.ErrNotExist) && !isWindowsWildcardInvalidNameErr(runtime.GOOS, cur, err) {
+		if !errors.Is(err, os.ErrNotExist) && !isWindowsWildcardInvalidNameErr(goos, cur, err) {
 			return "", err
 		}
 		if isSweepSymlinkPath(cur) {
