@@ -685,7 +685,18 @@ func (s *Service) ResolveSpeechState(
 		}
 		ttsSnapshots, snapErr := loadLocalComputerTtsSnapshots(ctx, s.queries, onlineComputerIDs)
 		if snapErr != nil {
-			return SpeechResolution{}, snapErr
+			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
+				return SpeechResolution{}, snapErr
+			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "voice.resolve_local_tts_snapshots_failed",
+					"tenant_id", tenantID,
+					"actor_id", actorID,
+					"computer_count", len(onlineComputerIDs),
+					"error", snapErr,
+				)
+			}
+			ttsSnapshots = map[string][]byte{}
 		}
 		res.Dispatch.Tts = evaluateLocalTtsDispatch(settings, computers, ttsSnapshots, tenantID, actorID, now)
 	}

@@ -94,12 +94,12 @@ func (s *Service) PreflightDeleteRoom(ctx context.Context, accountID, tenantID, 
 		}
 		checkRoomIDs = append(checkRoomIDs, childSideChatIDs...)
 	}
-	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, s.queries, checkRoomIDs); err != nil {
+	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, s.queries, tenantID, checkRoomIDs); err != nil {
 		return httpapi.Room{}, err
 	} else if managed {
 		return httpapi.Room{}, ErrRoomIsWorkRoom
 	}
-	roomMembers, err := listRoomMembersForDeletionInBatches(ctx, s.queries, checkRoomIDs)
+	roomMembers, err := listRoomMembersForDeletionInBatches(ctx, s.queries, tenantID, checkRoomIDs)
 	if err != nil {
 		return httpapi.Room{}, err
 	}
@@ -110,7 +110,7 @@ func (s *Service) PreflightDeleteRoom(ctx context.Context, accountID, tenantID, 
 			actorID: candidate.ActorID,
 		})
 	}
-	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, s.queries, memberPairs); pendingErr != nil {
+	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, s.queries, tenantID, memberPairs); pendingErr != nil {
 		return httpapi.Room{}, pendingErr
 	} else if hasPendingDecision {
 		return httpapi.Room{}, ErrPendingCardDecision
@@ -217,12 +217,12 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 		}
 	}
 	deleteRoomIDs := append([]string{roomID}, childSideChatIDs...)
-	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, queries, deleteRoomIDs); err != nil {
+	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, queries, room.TenantID, deleteRoomIDs); err != nil {
 		return err
 	} else if managed {
 		return ErrRoomIsWorkRoom
 	}
-	candidates, listErr := listRoomMembersForDeletionInBatches(ctx, queries, deleteRoomIDs)
+	candidates, listErr := listRoomMembersForDeletionInBatches(ctx, queries, room.TenantID, deleteRoomIDs)
 	if listErr != nil {
 		return listErr
 	}
@@ -244,11 +244,11 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if err := tenantmembership.LockAgents(ctx, queries, agentIDs...); err != nil {
 		return err
 	}
-	membersByRoom, memberIDs, lockErr := lockRoomMembersForUpdateInBatches(ctx, queries, memberPairs)
+	membersByRoom, memberIDs, lockErr := lockRoomMembersForUpdateInBatches(ctx, queries, room.TenantID, memberPairs)
 	if lockErr != nil {
 		return lockErr
 	}
-	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, queries, memberPairs); pendingErr != nil {
+	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, queries, room.TenantID, memberPairs); pendingErr != nil {
 		return pendingErr
 	} else if hasPendingDecision {
 		return ErrPendingCardDecision
@@ -357,11 +357,14 @@ func canonicalRoomDeletionMemberPairs(pairs []roomDeletionMemberPair) []roomDele
 	return slices.Compact(sorted)
 }
 
-func hasAnyWorkRoomLinkInBatches(ctx context.Context, queries *store.Queries, roomIDs []string) (bool, error) {
+func hasAnyWorkRoomLinkInBatches(ctx context.Context, queries *store.Queries, tenantID string, roomIDs []string) (bool, error) {
 	unique := uniqueNonEmptyRoomIDs(roomIDs)
 	for start := 0; start < len(unique); start += roomDeletionBatchSize {
 		end := min(start+roomDeletionBatchSize, len(unique))
-		managed, err := queries.HasAnyWorkRoomLinkForRooms(ctx, unique[start:end])
+		managed, err := queries.HasAnyWorkRoomLinkForRooms(ctx, store.HasAnyWorkRoomLinkForRoomsParams{
+			TenantID: tenantID,
+			RoomIds:  unique[start:end],
+		})
 		if err != nil {
 			return false, err
 		}
@@ -372,7 +375,7 @@ func hasAnyWorkRoomLinkInBatches(ctx context.Context, queries *store.Queries, ro
 	return false, nil
 }
 
-func listRoomMembersForDeletionInBatches(ctx context.Context, queries *store.Queries, roomIDs []string) ([]store.ListRoomMembersForDeletionByRoomsRow, error) {
+func listRoomMembersForDeletionInBatches(ctx context.Context, queries *store.Queries, tenantID string, roomIDs []string) ([]store.ListRoomMembersForDeletionByRoomsRow, error) {
 	unique := uniqueNonEmptyRoomIDs(roomIDs)
 	if len(unique) == 0 {
 		return nil, nil
@@ -380,7 +383,10 @@ func listRoomMembersForDeletionInBatches(ctx context.Context, queries *store.Que
 	var all []store.ListRoomMembersForDeletionByRoomsRow
 	for start := 0; start < len(unique); start += roomDeletionBatchSize {
 		end := min(start+roomDeletionBatchSize, len(unique))
-		rows, err := queries.ListRoomMembersForDeletionByRooms(ctx, unique[start:end])
+		rows, err := queries.ListRoomMembersForDeletionByRooms(ctx, store.ListRoomMembersForDeletionByRoomsParams{
+			TenantID: tenantID,
+			RoomIds:  unique[start:end],
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -389,7 +395,7 @@ func listRoomMembersForDeletionInBatches(ctx context.Context, queries *store.Que
 	return all, nil
 }
 
-func hasAnyPendingTypedCardDecisionInBatches(ctx context.Context, queries *store.Queries, pairs []roomDeletionMemberPair) (bool, error) {
+func hasAnyPendingTypedCardDecisionInBatches(ctx context.Context, queries *store.Queries, tenantID string, pairs []roomDeletionMemberPair) (bool, error) {
 	canonical := canonicalRoomDeletionMemberPairs(pairs)
 	for start := 0; start < len(canonical); start += roomDeletionBatchSize {
 		end := min(start+roomDeletionBatchSize, len(canonical))
@@ -403,6 +409,7 @@ func hasAnyPendingTypedCardDecisionInBatches(ctx context.Context, queries *store
 		pending, err := queries.HasAnyPendingTypedCardDecisionForRoomMembers(ctx, store.HasAnyPendingTypedCardDecisionForRoomMembersParams{
 			RoomIds:  roomIDs,
 			ActorIds: actorIDs,
+			TenantID: tenantID,
 		})
 		if err != nil {
 			return false, err
@@ -417,6 +424,7 @@ func hasAnyPendingTypedCardDecisionInBatches(ctx context.Context, queries *store
 func lockRoomMembersForUpdateInBatches(
 	ctx context.Context,
 	queries *store.Queries,
+	tenantID string,
 	pairs []roomDeletionMemberPair,
 ) (map[string][]store.GetRoomMemberForUpdateRow, []string, error) {
 	canonical := canonicalRoomDeletionMemberPairs(pairs)
@@ -434,6 +442,7 @@ func lockRoomMembersForUpdateInBatches(
 		rows, err := queries.ListRoomMembersForUpdateByPairs(ctx, store.ListRoomMembersForUpdateByPairsParams{
 			RoomIds:  roomIDs,
 			ActorIds: actorIDs,
+			TenantID: tenantID,
 		})
 		if err != nil {
 			return nil, nil, err

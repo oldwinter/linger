@@ -311,7 +311,8 @@ FROM active_room_members membership
 JOIN actors actor
   ON actor.id=membership.actor_id
  AND actor.tenant_id=membership.tenant_id
-WHERE membership.room_id = ANY(sqlc.arg(room_ids)::text[])
+WHERE membership.tenant_id = sqlc.arg(tenant_id)::text
+  AND membership.room_id = ANY(sqlc.arg(room_ids)::text[])
 ORDER BY membership.room_id, membership.actor_id;
 
 -- name: HasWorkRoomLink :one
@@ -323,7 +324,9 @@ SELECT EXISTS(
 -- name: HasAnyWorkRoomLinkForRooms :one
 SELECT EXISTS(
     SELECT 1 FROM work_item_room_links
-    WHERE room_id = ANY(sqlc.arg(room_ids)::text[]) AND link_type='work'
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND room_id = ANY(sqlc.arg(room_ids)::text[])
+      AND link_type='work'
 );
 
 -- name: BeginRoomDeletion :one
@@ -401,7 +404,9 @@ FROM (
            unnest(sqlc.arg(actor_ids)::text[]) AS actor_id
 ) pair
 JOIN room_members membership
-  ON membership.room_id=pair.room_id AND membership.actor_id=pair.actor_id
+  ON membership.tenant_id=sqlc.arg(tenant_id)::text
+ AND membership.room_id=pair.room_id
+ AND membership.actor_id=pair.actor_id
 JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
 JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
 ORDER BY membership.room_id, membership.actor_id

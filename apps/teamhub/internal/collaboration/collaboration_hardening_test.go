@@ -136,6 +136,9 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: HasWorkRoomLink "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: HasAnyWorkRoomLinkForRooms "):
+		if args[0].(string) != tx.roomTenantID {
+			return fakeRow{err: fmt.Errorf("HasAnyWorkRoomLinkForRooms tenant=%q want %q", args[0].(string), tx.roomTenantID)}
+		}
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetRoomForAccount "):
 		row := make([]any, 36)
@@ -210,6 +213,9 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		actorID := args[1].(string)
 		return fakeRow{values: []any{tx.pendingDecision[actorID]}}
 	case strings.Contains(sql, "-- name: HasAnyPendingTypedCardDecisionForRoomMembers "):
+		if args[2].(string) != tx.roomTenantID {
+			return fakeRow{err: fmt.Errorf("HasAnyPendingTypedCardDecisionForRoomMembers tenant=%q want %q", args[2].(string), tx.roomTenantID)}
+		}
 		actorIDs := args[1].([]string)
 		for _, actorID := range actorIDs {
 			if tx.pendingDecision[actorID] {
@@ -257,7 +263,10 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		}
 		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListRoomMembersForDeletionByRooms "):
-		roomIDs := args[0].([]string)
+		if args[0].(string) != tx.roomTenantID {
+			return nil, fmt.Errorf("ListRoomMembersForDeletionByRooms tenant=%q want %q", args[0].(string), tx.roomTenantID)
+		}
+		roomIDs := args[1].([]string)
 		rows := make([][]any, 0, len(tx.deletionMembers)*len(roomIDs))
 		for _, roomID := range roomIDs {
 			for _, m := range tx.deletionMembers {
@@ -266,6 +275,9 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		}
 		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListRoomMembersForUpdateByPairs "):
+		if args[2].(string) != tx.roomTenantID {
+			return nil, fmt.Errorf("ListRoomMembersForUpdateByPairs tenant=%q want %q", args[2].(string), tx.roomTenantID)
+		}
 		roomIDs := args[0].([]string)
 		actorIDs := args[1].([]string)
 		rows := make([][]any, 0, len(roomIDs))

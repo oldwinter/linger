@@ -848,12 +848,19 @@ func (q *Queries) GetRoomTenantID(ctx context.Context, id string) (string, error
 const hasAnyWorkRoomLinkForRooms = `-- name: HasAnyWorkRoomLinkForRooms :one
 SELECT EXISTS(
     SELECT 1 FROM work_item_room_links
-    WHERE room_id = ANY($1::text[]) AND link_type='work'
+    WHERE tenant_id = $1::text
+      AND room_id = ANY($2::text[])
+      AND link_type='work'
 )
 `
 
-func (q *Queries) HasAnyWorkRoomLinkForRooms(ctx context.Context, roomIds []string) (bool, error) {
-	row := q.db.QueryRow(ctx, hasAnyWorkRoomLinkForRooms, roomIds)
+type HasAnyWorkRoomLinkForRoomsParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomIds  []string `json:"room_ids"`
+}
+
+func (q *Queries) HasAnyWorkRoomLinkForRooms(ctx context.Context, arg HasAnyWorkRoomLinkForRoomsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAnyWorkRoomLinkForRooms, arg.TenantID, arg.RoomIds)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -1338,9 +1345,15 @@ FROM active_room_members membership
 JOIN actors actor
   ON actor.id=membership.actor_id
  AND actor.tenant_id=membership.tenant_id
-WHERE membership.room_id = ANY($1::text[])
+WHERE membership.tenant_id = $1::text
+  AND membership.room_id = ANY($2::text[])
 ORDER BY membership.room_id, membership.actor_id
 `
+
+type ListRoomMembersForDeletionByRoomsParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomIds  []string `json:"room_ids"`
+}
 
 type ListRoomMembersForDeletionByRoomsRow struct {
 	RoomID    string `json:"room_id"`
@@ -1348,8 +1361,8 @@ type ListRoomMembersForDeletionByRoomsRow struct {
 	ActorKind string `json:"actor_kind"`
 }
 
-func (q *Queries) ListRoomMembersForDeletionByRooms(ctx context.Context, roomIds []string) ([]ListRoomMembersForDeletionByRoomsRow, error) {
-	rows, err := q.db.Query(ctx, listRoomMembersForDeletionByRooms, roomIds)
+func (q *Queries) ListRoomMembersForDeletionByRooms(ctx context.Context, arg ListRoomMembersForDeletionByRoomsParams) ([]ListRoomMembersForDeletionByRoomsRow, error) {
+	rows, err := q.db.Query(ctx, listRoomMembersForDeletionByRooms, arg.TenantID, arg.RoomIds)
 	if err != nil {
 		return nil, err
 	}
@@ -1379,7 +1392,9 @@ FROM (
            unnest($2::text[]) AS actor_id
 ) pair
 JOIN room_members membership
-  ON membership.room_id=pair.room_id AND membership.actor_id=pair.actor_id
+  ON membership.tenant_id=$3::text
+ AND membership.room_id=pair.room_id
+ AND membership.actor_id=pair.actor_id
 JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
 JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
 ORDER BY membership.room_id, membership.actor_id
@@ -1389,6 +1404,7 @@ FOR UPDATE OF membership
 type ListRoomMembersForUpdateByPairsParams struct {
 	RoomIds  []string `json:"room_ids"`
 	ActorIds []string `json:"actor_ids"`
+	TenantID string   `json:"tenant_id"`
 }
 
 type ListRoomMembersForUpdateByPairsRow struct {
@@ -1407,7 +1423,7 @@ type ListRoomMembersForUpdateByPairsRow struct {
 }
 
 func (q *Queries) ListRoomMembersForUpdateByPairs(ctx context.Context, arg ListRoomMembersForUpdateByPairsParams) ([]ListRoomMembersForUpdateByPairsRow, error) {
-	rows, err := q.db.Query(ctx, listRoomMembersForUpdateByPairs, arg.RoomIds, arg.ActorIds)
+	rows, err := q.db.Query(ctx, listRoomMembersForUpdateByPairs, arg.RoomIds, arg.ActorIds, arg.TenantID)
 	if err != nil {
 		return nil, err
 	}

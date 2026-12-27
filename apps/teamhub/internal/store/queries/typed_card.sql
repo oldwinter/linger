@@ -111,7 +111,8 @@ SELECT EXISTS (
                unnest(sqlc.arg(actor_ids)::text[]) AS actor_id
     ) pair
     JOIN decisions decision
-      ON decision.kind='room_creation'
+      ON decision.tenant_id=sqlc.arg(tenant_id)::text
+     AND decision.kind='room_creation'
      AND decision.room_id=pair.room_id
      AND (
          decision.decider_actor_id=pair.actor_id OR

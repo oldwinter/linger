@@ -1,10 +1,12 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -241,6 +243,7 @@ func TestResolveSpeechStateBatchesTtsSnapshotsAndChunks(t *testing.T) {
 			t.Fatalf("expected comp_0504 from chunk 2, got %+v", res.Dispatch)
 		}
 
+		// Helper itself must propagate chunk-2 errors cleanly without swallowing them.
 		chunk2Err := errors.New("tts snapshot chunk 2 failed")
 		dbErr := &voiceSettingsBatchFakeDB{
 			computers:   computers,
@@ -248,9 +251,50 @@ func TestResolveSpeechStateBatchesTtsSnapshotsAndChunks(t *testing.T) {
 			failOnCall:  2,
 			failErr:     chunk2Err,
 		}
-		svcErr := &Service{queries: store.New(dbErr)}
-		if _, err := svcErr.ResolveSpeechState(t.Context(), "acc_1", "ten_1", "act_1", true, true, "", now); !errors.Is(err, chunk2Err) {
-			t.Fatalf("chunk-2 err=%v want=%v", err, chunk2Err)
+		onlineIDs := make([]string, len(computers))
+		for i, c := range computers {
+			onlineIDs[i] = c.ComputerID
+		}
+		if _, err := loadLocalComputerTtsSnapshots(t.Context(), store.New(dbErr), onlineIDs); !errors.Is(err, chunk2Err) {
+			t.Fatalf("loadLocalComputerTtsSnapshots chunk-2 err=%v want=%v", err, chunk2Err)
+		}
+
+		// ResolveSpeechState degrades gracefully on non-canceled TTS snapshot lookup errors
+		// so core ASR/voice resolution stays available while logging a warning.
+		var logBuf bytes.Buffer
+		dbDegrade := &voiceSettingsBatchFakeDB{
+			computers:   computers,
+			failOnQuery: "ListLocalComputerTtsSnapshotsByComputerIDs",
+			failOnCall:  2,
+			failErr:     chunk2Err,
+		}
+		svcDegrade := &Service{
+			queries: store.New(dbDegrade),
+			logger:  slog.New(slog.NewTextHandler(&logBuf, nil)),
+		}
+		degradedRes, err := svcDegrade.ResolveSpeechState(t.Context(), "acc_1", "ten_1", "act_1", true, true, "", now)
+		if err != nil {
+			t.Fatalf("ResolveSpeechState non-canceled TTS error should degrade gracefully, got err=%v", err)
+		}
+		if degradedRes.Dispatch == nil || degradedRes.Dispatch.Provider != "cloud" || degradedRes.Dispatch.Tts != nil {
+			t.Fatalf("unexpected degraded SpeechResolution: %+v", degradedRes)
+		}
+		if !strings.Contains(logBuf.String(), "voice.resolve_local_tts_snapshots_failed") {
+			t.Fatalf("expected structured warning log on TTS snapshot degradation, got %q", logBuf.String())
+		}
+
+		// Context cancellation and deadline errors must still propagate immediately.
+		for _, cancelErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			dbCancel := &voiceSettingsBatchFakeDB{
+				computers:   computers,
+				failOnQuery: "ListLocalComputerTtsSnapshotsByComputerIDs",
+				failOnCall:  2,
+				failErr:     cancelErr,
+			}
+			svcCancel := &Service{queries: store.New(dbCancel)}
+			if _, err := svcCancel.ResolveSpeechState(t.Context(), "acc_1", "ten_1", "act_1", true, true, "", now); !errors.Is(err, cancelErr) {
+				t.Fatalf("ResolveSpeechState cancel err=%v want=%v", err, cancelErr)
+			}
 		}
 	})
 }

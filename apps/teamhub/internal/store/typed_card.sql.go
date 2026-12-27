@@ -341,7 +341,8 @@ SELECT EXISTS (
                unnest($2::text[]) AS actor_id
     ) pair
     JOIN decisions decision
-      ON decision.kind='room_creation'
+      ON decision.tenant_id=$3::text
+     AND decision.kind='room_creation'
      AND decision.room_id=pair.room_id
      AND (
          decision.decider_actor_id=pair.actor_id OR
@@ -354,10 +355,11 @@ SELECT EXISTS (
 type HasAnyPendingTypedCardDecisionForRoomMembersParams struct {
 	RoomIds  []string `json:"room_ids"`
 	ActorIds []string `json:"actor_ids"`
+	TenantID string   `json:"tenant_id"`
 }
 
 func (q *Queries) HasAnyPendingTypedCardDecisionForRoomMembers(ctx context.Context, arg HasAnyPendingTypedCardDecisionForRoomMembersParams) (bool, error) {
-	row := q.db.QueryRow(ctx, hasAnyPendingTypedCardDecisionForRoomMembers, arg.RoomIds, arg.ActorIds)
+	row := q.db.QueryRow(ctx, hasAnyPendingTypedCardDecisionForRoomMembers, arg.RoomIds, arg.ActorIds, arg.TenantID)
 	var pending bool
 	err := row.Scan(&pending)
 	return pending, err
