@@ -13,37 +13,14 @@ import { settingsToolsMessages as tm } from "./settings-tools.messages";
 import {
   DEFAULT_SETTINGS_TOOL_ID,
   getSettingsToolDefinition,
+  isRetiredSettingsToolId,
   isSettingsToolId,
+  resolveRetiredToolRedirect,
 } from "./tools-registry";
 
-const LazyComputerUsePanel = lazy(() =>
-  import("./panels/tool-computer-use-panel").then((mod) => ({
-    default: mod.ToolComputerUsePanel,
-  })),
-);
-const LazyBrowserPanel = lazy(() =>
-  import("./panels/tool-browser-panel").then((mod) => ({
-    default: mod.ToolBrowserPanel,
-  })),
-);
-const LazyWebSearchPanel = lazy(() =>
-  import("./panels/tool-web-search-panel").then((mod) => ({
-    default: mod.ToolWebSearchPanel,
-  })),
-);
 const LazyKnowledgeVaultsPanel = lazy(() =>
   import("./panels/tool-knowledge-vaults-panel").then((mod) => ({
     default: mod.ToolKnowledgeVaultsPanel,
-  })),
-);
-const LazyUiWidgetsPanel = lazy(() =>
-  import("./panels/tool-ui-widgets-panel").then((mod) => ({
-    default: mod.ToolUiWidgetsPanel,
-  })),
-);
-const LazyConnectorsPanel = lazy(() =>
-  import("./panels/tool-connectors-panel").then((mod) => ({
-    default: mod.ToolConnectorsPanel,
   })),
 );
 const LazyCliToolsPanel = lazy(() =>
@@ -76,10 +53,9 @@ function ToolDetailFallback({ label }: { readonly label: string }) {
 }
 
 /**
- * Resolves `/t/:tenantId/settings/tools/:toolId` into the corresponding
- * lazy-loaded Tool configuration panel. Unknown tool IDs redirect safely to the
- * default tool (`computer-use`), and tools gated by a disabled Core Module
- * render an inline re-enable surface before mounting any child queries.
+ * Resolves `/t/:tenantId/settings/tools/:toolId` into one of the 4 unique
+ * extension Tool panels. Retired duplicate tool IDs redirect to their
+ * canonical Settings/Apps homes, and unknown IDs fall back to the default tool.
  */
 export function SettingsToolDetailPage() {
   const t = useT();
@@ -87,6 +63,20 @@ export function SettingsToolDetailPage() {
   const { tenantId, toolId } = useParams();
   const location = useLocation();
   const coreModules = useCoreModules();
+
+  if (isRetiredSettingsToolId(toolId) && tenantId) {
+    return (
+      <Navigate
+        replace
+        to={resolveRetiredToolRedirect(
+          toolId,
+          tenantId,
+          location.search,
+          location.hash,
+        )}
+      />
+    );
+  }
 
   if (!isSettingsToolId(toolId)) {
     const encodedTenant = tenantId ? encodeURIComponent(tenantId) : "";
@@ -154,18 +144,8 @@ export function SettingsToolDetailPage() {
     >
       {(() => {
         switch (toolId) {
-          case "computer-use":
-            return <LazyComputerUsePanel />;
-          case "browser":
-            return <LazyBrowserPanel />;
-          case "web-search":
-            return <LazyWebSearchPanel />;
           case "knowledge-vaults":
             return <LazyKnowledgeVaultsPanel />;
-          case "ui-widgets":
-            return <LazyUiWidgetsPanel />;
-          case "connectors":
-            return <LazyConnectorsPanel />;
           case "cli-tools":
             return <LazyCliToolsPanel />;
           case "credential-vault":

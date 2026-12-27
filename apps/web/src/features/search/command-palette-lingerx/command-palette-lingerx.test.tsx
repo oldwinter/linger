@@ -325,7 +325,7 @@ describe("Command Palette F4 enhancements", () => {
 
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        `/t/${TENANT_A}/settings/gateway`,
+        `/t/${TENANT_A}/settings/models?tab=gateway`,
       ),
     );
     expect(harness.onClose).toHaveBeenCalledTimes(1);

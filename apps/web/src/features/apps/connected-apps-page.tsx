@@ -24,6 +24,8 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
+import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -140,6 +142,9 @@ export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
   const { tenantId } = useParams();
   const t = useT();
+  const mode = useWorkspaceMode();
+  const isEverydayMode =
+    resolveLayoutPolicyFromContext(mode).layoutKind === "everyday";
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
   const pendingAppOpenRef = useRef<TeamHubExternalAppKey | null>(null);
@@ -191,12 +196,15 @@ export function ConnectedAppsPage() {
     );
   });
   // One filter row: "all" shows every section, a group id shows that group's
-  // apps, Web search shows the search backends, and Webhooks opens inbound webhooks.
+  // apps, Web search shows the search backends, and Webhooks opens inbound
+  // webhooks (Engineering Mode only).
   const filters = [
     { id: "all", label: t(m.filterAll) },
     ...groups.map(({ group }) => ({ id: group.id, label: t(group.title) })),
     { id: WEB_SEARCH_FILTER.id, label: t(WEB_SEARCH_FILTER.label) },
-    { id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) },
+    ...(!isEverydayMode
+      ? [{ id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) }]
+      : []),
   ];
   const activeGroupEntry = requestedTab
     ? groups.find((entry) => entry.group.id === requestedTab)
@@ -204,7 +212,7 @@ export function ConnectedAppsPage() {
   const effectiveFilter =
     requestedTab === WEB_SEARCH_FILTER.id
       ? WEB_SEARCH_FILTER.id
-      : requestedTab === WEBHOOKS_FILTER.id
+      : !isEverydayMode && requestedTab === WEBHOOKS_FILTER.id
         ? WEBHOOKS_FILTER.id
         : activeGroupEntry
           ? activeGroupEntry.group.id
@@ -270,6 +278,7 @@ export function ConnectedAppsPage() {
     directGoogleMatchesTab &&
     (!hasSearch || matchesGoogleDirectQuery(normalizedQuery, t));
   const showWebhooksShortcut =
+    !isEverydayMode &&
     !webhooksFilter &&
     effectiveFilter === "all" &&
     hasSearch &&
@@ -278,6 +287,7 @@ export function ConnectedAppsPage() {
   const composioConfigured =
     composioKeySource !== undefined && composioKeySource !== "none";
   const showConnectorProvider =
+    !isEverydayMode &&
     effectiveFilter === "all" &&
     (!connectedOnly || composioConfigured) &&
     (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
@@ -424,7 +434,10 @@ export function ConnectedAppsPage() {
   }
 
   return (
-    <main className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]">
+    <main
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
+      data-apps-mode={isEverydayMode ? "everyday" : "engineering"}
+    >
       <div className="workspace-file-browser">
         <DesktopBarTitle>
           <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">

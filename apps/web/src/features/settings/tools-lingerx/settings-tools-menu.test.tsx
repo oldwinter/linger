@@ -42,21 +42,27 @@ function LocationProbe() {
 }
 
 function renderToolsSettings(
-  initialEntry = "/t/tenant-northstar/settings/tools/computer-use",
+  initialEntry = "/t/tenant-northstar/settings/tools/knowledge-vaults",
   options?: {
     readonly simple?: boolean;
     readonly disabledCoreModules?: readonly CoreModuleId[];
   },
 ) {
   const runtime = createTestTeamHubRuntime();
-  runtime.server.on("GET", "/v0/web-search/site-authorizations", () => ({
-    items: [],
-  }));
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const router = createMemoryRouter(
     [
+      {
+        path: "/t/:tenantId/apps",
+        element: (
+          <>
+            <main data-testid="apps-target">Apps body</main>
+            <LocationProbe />
+          </>
+        ),
+      },
       {
         path: "/t/:tenantId/settings",
         element: (
@@ -71,9 +77,21 @@ function renderToolsSettings(
           { path: "mcp", element: <main>MCP body</main> },
           { path: "skills", element: <div>Skills body</div> },
           {
+            path: "computers",
+            element: <main data-testid="computers-target">Computers body</main>,
+          },
+          {
+            path: "modules",
+            element: <main data-testid="modules-target">Modules body</main>,
+          },
+          {
             path: "tools",
             element: <SettingsToolsLayout />,
             children: [
+              {
+                index: true,
+                element: <div data-testid="legacy-tools-index" />,
+              },
               {
                 path: ":toolId",
                 element: <SettingsToolDetailPage />,
@@ -157,9 +175,9 @@ function renderToolsSettings(
   return { runtime, ...render(tree) };
 }
 
-describe("Settings Extensions & Tools two-level navigation", () => {
-  it("renders flat primary groups including Extensions (MCP, Skills, Tools) and all 7 secondary Tool items with strictly one main landmark", async () => {
-    renderToolsSettings("/t/tenant-northstar/settings/tools/computer-use");
+describe("Settings Extensions & Tools horizontal single-column navigation", () => {
+  it("renders flat primary groups including Extensions (MCP, Skills, Tools) and 4 horizontal Tool tabs with strictly one main landmark", async () => {
+    renderToolsSettings("/t/tenant-northstar/settings/tools/knowledge-vaults");
 
     const primaryNav = await screen.findByRole("navigation", {
       name: "Settings sections",
@@ -186,43 +204,48 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     ).toHaveAttribute("aria-current", "page");
 
     const subnav = await screen.findByTestId("settings-tools-subnav");
+    expect(subnav.className).not.toContain("lg:flex-col");
+    expect(subnav.className).not.toContain("lg:w-[200px]");
+    expect(subnav.className).not.toContain("xl:w-[212px]");
     expect(
       within(subnav)
         .getAllByRole("link")
         .map((link) => link.textContent),
     ).toEqual([
-      "Computer use",
-      "Browser",
-      "Web search",
       "Knowledge Vaults",
-      "Interface widgets",
-      "Connectors & Webhooks",
       "Shared CLI Tools",
       "Credential Vault",
       "DeepSeek Extensions",
     ]);
     expect(
-      within(subnav).getByRole("link", { name: "Computer use" }),
+      within(subnav).getByRole("link", { name: "Knowledge Vaults" }),
     ).toHaveAttribute("aria-current", "page");
 
-    await screen.findByTestId("tool-panel-computer-use");
+    await screen.findByTestId("tool-panel-knowledge-vaults");
     const mains = screen.getAllByRole("main");
     expect(mains).toHaveLength(1);
     expect(mains[0]?.querySelector("main")).toBeNull();
   });
 
-  it("supports keyboard navigation in the Tools secondary submenu and resets scrollTop on tool switch", async () => {
-    renderToolsSettings("/t/tenant-northstar/settings/tools/computer-use");
+  it("supports keyboard navigation in the Tools horizontal tab strip and resets scrollTop on tool switch", async () => {
+    renderToolsSettings("/t/tenant-northstar/settings/tools/knowledge-vaults");
 
     const subnav = await screen.findByTestId("settings-tools-subnav");
-    const first = within(subnav).getByRole("link", { name: "Computer use" });
-    const second = within(subnav).getByRole("link", { name: "Browser" });
+    const first = within(subnav).getByRole("link", {
+      name: "Knowledge Vaults",
+    });
+    const second = within(subnav).getByRole("link", {
+      name: "Shared CLI Tools",
+    });
+    const third = within(subnav).getByRole("link", {
+      name: "Credential Vault",
+    });
     const last = within(subnav).getByRole("link", {
       name: "DeepSeek Extensions",
     });
 
     first.focus();
-    fireEvent.keyDown(first, { key: "ArrowDown" });
+    fireEvent.keyDown(first, { key: "ArrowRight" });
     expect(second).toHaveFocus();
 
     fireEvent.keyDown(second, { key: "End" });
@@ -231,16 +254,16 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     fireEvent.keyDown(last, { key: "Home" });
     expect(first).toHaveFocus();
 
-    fireEvent.keyDown(first, { key: "ArrowUp" });
+    fireEvent.keyDown(first, { key: "ArrowLeft" });
     expect(last).toHaveFocus();
 
     const viewport = screen.getByTestId("settings-content-viewport");
     viewport.scrollTop = 360;
-    fireEvent.click(second);
+    fireEvent.click(third);
 
-    await screen.findByTestId("tool-panel-browser");
+    await screen.findByTestId("tool-panel-credential-vault");
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/settings/tools/browser",
+      "/t/tenant-northstar/settings/tools/credential-vault",
     );
     await waitFor(() => {
       expect(viewport.scrollTop).toBe(0);
@@ -248,7 +271,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(screen.getAllByRole("main")).toHaveLength(1);
   });
 
-  it("indexes secondary tools in Settings search with breadcrumb labels and navigates directly to the tool", async () => {
+  it("indexes active tools in Settings search with breadcrumb labels and navigates directly to the tool", async () => {
     renderToolsSettings("/t/tenant-northstar/settings/general");
 
     const nav = await screen.findByRole("navigation", {
@@ -256,13 +279,13 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     });
     const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
 
-    fireEvent.change(searchBox, { target: { value: "Tavily" } });
+    fireEvent.change(searchBox, { target: { value: "Keychain" } });
     const result = within(nav).getByRole("link", {
-      name: "Tools \u203a Web search",
+      name: "Tools \u203a Credential Vault",
     });
     expect(result).toHaveAttribute(
       "href",
-      "/t/tenant-northstar/settings/tools/web-search",
+      "/t/tenant-northstar/settings/tools/credential-vault",
     );
 
     // IME Escape (keyCode 229) must not clear the search box.
@@ -271,25 +294,35 @@ describe("Settings Extensions & Tools two-level navigation", () => {
       isComposing: false,
       keyCode: 229,
     });
-    expect(searchBox).toHaveValue("Tavily");
+    expect(searchBox).toHaveValue("Keychain");
 
     fireEvent.click(result);
-    await screen.findByTestId("tool-panel-web-search");
+    await screen.findByTestId("tool-panel-credential-vault");
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/settings/tools/web-search",
+      "/t/tenant-northstar/settings/tools/credential-vault",
     );
     expect(searchBox).toHaveValue("");
   });
 
-  it("redirects unknown tool IDs safely to computer-use", async () => {
+  it("redirects unknown tool IDs and bare /settings/tools safely to knowledge-vaults", async () => {
     renderToolsSettings("/t/tenant-northstar/settings/tools/does-not-exist");
 
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        "/t/tenant-northstar/settings/tools/computer-use",
+        "/t/tenant-northstar/settings/tools/knowledge-vaults",
       ),
     );
-    expect(await screen.findByTestId("tool-panel-computer-use")).toBeVisible();
+    expect(
+      await screen.findByTestId("tool-panel-knowledge-vaults"),
+    ).toBeVisible();
+
+    cleanup();
+    renderToolsSettings("/t/tenant-northstar/settings/tools");
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/tenant-northstar/settings/tools/knowledge-vaults",
+      ),
+    );
   });
 
   it("keeps MCP, Skills, and Tools hidden in Everyday Mode and shows restrained switch cue", async () => {
@@ -323,7 +356,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     });
     const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
 
-    for (const hiddenQuery of ["mcp", "skill", "tools", "tavily"]) {
+    for (const hiddenQuery of ["mcp", "skill", "tools", "keychain"]) {
       fireEvent.change(searchBox, { target: { value: hiddenQuery } });
       expect(within(nav).queryByRole("link")).toBeNull();
       expect(within(nav).getByRole("status")).toBeVisible();
@@ -341,14 +374,16 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(isSearchPlaceVisibleInSimpleMode("mcp")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("skills")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
-    expect(isSearchPlaceVisibleInSimpleMode("tools-web-search")).toBe(false);
+    expect(isSearchPlaceVisibleInSimpleMode("tools-knowledge-vaults")).toBe(
+      false,
+    );
     expect(isSearchPlaceVisibleInSimpleMode("models")).toBe(true);
 
-    // Even on a deep-linked expert page (/settings/tools/web-search),
+    // Even on a deep-linked expert page (/settings/tools/knowledge-vaults),
     // Everyday Settings search never leaks MCP, Skills, Tools, or sub-tools
     // and displays the restrained engineering-route banner.
     cleanup();
-    renderToolsSettings("/t/tenant-northstar/settings/tools/web-search", {
+    renderToolsSettings("/t/tenant-northstar/settings/tools/knowledge-vaults", {
       simple: true,
     });
     expect(
@@ -360,7 +395,7 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     const collapsedNav = screen.getByRole("navigation", {
       name: "Settings sections",
     });
-    for (const leakedQuery of ["mcp", "skill", "tools", "Tavily"]) {
+    for (const leakedQuery of ["mcp", "skill", "tools", "Keychain"]) {
       fireEvent.change(collapsedSearchBox, { target: { value: leakedQuery } });
       expect(within(collapsedNav).queryByRole("link")).toBeNull();
     }
@@ -375,9 +410,9 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
 
     // Pinyin alias matches secondary tool.
-    fireEvent.change(searchBox, { target: { value: "wangluosousuo" } });
+    fireEvent.change(searchBox, { target: { value: "bendizhishiku" } });
     const pinyinMatch = within(nav).getByRole("link", {
-      name: "Tools \u203a Web search",
+      name: "Tools \u203a Knowledge Vaults",
     });
     expect(pinyinMatch).toHaveAttribute("data-search-highlighted", "true");
 
@@ -412,36 +447,36 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(searchBox).toHaveValue("");
   });
 
-  it("hides Connectors & Webhooks and blocks queries when external-connectors Core Module is disabled (P2-10)", async () => {
-    const { runtime } = renderToolsSettings(
-      "/t/tenant-northstar/settings/tools/connectors",
-      { disabledCoreModules: ["external-connectors"] },
-    );
+  it("redirects retired duplicate tool panels cleanly to their canonical routes without mounting retired wrappers", async () => {
+    const cases: readonly [from: string, expected: string][] = [
+      [
+        "/t/tenant-northstar/settings/tools/connectors",
+        "/t/tenant-northstar/apps",
+      ],
+      [
+        "/t/tenant-northstar/settings/tools/web-search",
+        "/t/tenant-northstar/apps?tab=web-search",
+      ],
+      [
+        "/t/tenant-northstar/settings/tools/ui-widgets",
+        "/t/tenant-northstar/settings/modules",
+      ],
+      [
+        "/t/tenant-northstar/settings/tools/browser",
+        "/t/tenant-northstar/settings/computers",
+      ],
+      [
+        "/t/tenant-northstar/settings/tools/computer-use",
+        "/t/tenant-northstar/settings/computers",
+      ],
+    ];
 
-    const subnav = await screen.findByTestId("settings-tools-subnav");
-    expect(
-      within(subnav).queryByRole("link", { name: "Connectors & Webhooks" }),
-    ).toBeNull();
-
-    // Direct navigation renders inline disabled gate with strictly one main landmark and zero connector queries.
-    expect(
-      await screen.findByTestId(
-        "tool-module-disabled-gate-external-connectors",
-      ),
-    ).toBeVisible();
-    expect(screen.getAllByRole("main")).toHaveLength(1);
-    expect(
-      runtime.server.requestsTo("GET", "/v0/external-connections"),
-    ).toHaveLength(0);
-
-    // Settings search also hides Connectors & Webhooks when disabled.
-    const searchBox = screen.getByRole("searchbox", { name: "Find settings" });
-    fireEvent.change(searchBox, { target: { value: "lianjieqi" } });
-    const nav = screen.getByRole("navigation", { name: "Settings sections" });
-    expect(
-      within(nav).queryByRole("link", {
-        name: "Tools \u203a Connectors & Webhooks",
-      }),
-    ).toBeNull();
+    for (const [from, expected] of cases) {
+      cleanup();
+      renderToolsSettings(from);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(expected),
+      );
+    }
   });
 });
