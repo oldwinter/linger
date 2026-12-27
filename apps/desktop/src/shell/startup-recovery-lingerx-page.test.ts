@@ -633,4 +633,82 @@ describe("startup-recovery-lingerx.html (standalone recovery shell page)", () =>
       }
     },
   );
+
+  it("ignores IME keyCode 229 and composition Enter/Escape and tolerates null state updates", () => {
+    const state = buildColdStartRecoveryState({
+      phase: "failed",
+      metadata: { stage: "services", errorCode: "START_FAILED" },
+      attempt: 1,
+      maxAutoAttempts: 3,
+    });
+    const page = mountRecoveryPage({ language: "zh-CN", state, theme: "dark" });
+    try {
+      // IME keyCode 229 Enter must NOT trigger retry.
+      const imeEnter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: false,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeEnter, "keyCode", { value: 229 });
+      window.dispatchEvent(imeEnter);
+      expect(page.submitted).toEqual([]);
+
+      // Open reset modal; IME keyCode 229 Escape must NOT close it.
+      document.getElementById("reset-btn")!.click();
+      expect(
+        document.getElementById("reset-backdrop")?.classList.contains("open"),
+      ).toBe(true);
+
+      const imeEsc = new KeyboardEvent("keydown", {
+        key: "Escape",
+        isComposing: false,
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeEsc, "keyCode", { value: 229 });
+      window.dispatchEvent(imeEsc);
+      expect(
+        document.getElementById("reset-backdrop")?.classList.contains("open"),
+      ).toBe(true);
+
+      // Composition flag also guards Escape until compositionend.
+      window.dispatchEvent(new Event("compositionstart"));
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(
+        document.getElementById("reset-backdrop")?.classList.contains("open"),
+      ).toBe(true);
+
+      window.dispatchEvent(new Event("compositionend"));
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(
+        document.getElementById("reset-backdrop")?.classList.contains("open"),
+      ).toBe(false);
+
+      // Null and malformed diagnostics updates do not throw.
+      const update = (
+        window as unknown as {
+          __lingerUpdateColdStartRecovery: (next: unknown) => void;
+        }
+      ).__lingerUpdateColdStartRecovery;
+      expect(() => update(null)).not.toThrow();
+      expect(() =>
+        update({ phase: "failed", reason: "timeout", diagnostics: null }),
+      ).not.toThrow();
+    } finally {
+      page.cleanup();
+    }
+  });
 });

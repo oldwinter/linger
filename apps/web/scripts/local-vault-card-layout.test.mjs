@@ -13,9 +13,17 @@ import {
   MOCK_TENANT_ID,
   MockTeamHub,
 } from "../../../tests/support/mock-teamhub.ts";
+import accessibility from "../src/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json" with { type: "json" };
 import catalog from "../src/i18n/locales/zh-CN.json" with { type: "json" };
 
 const m = catalog.localVaults;
+const a11y = accessibility.uxA11yW1;
+function vaultButton(card, message, vaultName) {
+  return card.getByRole("button", {
+    exact: true,
+    name: message.replace("{name}", vaultName),
+  });
+}
 const names = [
   "\u661f\u91ce\u7b14\u8bb0",
   "Northwind Field Notes and Reference Archive 2026",
@@ -293,15 +301,15 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
         await checkCard(cards.nth(i), vault, step);
     }
     const second = page.getByRole("article", { name: names[1] });
-    await second.getByRole("button", { name: m.copyLinkButton }).focus();
-    for (const name of [
-      m.reindexButton,
-      m.accessPolicyTitle,
-      m.unmountButton,
+    await vaultButton(second, a11y.copyVaultLinkTarget, names[1]).focus();
+    for (const message of [
+      a11y.reindexVaultTarget,
+      a11y.editVaultAccessTarget,
+      a11y.unmountVaultTarget,
     ]) {
       await page.keyboard.press("Tab");
-      await expect(second.getByRole("button", { name })).toBeFocused();
-      if (name === m.accessPolicyTitle) {
+      await expect(vaultButton(second, message, names[1])).toBeFocused();
+      if (message === a11y.editVaultAccessTarget) {
         await page.keyboard.press("Enter");
         await expect(second.getByRole("radio").first()).toBeChecked();
         await page.keyboard.press("Enter");
@@ -319,16 +327,24 @@ test("mounted vaults keep their identity and actions in Settings and Helper side
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const attached = helper.getByRole("article", { name: names[2] });
     await expect(
-      attached.getByRole("button", { name: m.helperDetachButton }),
+      vaultButton(attached, a11y.detachVaultTarget, names[2]),
     ).toBeVisible({ timeout: 30000 });
     await expect(
-      helper
-        .getByRole("article", { name: names[0] })
-        .getByRole("button", { name: m.helperAttachButton }),
+      vaultButton(
+        helper.getByRole("article", { name: names[0] }),
+        a11y.attachVaultTarget,
+        names[0],
+      ),
     ).toBeVisible();
+    await expect(helper.locator("[data-vault-unmount]")).toHaveCount(0);
     await expect(
       helper.getByRole("button", { name: m.unmountButton }),
     ).toHaveCount(0);
+    for (const name of names) {
+      await expect(
+        vaultButton(helper, a11y.unmountVaultTarget, name),
+      ).toHaveCount(0);
+    }
     const handle = page.locator("[data-panel-resize-handle]");
     const minimum = await handle.getAttribute("aria-valuemin");
     for (const compact of [false, true]) {

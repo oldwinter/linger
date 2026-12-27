@@ -4,7 +4,6 @@ import {
   SUGGESTED_FOCUS_LABEL,
 } from "@linger/knowledge-format/sections";
 import { type Translate, formatLocale, translate } from "@/i18n/language";
-import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 
 import { wikiMessages as m } from "./wiki.messages";
 
@@ -14,7 +13,16 @@ interface DailyReportParts {
   next: string;
 }
 
-export function formatReportDay(day: string, locale = formatLocale()): string {
+export interface DailyReportInput {
+  readonly content?: string | null;
+  readonly summary?: string | null;
+}
+
+export function formatReportDay(
+  day: string | null | undefined,
+  locale = formatLocale(),
+): string {
+  if (typeof day !== "string" || !day) return "";
   const parsed = Date.parse(`${day}T00:00:00Z`);
   return Number.isFinite(parsed)
     ? new Intl.DateTimeFormat(locale, {
@@ -40,7 +48,8 @@ function section(markdown: string, titles: string[]): string {
 
 /** One line of Report Markdown as plain reading text: no wiki links, link
  * targets, emphasis, or source markers. */
-export function plain(text: string): string {
+export function plain(text: string | null | undefined): string {
+  if (typeof text !== "string" || !text) return "";
   return text
     .replace(/\[\[source:[^\]]*\]\]/gu, "")
     .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/gu, "$2")
@@ -73,14 +82,13 @@ function unquote(value: string) {
 
 /** Reads a Daily Memory into the card's summary, Highlights, and Next. */
 export function parseDailyReport(
-  entry: Pick<TeamHubMemoryEntry, "summary" | "content">,
+  entry: DailyReportInput | null | undefined,
   t: Translate = translate,
 ): DailyReportParts {
-  const meta = frontmatter(entry.content);
-  const markdown = entry.content.replace(
-    /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u,
-    "",
-  );
+  const content = typeof entry?.content === "string" ? entry.content : "";
+  const rawSummary = typeof entry?.summary === "string" ? entry.summary : "";
+  const meta = frontmatter(content);
+  const markdown = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u, "");
   const description = unquote(/^description:(.*)$/mu.exec(meta)?.[1] ?? "");
   const work = items(
     section(markdown, [
@@ -91,7 +99,7 @@ export function parseDailyReport(
   return {
     summary:
       plain(description) ||
-      plain(entry.summary) ||
+      plain(rawSummary) ||
       work[0] ||
       t(m.openTimelineToRead),
     highlights: work.slice(0, 2),

@@ -306,6 +306,8 @@ export interface ParsedDaemonStatus {
   readonly active_model_invokes?: number;
   readonly active_gateway_requests?: number;
   readonly local_model_busy_ids?: readonly string[];
+  readonly herdr_core_working_ids?: readonly string[];
+  readonly herdr_core_watch_online?: boolean;
   readonly computer_use_apps?: unknown;
   readonly pid?: number;
   readonly executable_path?: string;
@@ -345,6 +347,17 @@ export function parseStatusFrame(line: string): ParsedDaemonStatus | undefined {
                 typeof id === "string" && id.trim().length > 0,
             ),
           }
+        : {}),
+      ...(Array.isArray(parsed.herdr_core_working_ids)
+        ? {
+            herdr_core_working_ids: parsed.herdr_core_working_ids.filter(
+              (id): id is string =>
+                typeof id === "string" && id.trim().length > 0,
+            ),
+          }
+        : {}),
+      ...(typeof parsed.herdr_core_watch_online === "boolean"
+        ? { herdr_core_watch_online: parsed.herdr_core_watch_online }
         : {}),
       ...(parsed.computer_use_apps !== undefined
         ? { computer_use_apps: parsed.computer_use_apps }

@@ -7,7 +7,10 @@ import { resetComposerAttachmentDraftsForTest } from "@/features/rooms/chat/comp
 import { resetRecentOwnSendsForTest } from "@/features/rooms/chat/recent-own-sends";
 import { resetLanguageForTest } from "@/i18n/language";
 import { setRoomDiagnosticsEnabledForTest } from "@/lib/room-diagnostics";
-import { restoreGlobalProperties } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  restoreGlobalProperties,
+} from "@/test/global-properties";
 import { assertNoUnhandledTestRoutes } from "@/test/teamhub-test-server";
 
 // Marks a global this setup wrapped, so a file loading it again in a shared
@@ -148,16 +151,8 @@ if (typeof document !== "undefined") {
   if (typeof window !== "undefined" && !window.matchMedia) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: (query: string): MediaQueryList => ({
-        addEventListener: () => undefined,
-        addListener: () => undefined,
-        dispatchEvent: () => false,
-        matches: false,
-        media: query,
-        onchange: null,
-        removeEventListener: () => undefined,
-        removeListener: () => undefined,
-      }),
+      value: (query: string): MediaQueryList => createMediaQueryList(query),
+      writable: true,
     });
   }
 
@@ -227,6 +222,19 @@ const initialClipboardDescriptors: SavedGlobalDescriptor[] =
             "clipboard",
           ),
         },
+        ...(typeof window === "undefined"
+          ? []
+          : [
+              {
+                label: "window.matchMedia",
+                target: window,
+                key: "matchMedia" as PropertyKey,
+                descriptor: Object.getOwnPropertyDescriptor(
+                  window,
+                  "matchMedia",
+                ),
+              },
+            ]),
       ]);
 
 function samePropertyDescriptor(
@@ -445,7 +453,16 @@ afterEach(() => {
     } finally {
       cancelPendingAnimationFrames();
     }
-    assertSharedClipboardDescriptorsRestored(unrecoverableClipboardGlobals);
+    // Re-sweep shared DOM descriptors after vi.restoreAllMocks() and
+    // vi.unstubAllGlobals() so a spy created over a raw Object.defineProperty
+    // override cannot write that leaked override back onto the shared window.
+    const postMockUnrecoverableGlobals = restoreSharedClipboardDescriptors();
+    assertSharedClipboardDescriptorsRestored([
+      ...new Set([
+        ...unrecoverableClipboardGlobals,
+        ...postMockUnrecoverableGlobals,
+      ]),
+    ]);
     assertNoUnhandledTestRoutes();
   }
 });

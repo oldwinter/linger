@@ -199,6 +199,129 @@ LIMIT 1`, tenantID, rawID).Scan(&status)
 	}
 }
 
+// LatestSettledAgentRun returns the most recent local run observed for
+// agentActorID inside tenantID alongside live active-run flags for both the
+// agent and that run's room, plus all structured source_message_id values
+// linked to the run via agent_runtime_inputs / agent_local_run_inputs (zero
+// prose parsing).
+func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, agentActorID string) (SettledAgentRun, error) {
+	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
+		return SettledAgentRun{}, nil
+	}
+	var (
+		out         SettledAgentRun
+		agentActive int64
+		roomActive  int64
+	)
+	err := r.pool.QueryRow(ctx, `
+WITH latest AS (
+    SELECT run.run_id,
+           run.context_key,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '')::text AS room_id,
+           coalesce(ctx.task_id, '')::text AS task_id,
+           run.status
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+    WHERE ctx.tenant_id = $1
+      AND ctx.agent_actor_id = $2
+    ORDER BY coalesce(run.finished_at, run.updated_at, run.created_at) DESC, run.run_id DESC
+    LIMIT 1
+)
+SELECT coalesce((SELECT run_id FROM latest), '')::text,
+       coalesce((SELECT room_id FROM latest), '')::text,
+       coalesce((SELECT task_id FROM latest), '')::text,
+       coalesce((SELECT status FROM latest), '')::text,
+       (
+           SELECT count(*)
+           FROM agent_local_runs run
+           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+           WHERE ctx.tenant_id = $1
+             AND ctx.agent_actor_id = $2
+             AND run.status IN ('running', 'queued')
+       )::bigint,
+       CASE
+           WHEN coalesce((SELECT room_id FROM latest), '') = '' THEN 0::bigint
+           ELSE (
+               SELECT count(*)
+               FROM agent_local_runs run
+               JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+               WHERE ctx.tenant_id = $1
+                 AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = (SELECT room_id FROM latest)
+                 AND run.status IN ('running', 'queued')
+           )::bigint
+       END,
+       coalesce((
+           SELECT array_agg(DISTINCT inp.source_message_id)
+           FROM agent_runtime_inputs inp
+           WHERE inp.context_key = (SELECT context_key FROM latest)
+             AND inp.source_message_id IS NOT NULL
+             AND inp.source_message_id <> ''
+             AND (
+                 inp.local_run_id = (SELECT run_id FROM latest)
+                 OR EXISTS (
+                     SELECT 1
+                     FROM agent_local_run_inputs link
+                     WHERE link.run_id = (SELECT run_id FROM latest)
+                       AND link.context_key = inp.context_key
+                       AND link.input_id = inp.input_id
+                 )
+             )
+       ), '{}'::text[])`, tenantID, agentActorID).Scan(
+		&out.RunID,
+		&out.RoomID,
+		&out.TaskID,
+		&out.Status,
+		&agentActive,
+		&roomActive,
+		&out.SourceMessageIDs,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SettledAgentRun{}, nil
+	}
+	if err != nil {
+		return SettledAgentRun{}, err
+	}
+	out.AgentHasActiveRuns = agentActive > 0
+	out.RoomHasActiveRuns = roomActive > 0
+	out.InputsObserved = true
+	return out, nil
+}
+
+// CountLiveRunningOnTarget queries the current number of actively running
+// executions on a handoff target room or agent directly from PostgreSQL so
+// Cut-to-Cancel reports honest post-lock downstream execution counts.
+func (r *postgresReader) CountLiveRunningOnTarget(ctx context.Context, tenantID string, target HandoffEndpoint) (int, error) {
+	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" {
+		return 0, nil
+	}
+	norm := target.Normalize()
+	var count int64
+	switch norm.Kind {
+	case HandoffEndpointKindRoom:
+		err := r.pool.QueryRow(ctx, `
+SELECT count(*)::bigint
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = $1
+  AND run.status = 'running'
+  AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = $2`,
+			tenantID, norm.ID).Scan(&count)
+		return int(count), err
+	case HandoffEndpointKindAgent:
+		err := r.pool.QueryRow(ctx, `
+SELECT count(*)::bigint
+FROM agent_local_runs run
+JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+WHERE ctx.tenant_id = $1
+  AND ctx.agent_actor_id = $2
+  AND run.status = 'running'`,
+			tenantID, norm.ID).Scan(&count)
+		return int(count), err
+	default:
+		return 0, nil
+	}
+}
+
 type loadedRunRow struct {
 	RunID           string
 	AgentActorID    string
@@ -600,6 +723,11 @@ func (r *postgresReader) loadAutomations(
 SELECT rem.id,
        rem.name,
        rem.room_id,
+       coalesce(
+           event_owner.account_id,
+           CASE WHEN creator.kind = 'human' THEN creator.account_id ELSE creator_sponsor.account_id END,
+           ''
+       )::text AS owner_account_id,
        rem.enabled,
        coalesce(rem.cadence_kind, '')::text AS cadence_kind,
        coalesce(rem.wait_event_source, '')::text AS wait_event_source,
@@ -613,6 +741,21 @@ SELECT rem.id,
        coalesce(latest.error_message, '')::text AS latest_error,
        greatest(rem.updated_at, coalesce(latest.updated_at, rem.updated_at)) AS effective_updated_at
 FROM room_reminders rem
+LEFT JOIN actors event_owner
+  ON event_owner.tenant_id = rem.tenant_id
+ AND event_owner.id = rem.event_owner_actor_id
+ AND event_owner.kind = 'human'
+LEFT JOIN actors creator
+  ON creator.tenant_id = rem.tenant_id
+ AND creator.id = rem.created_by_actor_id
+LEFT JOIN agent_registrations creator_reg
+  ON creator_reg.tenant_id = rem.tenant_id
+ AND creator_reg.actor_id = rem.created_by_actor_id
+ AND creator_reg.status = 'active'
+LEFT JOIN actors creator_sponsor
+  ON creator_sponsor.tenant_id = rem.tenant_id
+ AND creator_sponsor.id = creator_reg.created_by_actor_id
+ AND creator_sponsor.kind = 'human'
 LEFT JOIN LATERAL (
     SELECT rr.status, rr.summary, rr.error_message, rr.updated_at
     FROM routine_runs rr
@@ -639,6 +782,7 @@ LIMIT $3`
 			&rec.ID,
 			&rec.Name,
 			&rec.RoomID,
+			&rec.OwnerAccountID,
 			&rec.Enabled,
 			&rec.CadenceKind,
 			&rec.WaitEventSource,

@@ -6,16 +6,20 @@ import { SelectItem, type SelectItemProps } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import { agentRuntimeMessages as m } from "./agent-runtime.messages";
+import type { ModelDetailMetadata } from "./model-picker-ux-lingerx/model-detail-metadata";
 import { SettingSelect } from "./runtime-setting-rows";
 
 const ChatModelPopup = lazy(() => import("./chat-model-popup"));
 
 export interface ModelChoice extends SelectItemProps {
+  detail?: ModelDetailMetadata;
   name: string;
   label: string;
 }
 
 interface Props {
+  defaultModelName?: string;
+  defaultModelValue?: string;
   disabled: boolean;
   scope?: string[];
   options: ModelChoice[];
@@ -25,6 +29,8 @@ interface Props {
 }
 
 export function ModelSettingSelect({
+  defaultModelName,
+  defaultModelValue,
   scope,
   unavailableLabel,
   options,
@@ -65,6 +71,8 @@ export function ModelSettingSelect({
   return (
     <ChatModelSelect
       key={JSON.stringify(scope)}
+      defaultModelName={defaultModelName}
+      defaultModelValue={defaultModelValue}
       scope={scope}
       options={choices}
       value={value}
@@ -75,6 +83,8 @@ export function ModelSettingSelect({
 }
 
 function ChatModelSelect({
+  defaultModelName,
+  defaultModelValue,
   scope,
   options,
   value,
@@ -134,6 +144,8 @@ function ChatModelSelect({
       {open ? (
         <Suspense fallback={null}>
           <ChatModelPopup
+            defaultModelName={defaultModelName}
+            defaultModelValue={defaultModelValue}
             id={id}
             scope={scope}
             options={options}

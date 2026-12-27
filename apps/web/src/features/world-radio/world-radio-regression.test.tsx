@@ -940,6 +940,25 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(screen.queryByTestId("world-radio-popover")).toBeNull();
   });
 
+  it("keeps entire graphemes at the postcard title width limit", async () => {
+    const { canvas, draws } = capturePostcard();
+    // The test canvas allows 66 UTF-16 units including the ellipsis.
+    const prefix = "a".repeat(64);
+    await renderWorldRadioPostcard(canvas, {
+      station: makeTestStation("sample", prefix + "🚀 FM"),
+      icyTitle: prefix + "e\u0301 broadcast",
+      format: "landscape",
+      theme: "porcelain-ink",
+      locale: "en",
+      exploredCountriesCount: 1,
+    });
+    expect(
+      draws
+        .filter(({ text }) => text.startsWith(prefix))
+        .map(({ text }) => text),
+    ).toEqual([prefix + "…", prefix + "…"]);
+  });
+
   it.each(["landscape", "portrait"] as const)(
     "keeps %s postcard times, dates and telemetry together",
     async (format) => {

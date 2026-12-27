@@ -15,6 +15,17 @@ run-name: >-
 # packaging, smoke, and release-assembly verification step end-to-end while
 # strictly skipping GitHub Release creation/editing, tag pushes, and channel
 # promotion.
+#
+# Self-hosted runner boundary: this workflow triggers strictly on repository-
+# trusted events (`push` of `v*` tags and manual `workflow_dispatch`), never on
+# `pull_request` or `pull_request_target`, so untrusted external fork PRs cannot
+# trigger it. Lightweight control/finalization jobs (`prepare`, `release`,
+# `publish-android-infer-pack`, `prune-caches`) optionally route to
+# `vars.RELEASE_CONTROL_RUNNER` (falling back to `ubuntu-24.04` / `ubuntu-slim`
+# when unset), keeping heavy build jobs isolated on `vars.RELEASE_LINUX_RUNNER`
+# / `vars.RELEASE_MACOS_RUNNER` / `vars.RELEASE_WINDOWS_RUNNER` / `ubuntu-24.04`.
+# Staging directories and temporary files are removed with `if: always()` so
+# persistent self-hosted runners do not accumulate disk usage across runs.
 on:
   push:
     tags: ["v*"]
@@ -60,7 +71,7 @@ jobs:
 
   prepare:
     needs: preflight-p0-agent-runtime
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.RELEASE_CONTROL_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -82,6 +93,21 @@ jobs:
           HAS_UPDATE_KEY: ${{ secrets.DESKTOP_UPDATE_KEY_PEM != '' }}
         run: |
           set -euo pipefail
+          missing_tools=()
+          for tool in node sed tee; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing_tools+=("$tool")
+            fi
+          done
+          if [ "${#missing_tools[@]}" -gt 0 ]; then
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} is missing required tool(s): ${missing_tools[*]} (install them on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-24.04)."
+            exit 1
+          fi
+          if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+            node_version="$(node -v 2>/dev/null || echo unknown)"
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} requires Node.js >= 18 (found $node_version); upgrade Node.js on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-24.04."
+            exit 1
+          fi
           if [ "$EVENT_NAME" = "push" ]; then
             DRY_RUN=false
             PUBLISH=true
@@ -531,13 +557,36 @@ jobs:
     needs:
       [prepare, build, build-linux, build-win32, windows-smoke, build-android]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.dry_run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.RELEASE_CONTROL_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: write
       actions: write
     steps:
       - uses: actions/checkout@v7
+      - name: Verify release runner tools and clean staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing_tools=()
+          for tool in node gh jq sha256sum timeout; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing_tools+=("$tool")
+            fi
+          done
+          if [ "${#missing_tools[@]}" -gt 0 ]; then
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} is missing required tool(s): ${missing_tools[*]} (install them on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-24.04)."
+            exit 1
+          fi
+          if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+            node_version="$(node -v 2>/dev/null || echo unknown)"
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} requires Node.js >= 18 (found $node_version); upgrade Node.js on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-24.04."
+            exit 1
+          fi
+          rm -rf release
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -rf "$RUNNER_TEMP/release-notes" "$RUNNER_TEMP/release-summary" "$RUNNER_TEMP/update.pem"
+          fi
       - uses: actions/download-artifact@v8
         with:
           pattern: LingerX-${{ needs.prepare.outputs.version }}-*
@@ -838,16 +887,40 @@ jobs:
           path: ${{ runner.temp }}/release-summary
           if-no-files-found: error
           retention-days: 3
+      - name: Clean up release staging artifacts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -rf "$RUNNER_TEMP/release-notes" "$RUNNER_TEMP/release-summary" "$RUNNER_TEMP/update.pem"
+          fi
 
   publish-android-infer-pack:
     name: publish (android-infer-pack)
     needs: [prepare, build-android, release]
     if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.dry_run != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.RELEASE_CONTROL_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Verify release runner tools and clean staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing_tools=()
+          for tool in gh sha256sum; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing_tools+=("$tool")
+            fi
+          done
+          if [ "${#missing_tools[@]}" -gt 0 ]; then
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} is missing required tool(s): ${missing_tools[*]} (install them on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-24.04)."
+            exit 1
+          fi
+          rm -rf infer-pack
       - uses: actions/download-artifact@v8
         with:
           name: android-infer-pack-base-arm64-${{ needs.prepare.outputs.version }}
@@ -883,11 +956,15 @@ jobs:
               "infer-pack/infer-pack-base-manifest-arm64-v8a.json" \
               "infer-pack/SHA256SUMS.txt"
           fi
+      - name: Clean up infer-pack staging artifacts
+        if: always()
+        shell: bash
+        run: rm -rf infer-pack
 
   prune-caches:
     needs: [build, build-linux, build-win32, build-android]
     if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-android.result != 'skipped') }}
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.RELEASE_CONTROL_RUNNER || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
       actions: write
@@ -895,10 +972,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Prune superseded Release Actions caches
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CURRENT_REF: ${{ github.ref }}
         run: |
+          set -euo pipefail
+          if ! command -v node >/dev/null 2>&1; then
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} is missing required tool 'node' (install Node.js >= 18 on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-slim)."
+            exit 1
+          fi
+          if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+            node_version="$(node -v 2>/dev/null || echo unknown)"
+            echo "::error::Release control runner ${RUNNER_NAME:-unknown} requires Node.js >= 18 (found $node_version); upgrade Node.js on the RELEASE_CONTROL_RUNNER host or unset RELEASE_CONTROL_RUNNER to fall back to ubuntu-slim."
+            exit 1
+          fi
           node scripts/ci/prune-actions-caches.mjs \
             --ref refs/heads/main \
             --keep 1 \

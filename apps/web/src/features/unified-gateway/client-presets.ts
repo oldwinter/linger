@@ -31,6 +31,7 @@ export interface GatewayPresetCopy {
   readonly cherryManageHint: (url: string, model: string) => string;
   readonly sdkChatComment: string;
   readonly sdkResponsesComment: string;
+  readonly sdkImagesComment: string;
   readonly curlListComment: string;
   readonly curlChatComment: string;
   readonly curlResponsesComment: string;
@@ -38,6 +39,7 @@ export interface GatewayPresetCopy {
   readonly curlEmbeddingsComment: string;
   readonly curlTranscriptionsComment: string;
   readonly curlSpeechComment: string;
+  readonly curlImagesComment: string;
 }
 
 export interface GatewayPresetParams {
@@ -64,14 +66,17 @@ const DEFAULT_COPY: GatewayPresetCopy = {
   cherryManageHint: (url, model) =>
     `Fetch from ${url} or add ${model} manually`,
   sdkChatComment: "Chat Completions",
-  sdkResponsesComment: "Or Responses API",
+  sdkResponsesComment: "Multi-turn Responses API (previous_response_id)",
+  sdkImagesComment: "Local Image Generation (b64_json)",
   curlListComment: "List exposed models",
   curlChatComment: "OpenAI Chat Completions",
-  curlResponsesComment: "OpenAI Responses",
+  curlResponsesComment:
+    "OpenAI Responses (with previous_response_id continuation)",
   curlAnthropicComment: "Anthropic Messages",
   curlEmbeddingsComment: "OpenAI Embeddings",
   curlTranscriptionsComment: "Audio Transcriptions (ASR)",
   curlSpeechComment: "Audio Speech (TTS)",
+  curlImagesComment: "Image Generations (b64_json)",
 };
 
 export function buildGatewayClientPresets(
@@ -157,8 +162,22 @@ export function buildGatewayClientPresets(
         `print(resp.choices[0].message.content)`,
         ``,
         `# ${copy.sdkResponsesComment}`,
-        `r = client.responses.create(model="${model}", input="Summarize in one line.")`,
-        `print(r.output_text)`,
+        `r1 = client.responses.create(model="${model}", input="List 3 facts about oceans.")`,
+        `r2 = client.responses.create(`,
+        `    model="${model}",`,
+        `    previous_response_id=r1.id,`,
+        `    input="Expand on #2 in one sentence.",`,
+        `)`,
+        `print(r2.output_text)`,
+        ``,
+        `# ${copy.sdkImagesComment}`,
+        `img = client.images.generate(`,
+        `    model="z-image-turbo",`,
+        `    prompt="Minimalist cedar studio desk at dawn",`,
+        `    size="1024x1024",`,
+        `    response_format="b64_json",`,
+        `)`,
+        `print(len(img.data[0].b64_json))`,
       ].join("\n"),
     },
     {
@@ -201,6 +220,10 @@ export function buildGatewayClientPresets(
         `  -H "Authorization: Bearer ${key}" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -d '{"model":"${model}","input":"Hi"}'`,
+        `curl -s "${baseV1}/responses" \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        `  -H "Content-Type: application/json" \\`,
+        `  -d '{"model":"${model}","previous_response_id":"resp_...","input":"Continue"}'`,
         ``,
         `# ${copy.curlAnthropicComment}`,
         `curl -s "${baseV1}/messages" \\`,
@@ -227,6 +250,12 @@ export function buildGatewayClientPresets(
         `  -H "Content-Type: application/json" \\`,
         `  -d '{"model":"your-tts-model","input":"Hello from LingerX","response_format":"wav"}' \\`,
         `  --output speech.wav`,
+        ``,
+        `# ${copy.curlImagesComment}`,
+        `curl -s "${baseV1}/images/generations" \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        `  -H "Content-Type: application/json" \\`,
+        `  -d '{"model":"z-image-turbo","prompt":"Minimalist cedar studio desk","size":"1024x1024","response_format":"b64_json"}'`,
       ].join("\n"),
     },
   ];

@@ -56,7 +56,8 @@ runs:
         CACHE_NODE_MODULES: ${{ inputs.cache-node-modules }}
         PNPM_FILTERS: ${{ inputs.pnpm-filters }}
       run: |
-        echo "node=$(tr -d '[:space:]' <.node-version)" >>"$GITHUB_OUTPUT"
+        node_ver=$(tr -d '[:space:]' <.node-version)
+        echo "node=$node_ver" >>"$GITHUB_OUTPUT"
         # setup-go@v7 installs the go.mod `toolchain` directive first (falling
         # back to `go` when absent) and sets GOTOOLCHAIN=local. Match that here
         # so the restored toolcache directory matches what setup-go looks for.
@@ -74,9 +75,44 @@ runs:
             [Cc]:*) go_toolcache_root="D:${RUNNER_TOOL_CACHE#?:}" ;;
           esac
         fi
+        go_toolcache_path="$go_toolcache_root/go/$go_ver"
         echo "go-toolcache-root=$go_toolcache_root" >>"$GITHUB_OUTPUT"
-        echo "go-toolcache-path=$go_toolcache_root/go/$go_ver" >>"$GITHUB_OUTPUT"
-        if [ -n "${XDG_CACHE_HOME:-}" ]; then
+        echo "go-toolcache-path=$go_toolcache_path" >>"$GITHUB_OUTPUT"
+        arch_dir=$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        node_tc_ready=false
+        go_tc_ready=false
+        if [ "$RUNNER_OS" != Windows ]; then
+          if [ -f "$RUNNER_TOOL_CACHE/node/$node_ver/$arch_dir.complete" ]; then
+            node_tc_ready=true
+          fi
+          if [ -f "$go_toolcache_path/$arch_dir.complete" ]; then
+            go_tc_ready=true
+          fi
+        fi
+        echo "node-toolcache-ready=$node_tc_ready" >>"$GITHUB_OUTPUT"
+        echo "go-toolcache-ready=$go_tc_ready" >>"$GITHUB_OUTPUT"
+        if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ "$RUNNER_OS" != Windows ]; then
+          # Isolate mutable toolchain caches per self-hosted runner slot so
+          # concurrent slots on the same host never race on shared ~/.cache or
+          # ~/go directories while still keeping local NVMe caches warm.
+          slot_id="$(printf '%s' "${RUNNER_NAME:-slot}" | tr -c 'A-Za-z0-9._-' '_')"
+          slot_root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/.linger-slot-cache/$slot_id"
+          mkdir -p \
+            "$slot_root/xdg-cache" \
+            "$slot_root/go-mod" \
+            "$slot_root/go-build" \
+            "$slot_root/golangci-lint" \
+            "$slot_root/pnpm-store"
+          {
+            echo "XDG_CACHE_HOME=$slot_root/xdg-cache"
+            echo "GOMODCACHE=$slot_root/go-mod"
+            echo "GOCACHE=$slot_root/go-build"
+            echo "GOLANGCI_LINT_CACHE=$slot_root/golangci-lint"
+            echo "npm_config_store_dir=$slot_root/pnpm-store"
+            echo "pnpm_config_store_dir=$slot_root/pnpm-store"
+          } >>"$GITHUB_ENV"
+          pnpm_cache_dir="$slot_root/xdg-cache/pnpm"
+        elif [ -n "${XDG_CACHE_HOME:-}" ]; then
           pnpm_cache_dir="$XDG_CACHE_HOME/pnpm"
         elif [ "$RUNNER_OS" = macOS ]; then
           pnpm_cache_dir="$HOME/Library/Caches/pnpm"
@@ -97,13 +133,13 @@ runs:
         fi
     - id: node-toolcache
       uses: actions/cache/restore@v6
-      if: inputs.node == 'true'
+      if: inputs.node == 'true' && steps.versions.outputs.node-toolcache-ready != 'true'
       with:
         path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
         key: toolcache-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}
     - id: go-toolcache
       uses: actions/cache/restore@v6
-      if: inputs.go == 'true'
+      if: inputs.go == 'true' && steps.versions.outputs.go-toolcache-ready != 'true'
       with:
         path: ${{ steps.versions.outputs.go-toolcache-path }}
         key: toolcache-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.go }}
@@ -146,7 +182,7 @@ runs:
     # actions/setup-node and links node_modules natively instead.
     - id: node-modules
       uses: actions/cache/restore@v6
-      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == ''
+      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && runner.environment != 'self-hosted' && inputs.pnpm-filters == ''
       with:
         path: |
           node_modules
@@ -161,13 +197,15 @@ runs:
     # input changes.
     - id: pnpm-verified
       uses: actions/cache/restore@v6
-      if: inputs.install == 'true'
+      if: inputs.install == 'true' && runner.environment != 'self-hosted'
       with:
         path: ${{ steps.versions.outputs.pnpm-verified }}
         key: pnpm-verified-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json') }}
     # Reads the version from packageManager in package.json.
     - uses: pnpm/action-setup@v6
       if: inputs.install == 'true'
+      with:
+        dest: ${{ runner.temp }}/setup-pnpm
     - uses: actions/setup-node@v7
       if: inputs.node == 'true'
       with:
@@ -176,9 +214,9 @@ runs:
         # never tar-cached); on POSIX, only fall back to the pnpm store cache
         # on main pushes when node_modules missed so PRs and feature branches
         # never upload 470 MiB per-PR pnpm stores to the 10 GiB cache quota.
-        cache: ${{ inputs.install == 'true' && (runner.os == 'Windows' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.node-modules.outputs.cache-hit != 'true')) && 'pnpm' || '' }}
+        cache: ${{ inputs.install == 'true' && runner.environment != 'self-hosted' && (runner.os == 'Windows' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.node-modules.outputs.cache-hit != 'true')) && 'pnpm' || '' }}
     - uses: actions/cache/save@v6
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.node == 'true' && steps.node-toolcache.outputs.cache-hit != 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && inputs.node == 'true' && steps.versions.outputs.node-toolcache-ready != 'true' && steps.node-toolcache.outputs.cache-hit != 'true'
       with:
         path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
         key: ${{ steps.node-toolcache.outputs.cache-primary-key }}
@@ -191,7 +229,7 @@ runs:
         go-version-file: ${{ inputs.go-version-file }}
         cache: false
     - uses: actions/cache/save@v6
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.go == 'true' && steps.go-toolcache.outputs.cache-hit != 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && inputs.go == 'true' && steps.versions.outputs.go-toolcache-ready != 'true' && steps.go-toolcache.outputs.cache-hit != 'true'
       with:
         path: ${{ steps.versions.outputs.go-toolcache-path }}
         key: ${{ steps.go-toolcache.outputs.cache-primary-key }}
@@ -235,7 +273,7 @@ runs:
     # Saved before any check runs, so tool caches such as node_modules/.vite
     # never enter the entry. Never saved on Windows (see restore step above).
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
+      if: inputs.install == 'true' && inputs.cache-node-modules == 'true' && runner.os != 'Windows' && runner.environment != 'self-hosted' && inputs.pnpm-filters == '' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules
@@ -244,7 +282,7 @@ runs:
           contracts/generated/typescript/node_modules
         key: ${{ steps.node-modules.outputs.cache-primary-key }}
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && (inputs.save-node-modules == 'true' || inputs.save-pnpm-verified == 'true') && steps.pnpm-verified.outputs.cache-hit != 'true' && steps.pnpm-install.outputs.has-pnpm-verified == 'true'
+      if: inputs.install == 'true' && runner.environment != 'self-hosted' && (inputs.save-node-modules == 'true' || inputs.save-pnpm-verified == 'true') && steps.pnpm-verified.outputs.cache-hit != 'true' && steps.pnpm-install.outputs.has-pnpm-verified == 'true'
       with:
         path: ${{ steps.versions.outputs.pnpm-verified }}
         key: ${{ steps.pnpm-verified.outputs.cache-primary-key }}

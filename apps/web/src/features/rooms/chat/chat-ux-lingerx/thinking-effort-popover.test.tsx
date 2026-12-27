@@ -986,4 +986,112 @@ describe("ThinkingEffortPopover", () => {
       }),
     ).toBeVisible();
   });
+
+  it("mounts segmented slider, supports local ArrowLeft/ArrowRight and 1-4 quick-select, and never intercepts typing in an external composer", async () => {
+    const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
+      ...createAgent(),
+      configuration_revision: 5,
+      runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
+    }));
+
+    const composer = document.createElement("textarea");
+    composer.setAttribute("aria-label", "Message composer");
+    document.body.appendChild(composer);
+
+    try {
+      renderSwitcher({ updateTenantAgent });
+      const trigger = await screen.findByTestId("thinking-effort-trigger");
+      fireEvent.click(trigger);
+
+      const popover = await screen.findByTestId("thinking-effort-popover");
+      const slider = within(popover).getByTestId("thinking-effort-slider");
+      expect(slider).toBeVisible();
+      expect(slider).toHaveAttribute("data-active-effort", "medium");
+
+      // Subtle 1-4 <kbd aria-hidden="true"> badges appear without altering accessible names.
+      const badges = Array.from(
+        popover.querySelectorAll<HTMLElement>("[data-effort-shortcut]"),
+      );
+      expect(badges.map((node) => node.textContent)).toEqual([
+        "1",
+        "2",
+        "3",
+        "4",
+      ]);
+      for (const badge of badges) {
+        expect(badge).toHaveAttribute("aria-hidden", "true");
+      }
+
+      // Typing 1234 in external composer NEVER fires effort updates (zero global listeners).
+      composer.focus();
+      for (const key of ["1", "2", "3", "4"]) {
+        fireEvent.keyDown(composer, { key });
+      }
+      expect(updateTenantAgent).not.toHaveBeenCalled();
+
+      // Local ArrowLeft / ArrowRight steps focus and syncs slider preview.
+      const items = within(popover).getAllByRole("menuitemradio");
+      items[2]!.focus();
+      fireEvent.keyDown(popover, { key: "ArrowRight" });
+      expect(items[3]).toHaveFocus();
+      expect(slider).toHaveAttribute("data-active-effort", "high");
+
+      fireEvent.keyDown(popover, { key: "ArrowLeft" });
+      expect(items[2]).toHaveFocus();
+      expect(slider).toHaveAttribute("data-active-effort", "medium");
+
+      // IME & modifier guards block 1-4 quick-select.
+      fireEvent.keyDown(popover, { isComposing: true, key: "1" });
+      fireEvent.keyDown(popover, { key: "1", keyCode: 229 });
+      for (const modifier of [
+        "metaKey",
+        "ctrlKey",
+        "altKey",
+        "shiftKey",
+      ] as const) {
+        fireEvent.keyDown(popover, { [modifier]: true, key: "1" });
+      }
+      expect(updateTenantAgent).not.toHaveBeenCalled();
+
+      // Local "4" commits the 4th effort ("high") once.
+      fireEvent.keyDown(popover, { key: "4" });
+      await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+      expect(updateTenantAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.objectContaining({
+            runtime: expect.objectContaining({ reasoning_effort: "high" }),
+          }),
+        }),
+      );
+    } finally {
+      composer.remove();
+    }
+  });
+
+  it("blocks 1-4 quick-select while busy and hides kbd badges on coarse pointer devices", async () => {
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches:
+          query.includes("hover: none") || query.includes("pointer: coarse"),
+        media: query,
+        onchange: null,
+        removeEventListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    });
+
+    const updateTenantAgent = vi.fn();
+    renderSwitcher({ busy: true, updateTenantAgent });
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    expect(popover.querySelector("[data-effort-shortcut]")).toBeNull();
+    fireEvent.keyDown(popover, { key: "4" });
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+  });
 });

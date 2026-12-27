@@ -496,7 +496,7 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 	if op.manager != nil {
 		var releaseLane func()
 		var laneErr error
-		ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+		ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLaneForEnv(op.spec.AgentID, op.getBrowserEnvID()))
 		if laneErr != nil {
 			return nil, laneErr
 		}
@@ -647,7 +647,7 @@ func (op *operation) nativeBrowserCallWithVaultPlaceholders(ctx context.Context,
 		if op.manager != nil {
 			var releaseLane func()
 			var laneErr error
-			ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+			ctx, releaseLane, laneErr = op.manager.holdLane(ctx, browserLaneForEnv(op.spec.AgentID, op.getBrowserEnvID()))
 			if laneErr != nil {
 				return nil, laneErr
 			}

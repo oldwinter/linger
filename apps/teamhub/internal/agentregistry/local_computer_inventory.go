@@ -1,6 +1,7 @@
 package agentregistry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,13 +67,25 @@ type storedRuntimeDiagnostic struct {
 }
 
 type storedRuntimeHealth struct {
-	OverallState  string                         `json:"overall_state"`
-	Trigger       string                         `json:"trigger"`
-	Model         storedRuntimeHealthObservation `json:"model"`
-	Communication storedRuntimeHealthObservation `json:"communication"`
-	Execution     storedRuntimeHealthObservation `json:"execution"`
-	Files         storedRuntimeHealthObservation `json:"files"`
-	Permissions   storedRuntimeHealthObservation `json:"permissions"`
+	OverallState    string                         `json:"overall_state"`
+	Trigger         string                         `json:"trigger"`
+	Model           storedRuntimeHealthObservation `json:"model"`
+	Communication   storedRuntimeHealthObservation `json:"communication"`
+	Execution       storedRuntimeHealthObservation `json:"execution"`
+	Files           storedRuntimeHealthObservation `json:"files"`
+	Permissions     storedRuntimeHealthObservation `json:"permissions"`
+	SandboxPassport json.RawMessage                `json:"sandbox_passport,omitempty"`
+}
+
+type storedSandboxPassport struct {
+	Backend             string   `json:"backend"`
+	Enforced            bool     `json:"enforced"`
+	ReadOnlySweep       bool     `json:"read_only_sweep"`
+	NetworkMode         string   `json:"network_mode"`
+	WritableScopeLabels []string `json:"writable_scope_labels"`
+	DeniedCategories    []string `json:"denied_categories"`
+	GitGatewayRepos     []string `json:"git_gateway_repos"`
+	DegradedReason      string   `json:"degraded_reason"`
 }
 
 type storedRuntimeHealthObservation struct {
@@ -312,7 +325,116 @@ func projectStoredRuntimeHealth(value *storedRuntimeHealth) *httpapi.LocalRuntim
 	if health.Permissions, ok = observation(value.Permissions); !ok {
 		return nil
 	}
+	health.SandboxPassport = projectStoredSandboxPassport(value.SandboxPassport)
 	return &health
+}
+
+const (
+	maxStoredPassportWritableScopeLabels = 16
+	maxStoredPassportDeniedCategories    = 32
+	maxStoredPassportGitGatewayRepos     = 32
+)
+
+func projectStoredSandboxPassport(raw json.RawMessage) *httpapi.LocalSandboxPassport {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil
+	}
+	var value storedSandboxPassport
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil
+	}
+	backend := httpapi.LocalSandboxPassportBackend(strings.TrimSpace(value.Backend))
+	if !backend.Valid() {
+		return nil
+	}
+	networkMode := httpapi.LocalSandboxPassportNetworkMode(strings.TrimSpace(value.NetworkMode))
+	if !networkMode.Valid() {
+		return nil
+	}
+	rawReason := strings.TrimSpace(value.DegradedReason)
+	enforced := value.Enforced && backend != httpapi.LocalSandboxPassportBackendNone && rawReason == ""
+	var degradedReason *httpapi.LocalSandboxPassportDegradedReason
+	if !enforced && rawReason != "" {
+		candidate := httpapi.LocalSandboxPassportDegradedReason(rawReason)
+		if candidate.Valid() {
+			degradedReason = &candidate
+		}
+	}
+	return &httpapi.LocalSandboxPassport{
+		Backend:             backend,
+		Enforced:            enforced,
+		ReadOnlySweep:       value.ReadOnlySweep,
+		NetworkMode:         networkMode,
+		WritableScopeLabels: sanitizeStoredPassportSlice(value.WritableScopeLabels, isValidStoredPassportSymbol, maxStoredPassportWritableScopeLabels),
+		DeniedCategories:    sanitizeStoredPassportSlice(value.DeniedCategories, isValidStoredPassportSymbol, maxStoredPassportDeniedCategories),
+		GitGatewayRepos:     sanitizeStoredPassportSlice(value.GitGatewayRepos, isValidStoredPassportRepo, maxStoredPassportGitGatewayRepos),
+		DegradedReason:      degradedReason,
+	}
+}
+
+func sanitizeStoredPassportSlice(values []string, valid func(string) bool, limit int) []string {
+	out := make([]string, 0, min(len(values), limit))
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || !valid(trimmed) || slices.Contains(out, trimmed) {
+			continue
+		}
+		out = append(out, trimmed)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func isValidStoredPassportSymbol(value string) bool {
+	if len(value) == 0 || len(value) > 48 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isLower := c >= 'a' && c <= 'z'
+		if i == 0 {
+			if !isLower {
+				return false
+			}
+			continue
+		}
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidStoredPassportRepo(value string) bool {
+	if len(value) < 3 || len(value) > 128 {
+		return false
+	}
+	owner, name, ok := strings.Cut(value, "/")
+	if !ok || strings.ContainsRune(name, '/') {
+		return false
+	}
+	if owner == "." || owner == ".." || name == "." || name == ".." {
+		return false
+	}
+	return isValidStoredPassportRepoSegment(owner) && isValidStoredPassportRepoSegment(name)
+}
+
+func isValidStoredPassportRepoSegment(segment string) bool {
+	if len(segment) == 0 || len(segment) > 64 {
+		return false
+	}
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // storedPreferredRuntime is the Runtime the Computer reports as the one its

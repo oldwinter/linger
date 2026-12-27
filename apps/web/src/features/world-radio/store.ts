@@ -41,6 +41,7 @@ import {
 } from "./catalog";
 import {
   getWorldRadioDaemonBridge,
+  hasDesktopWorldRadioBridge,
   notifyDesktopWorldRadioBreakRecall,
   subscribeDesktopWorldRadioCommands,
   subscribeDesktopWorldRadioPowerEvents,
@@ -178,6 +179,7 @@ let unsubscribeIcy: (() => void) | null = null;
 let stopDirectObservation: (() => void) | null = null;
 let autoRoamTimer: ReturnType<typeof setInterval> | null = null;
 let listeningMinuteTimer: ReturnType<typeof setInterval> | null = null;
+let desktopClockTimer: ReturnType<typeof setTimeout> | undefined;
 let breakCountdownTimer: ReturnType<typeof setTimeout> | null = null;
 let tuneGen = 0;
 let pendingTuneStarts = 0;
@@ -457,6 +459,22 @@ function syncMediaSession(): void {
 }
 
 function syncDesktopState(): void {
+  // A quiet stream can go hours without an ICY update. Refresh the HUD on
+  // wall-clock minutes, independently of elapsed listening time.
+  clearTimeout(desktopClockTimer);
+  if (
+    state.labEnabled &&
+    state.currentStation &&
+    hasDesktopWorldRadioBridge() &&
+    (state.playbackStatus === "playing" ||
+      state.playbackStatus === "buffering" ||
+      state.breakState.recalled)
+  ) {
+    desktopClockTimer = setTimeout(
+      syncDesktopState,
+      60_000 - (Date.now() % 60_000),
+    );
+  }
   syncWorldRadioDesktopSnapshot(state);
 }
 
@@ -1635,7 +1653,6 @@ export function readWorldRadioBufferFillRatio(): number {
 }
 
 export function resetWorldRadioSession(): void {
-  translationSeq += 1;
   invalidatePendingAudioWork({ yieldFocus: false });
   focusYielded = false;
   pendingTuneStarts = 0;
@@ -1661,6 +1678,7 @@ export function resetWorldRadioSession(): void {
     errorCode: null,
     hasActiveSession: false,
     popoverOpen: false,
+    translationBusy: false,
     lastTranslation: null,
     breakState: INITIAL_BREAK_STATE,
     whisperActive: false,

@@ -6,6 +6,7 @@ import type {
   BoxAnnotation,
   MediaAnnotationItem,
   PinAnnotation,
+  RedactAnnotation,
 } from "./media-annotation-types";
 
 /**
@@ -663,6 +664,9 @@ export function resolveTimestampBadgePlacement(input: {
   const boxes = input.annotations.filter(
     (item): item is BoxAnnotation => item.kind === "box",
   );
+  const redactions = input.annotations.filter(
+    (item): item is RedactAnnotation => item.kind === "redact",
+  );
   const pinPlacements = resolvePinPlacements(pins, safeWidth, safeHeight);
   const clearance = Math.max(4, Math.round(metrics.unit * 8));
 
@@ -700,6 +704,12 @@ export function resolveTimestampBadgePlacement(input: {
         top: Math.min(resolved.y, resolved.badgeY - resolved.radius),
       };
     }),
+    ...redactions.map((mask) => ({
+      bottom: Math.min(safeHeight, (mask.y + mask.height) * safeHeight),
+      left: Math.max(0, mask.x * safeWidth),
+      right: Math.min(safeWidth, (mask.x + mask.width) * safeWidth),
+      top: Math.max(0, mask.y * safeHeight),
+    })),
   ];
 
   const paddedObstacles: ObstacleRect[] = rawObstacles.map((obs) => ({

@@ -1,6 +1,14 @@
 import http from "node:http";
 
 import type {
+  BrowserEnvActionResult,
+  BrowserEnvCookieImportPreview,
+  BrowserEnvCookieImportResult,
+  BrowserEnvironment,
+  BrowserEnvironmentColor,
+  BrowserEnvironmentsSnapshot,
+  CuaHumanTakeoverCapsuleOutcome,
+  CuaHumanTakeoverHintCapsule,
   CuaHumanTakeoverInputKind,
   CuaHumanTakeoverListenerHealth,
   CuaHumanTakeoverPreferences,
@@ -8,6 +16,7 @@ import type {
   CuaHumanTakeoverRoomState,
   CuaHumanTakeoverState,
   CuaHumanTakeoverStatus,
+  CuaTakeoverHintEntry,
   NativeCuaPipState,
   OpenKitchenActionResult,
   OpenKitchenBlocker,
@@ -26,12 +35,36 @@ import type {
   WatchPipScreenRect,
 } from "../shared/open-kitchen-api.js";
 import type { OptionalPackState } from "../shared/optional-packs-api.js";
+import type { PointChatPrivacyExclusion } from "../shared/point-chat.js";
 import { isDesktopAirgapEnabled } from "./airgap-guard.js";
+import {
+  DEFAULT_BROWSER_ENV_ID,
+  isValidBrowserEnvColor,
+  normalizeBrowserEnvId,
+} from "./browser-environments-lingerx.js";
 import {
   type DaemonControlHttpResult,
   type DaemonControlRequester,
   resolveDaemonControlSocketPath,
 } from "./local-vaults.js";
+import {
+  clearPreviewPartitionForEnv,
+  clearPreviewSiteInEnv,
+  closePreviewViewsForEnv,
+  importManualCookiesToPreviewPartition,
+} from "./preview-views.js";
+
+// The daemon sends a named browser swatch. Watch PiP expects a CSS hex color.
+const browserEnvSwatches: Readonly<Record<BrowserEnvironmentColor, string>> = {
+  blue: "#3b82f6",
+  green: "#10b981",
+  orange: "#f97316",
+  red: "#f43f5e",
+  purple: "#a855f7",
+  pink: "#ec4899",
+  teal: "#14b8a6",
+  yellow: "#eab308",
+};
 
 const VALID_STATES = new Set<OpenKitchenSessionState>([
   "idle",
@@ -102,6 +135,8 @@ export interface OpenKitchenBridgeOptions {
     OptionalPackState | undefined
   >;
   readonly isAirgapEnabled?: () => boolean;
+  readonly getPrivacyExclusions?: () => readonly PointChatPrivacyExclusion[];
+  readonly isPrivacyExclusionsCorrupted?: () => boolean;
 }
 
 interface RawEnvelope {
@@ -186,8 +221,14 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
   const frameHeight = asNumber(obj.frame_height);
   const errorMessage = asString(obj.error_message);
   const takeoverCount = asNumber(obj.takeover_count);
-  const envColor = asString(obj.env_color);
-  const envLabel = asString(obj.env_label);
+  const browserEnvId = asString(obj.browser_env_id);
+  const browserEnvName = asString(obj.browser_env_name);
+  const browserEnvColor = asString(obj.browser_env_color);
+  const swatch = browserEnvColor?.trim().toLowerCase();
+  const envColor =
+    asString(obj.env_color) ||
+    (isValidBrowserEnvColor(swatch) ? browserEnvSwatches[swatch] : undefined);
+  const envLabel = asString(obj.env_label) || browserEnvName;
   const vaultFillActive =
     typeof obj.vault_fill_active === "boolean"
       ? obj.vault_fill_active
@@ -236,6 +277,9 @@ function normalizeSession(raw: unknown): OpenKitchenSessionView | null {
     canTakeOver: Boolean(obj.can_take_over),
     interactive: Boolean(obj.interactive),
     isolated: obj.isolated !== false,
+    ...(browserEnvId ? { browserEnvId } : {}),
+    ...(browserEnvName ? { browserEnvName } : {}),
+    ...(browserEnvColor ? { browserEnvColor } : {}),
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
     ...(errorMessage ? { errorMessage } : {}),
     ...(takeoverCount !== undefined ? { takeoverCount } : {}),
@@ -336,6 +380,81 @@ function asStringRecord(value: unknown): Record<string, string> | undefined {
   return count > 0 ? out : undefined;
 }
 
+function normalizeHumanTakeoverHintCapsule(
+  value: unknown,
+): CuaHumanTakeoverHintCapsule | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const sensitiveSkipped = Boolean(obj.sensitive_skipped);
+  if (sensitiveSkipped) {
+    // Fail-closed: never forward any metadata when sensitive_skipped is true.
+    return undefined;
+  }
+  const capsuleId = asString(obj.capsule_id);
+  const summary = asString(obj.summary);
+  if (!capsuleId || !summary) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const agentId = asString(obj.agent_id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const appName = asString(obj.app_name);
+  const windowTitlePattern = asString(obj.window_title_pattern);
+  const createdAt = asString(obj.created_at);
+  const expiresAt = asString(obj.expires_at);
+  return {
+    capsuleId,
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(appBundleId ? { appBundleId } : {}),
+    ...(appName ? { appName } : {}),
+    ...(windowTitlePattern ? { windowTitlePattern } : {}),
+    summary,
+    sensitiveSkipped: false,
+    ...(createdAt ? { createdAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+}
+
+function normalizeHumanTakeoverCapsuleOutcome(
+  value: unknown,
+): CuaHumanTakeoverCapsuleOutcome | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const pauseId = asString(obj.pause_id);
+  const roomId = asString(obj.room_id);
+  const updatedAt = asString(obj.updated_at);
+  return {
+    ...(pauseId ? { pauseId } : {}),
+    ...(roomId ? { roomId } : {}),
+    sensitiveSkipped: Boolean(obj.sensitive_skipped),
+    hasCapsule: Boolean(obj.has_capsule),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function normalizeTakeoverHintEntry(
+  value: unknown,
+): CuaTakeoverHintEntry | undefined {
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  const id = asString(obj.id);
+  const appBundleId = asString(obj.app_bundle_id);
+  const conciseHint = asString(obj.concise_hint);
+  if (!id || !appBundleId || !conciseHint) return undefined;
+  const appName = asString(obj.app_name);
+  return {
+    id,
+    appBundleId,
+    ...(appName ? { appName } : {}),
+    windowTitlePattern: asString(obj.window_title_pattern) ?? "",
+    conciseHint,
+    createdAt: asString(obj.created_at) ?? "",
+    lastUsedAt: asString(obj.last_used_at) ?? "",
+    useCount: Math.max(0, Math.floor(asNumber(obj.use_count) ?? 0)),
+  };
+}
+
 function normalizeHumanTakeoverRoomStates(
   value: unknown,
 ): Record<string, CuaHumanTakeoverRoomState> | undefined {
@@ -363,6 +482,12 @@ function normalizeHumanTakeoverRoomStates(
         : undefined;
     const pauseId = asString(entry.pause_id);
     const faultStopToken = asString(entry.fault_stop_token);
+    const pendingCapsule = normalizeHumanTakeoverHintCapsule(
+      entry.pending_capsule,
+    );
+    const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+      entry.last_capsule_outcome,
+    );
     out[roomId] = {
       status,
       paused: Boolean(entry.paused),
@@ -375,6 +500,8 @@ function normalizeHumanTakeoverRoomStates(
         0,
         Math.floor(asNumber(entry.active_operations) ?? 0),
       ),
+      ...(pendingCapsule ? { pendingCapsule } : {}),
+      ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     };
     count += 1;
   }
@@ -416,6 +543,10 @@ function normalizeHumanTakeoverState(
   const activeOperationIds = asStringArray(obj.active_operation_ids);
   const monitorGeneration = asNumber(obj.monitor_generation);
   const listenerDegradedReason = asString(obj.listener_degraded_reason);
+  const pendingCapsule = normalizeHumanTakeoverHintCapsule(obj.pending_capsule);
+  const lastCapsuleOutcome = normalizeHumanTakeoverCapsuleOutcome(
+    obj.last_capsule_outcome,
+  );
   const pausedAt = asString(obj.paused_at);
   return {
     ...(daemonInstanceId ? { daemonInstanceId } : {}),
@@ -445,6 +576,8 @@ function normalizeHumanTakeoverState(
     ...(listenerHealth ? { listenerHealth } : {}),
     ...(obj.listener_degraded ? { listenerDegraded: true } : {}),
     ...(listenerDegradedReason ? { listenerDegradedReason } : {}),
+    ...(pendingCapsule ? { pendingCapsule } : {}),
+    ...(lastCapsuleOutcome ? { lastCapsuleOutcome } : {}),
     ...(pausedAt ? { pausedAt } : {}),
     updatedAt: asString(obj.updated_at) ?? new Date().toISOString(),
   };
@@ -518,9 +651,85 @@ export function normalizeProfileSitesSnapshot(
       activeSession: Boolean(rec.active_session),
     });
   }
+  const envId = asString(obj?.env_id);
   return {
+    ...(envId ? { envId } : {}),
     profileIsolated: obj?.profile_isolated !== false,
     sites,
+  };
+}
+
+function normalizeBrowserEnvironment(raw: unknown): BrowserEnvironment | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  const name = asString(obj.name);
+  const rawColor = asString(obj.color);
+  if (!id || !name || !rawColor) return null;
+  const isDefault = id === DEFAULT_BROWSER_ENV_ID || Boolean(obj.is_default);
+  const color = isDefault
+    ? "neutral"
+    : isValidBrowserEnvColor(rawColor)
+      ? rawColor
+      : null;
+  if (!color) return null;
+  const createdAt = asString(obj.created_at);
+  const updatedAt = asString(obj.updated_at);
+  return {
+    id,
+    name,
+    color,
+    isDefault,
+    ...(createdAt ? { createdAt } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+export function normalizeBrowserEnvironmentsSnapshot(
+  raw: unknown,
+): BrowserEnvironmentsSnapshot {
+  const obj = asRecord(raw);
+  const rawList = Array.isArray(obj?.environments) ? obj.environments : [];
+  const environments: BrowserEnvironment[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeBrowserEnvironment(item);
+    if (normalized) environments.push(normalized);
+  }
+  if (!environments.some((env) => env.id === DEFAULT_BROWSER_ENV_ID)) {
+    environments.unshift({
+      id: DEFAULT_BROWSER_ENV_ID,
+      name: "Default",
+      color: "neutral",
+      isDefault: true,
+    });
+  }
+  return {
+    defaultEnvId: asString(obj?.default_env_id) ?? DEFAULT_BROWSER_ENV_ID,
+    environments,
+  };
+}
+
+function normalizeCookieImportPreview(
+  raw: unknown,
+  fallbackEnvId: string,
+  fallbackDomain: string,
+): BrowserEnvCookieImportPreview {
+  const obj = asRecord(raw);
+  const rejectedDomains = asStringArray(obj?.rejected_domains);
+  const cookieNames = asStringArray(obj?.cookie_names);
+  const errorCode = asString(obj?.error_code);
+  const errorMessage = asString(obj?.error_message);
+  return {
+    envId: asString(obj?.env_id) ?? fallbackEnvId,
+    domain: asString(obj?.domain) ?? fallbackDomain,
+    format: asString(obj?.format) ?? "",
+    validCount: Math.max(0, Math.floor(asNumber(obj?.valid_count) ?? 0)),
+    rejectedCount: Math.max(0, Math.floor(asNumber(obj?.rejected_count) ?? 0)),
+    ...(rejectedDomains ? { rejectedDomains } : {}),
+    ...(cookieNames ? { cookieNames } : {}),
+    canImport: Boolean(obj?.can_import),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
   };
 }
 
@@ -564,9 +773,83 @@ export class OpenKitchenBridge {
   #lastSnapshot: OpenKitchenSnapshot | undefined;
   #connectionEpoch = 0;
   #appliedVersion = 0;
+  #syncedPrivacyExclusionsSig: string | undefined;
+  #privacySyncChain: Promise<boolean> = Promise.resolve(true);
+  #privacySyncSeq = 0;
 
   constructor(options: OpenKitchenBridgeOptions) {
     this.#options = options;
+  }
+
+  /**
+   * Pushes the user's #1952 Point & Chat Privacy Shield exclusion rules to the
+   * Local Daemon's human-takeover privacy fuse. Deduplicates identical rule
+   * sets and re-syncs automatically across daemon restarts or live changes.
+   */
+  async syncPrivacyExclusions(
+    exclusions?: readonly PointChatPrivacyExclusion[],
+    options?: { readonly failClosed?: boolean },
+  ): Promise<boolean> {
+    const rawList = exclusions ?? this.#options.getPrivacyExclusions?.() ?? [];
+    const failClosed =
+      options?.failClosed ??
+      (exclusions === undefined
+        ? Boolean(this.#options.isPrivacyExclusionsCorrupted?.())
+        : false);
+    const wire = rawList
+      .filter(
+        (item) =>
+          typeof item.pattern === "string" && item.pattern.trim().length > 0,
+      )
+      .map((item) => ({
+        id: item.id,
+        pattern: item.pattern.trim(),
+        policy: item.policy,
+      }));
+    const sig = JSON.stringify({ exclusions: wire, failClosed });
+    if (this.#syncedPrivacyExclusionsSig === sig && this.#privacySyncSeq > 0) {
+      return this.#privacySyncChain;
+    }
+    // Once another write is queued the last acknowledged value may no longer
+    // be current, even if the next edit restores that exact value.
+    this.#syncedPrivacyExclusionsSig = undefined;
+    const seq = ++this.#privacySyncSeq;
+
+    const run = this.#privacySyncChain
+      .catch(() => false)
+      .then(async (): Promise<boolean> => {
+        // Coalesce superseded updates so older rule sets never overwrite newer
+        // ones on the daemon.
+        if (seq !== this.#privacySyncSeq) {
+          return true;
+        }
+        if (this.#syncedPrivacyExclusionsSig === sig) {
+          return true;
+        }
+        try {
+          const payload = failClosed
+            ? { exclusions: wire, fail_closed: true }
+            : { exclusions: wire };
+          const res = await this.#options.requestDaemon(
+            "PUT",
+            "/open-kitchen/human-takeover/privacy-exclusions",
+            payload,
+          );
+          const env = asRecord(res.body) as RawEnvelope | null;
+          if (res.status >= 200 && res.status < 300 && env?.ok) {
+            if (seq === this.#privacySyncSeq) {
+              this.#syncedPrivacyExclusionsSig = sig;
+            }
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      });
+
+    this.#privacySyncChain = run;
+    return run;
   }
 
   #syncEnrichment(): {
@@ -650,6 +933,7 @@ export class OpenKitchenBridge {
         this.#retiredDaemonInstanceIds.add(this.#lastDaemonInstanceId);
         this.#lastDaemonInstanceId = snapshot.daemonInstanceId;
         this.#lastStateSeq = snapshot.stateSeq;
+        this.#syncedPrivacyExclusionsSig = undefined;
       } else if (this.#lastDaemonInstanceId === snapshot.daemonInstanceId) {
         const isStale = options?.strictGreater
           ? snapshot.stateSeq <= this.#lastStateSeq
@@ -665,6 +949,12 @@ export class OpenKitchenBridge {
     }
     this.#appliedVersion += 1;
     this.#lastSnapshot = snapshot;
+    if (
+      this.#options.getPrivacyExclusions ||
+      this.#options.isPrivacyExclusionsCorrupted
+    ) {
+      void this.syncPrivacyExclusions().catch(() => undefined);
+    }
     return true;
   }
 
@@ -680,6 +970,8 @@ export class OpenKitchenBridge {
 
   #emitDisconnectedSnapshot(): void {
     this.#connectionEpoch += 1;
+    this.#syncedPrivacyExclusionsSig = undefined;
+    this.#privacySyncSeq += 1;
     this.#appliedVersion += 1;
     if (!this.#sseActive) return;
     const enrichment = this.#syncEnrichment();
@@ -902,10 +1194,106 @@ export class OpenKitchenBridge {
     }
   }
 
+  async #requestHumanTakeoverHints(
+    method: "GET" | "POST",
+    subpath: string,
+    payload?: Record<string, unknown>,
+  ): Promise<OpenKitchenActionResult> {
+    const reqEpoch = this.#connectionEpoch;
+    const daemon = this.#lastDaemonInstanceId;
+    const reqAppliedVersion = this.#appliedVersion;
+    const enrichment = this.#syncEnrichment();
+    try {
+      const res = await this.#options.requestDaemon(
+        method,
+        `/open-kitchen/human-takeover/${subpath}`,
+        payload,
+      );
+      if (
+        reqEpoch !== this.#connectionEpoch ||
+        (daemon && daemon !== this.#lastDaemonInstanceId)
+      ) {
+        return { ok: false, code: "DAEMON_REPLACED" };
+      }
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const dataObj = asRecord(env.data);
+        const rawSnapshot = dataObj?.snapshot;
+        const snapshot = rawSnapshot
+          ? normalizeOpenKitchenSnapshot(rawSnapshot, enrichment)
+          : undefined;
+        const accepted =
+          snapshot !== undefined &&
+          this.#acceptSnapshotOrder(snapshot, {
+            reqEpoch,
+            reqAppliedVersion,
+            source: "mutation",
+          });
+        const hint = normalizeTakeoverHintEntry(dataObj?.hint);
+        const rawHints = Array.isArray(dataObj?.hints)
+          ? dataObj.hints
+          : undefined;
+        const hints = rawHints
+          ? rawHints
+              .map(normalizeTakeoverHintEntry)
+              .filter((v): v is CuaTakeoverHintEntry => v !== undefined)
+          : undefined;
+        return {
+          ok: true,
+          ...(accepted ? { snapshot } : {}),
+          ...(hint ? { hint } : {}),
+          ...(hints ? { hints } : {}),
+        };
+      }
+      const err = extractError(res);
+      return {
+        ok: false,
+        code: err.code,
+        error: err.message,
+      };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
   sendTakeoverInput(
     sessionId: string,
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult> {
+    if (input.type === "human_takeover_hint_action") {
+      if (input.action === "list") {
+        const params = new URLSearchParams();
+        if (input.agentId) params.set("agent_id", input.agentId);
+        if (input.roomId) params.set("room_id", input.roomId);
+        const qs = params.toString();
+        return this.#requestHumanTakeoverHints(
+          "GET",
+          qs ? `hints?${qs}` : "hints",
+        );
+      }
+      if (input.action === "remember") {
+        return this.#requestHumanTakeoverHints("POST", "hints/remember", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      if (input.action === "dismiss") {
+        return this.#requestHumanTakeoverHints("POST", "hints/dismiss", {
+          ...(input.capsuleId ? { capsule_id: input.capsuleId } : {}),
+          ...(input.roomId ? { room_id: input.roomId } : {}),
+        });
+      }
+      return this.#requestHumanTakeoverHints("POST", "hints/delete", {
+        ...(input.hintId ? { hint_id: input.hintId } : {}),
+        ...(input.action === "clear_all" ? { clear_all: true } : {}),
+        ...(input.agentId ? { agent_id: input.agentId } : {}),
+        ...(input.roomId ? { room_id: input.roomId } : {}),
+      });
+    }
     if (input.type === "human_takeover_prefs") {
       const wire: Record<string, unknown> = {};
       if (input.enabled !== undefined) wire.enabled = input.enabled;
@@ -999,11 +1387,18 @@ export class OpenKitchenBridge {
     }
   }
 
-  async listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot> {
+  async listProfileSites(
+    envId?: string,
+  ): Promise<OpenKitchenProfileSitesSnapshot> {
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const query =
+      normalizedEnv && normalizedEnv !== DEFAULT_BROWSER_ENV_ID
+        ? `?env_id=${encodeURIComponent(normalizedEnv)}`
+        : "";
     try {
       const res = await this.#options.requestDaemon(
         "GET",
-        "/open-kitchen/profiles/sites",
+        `/open-kitchen/profiles/sites${query}`,
       );
       const env = asRecord(res.body) as RawEnvelope | null;
       if (res.status >= 200 && res.status < 300 && env?.ok) {
@@ -1012,17 +1407,352 @@ export class OpenKitchenBridge {
     } catch {
       // Daemon offline -> empty list.
     }
-    return { profileIsolated: true, sites: [] };
+    return {
+      envId: normalizedEnv ?? DEFAULT_BROWSER_ENV_ID,
+      profileIsolated: true,
+      sites: [],
+    };
   }
 
   async clearSiteSession(
     domain: string,
+    envId?: string,
   ): Promise<OpenKitchenProfileActionResult> {
-    return this.#postProfileClear({ domain });
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const payload: Record<string, unknown> = { domain };
+    if (normalizedEnv) payload.env_id = normalizedEnv;
+    const result = await this.#postProfileClear(payload);
+    if (result.ok) {
+      try {
+        await clearPreviewSiteInEnv(normalizedEnv, domain);
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
+    }
+    return result;
   }
 
-  async clearAllSessions(): Promise<OpenKitchenProfileActionResult> {
-    return this.#postProfileClear({ clear_all: true });
+  async clearAllSessions(
+    envId?: string,
+  ): Promise<OpenKitchenProfileActionResult> {
+    const normalizedEnv = normalizeBrowserEnvId(envId, true);
+    const payload: Record<string, unknown> = { clear_all: true };
+    if (normalizedEnv) payload.env_id = normalizedEnv;
+    const result = await this.#postProfileClear(payload);
+    if (result.ok) {
+      const targetEnv = normalizedEnv ?? DEFAULT_BROWSER_ENV_ID;
+      closePreviewViewsForEnv(targetEnv);
+      try {
+        await clearPreviewPartitionForEnv(targetEnv, {
+          allowDefault: true,
+        });
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "PREVIEW_PARTITION_CLEAR_FAILED",
+          error: cause instanceof Error ? cause.message : String(cause),
+          ...(result.profileSites ? { profileSites: result.profileSites } : {}),
+        };
+      }
+    }
+    return result;
+  }
+
+  async listEnvironments(): Promise<BrowserEnvironmentsSnapshot> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/environments",
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeBrowserEnvironmentsSnapshot(env.data);
+      }
+    } catch {
+      // Daemon offline -> built-in default environment only.
+    }
+    return normalizeBrowserEnvironmentsSnapshot(null);
+  }
+
+  async createEnvironment(input: {
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }): Promise<BrowserEnvActionResult> {
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        "/open-kitchen/environments",
+        { name: input.name, color: input.color },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const created = normalizeBrowserEnvironment(data?.environment);
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(data);
+        return {
+          ok: true,
+          ...(created ? { environment: created } : {}),
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async updateEnvironment(input: {
+    readonly id: string;
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }): Promise<BrowserEnvActionResult> {
+    const envId = normalizeBrowserEnvId(input.id, false);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_ID",
+        error: "Cannot modify the default or an invalid browser environment",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "PUT",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}`,
+        { name: input.name, color: input.color },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const updated = normalizeBrowserEnvironment(data?.environment);
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(data);
+        return {
+          ok: true,
+          ...(updated ? { environment: updated } : {}),
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async deleteEnvironment(id: string): Promise<BrowserEnvActionResult> {
+    const envId = normalizeBrowserEnvId(id, false);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "DEFAULT_ENV_PROTECTED",
+        error: "The default browser environment cannot be deleted",
+      };
+    }
+    // Verify the environment exists in the daemon before touching Electron
+    // preview views or partitions, then wipe the Electron partition BEFORE
+    // deleting the daemon registry entry. If Electron partition cleanup fails,
+    // the daemon entry stays registered so the user can retry from the list;
+    // if daemon deletion fails afterward, partition cleanup is idempotent.
+    try {
+      const listRes = await this.#options.requestDaemon(
+        "GET",
+        "/open-kitchen/environments",
+      );
+      const listEnv = asRecord(listRes.body) as RawEnvelope | null;
+      if (listRes.status < 200 || listRes.status >= 300 || !listEnv?.ok) {
+        const err = extractError(listRes);
+        return { ok: false, code: err.code, error: err.message };
+      }
+      const currentSnapshot = normalizeBrowserEnvironmentsSnapshot(
+        listEnv.data,
+      );
+      if (!currentSnapshot.environments.some((item) => item.id === envId)) {
+        return {
+          ok: false,
+          code: "BROWSER_ENV_NOT_FOUND",
+          error: `Browser environment "${envId}" not found`,
+          snapshot: currentSnapshot,
+        };
+      }
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    closePreviewViewsForEnv(envId);
+    try {
+      await clearPreviewPartitionForEnv(envId, { allowDefault: false });
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "PREVIEW_PARTITION_CLEAR_FAILED",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/delete`,
+        {},
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const snapshot = normalizeBrowserEnvironmentsSnapshot(env.data);
+        return {
+          ok: true,
+          snapshot,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async previewCookieImport(input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }): Promise<BrowserEnvCookieImportPreview> {
+    const envId = normalizeBrowserEnvId(input.envId, true);
+    if (!envId) {
+      return {
+        envId: input.envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: "INVALID_ENV_ID",
+        errorMessage: "Invalid browser environment ID",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/cookies/preview`,
+        { domain: input.domain, raw_text: input.rawText },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        return normalizeCookieImportPreview(env.data, envId, input.domain);
+      }
+      const err = extractError(res);
+      return {
+        envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: err.code,
+        errorMessage: err.message,
+      };
+    } catch (cause) {
+      return {
+        envId,
+        domain: input.domain,
+        format: "",
+        validCount: 0,
+        rejectedCount: 0,
+        canImport: false,
+        errorCode: "DAEMON_UNREACHABLE",
+        errorMessage: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  }
+
+  async importCookies(input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }): Promise<BrowserEnvCookieImportResult> {
+    const envId = normalizeBrowserEnvId(input.envId, true);
+    if (!envId) {
+      return {
+        ok: false,
+        code: "INVALID_ENV_ID",
+        error: "Invalid browser environment ID",
+      };
+    }
+    try {
+      const res = await this.#options.requestDaemon(
+        "POST",
+        `/open-kitchen/environments/${encodeURIComponent(envId)}/cookies/import`,
+        { domain: input.domain, raw_text: input.rawText },
+      );
+      const env = asRecord(res.body) as RawEnvelope | null;
+      if (res.status >= 200 && res.status < 300 && env?.ok) {
+        const data = asRecord(env.data);
+        const resolvedEnvId = asString(data?.env_id) ?? envId;
+        const resolvedDomain = asString(data?.domain) ?? input.domain;
+        const resolvedFormat = asString(data?.format) ?? "";
+        const importedCount = Math.max(
+          0,
+          Math.floor(asNumber(data?.imported_count) ?? 0),
+        );
+        const appliedLive = Boolean(data?.applied_live);
+        const profileSites = normalizeProfileSitesSnapshot(data?.profile_sites);
+        try {
+          await importManualCookiesToPreviewPartition(
+            resolvedEnvId,
+            resolvedDomain,
+            input.rawText,
+          );
+        } catch (cause) {
+          return {
+            ok: false,
+            code: "PREVIEW_COOKIE_WRITE_FAILED",
+            error: cause instanceof Error ? cause.message : String(cause),
+            envId: resolvedEnvId,
+            domain: resolvedDomain,
+            format: resolvedFormat,
+            importedCount,
+            appliedLive,
+            profileSites,
+          };
+        }
+        return {
+          ok: true,
+          envId: resolvedEnvId,
+          domain: resolvedDomain,
+          format: resolvedFormat,
+          importedCount,
+          appliedLive,
+          profileSites,
+        };
+      }
+      const err = extractError(res);
+      return { ok: false, code: err.code, error: err.message };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "DAEMON_UNREACHABLE",
+        error: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
   }
 
   async #postProfileClear(
@@ -1155,6 +1885,13 @@ export class OpenKitchenBridge {
           return;
         }
         this.#sseAttempt = 0;
+        if (
+          this.#options.getPrivacyExclusions ||
+          this.#options.isPrivacyExclusionsCorrupted
+        ) {
+          this.#syncedPrivacyExclusionsSig = undefined;
+          void this.syncPrivacyExclusions().catch(() => undefined);
+        }
         let buffer = "";
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {

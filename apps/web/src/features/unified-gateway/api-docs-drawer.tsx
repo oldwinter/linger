@@ -112,6 +112,7 @@ export function ApiDocsDrawer({
             t(m.presetCherryManageHint, { url, model }),
           sdkChatComment: t(m.presetSdkChatComment),
           sdkResponsesComment: t(m.presetSdkResponsesComment),
+          sdkImagesComment: t(m.presetSdkImagesComment),
           curlListComment: t(m.presetCurlListComment),
           curlChatComment: t(m.presetCurlChatComment),
           curlResponsesComment: t(m.presetCurlResponsesComment),
@@ -119,6 +120,7 @@ export function ApiDocsDrawer({
           curlEmbeddingsComment: t(m.presetCurlEmbeddingsComment),
           curlTranscriptionsComment: t(m.presetCurlTranscriptionsComment),
           curlSpeechComment: t(m.presetCurlSpeechComment),
+          curlImagesComment: t(m.presetCurlImagesComment),
         },
       }),
     [effectivePort, defaultModelId, revealedKey, t],
@@ -194,6 +196,11 @@ export function ApiDocsDrawer({
       id: "speech",
       method: "POST",
       url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
+    },
+    {
+      id: "images",
+      method: "POST",
+      url: status.endpoints.imagesGenerations ?? `${baseV1}/images/generations`,
     },
   ];
 

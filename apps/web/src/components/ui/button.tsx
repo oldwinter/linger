@@ -54,7 +54,7 @@ export function buttonClassName({
   size?: ButtonSize;
   tone?: ButtonTone;
 } = {}) {
-  return `relative inline-flex shrink-0 items-center justify-center font-medium transition-[color,background-color,border-color,box-shadow,transform] duration-150 active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 disabled:pointer-events-none disabled:opacity-50 ${sizeClassName[size]} ${toneClassName[tone]} ${className}`;
+  return `relative inline-flex shrink-0 items-center justify-center font-medium transition duration-150 active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 disabled:pointer-events-none disabled:opacity-50 ${sizeClassName[size]} ${toneClassName[tone]} ${className}`;
 }
 
 export function Button({

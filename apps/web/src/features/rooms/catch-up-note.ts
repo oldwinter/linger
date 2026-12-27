@@ -6,6 +6,7 @@ import type { TeamHubPocketNotePage } from "@/features/teamhub/teamhub-types";
 
 import { appendToPocketNote } from "./pocket-notes/pocket-note-append";
 import {
+  pocketNotePageItems,
   pocketNotesQueryKey,
   pocketNotesQueryOptions,
   storeTodayPocketNote,
@@ -33,8 +34,11 @@ export async function keepCatchUpInPocket(input: {
     ));
   const today = data.pages[0]?.today;
   const current =
-    data.pages.flatMap((page) => page.items).find((item) => item.date === today)
-      ?.text ?? "";
+    (today
+      ? data.pages
+          .flatMap((page) => pocketNotePageItems(page))
+          .find((item) => item.date === today)?.text
+      : undefined) ?? "";
   if (current.includes(input.note)) return "already";
   const text = appendToPocketNote(current, input.note);
   const saved = await teamHubData(

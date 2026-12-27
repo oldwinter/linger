@@ -278,6 +278,9 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 	srv.setRead("vps/t7", "export API_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123\nAllow push?")
 
 	events := make(chan Event, 16)
+	updated := make(chan Terminal, 16)
+	removed := make(chan string, 4)
+	subscribeErrors := make(chan struct{}, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -285,6 +288,15 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 			Settle:       20 * time.Millisecond,
 			RetryInitial: 20 * time.Millisecond,
 			RetryMax:     50 * time.Millisecond,
+			OnTerminalUpdated: func(terminal Terminal) {
+				updated <- terminal
+			},
+			OnRemoved: func(address string) {
+				removed <- address
+			},
+			OnSubscribeError: func(_ *Client, _ error) {
+				subscribeErrors <- struct{}{}
+			},
 		}, func(_ context.Context, ev Event) error {
 			events <- ev
 			return nil
@@ -296,7 +308,6 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 		defer srv.mu.Unlock()
 		return len(srv.plainSubscribers) == 1
 	})
-
 	// Heartbeat must be ignored without errors.
 	srv.pushPlainNotification("heartbeat", map[string]any{})
 
@@ -316,6 +327,14 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 	srv.pushEvent("vps/t7", "turn", TurnEventData{State: StatusBlocked, Turn: 1})
 
 	ev1 := receiveWatchEvent(t, events)
+	select {
+	case terminal := <-updated:
+		if terminal.Address != "vps/t7" || terminal.Status == nil || terminal.Status.State != StatusBlocked {
+			t.Fatalf("status OnTerminalUpdated=%+v", terminal)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("status OnTerminalUpdated callback not received")
+	}
 	if ev1.Kind != EventBlocked || ev1.Address != "vps/t7" || ev1.Turn != 1 || ev1.StatusMS == nil || *ev1.StatusMS != 1700000001000 ||
 		ev1.Labels["linger.room"] != "room-42" || strings.Contains(ev1.Tail, "ghp_") || !strings.HasSuffix(ev1.Tail, "Allow push?") {
 		t.Fatalf("ev1=%+v", ev1)
@@ -379,6 +398,11 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 
 	// Force disconnect and verify Watch reconnects with backoff and emits new transitions afterward.
 	srv.closeAllSubscribers()
+	select {
+	case <-subscribeErrors:
+	case <-time.After(time.Second):
+		t.Fatal("OnSubscribeError callback not received")
+	}
 	waitForCondition(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -399,6 +423,15 @@ func TestWatchSnapshotEventsMissedResyncAndReconnect(t *testing.T) {
 	evAfterReconnect := receiveWatchEvent(t, events)
 	if evAfterReconnect.Address != "t9" || evAfterReconnect.Kind != EventBlocked || evAfterReconnect.Turn != 2 {
 		t.Fatalf("evAfterReconnect=%+v", evAfterReconnect)
+	}
+	srv.pushEvent("vps/t7", "removed", map[string]any{})
+	select {
+	case address := <-removed:
+		if address != "vps/t7" {
+			t.Fatalf("OnRemoved address=%q", address)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnRemoved callback not received")
 	}
 
 	cancel()

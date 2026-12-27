@@ -108,7 +108,10 @@ export function wikiSearchText(markdown: string): string {
 }
 
 /** Normalizes a Wiki page path into a stable lowercase comparison key. */
-export function normalizeWikiSearchKey(path: string): string {
+export function normalizeWikiSearchKey(
+  path: string | null | undefined,
+): string {
+  if (typeof path !== "string") return "";
   return path
     .trim()
     .replace(/^\/+/u, "")
@@ -118,7 +121,10 @@ export function normalizeWikiSearchKey(path: string): string {
 }
 
 /** Formats a custom collection slug into a readable title when no built-in label applies. */
-export function formatWikiCollectionSlug(collection: string): string {
+export function formatWikiCollectionSlug(
+  collection: string | null | undefined,
+): string {
+  if (typeof collection !== "string") return "";
   const cleaned = collection.trim().replace(/[-_]+/gu, " ");
   if (!cleaned) return "";
   return cleaned.replace(/\b\w/gu, (char) => char.toUpperCase());
@@ -166,20 +172,35 @@ export function mergeWikiSearchResults(options: MergeWikiSearchOptions): {
     insertionOrder += 1;
   }
 
-  for (let rank = 0; rank < (options.serverHits?.length ?? 0); rank += 1) {
-    const hit = options.serverHits![rank]!;
-    const key = normalizeWikiSearchKey(hit.page_key);
+  const serverHits = Array.isArray(options.serverHits)
+    ? options.serverHits
+    : [];
+  for (let rank = 0; rank < serverHits.length; rank += 1) {
+    const hit = serverHits[rank];
+    if (!hit || typeof hit !== "object") continue;
+    const rawPageKey = typeof hit.page_key === "string" ? hit.page_key : "";
+    const key = normalizeWikiSearchKey(rawPageKey);
     if (!key || options.isHidden?.(key)) continue;
+    const snippet = typeof hit.snippet === "string" ? hit.snippet.trim() : "";
+    const title =
+      (typeof hit.title === "string" ? hit.title.trim() : "") || rawPageKey;
+    const collection =
+      typeof hit.collection === "string" ? hit.collection.toLowerCase() : "";
+    const matchSource =
+      hit.match_source === "semantic" ||
+      hit.match_source === "hybrid" ||
+      hit.match_source === "lexical"
+        ? hit.match_source
+        : "lexical";
     const existing = mergedByKey.get(key);
     if (existing) {
       existing.serverRank = rank;
       existing.item = {
         ...existing.item,
         ...(hit.heading ? { heading: hit.heading } : {}),
-        matchSource:
-          hit.match_source === "semantic" ? "hybrid" : hit.match_source,
+        matchSource: matchSource === "semantic" ? "hybrid" : matchSource,
         score: hit.score,
-        snippet: hit.snippet.trim() || existing.item.snippet,
+        snippet: snippet || existing.item.snippet,
       };
       continue;
     }
@@ -187,14 +208,14 @@ export function mergeWikiSearchResults(options: MergeWikiSearchOptions): {
     if (!href) continue;
     mergedByKey.set(key, {
       item: {
-        collection: hit.collection.toLowerCase(),
+        collection,
         ...(hit.heading ? { heading: hit.heading } : {}),
         href,
-        key: normalizeWikiSearchKey(hit.page_key),
-        matchSource: hit.match_source,
+        key,
+        matchSource,
         score: hit.score,
-        snippet: hit.snippet.trim(),
-        title: hit.title.trim() || hit.page_key,
+        snippet,
+        title,
       },
       order: insertionOrder,
       serverRank: rank,

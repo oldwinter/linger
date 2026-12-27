@@ -52,6 +52,7 @@ import {
   DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   EXIT_DRAIN_MS,
   KILL_FALLBACK_MS,
+  STANDALONE_GATEWAY_RUNNER_ID,
   TOKEN_ENV,
   attachDesktopBridgeSocket,
   connectionState,
@@ -62,6 +63,7 @@ import {
   readDesktopBridgeToken,
   restartDelay,
   spawnDaemon,
+  standaloneDaemonConfig,
   terminateDaemonChild,
   validatePrivateSocketPath,
   type ComputerDaemonOptions,
@@ -586,6 +588,45 @@ describe("ComputerDaemonModule", () => {
     expect(daemon.connection()).toBe("identity_conflict");
     expect(activity).toEqual([2, 0]);
     expect(modelActivity).toEqual([3, 0]);
+  });
+
+  it("keeps herdr state across sparse status updates and clears it before disconnect", async () => {
+    const { daemon, ctx, bus, children } = setup();
+    await daemon.start(ctx);
+    const child = children[0]!;
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/worker"],
+      herdr_core_watch_online: true,
+    });
+    const frames = vi.fn();
+    const onDisconnect = vi.fn(() => daemon.herdrCoreWorkingIds());
+    bus.on("runtime.activity_frame", frames);
+    bus.on("computer.connection", onDisconnect);
+    child.send({ type: "status", active_operations: 1 });
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: ["local/worker"],
+        herdrCoreWatchOnline: true,
+      }),
+    );
+    child.exit(1);
+    child.send({
+      type: "status",
+      herdr_core_working_ids: ["local/late"],
+      herdr_core_watch_online: true,
+    });
+    expect(daemon.herdrCoreWorkingIds()).toBeUndefined();
+    expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("disconnected");
+    expect(onDisconnect).toHaveReturnedWith(undefined);
+    expect(frames).toHaveBeenCalledTimes(2);
+    expect(frames).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        herdrCoreWorkingIds: undefined,
+        herdrCoreWatchOnline: undefined,
+      }),
+    );
+    await daemon.stop();
   });
 
   it("resets background model activity when the daemon exits or stops", async () => {
@@ -4931,5 +4972,118 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     expect(rewritten.assistant_workspaces_config_revision).toBeUndefined();
     expect(rewritten.assistant_workspaces_mirror_placeholder).toBeUndefined();
     await inst.daemon.stop("quit");
+  });
+
+  it("launches standalone zero-DB gateway daemon without credentials or gateway URL and passes --standalone-gateway", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-daemon-"),
+    );
+    const computerDir = path.join(dir, "computer");
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const spawns: Array<{
+      readonly configFile: string;
+      readonly env: Record<string, string>;
+      readonly launchOptions: SpawnDaemonLaunchOptions | undefined;
+    }> = [];
+    const children: FakeChild[] = [];
+    const daemon = new ComputerDaemonModule({
+      directory: computerDir,
+      credentials,
+      env: {},
+      spawn: (configFile, env, launchOptions) => {
+        spawns.push({ configFile, env, launchOptions });
+        const child = new FakeChild(configFile, env, launchOptions);
+        children.push(child);
+        return child;
+      },
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+
+    const standalonePayload = standaloneDaemonConfig(config.get(), {
+      directory: computerDir,
+    });
+    expect(standalonePayload.runner_id).toBe(STANDALONE_GATEWAY_RUNNER_ID);
+    expect(standalonePayload.standalone_gateway_only).toBe(true);
+    expect(standalonePayload.desktop).toEqual({});
+    expect("gateway" in standalonePayload).toBe(false);
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(spawns).toHaveLength(1));
+    expect(path.basename(spawns[0]!.configFile)).toBe("standalone-config.json");
+    expect(spawns[0]!.env[TOKEN_ENV]).toBeUndefined();
+    expect(spawns[0]!.launchOptions).toEqual({
+      gatewayOnly: true,
+      standaloneGateway: true,
+    });
+
+    const written = JSON.parse(
+      readFileSync(spawns[0]!.configFile, "utf8"),
+    ) as Record<string, unknown>;
+    expect(written.standalone_gateway_only).toBe(true);
+    expect(written.runner_id).toBe(STANDALONE_GATEWAY_RUNNER_ID);
+    expect(written.gateway).toBeUndefined();
+    expect(written.desktop).toEqual({});
+    expect(written.state_directory).toBe(path.join(computerDir, "state"));
+
+    children[0]!.status("gateway_only", 0);
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+    await daemon.stop("quit");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("terminates spawned standalone gateway child when ensureStandaloneGatewayStarted times out (P2-2)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-timeout-"),
+    );
+    const computerDir = path.join(dir, "computer");
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "full",
+      standaloneGatewaySetup: false,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const children: FakeChild[] = [];
+    const daemon = new ComputerDaemonModule({
+      directory: computerDir,
+      credentials,
+      env: {},
+      spawn: (configFile, env, launchOptions) => {
+        const child = new FakeChild(configFile, env, launchOptions);
+        children.push(child);
+        return child;
+      },
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    await daemon.start(ctx);
+    config.update({ appMode: "gateway", standaloneGatewaySetup: true });
+
+    // Child spawns but never emits a ready status before timeout.
+    const started = await daemon.ensureStandaloneGatewayStarted(40);
+    expect(started).toBe(false);
+    expect(children).toHaveLength(1);
+    expect(children[0]!.stopped).toBe(true);
+    expect(daemon.state()).toBe("stopped");
+
+    await daemon.stop("quit");
+    rmSync(dir, { recursive: true, force: true });
   });
 });

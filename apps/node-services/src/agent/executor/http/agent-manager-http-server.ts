@@ -1397,6 +1397,7 @@ const writeError = (context: Context, error: unknown): Response => {
       error.status,
       error.errorCode,
       error.message,
+      error instanceof LocalComputerHttpError ? error.retryable : false,
     );
   }
 

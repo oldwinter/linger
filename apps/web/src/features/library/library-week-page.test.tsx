@@ -132,4 +132,53 @@ describe("LibraryWeekPage", () => {
       await screen.findByText("The library was quiet this week."),
     ).toBeVisible();
   });
+
+  it("handles null items, null page, missing owner, and invalid dates without crashing (#2547)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const template = (
+      await teamHubData(
+        runtime.client.api.GET("/v0/library/documents", {
+          params: { query: { limit: 1, view: "recent" } },
+        }),
+      )
+    ).items[0]!;
+    runtime.server.on("GET", "/v0/library/documents", () => ({
+      items: [
+        null as never,
+        {
+          ...changed(
+            template,
+            "doc-ownerless-week",
+            "Ownerless update.md",
+            new Date(2026, 10, 12, 16).toISOString(),
+          ),
+          owner: null as never,
+        },
+        changed(template, "doc-bad-date", "Bad date.md", "not-a-valid-date"),
+      ],
+      page: null as never,
+    }));
+
+    const router = createMemoryRouter(
+      [{ element: <LibraryWeekPage />, path: "/t/:tenantId/library/changed" }],
+      { initialEntries: ["/t/tenant-northstar/library/changed"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("link", { name: /Ownerless update\.md/ }),
+    ).toBeVisible();
+    expect(screen.queryByRole("link", { name: /Bad date\.md/ })).toBeNull();
+    expect(screen.queryByText(/more changes/)).toBeNull();
+  });
 });

@@ -90,6 +90,7 @@ export class LocalComputerHttpError extends Error {
     readonly status: LocalComputerHttpStatus,
     readonly errorCode: string,
     message: string,
+    readonly retryable = false,
   ) {
     super(message);
     this.name = "LocalComputerHttpError";
@@ -1890,6 +1891,7 @@ const localAiControlRequestError = (error: unknown): Error => {
       localAiControlErrorStatus(error.code),
       error.code,
       error.message,
+      error.retryable,
     );
   }
   return error instanceof Error
@@ -1922,7 +1924,8 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (
     code === "HUB_SEARCH_RATE_LIMITED" ||
     code === "IDEMPOTENCY_STORE_FULL" ||
-    code === "LOCAL_MEDIA_NOT_INSTALLED"
+    code === "LOCAL_MEDIA_NOT_INSTALLED" ||
+    code === "AIRLOCK_PERSIST_FAILED"
   )
     return 503;
   if (code === "CLI_TOOL_JOB_NOT_FOUND") return 404;

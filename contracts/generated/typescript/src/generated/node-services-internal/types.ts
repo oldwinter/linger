@@ -1638,10 +1638,16 @@ export interface components {
     MeetingSummaryRegenerateRequest: {
       tenant_id: components["schemas"]["AgentId"];
       owner_actor_id: components["schemas"]["AgentId"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      force?: boolean;
     };
     MeetingSummaryRegenerateResult: {
       capture_id: string;
       summary_status: components["schemas"]["MeetingSummaryStatus"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      memo_fused?: boolean;
     };
     MemoryEntry: {
       id: string;
@@ -3844,6 +3850,11 @@ export interface components {
     };
     /** @enum {string} */
     MeetingSummaryStatus: "ready" | "pending" | "unavailable";
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
     /**
      * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
      * @enum {string}

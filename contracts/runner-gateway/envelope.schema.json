@@ -433,6 +433,7 @@
         "runtime_identity_diagnostics",
         "runtime_health",
         "runtime_commands",
+        "sandbox_passport",
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
@@ -671,8 +672,89 @@
         },
         "permissions": {
           "$ref": "#/$defs/RuntimeHealthObservation"
+        },
+        "sandbox_passport": {
+          "description": "Read-only sandbox summary sent only after runner.welcome advertises both runtime_health and sandbox_passport.",
+          "$ref": "#/$defs/SandboxPassport"
         }
       }
+    },
+    "SandboxPassport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "enforced",
+        "read_only_sweep",
+        "network_mode",
+        "writable_scope_labels",
+        "denied_categories",
+        "git_gateway_repos"
+      ],
+      "properties": {
+        "backend": {
+          "enum": [
+            "none",
+            "seatbelt",
+            "landlock",
+            "bubblewrap",
+            "windows-dacl-job"
+          ]
+        },
+        "enforced": {
+          "description": "Backend availability alone does not establish enforcement.",
+          "type": "boolean"
+        },
+        "read_only_sweep": {
+          "type": "boolean"
+        },
+        "network_mode": {
+          "enum": ["outbound_allowed", "loopback_only", "airgap_blocked"]
+        },
+        "writable_scope_labels": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/SandboxPassportSymbol" }
+        },
+        "denied_categories": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/SandboxPassportSymbol" }
+        },
+        "git_gateway_repos": {
+          "description": "Effective host policy allowlist. Inclusion does not imply an active operation lease.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^(?!\\.{1,2}/)[A-Za-z0-9_.-]{1,64}/(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,64}$"
+          }
+        },
+        "degraded_reason": {
+          "enum": [
+            "enforcement_unverified",
+            "sandbox_unavailable",
+            "nested_sandbox",
+            "helper_missing",
+            "unsupported_kernel",
+            "unsupported_os"
+          ]
+        }
+      },
+      "if": {
+        "properties": { "backend": { "const": "none" } }
+      },
+      "then": {
+        "properties": { "enforced": { "const": false } }
+      }
+    },
+    "SandboxPassportSymbol": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}$"
     },
     "RuntimeHealthObservation": {
       "type": "object",

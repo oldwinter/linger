@@ -360,9 +360,10 @@ function TtsModelListItem({
 
   const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
   const hintId = useId();
+  const hasGuidance = Boolean(downloadHint || !supportedOnHost);
   const downloadProps = {
     onClick: downloadHint?.onRepair ?? onDownload,
-    "aria-describedby": downloadHint || !supportedOnHost ? hintId : undefined,
+    "aria-describedby": hasGuidance ? hintId : undefined,
     disabled:
       !canAct ||
       !supportedOnHost ||
@@ -453,7 +454,7 @@ function TtsModelListItem({
         pendingAction === undefined
       }
       specs={
-        showDiagnostics ? (
+        showDiagnostics || hasGuidance ? (
           <>
             <VoiceModelEngineMetadataStrip
               hint={downloadHint?.message}
@@ -461,8 +462,9 @@ function TtsModelListItem({
               hintId={hintId}
               host={host}
               modelId={model.id}
+              showEngineDetails={showDiagnostics}
             />
-            <TtsModelSpecStrip model={model} />
+            {showDiagnostics ? <TtsModelSpecStrip model={model} /> : null}
           </>
         ) : undefined
       }

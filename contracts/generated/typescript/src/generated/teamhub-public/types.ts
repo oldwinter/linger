@@ -6227,6 +6227,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Losslessly roll back a Personal Wiki page Document to an earlier Version.
+     * @description Appends a new immutable Document Version reusing the target Version's stored Markdown content object when content differs, or returns already_current when the target Version is already current or has identical SHA-256 content. Protected by optimistic locking on expected_current_version_id, staging-refresh exclusion, and Idempotency-Key replay.
+     */
+    post: operations["rollbackPersonalWikiDocumentVersion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/documents/batch-trash": {
     parameters: {
       query?: never;
@@ -7735,6 +7759,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read the authenticated Human's meeting workspace preferences. */
+    get: operations["getMeetingWorkspacePreferences"];
+    /** Update auto_summarize_meetings, default template/length, custom Auto format, or self speaker profile. */
+    put: operations["updateMeetingWorkspacePreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List the 6 bilingual built-in summary templates, user custom templates, and recurring series defaults. */
+    get: operations["listMeetingSummaryTemplates"];
+    put?: never;
+    /** Create a user-owned custom meeting summary template with strict variable allowlist validation. */
+    post: operations["createMeetingSummaryTemplate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a user-owned custom summary template (built-in templates are immutable and return 403). */
+    delete: operations["deleteMeetingSummaryTemplate"];
+    options?: never;
+    head?: never;
+    /** Update a user-owned custom summary template (built-in templates are immutable and return 403). */
+    patch: operations["updateMeetingSummaryTemplate"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Pin or unpin any built-in or custom meeting summary template as a favorite. */
+    put: operations["setMeetingSummaryTemplateFavorite"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the default summary template and length mode for a recurring calendar series. */
+    put: operations["putMeetingSeriesTemplateDefault"];
+    post?: never;
+    /** Remove the default summary template override for a recurring calendar series. */
+    delete: operations["deleteMeetingSeriesTemplateDefault"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}": {
     parameters: {
       query?: never;
@@ -7758,6 +7884,121 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the authenticated Human's private memo for one meeting capture.
+     * @description Returns the caller's private memo_markdown and optimistic-locking version. Returns 404 when the capture does not exist or the caller has no access.
+     */
+    get: operations["getMeetingMemo"];
+    /**
+     * Save or autosave the authenticated Human's private memo with optimistic locking.
+     * @description Persists memo_markdown using expected_version CAS; stale writes return HTTP 409 MEETING_MEMO_CONFLICT.
+     */
+    put: operations["putMeetingMemo"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export or publish a meeting summary to a Room with hard private-memo isolation.
+     * @description By default (include_memo omitted or false), outputs ONLY the AI summary and never leaks memo_markdown. Only appends memo_markdown when include_memo is explicitly true.
+     */
+    post: operations["shareMeetingSummary"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read effective revised transcript, immutable original ASR segments, and resolved speaker bindings. */
+    get: operations["getMeetingTranscript"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Apply an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset on a meeting transcript.
+     * @description Preserves immutable original ASR segments while storing owner-scoped transcript revisions with CAS version checking.
+     */
+    post: operations["applyMeetingTranscriptEdit"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Rename a speaker across the meeting, optionally link a Personal Wiki contact, or mark "This is me". */
+    put: operations["upsertMeetingSpeaker"];
+    post?: never;
+    /** Remove a custom speaker binding for one meeting so it reverts to its fallback speaker label. */
+    delete: operations["deleteMeetingSpeaker"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate": {
     parameters: {
       query?: never;
@@ -7771,8 +8012,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Queue regeneration of an unavailable meeting summary for the authenticated Human.
-     * @description Resets the durable summary trigger and any summary-less checkpoint for this recording so Memory regenerates the personal summary. Idempotent when the summary is already pending or ready.
+     * Queue generation or regeneration of a meeting summary for the authenticated Human.
+     * @description Resets the durable summary trigger and any summary-less checkpoint (or forces regeneration when force is true) with optional template_id, length_mode, and calendar_series_id. Idempotent when already pending or ready without force.
      */
     post: operations["regenerateMeetingSummary"];
     delete?: never;
@@ -10716,6 +10957,319 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List directed live handoff wires owned by the signed-in Human in this Tenant.
+     * @description Returns all directed live handoff wires owned by the authenticated Human inside the Tenant, including their latest redacted execution receipt and active pending or awaiting-approval runs.
+     */
+    get: operations["listOpsCanvasHandoffWires"];
+    put?: never;
+    /**
+     * Create or idempotently replay a directed live handoff wire on the Agent Operations Canvas.
+     * @description Validates caller visibility of source and target first, rejects self-loops and multi-hop cycles across enabled wires in the Tenant under an atomic cross-process file lock (409 OPS_CANVAS_WIRE_CYCLE_DETECTED), clamps and validates maxHops (1..5, default 5), defaults requireOwnerApproval to true, and preserves per-account idempotency by operationId or Idempotency-Key.
+     */
+    post: operations["createOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Cut-to-Cancel and delete a live handoff wire owned by the caller.
+     * @description Immediately cancels all queued and awaiting_approval pending handoff runs on the wire, leaves already-dispatched independent downstream executions untouched, removes the wire, and records a tombstone so stale approval attempts fail closed with 409 OPS_CANVAS_WIRE_CUT.
+     */
+    delete: operations["deleteOpsCanvasHandoffWire"];
+    options?: never;
+    head?: never;
+    /**
+     * Update a live handoff wire owned by the caller with atomic cycle validation and Cut-to-Cancel.
+     * @description Mutates enabled, trigger, handoffPromptTemplate, requireOwnerApproval, maxHops, source, or target under cross-process locking. Re-runs full DAG cycle detection whenever enabling or updating endpoints (409 OPS_CANVAS_WIRE_CYCLE_DETECTED). Transitioning enabled from true to false triggers Cut-to-Cancel: pending queued and awaiting_approval runs cancel immediately while already-dispatched downstream runs remain untouched.
+     */
+    patch: operations["updateOpsCanvasHandoffWire"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Approve a pending awaiting_approval handoff wire run and dispatch it with live re-checks.
+     * @description Human-owner-only approval gate. Rejects stale approvals on cut or disabled wires (409 OPS_CANVAS_WIRE_CUT / OPS_CANVAS_WIRE_DISABLED), re-checks hop limit (<= 5) and runtime cycle guards, and re-verifies live target room and agent participation before dispatching.
+     */
+    post: operations["approveOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Reject a pending awaiting_approval handoff wire run and cancel it without dispatching.
+     * @description Human-owner-only rejection gate. Transitions the specified pending run to cancelled with reasonCode owner_rejected and emits an ops-canvas realtime invalidation event.
+     */
+    post: operations["rejectOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List Project Context Zones owned by the signed-in Human in this Tenant.
+     * @description Returns Project Context Zones owned by the authenticated Human inside the Tenant. By default returns active (non-archived) zones; pass includeArchived=true to include archived zones whose shared context slots have been revoked.
+     */
+    get: operations["listOpsCanvasZones"];
+    put?: never;
+    /**
+     * Create a Project Context Zone with validated read-only shared Wiki references and members.
+     * @description Validates caller visibility of all memberRoomIds and memberAgentIds and verifies same-tenant read/ownership authorization for every sharedWikiRefs entry before persisting the zone locally and dynamically mounting its read-only context slots onto initial members.
+     */
+    post: operations["createOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Delete a Project Context Zone and immediately revoke all mounted context slots.
+     * @description Deletes the zone owned by the caller and immediately revokes all shared Wiki context slots mounted from this zone while preserving underlying rooms, conversations, agents, and memory records.
+     */
+    delete: operations["deleteOpsCanvasZone"];
+    options?: never;
+    head?: never;
+    /**
+     * Update an active Project Context Zone's metadata, shared Wiki references, or membership.
+     * @description Atomically updates title, color, sharedWikiRefs, memberRoomIds, or memberAgentIds for an active non-archived zone owned by the caller. Any removed member or removed reference loses its mounted context immediately with zero residue.
+     */
+    patch: operations["updateOpsCanvasZone"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Drag a Room or Agent into a Project Context Zone and dynamically mount shared Wiki context.
+     * @description Verifies caller visibility of the target Room or Agent, adds it to an active non-archived zone, and dynamically mounts the zone's read-only sharedWikiRefs for subsequent context assembly.
+     */
+    post: operations["addOpsCanvasZoneMember"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+        memberKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Drag a Room or Agent out of a Project Context Zone and immediately revoke shared context.
+     * @description Removes the Room or Agent from the zone and immediately unmounts all context slots contributed by this zone with zero residue while preserving context slots mounted from any other active zones.
+     */
+    delete: operations["removeOpsCanvasZoneMember"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Pause all pending handoff wires and scheduled routines inside a Project Context Zone.
+     * @description Marks the zone paused, cancels pending queued and awaiting_approval handoff wire runs touching the zone with reasonCode zone_paused, halts future handoff wire dispatches and scheduled routines inside the zone, and leaves currently running executions untouched and truthfully counted.
+     */
+    post: operations["pauseOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Resume handoff wires and scheduled routines inside a paused Project Context Zone.
+     * @description Clears paused state on an active non-archived zone so eligible handoff wires and scheduled routines inside the zone can execute again.
+     */
+    post: operations["resumeOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Archive a Project Context Zone, revoking shared context while preserving all underlying history.
+     * @description Sets archivedAt and clears active pause state (paused=false) so archived zones never trap routines or handoff wires in an unresumable paused state, immediately revokes 100% of mounted shared context slots and cancels pending zone handoff runs, while preserving 100% of underlying rooms, messages, agents, work items, and memory records without destructive deletion.
+     */
+    post: operations["archiveOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/context": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Inspect live read-only Project Context Zone slots currently mounted on a visible Room or Agent.
+     * @description Dynamically resolves read-only shared Wiki context slots currently mounted on the specified visible Room or Agent from active non-archived zones. Returns an empty slots array and zero-byte renderedContextBlock once the entity is removed from zones or its zones are archived or deleted.
+     */
+    get: operations["getOpsCanvasMountedContext"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/mobile-outline": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read a lightweight, read-only, priority-ordered grouped Ops Canvas outline for mobile cards.
+     * @description Returns a strictly bounded, credential-and-path redacted mobile outline ordered strictly as: (1) needsYouApprovals (red-light pending approvals and blocked alerts first), (2) active Project Context Zones with member and red-light counts, and (3) ungrouped active rooms, tasks, and agents.
+     */
+    get: operations["getOpsCanvasMobileOutline"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-pulse/moments": {
     parameters: {
       query?: never;
@@ -13097,6 +13651,8 @@ export interface components {
       draft_capability: "none" | "read" | "write";
       /** @description TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization. */
       can_edit_native_content: boolean;
+      /** @description True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version. */
+      can_rollback_wiki_version?: boolean;
       from: components["schemas"]["UnifiedDocumentFrom"][];
       capabilities: components["schemas"]["UnifiedDocumentCapabilities"];
       /** @description Additive V2 access projection. Legacy capabilities and from remain separate compatibility fields during the rolling window and are not duplicated as V2 aliases. */
@@ -13138,6 +13694,18 @@ export interface components {
       source_invocation_id?: components["schemas"]["Id"];
       exporter_schema_version?: number;
       created_at: components["schemas"]["Timestamp"];
+    };
+    PersonalWikiDocumentVersionRollbackRequest: {
+      expected_current_version_id: components["schemas"]["Id"];
+    };
+    /** @enum {string} */
+    PersonalWikiDocumentVersionRollbackStatus: "restored" | "already_current";
+    PersonalWikiDocumentVersionRollbackResult: {
+      status: components["schemas"]["PersonalWikiDocumentVersionRollbackStatus"];
+      version: components["schemas"]["DocumentVersion"];
+      restored_from_version_id: components["schemas"]["Id"];
+      restored_from_version_number: number;
+      wiki_revision_id: components["schemas"]["Id"];
     };
     DocumentRevisionInput: {
       id: components["schemas"]["Id"];
@@ -15045,6 +15613,39 @@ export interface components {
         | "verify_permission_isolation"
         | "refresh_runtime_diagnostics";
     };
+    /** @enum {string} */
+    LocalSandboxPassportBackend:
+      | "none"
+      | "seatbelt"
+      | "landlock"
+      | "bubblewrap"
+      | "windows-dacl-job";
+    /** @enum {string} */
+    LocalSandboxPassportNetworkMode:
+      | "outbound_allowed"
+      | "loopback_only"
+      | "airgap_blocked";
+    LocalSandboxPassportSymbol: string;
+    /** @enum {string} */
+    LocalSandboxPassportDegradedReason:
+      | "enforcement_unverified"
+      | "sandbox_unavailable"
+      | "nested_sandbox"
+      | "helper_missing"
+      | "unsupported_kernel"
+      | "unsupported_os";
+    LocalSandboxPassport: {
+      backend: components["schemas"]["LocalSandboxPassportBackend"];
+      /** @description Backend availability alone does not establish enforcement. */
+      enforced: boolean;
+      read_only_sweep: boolean;
+      network_mode: components["schemas"]["LocalSandboxPassportNetworkMode"];
+      writable_scope_labels: components["schemas"]["LocalSandboxPassportSymbol"][];
+      denied_categories: components["schemas"]["LocalSandboxPassportSymbol"][];
+      /** @description Effective host policy allowlist in owner/repo form. Inclusion does not imply an active operation lease. */
+      git_gateway_repos: string[];
+      degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
+    };
     LocalRuntimeHealth: {
       overall_state: components["schemas"]["LocalRuntimeHealthState"];
       /** @enum {string} */
@@ -15060,6 +15661,7 @@ export interface components {
       execution: components["schemas"]["LocalRuntimeHealthObservation"];
       files: components["schemas"]["LocalRuntimeHealthObservation"];
       permissions: components["schemas"]["LocalRuntimeHealthObservation"];
+      sandbox_passport?: components["schemas"]["LocalSandboxPassport"];
     };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
@@ -25439,9 +26041,241 @@ export interface components {
     CommitmentPreviewResponse: {
       suggestions: components["schemas"]["CommitmentSuggestion"][];
     };
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    MeetingAutoFormatPreference: {
+      instructions: string;
+      variables: string[];
+    };
+    MeetingSelfSpeakerProfile: {
+      display_name?: string;
+      default_speaker_id?: string;
+      wiki_contact_id?: string;
+    };
+    MeetingWorkspacePreferences: {
+      auto_summarize_meetings: boolean;
+      default_template_id: string;
+      default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      auto_format_preference: components["schemas"]["MeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+      allowed_template_variables: string[];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdateMeetingWorkspacePreferencesRequest: {
+      auto_summarize_meetings?: boolean;
+      default_template_id?: string;
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      auto_format_preference?: components["schemas"]["MeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+    };
+    MeetingLocalizedText: {
+      en: string;
+      zh_cn: string;
+    };
+    MeetingSummaryTemplateSection: {
+      key: string;
+      heading_en: string;
+      heading_zh_cn?: string;
+      guidance?: string;
+    };
+    MeetingSummaryTemplate: {
+      id: string;
+      slug: string;
+      is_builtin: boolean;
+      is_favorite: boolean;
+      name: components["schemas"]["MeetingLocalizedText"];
+      description: components["schemas"]["MeetingLocalizedText"];
+      sections: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions: string;
+      allowed_variables: string[];
+      default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      created_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    MeetingSeriesTemplateDefault: {
+      calendar_series_id: string;
+      template_id: string;
+      length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    MeetingSummaryTemplateListResponse: {
+      items: components["schemas"]["MeetingSummaryTemplate"][];
+      series_defaults: components["schemas"]["MeetingSeriesTemplateDefault"][];
+      allowed_template_variables: string[];
+    };
+    CreateMeetingSummaryTemplateRequest: {
+      slug: string;
+      name_en: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+    };
+    UpdateMeetingSummaryTemplateRequest: {
+      name_en?: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["MeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+    };
+    SetMeetingSummaryTemplateFavoriteRequest: {
+      is_favorite: boolean;
+    };
+    PutMeetingSeriesTemplateDefaultRequest: {
+      template_id: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+    };
+    MeetingMemo: {
+      capture_session_id: components["schemas"]["Id"];
+      /** @description Owner-private Markdown memo for this meeting, isolated from shared exports by default. */
+      memo_markdown: string;
+      /** @description Monotonic optimistic-locking version (0 when no memo has been saved yet). */
+      version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdateMeetingMemoRequest: {
+      memo_markdown: string;
+      /** @description Expected current version for optimistic locking; mismatches return HTTP 409. */
+      expected_version: number;
+      /** @description Optional RFC 3339 timestamp secondary CAS check. */
+      expected_updated_at?: string;
+    };
+    /** @enum {string} */
+    MeetingShareFormat: "markdown" | "json";
+    MeetingShareRequest: {
+      format?: components["schemas"]["MeetingShareFormat"];
+      /**
+       * @description Must be explicitly true to include owner memo_markdown; defaults to false (zero memo leakage).
+       * @default false
+       */
+      include_memo: boolean;
+      /** @description Optional authorized Room ID to publish the formatted summary message into. */
+      target_room_id?: components["schemas"]["Id"];
+      /** @description Optional AI summary Markdown when supplied directly; otherwise TeamHub loads the meeting summary. */
+      summary_markdown?: string;
+      title?: string;
+    };
+    MeetingShareResult: {
+      capture_session_id: components["schemas"]["Id"];
+      title: string;
+      summary_markdown: string;
+      memo_included: boolean;
+      /** @description True whenever a private memo or memo-fusion taint exists and default share omits memo-derived content (even when fallback output uses non-fused Quick Notes or transcript-only highlights). */
+      memo_excluded_from_summary?: boolean;
+      exported_markdown: string;
+      /** @description Structured JSON export payload populated when format is json. */
+      exported_json?: {
+        [key: string]: unknown;
+      };
+      format: components["schemas"]["MeetingShareFormat"];
+      shared_message_id?: components["schemas"]["Id"];
+    };
+    MeetingTranscriptSegment: {
+      id: string;
+      source_segment_ids: string[];
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      speaker_name?: string;
+      speaker_is_self: boolean;
+      wiki_contact_id?: string;
+      contact_document_id?: string;
+      text: string;
+      edited: boolean;
+      split_from_id?: string;
+      merged_from_ids?: string[];
+    };
+    MeetingOriginalTranscriptSegment: {
+      id: string;
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      speaker_id?: string;
+      text: string;
+    };
+    MeetingSpeakerBinding: {
+      speaker_id: string;
+      fallback_label: string;
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: string;
+      is_self: boolean;
+      segment_count: number;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    MeetingTranscriptWorkspace: {
+      capture_session_id: components["schemas"]["Id"];
+      revision_version: number;
+      updated_at?: components["schemas"]["Timestamp"];
+      /** Format: int64 */
+      base_offset_ms: number;
+      has_edits: boolean;
+      segments: components["schemas"]["MeetingTranscriptSegment"][];
+      original_segments: components["schemas"]["MeetingOriginalTranscriptSegment"][];
+      speakers: components["schemas"]["MeetingSpeakerBinding"][];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+      rendered_markdown: string;
+      original_markdown: string;
+    };
+    /** @enum {string} */
+    MeetingTranscriptEditOperation:
+      | "edit_text"
+      | "split_segment"
+      | "merge_segments"
+      | "assign_segment_speaker"
+      | "reset_to_original";
+    MeetingTranscriptEditRequest: {
+      operation: components["schemas"]["MeetingTranscriptEditOperation"];
+      expected_version: number;
+      segment_id?: string;
+      segment_ids?: string[];
+      text?: string;
+      /** Format: int64 */
+      split_offset_ms?: number;
+      first_text?: string;
+      second_text?: string;
+      speaker_id?: string;
+      first_speaker_id?: string;
+      second_speaker_id?: string;
+    };
+    UpsertMeetingSpeakerRequest: {
+      display_name: string;
+      wiki_contact_id?: string;
+      contact_document_id?: components["schemas"]["Id"];
+      is_self?: boolean;
+      /** @description When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile. */
+      save_as_self_profile?: boolean;
+    };
+    UpsertMeetingSpeakerResponse: {
+      speaker: components["schemas"]["MeetingSpeakerBinding"];
+      self_speaker_profile?: components["schemas"]["MeetingSelfSpeakerProfile"];
+    };
+    MeetingSummaryRegenerateOptionsRequest: {
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      calendar_series_id?: string;
+      force?: boolean;
+    };
     MeetingSummaryRegenerateResult: {
       capture_id: string;
       summary_status: components["schemas"]["MeetingSummaryStatus"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      memo_fused?: boolean;
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -28983,7 +29817,8 @@ export interface components {
       | "blocks"
       | "queued_after"
       | "approval_for"
-      | "conflict";
+      | "conflict"
+      | "handoff_wire";
     OpsCanvasEdge: {
       id: string;
       fromNodeId: string;
@@ -29034,6 +29869,104 @@ export interface components {
       triggeredAt?: string;
       /** Format: date-time */
       cancelledAt?: string;
+    };
+    /**
+     * @description Allowed source entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffSourceKind: "room" | "agent" | "task";
+    OpsCanvasHandoffSource: {
+      kind: components["schemas"]["OpsCanvasHandoffSourceKind"];
+      id: string;
+    };
+    /**
+     * @description Allowed downstream target entity kinds for a directed live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTargetKind: "room" | "agent";
+    OpsCanvasHandoffTarget: {
+      kind: components["schemas"]["OpsCanvasHandoffTargetKind"];
+      id: string;
+    };
+    /**
+     * @description Lifecycle event that triggers evaluation of a live handoff wire.
+     * @enum {string}
+     */
+    OpsCanvasHandoffTrigger: "on_complete" | "on_approval";
+    /**
+     * @description Execution lifecycle status of one handoff wire dispatch attempt.
+     * @enum {string}
+     */
+    OpsCanvasHandoffRunStatus:
+      | "queued"
+      | "awaiting_approval"
+      | "dispatched"
+      | "cancelled"
+      | "blocked_max_hops"
+      | "blocked_cycle"
+      | "failed";
+    OpsCanvasHandoffRunReceipt: {
+      operationId: string;
+      status: components["schemas"]["OpsCanvasHandoffRunStatus"];
+      hopCount: number;
+      chainId?: string;
+      reasonCode?: string;
+      message?: string;
+      /** Format: date-time */
+      updatedAt: string;
+      approvalRequestId?: string;
+    };
+    OpsCanvasNullableHandoffRunReceipt:
+      | components["schemas"]["OpsCanvasHandoffRunReceipt"]
+      | null;
+    OpsCanvasHandoffWire: {
+      wireId: string;
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      requireOwnerApproval: boolean;
+      enabled: boolean;
+      maxHops: number;
+      lastRunReceipt: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+      pendingRuns: components["schemas"]["OpsCanvasHandoffRunReceipt"][];
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    /**
+     * @description Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+     * @enum {string}
+     */
+    OpsCanvasZoneWikiRefKind: "document" | "wiki_page";
+    OpsCanvasZoneWikiRef: {
+      refId: string;
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+      title: string;
+      readOnly: boolean;
+    };
+    OpsCanvasProjectZone: {
+      zoneId: string;
+      operationId?: string;
+      title: string;
+      color?: string;
+      sharedWikiRefs: components["schemas"]["OpsCanvasZoneWikiRef"][];
+      memberRoomIds: string[];
+      memberAgentIds: string[];
+      paused: boolean;
+      /** Format: date-time */
+      pausedAt?: string;
+      /** Format: date-time */
+      archivedAt?: string;
+      mountedSlotCount: number;
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
     };
     /**
      * @description Persisted canvas view mode preference.
@@ -29091,6 +30024,8 @@ export interface components {
       edges: components["schemas"]["OpsCanvasEdge"][];
       conflicts: components["schemas"]["OpsCanvasConflict"][];
       queueRules: components["schemas"]["OpsCanvasQueueRule"][];
+      handoffWires?: components["schemas"]["OpsCanvasHandoffWire"][];
+      zones?: components["schemas"]["OpsCanvasProjectZone"][];
       layout: components["schemas"]["OpsCanvasLayout"];
     };
     CreateOpsCanvasQueueAfterRequest: {
@@ -29151,6 +30086,220 @@ export interface components {
     ObsidianJsonCanvasDocument: {
       nodes: components["schemas"]["ObsidianJsonCanvasNode"][];
       edges: components["schemas"]["ObsidianJsonCanvasEdge"][];
+    };
+    OpsCanvasHandoffWireListResponse: {
+      wires: components["schemas"]["OpsCanvasHandoffWire"][];
+    };
+    CreateOpsCanvasHandoffWireRequest: {
+      operationId?: string;
+      source: components["schemas"]["OpsCanvasHandoffSource"];
+      target: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate: string;
+      /** @default true */
+      requireOwnerApproval: boolean;
+      /** @default true */
+      enabled: boolean;
+      /** @default 5 */
+      maxHops: number;
+    };
+    OpsCanvasHandoffWireMutationResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      idempotentReplay: boolean;
+    };
+    DeleteOpsCanvasHandoffWireResponse: {
+      wireId: string;
+      deleted: boolean;
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+      lastRunReceipt?: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+    };
+    UpdateOpsCanvasHandoffWireRequest: {
+      source?: components["schemas"]["OpsCanvasHandoffSource"];
+      target?: components["schemas"]["OpsCanvasHandoffTarget"];
+      trigger?: components["schemas"]["OpsCanvasHandoffTrigger"];
+      handoffPromptTemplate?: string;
+      requireOwnerApproval?: boolean;
+      enabled?: boolean;
+      maxHops?: number;
+    };
+    OpsCanvasHandoffWireUpdateResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      cancelledPendingCount: number;
+      untouchedRunningDownstreamCount: number;
+    };
+    OpsCanvasHandoffWireDecisionRequest: {
+      operationId: string;
+      reason?: string;
+    };
+    OpsCanvasHandoffWireDecisionResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
+      idempotentReplay: boolean;
+    };
+    OpsCanvasProjectZoneListResponse: {
+      zones: components["schemas"]["OpsCanvasProjectZone"][];
+    };
+    OpsCanvasZoneWikiRefInput: {
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+    };
+    CreateOpsCanvasProjectZoneRequest: {
+      operationId?: string;
+      title: string;
+      color?: string;
+      sharedWikiRefs?: components["schemas"]["OpsCanvasZoneWikiRefInput"][];
+      memberRoomIds?: string[];
+      memberAgentIds?: string[];
+    };
+    OpsCanvasProjectZoneMutationResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      idempotentReplay: boolean;
+    };
+    DeleteOpsCanvasProjectZoneResponse: {
+      zoneId: string;
+      deleted: boolean;
+      revokedMemberCount: number;
+      revokedSlotCount: number;
+    };
+    UpdateOpsCanvasProjectZoneRequest: {
+      title?: string;
+      color?: string;
+      sharedWikiRefs?: components["schemas"]["OpsCanvasZoneWikiRefInput"][];
+      memberRoomIds?: string[];
+      memberAgentIds?: string[];
+    };
+    OpsCanvasProjectZoneResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+    };
+    /**
+     * @description Entity kind eligible for dynamic membership in a Project Context Zone.
+     * @enum {string}
+     */
+    OpsCanvasZoneMemberKind: "room" | "agent";
+    OpsCanvasZoneMemberMutationRequest: {
+      kind: components["schemas"]["OpsCanvasZoneMemberKind"];
+      id: string;
+    };
+    OpsCanvasZoneMemberMutationResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      changed: boolean;
+      mountedRefCount: number;
+      revokedRefCount: number;
+    };
+    OpsCanvasProjectZonePauseResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      pausedHandoffWireCount: number;
+      cancelledPendingHandoffCount: number;
+      pausedRoutineCount: number;
+      untouchedRunningCount: number;
+    };
+    OpsCanvasProjectZoneResumeResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      resumedHandoffWireCount: number;
+      resumedRoutineCount: number;
+    };
+    OpsCanvasProjectZoneArchiveResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      archived: boolean;
+      revokedMemberCount: number;
+      revokedSlotCount: number;
+      preservedRoomCount: number;
+      preservedAgentCount: number;
+    };
+    OpsCanvasMountedContextSlot: {
+      slotId: string;
+      zoneId: string;
+      zoneTitle: string;
+      refId: string;
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+      title: string;
+      provenanceLabel: string;
+      excerpt?: string;
+      readOnly: boolean;
+    };
+    OpsCanvasMountedContextResponse: {
+      targetKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+      targetId: string;
+      activeZoneIds: string[];
+      mountedSlots: components["schemas"]["OpsCanvasMountedContextSlot"][];
+      renderedContextBlock: string;
+      renderedByteCount: number;
+    };
+    /**
+     * @description Fixed priority section order for mobile outline rendering.
+     * @enum {string}
+     */
+    OpsCanvasMobileOutlineSectionKey:
+      | "needs_you_approvals"
+      | "zones"
+      | "active_items";
+    OpsCanvasMobileOutlineCounts: {
+      needsYouCount: number;
+      zoneCount: number;
+      pausedZoneCount: number;
+      activeItemCount: number;
+      truncated: boolean;
+    };
+    /**
+     * @description Category of red-light Needs-You item prioritized at the top of the mobile outline.
+     * @enum {string}
+     */
+    OpsCanvasMobileOutlineApprovalKind:
+      | "approval"
+      | "handoff_approval"
+      | "terminal_alert";
+    OpsCanvasMobileOutlineApprovalItem: {
+      nodeId: string;
+      kind: components["schemas"]["OpsCanvasMobileOutlineApprovalKind"];
+      title: string;
+      summary: string;
+      approvalId?: string;
+      wireId?: string;
+      operationId?: string;
+      roomId?: string;
+      taskId?: string;
+      agentId?: string;
+      zoneId?: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasMobileOutlineItem: {
+      nodeId: string;
+      kind: components["schemas"]["OpsCanvasNodeKind"];
+      title: string;
+      status: components["schemas"]["OpsCanvasNodeStatus"];
+      summary: string;
+      roomId?: string;
+      taskId?: string;
+      agentId?: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasMobileOutlineZoneGroup: {
+      zoneId: string;
+      title: string;
+      color?: string;
+      paused: boolean;
+      sharedWikiRefCount: number;
+      memberRoomCount: number;
+      memberAgentCount: number;
+      redLightCount: number;
+      activeMemberCount: number;
+      items: components["schemas"]["OpsCanvasMobileOutlineItem"][];
+    };
+    OpsCanvasMobileOutlineResponse: {
+      /** Format: date-time */
+      generatedAt: string;
+      revision: string;
+      sectionOrder: components["schemas"]["OpsCanvasMobileOutlineSectionKey"][];
+      counts: components["schemas"]["OpsCanvasMobileOutlineCounts"];
+      needsYouApprovals: components["schemas"]["OpsCanvasMobileOutlineApprovalItem"][];
+      zones: components["schemas"]["OpsCanvasMobileOutlineZoneGroup"][];
+      activeItems: components["schemas"]["OpsCanvasMobileOutlineItem"][];
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -42709,6 +43858,51 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  rollbackPersonalWikiDocumentVersion: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        documentId: components["schemas"]["Id"];
+        documentVersionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackRequest"];
+      };
+    };
+    responses: {
+      /** @description Target Version is already current or has identical content; no new Version was appended. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
+        };
+      };
+      /** @description Lossless rollback appended a new current Document Version and advanced the Personal Wiki revision. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiDocumentVersionRollbackResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   batchTrashDocuments: {
     parameters: {
       query?: never;
@@ -45581,6 +46775,253 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  getMeetingWorkspacePreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current meeting workspace preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingWorkspacePreferences"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateMeetingWorkspacePreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingWorkspacePreferencesRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated meeting workspace preferences. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingWorkspacePreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listMeetingSummaryTemplates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Meeting summary templates and recurring series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplateListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateMeetingSummaryTemplateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created custom summary template. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  deleteMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Custom summary template deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateMeetingSummaryTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingSummaryTemplateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated custom summary template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setMeetingSummaryTemplateFavorite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetMeetingSummaryTemplateFavoriteRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated template with new favorite state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putMeetingSeriesTemplateDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PutMeetingSeriesTemplateDefaultRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved recurring series template default. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesTemplateDefault"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteMeetingSeriesTemplateDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Recurring series default deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   hideMeeting: {
     parameters: {
       query?: never;
@@ -45604,6 +47045,207 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  getMeetingMemo: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-private meeting memo. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingMemo"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putMeetingMemo: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateMeetingMemoRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved private meeting memo with incremented version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingMemo"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  shareMeetingSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["MeetingShareRequest"];
+      };
+    };
+    responses: {
+      /** @description Formatted meeting share payload and optional published Room message ID. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingShareResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getMeetingTranscript: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Meeting transcript workspace state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingTranscriptWorkspace"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  applyMeetingTranscriptEdit: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["MeetingTranscriptEditRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated meeting transcript workspace state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingTranscriptWorkspace"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  upsertMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpsertMeetingSpeakerRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved speaker binding and optional updated self speaker profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["UpsertMeetingSpeakerResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteMeetingSpeaker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        captureSessionId: components["schemas"]["Id"];
+        speakerId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Speaker binding deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   regenerateMeetingSummary: {
     parameters: {
       query?: never;
@@ -45614,7 +47256,11 @@ export interface operations {
       };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["MeetingSummaryRegenerateOptionsRequest"];
+      };
+    };
     responses: {
       /** @description Updated summary lifecycle state for this meeting. */
       200: {
@@ -51131,6 +52777,527 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["ObsidianJsonCanvasDocument"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listOpsCanvasHandoffWires: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped list of live handoff wires. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created handoff wire. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      /** @description Newly created live handoff wire. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted handoff wire confirmation and Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DeleteOpsCanvasHandoffWireResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateOpsCanvasHandoffWireRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated handoff wire and honest Cut-to-Cancel counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  approveOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Approved and dispatched handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rejectOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Rejected and cancelled handoff run receipt (or idempotent replay). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listOpsCanvasZones: {
+    parameters: {
+      query?: {
+        includeArchived?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped list of Project Context Zones. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasProjectZoneRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created Project Context Zone. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneMutationResponse"];
+        };
+      };
+      /** @description Newly created Project Context Zone. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted Project Context Zone confirmation and revocation counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DeleteOpsCanvasProjectZoneResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateOpsCanvasProjectZoneRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Project Context Zone. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  addOpsCanvasZoneMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasZoneMemberMutationRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Project Context Zone with mounted reference count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasZoneMemberMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  removeOpsCanvasZoneMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+        memberKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated Project Context Zone with revoked reference count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasZoneMemberMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  pauseOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paused Project Context Zone state and honest pause counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZonePauseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resumeOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Resumed Project Context Zone state and eligible counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneResumeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  archiveOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Archived Project Context Zone confirmation and preservation counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneArchiveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getOpsCanvasMountedContext: {
+    parameters: {
+      query: {
+        kind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        id: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live assembled read-only mounted context slots for the target entity. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasMountedContextResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getOpsCanvasMobileOutline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Lightweight mobile-friendly grouped Ops Canvas outline payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasMobileOutlineResponse"];
         };
       };
       401: components["responses"]["Unauthenticated"];

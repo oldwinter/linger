@@ -1,0 +1,300 @@
+package opscanvas
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+)
+
+type persistedHandoffRun struct {
+	OperationID       string           `json:"operationId"`
+	SourceEventID     string           `json:"sourceEventId,omitempty"`
+	Status            HandoffRunStatus `json:"status"`
+	ChainID           string           `json:"chainId"`
+	HopCount          int              `json:"hopCount"`
+	VisitedNodeIDs    []string         `json:"visitedNodeIds,omitempty"`
+	ApprovalRequestID string           `json:"approvalRequestId,omitempty"`
+	ReasonCode        string           `json:"reasonCode,omitempty"`
+	Message           string           `json:"message,omitempty"`
+	RiskFlags         []string         `json:"riskFlags,omitempty"`
+	PromptRendered    string           `json:"promptRendered,omitempty"`
+	CreatedAt         time.Time        `json:"createdAt"`
+	UpdatedAt         time.Time        `json:"updatedAt"`
+	DispatchedAt      *time.Time       `json:"dispatchedAt,omitempty"`
+	CancelledAt       *time.Time       `json:"cancelledAt,omitempty"`
+	ClaimToken        string           `json:"claimToken,omitempty"`
+	ClaimOwner        string           `json:"claimOwner,omitempty"`
+	ClaimExpiresAt    *time.Time       `json:"claimExpiresAt,omitempty"`
+}
+
+type persistedHandoffWire struct {
+	WireID                string                `json:"wireId"`
+	AccountID             string                `json:"accountId"`
+	HumanActorID          string                `json:"humanActorId"`
+	OperationID           string                `json:"operationId,omitempty"`
+	Source                HandoffEndpoint       `json:"source"`
+	Target                HandoffEndpoint       `json:"target"`
+	Trigger               HandoffTrigger        `json:"trigger"`
+	HandoffPromptTemplate string                `json:"handoffPromptTemplate"`
+	RequireOwnerApproval  bool                  `json:"requireOwnerApproval"`
+	Enabled               bool                  `json:"enabled"`
+	MaxHops               int                   `json:"maxHops"`
+	LastRunReceipt        *HandoffRunReceipt    `json:"lastRunReceipt,omitempty"`
+	Runs                  []persistedHandoffRun `json:"runs,omitempty"`
+	CreatedAt             time.Time             `json:"createdAt"`
+	UpdatedAt             time.Time             `json:"updatedAt"`
+}
+
+type persistedActiveLineage struct {
+	AccountID      string    `json:"accountId"`
+	NodeKey        string    `json:"nodeKey"`
+	ChainID        string    `json:"chainId"`
+	HopCount       int       `json:"hopCount"`
+	VisitedNodeIDs []string  `json:"visitedNodeIds"`
+	SourceWireID   string    `json:"sourceWireId,omitempty"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+// persistedDispatchedMessage binds the exact persisted TeamHub message ID
+// emitted by WakeDispatcher.DispatchHandoff to its authoritative handoff
+// lineage, eliminating any prose-based lineage parsing from message bodies.
+type persistedDispatchedMessage struct {
+	AccountID      string    `json:"accountId"`
+	MessageID      string    `json:"messageId"`
+	WireID         string    `json:"wireId"`
+	ChainID        string    `json:"chainId"`
+	HopCount       int       `json:"hopCount"`
+	VisitedNodeIDs []string  `json:"visitedNodeIds"`
+	TargetRoomID   string    `json:"targetRoomId,omitempty"`
+	TargetAgentID  string    `json:"targetAgentId,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+type persistedDeletedWire struct {
+	WireID         string             `json:"wireId"`
+	AccountID      string             `json:"accountId"`
+	DeletedAt      time.Time          `json:"deletedAt"`
+	LastRunReceipt *HandoffRunReceipt `json:"lastRunReceipt,omitempty"`
+}
+
+type persistedHandoffWiresState struct {
+	SchemaVersion      int                          `json:"schemaVersion"`
+	TenantID           string                       `json:"tenantId"`
+	Wires              []persistedHandoffWire       `json:"wires"`
+	ActiveLineage      []persistedActiveLineage     `json:"activeLineage,omitempty"`
+	DispatchedMessages []persistedDispatchedMessage `json:"dispatchedMessages,omitempty"`
+	DeletedTombstones  []persistedDeletedWire       `json:"deletedTombstones,omitempty"`
+}
+
+func (s *sidecarStore) handoffWiresPath(tenantID string) string {
+	sum := sha256.Sum256([]byte("handoff-wires\x00" + tenantID))
+	return filepath.Join(s.root, "handoff-wires", hex.EncodeToString(sum[:])+".json")
+}
+
+// withWireLock serializes both concurrent goroutines in this process and
+// concurrent TeamHub processes accessing tenantID's handoff-wire sidecar file.
+func (s *sidecarStore) withWireLock(tenantID string, fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	mu := s.pathMutex("handoff-wires:" + tenantID)
+	mu.Lock()
+	defer mu.Unlock()
+	if s.root == "" {
+		return fn()
+	}
+	return withExclusiveFileLock(s.handoffWiresPath(tenantID), fn)
+}
+
+func (s *sidecarStore) readHandoffStateUnlocked(tenantID string) (persistedHandoffWiresState, error) {
+	empty := persistedHandoffWiresState{
+		SchemaVersion: 1,
+		TenantID:      tenantID,
+		Wires:         []persistedHandoffWire{},
+	}
+	if s == nil || s.root == "" {
+		return empty, nil
+	}
+	raw, err := os.ReadFile(s.handoffWiresPath(tenantID))
+	if errors.Is(err, os.ErrNotExist) {
+		return empty, nil
+	}
+	if err != nil {
+		return persistedHandoffWiresState{}, fmt.Errorf("read ops canvas handoff wires: %w", err)
+	}
+	var env persistedHandoffWiresState
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return persistedHandoffWiresState{}, fmt.Errorf("decode ops canvas handoff wires: %w", err)
+	}
+	if env.TenantID != tenantID {
+		return empty, nil
+	}
+	if env.Wires == nil {
+		env.Wires = []persistedHandoffWire{}
+	}
+	return env, nil
+}
+
+func (s *sidecarStore) writeHandoffStateUnlocked(tenantID string, state persistedHandoffWiresState) error {
+	if s == nil || s.root == "" {
+		return nil
+	}
+	state.SchemaVersion = 1
+	state.TenantID = tenantID
+	if state.Wires == nil {
+		state.Wires = []persistedHandoffWire{}
+	}
+	sort.Slice(state.Wires, func(i, j int) bool {
+		if !state.Wires[i].CreatedAt.Equal(state.Wires[j].CreatedAt) {
+			return state.Wires[i].CreatedAt.Before(state.Wires[j].CreatedAt)
+		}
+		return state.Wires[i].WireID < state.Wires[j].WireID
+	})
+	if len(state.DispatchedMessages) > MaxDispatchedHandoffMessages {
+		sort.Slice(state.DispatchedMessages, func(i, j int) bool {
+			if !state.DispatchedMessages[i].CreatedAt.Equal(state.DispatchedMessages[j].CreatedAt) {
+				return state.DispatchedMessages[i].CreatedAt.After(state.DispatchedMessages[j].CreatedAt)
+			}
+			return state.DispatchedMessages[i].MessageID > state.DispatchedMessages[j].MessageID
+		})
+		state.DispatchedMessages = state.DispatchedMessages[:MaxDispatchedHandoffMessages]
+	}
+	if len(state.DeletedTombstones) > MaxDeletedWireTombstones {
+		sort.Slice(state.DeletedTombstones, func(i, j int) bool {
+			if !state.DeletedTombstones[i].DeletedAt.Equal(state.DeletedTombstones[j].DeletedAt) {
+				return state.DeletedTombstones[i].DeletedAt.After(state.DeletedTombstones[j].DeletedAt)
+			}
+			return state.DeletedTombstones[i].WireID > state.DeletedTombstones[j].WireID
+		})
+		state.DeletedTombstones = state.DeletedTombstones[:MaxDeletedWireTombstones]
+	}
+	encoded, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode ops canvas handoff wires: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return writeFileAtomic0600(s.handoffWiresPath(tenantID), encoded)
+}
+
+func (r persistedHandoffRun) toReceipt() HandoffRunReceipt {
+	return HandoffRunReceipt{
+		OperationID:       r.OperationID,
+		Status:            r.Status,
+		HopCount:          r.HopCount,
+		ChainID:           r.ChainID,
+		ReasonCode:        SanitizeSingleLine(r.ReasonCode, 80),
+		Message:           SanitizeSingleLine(r.Message, MaxSummaryRunes),
+		UpdatedAt:         r.UpdatedAt.UTC(),
+		ApprovalRequestID: r.ApprovalRequestID,
+	}
+}
+
+func cloneHandoffRunReceipt(in *HandoffRunReceipt) *HandoffRunReceipt {
+	if in == nil {
+		return nil
+	}
+	copied := *in
+	copied.ReasonCode = SanitizeSingleLine(copied.ReasonCode, 80)
+	copied.Message = SanitizeSingleLine(copied.Message, MaxSummaryRunes)
+	copied.UpdatedAt = copied.UpdatedAt.UTC()
+	return &copied
+}
+
+func (w persistedHandoffWire) toDomain(tenantID string) HandoffWire {
+	pending := make([]HandoffRunReceipt, 0)
+	for _, run := range w.Runs {
+		if run.Status == HandoffRunStatusQueued || run.Status == HandoffRunStatusAwaitingApproval {
+			pending = append(pending, run.toReceipt())
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].UpdatedAt.Equal(pending[j].UpdatedAt) {
+			return pending[i].UpdatedAt.Before(pending[j].UpdatedAt)
+		}
+		return pending[i].OperationID < pending[j].OperationID
+	})
+	return HandoffWire{
+		WireID:                w.WireID,
+		TenantID:              tenantID,
+		AccountID:             w.AccountID,
+		HumanActorID:          w.HumanActorID,
+		OperationID:           w.OperationID,
+		Source:                w.Source.Normalize(),
+		Target:                w.Target.Normalize(),
+		Trigger:               w.Trigger,
+		HandoffPromptTemplate: SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes),
+		RequireOwnerApproval:  w.RequireOwnerApproval,
+		Enabled:               w.Enabled,
+		MaxHops:               clampHandoffHops(w.MaxHops),
+		LastRunReceipt:        cloneHandoffRunReceipt(w.LastRunReceipt),
+		PendingRuns:           pending,
+		CreatedAt:             w.CreatedAt.UTC(),
+		UpdatedAt:             w.UpdatedAt.UTC(),
+	}
+}
+
+func cloneHandoffWire(in HandoffWire) HandoffWire {
+	out := in
+	out.Source = in.Source.Normalize()
+	out.Target = in.Target.Normalize()
+	out.LastRunReceipt = cloneHandoffRunReceipt(in.LastRunReceipt)
+	out.PendingRuns = make([]HandoffRunReceipt, len(in.PendingRuns))
+	for i := range in.PendingRuns {
+		r := in.PendingRuns[i]
+		r.UpdatedAt = r.UpdatedAt.UTC()
+		out.PendingRuns[i] = r
+	}
+	out.CreatedAt = in.CreatedAt.UTC()
+	out.UpdatedAt = in.UpdatedAt.UTC()
+	return out
+}
+
+func clampHandoffHops(v int) int {
+	if v < MinHandoffHops {
+		return DefaultHandoffHops
+	}
+	if v > MaxHandoffHops {
+		return MaxHandoffHops
+	}
+	return v
+}
+
+func trimPersistedHandoffRuns(runs []persistedHandoffRun, maxTerminal int) []persistedHandoffRun {
+	if maxTerminal < 0 {
+		maxTerminal = 0
+	}
+	active := make([]persistedHandoffRun, 0, len(runs))
+	terminal := make([]persistedHandoffRun, 0)
+	for _, r := range runs {
+		if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
+			active = append(active, r)
+		} else {
+			terminal = append(terminal, r)
+		}
+	}
+	if len(terminal) > maxTerminal {
+		sort.Slice(terminal, func(i, j int) bool {
+			if !terminal[i].UpdatedAt.Equal(terminal[j].UpdatedAt) {
+				return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
+			}
+			return terminal[i].OperationID > terminal[j].OperationID
+		})
+		terminal = terminal[:maxTerminal]
+	}
+	out := make([]persistedHandoffRun, 0, len(active)+len(terminal))
+	out = append(out, active...)
+	out = append(out, terminal...)
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].OperationID < out[j].OperationID
+	})
+	return out
+}

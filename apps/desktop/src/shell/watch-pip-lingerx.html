@@ -809,17 +809,39 @@
           }
         }
 
+        function invokeBridge(fn, ...args) {
+          if (typeof fn !== "function") return;
+          try {
+            const result = fn(...args);
+            if (result && typeof result.then === "function") {
+              void result.catch(() => undefined);
+            }
+          } catch {
+            // Ignore bridge dispatch errors to keep floating controls responsive.
+          }
+        }
+
+        function validItemsFrom(snap) {
+          if (!snap || typeof snap !== "object" || !Array.isArray(snap.items)) {
+            return [];
+          }
+          return snap.items.filter(
+            (entry) => entry !== null && typeof entry === "object",
+          );
+        }
+
         function activeItemFrom(snap) {
-          if (!snap || !Array.isArray(snap.items) || snap.items.length === 0) {
+          const items = validItemsFrom(snap);
+          if (items.length === 0) {
             return null;
           }
           if (snap.selectedSessionId) {
-            const matched = snap.items.find(
+            const matched = items.find(
               (entry) => entry.sessionId === snap.selectedSessionId,
             );
             if (matched) return matched;
           }
-          return snap.items[0];
+          return items[0];
         }
 
         function clearFrameElement() {
@@ -827,9 +849,32 @@
           frameImg.hidden = true;
         }
 
+        function renderEmptyState() {
+          clearFrameElement();
+          controlFogEl.hidden = false;
+          flightCardEl.hidden = true;
+          emptyEl.hidden = false;
+          cursorEl.hidden = true;
+          veilEl.hidden = true;
+          statusPill.hidden = true;
+          stackBar.hidden = true;
+          feedNoticeEl.hidden = true;
+          watchdogBannerEl.hidden = true;
+          stage.classList.add("is-empty");
+          root.classList.remove(
+            "is-completing",
+            "has-multi-stack",
+            "is-controls-pinned",
+          );
+        }
+
         function render(snap) {
+          if (!snap || typeof snap !== "object") {
+            currentSnapshot = null;
+            renderEmptyState();
+            return;
+          }
           currentSnapshot = snap;
-          if (!snap) return;
 
           document.documentElement.dataset.theme =
             snap.theme === "light" ? "light" : "dark";
@@ -855,27 +900,15 @@
 
           controlFogEl.hidden = false;
           flightCardEl.hidden = true;
+          const items = validItemsFrom(snap);
           const item = activeItemFrom(snap);
           if (!item) {
-            clearFrameElement();
-            emptyEl.hidden = false;
-            cursorEl.hidden = true;
-            veilEl.hidden = true;
-            statusPill.hidden = true;
-            stackBar.hidden = true;
-            feedNoticeEl.hidden = true;
-            watchdogBannerEl.hidden = true;
-            stage.classList.add("is-empty");
-            root.classList.remove(
-              "is-completing",
-              "has-multi-stack",
-              "is-controls-pinned",
-            );
+            renderEmptyState();
             return;
           }
 
           root.classList.toggle("is-completing", Boolean(item.completing));
-          const multi = snap.items.length > 1;
+          const multi = items.length > 1;
           root.classList.toggle("has-multi-stack", multi);
 
           const isVeiled =
@@ -1002,7 +1035,7 @@
           stackBar.hidden = !multi;
           stackBar.textContent = "";
           if (multi) {
-            for (const entry of snap.items) {
+            for (const entry of items) {
               const chip = document.createElement("button");
               chip.type = "button";
               chip.className =
@@ -1013,7 +1046,7 @@
                 "aria-selected",
                 entry.sessionId === item.sessionId ? "true" : "false",
               );
-              chip.dataset.sessionId = entry.sessionId;
+              chip.dataset.sessionId = entry.sessionId || "";
               const dot = document.createElement("span");
               dot.className =
                 "pip-dot" +
@@ -1040,7 +1073,7 @@
               chip.appendChild(dot);
               chip.appendChild(label);
               chip.addEventListener("click", () => {
-                api?.select(entry.sessionId);
+                invokeBridge(api?.select, entry.sessionId);
               });
               stackBar.appendChild(chip);
             }
@@ -1054,34 +1087,34 @@
 
         btnTakeover.addEventListener("click", () => {
           const id = currentSessionId();
-          if (id) api?.takeover(id);
+          if (id) invokeBridge(api?.takeover, id);
         });
         veilTakeoverBtn.addEventListener("click", () => {
           const id = currentSessionId();
-          if (id) api?.takeover(id);
+          if (id) invokeBridge(api?.takeover, id);
         });
         btnFocus.addEventListener("click", () => {
           const id = currentSessionId();
-          if (id) api?.focusRoom(id);
+          if (id) invokeBridge(api?.focusRoom, id);
         });
         btnStop.addEventListener("click", () => {
           const id = currentSessionId();
-          if (id) api?.stop(id);
+          if (id) invokeBridge(api?.stop, id);
         });
         veilStopBtn.addEventListener("click", () => {
           const id = currentSessionId();
-          if (id) api?.stop(id);
+          if (id) invokeBridge(api?.stop, id);
         });
         btnClose.addEventListener("click", () => {
-          api?.dismiss(currentSessionId());
+          invokeBridge(api?.dismiss, currentSessionId());
         });
         flightCloseBtn.addEventListener("click", () => {
-          api?.dismiss();
+          invokeBridge(api?.dismiss);
         });
 
         window.addEventListener("contextmenu", (event) => {
           event.preventDefault();
-          api?.openMenu();
+          invokeBridge(api?.openMenu);
         });
 
         function applyStaticTranslations() {
@@ -1098,9 +1131,9 @@
         }
 
         if (api) {
-          api.onStateChanged((snap) => render(snap));
-          api.onLanguageChanged((payload) => {
-            if (payload && payload.messages) {
+          api.onStateChanged?.((snap) => render(snap));
+          api.onLanguageChanged?.((payload) => {
+            if (payload && typeof payload === "object" && payload.messages) {
               MESSAGES.language = payload.language || MESSAGES.language;
               MESSAGES.messages = payload.messages;
               document.documentElement.lang = MESSAGES.language;
@@ -1108,7 +1141,15 @@
             applyStaticTranslations();
             if (currentSnapshot) render(currentSnapshot);
           });
-          void api.getSnapshot().then((snap) => render(snap));
+          if (typeof api.getSnapshot === "function") {
+            void Promise.resolve(api.getSnapshot())
+              .then((snap) => render(snap))
+              .catch(() => render(null));
+          } else {
+            render(null);
+          }
+        } else {
+          render(null);
         }
       })();
     </script>

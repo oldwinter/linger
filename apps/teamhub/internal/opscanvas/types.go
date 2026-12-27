@@ -66,6 +66,8 @@ const (
 	EdgeKindApprovalFor EdgeKind = "approval_for"
 	// EdgeKindConflict connects two actively competing nodes detected by Conflict Radar.
 	EdgeKindConflict EdgeKind = "conflict"
+	// EdgeKindHandoffWire connects a directed Live Handoff Wire source to its target.
+	EdgeKindHandoffWire EdgeKind = "handoff_wire"
 )
 
 // ConflictReasonKind classifies a real observable concurrent resource overlap.
@@ -296,13 +298,15 @@ type Layout struct {
 
 // Snapshot is the complete unified topology payload returned to canvas clients.
 type Snapshot struct {
-	GeneratedAt time.Time   `json:"generatedAt"`
-	Revision    string      `json:"revision"`
-	Nodes       []Node      `json:"nodes"`
-	Edges       []Edge      `json:"edges"`
-	Conflicts   []Conflict  `json:"conflicts"`
-	QueueRules  []QueueRule `json:"queueRules"`
-	Layout      Layout      `json:"layout"`
+	GeneratedAt  time.Time     `json:"generatedAt"`
+	Revision     string        `json:"revision"`
+	Nodes        []Node        `json:"nodes"`
+	Edges        []Edge        `json:"edges"`
+	Conflicts    []Conflict    `json:"conflicts"`
+	QueueRules   []QueueRule   `json:"queueRules"`
+	HandoffWires []HandoffWire `json:"handoffWires"`
+	Zones        []ProjectZone `json:"zones"`
+	Layout       Layout        `json:"layout"`
 }
 
 // CreateQueueAfterInput is the validated domain request to create a queue-after rule.
@@ -440,6 +444,7 @@ type AutomationRecord struct {
 	ID               string
 	Name             string
 	RoomID           string
+	OwnerAccountID   string
 	Enabled          bool
 	CadenceKind      string
 	WaitEventSource  string

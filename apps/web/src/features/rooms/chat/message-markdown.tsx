@@ -31,12 +31,14 @@ import ReactMarkdown, {
 
 import "./message-markdown.css";
 
+import { usePowerSavingMode } from "@/app/power-saving";
 import { Icon } from "@/components/ui/icon";
 import type { RoomBlockQuote } from "../room-drafts";
 import { sourceBlock } from "./quote-reply";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
@@ -252,9 +254,14 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   | "readOnlyReferences"
 >) {
   const t = useT();
-  const mentionContent = prepareMentionContent(
+  const powerSaving = usePowerSavingMode();
+  const throttledBody = useThrottledStreamingValue(
     body,
-    segments,
+    Boolean(streaming) && powerSaving,
+  );
+  const mentionContent = prepareMentionContent(
+    throttledBody,
+    throttledBody === body ? segments : undefined,
     mentions,
     mentionTokens,
   );
@@ -514,18 +521,58 @@ function MarkdownTable({
   position?: QuotePosition;
 }) {
   const tableRef = useRef<HTMLTableElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const { quote } = useContext(MarkdownLinksContext);
   const hasQuoteAction = Boolean(
     quote && position && quote.resolve(position)?.block.kind === "table",
   );
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const updateCanScrollRight = () => {
+      const el = viewportRef.current;
+      if (!el) return;
+      const next = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+      setCanScrollRight((prev) => (prev === next ? prev : next));
+    };
+    updateCanScrollRight();
+    viewport.addEventListener("scroll", updateCanScrollRight, {
+      passive: true,
+    });
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(updateCanScrollRight);
+      observer.observe(viewport);
+      if (tableRef.current) {
+        observer.observe(tableRef.current);
+      }
+    }
+    return () => {
+      viewport.removeEventListener("scroll", updateCanScrollRight);
+      observer?.disconnect();
+    };
+  }, []);
+
   return (
     <div className="tiptap-table-scroll-wrapper group/table relative">
       <BlockQuoteButton kind="table" position={position} />
       <TableCopyToolbar hasQuoteAction={hasQuoteAction} tableRef={tableRef} />
-      <div
-        className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
-      >
-        <table ref={tableRef}>{children}</table>
+      <div className={hasQuoteAction ? "relative col-span-full" : "relative"}>
+        <div
+          ref={viewportRef}
+          className={`tiptap-table-scroll-viewport${hasQuoteAction ? " col-span-full" : ""}`}
+        >
+          <table ref={tableRef}>{children}</table>
+        </div>
+        {canScrollRight ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 z-[1] w-7 bg-linear-to-l from-card via-card/75 to-transparent sm:hidden"
+            data-testid="markdown-table-scroll-fade"
+          />
+        ) : null}
       </div>
     </div>
   );

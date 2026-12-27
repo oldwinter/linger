@@ -762,4 +762,54 @@ describe("offline.html", () => {
       "app://offline/connect?server=https%3A%2F%2Fteam.example.com",
     ]);
   });
+
+  it("ignores IME keyCode 229 and composition Escape while editing server URL", () => {
+    openOfflinePage(
+      "?managed=1&server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "zh-CN",
+    );
+
+    const editBtn = document.getElementById("edit") as HTMLButtonElement;
+    editBtn.click();
+    expect(document.body.classList.contains("editing")).toBe(true);
+
+    const imeEsc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      isComposing: false,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(imeEsc, "keyCode", { value: 229 });
+    window.dispatchEvent(imeEsc);
+    expect(document.body.classList.contains("editing")).toBe(true);
+
+    window.dispatchEvent(new Event("compositionstart"));
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(document.body.classList.contains("editing")).toBe(true);
+
+    window.dispatchEvent(new Event("compositionend"));
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(document.body.classList.contains("editing")).toBe(false);
+
+    // Null update payload does not throw.
+    expect(() =>
+      (
+        window as unknown as {
+          __lingerSetUpdateProgress: (payload: unknown) => void;
+        }
+      ).__lingerSetUpdateProgress(null),
+    ).not.toThrow();
+  });
 });

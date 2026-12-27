@@ -129,7 +129,7 @@ export function Select({
           variant === "pill"
             ? "select-pill min-w-0 text-left disabled:cursor-not-allowed disabled:opacity-50"
             : variant === "subtle"
-              ? "inline-flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/65 px-2.5 text-left font-mono text-[11px] font-medium tracking-[-0.01em] text-foreground/80 transition-[color,background-color,box-shadow] duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+              ? "inline-flex h-7 max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-muted/65 px-2.5 text-left font-mono text-[11px] font-medium tracking-[-0.01em] text-foreground/80 transition duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
               : "ui-field-control flex min-w-0 items-center justify-between gap-2 px-3 text-left text-sm text-foreground outline-none disabled:cursor-not-allowed disabled:opacity-50"
         } ${className}`}
         disabled={isDisabled}
