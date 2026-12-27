@@ -4,6 +4,7 @@ import type {
   DesktopLocalModelsUxApi,
   LocalModelEngineLogsRequest,
   LocalModelEngineLogsResponse,
+  LocalModelKVCacheCompression,
   LocalModelLogSourceId,
   LocalModelLogSourceInfo,
   LocalModelPresetBounds,
@@ -158,6 +159,17 @@ function asOptionalNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function asOptionalKVCacheCompression(
+  value: unknown,
+): LocalModelKVCacheCompression | undefined {
+  if (typeof value !== "string") return undefined;
+  const norm = value.trim().toLowerCase();
+  if (norm === "off" || norm === "affine8" || norm === "affine4") {
+    return norm;
+  }
+  return undefined;
+}
+
 function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
   const data = (raw ?? {}) as Record<string, unknown>;
   const contextLength = asOptionalFiniteNumber(data.context_length);
@@ -167,6 +179,17 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
   const hotCacheMaxSize = asOptionalNonEmptyString(data.hot_cache_max_size);
   const pagedSsdCacheMaxSize = asOptionalNonEmptyString(
     data.paged_ssd_cache_max_size,
+  );
+  const kvCacheCompression = asOptionalKVCacheCompression(
+    data.kv_cache_compression,
+  );
+  const skipVisionEncoder =
+    typeof data.skip_vision_encoder === "boolean"
+      ? data.skip_vision_encoder
+      : undefined;
+  const gpuPowerLimitW = asOptionalFiniteNumber(data.gpu_power_limit_w);
+  const thinkingBudgetTokens = asOptionalFiniteNumber(
+    data.thinking_budget_tokens,
   );
   const updatedAt = asOptionalNonEmptyString(data.updated_at);
   return {
@@ -180,6 +203,14 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
       : {}),
     ...(hotCacheMaxSize ? { hotCacheMaxSize } : {}),
     ...(pagedSsdCacheMaxSize ? { pagedSsdCacheMaxSize } : {}),
+    ...(kvCacheCompression ? { kvCacheCompression } : {}),
+    ...(skipVisionEncoder !== undefined ? { skipVisionEncoder } : {}),
+    ...(gpuPowerLimitW !== undefined
+      ? { gpuPowerLimitW: Math.trunc(gpuPowerLimitW) }
+      : {}),
+    ...(thinkingBudgetTokens !== undefined
+      ? { thinkingBudgetTokens: Math.trunc(thinkingBudgetTokens) }
+      : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
@@ -195,6 +226,14 @@ function mapPresetBounds(raw: unknown): LocalModelPresetBounds {
   );
   const pagedSsdCacheMaxGbMax = asOptionalFiniteNumber(
     data.paged_ssd_cache_max_gb_max,
+  );
+  const gpuPowerLimitWMin = asOptionalFiniteNumber(data.gpu_power_limit_w_min);
+  const gpuPowerLimitWMax = asOptionalFiniteNumber(data.gpu_power_limit_w_max);
+  const thinkingBudgetTokensMin = asOptionalFiniteNumber(
+    data.thinking_budget_tokens_min,
+  );
+  const thinkingBudgetTokensMax = asOptionalFiniteNumber(
+    data.thinking_budget_tokens_max,
   );
   return {
     contextLengthMin: Math.trunc(
@@ -227,6 +266,18 @@ function mapPresetBounds(raw: unknown): LocalModelPresetBounds {
     ...(pagedSsdCacheMaxGbMax !== undefined
       ? { pagedSsdCacheMaxGbMax: Math.trunc(pagedSsdCacheMaxGbMax) }
       : {}),
+    ...(gpuPowerLimitWMin !== undefined
+      ? { gpuPowerLimitWMin: Math.trunc(gpuPowerLimitWMin) }
+      : {}),
+    ...(gpuPowerLimitWMax !== undefined
+      ? { gpuPowerLimitWMax: Math.trunc(gpuPowerLimitWMax) }
+      : {}),
+    ...(thinkingBudgetTokensMin !== undefined
+      ? { thinkingBudgetTokensMin: Math.trunc(thinkingBudgetTokensMin) }
+      : {}),
+    ...(thinkingBudgetTokensMax !== undefined
+      ? { thinkingBudgetTokensMax: Math.trunc(thinkingBudgetTokensMax) }
+      : {}),
   };
 }
 
@@ -236,10 +287,14 @@ function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
   const referenceConfigHint = asOptionalNonEmptyString(
     data.reference_config_hint,
   );
+  const kvCacheCompressionNote = asOptionalNonEmptyString(
+    data.kv_cache_compression_note,
+  );
   return {
     engine: typeof data.engine === "string" ? data.engine : "",
     managed: data.managed === true,
     readOnly: data.read_only === true,
+    isVlm: data.is_vlm === true,
     supportsCommonParams: data.supports_common_params === true,
     supportsContext: data.supports_context === true,
     supportsTemperature: data.supports_temperature === true,
@@ -247,22 +302,42 @@ function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
     supportsMemoryGuard: data.supports_memory_guard === true,
     supportsHotCache: data.supports_hot_cache === true,
     supportsSsdCache: data.supports_ssd_cache === true,
+    supportsKvCacheCompression: data.supports_kv_cache_compression === true,
+    supportsSkipVisionEncoder: data.supports_skip_vision_encoder === true,
+    supportsGpuPowerLimit: data.supports_gpu_power_limit === true,
+    supportsThinkingBudget: data.supports_thinking_budget === true,
     supportsReloadApply: data.supports_reload_apply === true,
+    ...(data.kv_cache_compression_requires_reload === true
+      ? { kvCacheCompressionRequiresReload: true }
+      : {}),
+    ...(data.kv_cache_compression_invalidates_legacy_prefix_cache === true
+      ? { kvCacheCompressionInvalidatesLegacyPrefixCache: true }
+      : {}),
+    ...(kvCacheCompressionNote ? { kvCacheCompressionNote } : {}),
     bounds: mapPresetBounds(data.bounds),
     ...(referenceConfig ? { referenceConfig } : {}),
     ...(referenceConfigHint ? { referenceConfigHint } : {}),
   };
 }
 
+function asOptionalStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const filtered = value.filter(
+    (entry): entry is string => typeof entry === "string" && entry.length > 0,
+  );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
 function mapPresetView(
   data: Record<string, unknown>,
   fallbackModelId: string,
 ): LocalModelPresetView {
-  const clampedFields = Array.isArray(data.clamped_fields)
-    ? data.clamped_fields.filter(
-        (entry): entry is string => typeof entry === "string",
-      )
-    : undefined;
+  const clampedFields = asOptionalStringList(data.clamped_fields);
+  const degradedCapabilities = asOptionalStringList(data.degraded_capabilities);
+  const unsupportedFields = asOptionalStringList(data.unsupported_fields);
+  const kvCacheCompressionNotice = asOptionalNonEmptyString(
+    data.kv_cache_compression_notice,
+  );
   return {
     modelId:
       typeof data.model_id === "string" && data.model_id
@@ -279,7 +354,16 @@ function mapPresetView(
     defaults: mapRuntimePreset(data.defaults),
     effective: mapRuntimePreset(data.effective),
     capabilities: mapPresetCapabilities(data.capabilities),
-    ...(clampedFields && clampedFields.length > 0 ? { clampedFields } : {}),
+    ...(clampedFields ? { clampedFields } : {}),
+    ...(degradedCapabilities ? { degradedCapabilities } : {}),
+    ...(unsupportedFields ? { unsupportedFields } : {}),
+    ...(kvCacheCompressionNotice ? { kvCacheCompressionNotice } : {}),
+    ...(data.kv_cache_compression_requires_reload === true
+      ? { kvCacheCompressionRequiresReload: true }
+      : {}),
+    ...(data.legacy_prefix_cache_invalidated === true
+      ? { legacyPrefixCacheInvalidated: true }
+      : {}),
   };
 }
 
@@ -319,6 +403,28 @@ function serializePresetPayload(
     preset.pagedSsdCacheMaxSize
   ) {
     out.paged_ssd_cache_max_size = preset.pagedSsdCacheMaxSize.trim();
+  }
+  if (typeof preset.kvCacheCompression === "string") {
+    out.kv_cache_compression = preset.kvCacheCompression.trim().toLowerCase();
+  }
+  if (typeof preset.skipVisionEncoder === "boolean") {
+    out.skip_vision_encoder = preset.skipVisionEncoder;
+  }
+  if (preset.gpuPowerLimitW === null) {
+    out.gpu_power_limit_w = null;
+  } else if (
+    typeof preset.gpuPowerLimitW === "number" &&
+    Number.isFinite(preset.gpuPowerLimitW)
+  ) {
+    out.gpu_power_limit_w = Math.trunc(preset.gpuPowerLimitW);
+  }
+  if (preset.thinkingBudgetTokens === null) {
+    out.thinking_budget_tokens = null;
+  } else if (
+    typeof preset.thinkingBudgetTokens === "number" &&
+    Number.isFinite(preset.thinkingBudgetTokens)
+  ) {
+    out.thinking_budget_tokens = Math.trunc(preset.thinkingBudgetTokens);
   }
   return out;
 }

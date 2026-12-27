@@ -66,7 +66,7 @@ var (
 )
 
 // ModelPreset stores per-model pre-load runtime defaults and, for managed oMLX
-// models, memory and KV cache ceiling overrides.
+// models, memory, KV cache, vision encoder, power, and thinking budget overrides.
 type ModelPreset struct {
 	ContextLength        *uint64  `json:"context_length,omitempty"`
 	Temperature          *float64 `json:"temperature,omitempty"`
@@ -74,6 +74,10 @@ type ModelPreset struct {
 	MemoryGuardGB        *int     `json:"memory_guard_gb,omitempty"`
 	HotCacheMaxSize      string   `json:"hot_cache_max_size,omitempty"`
 	PagedSSDCacheMaxSize string   `json:"paged_ssd_cache_max_size,omitempty"`
+	KVCacheCompression   string   `json:"kv_cache_compression,omitempty"`
+	SkipVisionEncoder    *bool    `json:"skip_vision_encoder,omitempty"`
+	GPUPowerLimitW       *int     `json:"gpu_power_limit_w,omitempty"`
+	ThinkingBudgetTokens *int     `json:"thinking_budget_tokens,omitempty"`
 	UpdatedAt            string   `json:"updated_at,omitempty"`
 }
 
@@ -84,7 +88,11 @@ func (p ModelPreset) IsEmpty() bool {
 		p.MaxTokens == nil &&
 		p.MemoryGuardGB == nil &&
 		strings.TrimSpace(p.HotCacheMaxSize) == "" &&
-		strings.TrimSpace(p.PagedSSDCacheMaxSize) == ""
+		strings.TrimSpace(p.PagedSSDCacheMaxSize) == "" &&
+		strings.TrimSpace(p.KVCacheCompression) == "" &&
+		p.SkipVisionEncoder == nil &&
+		p.GPUPowerLimitW == nil &&
+		p.ThinkingBudgetTokens == nil
 }
 
 // ModelPresetFile is the persisted on-disk JSON document at
@@ -97,49 +105,66 @@ type ModelPresetFile struct {
 
 // ModelPresetBounds describes the server-enforced clamping range for one model.
 type ModelPresetBounds struct {
-	ContextLengthMin      uint64  `json:"context_length_min"`
-	ContextLengthMax      uint64  `json:"context_length_max"`
-	TemperatureMin        float64 `json:"temperature_min"`
-	TemperatureMax        float64 `json:"temperature_max"`
-	MaxTokensMin          uint64  `json:"max_tokens_min"`
-	MaxTokensMax          uint64  `json:"max_tokens_max"`
-	MemoryGuardGBMin      int     `json:"memory_guard_gb_min,omitempty"`
-	MemoryGuardGBMax      int     `json:"memory_guard_gb_max,omitempty"`
-	HotCacheMaxMBMin      int     `json:"hot_cache_max_mb_min,omitempty"`
-	HotCacheMaxMBMax      int     `json:"hot_cache_max_mb_max,omitempty"`
-	PagedSSDCacheMaxGBMin int     `json:"paged_ssd_cache_max_gb_min,omitempty"`
-	PagedSSDCacheMaxGBMax int     `json:"paged_ssd_cache_max_gb_max,omitempty"`
+	ContextLengthMin        uint64  `json:"context_length_min"`
+	ContextLengthMax        uint64  `json:"context_length_max"`
+	TemperatureMin          float64 `json:"temperature_min"`
+	TemperatureMax          float64 `json:"temperature_max"`
+	MaxTokensMin            uint64  `json:"max_tokens_min"`
+	MaxTokensMax            uint64  `json:"max_tokens_max"`
+	MemoryGuardGBMin        int     `json:"memory_guard_gb_min,omitempty"`
+	MemoryGuardGBMax        int     `json:"memory_guard_gb_max,omitempty"`
+	HotCacheMaxMBMin        int     `json:"hot_cache_max_mb_min,omitempty"`
+	HotCacheMaxMBMax        int     `json:"hot_cache_max_mb_max,omitempty"`
+	PagedSSDCacheMaxGBMin   int     `json:"paged_ssd_cache_max_gb_min,omitempty"`
+	PagedSSDCacheMaxGBMax   int     `json:"paged_ssd_cache_max_gb_max,omitempty"`
+	GPUPowerLimitWMin       int     `json:"gpu_power_limit_w_min,omitempty"`
+	GPUPowerLimitWMax       int     `json:"gpu_power_limit_w_max,omitempty"`
+	ThinkingBudgetTokensMin int     `json:"thinking_budget_tokens_min,omitempty"`
+	ThinkingBudgetTokensMax int     `json:"thinking_budget_tokens_max,omitempty"`
 }
 
 // ModelPresetCapabilities declares the truthful runtime capability matrix for a
 // model's backing inference engine.
 type ModelPresetCapabilities struct {
-	Engine               string            `json:"engine"`
-	Managed              bool              `json:"managed"`
-	ReadOnly             bool              `json:"read_only"`
-	SupportsCommonParams bool              `json:"supports_common_params"`
-	SupportsContext      bool              `json:"supports_context"`
-	SupportsTemperature  bool              `json:"supports_temperature"`
-	SupportsMaxTokens    bool              `json:"supports_max_tokens"`
-	SupportsMemoryGuard  bool              `json:"supports_memory_guard"`
-	SupportsHotCache     bool              `json:"supports_hot_cache"`
-	SupportsSSDCache     bool              `json:"supports_ssd_cache"`
-	SupportsReloadApply  bool              `json:"supports_reload_apply"`
-	Bounds               ModelPresetBounds `json:"bounds"`
-	ReferenceConfig      string            `json:"reference_config,omitempty"`
-	ReferenceConfigHint  string            `json:"reference_config_hint,omitempty"`
+	Engine                                    string            `json:"engine"`
+	Managed                                   bool              `json:"managed"`
+	ReadOnly                                  bool              `json:"read_only"`
+	IsVLM                                     bool              `json:"is_vlm"`
+	SupportsCommonParams                      bool              `json:"supports_common_params"`
+	SupportsContext                           bool              `json:"supports_context"`
+	SupportsTemperature                       bool              `json:"supports_temperature"`
+	SupportsMaxTokens                         bool              `json:"supports_max_tokens"`
+	SupportsMemoryGuard                       bool              `json:"supports_memory_guard"`
+	SupportsHotCache                          bool              `json:"supports_hot_cache"`
+	SupportsSSDCache                          bool              `json:"supports_ssd_cache"`
+	SupportsKVCacheCompression                bool              `json:"supports_kv_cache_compression"`
+	SupportsSkipVisionEncoder                 bool              `json:"supports_skip_vision_encoder"`
+	SupportsGPUPowerLimit                     bool              `json:"supports_gpu_power_limit"`
+	SupportsThinkingBudget                    bool              `json:"supports_thinking_budget"`
+	SupportsReloadApply                       bool              `json:"supports_reload_apply"`
+	KVCacheCompressionRequiresReload          bool              `json:"kv_cache_compression_requires_reload,omitempty"`
+	KVCacheCompressionInvalidatesLegacyPrefix bool              `json:"kv_cache_compression_invalidates_legacy_prefix_cache,omitempty"`
+	KVCacheCompressionNote                    string            `json:"kv_cache_compression_note,omitempty"`
+	Bounds                                    ModelPresetBounds `json:"bounds"`
+	ReferenceConfig                           string            `json:"reference_config,omitempty"`
+	ReferenceConfigHint                       string            `json:"reference_config_hint,omitempty"`
 }
 
 // ModelPresetView is returned by GET /v1/local-models/presets?model_id=...
 type ModelPresetView struct {
-	ModelID         string                  `json:"model_id"`
-	ModelState      string                  `json:"model_state"`
-	HasCustomPreset bool                    `json:"has_custom_preset"`
-	Preset          *ModelPreset            `json:"preset,omitempty"`
-	Defaults        ModelPreset             `json:"defaults"`
-	Effective       ModelPreset             `json:"effective"`
-	Capabilities    ModelPresetCapabilities `json:"capabilities"`
-	ClampedFields   []string                `json:"clamped_fields,omitempty"`
+	ModelID                          string                  `json:"model_id"`
+	ModelState                       string                  `json:"model_state"`
+	HasCustomPreset                  bool                    `json:"has_custom_preset"`
+	Preset                           *ModelPreset            `json:"preset,omitempty"`
+	Defaults                         ModelPreset             `json:"defaults"`
+	Effective                        ModelPreset             `json:"effective"`
+	Capabilities                     ModelPresetCapabilities `json:"capabilities"`
+	ClampedFields                    []string                `json:"clamped_fields,omitempty"`
+	DegradedCapabilities             []string                `json:"degraded_capabilities,omitempty"`
+	UnsupportedFields                []string                `json:"unsupported_fields,omitempty"`
+	KVCacheCompressionNotice         string                  `json:"kv_cache_compression_notice,omitempty"`
+	KVCacheCompressionRequiresReload bool                    `json:"kv_cache_compression_requires_reload,omitempty"`
+	LegacyPrefixCacheInvalidated     bool                    `json:"legacy_prefix_cache_invalidated,omitempty"`
 }
 
 // ModelPresetsListView is returned by GET /v1/local-models/presets when no
@@ -398,12 +423,22 @@ func ResolveModelPresetCapabilities(
 		caps.SupportsMemoryGuard = true
 		caps.SupportsHotCache = true
 		caps.SupportsSSDCache = true
+		caps.SupportsKVCacheCompression = true
+		caps.SupportsGPUPowerLimit = true
+		caps.SupportsThinkingBudget = true
+		caps.KVCacheCompressionRequiresReload = true
+		caps.KVCacheCompressionInvalidatesLegacyPrefix = true
+		caps.KVCacheCompressionNote = omlxKVCacheCompressionReloadNoteText
 		caps.Bounds.MemoryGuardGBMin = ModelPresetMinMemoryGuardGB
 		caps.Bounds.MemoryGuardGBMax = maxMemGB
 		caps.Bounds.HotCacheMaxMBMin = ModelPresetMinHotCacheMB
 		caps.Bounds.HotCacheMaxMBMax = maxHotMB
 		caps.Bounds.PagedSSDCacheMaxGBMin = ModelPresetMinSSDCacheGB
 		caps.Bounds.PagedSSDCacheMaxGBMax = ModelPresetMaxSSDCacheGB
+		caps.Bounds.GPUPowerLimitWMin = ModelPresetMinGPUPowerLimitW
+		caps.Bounds.GPUPowerLimitWMax = ModelPresetMaxGPUPowerLimitW
+		caps.Bounds.ThinkingBudgetTokensMin = ModelPresetMinThinkingBudgetTokens
+		caps.Bounds.ThinkingBudgetTokensMax = ModelPresetMaxThinkingBudgetTokens
 	}
 	return caps
 }
@@ -559,6 +594,66 @@ func ClampAndValidateModelPreset(
 		out.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(gb)
 	}
 
+	if rawKV := strings.TrimSpace(in.KVCacheCompression); rawKV != "" {
+		normKV, kvErr := NormalizeKVCacheCompression(rawKV)
+		if kvErr != nil {
+			return ModelPreset{}, nil, kvErr
+		}
+		if !caps.SupportsKVCacheCompression {
+			return ModelPreset{}, nil, fmt.Errorf("%w: kv_cache_compression", ErrUnsupportedOMLXPresetField)
+		}
+		out.KVCacheCompression = normKV
+	}
+
+	if in.SkipVisionEncoder != nil {
+		if !caps.SupportsSkipVisionEncoder {
+			if caps.Engine == EngineOMLX && caps.Managed && !caps.IsVLM {
+				return ModelPreset{}, nil, ErrNonVLMSkipVisionEncoder
+			}
+			return ModelPreset{}, nil, fmt.Errorf("%w: skip_vision_encoder", ErrUnsupportedOMLXPresetField)
+		}
+		v := *in.SkipVisionEncoder
+		out.SkipVisionEncoder = &v
+	}
+
+	if in.GPUPowerLimitW != nil {
+		if !caps.SupportsGPUPowerLimit {
+			return ModelPreset{}, nil, fmt.Errorf("%w: gpu_power_limit_w", ErrUnsupportedOMLXPresetField)
+		}
+		minW := bounds.GPUPowerLimitWMin
+		if minW <= 0 {
+			minW = ModelPresetMinGPUPowerLimitW
+		}
+		maxW := bounds.GPUPowerLimitWMax
+		if maxW < minW {
+			maxW = ModelPresetMaxGPUPowerLimitW
+		}
+		v := *in.GPUPowerLimitW
+		if v < minW || v > maxW {
+			return ModelPreset{}, nil, fmt.Errorf("gpu_power_limit_w %d is out of allowed range %d..%d watts", v, minW, maxW)
+		}
+		out.GPUPowerLimitW = &v
+	}
+
+	if in.ThinkingBudgetTokens != nil {
+		if !caps.SupportsThinkingBudget {
+			return ModelPreset{}, nil, fmt.Errorf("%w: thinking_budget_tokens", ErrUnsupportedOMLXPresetField)
+		}
+		minTok := bounds.ThinkingBudgetTokensMin
+		if minTok <= 0 {
+			minTok = ModelPresetMinThinkingBudgetTokens
+		}
+		maxTok := bounds.ThinkingBudgetTokensMax
+		if maxTok < minTok {
+			maxTok = ModelPresetMaxThinkingBudgetTokens
+		}
+		v := *in.ThinkingBudgetTokens
+		if v < minTok || v > maxTok {
+			return ModelPreset{}, nil, fmt.Errorf("thinking_budget_tokens %d is out of allowed range %d..%d tokens", v, minTok, maxTok)
+		}
+		out.ThinkingBudgetTokens = &v
+	}
+
 	out.UpdatedAt = in.UpdatedAt
 	return out, clamped, nil
 }
@@ -567,6 +662,7 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 	out := ModelPreset{
 		HotCacheMaxSize:      in.HotCacheMaxSize,
 		PagedSSDCacheMaxSize: in.PagedSSDCacheMaxSize,
+		KVCacheCompression:   in.KVCacheCompression,
 		UpdatedAt:            in.UpdatedAt,
 	}
 	if in.ContextLength != nil {
@@ -584,6 +680,18 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 	if in.MemoryGuardGB != nil {
 		v := *in.MemoryGuardGB
 		out.MemoryGuardGB = &v
+	}
+	if in.SkipVisionEncoder != nil {
+		v := *in.SkipVisionEncoder
+		out.SkipVisionEncoder = &v
+	}
+	if in.GPUPowerLimitW != nil {
+		v := *in.GPUPowerLimitW
+		out.GPUPowerLimitW = &v
+	}
+	if in.ThinkingBudgetTokens != nil {
+		v := *in.ThinkingBudgetTokens
+		out.ThinkingBudgetTokens = &v
 	}
 	return out
 }

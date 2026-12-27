@@ -28,6 +28,10 @@ type ModelPresetsHTTPOptions struct {
 	// that an oMLX engine hint represents a managed backend. Production callers
 	// always wire Library and derive ownership from Library.OMLXBackend().
 	StandaloneManagedOMLX bool
+	// StandaloneIsVLM is used only in tests without a Library to declare that
+	// the requested model is a vision-language model (VLM). Production callers
+	// always derive VLM capability from Library snapshot metadata.
+	StandaloneIsVLM bool
 	// OMLXRestartOptions allows tests to inject deterministic drain/stop/start
 	// hooks into immediate-apply and single-model reset flows.
 	OMLXRestartOptions OMLXRestartTuningOptions
@@ -47,6 +51,25 @@ type putModelPresetRequest struct {
 	HotCacheMaxMB        *int     `json:"hot_cache_max_mb,omitempty"`
 	PagedSSDCacheMaxSize string   `json:"paged_ssd_cache_max_size,omitempty"`
 	PagedSSDCacheMaxGB   *int     `json:"paged_ssd_cache_max_gb,omitempty"`
+	KVCacheCompression   string   `json:"kv_cache_compression,omitempty"`
+	SkipVisionEncoder    *bool    `json:"skip_vision_encoder,omitempty"`
+	GPUPowerLimitW       *int     `json:"gpu_power_limit_w,omitempty"`
+	ThinkingBudgetTokens *int     `json:"thinking_budget_tokens,omitempty"`
+}
+
+func isLocalModelRowVLM(row *wire.LocalModel) bool {
+	if row == nil {
+		return false
+	}
+	if row.Vision {
+		return true
+	}
+	for _, capName := range row.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capName), "vision") {
+			return true
+		}
+	}
+	return false
 }
 
 // NewModelPresetsHTTPHandler creates the HTTP handler for
@@ -228,6 +251,11 @@ func resolveModelPresetContext(
 	}
 
 	caps = ResolveModelPresetCapabilities(resolvedEngine, resolvedManaged, totalMemBytes, modelContext, modelID)
+	isVLM := isLocalModelRowVLM(row)
+	if !isVLM && opts.Library == nil && opts.StandaloneIsVLM {
+		isVLM = true
+	}
+	caps = ApplyModelVisionCapability(caps, isVLM)
 	defaults = computeModelPresetDefaults(modelID, row, modelContext, caps, totalMemBytes, omlx)
 	return row, totalMemBytes, caps, defaults
 }
@@ -315,6 +343,13 @@ func computeModelPresetDefaults(
 			out.PagedSSDCacheMaxSize = guard.PagedSSDCacheMaxSize
 		}
 	}
+	if caps.SupportsKVCacheCompression {
+		out.KVCacheCompression = ModelPresetKVCacheCompressionOff
+	}
+	if caps.SupportsSkipVisionEncoder {
+		v := false
+		out.SkipVisionEncoder = &v
+	}
 	return out
 }
 
@@ -344,6 +379,21 @@ func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPres
 	}
 	if strings.TrimSpace(override.PagedSSDCacheMaxSize) != "" {
 		eff.PagedSSDCacheMaxSize = override.PagedSSDCacheMaxSize
+	}
+	if strings.TrimSpace(override.KVCacheCompression) != "" {
+		eff.KVCacheCompression = override.KVCacheCompression
+	}
+	if override.SkipVisionEncoder != nil {
+		v := *override.SkipVisionEncoder
+		eff.SkipVisionEncoder = &v
+	}
+	if override.GPUPowerLimitW != nil {
+		v := *override.GPUPowerLimitW
+		eff.GPUPowerLimitW = &v
+	}
+	if override.ThinkingBudgetTokens != nil {
+		v := *override.ThinkingBudgetTokens
+		eff.ThinkingBudgetTokens = &v
 	}
 	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
 		var effCtx uint64
@@ -404,10 +454,14 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 				fallbackEngine := "llama.cpp"
 				if rawPreset.MemoryGuardGB != nil ||
 					strings.TrimSpace(rawPreset.HotCacheMaxSize) != "" ||
-					strings.TrimSpace(rawPreset.PagedSSDCacheMaxSize) != "" {
+					strings.TrimSpace(rawPreset.PagedSSDCacheMaxSize) != "" ||
+					rawPreset.HasOMLXV2Settings() {
 					fallbackEngine = EngineOMLX
 				}
 				clampCaps = ResolveModelPresetCapabilities(fallbackEngine, true, totalMemBytes, 0, id)
+				if rawPreset.SkipVisionEncoder != nil {
+					clampCaps = ApplyModelVisionCapability(clampCaps, true)
+				}
 			}
 			normalized, _, normErr := ClampAndValidateModelPreset(rawPreset, clampCaps)
 			if normErr != nil {
@@ -452,14 +506,31 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 			}
 		}
 	}
+	var degradedCaps []string
+	var unsupportedFields []string
+	if opts.Library != nil && caps.Engine == EngineOMLX && caps.Managed {
+		if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil {
+			degradedCaps = omlx.DegradedPresetCapabilities()
+			if len(degradedCaps) > 0 {
+				unsupportedFields = slices.Clone(degradedCaps)
+			}
+		}
+	}
+	kvNotice := ""
+	if caps.SupportsKVCacheCompression && savedPtr != nil && strings.TrimSpace(savedPtr.KVCacheCompression) != "" {
+		kvNotice = omlxKVCacheCompressionReloadNoteText
+	}
 	writeLocalModelsControlOK(w, ModelPresetView{
-		ModelID:         modelID,
-		ModelState:      state,
-		HasCustomPreset: savedPtr != nil,
-		Preset:          savedPtr,
-		Defaults:        defaults,
-		Effective:       mergeEffectivePreset(defaults, savedPtr),
-		Capabilities:    caps,
+		ModelID:                  modelID,
+		ModelState:               state,
+		HasCustomPreset:          savedPtr != nil,
+		Preset:                   savedPtr,
+		Defaults:                 defaults,
+		Effective:                mergeEffectivePreset(defaults, savedPtr),
+		Capabilities:             caps,
+		DegradedCapabilities:     degradedCaps,
+		UnsupportedFields:        unsupportedFields,
+		KVCacheCompressionNotice: kvNotice,
 	})
 }
 
@@ -497,6 +568,21 @@ func extractPresetPayload(req putModelPresetRequest) ModelPreset {
 		} else if req.PagedSSDCacheMaxGB != nil && *req.PagedSSDCacheMaxGB > 0 {
 			preset.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(*req.PagedSSDCacheMaxGB)
 		}
+	}
+	if strings.TrimSpace(preset.KVCacheCompression) == "" && strings.TrimSpace(req.KVCacheCompression) != "" {
+		preset.KVCacheCompression = strings.TrimSpace(req.KVCacheCompression)
+	}
+	if preset.SkipVisionEncoder == nil && req.SkipVisionEncoder != nil {
+		v := *req.SkipVisionEncoder
+		preset.SkipVisionEncoder = &v
+	}
+	if preset.GPUPowerLimitW == nil && req.GPUPowerLimitW != nil {
+		v := *req.GPUPowerLimitW
+		preset.GPUPowerLimitW = &v
+	}
+	if preset.ThinkingBudgetTokens == nil && req.ThinkingBudgetTokens != nil {
+		v := *req.ThinkingBudgetTokens
+		preset.ThinkingBudgetTokens = &v
 	}
 	return preset
 }
@@ -549,13 +635,14 @@ func applyPresetAndReloadLoadedModel(
 	caps ModelPresetCapabilities,
 	targetPreset *ModelPreset,
 	prevEffective *ModelPreset,
+	explicitClears OMLXV2ExplicitClears,
 	rollbackDisk func() (superseded bool, err error),
-) (restartedOMLX bool, err error) {
+) (restartedOMLX bool, v2Report OMLXSettingsApplyReport, err error) {
 	if opts.Library == nil {
 		if rollbackDisk != nil {
 			_, _ = rollbackDisk()
 		}
-		return false, errors.New("local model library is unavailable to reload model")
+		return false, OMLXSettingsApplyReport{}, errors.New("local model library is unavailable to reload model")
 	}
 	var (
 		omlx               *OMLXBackend
@@ -564,6 +651,7 @@ func applyPresetAndReloadLoadedModel(
 		activeCtxGen       uint64
 		omlxTx             *OMLXTuningTx
 		omlxCfgChangedHere bool
+		v2SettingsPushed   bool
 		reloadStarted      bool
 		reloadRes          PresetReloadResult
 		reloadSucceeded    bool
@@ -624,6 +712,9 @@ func applyPresetAndReloadLoadedModel(
 				}
 				omlxRolledBack = rolledBack
 			}
+			if v2SettingsPushed {
+				_, _ = omlx.ApplyModelPresetV2SettingsWithDegradation(rbCtx, modelID, prevEffective, targetPreset, OMLXV2ExplicitClears{})
+			}
 		}
 		// Refresh snapshot when reload/restart mutated cached specs so Pi sync
 		// observes the restored context window.
@@ -657,10 +748,11 @@ func applyPresetAndReloadLoadedModel(
 		preAppliedOMLX      bool
 		preAppliedOMLXEpoch uint64
 	)
+	effectiveTarget := cloneModelPresetPtr(targetPreset)
 	if isManagedOMLXRow {
-		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, opts.BaseEnv, modelID, targetPreset, true, opts.OMLXRestartOptions)
+		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, opts.BaseEnv, modelID, effectiveTarget, true, opts.OMLXRestartOptions)
 		if applyErr != nil {
-			return false, rollbackAll(applyErr)
+			return false, OMLXSettingsApplyReport{}, rollbackAll(applyErr)
 		}
 		prevModelCtx = applyRes.PrevModelCtx
 		activeCtxGen = applyRes.CtxGen
@@ -671,14 +763,31 @@ func applyPresetAndReloadLoadedModel(
 		}
 		preAppliedOMLX = applyRes.Applied
 		preAppliedOMLXEpoch = applyRes.Epoch
+
+		settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, effectiveTarget, prevEffective, explicitClears)
+		if settingsErr != nil {
+			return false, settingsReport, rollbackAll(settingsErr)
+		}
+		v2Report = settingsReport
+		if len(settingsReport.AppliedFields) > 0 {
+			v2SettingsPushed = true
+		}
+		if settingsReport.Degraded && effectiveTarget != nil {
+			stripped := StripUnsupportedPresetFields(*effectiveTarget, prevEffective, settingsReport.UnsupportedFields)
+			if stripped.IsEmpty() {
+				effectiveTarget = nil
+			} else {
+				effectiveTarget = &stripped
+			}
+		}
 	}
 
-	// Bind the immutable targetPreset and pre-applied oMLX boolean + epoch
+	// Bind the immutable effectiveTarget and pre-applied oMLX boolean + epoch
 	// (including epoch == 0 on no-op pre-apply) directly to this reload so
 	// waiting on a prior load reservation can never cause this attempt to load
 	// a newer deferred disk write or clobber a newer sibling ActionLoad owner.
 	reloadStarted = true
-	res, err := opts.Library.reloadAndWaitLoadedWithPreApplied(ctx, modelID, 25*time.Second, targetPreset, preAppliedOMLX, preAppliedOMLXEpoch)
+	res, err := opts.Library.reloadAndWaitLoadedWithPreApplied(ctx, modelID, 25*time.Second, effectiveTarget, preAppliedOMLX, preAppliedOMLXEpoch)
 	reloadRes = res
 	if isManagedOMLXRow {
 		if ctxGen := res.OMLXCtxGen[omlx]; ctxGen != 0 {
@@ -695,7 +804,7 @@ func applyPresetAndReloadLoadedModel(
 		}
 	}
 	if err != nil {
-		return false, rollbackAll(err)
+		return false, v2Report, rollbackAll(err)
 	}
 	reloadSucceeded = true
 
@@ -703,13 +812,13 @@ func applyPresetAndReloadLoadedModel(
 	// max_tokens tracker synced cleanly; propagate any error with full rollback.
 	if stateDir := opts.Library.effectiveStateDir(); stateDir != "" {
 		if piErr := opts.Library.syncLocalPiProfileStrict(stateDir, opts.Library.Specs(), opts.Library.activeLoadedPresetsSnapshot()); piErr != nil {
-			return false, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
+			return false, v2Report, rollbackAll(fmt.Errorf("sync Pi profile after reload: %w", piErr))
 		}
 	}
 	if isManagedOMLXRow && activeCtxGen != 0 {
 		omlx.ReleaseZeroContextPresetToken(modelID, activeCtxGen)
 	}
-	return omlxCfgChangedHere, nil
+	return omlxCfgChangedHere, v2Report, nil
 }
 
 func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPresetsHTTPOptions, store *ModelPresetStore) {
@@ -810,12 +919,23 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
+	var prevSavedPtr *ModelPreset
+	if existing, found, prevReadErr := store.Get(modelID); prevReadErr == nil && found && !existing.IsEmpty() {
+		copied := cloneModelPreset(existing)
+		prevSavedPtr = &copied
+	}
+	explicitClears := detectOMLXV2ExplicitClears(raw)
+
 	incoming := extractPresetPayload(req)
 	saved, clamped, rollbackPreset, finishTx, err := store.SetWithTx(modelID, incoming, caps)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrReadOnlyEngine):
 			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", err.Error())
+		case errors.Is(err, ErrNonVLMSkipVisionEncoder):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", err.Error())
+		case errors.Is(err, ErrUnsupportedOMLXPresetField):
+			writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", err.Error())
 		case errors.Is(err, ErrModelPresetsTooLarge):
 			writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 		default:
@@ -828,6 +948,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 	appliedMode := "next_load"
 	restartedOMLX := false
 	reloadedModelID := ""
+	var v2Report OMLXSettingsApplyReport
 
 	if req.ApplyNow && state == "loaded" && opts.Library != nil {
 		var targetPtr *ModelPreset
@@ -835,7 +956,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			copied := cloneModelPreset(saved)
 			targetPtr = &copied
 		}
-		restarted, applyErr := applyPresetAndReloadLoadedModel(
+		restarted, settingsReport, applyErr := applyPresetAndReloadLoadedModel(
 			r.Context(),
 			opts,
 			modelID,
@@ -843,20 +964,66 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			caps,
 			targetPtr,
 			prevEffective,
+			explicitClears,
 			rollbackPreset,
 		)
 		if applyErr != nil {
 			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(applyErr.Error()))
 			return
 		}
+		v2Report = settingsReport
+		if settingsReport.Degraded {
+			stripped := StripUnsupportedPresetFields(saved, prevEffective, settingsReport.UnsupportedFields)
+			if updated, _, storeErr := store.Set(modelID, stripped, caps); storeErr == nil {
+				saved = updated
+			} else {
+				saved = stripped
+			}
+		}
 		restartedOMLX = restarted
 		appliedMode = "reloaded"
 		reloadedModelID = modelID
+	} else if req.ApplyNow && opts.Library != nil && caps.Engine == EngineOMLX && caps.Managed {
+		if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil && omlx.IsManaged() && omlx.BaseURL() != "" {
+			var targetPtr *ModelPreset
+			if !saved.IsEmpty() {
+				copied := cloneModelPreset(saved)
+				targetPtr = &copied
+			}
+			settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears)
+			if settingsErr == nil {
+				v2Report = settingsReport
+				if settingsReport.Degraded {
+					stripped := StripUnsupportedPresetFields(saved, prevSavedPtr, settingsReport.UnsupportedFields)
+					if updated, _, storeErr := store.Set(modelID, stripped, caps); storeErr == nil {
+						saved = updated
+					} else {
+						saved = stripped
+					}
+				}
+			} else if omlx.Running() {
+				slog.Warn("local_models.omlx_preset_v2_settings_deferred", "model", modelID, "error", redact.Text(settingsErr.Error()))
+			}
+		}
 	}
 
 	var savedPtr *ModelPreset
 	if !saved.IsEmpty() {
 		savedPtr = &saved
+	}
+	prevKV := ""
+	if prevSavedPtr != nil {
+		prevKV = strings.ToLower(strings.TrimSpace(prevSavedPtr.KVCacheCompression))
+	}
+	nextKV := strings.ToLower(strings.TrimSpace(saved.KVCacheCompression))
+	kvChanged := prevKV != nextKV && !slices.Contains(v2Report.UnsupportedFields, "kv_cache_compression")
+	kvNotice := ""
+	kvRequiresReload := false
+	if caps.SupportsKVCacheCompression && (kvChanged || nextKV != "") {
+		kvNotice = omlxKVCacheCompressionReloadNoteText
+		if kvChanged && appliedMode != "reloaded" {
+			kvRequiresReload = true
+		}
 	}
 	slices.Sort(clamped)
 	slog.Info("local_models.preset_saved",
@@ -865,17 +1032,23 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		"applied_mode", appliedMode,
 		"restarted_omlx", restartedOMLX,
 		"clamped_count", len(clamped),
+		"degraded_count", len(v2Report.UnsupportedFields),
 	)
 	writeLocalModelsControlOK(w, ModelPresetSaveResponse{
 		ModelPresetView: ModelPresetView{
-			ModelID:         modelID,
-			ModelState:      state,
-			HasCustomPreset: savedPtr != nil,
-			Preset:          savedPtr,
-			Defaults:        defaults,
-			Effective:       mergeEffectivePreset(defaults, savedPtr),
-			Capabilities:    caps,
-			ClampedFields:   clamped,
+			ModelID:                          modelID,
+			ModelState:                       state,
+			HasCustomPreset:                  savedPtr != nil,
+			Preset:                           savedPtr,
+			Defaults:                         defaults,
+			Effective:                        mergeEffectivePreset(defaults, savedPtr),
+			Capabilities:                     caps,
+			ClampedFields:                    clamped,
+			DegradedCapabilities:             v2Report.DegradedCapabilities,
+			UnsupportedFields:                v2Report.UnsupportedFields,
+			KVCacheCompressionNotice:         kvNotice,
+			KVCacheCompressionRequiresReload: kvRequiresReload,
+			LegacyPrefixCacheInvalidated:     kvChanged,
 		},
 		AppliedMode:     appliedMode,
 		RestartedOMLX:   restartedOMLX,
@@ -1058,7 +1231,7 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 		// Single-model preset reset restores ONLY this model's runtime limits
 		// and reloads it, rolling back the deleted preset in strict order on
 		// failure without resetting unrelated global daemon policies.
-		restarted, applyErr := applyPresetAndReloadLoadedModel(
+		restarted, _, applyErr := applyPresetAndReloadLoadedModel(
 			r.Context(),
 			opts,
 			modelID,
@@ -1066,6 +1239,7 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			caps,
 			nil,
 			prevEffective,
+			OMLXV2ExplicitClears{},
 			rollbackDelete,
 		)
 		if applyErr != nil {

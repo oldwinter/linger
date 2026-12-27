@@ -384,13 +384,18 @@ func (e *Executor) ApplyDaemon(ctx context.Context, req ApplyDaemonRequest) (App
 		if st.Layer != LayerDaemon {
 			continue
 		}
-		switch st.KnobKey {
-		case KnobOMLXMaxConcurrentReqs, KnobOMLXMemoryGuardGB:
+		switch {
+		case st.KnobKey == KnobOMLXMaxConcurrentReqs, st.KnobKey == KnobOMLXMemoryGuardGB:
 			reloadReq = true
 			if estReload < 10 {
 				estReload = 10
 			}
-		case KnobLocalModelActive:
+		case strings.HasPrefix(st.KnobKey, KnobOMLXKVCacheCompressionPrefix):
+			reloadReq = true
+			if estReload < 12 {
+				estReload = 12
+			}
+		case st.KnobKey == KnobLocalModelActive:
 			reloadReq = true
 			if estReload < 15 {
 				estReload = 15

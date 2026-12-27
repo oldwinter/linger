@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -463,6 +465,10 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 		ComputerID:   d.computerID,
 		ComputerName: d.displayName,
 		EngineKind:   lh.EngineKindNone,
+		Host: lh.HostContext{
+			HostPlatform: runtime.GOOS,
+			HostArch:     runtime.GOARCH,
+		},
 	}
 	var snap *wire.LocalModelsSnapshot
 	if sp, ok := d.localModels.(localModelSnapshotProvider); ok {
@@ -480,11 +486,25 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 			rt.Host.OMLXMaxContextTokens = t.MaxContextTokens
 			rt.Host.OMLXMaxConcurrentReqs = t.MaxConcurrentRequests
 			rt.Host.OMLXMemoryGuardGB = t.MemoryGuardGB
+			if probe, ok := omlx.CachedOMLXRuntimeProbe(); ok {
+				rt.Host.OMLXVersion = probe.Version
+				rt.Host.OMLXLatestVersion = probe.LatestVersion
+				rt.Host.OMLXUpdateAvailable = probe.UpdateAvailable
+				rt.Host.OMLXReleaseURL = probe.ReleaseURL
+				rt.Host.OMLXCustomKernelsReported = probe.CustomKernelsReported
+				rt.Host.OMLXCustomKernelsAvailable = probe.CustomKernelsAvailable
+			}
 		}
 	}
 
 	if snap != nil && snap.Available {
 		if snap.Host != nil {
+			if strings.TrimSpace(snap.Host.Platform) != "" {
+				rt.Host.HostPlatform = strings.TrimSpace(snap.Host.Platform)
+			}
+			if strings.TrimSpace(snap.Host.Arch) != "" {
+				rt.Host.HostArch = strings.TrimSpace(snap.Host.Arch)
+			}
 			rt.Host.TotalMemoryGB = float64(snap.Host.RamTotalBytes) / float64(1<<30)
 			rt.HardwareFingerprint = fmt.Sprintf("%s-%s-%d", snap.Host.Platform, snap.Host.Arch, snap.Host.RamTotalBytes>>30)
 		}
@@ -527,6 +547,11 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 		if tunable != nil && tunable.OMLXBackend() != nil {
 			if enabled, ok := tunable.OMLXBackend().ModelA8PrefillEnabled(rt.ActiveModel.ModelID); ok {
 				rt.Host.OMLXA8PrefillEnabled = enabled
+			}
+		}
+		if store := a.modelPresetStore(); store != nil {
+			if preset, found, err := store.Get(rt.ActiveModel.ModelID); err == nil && found {
+				rt.Host.OMLXKVCacheCompression = strings.ToLower(strings.TrimSpace(preset.KVCacheCompression))
 			}
 		}
 		if rt.ActiveModel.State == "loaded" && rt.Host.IdleUnloadTTLSec > 0 {
@@ -691,6 +716,19 @@ func (a *daemonHealthAdapter) ReadKnob(knobKey string) (string, bool) {
 			}
 		}
 		return "", false
+	case strings.HasPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix):
+		if tunable == nil || tunable.OMLXBackend() == nil || !tunable.OMLXBackend().IsManaged() {
+			return "", false
+		}
+		modelID := strings.TrimPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix)
+		if store := a.modelPresetStore(); store != nil {
+			if preset, found, err := store.Get(modelID); err == nil && found {
+				if kv := strings.ToLower(strings.TrimSpace(preset.KVCacheCompression)); kv != "" {
+					return kv, true
+				}
+			}
+		}
+		return healthlm.ModelPresetKVCacheCompressionOff, true
 	case knobKey == lh.KnobOMLXMaxConcurrentReqs:
 		if tunable != nil && tunable.OMLXBackend() != nil {
 			return strconv.Itoa(tunable.OMLXBackend().CurrentRestartTuning().MaxConcurrentRequests), true
@@ -836,6 +874,88 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 		enabled := strings.EqualFold(strings.TrimSpace(value), "true")
 		return tunable.OMLXBackend().ConfigureModelA8Prefill(ctx, modelID, enabled)
 
+	case strings.HasPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix):
+		if tunable == nil || tunable.OMLXBackend() == nil || !tunable.OMLXBackend().IsManaged() {
+			return errors.New("managed oMLX backend unavailable for kv_cache_compression")
+		}
+		omlx := tunable.OMLXBackend()
+		modelID := targetID
+		if modelID == "" {
+			modelID = strings.TrimPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix)
+		}
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" {
+			return errors.New("kv_cache_compression requires a target model ID")
+		}
+		rawVal := strings.TrimSpace(value)
+		if isRestore && (rawVal == "" || strings.EqualFold(rawVal, "default")) {
+			rawVal = healthlm.ModelPresetKVCacheCompressionOff
+		}
+		normKV, kvErr := healthlm.NormalizeKVCacheCompression(rawVal)
+		if kvErr != nil {
+			return kvErr
+		}
+		if normKV == "" {
+			normKV = healthlm.ModelPresetKVCacheCompressionOff
+		}
+		store := a.modelPresetStore()
+		var (
+			prevPreset   *healthlm.ModelPreset
+			nextPreset   healthlm.ModelPreset
+			rollbackDisk = func() (bool, error) { return false, nil }
+			finishDisk   = func() {}
+		)
+		if store != nil {
+			if existing, found, readErr := store.Get(modelID); readErr == nil && found {
+				copied := existing
+				prevPreset = &copied
+				nextPreset = existing
+			}
+			if isRestore && normKV == healthlm.ModelPresetKVCacheCompressionOff {
+				nextPreset.KVCacheCompression = ""
+			} else {
+				nextPreset.KVCacheCompression = normKV
+			}
+			isVLM := a.isModelVLM(modelID)
+			caps := healthlm.ApplyModelVisionCapability(
+				healthlm.ResolveModelPresetCapabilities(
+					healthlm.EngineOMLX,
+					true,
+					omlx.Config().TotalMemoryBytes,
+					omlx.NativeContextTokens(modelID),
+					modelID,
+				),
+				isVLM,
+			)
+			saved, _, rb, fin, setErr := store.SetWithTx(modelID, nextPreset, caps)
+			if setErr != nil {
+				return setErr
+			}
+			rollbackDisk = rb
+			finishDisk = fin
+			nextPreset = saved
+		} else {
+			nextPreset.KVCacheCompression = normKV
+		}
+		defer finishDisk()
+
+		clears := healthlm.OMLXV2ExplicitClears{
+			ClearKVCacheCompression: normKV == healthlm.ModelPresetKVCacheCompressionOff,
+		}
+		report, applyErr := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, &nextPreset, prevPreset, clears)
+		if applyErr != nil {
+			if !isRestore || omlx.Running() {
+				_, _ = rollbackDisk()
+				return applyErr
+			}
+			return nil
+		}
+		if !isRestore && report.Degraded && slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
+			_, _ = rollbackDisk()
+			return errors.New("oMLX server rejected kv_cache_compression (requires oMLX >= v0.8.6)")
+		}
+		return nil
+
 	case knobKey == lh.KnobOMLXMaxConcurrentReqs:
 		if tunable == nil || tunable.OMLXBackend() == nil {
 			return errors.New("oMLX backend unavailable")
@@ -901,6 +1021,46 @@ func (a *daemonHealthAdapter) managedPiAgentDir() string {
 		return ""
 	}
 	return filepath.Join(strings.TrimSpace(a.daemon.localModelsStateDir), "pi-home", ".pi", "agent")
+}
+
+func (a *daemonHealthAdapter) modelPresetStore() *healthlm.ModelPresetStore {
+	if a == nil || a.daemon == nil {
+		return nil
+	}
+	if psp, ok := a.daemon.localModels.(localModelPresetStoreProvider); ok {
+		if store := psp.PresetStore(); store != nil {
+			return store
+		}
+	}
+	if stateDir := strings.TrimSpace(a.daemon.localModelsStateDir); stateDir != "" {
+		return healthlm.NewModelPresetStore(stateDir, a.daemon.now)
+	}
+	return nil
+}
+
+func (a *daemonHealthAdapter) isModelVLM(modelID string) bool {
+	if a == nil || a.daemon == nil {
+		return false
+	}
+	if sp, ok := a.daemon.localModels.(localModelSnapshotProvider); ok {
+		if snap := sp.Snapshot(); snap != nil {
+			for _, m := range snap.Models {
+				if m.ID != modelID {
+					continue
+				}
+				if m.Vision {
+					return true
+				}
+				for _, capName := range m.Capabilities {
+					if strings.EqualFold(strings.TrimSpace(capName), "vision") {
+						return true
+					}
+				}
+				return false
+			}
+		}
+	}
+	return false
 }
 
 func (a *daemonHealthAdapter) resolvePiCompactionModelKey(modelID string) string {
