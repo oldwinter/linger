@@ -16,6 +16,7 @@ import {
   type TeamHubRuntime,
 } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
   resetCrewDiagnosisStoreForTests,
@@ -636,11 +637,7 @@ describe("crew async background diagnosis and redesigned layout", () => {
   });
 
   it("isolates floating pill state strictly across tenant/account switches and respects prefers-reduced-motion", async () => {
-    const originalDescriptor = Object.getOwnPropertyDescriptor(
-      window,
-      "matchMedia",
-    );
-    Object.defineProperty(window, "matchMedia", {
+    defineGlobalProperty(window, "matchMedia", {
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
         addEventListener: vi.fn(),
@@ -654,79 +651,73 @@ describe("crew async background diagnosis and redesigned layout", () => {
       })),
     });
 
-    try {
-      const runningJob: CrewDiagnosisJob = {
-        evidence_count: 6,
-        helper_count: 3,
-        job_id: "cjob_tenant_a",
-        stage: "analyzing_model",
-        started_at: new Date().toISOString(),
-        status: "running",
-        template_lens: "auto",
-        updated_at: new Date().toISOString(),
-      };
-      const adapter = makeAdapter({
-        getOverview: vi.fn(async (tenantId: string) =>
-          tenantId === "tenant-a"
-            ? makeOverview({ diagnosis_job: runningJob })
-            : makeOverview({ diagnosis_job: undefined }),
-        ),
-      });
+    const runningJob: CrewDiagnosisJob = {
+      evidence_count: 6,
+      helper_count: 3,
+      job_id: "cjob_tenant_a",
+      stage: "analyzing_model",
+      started_at: new Date().toISOString(),
+      status: "running",
+      template_lens: "auto",
+      updated_at: new Date().toISOString(),
+    };
+    const adapter = makeAdapter({
+      getOverview: vi.fn(async (tenantId: string) =>
+        tenantId === "tenant-a"
+          ? makeOverview({ diagnosis_job: runningJob })
+          : makeOverview({ diagnosis_job: undefined }),
+      ),
+    });
 
-      const queryClient = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
 
-      const { rerender } = render(
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={makeRuntimeStub("acct-1")}>
-            <WorkspaceHarness
-              accountId="acct-1"
-              adapter={adapter}
-              initialOpen={false}
-              tenantId="tenant-a"
-            />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>,
-      );
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={makeRuntimeStub("acct-1")}>
+          <WorkspaceHarness
+            accountId="acct-1"
+            adapter={adapter}
+            initialOpen={false}
+            tenantId="tenant-a"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
 
-      const pillDock = await screen.findByTestId("crew-background-pill-dock");
-      expect(pillDock).toHaveAttribute("data-crew-pill-phase", "running");
-      const pulseDot = pillDock.querySelector("[data-crew-pill-pulse]");
-      expect(pulseDot).toHaveAttribute("data-crew-pill-pulse", "reduced");
-      expect(pulseDot?.className).not.toContain("animate-pulse");
+    const pillDock = await screen.findByTestId("crew-background-pill-dock");
+    expect(pillDock).toHaveAttribute("data-crew-pill-phase", "running");
+    const pulseDot = pillDock.querySelector("[data-crew-pill-pulse]");
+    expect(pulseDot).toHaveAttribute("data-crew-pill-pulse", "reduced");
+    expect(pulseDot?.className).not.toContain("animate-pulse");
 
-      // Switch to tenant-b -> tenant-a's pill disappears immediately with zero cross-tenant bleed.
-      rerender(
-        <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={makeRuntimeStub("acct-1")}>
-            <WorkspaceHarness
-              accountId="acct-1"
-              adapter={adapter}
-              initialOpen={false}
-              tenantId="tenant-b"
-            />
-          </TeamHubRuntimeProvider>
-        </QueryClientProvider>,
-      );
+    // Switch to tenant-b -> tenant-a's pill disappears immediately with zero cross-tenant bleed.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={makeRuntimeStub("acct-1")}>
+          <WorkspaceHarness
+            accountId="acct-1"
+            adapter={adapter}
+            initialOpen={false}
+            tenantId="tenant-b"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
 
-      await waitFor(() => {
-        expect(
-          screen.queryByTestId("crew-background-pill-dock"),
-        ).not.toBeInTheDocument();
-      });
-
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 40));
-      });
+    await waitFor(() => {
       expect(
         screen.queryByTestId("crew-background-pill-dock"),
       ).not.toBeInTheDocument();
-    } finally {
-      if (originalDescriptor) {
-        Object.defineProperty(window, "matchMedia", originalDescriptor);
-      }
-    }
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(
+      screen.queryByTestId("crew-background-pill-dock"),
+    ).not.toBeInTheDocument();
   });
 
   it("renders redesigned scenario sections, live flow strip, full long CJK helper names, collapsible member chips, and single footer commitment", async () => {

@@ -16,6 +16,7 @@ import (
 )
 
 func TestMixedExpoAPNsFCMRoutingCoexistence(t *testing.T) {
+	t.Parallel()
 	_, apnsKeyPEM := generateTestAPNsKey(t, elliptic.P256())
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 
@@ -260,6 +261,7 @@ func TestMixedExpoAPNsFCMRoutingCoexistence(t *testing.T) {
 }
 
 func TestDirectBackendsWithoutExpoConfigured(t *testing.T) {
+	t.Parallel()
 	_, apnsKeyPEM := generateTestAPNsKey(t, elliptic.P256())
 	_, fcmKeyPEM := generateTestRSAKey(t, 2048)
 
@@ -349,6 +351,7 @@ func TestDirectBackendsWithoutExpoConfigured(t *testing.T) {
 }
 
 func TestParseTokenValidationEdgeCases(t *testing.T) {
+	t.Parallel()
 	validHex := strings.Repeat("aB", 32)
 	validCases := []struct {
 		raw       string

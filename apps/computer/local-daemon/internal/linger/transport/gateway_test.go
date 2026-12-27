@@ -436,16 +436,23 @@ func TestGatewayStreamEncodesRuntimeDiagnosticsRevision(t *testing.T) {
 	if _, leaked := envelope["windows_git_bash"]; leaked {
 		t.Fatalf("Runtime diagnostics envelope unexpectedly included windows_git_bash when nil: %+v", envelope)
 	}
+	if _, present := envelope["runtime_diagnostics_pending"]; present {
+		t.Fatalf("legacy Runtime diagnostics envelope included runtime_diagnostics_pending: %+v", envelope)
+	}
 
 	enabledTrue := true
 	if err := stream.Send(context.Background(), protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: "2", RunnerID: "computer-local",
 		Revision: 3, SentAt: time.Date(2026, 9, 1, 0, 0, 16, 0, time.UTC), Payload: diagnostics,
-		WindowsGitBash: &enabledTrue,
+		RuntimeDiagnosticsPending: &enabledTrue,
+		WindowsGitBash:            &enabledTrue,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	withBash := recvEnvelope(t, received)
+	if withBash["runtime_diagnostics_pending"] != true {
+		t.Fatalf("Runtime diagnostics envelope missing runtime_diagnostics_pending=true: %+v", withBash)
+	}
 	if withBash["windows_git_bash"] != true {
 		t.Fatalf("Runtime diagnostics envelope missing windows_git_bash=true: %+v", withBash)
 	}

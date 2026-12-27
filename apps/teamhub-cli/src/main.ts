@@ -19,6 +19,7 @@ process.exitCode = await runCli(process.argv.slice(2), {
   env: process.env,
   fetch: globalThis.fetch,
   timing,
+  stdin: process.stdin,
   stdout: (value) =>
     new Promise<void>((resolve, reject) => {
       process.stdout.write(value, (error) =>

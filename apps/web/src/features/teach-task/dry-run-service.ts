@@ -6,6 +6,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { Translate } from "@/i18n/language";
 import { sliceUnicodeCodePoints } from "@/lib/unicode-slice";
 
+import { teachTaskDryRunSummaryMessages as dm } from "./dry-run-summary.messages";
 import {
   containsSecretPattern,
   redactInlineSecrets,
@@ -46,13 +47,13 @@ export function evaluateDraftDryRunPreflight(
   const redlines = listActiveRedlineTexts(draft.approvalRedlines, t);
 
   if (draft.steps.length === 0) {
-    issues.push("Add at least one step to the playbook before testing.");
+    issues.push(t(dm.preflightNoSteps));
   }
   if (!draft.title.trim()) {
-    issues.push("Give this Skill a clear name.");
+    issues.push(t(dm.preflightNoTitle));
   }
   if (containsSecretPattern(markdown)) {
-    issues.push("Found unmasked secret-looking text in the Skill document.");
+    issues.push(t(dm.preflightUnmaskedSecret));
   }
 
   const maskedInputsProtected = draft.steps.filter(
@@ -141,10 +142,10 @@ export async function executeSafeSampleDryRun(input: {
   }
 
   const localSummary = [
-    `Verified ${preflight.checkedSteps} step(s)`,
-    `${preflight.maskedInputsProtected} masked input(s) protected`,
-    `${preflight.guardedRedlines} approval redline(s) active`,
-    safeSample ? `sample: ${safeSample}` : undefined,
+    t(dm.localSummarySteps, { count: preflight.checkedSteps }),
+    t(dm.localSummaryMasked, { count: preflight.maskedInputsProtected }),
+    t(dm.localSummaryRedlines, { count: preflight.guardedRedlines }),
+    safeSample ? t(dm.localSummarySample, { sample: safeSample }) : undefined,
   ]
     .filter(Boolean)
     .join(" · ");

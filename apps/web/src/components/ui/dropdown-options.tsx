@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import type { ComponentProps, ReactNode } from "react";
 
 /**

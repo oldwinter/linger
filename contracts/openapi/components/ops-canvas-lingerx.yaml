@@ -509,6 +509,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/OpsCanvasHandoffWire"
+        zones:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasProjectZone"
         layout:
           $ref: "#/components/schemas/OpsCanvasLayout"
 
@@ -1024,3 +1028,687 @@ components:
           $ref: "#/components/schemas/OpsCanvasHandoffRunReceipt"
         idempotentReplay:
           type: boolean
+
+    OpsCanvasZoneWikiRefKind:
+      type: string
+      enum:
+        - document
+        - wiki_page
+      x-enum-varnames:
+        - OpsCanvasZoneWikiRefKindDocument
+        - OpsCanvasZoneWikiRefKindWikiPage
+      description: Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+
+    OpsCanvasZoneMemberKind:
+      type: string
+      enum:
+        - room
+        - agent
+      x-enum-varnames:
+        - OpsCanvasZoneMemberKindRoom
+        - OpsCanvasZoneMemberKindAgent
+      description: Entity kind eligible for dynamic membership in a Project Context Zone.
+
+    OpsCanvasZoneWikiRefInput:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+      properties:
+        kind:
+          $ref: "#/components/schemas/OpsCanvasZoneWikiRefKind"
+        documentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wikiPageKey:
+          type: string
+          minLength: 1
+          maxLength: 512
+
+    OpsCanvasZoneWikiRef:
+      type: object
+      additionalProperties: false
+      required:
+        - refId
+        - kind
+        - title
+        - readOnly
+      properties:
+        refId:
+          type: string
+          minLength: 1
+          maxLength: 520
+        kind:
+          $ref: "#/components/schemas/OpsCanvasZoneWikiRefKind"
+        documentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wikiPageKey:
+          type: string
+          minLength: 1
+          maxLength: 512
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        readOnly:
+          type: boolean
+
+    OpsCanvasProjectZone:
+      type: object
+      additionalProperties: false
+      required:
+        - zoneId
+        - title
+        - sharedWikiRefs
+        - memberRoomIds
+        - memberAgentIds
+        - paused
+        - mountedSlotCount
+        - createdAt
+        - updatedAt
+      properties:
+        zoneId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        color:
+          type: string
+          maxLength: 16
+        sharedWikiRefs:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasZoneWikiRef"
+        memberRoomIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        memberAgentIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        paused:
+          type: boolean
+        pausedAt:
+          type: string
+          format: date-time
+        archivedAt:
+          type: string
+          format: date-time
+        mountedSlotCount:
+          type: integer
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasProjectZoneListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zones
+      properties:
+        zones:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasProjectZone"
+
+    CreateOpsCanvasProjectZoneRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        color:
+          type: string
+          maxLength: 16
+        sharedWikiRefs:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasZoneWikiRefInput"
+        memberRoomIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        memberAgentIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    OpsCanvasProjectZoneMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+        - idempotentReplay
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+        idempotentReplay:
+          type: boolean
+
+    UpdateOpsCanvasProjectZoneRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        color:
+          type: string
+          maxLength: 16
+        sharedWikiRefs:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasZoneWikiRefInput"
+        memberRoomIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        memberAgentIds:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+
+    OpsCanvasProjectZoneResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+
+    DeleteOpsCanvasProjectZoneResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zoneId
+        - deleted
+        - revokedMemberCount
+        - revokedSlotCount
+      properties:
+        zoneId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        deleted:
+          type: boolean
+        revokedMemberCount:
+          type: integer
+          minimum: 0
+        revokedSlotCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasZoneMemberMutationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - kind
+        - id
+      properties:
+        kind:
+          $ref: "#/components/schemas/OpsCanvasZoneMemberKind"
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    OpsCanvasZoneMemberMutationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+        - changed
+        - mountedRefCount
+        - revokedRefCount
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+        changed:
+          type: boolean
+        mountedRefCount:
+          type: integer
+          minimum: 0
+        revokedRefCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasProjectZonePauseResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+        - pausedHandoffWireCount
+        - cancelledPendingHandoffCount
+        - pausedRoutineCount
+        - untouchedRunningCount
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+        pausedHandoffWireCount:
+          type: integer
+          minimum: 0
+        cancelledPendingHandoffCount:
+          type: integer
+          minimum: 0
+        pausedRoutineCount:
+          type: integer
+          minimum: 0
+        untouchedRunningCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasProjectZoneResumeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+        - resumedHandoffWireCount
+        - resumedRoutineCount
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+        resumedHandoffWireCount:
+          type: integer
+          minimum: 0
+        resumedRoutineCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasProjectZoneArchiveResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - zone
+        - archived
+        - revokedMemberCount
+        - revokedSlotCount
+        - preservedRoomCount
+        - preservedAgentCount
+      properties:
+        zone:
+          $ref: "#/components/schemas/OpsCanvasProjectZone"
+        archived:
+          type: boolean
+        revokedMemberCount:
+          type: integer
+          minimum: 0
+        revokedSlotCount:
+          type: integer
+          minimum: 0
+        preservedRoomCount:
+          type: integer
+          minimum: 0
+        preservedAgentCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasMountedContextSlot:
+      type: object
+      additionalProperties: false
+      required:
+        - slotId
+        - zoneId
+        - zoneTitle
+        - refId
+        - kind
+        - title
+        - provenanceLabel
+        - readOnly
+      properties:
+        slotId:
+          type: string
+          minLength: 1
+          maxLength: 160
+        zoneId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        zoneTitle:
+          type: string
+          minLength: 1
+          maxLength: 120
+        refId:
+          type: string
+          minLength: 1
+          maxLength: 520
+        kind:
+          $ref: "#/components/schemas/OpsCanvasZoneWikiRefKind"
+        documentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wikiPageKey:
+          type: string
+          minLength: 1
+          maxLength: 512
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        provenanceLabel:
+          type: string
+          minLength: 1
+          maxLength: 200
+        excerpt:
+          type: string
+          maxLength: 1200
+        readOnly:
+          type: boolean
+
+    OpsCanvasMountedContextResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - targetKind
+        - targetId
+        - activeZoneIds
+        - mountedSlots
+        - renderedContextBlock
+        - renderedByteCount
+      properties:
+        targetKind:
+          $ref: "#/components/schemas/OpsCanvasZoneMemberKind"
+        targetId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        activeZoneIds:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        mountedSlots:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpsCanvasMountedContextSlot"
+        renderedContextBlock:
+          type: string
+          maxLength: 16000
+        renderedByteCount:
+          type: integer
+          minimum: 0
+
+    OpsCanvasMobileOutlineSectionKey:
+      type: string
+      enum:
+        - needs_you_approvals
+        - zones
+        - active_items
+      x-enum-varnames:
+        - OpsCanvasMobileOutlineSectionNeedsYouApprovals
+        - OpsCanvasMobileOutlineSectionZones
+        - OpsCanvasMobileOutlineSectionActiveItems
+      description: Fixed priority section order for mobile outline rendering.
+
+    OpsCanvasMobileOutlineApprovalKind:
+      type: string
+      enum:
+        - approval
+        - handoff_approval
+        - terminal_alert
+      x-enum-varnames:
+        - OpsCanvasMobileOutlineApprovalKindApproval
+        - OpsCanvasMobileOutlineApprovalKindHandoffApproval
+        - OpsCanvasMobileOutlineApprovalKindTerminalAlert
+      description: Category of red-light Needs-You item prioritized at the top of the mobile outline.
+
+    OpsCanvasMobileOutlineApprovalItem:
+      type: object
+      additionalProperties: false
+      required:
+        - nodeId
+        - kind
+        - title
+        - summary
+        - updatedAt
+      properties:
+        nodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/OpsCanvasMobileOutlineApprovalKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        summary:
+          type: string
+          maxLength: 160
+        approvalId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        wireId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        operationId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        roomId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        taskId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        agentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        zoneId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasMobileOutlineItem:
+      type: object
+      additionalProperties: false
+      required:
+        - nodeId
+        - kind
+        - title
+        - status
+        - summary
+        - updatedAt
+      properties:
+        nodeId:
+          type: string
+          minLength: 1
+          maxLength: 200
+        kind:
+          $ref: "#/components/schemas/OpsCanvasNodeKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        status:
+          $ref: "#/components/schemas/OpsCanvasNodeStatus"
+        summary:
+          type: string
+          maxLength: 160
+        roomId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        taskId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        agentId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        updatedAt:
+          type: string
+          format: date-time
+
+    OpsCanvasMobileOutlineZoneGroup:
+      type: object
+      additionalProperties: false
+      required:
+        - zoneId
+        - title
+        - paused
+        - sharedWikiRefCount
+        - memberRoomCount
+        - memberAgentCount
+        - redLightCount
+        - activeMemberCount
+        - items
+      properties:
+        zoneId:
+          type: string
+          minLength: 1
+          maxLength: 128
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        color:
+          type: string
+          maxLength: 16
+        paused:
+          type: boolean
+        sharedWikiRefCount:
+          type: integer
+          minimum: 0
+        memberRoomCount:
+          type: integer
+          minimum: 0
+        memberAgentCount:
+          type: integer
+          minimum: 0
+        redLightCount:
+          type: integer
+          minimum: 0
+        activeMemberCount:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          maxItems: 25
+          items:
+            $ref: "#/components/schemas/OpsCanvasMobileOutlineItem"
+
+    OpsCanvasMobileOutlineCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - needsYouCount
+        - zoneCount
+        - pausedZoneCount
+        - activeItemCount
+        - truncated
+      properties:
+        needsYouCount:
+          type: integer
+          minimum: 0
+        zoneCount:
+          type: integer
+          minimum: 0
+        pausedZoneCount:
+          type: integer
+          minimum: 0
+        activeItemCount:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+
+    OpsCanvasMobileOutlineResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generatedAt
+        - revision
+        - sectionOrder
+        - counts
+        - needsYouApprovals
+        - zones
+        - activeItems
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        revision:
+          type: string
+          minLength: 1
+          maxLength: 128
+        sectionOrder:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/OpsCanvasMobileOutlineSectionKey"
+        counts:
+          $ref: "#/components/schemas/OpsCanvasMobileOutlineCounts"
+        needsYouApprovals:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasMobileOutlineApprovalItem"
+        zones:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasMobileOutlineZoneGroup"
+        activeItems:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/OpsCanvasMobileOutlineItem"

@@ -126,6 +126,12 @@ func (s *Service) buildGatewayHandler() http.Handler {
 				return
 			}
 			s.handleAudioSpeech(w, r, boundary)
+		case r.URL.Path == "/v1/images/generations":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleImagesGenerations(w, r, boundary)
 		case r.URL.Path == "/v1/ocr":
 			if r.Method != http.MethodPost {
 				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
@@ -192,7 +198,7 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 	}
 	cfg := s.Config()
 	all := s.listAllModels(r.Context())
-	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil && s.ocr == nil {
+	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil && s.images == nil && s.ocr == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
 		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
@@ -245,6 +251,7 @@ func openAIModelObject(m ModelInfo, created int64) map[string]any {
 		"embedding":           m.HasCapability(CapabilityEmbedding),
 		"audio_transcription": m.HasCapability(CapabilityAudioTranscription),
 		"audio_speech":        m.HasCapability(CapabilityAudioSpeech),
+		"image_generation":    m.HasCapability(CapabilityImageGeneration),
 		"ocr":                 m.HasCapability(CapabilityOCR),
 	}
 	if m.ContextTokens > 0 {

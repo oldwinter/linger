@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ConfigStore,
   IMessageHandlesError,
+  isStandaloneGatewayInstall,
   normalizeIMessageHandle,
   normalizeIMessageHandles,
   openConfig,
@@ -55,6 +56,7 @@ describe("ConfigStore", () => {
     expect(store.get()).toEqual({
       workspaceGrants: [],
       appMode: "full",
+      standaloneGatewaySetup: false,
       gatewayConsole: { autoStartGateway: true },
       preventSleep: false,
       permissionsAsked: [],
@@ -115,6 +117,7 @@ describe("ConfigStore", () => {
         serverUrl: "http://127.0.0.1:3000",
         workspaceGrants: [],
         appMode: "full",
+        standaloneGatewaySetup: false,
         gatewayConsole: { autoStartGateway: true },
         preventSleep: false,
         permissionsAsked: [],
@@ -593,5 +596,31 @@ describe("normalizeIMessageHandles", () => {
     }
     expect(error).toBeInstanceOf(IMessageHandlesError);
     expect((error as IMessageHandlesError).code).toBe("too_many_handles");
+  });
+});
+
+describe("isStandaloneGatewayInstall", () => {
+  it("stays strictly fail-closed on managed full installs", () => {
+    const file = path.join(createTempDir(), "standalone-config.json");
+    const store = new ConfigStore(file);
+    expect(isStandaloneGatewayInstall(store.get())).toBe(false);
+
+    store.update({ appMode: "gateway", standaloneGatewaySetup: true });
+    expect(isStandaloneGatewayInstall(store.get())).toBe(true);
+
+    expect(
+      isStandaloneGatewayInstall({
+        standaloneGatewaySetup: true,
+        computerId: "cmp-existing",
+        localServer: false,
+      }),
+    ).toBe(false);
+    expect(
+      isStandaloneGatewayInstall({
+        standaloneGatewaySetup: true,
+        computerId: undefined,
+        localServer: true,
+      }),
+    ).toBe(false);
   });
 });

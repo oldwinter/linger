@@ -143,7 +143,8 @@ function PointedBackPage({
   page: WikiGraphNode;
 }) {
   const t = useT();
-  const title = page.title.trim() || page.id;
+  const title =
+    (typeof page.title === "string" ? page.title.trim() : "") || page.id;
   const plainBody = pointedBackPlainText(page.body);
   return (
     <section aria-label={t(m.pointedBackPage)} className="mt-4">

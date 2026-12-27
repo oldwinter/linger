@@ -168,7 +168,7 @@ const SUNDAY_ZINE_MOTION_AND_PRINT_CSS = `
 `;
 
 const BTN_BASE =
-  "inline-flex min-h-[44px] sm:min-h-[38px] cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-transparent px-3.5 text-[13px] font-medium leading-[1.2] transition-[background-color,border-color,color] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
+  "inline-flex min-h-[44px] sm:min-h-[38px] cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-transparent px-3.5 text-[13px] font-medium leading-[1.2] transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 const BTN_PRIMARY = `${BTN_BASE} bg-app-action text-app-action-foreground enabled:hover:bg-app-action-hover`;
 const BTN_GHOST = `${BTN_BASE} border-app-border-strong bg-app-surface text-app-ink enabled:hover:border-app-border-interactive enabled:hover:bg-app-hover`;
 const BTN_ACTIVE = `${BTN_BASE} border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]`;

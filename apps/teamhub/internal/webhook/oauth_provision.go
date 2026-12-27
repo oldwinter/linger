@@ -1108,6 +1108,9 @@ func validatePublicWebhookOrigin(raw string, allowLoopbackForTest bool) (string,
 	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
 		return "", fmt.Errorf("public webhook callback host: %w", err)
 	}
+	if err := validatePublicWebhookHostname(parsed, host); err != nil {
+		return "", err
+	}
 	return strings.TrimRight("https://"+parsed.Host, "/"), nil
 }
 

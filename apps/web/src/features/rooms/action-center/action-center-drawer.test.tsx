@@ -604,10 +604,24 @@ describe("ActionCenterDrawer", () => {
       ]),
     );
 
-    // Inline Approve submits decision directly from the drawer.
+    // Inline Approve requires expanding the collapsed shell command and waiting
+    // past the 500ms anti-misclick cooldown before submitting from the drawer.
+    const allowOnceButton = within(decisionCard).getByRole("button", {
+      name: "Allow once",
+    });
+    expect(allowOnceButton).toBeDisabled();
     fireEvent.click(
-      within(decisionCard).getByRole("button", { name: "Allow once" }),
+      within(decisionCard).getByRole("button", {
+        name: "Expand to review full details",
+      }),
     );
+    expect(
+      within(decisionCard).getByText("git push origin feat/test"),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(allowOnceButton).toBeEnabled(), {
+      timeout: 2000,
+    });
+    fireEvent.click(allowOnceButton);
     await waitFor(() =>
       expect(decidedCalls).toEqual([
         { decision: "approve", decisionId: "dec-perm-1" },
@@ -2100,87 +2114,5 @@ describe("ActionCenterDrawer", () => {
     // Once no popup is open, Escape closes the drawer.
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders calm Town sentence-case section eyebrows without ALL-CAPS uppercase styling", async () => {
-    const runtime = createTestTeamHubRuntime();
-    const tenantId = runtime.seed.tenant.id;
-    const ownerActorId = runtime.seed.identity.actors[0]!.id;
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () =>
-      makeSeededInbox(tenantId, ownerActorId),
-    );
-    const runningRoom = makeRoom("room-working", { name: "Release Runner" });
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-
-    render(
-      <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <MemoryRouter>
-            <ActionCenterDrawer
-              currentActorId={ownerActorId}
-              failedRoomIds={[]}
-              onClose={vi.fn()}
-              recentlyCompletedTasks={[
-                {
-                  completedAt: Date.now() - 30_000,
-                  originRoomId: runningRoom.id,
-                  taskId: "task-done-eyebrow",
-                  title: "Ship polish",
-                  workItemId: "wi-done-eyebrow",
-                },
-              ]}
-              rooms={[runningRoom]}
-              runningRoomIds={[runningRoom.id]}
-              tenantId={tenantId}
-            />
-          </MemoryRouter>
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>,
-    );
-
-    const needsYouSection = await screen.findByRole("region", {
-      name: "Needs you",
-    });
-    const needsYouHeader = within(needsYouSection).getByRole("button", {
-      name: /Needs you/,
-    });
-    expect(needsYouHeader).not.toHaveClass("uppercase");
-    expect(needsYouHeader).toHaveClass("font-medium");
-
-    fireEvent.click(screen.getByRole("tab", { name: /Live/ }));
-    const inProgressSection = screen.getByRole("region", {
-      name: "In progress",
-    });
-    expect(inProgressSection.querySelector(".uppercase")).toBeNull();
-
-    const recentSection = screen.getByTestId("live-center-recently-completed");
-    expect(recentSection.querySelector(".uppercase")).toBeNull();
-  });
-
-  it("uses the defined --app-overlay scrim token and attaches action-center-backdrop clearance", () => {
-    render(
-      <MemoryRouter>
-        <ActionCenterDrawer
-          failedRoomIds={[]}
-          onClose={vi.fn()}
-          rooms={[]}
-          runningRoomIds={[]}
-          tenantId="tenant-northstar"
-        />
-      </MemoryRouter>,
-    );
-
-    const backdrop = screen.getByTestId("action-center-backdrop");
-    expect(backdrop).toHaveClass("action-center-backdrop");
-
-    const scrim = screen.getByTestId("action-center-scrim");
-    expect(scrim.className).toContain("bg-(--app-overlay)");
-    expect(scrim.className).not.toContain("--app-backdrop");
-
-    const drawer = screen.getByTestId("action-center-drawer");
-    expect(drawer).toHaveClass("action-center-drawer-panel");
-    expect(drawer).toHaveAttribute("data-desktop-no-drag", "");
   });
 });

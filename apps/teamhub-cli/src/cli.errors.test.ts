@@ -111,6 +111,8 @@ describe("command errors name what to fix", () => {
             },
           ],
         },
+        next_action: "fix_arguments",
+        retryable: false,
       },
     });
   });
@@ -418,6 +420,8 @@ describe("command errors name what to fix", () => {
         group: "tracking-items",
         commands: ["list", "add", "update", "done"],
       },
+      next_action: "fix_arguments",
+      retryable: false,
     });
     const text = await run(["tracking-items", "ad"]);
     expect(text.stderr).toContain(
@@ -556,6 +560,8 @@ describe("command errors name what to fix", () => {
       code: "usage",
       message:
         'Unknown option "--bogus". Run teamhub --help for the command list.',
+      next_action: "fix_arguments",
+      retryable: false,
     });
   });
 
@@ -628,6 +634,8 @@ describe("command errors name what to fix", () => {
           "Could not protect local recovery metadata (UNSAFE_OWNER). Check workspace ownership and permissions before retrying.",
         command: "docs list",
         details: { reason: "UNSAFE_OWNER" },
+        next_action: "inspect_error",
+        retryable: false,
       },
     });
   });

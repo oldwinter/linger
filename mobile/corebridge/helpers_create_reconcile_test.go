@@ -17,6 +17,7 @@ import (
 )
 
 func TestHelpersCreateReconcilesAuthoritativeReceiptsAcrossStaleIncompleteFailedRefreshPartialRetryAndHostSwitch(t *testing.T) {
+	t.Parallel()
 	newHelperEnv := func(t *testing.T, idPrefix string) (*testutil.FakeServer, *httptest.Server, *sync.Mutex, *int, *int, *atomic.Bool, *atomic.Bool, *atomic.Bool, *atomic.Bool) {
 		t.Helper()
 		f, err := testutil.NewFakeServer(false)

@@ -39,6 +39,8 @@ import { commandPaletteLingerxMessages } from "@/features/search/command-palette
 import { subscribeCommandPalettePins } from "@/features/search/command-palette-lingerx/command-palette-pins-storage";
 import { sidebarStreamMessages } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream.messages";
 import { subscribeSidebarStreamPreferences } from "@/features/rooms/sidebar-stream-lingerx/sidebar-stream-storage";
+import { subscribeRememberedAgentModelReasoningEfforts } from "@/features/rooms/members/model-reasoning-effort-memory";
+import { b14aModelCalmExportMessages } from "@/i18n/b14a-model-calm-export.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -91,6 +93,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     commandPaletteLingerxMessages.browserPreferenceLabel,
   "features/rooms/sidebar-stream-lingerx/sidebar-stream-storage.ts":
     sidebarStreamMessages.browserPreferenceLabel,
+  "features/rooms/members/model-reasoning-effort-memory.ts":
+    b14aModelCalmExportMessages.browserPreferenceLabel,
 };
 
 /**
@@ -146,6 +150,7 @@ export function BrowserPreferencesSettings({
       subscribeSendShortcutPreference(refresh),
       subscribeCommandPalettePins(refresh),
       subscribeSidebarStreamPreferences(refresh),
+      subscribeRememberedAgentModelReasoningEfforts(refresh),
     ];
     refresh();
     return () => {

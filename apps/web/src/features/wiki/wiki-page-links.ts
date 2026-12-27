@@ -34,7 +34,10 @@ export function wikiPageHrefs(
 export function useWikiPageHrefs(tenantId: string) {
   const documents = useWikiDocuments(tenantId);
   const pages = useMemo(
-    () => documents.data?.pages.flatMap((page) => page.items) ?? [],
+    () =>
+      documents.data?.pages.flatMap((page) =>
+        Array.isArray(page?.items) ? page.items : [],
+      ) ?? [],
     [documents.data],
   );
   return useMemo(() => wikiPageHrefs(tenantId, pages), [pages, tenantId]);

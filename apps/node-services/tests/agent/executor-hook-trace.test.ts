@@ -2,18 +2,21 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { FeatureDeclaration } from "../../src/agent/agent-features/contracts.js";
 import type { BuiltinFeatureHost } from "../../src/agent/agent-features/host-ports.js";
-import { createAgentContextHost } from "../../src/agent/executor/workspace.js";
 import type { AgentManager } from "../../src/agent/executor/agent-manager-api.js";
-import { createAgentManagerApplication } from "../../src/agent/executor/application.js";
 import { createInMemoryGhostStore } from "./test-support/in-memory-ghost-store.js";
-import {
-  type ContextRuntimeBackendActivation,
-  createContextViewSessions,
-} from "../../src/agent/executor/activation.js";
-import { createLocalContextRuntimeBackend } from "../../src/agent/executor/local-backend.js";
+import type { ContextRuntimeBackendActivation } from "../../src/agent/executor/activation.js";
 import { createInMemoryExecutionContextStore } from "./test-support/in-memory-execution-context-store.js";
 import type { ExecutionContextRef } from "../../src/agent/executor/context-ref.js";
 import type { LocalRuntimeSettings } from "../../src/agent/runtime-settings.js";
@@ -46,7 +49,7 @@ import { TestContextRuntimeState } from "./test-support/context-runtime-state.js
 type TraceEntry = Readonly<Record<string, unknown>>;
 type TimerContext = Parameters<BuiltinFeatureHost["timers"]["set"]>[0];
 
-const recorder = vi.hoisted(() => ({
+const recorder = {
   entries: [] as Record<string, unknown>[],
   /** Ports of the throwing feature that throw in the current scenario. */
   throwingPorts: new Set<string>(),
@@ -55,216 +58,240 @@ const recorder = vi.hoisted(() => ({
   record(entry: Record<string, unknown>) {
     this.entries.push(entry);
   },
-}));
+};
 
-vi.mock("../../src/agent/agent-features/builtin.js", async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import("../../src/agent/agent-features/builtin.js")
-    >();
+let createAgentContextHost: typeof import("../../src/agent/executor/workspace.js").createAgentContextHost;
+let createAgentManagerApplication: typeof import("../../src/agent/executor/application.js").createAgentManagerApplication;
+let createContextViewSessions: typeof import("../../src/agent/executor/activation.js").createContextViewSessions;
+let createLocalContextRuntimeBackend: typeof import("../../src/agent/executor/local-backend.js").createLocalContextRuntimeBackend;
+
+beforeAll(async () => {
+  vi.resetModules();
+  const actual = await vi.importActual<
+    typeof import("../../src/agent/agent-features/builtin.js")
+  >("../../src/agent/agent-features/builtin.js");
   const compose = await import("../../src/agent/agent-features/compose.js");
   const { mergePromptInputContribution } =
     await import("../../src/agent/prompt/input-contribution-merger.js");
-  const record = (entry: Record<string, unknown>) => recorder.record(entry);
-  const thrower = (port: string) => {
-    if (!recorder.throwingPorts.has(port)) return;
-    record({ hook: port, feature: "trace-failing", threw: true });
-    throw new Error(`trace-failing ${port}`);
-  };
-  // Handlers of one port run in feature-id order when no feature orders
-  // itself after another, so this id sorts before the recorder: each throw
-  // precedes the recorder's call of the same port, and a throwing
-  // maintenance decision still lets the recorder decide.
-  const throwingFeature: FeatureDeclaration = {
-    id: "trace-failing",
-    context: {
-      ports: {
-        prepareInput: {},
-        onRunEvent: {},
-        onRunTerminal: {},
-        onTimer: {},
-        decideMaintenance: {},
-        onMaintenance: {},
+  vi.doMock("../../src/agent/agent-features/builtin.js", () => {
+    const record = (entry: Record<string, unknown>) => recorder.record(entry);
+    const thrower = (port: string) => {
+      if (!recorder.throwingPorts.has(port)) return;
+      record({ hook: port, feature: "trace-failing", threw: true });
+      throw new Error(`trace-failing ${port}`);
+    };
+    // Handlers of one port run in feature-id order when no feature orders
+    // itself after another, so this id sorts before the recorder: each throw
+    // precedes the recorder's call of the same port, and a throwing
+    // maintenance decision still lets the recorder decide.
+    const throwingFeature: FeatureDeclaration = {
+      id: "trace-failing",
+      context: {
+        ports: {
+          prepareInput: {},
+          onRunEvent: {},
+          onRunTerminal: {},
+          onTimer: {},
+          decideMaintenance: {},
+          onMaintenance: {},
+        },
+        create: () => ({
+          prepareInput: () => {
+            thrower("prepareInput");
+            return null;
+          },
+          onRunEvent: () => {
+            thrower("onRunEvent");
+            return null;
+          },
+          onRunTerminal: () => thrower("onRunTerminal"),
+          onTimer: () => thrower("onTimer"),
+          decideMaintenance: () => {
+            thrower("decideMaintenance");
+            return null;
+          },
+          onMaintenance: () => thrower("onMaintenance"),
+        }),
       },
-      create: () => ({
-        prepareInput: () => {
-          thrower("prepareInput");
-          return null;
+    };
+    const recordingFeature: FeatureDeclaration = {
+      id: "trace-recorder",
+      context: {
+        ports: {
+          onContextBound: {},
+          contributeContextInstructions: {},
+          contributeNotificationContext: {},
+          prepareInput: {},
+          afterInboxInputAccepted: {},
+          onTimer: {},
+          onRunTerminal: {},
+          onRunEvent: {},
+          decideMaintenance: {},
+          onMaintenance: {},
         },
-        onRunEvent: () => {
-          thrower("onRunEvent");
-          return null;
-        },
-        onRunTerminal: () => thrower("onRunTerminal"),
-        onTimer: () => thrower("onTimer"),
-        decideMaintenance: () => {
-          thrower("decideMaintenance");
-          return null;
-        },
-        onMaintenance: () => thrower("onMaintenance"),
-      }),
-    },
-  };
-  const recordingFeature: FeatureDeclaration = {
-    id: "trace-recorder",
-    context: {
-      ports: {
-        onContextBound: {},
-        contributeContextInstructions: {},
-        contributeNotificationContext: {},
-        prepareInput: {},
-        afterInboxInputAccepted: {},
-        onTimer: {},
-        onRunTerminal: {},
-        onRunEvent: {},
-        decideMaintenance: {},
-        onMaintenance: {},
+        create: () => ({
+          onContextBound: (context, input) => {
+            recorder.boundContext = context;
+            record({
+              hook: "context.onContextBound",
+              context: context.ref,
+              bootstrap: input.bootstrap,
+            });
+            return {
+              stop: async () => record({ hook: "context.source.stop" }),
+            };
+          },
+          contributeContextInstructions: (_view, facts) => {
+            record({ hook: "context.contributeContextInstructions", facts });
+            return undefined;
+          },
+          contributeNotificationContext: (_view, input) => {
+            record({
+              hook: "context.contributeNotificationContext",
+              inboxId: input.inboxId,
+            });
+            return [];
+          },
+          prepareInput: (_view, message) => {
+            record({
+              hook: "context.prepareInput",
+              messageId: message.messageId,
+            });
+            return null;
+          },
+          afterInboxInputAccepted: (_context, fact) =>
+            record({
+              hook: "context.afterInboxInputAccepted",
+              inputId: fact.inputId,
+            }),
+          onTimer: (_context, name) =>
+            record({ hook: "context.onTimer", name }),
+          onRunTerminal: (_context, event) =>
+            record({
+              hook: "context.onRunTerminal",
+              runId: event.runId,
+              terminal: event.terminal.type,
+            }),
+          onRunEvent: (_view, event) => {
+            record({ hook: "context.onRunEvent", event: event.type });
+            return null;
+          },
+          decideMaintenance: (_view, trigger) => {
+            record({ hook: "context.decideMaintenance", trigger });
+            return trigger.kind === "timer" &&
+              trigger.name === MAINTENANCE_TIMER
+              ? { kind: "compact", reason: "trace" }
+              : null;
+          },
+          onMaintenance: (_context, event) =>
+            record({
+              hook: "context.onMaintenance",
+              phase: event.phase,
+              trigger: event.trigger,
+              ...(event.phase === "finished"
+                ? { outcome: event.outcome.status }
+                : {}),
+            }),
+        }),
       },
-      create: () => ({
-        onContextBound: (context, input) => {
-          recorder.boundContext = context;
-          record({
-            hook: "context.onContextBound",
-            context: context.ref,
-            bootstrap: input.bootstrap,
-          });
-          return {
-            stop: async () => record({ hook: "context.source.stop" }),
-          };
-        },
-        contributeContextInstructions: (_view, facts) => {
-          record({ hook: "context.contributeContextInstructions", facts });
-          return undefined;
-        },
-        contributeNotificationContext: (_view, input) => {
-          record({
-            hook: "context.contributeNotificationContext",
-            inboxId: input.inboxId,
-          });
-          return [];
-        },
-        prepareInput: (_view, message) => {
-          record({
-            hook: "context.prepareInput",
-            messageId: message.messageId,
-          });
-          return null;
-        },
-        afterInboxInputAccepted: (_context, fact) =>
-          record({
-            hook: "context.afterInboxInputAccepted",
-            inputId: fact.inputId,
-          }),
-        onTimer: (_context, name) => record({ hook: "context.onTimer", name }),
-        onRunTerminal: (_context, event) =>
-          record({
-            hook: "context.onRunTerminal",
-            runId: event.runId,
-            terminal: event.terminal.type,
-          }),
-        onRunEvent: (_view, event) => {
-          record({ hook: "context.onRunEvent", event: event.type });
-          return null;
-        },
-        decideMaintenance: (_view, trigger) => {
-          record({ hook: "context.decideMaintenance", trigger });
-          return trigger.kind === "timer" && trigger.name === MAINTENANCE_TIMER
-            ? { kind: "compact", reason: "trace" }
-            : null;
-        },
-        onMaintenance: (_context, event) =>
-          record({
-            hook: "context.onMaintenance",
-            phase: event.phase,
-            trigger: event.trigger,
-            ...(event.phase === "finished"
-              ? { outcome: event.outcome.status }
-              : {}),
-          }),
-      }),
-    },
-    activation: {
-      ports: { prepareRuntime: {} },
-      create: () => ({
-        prepareRuntime: async (view, input) => {
-          record({
-            hook: "activation.prepareRuntime",
-            context: view.ref,
-            newSession: input.newSession ?? false,
-          });
-          return {
-            checkNextRun: async () => {
-              record({ hook: "activation.checkNextRun" });
-              return true;
-            },
-            release: async () => record({ hook: "activation.release" }),
-          };
-        },
-      }),
-    },
-    run: {
-      ports: { prepareRunInput: {} },
-      create: () => ({
-        prepareRunInput: async (_view, input) => {
-          record({ hook: "run.prepareRunInput", text: input.text });
-          return input;
-        },
-      }),
-    },
-  };
-  const MAINTENANCE_TIMER = "trace-recorder.maintain";
-  return {
-    ...actual,
-    createBuiltinAgentFeatures: (
-      input: Parameters<typeof actual.createBuiltinAgentFeatures>[0],
-    ) => {
-      const builtin = actual.createBuiltinAgentFeatures(input);
-      return {
-        ...builtin,
-        composeContext: ({
-          context,
-          host,
-          logger,
-        }: Parameters<typeof builtin.composeContext>[0]) => {
-          recorder.host = host;
-          return compose.composeContextFeatures({
+      activation: {
+        ports: { prepareRuntime: {} },
+        create: () => ({
+          prepareRuntime: async (view, input) => {
+            record({
+              hook: "activation.prepareRuntime",
+              context: view.ref,
+              newSession: input.newSession ?? false,
+            });
+            return {
+              checkNextRun: async () => {
+                record({ hook: "activation.checkNextRun" });
+                return true;
+              },
+              release: async () => record({ hook: "activation.release" }),
+            };
+          },
+        }),
+      },
+      run: {
+        ports: { prepareRunInput: {} },
+        create: () => ({
+          prepareRunInput: async (_view, input) => {
+            record({ hook: "run.prepareRunInput", text: input.text });
+            return input;
+          },
+        }),
+      },
+    };
+    const MAINTENANCE_TIMER = "trace-recorder.maintain";
+    return {
+      ...actual,
+      createBuiltinAgentFeatures: (
+        input: Parameters<typeof actual.createBuiltinAgentFeatures>[0],
+      ) => {
+        const builtin = actual.createBuiltinAgentFeatures(input);
+        return {
+          ...builtin,
+          composeContext: ({
             context,
-            features: [
-              ...builtin.contextDeclarations(host),
-              throwingFeature,
-              recordingFeature,
-            ],
-            mergeInputContribution: mergePromptInputContribution,
-            ...(logger ? { logger } : {}),
-          });
-        },
-        composeActivation: ({
-          view,
-          logger,
-        }: Parameters<typeof builtin.composeActivation>[0]) =>
-          compose.composeActivationFeatures({
+            host,
+            logger,
+          }: Parameters<typeof builtin.composeContext>[0]) => {
+            recorder.host = host;
+            return compose.composeContextFeatures({
+              context,
+              features: [
+                ...builtin.contextDeclarations(host),
+                throwingFeature,
+                recordingFeature,
+              ],
+              mergeInputContribution: mergePromptInputContribution,
+              ...(logger ? { logger } : {}),
+            });
+          },
+          composeActivation: ({
             view,
-            features: [...builtin.activationDeclarations, recordingFeature],
-            ...(logger ? { logger } : {}),
-          }),
-        composeRun: ({
-          view,
-          backend,
-          logger,
-        }: Parameters<typeof builtin.composeRun>[0]) =>
-          compose.composeRunFeatures({
+            logger,
+          }: Parameters<typeof builtin.composeActivation>[0]) =>
+            compose.composeActivationFeatures({
+              view,
+              features: [...builtin.activationDeclarations, recordingFeature],
+              ...(logger ? { logger } : {}),
+            }),
+          composeRun: ({
             view,
-            features: [...builtin.runDeclarations(backend), recordingFeature],
-            ...(logger ? { logger } : {}),
-          }),
-      };
-    },
-  };
+            backend,
+            logger,
+          }: Parameters<typeof builtin.composeRun>[0]) =>
+            compose.composeRunFeatures({
+              view,
+              features: [...builtin.runDeclarations(backend), recordingFeature],
+              ...(logger ? { logger } : {}),
+            }),
+        };
+      },
+    };
+  });
+
+  vi.doMock("../../src/agent/executor/local-backend.js", () => ({
+    createLocalContextRuntimeBackend: vi.fn(),
+  }));
+
+  ({ createAgentContextHost } =
+    await import("../../src/agent/executor/workspace.js"));
+  ({ createAgentManagerApplication } =
+    await import("../../src/agent/executor/application.js"));
+  ({ createContextViewSessions } =
+    await import("../../src/agent/executor/activation.js"));
+  ({ createLocalContextRuntimeBackend } =
+    await import("../../src/agent/executor/local-backend.js"));
 });
 
-vi.mock("../../src/agent/executor/local-backend.js", () => ({
-  createLocalContextRuntimeBackend: vi.fn(),
-}));
+afterAll(() => {
+  vi.doUnmock("../../src/agent/agent-features/builtin.js");
+  vi.doUnmock("../../src/agent/executor/local-backend.js");
+  vi.resetModules();
+});
 
 const MAINTENANCE_TIMER = "trace-recorder.maintain";
 

@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
 import { GlobalSearchDialog } from "@/features/search/global-search-dialog";
+import { setGlobalSearchDebounceMsForTest } from "@/features/search/use-global-search-results";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoom,
@@ -30,6 +31,7 @@ import { ArchivedRoomsSection } from "../archived-rooms-section";
 import { clearLocalQueuedPromptsStorage } from "../room-drafts";
 import { teamHubIdentityQueryKey } from "../room-queries";
 import { SideChatStrip } from "../side-chat/side-chat-strip";
+import { setArchivedSearchDebounceMsForTest } from "./archived-inline-search";
 import {
   filterArchivedRoomsLocally,
   intersectArchivedMessageHits,
@@ -159,6 +161,8 @@ function setNavigatorOnline(online: boolean) {
 }
 
 beforeEach(() => {
+  setArchivedSearchDebounceMsForTest(10);
+  setGlobalSearchDebounceMsForTest(0);
   installMemorySessionStorage();
   clearClosedSideChatStack();
   clearToasts();
@@ -338,7 +342,7 @@ describe("N2 Pillar 1: Archived Conversations Inline Content Search", () => {
 
     // 1 ASCII char stays below backend threshold (no remote call).
     fireEvent.change(input, { target: { value: "q" } });
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(pendingRequests).toHaveLength(0);
 
     // Query 1: "budget" (triggers backend request #1).
@@ -471,7 +475,7 @@ describe("N2 Pillar 1: Archived Conversations Inline Content Search", () => {
       setNavigatorOnline(false);
     });
     fireEvent.change(input, { target: { value: "Launch" } });
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(getSpy).not.toHaveBeenCalled();
     expect(screen.getByRole("link", { name: "Launch Retro" })).toBeVisible();
     expect(

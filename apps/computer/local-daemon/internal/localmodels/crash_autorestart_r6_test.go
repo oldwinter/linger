@@ -16,6 +16,7 @@ import (
 // stays with the settlement owner — a rollback fence cannot enter while
 // the queued operation is active again.
 func TestR6Queued202TransferBlocksRollbackFence(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -89,6 +90,7 @@ func TestR6Queued202TransferBlocksRollbackFence(t *testing.T) {
 // P1-1: hidden (missing) row during a 202 corrective-unload drain is not
 // settlement; ownership survives until a fresh idle row confirms.
 func TestR6HiddenRowDuring202DrainStaysBusy(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "3"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -148,6 +150,7 @@ func TestR6HiddenRowDuring202DrainStaysBusy(t *testing.T) {
 // P1-3: legacy HEALTH failures without an explicit producer signal (empty
 // detail, license-expired) never schedule.
 func TestR6LegacyUntypedHealthNoTimer(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, detail string }{
 		{name: "empty_detail", detail: ""},
 		{name: "license_expired", detail: "health check failed: license expired"},
@@ -171,6 +174,7 @@ func TestR6LegacyUntypedHealthNoTimer(t *testing.T) {
 // P1-4: stale admission at final pre-I/O defers without charging the
 // breaker; recovery runs cleanly once fresh owner reads resume.
 func TestR6CarriedAdmissionRecoversWithoutCharge(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	ownerInner := newR3StubBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -238,6 +242,7 @@ func TestR6CarriedAdmissionRecoversWithoutCharge(t *testing.T) {
 
 // P1-7: external Stop before the 401/404 fallback POST prevents it.
 func TestR6StopBeforeFallbackPost(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{}, 1)
 	releaseAdmin := make(chan struct{})
 	var fallbackPosts atomic.Int32

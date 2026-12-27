@@ -293,36 +293,26 @@ export function SidebarFilterSortMenu({
         label,
         onSelect: () => onChangeFilterMode(option.mode),
         title: t(option.title),
-        trailing: (
-          <span className="flex shrink-0 items-center gap-1.5">
-            {showCount ? (
-              option.mode === "running" ? (
-                <span
-                  aria-hidden="true"
-                  className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-(--app-status-success-text) tabular-nums"
-                  data-testid="filter-option-running-count"
-                >
-                  <CalmStatusDot tone="running" />
-                  <span>{formatCompactCount(count)}</span>
-                </span>
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className="text-[11px] leading-none font-medium text-app-muted tabular-nums"
-                  data-testid={`filter-option-${option.mode}-count`}
-                >
-                  {formatCompactCount(count)}
-                </span>
-              )
-            ) : null}
-            <kbd
+        trailing: showCount ? (
+          option.mode === "running" ? (
+            <span
               aria-hidden="true"
-              className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] border border-border/80 bg-muted/65 px-1 font-mono text-[10px] leading-none font-medium text-app-muted tabular-nums"
+              className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-none font-medium text-(--app-status-success-text) tabular-nums"
+              data-testid="filter-option-running-count"
             >
-              {option.shortcut}
-            </kbd>
-          </span>
-        ),
+              <CalmStatusDot tone="running" />
+              <span>{formatCompactCount(count)}</span>
+            </span>
+          ) : (
+            <span
+              aria-hidden="true"
+              className="shrink-0 text-[11px] leading-none font-medium text-app-muted tabular-nums"
+              data-testid={`filter-option-${option.mode}-count`}
+            >
+              {formatCompactCount(count)}
+            </span>
+          )
+        ) : undefined,
       };
     });
 

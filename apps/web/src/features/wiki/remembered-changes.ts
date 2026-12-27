@@ -33,10 +33,11 @@ const modules = [
  */
 export function previousRememberedRevision(profile: {
   current?: TeamHubPersonalProfileRevision;
-  history: readonly TeamHubPersonalProfileRevision[];
+  history?: readonly TeamHubPersonalProfileRevision[] | null;
 }) {
   const currentId = profile.current?.id;
-  return profile.history.find((revision) => revision.id !== currentId);
+  const history = Array.isArray(profile.history) ? profile.history : [];
+  return history.find((revision) => revision?.id !== currentId);
 }
 
 export function rememberedPath(tenantId: string) {
@@ -52,27 +53,42 @@ export function memoryChanges(
   const changes: MemoryChange[] = [];
   const nameLabel = t(sub.profileFieldName);
   const overviewLabel = t(sub.profileFieldOverview);
-  if (!previous || previous.name !== current.name) {
-    changes.push(
-      textChange(nameLabel, nameLabel, previous?.name, current.name),
-    );
+  const currentName = typeof current?.name === "string" ? current.name : "";
+  const previousName =
+    typeof previous?.name === "string" ? previous.name : undefined;
+  if (!previous || previousName !== currentName) {
+    changes.push(textChange(nameLabel, nameLabel, previousName, currentName));
   }
   for (const [key, sectionMessage] of modules) {
     const section = t(sectionMessage);
-    const next = current[key];
+    const next = current?.[key];
     const prior = previous?.[key];
-    if ((prior?.overview ?? "") !== next.overview) {
+    const nextOverview =
+      typeof next?.overview === "string" ? next.overview : "";
+    const priorOverview =
+      typeof prior?.overview === "string" ? prior.overview : "";
+    if (priorOverview !== nextOverview) {
       changes.push(
-        textChange(section, overviewLabel, prior?.overview, next.overview),
+        textChange(section, overviewLabel, prior?.overview, nextOverview),
       );
     }
-    changes.push(...pointChanges(section, prior?.points ?? [], next.points));
+    changes.push(
+      ...pointChanges(
+        section,
+        Array.isArray(prior?.points) ? prior.points : [],
+        Array.isArray(next?.points) ? next.points : [],
+      ),
+    );
     if (key === "background") {
       changes.push(
         ...timelineChanges(
           section,
-          previous?.background.timeline ?? [],
-          current.background.timeline,
+          Array.isArray(previous?.background?.timeline)
+            ? previous.background.timeline
+            : [],
+          Array.isArray(current?.background?.timeline)
+            ? current.background.timeline
+            : [],
         ),
       );
     }
@@ -86,8 +102,8 @@ function textChange(
   before: string | undefined,
   after: string,
 ): MemoryChange {
-  const prior = before?.trim() ?? "";
-  const next = after.trim();
+  const prior = typeof before === "string" ? before.trim() : "";
+  const next = typeof after === "string" ? after.trim() : "";
   if (!prior) return { section, kind: "added", label, after: next };
   if (!next) return { section, kind: "removed", label, before: prior };
   return { section, kind: "changed", label, before: prior, after: next };
@@ -100,8 +116,12 @@ function pointChanges(
 ) {
   return keyedChanges(
     section,
-    before.map((point) => [point.title, pointText(point)] as const),
-    after.map((point) => [point.title, pointText(point)] as const),
+    before
+      .filter((point): point is ProfilePoint => Boolean(point))
+      .map((point) => [point.title ?? "", pointText(point)] as const),
+    after
+      .filter((point): point is ProfilePoint => Boolean(point))
+      .map((point) => [point.title ?? "", pointText(point)] as const),
   );
 }
 
@@ -112,8 +132,16 @@ function timelineChanges(
 ) {
   return keyedChanges(
     section,
-    before.map((entry) => [timelineKey(entry), timelineText(entry)] as const),
-    after.map((entry) => [timelineKey(entry), timelineText(entry)] as const),
+    before
+      .filter((entry): entry is TeamHubPersonalProfileTimelineEntry =>
+        Boolean(entry),
+      )
+      .map((entry) => [timelineKey(entry), timelineText(entry)] as const),
+    after
+      .filter((entry): entry is TeamHubPersonalProfileTimelineEntry =>
+        Boolean(entry),
+      )
+      .map((entry) => [timelineKey(entry), timelineText(entry)] as const),
   );
 }
 
@@ -147,17 +175,23 @@ function keyedChanges(
 }
 
 function pointText(point: ProfilePoint) {
-  return [point.text.trim(), ...point.items.map((item: string) => item.trim())]
-    .filter(Boolean)
-    .join("\n");
+  const lead = typeof point?.text === "string" ? point.text.trim() : "";
+  const items = Array.isArray(point?.items)
+    ? point.items
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+    : [];
+  return [lead, ...items].filter(Boolean).join("\n");
 }
 
 function timelineKey(entry: TeamHubPersonalProfileTimelineEntry) {
-  return `${entry.period} · ${entry.organization}`;
+  return `${entry.period ?? ""} · ${entry.organization ?? ""}`;
 }
 
 function timelineText(entry: TeamHubPersonalProfileTimelineEntry) {
-  return [entry.role, entry.description, ...entry.details]
+  const details = Array.isArray(entry?.details) ? entry.details : [];
+  return [entry.role, entry.description, ...details]
+    .filter((part): part is string => typeof part === "string")
     .map((part) => part.trim())
     .filter(Boolean)
     .join("\n");

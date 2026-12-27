@@ -6,6 +6,7 @@ import (
 )
 
 func TestResolveDaemonProcessStartMsReturnsZeroWhenLookupFails(t *testing.T) {
+	t.Parallel()
 	selfPID := os.Getpid()
 
 	if got := resolveDaemonProcessStartMs(selfPID, func(int) (int64, bool) { return 0, false }); got != 0 {

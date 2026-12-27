@@ -451,6 +451,7 @@ func captureTerminalPath(ctx context.Context, source map[string]string) (string,
 	delete(probeEnv, fnmMultishellEnvName)
 
 	command := exec.CommandContext(bounded, shell, "-lic", terminalProbeScript)
+	detachTerminalProbe(command)
 	command.Env = environmentList(probeEnv)
 	if home := source["HOME"]; filepath.IsAbs(home) {
 		command.Dir = home

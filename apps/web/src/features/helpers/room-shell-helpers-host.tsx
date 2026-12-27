@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { showToast } from "@/components/ui/toast-store";
@@ -74,6 +74,7 @@ export function useRoomShellHelpers({
   const [restoreHelperTarget, setRestoreHelperTarget] =
     useState<RestoreHelperTarget | null>(null);
   const roomArchive = useRoomArchive(tenantId, { showErrorToast: true });
+  const restoreInFlightRef = useRef(false);
 
   const restoreHelperMutation = useMutation({
     mutationFn: async (target: RestoreHelperTarget) => {
@@ -100,6 +101,9 @@ export function useRoomShellHelpers({
         roomId: target.roomId,
         roomName: target.name,
       });
+    },
+    onSettled: () => {
+      restoreInFlightRef.current = false;
     },
     onSuccess: (_data, target) => {
       if (target.isArchivedAgent) {
@@ -154,15 +158,22 @@ export function useRoomShellHelpers({
       archivedHelpersOpen ||
       restoreHelperTarget !== null,
     cancelRestore: () => {
+      if (restoreInFlightRef.current || restoreHelperMutation.isPending) return;
       restoreHelperMutation.reset();
       setRestoreHelperTarget(null);
     },
     closeArchivedHelpers,
     closeHelperDialog,
     confirmRestore: () => {
-      if (restoreHelperTarget) {
-        restoreHelperMutation.mutate(restoreHelperTarget);
+      if (
+        !restoreHelperTarget ||
+        restoreInFlightRef.current ||
+        restoreHelperMutation.isPending
+      ) {
+        return;
       }
+      restoreInFlightRef.current = true;
+      restoreHelperMutation.mutate(restoreHelperTarget);
     },
     helperDialogMode,
     openArchivedHelpers,

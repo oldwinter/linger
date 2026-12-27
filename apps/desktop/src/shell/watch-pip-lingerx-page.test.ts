@@ -329,4 +329,87 @@ describe("watch-pip-lingerx.html", () => {
     document.getElementById("pip-btn-stop")?.click();
     expect(page.stop).toHaveBeenCalledWith("cua-watch:notes");
   });
+
+  it("handles getSnapshot rejection and null/malformed items without unhandled rejection or crash", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let stateListener: ((snap: unknown) => void) | undefined;
+      Object.defineProperty(window, "lingerWatchPip", {
+        configurable: true,
+        value: {
+          platform: "darwin",
+          getSnapshot: vi.fn(async () => {
+            throw new Error("ipc failed");
+          }),
+          onStateChanged: vi.fn((cb: (snap: unknown) => void) => {
+            stateListener = cb;
+            return () => {
+              stateListener = undefined;
+            };
+          }),
+          onLanguageChanged: vi.fn(() => () => undefined),
+          focusRoom: vi.fn(),
+          takeover: vi.fn(),
+          stop: vi.fn(),
+          select: vi.fn(),
+          dismiss: vi.fn(),
+          openMenu: vi.fn(),
+        },
+      });
+
+      const localized = localizePage(
+        rawPage,
+        messagesRuntime,
+        watchPipMessages,
+        "en",
+      );
+      document.documentElement.innerHTML = localized;
+      const scripts = [...document.querySelectorAll("script")].filter(
+        (s) => !s.type || s.type === "text/javascript",
+      );
+      for (const script of scripts) {
+        window.eval(script.textContent ?? "");
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+      expect(document.getElementById("pip-empty")?.hidden).toBe(false);
+      expect(
+        document.getElementById("pip-stage")?.classList.contains("is-empty"),
+      ).toBe(true);
+
+      // Push null snapshot and items:[null] -> must degrade to empty state without TypeError.
+      expect(() => stateListener?.(null)).not.toThrow();
+      expect(document.getElementById("pip-empty")?.hidden).toBe(false);
+
+      expect(() =>
+        stateListener?.({
+          selectedSessionId: "s1",
+          items: [null],
+        }),
+      ).not.toThrow();
+      expect(document.getElementById("pip-empty")?.hidden).toBe(false);
+      expect(document.getElementById("pip-frame")?.hidden).toBe(true);
+
+      // Mixed [null, validItem] skips null and renders the valid item cleanly.
+      const valid = makeItem({ sessionId: "ok-valid", domain: "example.com" });
+      expect(() =>
+        stateListener?.({
+          theme: "dark",
+          selectedSessionId: "ok-valid",
+          items: [null, valid],
+        }),
+      ).not.toThrow();
+      expect(document.getElementById("pip-empty")?.hidden).toBe(true);
+      expect(document.getElementById("pip-status-domain")?.textContent).toBe(
+        "example.com",
+      );
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

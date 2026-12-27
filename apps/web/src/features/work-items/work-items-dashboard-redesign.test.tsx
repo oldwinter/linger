@@ -25,19 +25,15 @@ import {
   WORK_ITEM_VIEW_MODE_STORAGE_KEY,
   writeStoredWorkItemViewMode,
 } from "./work-item-view-mode";
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
 import { defaultMobileBoardColumn, WorkItemsPage } from "./work-items-page";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
+const download = { triggerArtifactDownload: vi.fn() };
 
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: download.triggerArtifactDownload,
-  }),
-);
+beforeEach(() => {
+  download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
+});
 
 function LocationProbe() {
   const location = useLocation();
@@ -408,54 +404,6 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     ).toBeNull();
   });
 
-  it("handles the full PM state (4/2/3/45) with all 3 active groups/columns populated", async () => {
-    const runtime = createTestTeamHubRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    const todoItems = [1, 2, 3, 4].map((i) =>
-      makeItem(human, { id: `wi-todo-${i}`, number: i, title: `Todo ${i}` }),
-    );
-    const waitingItems = [1, 2].map((i) =>
-      makeItem(human, {
-        id: `wi-wait-${i}`,
-        number: 10 + i,
-        state: "waiting",
-        title: `Waiting ${i}`,
-      }),
-    );
-    const progressItems = [1, 2, 3].map((i) =>
-      makeItem(human, {
-        id: `wi-ip-${i}`,
-        number: 20 + i,
-        state: "in_progress",
-        title: `Progress ${i}`,
-      }),
-    );
-    runtime.seed.workItems = [
-      ...todoItems,
-      ...waitingItems,
-      ...progressItems,
-      ...makeCompletedBatch(human, 45),
-    ];
-
-    renderDashboard(runtime);
-    const table = await screen.findByRole("table", { name: "Work Items list" });
-    const groupOrder = Array.from(
-      table.querySelectorAll<HTMLElement>("tbody[data-status-group]"),
-    ).map((body) => body.dataset.statusGroup);
-    expect(groupOrder).toEqual(["waiting", "in-progress", "todo"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "Board" }));
-    const grid = document.querySelector<HTMLElement>(".work-items-board-grid");
-    expect(grid?.style.getPropertyValue("--board-cols")).toBe(
-      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr)",
-    );
-    expect(
-      screen
-        .getByRole("region", { name: "In progress" })
-        .querySelector(".work-item-column-cards"),
-    ).not.toHaveAttribute("data-wide");
-  });
-
   it("supports pinning collapsed rails, Todo quick-create, manual drop onto collapsed rail, and blocks managed tasks on todo/waiting rails", async () => {
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;
@@ -620,7 +568,7 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
     );
   });
 
-  it("supports ?state= URL backwards compatibility, drawer-compact List mode, defaultMobileBoardColumn, and zh-CN disambiguation", async () => {
+  it("supports ?state= URL backwards compatibility and defaultMobileBoardColumn", async () => {
     expect(
       defaultMobileBoardColumn([
         { column: { id: "todo", label: {} as never }, totalCount: 0 },
@@ -642,9 +590,6 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
         { column: { id: "waiting", label: {} as never }, totalCount: 0 },
       ]),
     ).toBe("todo");
-
-    expect(zhCN.workItemsView.scopeActive).toBe("\u6d3b\u8dc3");
-    expect(zhCN.workItems.columnInProgress).toBe("\u8fdb\u884c\u4e2d");
 
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;

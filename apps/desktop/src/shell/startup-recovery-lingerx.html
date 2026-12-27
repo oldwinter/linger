@@ -1231,7 +1231,10 @@
         const el = $("linger-recovery-state");
         if (!el || !el.textContent) return null;
         try {
-          return JSON.parse(el.textContent);
+          const parsed = JSON.parse(el.textContent);
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed
+            : null;
         } catch {
           return null;
         }
@@ -1282,6 +1285,7 @@
       let syncFallbackTimer;
       let countdownTimer;
       let toastTimer;
+      let isComposing = false;
 
       const isBusyState = (state = currentState) => {
         const phase = state?.phase ?? "failed";
@@ -1547,7 +1551,10 @@
         replanSetupBtn.disabled = resetDisabled;
         if (resetDisabled) closeResetModal(false);
 
-        const diag = state.diagnostics ?? {};
+        const diag =
+          state.diagnostics && typeof state.diagnostics === "object"
+            ? state.diagnostics
+            : {};
         const unknown = t("diagnosticsValueUnknown");
         $("kv-stage").textContent = diag.stage || unknown;
         $("kv-substep").textContent = diag.substep || unknown;
@@ -1705,8 +1712,15 @@
         postAction("app://shell/startup-recovery/reset");
       });
 
+      window.addEventListener("compositionstart", () => {
+        isComposing = true;
+      });
+      window.addEventListener("compositionend", () => {
+        isComposing = false;
+      });
+
       window.addEventListener("keydown", (event) => {
-        if (event.isComposing) return;
+        if (event.isComposing || event.keyCode === 229 || isComposing) return;
         if ($("reset-backdrop").classList.contains("open")) {
           if (event.key === "Escape") {
             event.preventDefault();

@@ -135,3 +135,47 @@ it("keeps Room and thread markers scoped to one Account and Tenant", () => {
   act(() => clearRoomDrafts());
   expect(result.current.size).toBe(0);
 });
+
+it("keeps cleared rooms excluded from useDraftRoomIds when clearRoomDrafts hits throwing removeItem (follow-up #2449)", () => {
+  const roomB = { ...room, roomId: "room-b" };
+  save(room, "persisted room a");
+  save(roomB, "persisted room b");
+  const keyA = localStorage.key(0)!;
+  const keyB = localStorage.key(1)!;
+  const failedKey = keyA.endsWith(":room-a") ? keyA : keyB;
+  const succeededKey = failedKey === keyA ? keyB : keyA;
+
+  const { result, rerender } = renderHook(
+    ({ tenantId }) => useDraftRoomIds(room.accountId, tenantId),
+    { initialProps: room },
+  );
+  expect(result.current.has("room-a")).toBe(true);
+  expect(result.current.has("room-b")).toBe(true);
+
+  const originalRemoveItem = Storage.prototype.removeItem;
+  vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (
+    this: Storage,
+    key: string,
+  ) {
+    if (key === failedKey) {
+      throw new DOMException("Storage denied", "SecurityError");
+    }
+    return originalRemoveItem.call(this, key);
+  });
+
+  act(() => clearRoomDrafts());
+
+  // Both rooms disappear immediately from useDraftRoomIds and stay excluded on re-scan!
+  expect(result.current.size).toBe(0);
+  expect(readRoomComposerDraft(room).body).toBe("");
+  expect(readRoomComposerDraft(roomB).body).toBe("");
+  expect(localStorage.getItem(failedKey)).not.toBeNull();
+  expect(localStorage.getItem(succeededKey)).toBeNull();
+
+  // Re-subscribing/re-scanning must NOT resurrect the stale persisted draft on failedKey.
+  rerender({ ...room, tenantId: "tenant-other" });
+  rerender(room);
+  expect(result.current.size).toBe(0);
+  expect(draftStorageEntries()).toEqual([]);
+  expect(hasRoomDrafts()).toBe(false);
+});

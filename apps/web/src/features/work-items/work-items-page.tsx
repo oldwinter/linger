@@ -44,6 +44,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { cn } from "@/lib/cn";
 import {
@@ -951,11 +952,35 @@ function WorkItemsLoadedView({
     onUpdateScope(target.id);
   }
   const detailDrawerOpen = Boolean(focusedWorkItem && !peekWorkItem);
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
     tenantId,
     "dashboard",
   );
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639.98px)").matches;
+  });
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return undefined;
+    }
+    const media = window.matchMedia("(max-width: 639.98px)");
+    const sync = () => setIsMobileViewport(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
 
   useEffect(() => {
     if (hasUnifiedToggle) return;
@@ -1044,7 +1069,7 @@ function WorkItemsLoadedView({
                 <div
                   aria-label={t(vm.scopeTabs)}
                   className={cn(
-                    "order-4 inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg bg-muted p-[3px] sm:order-none",
+                    "order-4 inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg bg-muted p-[3px] max-sm:hidden sm:order-none",
                     !sidebarCollapsed && "md:hidden",
                   )}
                   role="tablist"
@@ -1083,52 +1108,56 @@ function WorkItemsLoadedView({
               ) : null}
             </div>
             <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-              <div className="order-3 flex w-full items-center justify-between gap-2 sm:order-none sm:contents">
-                <div
-                  aria-label={t(vm.viewMode)}
-                  className="inline-flex items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-                  role="group"
-                >
-                  <button
-                    aria-pressed={viewMode === "list"}
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      viewMode === "list"
-                        ? "bg-card text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    onClick={() => onUpdateViewMode("list")}
-                    type="button"
+              {!isMobileViewport ? (
+                <div className="hidden sm:contents">
+                  <div
+                    aria-label={t(vm.viewMode)}
+                    className="inline-flex items-center gap-0.5 rounded-lg bg-muted p-[3px]"
+                    role="group"
                   >
-                    <Icon icon={ListViewIcon} size={14} />
-                    <span>{t(vm.viewList)}</span>
-                  </button>
-                  <button
-                    aria-pressed={viewMode === "board"}
-                    className={cn(
-                      "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      viewMode === "board"
-                        ? "bg-card text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    onClick={() => onUpdateViewMode("board")}
-                    type="button"
-                  >
-                    <Icon icon={KanbanIcon} size={14} />
-                    <span>{t(vm.viewBoard)}</span>
-                  </button>
+                    <button
+                      aria-pressed={viewMode === "list"}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        viewMode === "list"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => onUpdateViewMode("list")}
+                      type="button"
+                    >
+                      <Icon icon={ListViewIcon} size={14} />
+                      <span>{t(vm.viewList)}</span>
+                    </button>
+                    <button
+                      aria-pressed={viewMode === "board"}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        viewMode === "board"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => onUpdateViewMode("board")}
+                      type="button"
+                    >
+                      <Icon icon={KanbanIcon} size={14} />
+                      <span>{t(vm.viewBoard)}</span>
+                    </button>
+                  </div>
+                  {!isSimpleMode ? (
+                    <WorkItemBoardExportMenu
+                      csv={boardCsv}
+                      csvDisabled={!filteredItems.length}
+                      filters={filters}
+                      markdown={boardMarkdown}
+                      scope={effectiveScope}
+                      sort={sort}
+                      tenantId={tenantId}
+                      viewMode={viewMode}
+                    />
+                  ) : null}
                 </div>
-                <WorkItemBoardExportMenu
-                  csv={boardCsv}
-                  csvDisabled={!filteredItems.length}
-                  filters={filters}
-                  markdown={boardMarkdown}
-                  scope={effectiveScope}
-                  sort={sort}
-                  tenantId={tenantId}
-                  viewMode={viewMode}
-                />
-              </div>
+              ) : null}
               <div className="order-2 flex shrink-0 items-center gap-1.5 sm:order-none sm:contents">
                 <button
                   aria-expanded={mobileSidebarOpen}
@@ -1212,7 +1241,45 @@ function WorkItemsLoadedView({
                   </button>
                 ) : null}
               </label>
-              <span className="inline-flex shrink-0 sm:hidden">
+              <div className="inline-flex shrink-0 items-center gap-1.5 sm:hidden">
+                {isMobileViewport ? (
+                  <div
+                    aria-label={t(vm.viewMode)}
+                    className="inline-flex h-9 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
+                    role="group"
+                  >
+                    <button
+                      aria-label={t(vm.viewList)}
+                      aria-pressed={viewMode === "list"}
+                      className={cn(
+                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        viewMode === "list"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => onUpdateViewMode("list")}
+                      title={t(vm.viewList)}
+                      type="button"
+                    >
+                      <Icon icon={ListViewIcon} size={14} />
+                    </button>
+                    <button
+                      aria-label={t(vm.viewBoard)}
+                      aria-pressed={viewMode === "board"}
+                      className={cn(
+                        "inline-flex size-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        viewMode === "board"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      onClick={() => onUpdateViewMode("board")}
+                      title={t(vm.viewBoard)}
+                      type="button"
+                    >
+                      <Icon icon={KanbanIcon} size={14} />
+                    </button>
+                  </div>
+                ) : null}
                 <button
                   aria-expanded={mobileFiltersOpen}
                   className="select-pill min-h-9 shrink-0"
@@ -1223,7 +1290,7 @@ function WorkItemsLoadedView({
                     ? t(m.filtersCount, { count: activeSecondaryFilterCount })
                     : t(m.filtersButton)}
                 </button>
-              </span>
+              </div>
               <div
                 className={cn(
                   "w-full flex-wrap items-center gap-2 sm:contents",
@@ -1280,26 +1347,42 @@ function WorkItemsLoadedView({
                     </SelectItem>
                   ))}
                 </Select>
-                <Select
-                  aria-label={t(m.execution)}
-                  onValueChange={(execution) =>
-                    onUpdateFilters({
-                      ...filters,
-                      execution: execution as
-                        | WorkItemDashboardExecutionStatus
-                        | "",
-                    })
-                  }
-                  value={filters.execution}
-                  variant="pill"
-                >
-                  <SelectItem value="">{t(m.allExecutionStates)}</SelectItem>
-                  {WORK_ITEM_DASHBOARD_EXECUTION_STATUSES.map((execution) => (
-                    <SelectItem key={execution} value={execution}>
-                      {t(executionMessages[execution])}
-                    </SelectItem>
-                  ))}
-                </Select>
+                {!isSimpleMode || filters.execution ? (
+                  <Select
+                    aria-label={t(m.execution)}
+                    onValueChange={(execution) =>
+                      onUpdateFilters({
+                        ...filters,
+                        execution: execution as
+                          | WorkItemDashboardExecutionStatus
+                          | "",
+                      })
+                    }
+                    value={filters.execution}
+                    variant="pill"
+                  >
+                    <SelectItem value="">{t(m.allExecutionStates)}</SelectItem>
+                    {WORK_ITEM_DASHBOARD_EXECUTION_STATUSES.map((execution) => (
+                      <SelectItem key={execution} value={execution}>
+                        {t(executionMessages[execution])}
+                      </SelectItem>
+                    ))}
+                  </Select>
+                ) : null}
+                {!isSimpleMode && mobileFiltersOpen ? (
+                  <div className="sm:hidden">
+                    <WorkItemBoardExportMenu
+                      csv={boardCsv}
+                      csvDisabled={!filteredItems.length}
+                      filters={filters}
+                      markdown={boardMarkdown}
+                      scope={effectiveScope}
+                      sort={sort}
+                      tenantId={tenantId}
+                      viewMode={viewMode}
+                    />
+                  </div>
+                ) : null}
                 {filters.goal ? (
                   <button
                     aria-label={t(m.clearGoalFilter)}
@@ -1606,7 +1689,11 @@ function WorkItemsLoadedView({
                     rooms={rooms}
                     search={dashboardSearch}
                     selection={selection}
-                    statusCounts={listStatusCounts}
+                    statusCounts={
+                      isSimpleMode && (!sidebarCollapsed || isMobileViewport)
+                        ? undefined
+                        : listStatusCounts
+                    }
                     tenantId={tenantId}
                     totalCompletedCount={completedItems.length}
                   />

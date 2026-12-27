@@ -1,7 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const srcRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -77,15 +77,35 @@ const LEGACY_CYCLE_CLUSTERS: readonly (readonly string[])[] = [
 const STATIC_IMPORT_RE =
   /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gu;
 
+interface ScannedSourceTree {
+  readonly cssFiles: string[];
+  readonly prodImports: ReadonlyMap<string, readonly string[]>;
+}
+
 describe("web architecture boundaries", () => {
-  it("prevents features/teamhub from importing UI feature modules", async () => {
-    const files = await walkSourceFiles(srcRoot);
+  let tree!: ScannedSourceTree;
+
+  beforeAll(async () => {
+    const { cssFiles, sourceFiles } = await walkTree(srcRoot);
+    const prodFiles = sourceFiles.filter((file) => !isTestFile(file));
+    const entries = await Promise.all(
+      prodFiles.map(async (file) => {
+        const content = await readFile(path.join(srcRoot, file), "utf8");
+        return [file, extractImportSpecifiers(content)] as const;
+      }),
+    );
+    tree = {
+      cssFiles,
+      prodImports: new Map(entries),
+    };
+  });
+
+  it("prevents features/teamhub from importing UI feature modules", () => {
     const violations: string[] = [];
 
-    for (const file of files) {
-      if (!file.startsWith("features/teamhub/") || isTestFile(file)) continue;
-      const content = await readFile(path.join(srcRoot, file), "utf8");
-      for (const spec of extractImportSpecifiers(content)) {
+    for (const [file, specifiers] of tree.prodImports) {
+      if (!file.startsWith("features/teamhub/")) continue;
+      for (const spec of specifiers) {
         const resolved = resolveInternalModule(file, spec);
         if (
           resolved?.startsWith("features/") &&
@@ -102,9 +122,8 @@ describe("web architecture boundaries", () => {
     ).toEqual([]);
   });
 
-  it("blocks new feature-level CSS files outside src/app/", async () => {
-    const cssFiles = await walkFilesByExtension(srcRoot, ".css");
-    const nonAppCss = cssFiles.filter((file) => !file.startsWith("app/"));
+  it("blocks new feature-level CSS files outside src/app/", () => {
+    const nonAppCss = tree.cssFiles.filter((file) => !file.startsWith("app/"));
     const unexpected = nonAppCss.filter(
       (file) => !LEGACY_FEATURE_CSS_FILES.has(file),
     );
@@ -122,14 +141,11 @@ describe("web architecture boundaries", () => {
     ).toEqual([]);
   });
 
-  it("restricts lucide-react imports to the documented Runtime activity views", async () => {
-    const files = await walkSourceFiles(srcRoot);
+  it("restricts lucide-react imports to the documented Runtime activity views", () => {
     const lucideImporters: string[] = [];
 
-    for (const file of files) {
-      if (isTestFile(file)) continue;
-      const content = await readFile(path.join(srcRoot, file), "utf8");
-      if (extractImportSpecifiers(content).includes("lucide-react")) {
+    for (const [file, specifiers] of tree.prodImports) {
+      if (specifiers.includes("lucide-react")) {
         lucideImporters.push(file);
       }
     }
@@ -137,18 +153,14 @@ describe("web architecture boundaries", () => {
     expect(lucideImporters.sort()).toEqual([...ALLOWED_LUCIDE_FILES].sort());
   });
 
-  it("prevents new circular import clusters across apps/web/src", async () => {
-    const files = (await walkSourceFiles(srcRoot)).filter(
-      (file) => !isTestFile(file),
-    );
-    const moduleIds = new Set(files.map(stripExtension));
+  it("prevents new circular import clusters across apps/web/src", () => {
+    const moduleIds = new Set([...tree.prodImports.keys()].map(stripExtension));
     const edges = new Map<string, Set<string>>();
 
-    for (const file of files) {
+    for (const [file, specifiers] of tree.prodImports) {
       const fromId = stripExtension(file);
       const targets = new Set<string>();
-      const content = await readFile(path.join(srcRoot, file), "utf8");
-      for (const spec of extractImportSpecifiers(content)) {
+      for (const spec of specifiers) {
         const target = resolveInternalModule(file, spec);
         if (!target) continue;
         const normalized = stripExtension(target);
@@ -225,50 +237,32 @@ function resolveInternalModule(
   return null;
 }
 
-async function walkSourceFiles(
+async function walkTree(
   directory: string,
   prefix = "",
-): Promise<string[]> {
+): Promise<{ cssFiles: string[]; sourceFiles: string[] }> {
   const entries = await readdir(directory, { withFileTypes: true });
-  const results: string[] = [];
+  const cssFiles: string[] = [];
+  const sourceFiles: string[] = [];
+  const subdirs: Promise<{ cssFiles: string[]; sourceFiles: string[] }>[] = [];
   for (const entry of entries) {
     const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      results.push(
-        ...(await walkSourceFiles(path.join(directory, entry.name), relative)),
-      );
+      subdirs.push(walkTree(path.join(directory, entry.name), relative));
+    } else if (entry.name.endsWith(".css")) {
+      cssFiles.push(relative);
     } else if (
       /\.(ts|tsx)$/u.test(entry.name) &&
       !entry.name.endsWith(".d.ts")
     ) {
-      results.push(relative);
+      sourceFiles.push(relative);
     }
   }
-  return results;
-}
-
-async function walkFilesByExtension(
-  directory: string,
-  extension: string,
-  prefix = "",
-): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const results: string[] = [];
-  for (const entry of entries) {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      results.push(
-        ...(await walkFilesByExtension(
-          path.join(directory, entry.name),
-          extension,
-          relative,
-        )),
-      );
-    } else if (entry.name.endsWith(extension)) {
-      results.push(relative);
-    }
+  for (const sub of await Promise.all(subdirs)) {
+    cssFiles.push(...sub.cssFiles);
+    sourceFiles.push(...sub.sourceFiles);
   }
-  return results;
+  return { cssFiles, sourceFiles };
 }
 
 function findStronglyConnectedComponents(

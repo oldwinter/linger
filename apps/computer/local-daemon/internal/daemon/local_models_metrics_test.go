@@ -70,6 +70,7 @@ func staticMetricsCommandFor(
 }
 
 func TestLocalModelsStaticMetricsCommandReturnsSnapshotForOwner(t *testing.T) {
+	t.Parallel()
 	lib := &fakeStaticMetricsLibrary{
 		snapshot: wire.LocalModelsStaticMetricsSnapshot{
 			CapturedAt: "2026-12-22T09:00:00Z",
@@ -130,6 +131,7 @@ func TestLocalModelsStaticMetricsCommandReturnsSnapshotForOwner(t *testing.T) {
 }
 
 func TestLocalModelsStaticMetricsCommandEnforcesConfirmedKeyBounds(t *testing.T) {
+	t.Parallel()
 	lib := &fakeStaticMetricsLibrary{
 		snapshot: wire.LocalModelsStaticMetricsSnapshot{
 			CapturedAt: "2026-12-22T09:00:00Z",
@@ -213,6 +215,7 @@ func TestLocalModelsStaticMetricsCommandCapsConfirmedKeysAcrossModels(t *testing
 }
 
 func TestLocalModelsStaticMetricsCommandRejectsUnauthorizedAndExpired(t *testing.T) {
+	t.Parallel()
 	daemon := &Daemon{
 		computerID: "comp-1",
 		owners:     []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},

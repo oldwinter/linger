@@ -67,7 +67,7 @@ const target = {
 } as const;
 
 describe("Runner Gateway model source", () => {
-  it.each(["dev", "0.54.0"])(
+  it.each(["0.87.0", "0.54.0"])(
     "sends the command to Computer %s",
     async (version) => {
       const { gateway, connection, sent } = await connect(version);
@@ -151,7 +151,7 @@ describe("Runner Gateway model source", () => {
     ).rejects.toBeInstanceOf(LocalComputerCapabilityError);
     expect(legacy.sent.some(isModelSourceCommand)).toBe(false);
 
-    for (const version of ["0.77.0", "dev"]) {
+    for (const version of ["0.77.0", "0.87.0"]) {
       const current = await connect(version);
       const pending = current.gateway.modelSource({
         ...target,
@@ -211,7 +211,7 @@ describe("Runner Gateway model source", () => {
     ).rejects.toBeInstanceOf(LocalComputerCapabilityError);
     expect(legacy.sent.some(isModelSourceCommand)).toBe(false);
 
-    for (const version of ["0.79.0", "dev"]) {
+    for (const version of ["0.79.0", "0.87.0"]) {
       const current = await connect(version);
       const pending = current.gateway.modelSource({
         ...target,
@@ -352,7 +352,7 @@ describe("Runner Gateway model source", () => {
     //    post-welcome on runner.runtime_diagnostics forwards both non-empty set
     //    AND explicit empty-string clear intact, reports byok_display_name_supported: true,
     //    and immediately blocks both set and clear if capability drops true -> false!
-    for (const version of ["0.82.0", "dev"]) {
+    for (const version of ["0.82.0", "0.87.0"]) {
       const current = await connect(version);
       await current.connection.receive({
         type: "runner.runtime_diagnostics",

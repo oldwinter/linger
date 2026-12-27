@@ -87,6 +87,37 @@ export function broadcastPocketNoteChannelUpdate(input: {
   }
 }
 
+export function pocketNotePageItems(
+  page: TeamHubPocketNotePage | null | undefined,
+): TeamHubPocketNote[] {
+  return Array.isArray(page?.items)
+    ? page.items.filter(
+        (item): item is TeamHubPocketNote =>
+          item !== null && typeof item === "object",
+      )
+    : [];
+}
+
+function normalizePocketNotePage(
+  raw: TeamHubPocketNotePage | null | undefined,
+): TeamHubPocketNotePage {
+  const page =
+    raw?.page && typeof raw.page === "object"
+      ? {
+          has_more: Boolean(raw.page.has_more),
+          ...(typeof raw.page.next_cursor === "string"
+            ? { next_cursor: raw.page.next_cursor }
+            : {}),
+        }
+      : { has_more: false };
+  return {
+    ...(raw && typeof raw === "object" ? raw : {}),
+    items: pocketNotePageItems(raw),
+    page,
+    today: typeof raw?.today === "string" ? raw.today : "",
+  };
+}
+
 export function pocketNotesQueryKey(tenantId: string) {
   return [...teamHubQueryRoot, tenantId, "pocket-notes"] as const;
 }
@@ -97,13 +128,15 @@ export function pocketNotesQueryOptions(
 ) {
   return infiniteQueryOptions({
     getNextPageParam: (page: TeamHubPocketNotePage) =>
-      page.page.has_more ? page.page.next_cursor : undefined,
+      page?.page?.has_more ? (page.page.next_cursor ?? undefined) : undefined,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
-          params: { path: { tenantId }, query: { cursor: pageParam } },
-        }),
+    queryFn: async ({ pageParam }) =>
+      normalizePocketNotePage(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
+            params: { path: { tenantId }, query: { cursor: pageParam } },
+          }),
+        ),
       ),
     queryKey: pocketNotesQueryKey(tenantId),
     // The page list decides which day is "today", so refresh it whenever the
@@ -118,18 +151,23 @@ export function replacePocketNotesFirstPage(
   tenantId: string,
   firstPage: TeamHubPocketNotePage,
 ) {
+  const normalizedFirstPage = normalizePocketNotePage(firstPage);
   queryClient.setQueryData<PocketNotesData>(
     pocketNotesQueryKey(tenantId),
     (data) => {
       if (!data || data.pages.length === 0) {
-        return { pageParams: [undefined], pages: [firstPage] };
+        return { pageParams: [undefined], pages: [normalizedFirstPage] };
       }
-      const firstDates = new Set(firstPage.items.map((item) => item.date));
+      const firstDates = new Set(
+        normalizedFirstPage.items.map((item) => item.date),
+      );
       const rest = data.pages.slice(1).map((page) => ({
-        ...page,
-        items: page.items.filter((item) => !firstDates.has(item.date)),
+        ...normalizePocketNotePage(page),
+        items: pocketNotePageItems(page).filter(
+          (item) => !firstDates.has(item.date),
+        ),
       }));
-      return { ...data, pages: [firstPage, ...rest] };
+      return { ...data, pages: [normalizedFirstPage, ...rest] };
     },
   );
 }
@@ -143,14 +181,18 @@ export async function fetchTodayPocketNote(
   queryClient: QueryClient,
   tenantId: string,
 ): Promise<{ note?: TeamHubPocketNote; today: string }> {
-  const firstPage = await teamHubData(
-    client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
-      params: { path: { tenantId } },
-    }),
+  const firstPage = normalizePocketNotePage(
+    await teamHubData(
+      client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
+        params: { path: { tenantId } },
+      }),
+    ),
   );
   replacePocketNotesFirstPage(queryClient, tenantId, firstPage);
   return {
-    note: firstPage.items.find((item) => item.date === firstPage.today),
+    note: firstPage.today
+      ? firstPage.items.find((item) => item.date === firstPage.today)
+      : undefined,
     today: firstPage.today,
   };
 }
@@ -166,10 +208,13 @@ export function storeTodayPocketNote(
     (data) => {
       if (!data) return data;
       const pages = data.pages.map((page, index) => {
-        const items = page.items.filter((item) => item.date !== note.date);
+        const normalized = normalizePocketNotePage(page);
+        const items = normalized.items.filter(
+          (item) => item.date !== note.date,
+        );
         return index === 0 && note.text
-          ? { ...page, items: [note, ...items] }
-          : { ...page, items };
+          ? { ...normalized, items: [note, ...items] }
+          : { ...normalized, items };
       });
       return { ...data, pages };
     },
@@ -187,10 +232,13 @@ export function removePocketNote(
     (data) =>
       data && {
         ...data,
-        pages: data.pages.map((page) => ({
-          ...page,
-          items: page.items.filter((item) => item.date !== date),
-        })),
+        pages: data.pages.map((page) => {
+          const normalized = normalizePocketNotePage(page);
+          return {
+            ...normalized,
+            items: normalized.items.filter((item) => item.date !== date),
+          };
+        }),
       },
   );
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
 
@@ -75,20 +76,19 @@ func (s *SemanticTool) Apply(
 	}
 
 	documentID := input.DocumentID
-	if authorization.Target.Kind == "document" || authorization.DocumentID != "" {
-		if authorization.DocumentID == "" {
-			return SemanticResult{}, ErrSemanticForbidden
-		}
-		if documentID != "" && documentID != authorization.DocumentID {
-			return SemanticResult{}, ErrSemanticForbidden
-		}
-		documentID = authorization.DocumentID
+	scopedDocID, scoped, scopeErr := agentauth.DocumentScope(authorization)
+	if scopeErr != nil || !agentauth.AllowsDocumentTarget(authorization, documentID) {
+		return SemanticResult{}, ErrSemanticForbidden
+	}
+	if scoped {
+		documentID = scopedDocID
 	}
 	// Always trust the server-authorized target rather than untrusted request
 	// context headers (which Run Tokens explicitly override).
 	target := authorization.Target
-	if target.Kind == "document" {
-		target.ID = authorization.DocumentID
+	if scoped {
+		target.Kind = "document"
+		target.ID = scopedDocID
 	} else if target.Kind == "room" && authorization.RoomID != "" {
 		if target.ID != "" && target.ID != authorization.RoomID {
 			return SemanticResult{}, ErrSemanticForbidden

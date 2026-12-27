@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -322,6 +322,88 @@ describe("Model picker hover detail card & metadata resolver", () => {
     expect(formatCompactTokenCount(32_768)).toBe("32K");
     expect(formatCompactTokenCount(200_000)).toBe("200K");
     expect(formatCompactTokenCount(1_048_576)).toBe("1M");
+  });
+
+  it("ignores null and non-string modalities and malformed gateway entries without throwing under StrictMode (#2620)", async () => {
+    stubMatchMedia(false);
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+
+    const malformedModels = [
+      null,
+      42,
+      { id: 123, owned_by: "bad" },
+      {
+        context_window: 200_000,
+        display_name: 12345,
+        id: "anthropic/claude-sonnet-4",
+        modalities: [null, 42, {}, "image", " VISION "],
+        owned_by: 999,
+        reasoning: false,
+        reasoning_levels: [null, 7, "high"],
+      },
+    ] as unknown as LocalGatewayModel[];
+
+    const indexed = indexLocalGatewayModels(malformedModels);
+    expect(indexed.size).toBe(1);
+    const gatewayModel = indexed.get("anthropic/claude-sonnet-4");
+    expect(gatewayModel).toBeDefined();
+
+    const detail = resolveModelDetailMetadata({
+      fallbackName: "Claude Sonnet 4",
+      gatewayModel,
+      rawId: "extgw-magpie/anthropic/claude-sonnet-4",
+    });
+    expect(detail.vision).toBe(true);
+    expect(detail.hasCapabilityInfo).toBe(true);
+    expect(detail.capabilities).toEqual(["vision", "reasoning"]);
+    expect(detail.reasoningEfforts).toEqual(["high"]);
+    expect(detail.expertName).toBe("Claude Sonnet 4");
+    expect(detail.ownedBy).toBeUndefined();
+
+    const choices: ModelChoice[] = [
+      {
+        children: "Claude Sonnet 4",
+        detail,
+        label: "Claude Sonnet 4",
+        name: "Claude Sonnet 4",
+        value: "extgw-magpie/anthropic/claude-sonnet-4",
+      },
+    ];
+
+    render(
+      <StrictMode>
+        {wrapInterfaceMode(
+          "expert",
+          <ModelSettingSelect
+            disabled={false}
+            onValueChange={vi.fn()}
+            options={choices}
+            scope={SCOPE}
+            value={choices[0]!.value}
+          />,
+        )}
+      </StrictMode>,
+    );
+
+    fireEvent.click(screen.getByRole("combobox"));
+    const listbox = await screen.findByRole("listbox");
+    const popup = listbox.closest("[data-select-portal]") as HTMLElement;
+    mockPopupGeometry(popup, { height: 220, left: 100, top: 120, width: 340 });
+
+    fireEvent.mouseEnter(
+      screen.getByRole("option", { name: "Claude Sonnet 4" }).parentElement!,
+    );
+    const card = await screen.findByTestId("model-detail-hover-card");
+    expect(card).toHaveAttribute(
+      "data-model-detail-id",
+      "extgw-magpie/anthropic/claude-sonnet-4",
+    );
+    expect(
+      card.querySelector('[data-capability-matrix="compact"]'),
+    ).not.toBeNull();
   });
 
   it("omits unknown fields honestly without fabricating placeholder metrics", async () => {

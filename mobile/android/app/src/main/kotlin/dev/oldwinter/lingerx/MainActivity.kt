@@ -217,6 +217,8 @@ class MainActivity : FragmentActivity() {
             val osDark = isSystemInDarkTheme()
             val state by viewModel.uiState.collectAsState()
             val voiceState by viewModel.voiceController.state.collectAsState()
+            val powerState by viewModel.powerObserver.state.collectAsState()
+            val uxPrefs by viewModel.uxPrefs.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
             val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
 
@@ -258,8 +260,20 @@ class MainActivity : FragmentActivity() {
                     darkTheme = isDark,
                     hapticsEnabled = !state.core.prefs.hapticsDisabled,
                     adaptive = adaptive,
+                    powerState = powerState,
+                    uxPrefs = uxPrefs,
+                    uxPrefsStore = viewModel.uxPrefs,
                 ) {
                     val colors = TownTheme.colors
+                    val haptics = TownTheme.haptics
+                    val activeErrorToastKey = rememberActiveToast(state = state, viewModel = viewModel)
+                        ?.takeIf { it.isError && !state.core.biometricLocked && !state.restricted }
+                        ?.let { payload -> "${state.toast?.id ?: -1L}:${payload.message}" }
+                    LaunchedEffect(activeErrorToastKey) {
+                        if (activeErrorToastKey != null) {
+                            haptics?.errorBump()
+                        }
+                    }
                     // A Compose sheet owns a separate window. Remove the entire workspace
                     // while locked so no sheet, navigation target or toast survives above it.
                     val locked = state.core.biometricLocked
@@ -1515,6 +1529,7 @@ private fun RenderRoomChatDestination(
             canWrite = writable,
             checkingAccount = state.core.isConnected && state.core.online && state.core.identity == null,
             nativeCoreActive = state.nativeCoreActive,
+            detailHydrated = state.isRoomDetailHydrated(roomId),
             onTogglePin = { pinned -> viewModel.toggleRoomPin(roomId, pinned) },
             onSetParticipation = { status -> viewModel.setRoomParticipation(roomId, status) },
             onMarkRead = { viewModel.markRoomRead(roomId) },

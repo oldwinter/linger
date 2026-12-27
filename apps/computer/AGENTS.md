@@ -612,26 +612,29 @@
   cold prepare, upgrading an in-flight prepare, and already-parked Pi residents;
   read-only `parkedOnly` compose resolves never hold a runtime home claim and
   are canceled and skipped immediately with zero join wait on `operation.start`
-  or `session.compact`) for a single-Agent PolyStrata Meta Room with no
+  or `session.compact`) for a single-Agent PolyStrata or oMLX Meta Room with no
   persisted Pi session history (`Executor.PiSessionHasHistory`, failing closed
   on errors). Source builds reporting `dev` follow the current wire contract
   (upgrading together with Agent Service), while released Daemons `< 0.80.0`
   never receive `warm_prefix`.
-  After a 300 ms debounce it probes loopback `GET /v1/status` fresh before each
-  eligible cold-Room warm-up (affirmative capability probes are never cached;
-  negative/skip decisions are cached for 30 s and cleared on
+  After a 300 ms debounce, PolyStrata probes loopback `GET /v1/status` fresh
+  before each eligible cold-Room warm-up (affirmative capability probes are
+  never cached; negative/skip decisions are cached for 30 s and cleared on
   `InvalidateRoomPrefixWarmups`), requires explicit
   `ephemeral_transactional=true` so older PolyStrata servers (including
   `poly.16` advertising only `ephemeral_non_evicting=true`) and unsupported
   engines remain on Layer-1, applies deterministic hardware/offload gating
   (`ShouldRunRoomPrefixWarmup`: skips `all_cached=true` or
   `prompt_per_second >= 600`; runs on offloaded, `< 500 tok/s`, or `<= 24.5 GiB`
-  fallback), executes one prefill-only Pi turn with
+  fallback), and executes one prefill-only Pi turn with
   `strata_pin: {name: "linger-room-ephemeral", prefill_only: true, resident: "cache", require_transactional: true}`
   (Layer-1 `ram`/`disk` pins omit `require_transactional`, while Layer-2
   includes it so a backend swapped between `GET /v1/status` and `POST` refuses
-  or skips atomically with zero eviction), deduplicates the latest warmed
-  fingerprint per model for 5 minutes (a warmed-fingerprint cache hit still
+  or skips atomically with zero eviction); oMLX skips the PolyStrata
+  `/v1/status` capability probe and executes standard OpenAI `max_tokens=1`
+  prefill via `WarmupPiOMLXPrefixWithResult` (running two forked `"a"`/`"b"`
+  turns for hybrid GDN models such as Qwen3.5/Qwen3.6). Both engines deduplicate
+  the latest warmed fingerprint per model for 5 minutes (a warmed-fingerprint cache hit still
   establishes the newest compose sequence and cancels any pending older warm-up,
   pre-admission skips keep the prior cached fingerprint intact, and admitting a
   different prefix to prefill retires that model's prior cached fingerprint so

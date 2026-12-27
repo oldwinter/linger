@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -662,7 +663,5 @@ func piWaitClosed(done <-chan struct{}, budget time.Duration) bool {
 }
 
 func piReleaseLock(file *os.File) {
-	if file != nil {
-		_ = file.Close()
-	}
+	privatefs.ReleaseLock(file)
 }

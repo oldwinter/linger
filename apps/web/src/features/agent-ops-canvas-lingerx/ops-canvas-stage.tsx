@@ -270,6 +270,7 @@ export function OpsCanvasStage({
     () =>
       edges.filter(
         (edge) =>
+          edge.kind !== "handoff_wire" &&
           (visibleNodeIds.has(edge.fromNodeId) ||
             visibleNodeIds.has(edge.toNodeId)) &&
           geometries.has(edge.fromNodeId) &&
@@ -317,7 +318,7 @@ export function OpsCanvasStage({
     if (event.button !== 0) return;
     if (
       (event.target as HTMLElement | null)?.closest(
-        "[data-ops-node-id], [data-ops-group-id], button, a, input",
+        "[data-ops-node-id], [data-ops-group-id], [data-ops-wire-id], button, a, input",
       )
     ) {
       return;
@@ -734,6 +735,9 @@ export function OpsCanvasStage({
         </svg>
 
         {handoffWireExtension?.renderOverlay?.({
+          cardHeight: activeCardHeight,
+          cardWidth: activeCardWidth,
+          compact,
           geometries,
           simple,
           viewport,

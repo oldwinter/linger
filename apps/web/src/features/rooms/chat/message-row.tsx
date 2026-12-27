@@ -284,8 +284,31 @@ function MessageQuoteProvider({
   );
 }
 
+let messageRowRenderObserverForTest: ((messageId: string) => void) | null =
+  null;
+
+export function setMessageRowRenderObserverForTest(
+  observer: ((messageId: string) => void) | null,
+) {
+  messageRowRenderObserverForTest = observer;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    messageRowRenderObserverForTest = null;
+  });
+}
+
 export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   const { message } = props;
+  if (
+    import.meta.env.MODE === "test" &&
+    messageRowRenderObserverForTest !== null
+  ) {
+    messageRowRenderObserverForTest(message.id);
+  }
 
   if (message.card_context_message_id) return null;
   if (message.message_kind === "room_notice") {
@@ -585,6 +608,7 @@ function ConversationMessageRow({
   const readAloudEligible = readAloudText.length > 0;
   const [reactionError, setReactionError] = useState(false);
   const [pinError, setPinError] = useState<string | null>(null);
+  const pinInFlightIdsRef = useRef<Set<string>>(new Set());
   const { cheer, cheerOnAdd } = useReactionCheer();
   const toggleReaction =
     onToggleReaction && currentActorId && messageSupportsReactions(message)
@@ -656,14 +680,27 @@ function ConversationMessageRow({
   const reactionsUnderBubble = Boolean(reactionBar && hasReactions);
   const togglePin = onTogglePin
     ? () => {
+        const messageId = message.id;
+        if (pinInFlightIdsRef.current.has(messageId)) return;
+        pinInFlightIdsRef.current.add(messageId);
         setPinError(null);
-        void onTogglePin(message, isPinned).catch(() =>
-          setPinError(
-            isPinned
-              ? translate(chatMessages.couldNotUnpinMessage)
-              : translate(chatMessages.couldNotPinMessage),
-          ),
-        );
+        let request: Promise<void>;
+        try {
+          request = Promise.resolve(onTogglePin(message, isPinned));
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        void request
+          .catch(() =>
+            setPinError(
+              isPinned
+                ? translate(chatMessages.couldNotUnpinMessage)
+                : translate(chatMessages.couldNotPinMessage),
+            ),
+          )
+          .finally(() => {
+            pinInFlightIdsRef.current.delete(messageId);
+          });
       }
     : undefined;
   const [contextMenu, setContextMenu] = useState<{

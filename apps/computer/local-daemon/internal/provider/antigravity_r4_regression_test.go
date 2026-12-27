@@ -16,6 +16,7 @@ import (
 )
 
 func TestMonitorRuntimeDiagnosticsSkippedReadyTickPreservesAdoptedBAndFreshProbeConfirmsOrInvalidates(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -308,6 +309,7 @@ func TestMonitorRuntimeDiagnosticsSkippedReadyTickPreservesAdoptedBAndFreshProbe
 }
 
 func TestAntigravityObservationAcceptedRejectsRetainedTransientAndSkippedProbes(t *testing.T) {
+	t.Parallel()
 	prevReady := RuntimeDiagnostic{
 		Type:           "antigravity",
 		Status:         "ready",
@@ -351,6 +353,7 @@ func TestAntigravityObservationAcceptedRejectsRetainedTransientAndSkippedProbes(
 }
 
 func TestExecutorConcurrentWrapperBPreAdoption429sMergeBucketsWhileRejectingStaleAAndStaleSuccess(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -554,6 +557,7 @@ func TestExecutorConcurrentWrapperBPreAdoption429sMergeBucketsWhileRejectingStal
 }
 
 func TestQuotaCooldownTrackerAdoptionLineageAndConfirmedAliasBounds(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	tracker := NewQuotaCooldownTracker(func() time.Time { return now })
 

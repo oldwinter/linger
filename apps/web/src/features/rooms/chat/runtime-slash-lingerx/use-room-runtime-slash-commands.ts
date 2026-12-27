@@ -158,6 +158,8 @@ export interface UseRoomRuntimeSlashCommandsInput {
   readonly room: TeamHubRoom;
   readonly roomId: string;
   readonly roomMembers: readonly Pick<TeamHubRoomMember, "actor">[];
+  /** Optional scope discriminator (e.g. thread root ID) so switches reset state. */
+  readonly scopeDiscriminator?: string;
   readonly simpleMode: boolean;
   readonly tenantId: string;
 }
@@ -182,6 +184,7 @@ export function useRoomRuntimeSlashCommands({
   room,
   roomId,
   roomMembers,
+  scopeDiscriminator = "",
   simpleMode,
   tenantId,
 }: UseRoomRuntimeSlashCommandsInput) {
@@ -189,7 +192,7 @@ export function useRoomRuntimeSlashCommands({
   const [notice, setNotice] = useState<RuntimeSlashNotice | null>(null);
   const mountedRef = useRef(true);
   const scopeEpochRef = useRef(0);
-  const activeScopeRef = useRef({ roomId, tenantId });
+  const activeScopeRef = useRef({ roomId, scopeDiscriminator, tenantId });
   const compactInFlightRef = useRef(false);
   const freshChatInFlightRef = useRef(false);
 
@@ -202,17 +205,21 @@ export function useRoomRuntimeSlashCommands({
     };
   }, []);
 
-  // Reset scope epoch, in-flight locks, and notices whenever tenant or room changes.
+  // Reset scope epoch, in-flight locks, and notices whenever tenant, room, or thread changes.
   useEffect(() => {
     const prev = activeScopeRef.current;
-    if (prev.tenantId !== tenantId || prev.roomId !== roomId) {
-      activeScopeRef.current = { roomId, tenantId };
+    if (
+      prev.tenantId !== tenantId ||
+      prev.roomId !== roomId ||
+      prev.scopeDiscriminator !== scopeDiscriminator
+    ) {
+      activeScopeRef.current = { roomId, scopeDiscriminator, tenantId };
       scopeEpochRef.current += 1;
       compactInFlightRef.current = false;
       freshChatInFlightRef.current = false;
       setNotice(null);
     }
-  }, [roomId, tenantId]);
+  }, [roomId, scopeDiscriminator, tenantId]);
 
   const targetRuntime = useMemo(
     () =>
@@ -242,7 +249,8 @@ export function useRoomRuntimeSlashCommands({
 
   const canStartFreshChat =
     room.participation !== "left" && !room.archived_at && !room.channel;
-  const freshChatParentRoomId = room.side_chat_of_room_id ?? roomId;
+  const freshChatParentRoomId =
+    room.side_chat_of_room_id ?? room.parent_room_id ?? roomId;
 
   const handleCompact = useCallback(() => {
     if (compactInFlightRef.current) return;
@@ -262,12 +270,14 @@ export function useRoomRuntimeSlashCommands({
     }
     const originTenantId = tenantId;
     const originRoomId = roomId;
+    const originScopeDiscriminator = scopeDiscriminator;
     const originEpoch = scopeEpochRef.current;
     const isScopeCurrent = () =>
       mountedRef.current &&
       scopeEpochRef.current === originEpoch &&
       activeScopeRef.current.tenantId === originTenantId &&
-      activeScopeRef.current.roomId === originRoomId;
+      activeScopeRef.current.roomId === originRoomId &&
+      activeScopeRef.current.scopeDiscriminator === originScopeDiscriminator;
 
     compactInFlightRef.current = true;
     showToast({ message: t(m.compactStarted), tone: "neutral" });
@@ -325,6 +335,7 @@ export function useRoomRuntimeSlashCommands({
     client,
     queryClient,
     roomId,
+    scopeDiscriminator,
     t,
     targetRuntime.agent,
     targetRuntime.runtimeType,
@@ -426,13 +437,15 @@ export function useRoomRuntimeSlashCommands({
     if (!canStartFreshChat || freshChatInFlightRef.current) return;
     const originTenantId = tenantId;
     const originRoomId = roomId;
+    const originScopeDiscriminator = scopeDiscriminator;
     const originParentRoomId = freshChatParentRoomId;
     const originEpoch = scopeEpochRef.current;
     const isScopeCurrent = () =>
       mountedRef.current &&
       scopeEpochRef.current === originEpoch &&
       activeScopeRef.current.tenantId === originTenantId &&
-      activeScopeRef.current.roomId === originRoomId;
+      activeScopeRef.current.roomId === originRoomId &&
+      activeScopeRef.current.scopeDiscriminator === originScopeDiscriminator;
 
     freshChatInFlightRef.current = true;
     setNotice({ kind: "confirm_fresh_chat", pending: true });
@@ -466,6 +479,7 @@ export function useRoomRuntimeSlashCommands({
     navigate,
     queryClient,
     roomId,
+    scopeDiscriminator,
     t,
     tenantId,
   ]);

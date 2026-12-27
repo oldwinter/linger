@@ -1,19 +1,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WorkItemDetailDrawer } from "./work-item-detail-drawer";
 import { WorkItemListView } from "./work-item-list-view";
 
-const originalMatchMedia = window.matchMedia;
-
 function mockMatchMedia(predicate: (query: string) => boolean) {
-  Object.defineProperty(window, "matchMedia", {
+  defineGlobalProperty(window, "matchMedia", {
     configurable: true,
     value: vi.fn().mockImplementation((query: string) => ({
       addEventListener: vi.fn(),
@@ -27,13 +26,6 @@ function mockMatchMedia(predicate: (query: string) => boolean) {
     })),
   });
 }
-
-afterEach(() => {
-  Object.defineProperty(window, "matchMedia", {
-    configurable: true,
-    value: originalMatchMedia,
-  });
-});
 
 describe("WorkItemListView responsive layout", () => {
   it("avoids forcing desktop table width on mobile and hides secondary columns cleanly", () => {
