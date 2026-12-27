@@ -220,8 +220,13 @@ export function Photograph({
           aria-valuenow={index + 1}
           aria-valuetext={t(players[seat.id])}
           aria-describedby={hint}
-          className="relative aspect-8/5 w-[min(100cqw,160cqh)] touch-none overflow-hidden rounded-xs bg-[#102c2d] shadow-[0_8px_24px_#00171766,0_0_0_2px_#e9c993,0_0_0_5px_#123b3a,0_0_0_6px_#b69055] select-none"
-          style={{ cursor: view.zoom > 1 ? "grab" : "default" }}
+          className="relative aspect-8/5 w-[min(100cqw,160cqh)] touch-none overflow-hidden rounded-xs select-none"
+          style={{
+            cursor: view.zoom > 1 ? "grab" : "default",
+            backgroundColor: "#102c2d",
+            boxShadow:
+              "0 8px 24px #00171766, 0 0 0 2px #e9c993, 0 0 0 5px #123b3a, 0 0 0 6px #b69055",
+          }}
           onPointerDown={down}
           onPointerMove={move}
           onPointerUp={release}
@@ -269,11 +274,17 @@ export function Photograph({
           </div>
         </div>
       </div>
-      <div className="flex shrink-0 items-center justify-center gap-1 text-xs text-[#f9ebcf]">
+      <div
+        className="flex shrink-0 items-center justify-center gap-1 text-xs"
+        style={{ color: "#f9ebcf" }}
+      >
         <span id={hint} className="sr-only">
           {t(m.keys)}
         </span>
-        <span className="mr-auto hidden text-[#f4dfb8] @[920px]:block">
+        <span
+          className="mr-auto hidden @[920px]:block"
+          style={{ color: "#f4dfb8" }}
+        >
           {t(m.hint)}
         </span>
         {onFind && (
