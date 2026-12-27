@@ -8,9 +8,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -64,6 +68,63 @@ func resolveCanonicalVaultRoot(rootReal string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
+func normalizeInboxPathForOS(p, goos string) string {
+	switch goos {
+	case "darwin":
+		// APFS and HFS+ equate canonically equivalent Unicode spellings (NFC vs NFD)
+		// and default macOS volumes apply Unicode case folding. Normalize to NFD
+		// before and after full Unicode case folding so precomposed, decomposed,
+		// and case-folded variants always hash to the same canonical key.
+		return norm.NFD.String(cases.Fold().String(norm.NFD.String(p)))
+	case "windows":
+		return strings.ToLower(p)
+	default:
+		return p
+	}
+}
+
+func sameRelPathForOS(left, right, goos string) bool {
+	return normalizeInboxPathForOS(left, goos) == normalizeInboxPathForOS(right, goos)
+}
+
+func hasRelPathPrefixForOS(rel, prefix, goos string) bool {
+	return strings.HasPrefix(normalizeInboxPathForOS(rel, goos), normalizeInboxPathForOS(prefix, goos))
+}
+
+func sameHostPathForOS(left, right, goos string) bool {
+	if goos != "darwin" {
+		return sameHostPathFold(left, right, goos == "windows")
+	}
+	return normalizeInboxPathForOS(filepath.Clean(left), goos) == normalizeInboxPathForOS(filepath.Clean(right), goos)
+}
+
+func relativePathWithinRootForOS(root, target, goos string) (string, bool) {
+	if goos != "darwin" {
+		return relativePathWithinRootFold(root, target, goos == "windows")
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rootVol := filepath.VolumeName(cleanRoot)
+	targetVol := filepath.VolumeName(cleanTarget)
+	if !strings.EqualFold(rootVol, targetVol) {
+		return "", false
+	}
+	if filepath.IsAbs(cleanRoot) != filepath.IsAbs(cleanTarget) {
+		return "", false
+	}
+	rootSegs := splitHostPathSegments(strings.TrimPrefix(cleanRoot, rootVol))
+	targetSegs := splitHostPathSegments(strings.TrimPrefix(cleanTarget, targetVol))
+	if len(targetSegs) <= len(rootSegs) {
+		return "", false
+	}
+	for i := range rootSegs {
+		if normalizeInboxPathForOS(rootSegs[i], goos) != normalizeInboxPathForOS(targetSegs[i], goos) {
+			return "", false
+		}
+	}
+	return strings.Join(targetSegs[len(rootSegs):], "/"), true
+}
+
 // verifyInboxPathPrefixesAndResolveLockKey verifies every existing intermediate
 // directory prefix (including the writable inbox root itself) and existing leaf
 // target under canonicalRoot via Lstat and EvalSymlinks, rejecting symlinks,
@@ -71,6 +132,10 @@ func resolveCanonicalVaultRoot(rootReal string) (string, error) {
 // It returns a canonical realpath mutex key so no two path spellings can alias
 // the same underlying file under different lock keys.
 func verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPath string) (string, error) {
+	return verifyInboxPathPrefixesAndResolveLockKeyForOS(canonicalRoot, normSub, finalRelPath, runtime.GOOS)
+}
+
+func verifyInboxPathPrefixesAndResolveLockKeyForOS(canonicalRoot, normSub, finalRelPath, goos string) (string, error) {
 	cleanFinal := path.Clean(finalRelPath)
 	segs := strings.Split(cleanFinal, "/")
 	if len(segs) < 2 {
@@ -122,7 +187,7 @@ func verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPa
 	}
 	resolvedDeepest = filepath.Clean(resolvedDeepest)
 	if deepestIdx >= 0 {
-		canonRel, ok := relativePathWithinRootFold(canonicalRoot, resolvedDeepest, isCaseInsensitiveHostOS())
+		canonRel, ok := relativePathWithinRootForOS(canonicalRoot, resolvedDeepest, goos)
 		if !ok {
 			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes mounted vault root.", http.StatusForbidden)
 		}
@@ -134,24 +199,10 @@ func verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPa
 			}
 		}
 		expectedRel := strings.Join(segs[:deepestIdx+1], "/")
-		sameRel := canonRel == expectedRel
-		if isCaseInsensitiveHostOS() {
-			sameRel = strings.EqualFold(canonRel, expectedRel)
-		}
-		if !sameRel {
+		if !sameRelPathForOS(canonRel, expectedRel, goos) {
 			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path traverses a symlink or directory alias.", http.StatusForbidden)
 		}
-		if normSub != "" {
-			subPrefix := normSub + "/"
-			inSub := canonRel == normSub || strings.HasPrefix(canonRel, subPrefix)
-			if isCaseInsensitiveHostOS() {
-				inSub = strings.EqualFold(canonRel, normSub) || strings.HasPrefix(strings.ToLower(canonRel), strings.ToLower(subPrefix))
-			}
-			if !inSub {
-				return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes authorized writable inbox subpath.", http.StatusForbidden)
-			}
-		}
-	} else if !sameHostPath(resolvedDeepest, canonicalRoot) {
+	} else if !sameHostPathForOS(resolvedDeepest, canonicalRoot, goos) {
 		return "", newVaultError(ErrCodeSymlinkEscape, "Resolved vault root mismatch.", http.StatusForbidden)
 	}
 
@@ -160,10 +211,29 @@ func verifyInboxPathPrefixesAndResolveLockKey(canonicalRoot, normSub, finalRelPa
 		canonicalTarget = filepath.Join(canonicalTarget, seg)
 	}
 	canonicalTarget = filepath.Clean(canonicalTarget)
-	if isCaseInsensitiveHostOS() {
-		canonicalTarget = strings.ToLower(canonicalTarget)
+
+	completeRel, ok := relativePathWithinRootForOS(canonicalRoot, canonicalTarget, goos)
+	if !ok {
+		return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes mounted vault root.", http.StatusForbidden)
 	}
-	return canonicalTarget, nil
+	completeSegs := strings.Split(completeRel, "/")
+	for i, seg := range completeSegs {
+		isCompleteDirSeg := i < len(completeSegs)-1
+		if (isCompleteDirSeg && IsIgnoredDirName(seg)) || isSensitiveVaultPath(seg) {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path traverses a hidden or sensitive directory.", http.StatusForbidden)
+		}
+	}
+	if !sameRelPathForOS(completeRel, cleanFinal, goos) {
+		return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path traverses a symlink or directory alias.", http.StatusForbidden)
+	}
+	if normSub != "" {
+		subPrefix := strings.Trim(path.Clean(normSub), "/") + "/"
+		if !hasRelPathPrefixForOS(completeRel, subPrefix, goos) {
+			return "", newVaultError(ErrCodeSymlinkEscape, "Resolved inbox path escapes authorized writable inbox subpath.", http.StatusForbidden)
+		}
+	}
+
+	return normalizeInboxPathForOS(canonicalTarget, goos), nil
 }
 
 // openRealDirStepByStep walks each component of relDir under base, creating
