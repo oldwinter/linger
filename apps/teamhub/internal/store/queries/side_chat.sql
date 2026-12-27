@@ -172,12 +172,20 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
          WHEN sc.mute_notifications THEN 0::bigint
          ELSE (
            SELECT count(*)
-           FROM messages unread_message
-           WHERE unread_message.room_id = sc.id
+           FROM room_events message_event
+           JOIN LATERAL (
+             SELECT m.room_id, m.tenant_id, m.message_kind
+             FROM messages m
+             WHERE m.id = message_event.resource_id
+             LIMIT 1
+           ) unread_message ON true
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+             AND unread_message.room_id = message_event.room_id
+             AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
-             AND unread_message.room_seq IS NOT NULL
-             AND unread_message.room_seq > coalesce(state.read_through_room_seq, 0)
-             AND unread_message.author_actor_id <> caller.id
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -215,9 +223,17 @@ LEFT JOIN LATERAL (
            message.body AS raw_message, message.created_at AS message_created_at,
            message.author_actor_id
     FROM room_events event
-    JOIN messages message ON message.id = event.resource_id
+    JOIN LATERAL (
+      SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
+             m.author_actor_id, m.message_kind, m.card_context_message_id
+      FROM messages m
+      WHERE m.id = event.resource_id
+      LIMIT 1
+    ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND message.room_id = event.room_id
+      AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
     ORDER BY event.room_seq DESC
@@ -333,12 +349,20 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
          WHEN sc.mute_notifications THEN 0::bigint
          ELSE (
            SELECT count(*)
-           FROM messages unread_message
-           WHERE unread_message.room_id = sc.id
+           FROM room_events message_event
+           JOIN LATERAL (
+             SELECT m.room_id, m.tenant_id, m.message_kind
+             FROM messages m
+             WHERE m.id = message_event.resource_id
+             LIMIT 1
+           ) unread_message ON true
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+             AND unread_message.room_id = message_event.room_id
+             AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
-             AND unread_message.room_seq IS NOT NULL
-             AND unread_message.room_seq > coalesce(state.read_through_room_seq, 0)
-             AND unread_message.author_actor_id <> caller.id
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -378,9 +402,17 @@ LEFT JOIN LATERAL (
            message.body AS raw_message, message.created_at AS message_created_at,
            message.author_actor_id
     FROM room_events event
-    JOIN messages message ON message.id = event.resource_id
+    JOIN LATERAL (
+      SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
+             m.author_actor_id, m.message_kind, m.card_context_message_id
+      FROM messages m
+      WHERE m.id = event.resource_id
+      LIMIT 1
+    ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND message.room_id = event.room_id
+      AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
     ORDER BY event.room_seq DESC
@@ -484,12 +516,20 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
          WHEN sc.mute_notifications THEN 0::bigint
          ELSE (
            SELECT count(*)
-           FROM messages unread_message
-           WHERE unread_message.room_id = sc.id
+           FROM room_events message_event
+           JOIN LATERAL (
+             SELECT m.room_id, m.tenant_id, m.message_kind
+             FROM messages m
+             WHERE m.id = message_event.resource_id
+             LIMIT 1
+           ) unread_message ON true
+           WHERE message_event.room_id = sc.id
+             AND message_event.event_type = 'message.created'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+             AND unread_message.room_id = message_event.room_id
+             AND unread_message.tenant_id = sc.tenant_id
              AND unread_message.message_kind = 'conversation'
-             AND unread_message.room_seq IS NOT NULL
-             AND unread_message.room_seq > coalesce(state.read_through_room_seq, 0)
-             AND unread_message.author_actor_id <> caller.id
          )::bigint
        END AS unread_message_count,
        (latest.message_id IS NOT NULL)::boolean AS latest_message_present,
@@ -527,9 +567,17 @@ LEFT JOIN LATERAL (
            message.body AS raw_message, message.created_at AS message_created_at,
            message.author_actor_id
     FROM room_events event
-    JOIN messages message ON message.id = event.resource_id
+    JOIN LATERAL (
+      SELECT m.id, m.room_id, m.tenant_id, m.body, m.created_at,
+             m.author_actor_id, m.message_kind, m.card_context_message_id
+      FROM messages m
+      WHERE m.id = event.resource_id
+      LIMIT 1
+    ) message ON true
     WHERE event.room_id = sc.id
       AND event.event_type = 'message.created'
+      AND message.room_id = event.room_id
+      AND message.tenant_id = sc.tenant_id
       AND message.message_kind = 'conversation'
       AND message.card_context_message_id IS NULL
     ORDER BY event.room_seq DESC

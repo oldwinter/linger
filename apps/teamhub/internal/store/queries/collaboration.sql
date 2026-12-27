@@ -39,7 +39,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
          SELECT max(visible_event.room_seq)
          FROM room_events visible_event
          WHERE visible_event.room_id=r.id
-           AND (access_room.left_at IS NULL OR visible_event.room_seq<=access_room.left_room_seq)
+           AND (participation.left_at IS NULL OR visible_event.room_seq<=participation.left_room_seq)
            AND NOT (
              visible_event.event_type='message.created' AND EXISTS (
                SELECT 1 FROM messages hidden_message
@@ -51,29 +51,40 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        ),0)::bigint AS next_room_seq,
        r.created_at, r.updated_at,
        caller.id AS caller_actor_id,
-       (access_room.left_at IS NOT NULL)::boolean AS has_left,
+       (participation.left_at IS NOT NULL)::boolean AS has_left,
        coalesce(state.read_through_room_seq,0)::bigint AS read_through_room_seq,
        CASE
          WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
            OR r.mute_notifications OR access_room.mute_notifications
-           OR access_room.left_at IS NOT NULL THEN 0::bigint
-         ELSE (SELECT count(*) FROM messages unread_message
-               WHERE unread_message.room_id=r.id
-                 AND unread_message.message_kind='conversation'
-                 AND unread_message.room_seq IS NOT NULL
-                 AND unread_message.room_seq>coalesce(state.read_through_room_seq,0)
-                 AND unread_message.author_actor_id<>caller.id)::bigint
+           OR participation.left_at IS NOT NULL THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN LATERAL (
+             SELECT m.room_id, m.tenant_id, m.message_kind
+             FROM messages m
+             WHERE m.id = message_event.resource_id
+             LIMIT 1
+           ) unread_message ON true
+           WHERE message_event.room_id = r.id
+             AND message_event.event_type = 'message.created'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+             AND unread_message.room_id = message_event.room_id
+             AND unread_message.tenant_id = r.tenant_id
+             AND unread_message.message_kind = 'conversation'
+         )::bigint
        END AS unread_message_count,
        CASE
          WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
            OR r.mute_notifications OR access_room.mute_notifications THEN 0::bigint
          ELSE ((SELECT count(*) FROM messages mentioning
                 WHERE mentioning.room_id=r.id AND mentioning.mentioned_actor_ids<>'{}'
-                  AND caller.id=ANY(mentioning.mentioned_actor_ids) AND access_room.left_at IS NULL
+                  AND caller.id=ANY(mentioning.mentioned_actor_ids) AND participation.left_at IS NULL
                   AND mentioning.room_seq>coalesce(state.read_through_room_seq,0)) +
                (SELECT count(*) FROM room_events comment_event
                 WHERE comment_event.room_id=r.id AND comment_event.event_type='document.comment.changed'
-                  AND access_room.left_at IS NULL
+                  AND participation.left_at IS NULL
                   AND comment_event.room_seq>coalesce(state.read_through_room_seq,0)
                   AND comment_event.payload->'attention_actor_ids' @> jsonb_build_array(caller.id)))::bigint
        END AS unread_mention_count,
@@ -103,24 +114,16 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
 FROM caller
 JOIN rooms r
   ON r.tenant_id = caller.tenant_id
-JOIN LATERAL (
-  SELECT ar.id,
-         ar.archived_at,
-         ar.mute_notifications,
-         participation.left_at,
-         participation.left_room_seq
-  FROM rooms ar
-  JOIN active_room_members membership
-    ON membership.room_id = ar.id
-   AND membership.actor_id = caller.id
-  LEFT JOIN room_member_states participation
-    ON participation.room_id = ar.id
-   AND participation.actor_id = caller.id
-   AND participation.participation_epoch_id = membership.membership_epoch_id
-  WHERE ar.id = COALESCE(r.parent_room_id, r.id)
-    AND ar.deleted_at IS NULL
-  LIMIT 1
-) access_room ON true
+JOIN rooms access_room
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
+ AND access_room.deleted_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.actor_id = (SELECT c.id FROM caller c LIMIT 1)
+LEFT JOIN room_member_states participation
+  ON participation.room_id = access_room.id
+ AND participation.actor_id = (SELECT c.id FROM caller c LIMIT 1)
+ AND participation.participation_epoch_id = membership.membership_epoch_id
 LEFT JOIN room_member_states state ON state.room_id=r.id AND state.actor_id=caller.id
 LEFT JOIN LATERAL (
   SELECT a.id, a.kind, a.display_name
@@ -141,9 +144,17 @@ LEFT JOIN LATERAL (
            message.body AS raw_message,message.created_at AS message_created_at,
            message.author_actor_id
     FROM room_events event
-    JOIN messages message ON message.id=event.resource_id
+    JOIN LATERAL (
+      SELECT m.id,m.room_id,m.tenant_id,m.body,m.created_at,
+             m.author_actor_id,m.message_kind,m.card_context_message_id
+      FROM messages m
+      WHERE m.id=event.resource_id
+      LIMIT 1
+    ) message ON true
     WHERE event.room_id=r.id AND event.event_type='message.created'
-      AND (access_room.left_at IS NULL OR event.room_seq<=access_room.left_room_seq)
+      AND (participation.left_at IS NULL OR event.room_seq<=participation.left_room_seq)
+      AND message.room_id=event.room_id
+      AND message.tenant_id=r.tenant_id
       AND message.message_kind='conversation'
       AND message.card_context_message_id IS NULL
     ORDER BY event.room_seq DESC
@@ -179,7 +190,7 @@ LEFT JOIN LATERAL (
 WHERE r.tenant_id=sqlc.arg(tenant_id)::text
   AND r.deleted_at IS NULL
   AND r.side_chat_of_room_id IS NULL
-  AND (r.parent_room_id IS NULL OR (access_room.left_at IS NULL AND EXISTS (
+  AND (r.parent_room_id IS NULL OR (participation.left_at IS NULL AND EXISTS (
       SELECT 1 FROM thread_room_list_actors listed
       WHERE listed.thread_room_id=r.id AND listed.actor_id=caller.id
   )))

@@ -336,7 +336,6 @@ context_latest AS (
   FROM eligible_rooms er
   JOIN active_room_members agent_member
     ON agent_member.room_id = er.room_id
-   AND agent_member.actor_id <> er.caller_actor_id
   JOIN LATERAL (
     SELECT c.context_key, c.agent_actor_id
     FROM agent_execution_contexts c

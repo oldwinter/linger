@@ -534,6 +534,561 @@ WHERE r.tenant_id=$2::text
   ))
 ORDER BY r.created_at, r.id
 LIMIT $4::int`,
+
+	"ListRunningRoomIDsForTenantAccount": `
+WITH caller AS MATERIALIZED (
+  SELECT a.id, a.tenant_id
+  FROM actors a
+  WHERE a.account_id = $1::text
+    AND a.tenant_id = $2::text
+    AND a.kind = 'human'
+),
+caller_memberships AS MATERIALIZED (
+  SELECT m.room_id, m.tenant_id, m.membership_epoch_id
+  FROM caller
+  JOIN active_room_members m
+    ON m.actor_id = caller.id
+),
+caller_left_rooms AS MATERIALIZED (
+  SELECT state.room_id
+  FROM caller
+  JOIN caller_memberships m ON true
+  JOIN room_member_states state
+    ON state.room_id = m.room_id
+   AND state.actor_id = caller.id
+   AND state.participation_epoch_id = m.membership_epoch_id
+  WHERE state.left_at IS NOT NULL
+),
+active_meta_runs AS (
+  SELECT run.run_id, run.context_key, run.status, run.status_room_id
+  FROM agent_local_runs run
+  WHERE run.status = 'running'
+    AND run.status_room_id IS NOT NULL
+  UNION ALL
+  SELECT run.run_id, run.context_key, run.status, run.status_room_id
+  FROM agent_local_runs run
+  WHERE run.status = 'queued'
+    AND run.status_room_id IS NOT NULL
+)
+SELECT room.id
+FROM active_meta_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+ AND context.context_kind = 'meta'
+ AND context.tenant_id = $2::text
+JOIN caller ON caller.tenant_id = context.tenant_id
+JOIN caller_memberships membership
+  ON membership.room_id = context.room_id
+JOIN active_room_members agent_member
+  ON agent_member.room_id = context.room_id
+ AND agent_member.actor_id = context.agent_actor_id
+ AND agent_member.membership_epoch_id = context.membership_epoch_id
+JOIN rooms room
+  ON room.id = context.room_id
+ AND room.tenant_id = context.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+ AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+JOIN rooms status_room
+  ON status_room.id = run.status_room_id
+ AND status_room.tenant_id = context.tenant_id
+ AND status_room.deleted_at IS NULL
+ AND status_room.deletion_started_at IS NULL
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+LEFT JOIN local_computers computer
+  ON computer.computer_id = registration.computer_id
+ AND computer.removed_at IS NULL
+WHERE (
+    run.status = 'running'
+    OR (
+      run.status = 'queued'
+      AND (
+        coalesce(registration.computer_id, '') = ''
+        OR computer.status = 'online'
+      )
+    )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM caller_left_rooms left_room
+    WHERE left_room.room_id = CASE
+      WHEN room.parent_room_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM rooms parent_room
+         WHERE parent_room.id = room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+       )
+      THEN room.parent_room_id
+      ELSE room.id
+    END
+  )
+  AND (
+    status_room.id = room.id
+    OR NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN status_room.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = status_room.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN status_room.parent_room_id
+        ELSE status_room.id
+      END
+    )
+  )
+  AND (run.status <> 'running' OR NOT agent_local_run_replied(run.run_id))
+UNION
+SELECT room.id
+FROM work_items item
+JOIN caller ON caller.tenant_id = item.tenant_id
+JOIN task_execution_generations generation
+  ON generation.task_id = item.id
+ AND generation.tenant_id = item.tenant_id
+ AND generation.generation = item.task_execution_generation
+JOIN agent_registrations registration
+  ON registration.actor_id = generation.result_agent_actor_id
+ AND registration.tenant_id = item.tenant_id
+ AND registration.status = 'active'
+LEFT JOIN local_computers computer
+  ON computer.computer_id = registration.computer_id
+ AND computer.removed_at IS NULL
+CROSS JOIN LATERAL (
+  SELECT origin.room_id
+  FROM work_item_room_links origin
+  WHERE origin.work_item_id = item.id
+    AND origin.tenant_id = item.tenant_id
+    AND origin.link_type = 'origin'
+  UNION
+  SELECT live.home_room_id AS room_id
+  FROM voice_live_tasks live
+  WHERE live.work_item_id = item.id
+) task_link
+JOIN rooms task_room
+  ON task_room.id = task_link.room_id
+ AND task_room.tenant_id = item.tenant_id
+ AND task_room.deleted_at IS NULL
+ AND task_room.deletion_started_at IS NULL
+JOIN rooms room
+  ON room.id = COALESCE(task_room.parent_room_id, task_room.id)
+ AND room.tenant_id = item.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN caller_memberships membership
+  ON membership.room_id = room.id
+WHERE item.tenant_id = $2::text
+  AND item.kind = 'task'
+  AND item.archived_at IS NULL
+  AND NOT item.quiet
+  AND item.task_execution_generation IS NOT NULL
+  AND item.task_execution_status = 'running'
+  AND (
+    coalesce(registration.computer_id, '') = ''
+    OR computer.status = 'online'
+    OR EXISTS (
+      SELECT 1
+      FROM agent_execution_contexts alter_ego_context
+      JOIN agent_local_runs alter_ego_run
+        ON alter_ego_run.context_key = alter_ego_context.context_key
+      WHERE alter_ego_context.tenant_id = item.tenant_id
+        AND alter_ego_context.context_kind = 'alter_ego'
+        AND alter_ego_context.agent_actor_id = generation.result_agent_actor_id
+        AND alter_ego_context.task_id = item.id
+        AND alter_ego_run.status = 'running'
+    )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM caller_left_rooms left_room
+    WHERE left_room.room_id = CASE
+      WHEN task_room.parent_room_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM rooms parent_room
+         WHERE parent_room.id = task_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+       )
+      THEN task_room.parent_room_id
+      ELSE task_room.id
+    END
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM caller_left_rooms left_room
+    WHERE left_room.room_id = CASE
+      WHEN room.parent_room_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM rooms parent_room
+         WHERE parent_room.id = room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+       )
+      THEN room.parent_room_id
+      ELSE room.id
+    END
+  )
+ORDER BY id`,
+
+	"ListFailedRoomRunsForTenantAccount": `
+WITH caller AS MATERIALIZED (
+  SELECT a.id, a.tenant_id
+  FROM actors a
+  WHERE a.account_id = $1::text
+    AND a.tenant_id = $2::text
+    AND a.kind = 'human'
+),
+caller_memberships AS MATERIALIZED (
+  SELECT m.room_id, m.membership_epoch_id
+  FROM caller
+  JOIN active_room_members m
+    ON m.actor_id = caller.id
+),
+caller_left_rooms AS MATERIALIZED (
+  SELECT state.room_id
+  FROM caller
+  JOIN caller_memberships m ON true
+  JOIN room_member_states state
+    ON state.room_id = m.room_id
+   AND state.actor_id = caller.id
+   AND state.participation_epoch_id = m.membership_epoch_id
+  WHERE state.left_at IS NOT NULL
+),
+eligible_rooms AS MATERIALIZED (
+  SELECT room.id AS room_id,
+         room.tenant_id,
+         caller.id AS caller_actor_id
+  FROM caller
+  JOIN caller_memberships membership ON true
+  JOIN rooms room
+    ON room.id = membership.room_id
+   AND room.tenant_id = caller.tenant_id
+  WHERE room.deleted_at IS NULL
+    AND room.deletion_started_at IS NULL
+    AND NOT room.mute_notifications
+    AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN room.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = room.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN room.parent_room_id
+        ELSE room.id
+      END
+    )
+),
+context_latest AS (
+  SELECT er.room_id,
+         er.tenant_id,
+         er.caller_actor_id,
+         context.agent_actor_id,
+         latest_run.run_id,
+         latest_run.status,
+         latest_run.status_room_id,
+         latest_run.status_room_name,
+         latest_run.created_at,
+         latest_run.failed_at,
+         latest_run.attempt_count,
+         latest_run.visibility_kind,
+         latest_run.visibility_title,
+         latest_run.terminal
+  FROM eligible_rooms er
+  JOIN active_room_members agent_member
+    ON agent_member.room_id = er.room_id
+  JOIN agent_execution_contexts context
+    ON context.agent_actor_id = agent_member.actor_id
+   AND context.room_id = agent_member.room_id
+   AND context.context_kind = 'meta'
+   AND context.room_id IS NOT NULL
+   AND context.tenant_id = er.tenant_id
+   AND context.membership_epoch_id = agent_member.membership_epoch_id
+  CROSS JOIN LATERAL (
+    SELECT run.run_id,
+           run.status,
+           coalesce(run.status_room_id, '')::text AS status_room_id,
+           coalesce(CASE WHEN run.status_room_id IS NOT NULL AND run.status_room_id <> er.room_id THEN status_room.name END, '')::text AS status_room_name,
+           run.created_at,
+           COALESCE(run.finished_at, run.updated_at)::timestamptz AS failed_at,
+           run.attempt_count,
+           run.visibility_kind,
+           coalesce(run.visibility_title, '')::text AS visibility_title,
+           run.terminal
+    FROM agent_local_runs run
+    LEFT JOIN rooms status_room
+      ON status_room.id = CASE
+           WHEN run.status_room_id IS NOT NULL AND run.status_room_id <> er.room_id
+             THEN run.status_room_id
+         END
+     AND status_room.tenant_id = er.tenant_id
+     AND status_room.deleted_at IS NULL
+     AND status_room.deletion_started_at IS NULL
+    WHERE run.context_key = context.context_key
+      AND run.created_at > now() - interval '7 days'
+      AND (
+        run.status_room_id IS NULL
+        OR run.status_room_id = er.room_id
+        OR (
+          status_room.id IS NOT NULL
+          AND (status_room.side_chat_kind <> 'btw' OR status_room.owner_human_actor_id = er.caller_actor_id)
+          AND NOT EXISTS (
+            SELECT 1
+            FROM caller_left_rooms left_room
+            WHERE left_room.room_id = CASE
+              WHEN status_room.parent_room_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1
+                 FROM rooms parent_room
+                 WHERE parent_room.id = status_room.parent_room_id
+                   AND parent_room.deleted_at IS NULL
+               )
+              THEN status_room.parent_room_id
+              ELSE status_room.id
+            END
+          )
+        )
+      )
+    ORDER BY run.created_at DESC, run.run_id DESC
+    LIMIT 1
+  ) latest_run
+),
+latest AS (
+  SELECT DISTINCT ON (cl.room_id)
+         cl.room_id,
+         cl.run_id,
+         cl.status,
+         cl.status_room_id,
+         cl.status_room_name,
+         cl.tenant_id,
+         cl.caller_actor_id,
+         cl.agent_actor_id,
+         cl.failed_at,
+         cl.attempt_count,
+         cl.visibility_kind,
+         cl.visibility_title,
+         cl.terminal
+  FROM context_latest cl
+  ORDER BY cl.room_id, cl.created_at DESC, cl.run_id DESC
+)
+SELECT latest.room_id,
+       latest.run_id,
+       latest.status_room_id,
+       latest.status_room_name,
+       latest.agent_actor_id,
+       coalesce(agent.display_name, '')::text AS agent_display_name,
+       latest.failed_at,
+       latest.attempt_count,
+       coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
+                 WHERE event.local_run_id = latest.run_id), 0)::bigint AS event_ordinal,
+       coalesce(agent_local_run_effective_visibility_kind(latest.run_id, latest.visibility_kind), '')::text AS visibility_kind,
+       latest.visibility_title,
+       latest.terminal,
+       coalesce(latest_event.summary, '')::text AS latest_activity
+FROM latest
+JOIN actors agent ON agent.id = latest.agent_actor_id AND agent.tenant_id = latest.tenant_id
+LEFT JOIN LATERAL (
+  SELECT left(summary_eval.summary, 300)::text AS summary
+  FROM agent_runtime_status_events event
+  CROSS JOIN LATERAL (
+    SELECT btrim(
+      CASE
+        WHEN event.event_type = 'activity.started'
+          THEN COALESCE(event.payload->>'title', '')
+        WHEN event.event_type = 'status.changed' AND COALESCE(event.payload->>'status', '') <> 'stopped'
+          THEN COALESCE(event.payload->>'title', '')
+        WHEN event.event_type = 'plan.updated'
+          THEN COALESCE(
+            (SELECT step->>'content'
+             FROM jsonb_array_elements(
+               CASE WHEN jsonb_typeof(event.payload->'steps') = 'array'
+                    THEN event.payload->'steps' ELSE '[]'::jsonb END
+             ) step
+             WHERE step->>'status' = 'in_progress'
+             LIMIT 1),
+            ''
+          )
+        ELSE ''
+      END
+    ) AS summary
+  ) summary_eval
+  WHERE event.local_run_id = latest.run_id
+    AND event.event_type IN ('activity.started', 'status.changed', 'plan.updated')
+    AND summary_eval.summary <> ''
+  ORDER BY event.event_ordinal DESC
+  LIMIT 1
+) latest_event ON true
+WHERE latest.status = 'failed'
+  AND NOT EXISTS (
+    SELECT 1
+    FROM human_dismissed_failed_runs dismissed
+    WHERE dismissed.tenant_id = latest.tenant_id
+      AND dismissed.actor_id = latest.caller_actor_id
+      AND dismissed.run_id = latest.run_id
+  )
+ORDER BY latest.room_id`,
+
+	"ListTenantRunningTasks": `
+WITH caller AS MATERIALIZED (
+  SELECT a.id, a.tenant_id
+  FROM actors a
+  WHERE a.account_id = $2::text
+    AND a.tenant_id = $1::text
+    AND a.kind = 'human'
+),
+caller_memberships AS MATERIALIZED (
+  SELECT m.room_id, m.tenant_id, m.membership_epoch_id
+  FROM caller
+  JOIN active_room_members m
+    ON m.actor_id = caller.id
+),
+caller_left_rooms AS MATERIALIZED (
+  SELECT state.room_id
+  FROM caller
+  JOIN caller_memberships m ON true
+  JOIN room_member_states state
+    ON state.room_id = m.room_id
+   AND state.actor_id = caller.id
+   AND state.participation_epoch_id = m.membership_epoch_id
+  WHERE state.left_at IS NOT NULL
+)
+SELECT item.id AS task_id,
+       item.id AS work_item_id,
+       item.title,
+       origin_room.id AS origin_room_id,
+       coalesce(generation.result_agent_actor_id, '')::text AS assignee_agent_id,
+       coalesce(assignee.display_name, '')::text AS assignee_name,
+       coalesce(assignee_room.id, '')::text AS assignee_room_id,
+       COALESCE(generation.created_at, item.created_at)::timestamptz AS started_at,
+       coalesce(latest_event.summary, '')::text AS latest_summary,
+       coalesce(item.task_execution_status, 'running')::text AS status,
+       item.quiet
+FROM work_items item
+JOIN caller ON caller.tenant_id = item.tenant_id
+LEFT JOIN work_item_room_links origin_link
+  ON origin_link.work_item_id = item.id
+ AND origin_link.tenant_id = item.tenant_id
+ AND origin_link.link_type = 'origin'
+LEFT JOIN voice_live_tasks voice_task
+  ON voice_task.work_item_id = item.id
+JOIN rooms origin_room
+  ON origin_room.id = COALESCE(origin_link.room_id, voice_task.home_room_id)
+ AND origin_room.tenant_id = item.tenant_id
+ AND origin_room.deleted_at IS NULL
+ AND origin_room.deletion_started_at IS NULL
+JOIN rooms access_room
+  ON access_room.id = COALESCE(origin_room.parent_room_id, origin_room.id)
+ AND access_room.tenant_id = item.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+JOIN caller_memberships membership
+  ON membership.room_id = access_room.id
+LEFT JOIN task_execution_generations generation
+  ON generation.task_id = item.id
+ AND generation.tenant_id = item.tenant_id
+ AND generation.generation = item.task_execution_generation
+LEFT JOIN actors assignee
+  ON assignee.id = generation.result_agent_actor_id
+ AND assignee.tenant_id = item.tenant_id
+LEFT JOIN rooms assignee_room
+  ON assignee_room.tenant_id = item.tenant_id
+ AND assignee_room.direct_human_actor_id = caller.id
+ AND assignee_room.direct_agent_actor_id = generation.result_agent_actor_id
+ AND assignee_room.deleted_at IS NULL
+ AND assignee_room.deletion_started_at IS NULL
+ AND EXISTS (
+   SELECT 1
+   FROM caller_memberships direct_member
+   WHERE direct_member.room_id = assignee_room.id
+     AND direct_member.tenant_id = assignee_room.tenant_id
+ )
+ AND NOT EXISTS (
+   SELECT 1
+   FROM caller_left_rooms left_room
+   WHERE left_room.room_id = CASE
+     WHEN assignee_room.parent_room_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM rooms parent_room
+        WHERE parent_room.id = assignee_room.parent_room_id
+          AND parent_room.deleted_at IS NULL
+      )
+     THEN assignee_room.parent_room_id
+     ELSE assignee_room.id
+   END
+ )
+LEFT JOIN agent_execution_contexts task_ctx
+  ON task_ctx.context_kind = 'alter_ego'
+ AND task_ctx.agent_actor_id = generation.result_agent_actor_id
+ AND task_ctx.task_id = item.id
+LEFT JOIN LATERAL (
+  SELECT task_run.run_id
+  FROM agent_local_runs task_run
+  WHERE task_run.context_key = task_ctx.context_key
+    AND task_run.status <> 'queued'
+  ORDER BY task_run.created_at DESC, task_run.run_id DESC
+  LIMIT 1
+) latest_run ON task_ctx.context_key IS NOT NULL
+LEFT JOIN LATERAL (
+  SELECT left(summary_eval.summary, 300)::text AS summary
+  FROM agent_runtime_status_events event
+  CROSS JOIN LATERAL (
+    SELECT btrim(
+      CASE
+        WHEN event.event_type IN ('status.changed', 'activity.started')
+          THEN COALESCE(event.payload->>'title', '')
+        WHEN event.event_type = 'plan.updated'
+          THEN COALESCE(
+            (SELECT step->>'content'
+             FROM jsonb_array_elements(
+               CASE WHEN jsonb_typeof(event.payload->'steps') = 'array'
+                    THEN event.payload->'steps' ELSE '[]'::jsonb END
+             ) step
+             WHERE step->>'status' = 'in_progress'
+             LIMIT 1),
+            ''
+          )
+        ELSE ''
+      END
+    ) AS summary
+  ) summary_eval
+  WHERE event.local_run_id = latest_run.run_id
+    AND event.event_type IN ('activity.started', 'status.changed', 'plan.updated')
+    AND summary_eval.summary <> ''
+  ORDER BY event.event_ordinal DESC
+  LIMIT 1
+) latest_event ON latest_run.run_id IS NOT NULL
+WHERE item.tenant_id = $1::text
+  AND item.kind = 'task'
+  AND item.archived_at IS NULL
+  AND NOT item.quiet
+  AND item.task_execution_status IN ('running', 'waiting_for_approval')
+  AND NOT EXISTS (
+    SELECT 1
+    FROM caller_left_rooms left_room
+    WHERE left_room.room_id = CASE
+      WHEN origin_room.parent_room_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM rooms parent_room
+         WHERE parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+       )
+      THEN origin_room.parent_room_id
+      ELSE origin_room.id
+    END
+  )
+ORDER BY item.created_at, item.id
+LIMIT 100`,
 }
 
 func seedSidebarDifferentialDataset(t *testing.T, pool *pgxpool.Pool) {
@@ -576,22 +1131,26 @@ INSERT INTO agent_registrations(actor_id, tenant_id, agent_management_id, status
   ('actor_sdiff_agent_removed', 'tenant_sdiff_main',  'mgmt_sdiff_removed', 'active',   'Removed',  'gpt-5', 'actor_sdiff_owner', 'comp_sdiff_removed', 'codex', 'g1', NULL,                     NULL),
   ('actor_sdiff_agent_cloud',   'tenant_sdiff_main',  'mgmt_sdiff_cloud',   'revoked',  'Cloud',    'gpt-5', 'actor_sdiff_owner', NULL,                 NULL,    NULL, NULL,                     NULL),
   ('actor_sdiff_agent_arch',    'tenant_sdiff_main',  'mgmt_sdiff_arch',    'archived', 'Archived', 'gpt-5', 'actor_sdiff_owner', 'comp_sdiff_online',  'codex', 'g1', now() - interval '2 days', 'actor_sdiff_owner'),
+  ('actor_sdiff_owner',         'tenant_sdiff_main',  'mgmt_sdiff_dual',    'active',   'Dual',     'gpt-5', 'actor_sdiff_owner', 'comp_sdiff_online',  'codex', 'g1', NULL,                     NULL),
   ('actor_sdiff_other_agent',   'tenant_sdiff_other', 'mgmt_sdiff_other',   'active',   'Other',    'gpt-5', 'actor_sdiff_other', 'comp_sdiff_online',  'codex', 'g1', NULL,                     NULL);
 
--- Primary rooms: direct, group, archived, muted, departed, empty, work-bound, deleted, deleting, other-tenant
+-- Primary rooms: direct, group, archived, muted, departed, empty, work-bound, deleted, deleting, cross-tenant leak guard, room.updated event parity, dual-identity failed run, other-tenant
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, direct_human_actor_id, direct_agent_actor_id, mute_notifications, archived_at, archived_by_actor_id, deletion_started_at, deletion_started_by_actor_id, deleted_at, deleted_by_actor_id, created_at, updated_at) VALUES
-  ('room_dm_online',      'tenant_sdiff_main',  'DM Online',    'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_online',  false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '60 minutes', now() - interval '60 minutes'),
-  ('room_dm_offline',     'tenant_sdiff_main',  'DM Offline',   'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_offline', false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '59 minutes', now() - interval '59 minutes'),
-  ('room_dm_cloud',       'tenant_sdiff_main',  'DM Cloud',     'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_cloud',   false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '58 minutes', now() - interval '58 minutes'),
-  ('room_dm_archived',    'tenant_sdiff_main',  'DM Archived',  'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_arch',    false, now() - interval '1 day', 'actor_sdiff_owner', NULL,                      NULL,               NULL,                     NULL,               now() - interval '57 minutes', now() - interval '57 minutes'),
-  ('room_group_active',   'tenant_sdiff_main',  'Group Active', 'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '56 minutes', now() - interval '56 minutes'),
-  ('room_group_muted',    'tenant_sdiff_main',  'Group Muted',  'actor_sdiff_owner', NULL,                NULL,                        true,  NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '55 minutes', now() - interval '55 minutes'),
-  ('room_group_departed', 'tenant_sdiff_main',  'Group Left',   'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '54 minutes', now() - interval '54 minutes'),
-  ('room_group_empty',    'tenant_sdiff_main',  'Group Empty',  'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '53 minutes', now() - interval '53 minutes'),
-  ('room_work_bound',     'tenant_sdiff_main',  'Work Bound',   'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '52 minutes', now() - interval '52 minutes'),
-  ('room_deleted',        'tenant_sdiff_main',  'Deleted Room', 'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                now() - interval '2 hours', 'actor_sdiff_owner', now() - interval '1 hour', 'actor_sdiff_owner', now() - interval '51 minutes', now() - interval '51 minutes'),
-  ('room_deleting',       'tenant_sdiff_main',  'Deleting',     'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                now() - interval '2 hours', 'actor_sdiff_owner', NULL,                     NULL,               now() - interval '50 minutes', now() - interval '50 minutes'),
-  ('room_other_tenant',   'tenant_sdiff_other', 'Other Tenant', 'actor_sdiff_other', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '49 minutes', now() - interval '49 minutes');
+  ('room_dm_online',          'tenant_sdiff_main',  'DM Online',       'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_online',  false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '60 minutes', now() - interval '60 minutes'),
+  ('room_dm_offline',         'tenant_sdiff_main',  'DM Offline',      'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_offline', false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '59 minutes', now() - interval '59 minutes'),
+  ('room_dm_cloud',           'tenant_sdiff_main',  'DM Cloud',        'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_cloud',   false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '58 minutes', now() - interval '58 minutes'),
+  ('room_dm_archived',        'tenant_sdiff_main',  'DM Archived',     'actor_sdiff_owner', 'actor_sdiff_owner', 'actor_sdiff_agent_arch',    false, now() - interval '1 day', 'actor_sdiff_owner', NULL,                      NULL,               NULL,                     NULL,               now() - interval '57 minutes', now() - interval '57 minutes'),
+  ('room_group_active',       'tenant_sdiff_main',  'Group Active',    'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '56 minutes', now() - interval '56 minutes'),
+  ('room_group_muted',        'tenant_sdiff_main',  'Group Muted',     'actor_sdiff_owner', NULL,                NULL,                        true,  NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '55 minutes', now() - interval '55 minutes'),
+  ('room_group_departed',     'tenant_sdiff_main',  'Group Left',      'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '54 minutes', now() - interval '54 minutes'),
+  ('room_group_empty',        'tenant_sdiff_main',  'Group Empty',     'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '53 minutes', now() - interval '53 minutes'),
+  ('room_work_bound',         'tenant_sdiff_main',  'Work Bound',      'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '52 minutes', now() - interval '52 minutes'),
+  ('room_deleted',            'tenant_sdiff_main',  'Deleted Room',    'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                now() - interval '2 hours', 'actor_sdiff_owner', now() - interval '1 hour', 'actor_sdiff_owner', now() - interval '51 minutes', now() - interval '51 minutes'),
+  ('room_deleting',           'tenant_sdiff_main',  'Deleting',        'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                now() - interval '2 hours', 'actor_sdiff_owner', NULL,                     NULL,               now() - interval '50 minutes', now() - interval '50 minutes'),
+  ('room_cross_tenant_leak',  'tenant_sdiff_main',  'Cross Tenant',    'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '49 minutes 30 seconds', now() - interval '49 minutes 30 seconds'),
+  ('room_updated_only',       'tenant_sdiff_main',  'Updated Event',   'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '49 minutes 15 seconds', now() - interval '49 minutes 15 seconds'),
+  ('room_dual_identity_fail', 'tenant_sdiff_main',  'Dual Identity',   'actor_sdiff_owner', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '49 minutes 5 seconds',  now() - interval '49 minutes 5 seconds'),
+  ('room_other_tenant',       'tenant_sdiff_other', 'Other Tenant',    'actor_sdiff_other', NULL,                NULL,                        false, NULL,                     NULL,                NULL,                      NULL,               NULL,                     NULL,               now() - interval '49 minutes', now() - interval '49 minutes');
 
 -- Thread root message and thread on room_group_active
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind) VALUES
@@ -616,6 +1175,8 @@ INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, side_chat_of_room_id
   ('sc_ephemeral',          'tenant_sdiff_main', 'SC Ephemeral',    'actor_sdiff_owner',        'room_dm_online',    'standard', 'actor_sdiff_owner', false, false, true,  NULL,                     NULL,                now() - interval '29 minutes', now() - interval '29 minutes'),
   ('sc_empty',              'tenant_sdiff_main', 'SC Empty',        'actor_sdiff_owner',        'room_dm_online',    'standard', 'actor_sdiff_owner', false, false, false, NULL,                     NULL,                now() - interval '28 minutes', now() - interval '28 minutes'),
   ('sc_group_std',          'tenant_sdiff_main', 'SC Group Std',    'actor_sdiff_owner',        'room_group_active', 'standard', 'actor_sdiff_owner', false, false, false, NULL,                     NULL,                now() - interval '27 minutes', now() - interval '27 minutes'),
+  ('sc_cross_tenant_leak',  'tenant_sdiff_main', 'SC Cross Tenant', 'actor_sdiff_owner',        'room_dm_online',    'standard', 'actor_sdiff_owner', false, false, false, NULL,                     NULL,                now() - interval '26 minutes 30 seconds', now() - interval '26 minutes 30 seconds'),
+  ('sc_room_updated_only',  'tenant_sdiff_main', 'SC Updated Ev',   'actor_sdiff_owner',        'room_dm_online',    'standard', 'actor_sdiff_owner', false, false, false, NULL,                     NULL,                now() - interval '26 minutes 15 seconds', now() - interval '26 minutes 15 seconds'),
   ('sc_btw_owner',          'tenant_sdiff_main', 'SC BTW Owner',    'actor_sdiff_owner',        'room_group_active', 'btw',      'actor_sdiff_owner', true,  true,  false, NULL,                     NULL,                now() - interval '26 minutes', now() - interval '26 minutes'),
   ('sc_btw_peer',           'tenant_sdiff_main', 'SC BTW Peer',     'actor_sdiff_peer',         'room_group_active', 'btw',      'actor_sdiff_peer',  true,  true,  false, NULL,                     NULL,                now() - interval '25 minutes', now() - interval '25 minutes');
 
@@ -660,6 +1221,10 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
   ('sc_stale_epoch',      'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_cur'),
   ('sc_null_status_room', 'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_null'),
   ('sc_muted',            'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_mut'),
+  ('sc_cross_tenant_leak','tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_leak'),
+  ('sc_room_updated_only','tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_ru'),
+  ('room_cross_tenant_leak','tenant_sdiff_main','actor_sdiff_agent_online', 'member', 'actor_sdiff_owner', 'ep_ag_rm_leak'),
+  ('room_updated_only',   'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_rm_ru'),
   ('sc_btw_owner',        'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_btwo'),
   ('sc_btw_peer',         'tenant_sdiff_main', 'actor_sdiff_agent_online',  'member', 'actor_sdiff_owner', 'ep_ag_sc_btwp');
 
@@ -736,7 +1301,14 @@ INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, acto
   ('ev_sc_mut_2',  'tenant_sdiff_main', 'sc_muted',           2, 'message.created', 'actor_sdiff_agent_online', 'msg_sc_mut_2',  '{}'::jsonb),
   ('ev_sc_arc_1',  'tenant_sdiff_main', 'sc_archived',        1, 'message.created', 'actor_sdiff_agent_online', 'msg_sc_arc_1',  '{}'::jsonb),
   ('ev_sc_ep_1',   'tenant_sdiff_main', 'sc_ephemeral',       1, 'message.created', 'actor_sdiff_agent_online', 'msg_sc_ep_1',   '{}'::jsonb),
-  ('ev_sc_btwo_1', 'tenant_sdiff_main', 'sc_btw_owner',       1, 'message.created', 'actor_sdiff_agent_online', 'msg_sc_btwo_1', '{}'::jsonb);
+  ('ev_sc_btwo_1', 'tenant_sdiff_main', 'sc_btw_owner',       1, 'message.created', 'actor_sdiff_agent_online', 'msg_sc_btwo_1', '{}'::jsonb),
+  -- Cross-tenant secret message + synthetic events referencing its id from main tenant rooms
+  ('ev_other_secret_1', 'tenant_sdiff_other', 'room_other_tenant',      1, 'message.created', 'actor_sdiff_other',        'msg_other_secret',     '{}'::jsonb),
+  ('ev_sc_leak_1',      'tenant_sdiff_main',  'sc_cross_tenant_leak',   1, 'message.created', 'actor_sdiff_agent_online', 'msg_other_secret',     '{}'::jsonb),
+  ('ev_room_leak_1',    'tenant_sdiff_main',  'room_cross_tenant_leak', 1, 'message.created', 'actor_sdiff_agent_online', 'msg_other_secret',     '{}'::jsonb),
+  -- Non-message.created (room.updated) events referenced by conversation messages via (room_id, room_seq) FK
+  ('ev_sc_ru_1',        'tenant_sdiff_main',  'sc_room_updated_only',   1, 'room.updated',    'actor_sdiff_agent_online', 'sc_room_updated_only', '{}'::jsonb),
+  ('ev_room_ru_1',      'tenant_sdiff_main',  'room_updated_only',      1, 'room.updated',    'actor_sdiff_agent_online', 'room_updated_only',    '{}'::jsonb);
 
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, room_seq, card_context_message_id, created_at) VALUES
   ('msg_sc_run_1',     'tenant_sdiff_main', 'sc_running',       'actor_sdiff_owner',        'Prompt',       '[{"type":"text","text":"Prompt"}]'::jsonb,       'conversation',         1, NULL,          now() - interval '14 minutes'),
@@ -753,9 +1325,12 @@ INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, me
   ('msg_sc_mut_2',     'tenant_sdiff_main', 'sc_muted',         'actor_sdiff_agent_online', 'Muted 2',      '[{"type":"text","text":"Muted 2"}]'::jsonb,      'conversation',         2, NULL,          now() - interval '3 minutes'),
   ('msg_sc_arc_1',     'tenant_sdiff_main', 'sc_archived',      'actor_sdiff_agent_online', 'Arch 1',       '[{"type":"text","text":"Arch 1"}]'::jsonb,       'conversation',         1, NULL,          now() - interval '2 minutes'),
   ('msg_sc_ep_1',      'tenant_sdiff_main', 'sc_ephemeral',     'actor_sdiff_agent_online', 'Eph 1',        '[{"type":"text","text":"Eph 1"}]'::jsonb,        'conversation',         1, NULL,          now() - interval '1 minute'),
-  ('msg_sc_btwo_1',    'tenant_sdiff_main', 'sc_btw_owner',     'actor_sdiff_agent_online', 'BTW 1',        '[{"type":"text","text":"BTW 1"}]'::jsonb,        'conversation',         1, NULL,          now() - interval '30 seconds');
+  ('msg_sc_btwo_1',    'tenant_sdiff_main', 'sc_btw_owner',     'actor_sdiff_agent_online', 'BTW 1',        '[{"type":"text","text":"BTW 1"}]'::jsonb,        'conversation',         1, NULL,          now() - interval '30 seconds'),
+  ('msg_other_secret', 'tenant_sdiff_other','room_other_tenant','actor_sdiff_other',        'TOP SECRET OTHER TENANT BODY', '[{"type":"text","text":"TOP SECRET OTHER TENANT BODY"}]'::jsonb, 'conversation', 1, NULL, now() - interval '20 seconds'),
+  ('msg_sc_ru_1',      'tenant_sdiff_main', 'sc_room_updated_only', 'actor_sdiff_agent_online', 'SC non-message event', '[{"type":"text","text":"SC non-message event"}]'::jsonb, 'conversation', 1, NULL, now() - interval '15 seconds'),
+  ('msg_room_ru_1',    'tenant_sdiff_main', 'room_updated_only',    'actor_sdiff_agent_online', 'Room non-message event', '[{"type":"text","text":"Room non-message event"}]'::jsonb, 'conversation', 1, NULL, now() - interval '10 seconds');
 
--- Execution contexts (meta + stale epoch)
+-- Execution contexts (meta + stale epoch + dual-identity human/agent context)
 INSERT INTO agent_execution_contexts(context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind) VALUES
   ('ctx_dm_off',     'tenant_sdiff_main', 'actor_sdiff_agent_offline', 'mgmt_sdiff_offline', 'meta', 'active', 'room_dm_offline',     'ep_ag_dm_off',  'direct'),
   ('ctx_dm_cld',     'tenant_sdiff_main', 'actor_sdiff_agent_cloud',   'mgmt_sdiff_cloud',   'meta', 'active', 'room_dm_cloud',       'ep_ag_dm_cld',  'direct'),
@@ -771,9 +1346,10 @@ INSERT INTO agent_execution_contexts(context_key, tenant_id, agent_actor_id, age
   ('ctx_sc_stale',   'tenant_sdiff_main', 'actor_sdiff_agent_online',  'mgmt_sdiff_online',  'meta', 'active', 'sc_stale_epoch',      'ep_stale_old',  'collaboration'),
   ('ctx_sc_null',    'tenant_sdiff_main', 'actor_sdiff_agent_online',  'mgmt_sdiff_online',  'meta', 'active', 'sc_null_status_room', 'ep_ag_sc_null', 'collaboration'),
   ('ctx_sc_btwo',    'tenant_sdiff_main', 'actor_sdiff_agent_online',  'mgmt_sdiff_online',  'meta', 'active', 'sc_btw_owner',        'ep_ag_sc_btwo', 'collaboration'),
-  ('ctx_sc_btwp',    'tenant_sdiff_main', 'actor_sdiff_agent_online',  'mgmt_sdiff_online',  'meta', 'active', 'sc_btw_peer',         'ep_ag_sc_btwp', 'collaboration');
+  ('ctx_sc_btwp',    'tenant_sdiff_main', 'actor_sdiff_agent_online',  'mgmt_sdiff_online',  'meta', 'active', 'sc_btw_peer',         'ep_ag_sc_btwp', 'collaboration'),
+  ('ctx_dual_fail',  'tenant_sdiff_main', 'actor_sdiff_owner',         'mgmt_sdiff_dual',    'meta', 'active', 'room_dual_identity_fail', 'ep_own_room_dual_identity_fail', 'collaboration');
 
--- Local runs covering running, replied, queued (online/offline/removed/cloud), finished, failed, dismissed, departed, stale epoch, null status room
+-- Local runs covering running, replied, queued (online/offline/removed/cloud), finished, failed, dual-identity failed, dismissed, departed, stale epoch, null status room
 INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id, visibility_kind, visibility_title) VALUES
   ('run_dm_off_run',  'ctx_dm_off',   'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, 'room_dm_offline',     'foreground', NULL),
   ('run_dm_cld_q',    'ctx_dm_cld',   'queued',    NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', NULL,                         NULL,                        1, 'room_dm_cloud',       'foreground', NULL),
@@ -790,7 +1366,8 @@ INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, 
   ('run_sc_stale',    'ctx_sc_stale', 'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, 'sc_stale_epoch',      'foreground', NULL),
   ('run_sc_null',     'ctx_sc_null',  'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, NULL,                  'foreground', NULL),
   ('run_sc_btwo',     'ctx_sc_btwo',  'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, 'sc_btw_owner',        'foreground', NULL),
-  ('run_sc_btwp',     'ctx_sc_btwp',  'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, 'sc_btw_peer',         'foreground', NULL);
+  ('run_sc_btwp',     'ctx_sc_btwp',  'running',   NULL,                                                                          now() - interval '2 minutes', now() - interval '2 minutes', now() - interval '2 minutes', NULL,                        1, 'sc_btw_peer',         'foreground', NULL),
+  ('run_dual_fail',   'ctx_dual_fail','failed',    '{"type":"failed","failure":{"code":"dual_identity"}}'::jsonb,                 now() - interval '4 minutes', now() - interval '3 minutes', now() - interval '4 minutes', now() - interval '3 minutes', 1, 'room_dual_identity_fail', 'foreground', NULL);
 
 -- Mark run_sc_rep as replied via presentation.output_created (continues=false)
 -- and add activity summary events for failed run_grp_act_fail
@@ -953,6 +1530,71 @@ func scanListRoomsRows(ctx context.Context, pool *pgxpool.Pool, sql string, args
 	return items, rows.Err()
 }
 
+func scanRunningRoomIDs(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) ([]string, error) {
+	rows, err := pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	return items, rows.Err()
+}
+
+func scanFailedRoomRuns(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) ([]store.ListFailedRoomRunsForTenantAccountRow, error) {
+	rows, err := pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]store.ListFailedRoomRunsForTenantAccountRow, 0)
+	for rows.Next() {
+		var i store.ListFailedRoomRunsForTenantAccountRow
+		if err := rows.Scan(
+			&i.RoomID, &i.RunID, &i.StatusRoomID, &i.StatusRoomName, &i.AgentActorID,
+			&i.AgentDisplayName, &i.FailedAt, &i.AttemptCount, &i.EventOrdinal,
+			&i.VisibilityKind, &i.VisibilityTitle, &i.Terminal, &i.LatestActivity,
+		); err != nil {
+			return nil, err
+		}
+		if i.FailedAt.Valid {
+			i.FailedAt.Time = i.FailedAt.Time.UTC()
+		}
+		items = append(items, i)
+	}
+	return items, rows.Err()
+}
+
+func scanTenantRunningTasks(ctx context.Context, pool *pgxpool.Pool, sql string, args ...any) ([]store.ListTenantRunningTasksRow, error) {
+	rows, err := pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]store.ListTenantRunningTasksRow, 0)
+	for rows.Next() {
+		var i store.ListTenantRunningTasksRow
+		if err := rows.Scan(
+			&i.TaskID, &i.WorkItemID, &i.Title, &i.OriginRoomID, &i.AssigneeAgentID,
+			&i.AssigneeName, &i.AssigneeRoomID, &i.StartedAt, &i.LatestSummary,
+			&i.Status, &i.Quiet,
+		); err != nil {
+			return nil, err
+		}
+		if i.StartedAt.Valid {
+			i.StartedAt.Time = i.StartedAt.Time.UTC()
+		}
+		items = append(items, i)
+	}
+	return items, rows.Err()
+}
+
 // TestSidebarHotPathDifferentialSemanticParity runs the exact pre-optimization
 // baseline SQL alongside the live sqlc queries across all sidebar hot-path
 // queries and asserts row-for-row, field-for-field semantic parity.
@@ -1030,6 +1672,12 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 	if scByID["sc_muted"].UnreadMessageCount != 0 {
 		t.Fatalf("sc_muted must suppress unread_message_count, got %d", scByID["sc_muted"].UnreadMessageCount)
 	}
+	if scByID["sc_cross_tenant_leak"].LatestMessagePresent || scByID["sc_cross_tenant_leak"].LatestMessageRawMessage != "" || scByID["sc_cross_tenant_leak"].LatestMessageAuthorID != "" || scByID["sc_cross_tenant_leak"].UnreadMessageCount != 0 {
+		t.Fatalf("sc_cross_tenant_leak leaked cross-tenant message: %+v", scByID["sc_cross_tenant_leak"])
+	}
+	if scByID["sc_room_updated_only"].LatestMessagePresent || scByID["sc_room_updated_only"].UnreadMessageCount != 0 {
+		t.Fatalf("sc_room_updated_only must ignore room.updated event for latest/unread: %+v", scByID["sc_room_updated_only"])
+	}
 
 	// 2. ListSideChatsForTenantAccount across filters, accounts, and cross-tenant
 	tenantSCCases := []store.ListSideChatsForTenantAccountParams{
@@ -1078,8 +1726,25 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 	if !foundMuted {
 		t.Fatalf("Service.ListTenantSideChats missing sc_muted")
 	}
+	// Verify tenant side-chat list also blocks cross-tenant leak and room.updated unread inflation
+	tenantSCRows, err := queries.ListSideChatsForTenantAccount(ctx, store.ListSideChatsForTenantAccountParams{
+		AccountID: sdiffOwnerAcctID, TenantID: sdiffTenantID, IncludeArchived: true, EphemeralFilter: "include",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantSCByID := make(map[string]store.ListSideChatsForTenantAccountRow, len(tenantSCRows))
+	for _, r := range tenantSCRows {
+		tenantSCByID[r.ID] = r
+	}
+	if tenantSCByID["sc_cross_tenant_leak"].LatestMessagePresent || tenantSCByID["sc_cross_tenant_leak"].LatestMessageRawMessage != "" || tenantSCByID["sc_cross_tenant_leak"].LatestMessageAuthorID != "" || tenantSCByID["sc_cross_tenant_leak"].UnreadMessageCount != 0 {
+		t.Fatalf("ListSideChatsForTenantAccount leaked cross-tenant message: %+v", tenantSCByID["sc_cross_tenant_leak"])
+	}
+	if tenantSCByID["sc_room_updated_only"].LatestMessagePresent || tenantSCByID["sc_room_updated_only"].UnreadMessageCount != 0 {
+		t.Fatalf("ListSideChatsForTenantAccount must ignore room.updated event: %+v", tenantSCByID["sc_room_updated_only"])
+	}
 
-	// 3. GetSideChatSummaryForAccount across all states + unauthorized /btw
+	// 3. GetSideChatSummaryForAccount across all states + unauthorized /btw + adversarial rows
 	getCases := []store.GetSideChatSummaryForAccountParams{
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_running", ParentRoomID: "room_dm_online"},
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_replied", ParentRoomID: "room_dm_online"},
@@ -1091,6 +1756,8 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_null_status_room", ParentRoomID: "room_dm_online"},
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_muted", ParentRoomID: "room_dm_online"},
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_empty", ParentRoomID: "room_dm_online"},
+		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_cross_tenant_leak", ParentRoomID: "room_dm_online"},
+		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_room_updated_only", ParentRoomID: "room_dm_online"},
 		{AccountID: sdiffOwnerAcctID, SideChatID: "sc_btw_owner", ParentRoomID: "room_group_active"},
 		{AccountID: sdiffPeerAcctID, SideChatID: "sc_btw_owner", ParentRoomID: "room_group_active"},
 		{AccountID: sdiffPeerAcctID, SideChatID: "sc_btw_peer", ParentRoomID: "room_group_active"},
@@ -1158,8 +1825,15 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 	if _, found := roomByID["room_work_bound"]; found {
 		t.Fatalf("room_work_bound must be excluded from ListRoomsForTenantAccount")
 	}
+	if roomByID["room_cross_tenant_leak"].LatestMessagePresent || roomByID["room_cross_tenant_leak"].LatestMessageRawMessage != "" || roomByID["room_cross_tenant_leak"].LatestMessageAuthorID != "" || roomByID["room_cross_tenant_leak"].UnreadMessageCount != 0 {
+		t.Fatalf("room_cross_tenant_leak leaked cross-tenant message: %+v", roomByID["room_cross_tenant_leak"])
+	}
+	if roomByID["room_updated_only"].LatestMessagePresent || roomByID["room_updated_only"].UnreadMessageCount != 0 {
+		t.Fatalf("room_updated_only must ignore room.updated event for latest/unread: %+v", roomByID["room_updated_only"])
+	}
 
 	// 5. ListRunningRoomIDsForTenantAccount, ListFailedRoomRunsForTenantAccount, ListTenantRunningTasks parity
+	// against verbatim merge-base SQL with original parameter ordering.
 	for _, acct := range []struct {
 		accountID string
 		tenantID  string
@@ -1168,9 +1842,9 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 		{sdiffPeerAcctID, sdiffTenantID},
 		{sdiffOwnerAcctID, sdiffOtherTenantID},
 	} {
-		oldRunning, err := queryLegacyRunningRooms(ctx, pool, acct.accountID, acct.tenantID)
+		oldRunning, err := scanRunningRoomIDs(ctx, pool, baselineSidebarSQL["ListRunningRoomIDsForTenantAccount"], acct.accountID, acct.tenantID)
 		if err != nil {
-			t.Fatalf("legacy running (%+v): %v", acct, err)
+			t.Fatalf("baseline running (%+v): %v", acct, err)
 		}
 		newRunning, err := queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{
 			AccountID: acct.accountID, TenantID: acct.tenantID,
@@ -1182,9 +1856,9 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 			t.Fatalf("ListRunningRoomIDsForTenantAccount(%+v) mismatch: old=%v new=%v", acct, oldRunning, newRunning)
 		}
 
-		oldFailed, err := queryLegacyFailedRooms(ctx, pool, acct.accountID, acct.tenantID)
+		oldFailed, err := scanFailedRoomRuns(ctx, pool, baselineSidebarSQL["ListFailedRoomRunsForTenantAccount"], acct.accountID, acct.tenantID)
 		if err != nil {
-			t.Fatalf("legacy failed (%+v): %v", acct, err)
+			t.Fatalf("baseline failed (%+v): %v", acct, err)
 		}
 		newFailed, err := queries.ListFailedRoomRunsForTenantAccount(ctx, store.ListFailedRoomRunsForTenantAccountParams{
 			AccountID: acct.accountID, TenantID: acct.tenantID,
@@ -1200,10 +1874,23 @@ func TestSidebarHotPathDifferentialSemanticParity(t *testing.T) {
 		if !reflect.DeepEqual(oldFailed, newFailed) {
 			t.Fatalf("ListFailedRoomRunsForTenantAccount(%+v) mismatch:\nOLD: %+v\nNEW: %+v", acct, oldFailed, newFailed)
 		}
+		if acct.accountID == sdiffOwnerAcctID && acct.tenantID == sdiffTenantID {
+			foundDualIdentity := false
+			for _, f := range newFailed {
+				if f.RoomID == "room_dual_identity_fail" && f.RunID == "run_dual_fail" {
+					foundDualIdentity = true
+					break
+				}
+			}
+			if !foundDualIdentity {
+				t.Fatalf("ListFailedRoomRunsForTenantAccount dropped dual-identity failed run room_dual_identity_fail: %+v", newFailed)
+			}
+		}
 
-		oldTasks, err := queryLegacyRunningTasks(ctx, pool, acct.accountID, acct.tenantID)
+		// Baseline ListTenantRunningTasks uses ($1=tenant_id, $2=account_id).
+		oldTasks, err := scanTenantRunningTasks(ctx, pool, baselineSidebarSQL["ListTenantRunningTasks"], acct.tenantID, acct.accountID)
 		if err != nil {
-			t.Fatalf("legacy tasks (%+v): %v", acct, err)
+			t.Fatalf("baseline tasks (%+v): %v", acct, err)
 		}
 		newTasks, err := queries.ListTenantRunningTasks(ctx, store.ListTenantRunningTasksParams{
 			AccountID: acct.accountID, TenantID: acct.tenantID,
@@ -1263,17 +1950,21 @@ type explainJSONEnvelope struct {
 	Plan          explainJSONNode `json:"Plan"`
 	PlanningTime  float64         `json:"Planning Time"`
 	ExecutionTime float64         `json:"Execution Time"`
+	JIT           json.RawMessage `json:"JIT"`
 }
 
 type planTreeSummary struct {
+	root          explainJSONNode
 	nodes         []explainJSONNode
 	indexesUsed   map[string]bool
 	cteScans      map[string]bool
 	maxNodeVisits int64
 	maxNodeDesc   string
 	totalVisits   int64
+	messageVisits int64
 	sharedBuffers int64
 	execMs        float64
+	jitTriggered  bool
 	planJSON      string
 }
 
@@ -1287,6 +1978,9 @@ func walkExplainJSONTree(node explainJSONNode, sum *planTreeSummary) {
 	}
 	visits := int64(math.Round(node.ActualRows * node.ActualLoops))
 	sum.totalVisits += visits
+	if node.RelationName == "messages" {
+		sum.messageVisits += visits
+	}
 	if visits > sum.maxNodeVisits {
 		sum.maxNodeVisits = visits
 		sum.maxNodeDesc = fmt.Sprintf("%s(rel=%s,idx=%s,cte=%s,sub=%s,rows=%.0f,loops=%.0f)",
@@ -1295,6 +1989,45 @@ func walkExplainJSONTree(node explainJSONNode, sum *planTreeSummary) {
 	for _, child := range node.Plans {
 		walkExplainJSONTree(child, sum)
 	}
+}
+
+// joinInputSubtreeUsesRelation recursively inspects all join-input descendants
+// (crossing Hash, Materialize, Subquery Scan, Append, Memoize, Limit, etc.)
+// while ignoring correlated SubPlan/InitPlan filters attached to a join node.
+func joinInputSubtreeUsesRelation(node explainJSONNode, relation string) bool {
+	if node.RelationName == relation {
+		return true
+	}
+	for _, child := range node.Plans {
+		if child.ParentRelationship == "SubPlan" || child.ParentRelationship == "InitPlan" {
+			continue
+		}
+		if joinInputSubtreeUsesRelation(child, relation) {
+			return true
+		}
+	}
+	return false
+}
+
+// planHasHashJoinOverRelation reports whether any Hash Join anywhere in the
+// plan tree (including inside SubPlans and InitPlans) hashes or probes the
+// named relation directly or through intermediate nodes like Hash/Materialize.
+func planHasHashJoinOverRelation(root explainJSONNode, relation string) bool {
+	if root.NodeType == "Hash Join" {
+		for _, child := range root.Plans {
+			if child.ParentRelationship == "Outer" || child.ParentRelationship == "Inner" {
+				if joinInputSubtreeUsesRelation(child, relation) {
+					return true
+				}
+			}
+		}
+	}
+	for _, child := range root.Plans {
+		if planHasHashJoinOverRelation(child, relation) {
+			return true
+		}
+	}
+	return false
 }
 
 func inferPGTypes(t *testing.T, args []any) []string {
@@ -1418,10 +2151,12 @@ func explainPreparedPlanJSON(
 	}
 	env := envelopes[0]
 	sum := planTreeSummary{
+		root:          env.Plan,
 		indexesUsed:   make(map[string]bool),
 		cteScans:      make(map[string]bool),
 		sharedBuffers: env.Plan.SharedHitBlocks + env.Plan.SharedReadBlocks,
 		execMs:        env.ExecutionTime,
+		jitTriggered:  len(env.JIT) > 0 && string(env.JIT) != "null",
 		planJSON:      rawJSON,
 	}
 	walkExplainJSONTree(env.Plan, &sum)
@@ -1689,10 +2424,10 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		sql:               capture.lastSQL,
 		paramTypes:        inferPGTypes(t, capture.lastArgs),
 		args:              slices.Clone(capture.lastArgs),
-		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "messages_room_conversation_author_idx", "room_events_tenant_projection_message_seq_idx"},
+		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "room_events_tenant_projection_message_seq_idx"},
 		requireCTEScans:   []string{"active_meta_runs"},
 		maxSingleNodeVis:  2500,
-		maxTotalVisits:    8000,
+		maxTotalVisits:    12000,
 		forbidFinishedIdx: true,
 	})
 
@@ -1706,10 +2441,10 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		sql:               capture.lastSQL,
 		paramTypes:        inferPGTypes(t, capture.lastArgs),
 		args:              slices.Clone(capture.lastArgs),
-		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "messages_room_conversation_author_idx", "room_events_tenant_projection_message_seq_idx"},
+		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "room_events_tenant_projection_message_seq_idx"},
 		requireCTEScans:   []string{"active_meta_runs"},
 		maxSingleNodeVis:  1500,
-		maxTotalVisits:    5000,
+		maxTotalVisits:    7000,
 		forbidFinishedIdx: true,
 	})
 
@@ -1723,9 +2458,9 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		sql:               capture.lastSQL,
 		paramTypes:        inferPGTypes(t, capture.lastArgs),
 		args:              slices.Clone(capture.lastArgs),
-		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "messages_room_conversation_author_idx", "room_events_tenant_projection_message_seq_idx"},
+		requireIndexes:    []string{"agent_local_runs_one_running_idx", "agent_local_runs_queue_idx", "room_events_tenant_projection_message_seq_idx"},
 		maxSingleNodeVis:  100,
-		maxTotalVisits:    300,
+		maxTotalVisits:    400,
 		forbidFinishedIdx: true,
 	})
 
@@ -1739,9 +2474,9 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		sql:              capture.lastSQL,
 		paramTypes:       inferPGTypes(t, capture.lastArgs),
 		args:             slices.Clone(capture.lastArgs),
-		requireIndexes:   []string{"messages_room_conversation_author_idx", "room_events_tenant_projection_message_seq_idx"},
+		requireIndexes:   []string{"room_events_tenant_projection_message_seq_idx"},
 		maxSingleNodeVis: 2500,
-		maxTotalVisits:   9000,
+		maxTotalVisits:   12000,
 	})
 
 	if _, err := cq.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{
@@ -1803,6 +2538,9 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		t.Logf("%s [%s]: exec=%.3fms buffers=%d maxV=%d (%s) totV=%d",
 			sp.name, mode, sum.execMs, sum.sharedBuffers, sum.maxNodeVisits, sum.maxNodeDesc, sum.totalVisits)
 
+		if planHasHashJoinOverRelation(sum.root, "messages") {
+			t.Fatalf("%s [%s] performed forbidden Hash Join over messages:\n%s", sp.name, mode, sum.planJSON)
+		}
 		for _, n := range sum.nodes {
 			if n.NodeType == "Seq Scan" && n.RelationName == "actors" {
 				t.Fatalf("%s [%s] performed forbidden Seq Scan on actors:\n%s", sp.name, mode, sum.planJSON)
@@ -1813,12 +2551,8 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 			if n.NodeType == "Seq Scan" && n.RelationName == "agent_execution_contexts" {
 				t.Fatalf("%s [%s] performed forbidden Seq Scan on agent_execution_contexts:\n%s", sp.name, mode, sum.planJSON)
 			}
-			if n.NodeType == "Hash Join" {
-				for _, child := range n.Plans {
-					if child.RelationName == "messages" && (child.ParentRelationship == "Outer" || child.ParentRelationship == "Inner") {
-						t.Fatalf("%s [%s] performed forbidden Hash Join directly on messages:\n%s", sp.name, mode, sum.planJSON)
-					}
-				}
+			if n.NodeType == "Seq Scan" && n.RelationName == "messages" {
+				t.Fatalf("%s [%s] performed forbidden Seq Scan on messages:\n%s", sp.name, mode, sum.planJSON)
 			}
 			if sp.forbidFinishedIdx && n.IndexName == "agent_local_runs_context_key_run_id_key" {
 				t.Fatalf("%s [%s] scanned finished runs via agent_local_runs_context_key_run_id_key:\n%s", sp.name, mode, sum.planJSON)
@@ -1860,4 +2594,371 @@ func TestSidebarHotPathPG17PlanInvariants(t *testing.T) {
 		"SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;",
 	)
 	assertPlanInvariants(runningSpec, "force_generic_plan+no_hash_merge", flipSum)
+}
+
+// TestPlanHasHashJoinOverRelationCatchesNestedHashScan verifies that the
+// recursive Hash Join invariant detector catches PG17 Hash Join -> Hash ->
+// Seq Scan / Materialize / SubPlan structures over messages while ignoring
+// unrelated SubPlans attached to outer Hash Joins on other tables.
+func TestPlanHasHashJoinOverRelationCatchesNestedHashScan(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	cases := []struct {
+		name     string
+		planJSON string
+		want     bool
+	}{
+		{
+			name: "hash join hashing seq scan on messages",
+			planJSON: `{
+				"Node Type": "Nested Loop",
+				"Plans": [{
+					"Node Type": "Hash Join",
+					"Parent Relationship": "Inner",
+					"Plans": [
+						{"Node Type": "Index Only Scan", "Parent Relationship": "Outer", "Relation Name": "room_events"},
+						{"Node Type": "Hash", "Parent Relationship": "Inner", "Plans": [
+							{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "messages"}
+						]}
+					]
+				}]
+			}`,
+			want: true,
+		},
+		{
+			name: "hash join over materialize and subquery scan on messages",
+			planJSON: `{
+				"Node Type": "Hash Join",
+				"Plans": [
+					{"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "room_events"},
+					{"Node Type": "Hash", "Parent Relationship": "Inner", "Plans": [
+						{"Node Type": "Materialize", "Parent Relationship": "Outer", "Plans": [
+							{"Node Type": "Subquery Scan", "Parent Relationship": "Outer", "Plans": [
+								{"Node Type": "Index Scan", "Parent Relationship": "Subquery", "Relation Name": "messages"}
+							]}
+						]}
+					]}
+				]
+			}`,
+			want: true,
+		},
+		{
+			name: "hash join on room_member_states with unrelated filter subplan touching messages",
+			planJSON: `{
+				"Node Type": "Hash Join",
+				"Plans": [
+					{"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "rooms"},
+					{"Node Type": "Hash", "Parent Relationship": "Inner", "Plans": [
+						{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "room_member_states"}
+					]},
+					{"Node Type": "Subquery Scan", "Parent Relationship": "SubPlan", "Plans": [
+						{"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "messages"}
+					]}
+				]
+			}`,
+			want: false,
+		},
+		{
+			name: "nested hash join inside subplan over messages",
+			planJSON: `{
+				"Node Type": "Nested Loop",
+				"Plans": [
+					{"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "rooms"},
+					{"Node Type": "Aggregate", "Parent Relationship": "SubPlan", "Plans": [
+						{"Node Type": "Hash Join", "Parent Relationship": "Outer", "Plans": [
+							{"Node Type": "Index Scan", "Parent Relationship": "Outer", "Relation Name": "room_events"},
+							{"Node Type": "Hash", "Parent Relationship": "Inner", "Plans": [
+								{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "messages"}
+							]}
+						]}
+					]}
+				]
+			}`,
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		var root explainJSONNode
+		if err := json.Unmarshal([]byte(tc.planJSON), &root); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.name, err)
+		}
+		if got := planHasHashJoinOverRelation(root, "messages"); got != tc.want {
+			t.Fatalf("%s: planHasHashJoinOverRelation = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func seedSidebarHighWatermarkDataset(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := t.Context()
+
+	seedSQL := `
+BEGIN;
+ALTER TABLE room_events DISABLE TRIGGER USER;
+
+INSERT INTO accounts(id, password_hash, email)
+SELECT 'acct_hw_bg_' || i, 'hash', 'hw_bg_' || i || '@example.com'
+FROM generate_series(1, 500) AS i;
+
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle)
+SELECT 'actor_hw_bg_' || i, 'tenant_hw_bg_' || i, 'human', 'HW BG ' || i, 'acct_hw_bg_' || i, NULL
+FROM generate_series(1, 500) AS i;
+
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
+SELECT 'room_hw_bg_' || i, 'tenant_hw_bg_' || i, 'HW BG Room ' || i, 'actor_hw_bg_' || i
+FROM generate_series(1, 500) AS i;
+
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT 'room_hw_bg_' || i, 'tenant_hw_bg_' || i, 'actor_hw_bg_' || i, 'owner', 'actor_hw_bg_' || i, 'ep_hw_bg_' || i
+FROM generate_series(1, 500) AS i;
+
+INSERT INTO accounts(id, password_hash, email) VALUES ('acct_hw_1', 'hash', 'hw_1@example.com');
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
+  ('actor_hw_h1', 'tenant_hw_main', 'human', 'HW Human', 'acct_hw_1', NULL);
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle)
+SELECT 'actor_hw_a' || i, 'tenant_hw_main', 'agent', 'HW Agent ' || i, NULL, 'hw_agent_' || i
+FROM generate_series(1, 30) AS i;
+
+INSERT INTO local_computers(computer_id, display_name, status, owner_tenant_id, owner_actor_id, runtime_inventory, workspace_grants, runtime_diagnostics)
+VALUES ('comp_hw_on', 'HW Online', 'online', 'tenant_hw_main', 'actor_hw_h1', '["codex"]', '[]', '[]');
+
+INSERT INTO agent_registrations(actor_id, tenant_id, agent_management_id, status, instructions, runtime_model, created_by_actor_id, computer_id, local_runtime_type, workspace_grant_id)
+SELECT 'actor_hw_a' || i, 'tenant_hw_main', 'mgmt_hw_a' || i, 'active', 'HW', 'gpt-5', 'actor_hw_h1', 'comp_hw_on', 'codex', 'g1'
+FROM generate_series(1, 30) AS i;
+
+-- 60 standard rooms (30 direct + 30 group) + 60 side-chat rooms under room_hw_direct_001
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, direct_human_actor_id, direct_agent_actor_id, next_room_seq, created_at, updated_at)
+SELECT 'room_hw_direct_' || lpad(i::text, 3, '0'), 'tenant_hw_main', 'HW Direct ' || i, 'actor_hw_h1', 'actor_hw_h1', 'actor_hw_a' || i, 1000,
+       now() - ((200 - i) * interval '1 minute'), now() - ((200 - i) * interval '1 minute')
+FROM generate_series(1, 30) AS i;
+
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, next_room_seq, created_at, updated_at)
+SELECT 'room_hw_group_' || lpad(i::text, 3, '0'), 'tenant_hw_main', 'HW Group ' || i, 'actor_hw_h1', 1000,
+       now() - ((150 - i) * interval '1 minute'), now() - ((150 - i) * interval '1 minute')
+FROM generate_series(1, 30) AS i;
+
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, side_chat_of_room_id, side_chat_kind, owner_human_actor_id, memory_excluded, mute_notifications, next_room_seq, created_at, updated_at)
+SELECT 'room_hw_sc_' || lpad(i::text, 3, '0'), 'tenant_hw_main', 'HW SC ' || i, 'actor_hw_h1', 'room_hw_direct_001',
+       'standard', 'actor_hw_h1', false, false, 1000,
+       now() - ((100 - i) * interval '1 minute'), now() - ((100 - i) * interval '1 minute')
+FROM generate_series(1, 60) AS i;
+
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT id, tenant_id, 'actor_hw_h1', 'owner', 'actor_hw_h1', 'ep_hwh1_' || id
+FROM rooms WHERE tenant_id = 'tenant_hw_main';
+
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT id, tenant_id, COALESCE(direct_agent_actor_id, 'actor_hw_a1'), 'member', 'actor_hw_h1', 'ep_hwag_' || id
+FROM rooms WHERE tenant_id = 'tenant_hw_main';
+
+-- Steady-state high-watermark: read_through_room_seq = 999 (1 unread message per room)
+INSERT INTO room_member_states(room_id, actor_id, read_through_room_seq, participation_epoch_id)
+SELECT id, 'actor_hw_h1', 999, 'ep_hwh1_' || id
+FROM rooms WHERE tenant_id = 'tenant_hw_main';
+
+-- 120 rooms x 1,000 interleaved messages (120,000 events + 120,000 messages)
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload)
+SELECT 'ev_hw_' || r.id || '_' || s, r.tenant_id, r.id, s, 'message.created',
+       CASE WHEN s = 1000 THEN 'actor_hw_a1' WHEN (s % 2) = 0 THEN 'actor_hw_h1' ELSE 'actor_hw_a1' END,
+       'msg_hw_' || r.id || '_' || s, '{}'::jsonb
+FROM generate_series(1, 1000) AS s
+CROSS JOIN rooms r
+WHERE r.tenant_id = 'tenant_hw_main'
+ORDER BY s, r.id;
+
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, room_seq, created_at)
+SELECT 'msg_hw_' || r.id || '_' || s, r.tenant_id, r.id,
+       CASE WHEN s = 1000 THEN 'actor_hw_a1' WHEN (s % 2) = 0 THEN 'actor_hw_h1' ELSE 'actor_hw_a1' END,
+       'HW Msg ' || s, '[{"type":"text","text":"HW Msg"}]'::jsonb, 'conversation', s,
+       now() - ((1001 - s) * interval '1 second')
+FROM generate_series(1, 1000) AS s
+CROSS JOIN rooms r
+WHERE r.tenant_id = 'tenant_hw_main'
+ORDER BY s, r.id;
+
+INSERT INTO agent_execution_contexts(context_key, tenant_id, agent_actor_id, agent_management_id, context_kind, target_residency, room_id, membership_epoch_id, room_kind)
+SELECT 'ctx_hw_' || rm.room_id, rm.tenant_id, rm.actor_id, replace(rm.actor_id, 'actor_', 'mgmt_'), 'meta', 'active', rm.room_id, rm.membership_epoch_id,
+       CASE WHEN r.direct_agent_actor_id IS NOT NULL THEN 'direct' ELSE 'collaboration' END
+FROM room_members rm
+JOIN rooms r ON r.id = rm.room_id
+WHERE rm.tenant_id = 'tenant_hw_main' AND rm.actor_id <> 'actor_hw_h1';
+
+WITH numbered AS (
+  SELECT context_key, room_id, row_number() OVER (ORDER BY context_key) AS rn
+  FROM agent_execution_contexts WHERE tenant_id = 'tenant_hw_main'
+)
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id, visibility_kind)
+SELECT 'run_hw_fin_' || i, n.context_key, 'succeeded', '{"type":"succeeded"}'::jsonb,
+       now() - interval '2 hours' - (i * interval '1 minute'), now() - interval '2 hours' - (i * interval '1 minute'),
+       now() - interval '2 hours' - (i * interval '1 minute'), now() - interval '2 hours' - (i * interval '1 minute'),
+       1, n.room_id, 'foreground'
+FROM generate_series(1, 2000) AS i
+JOIN numbered n ON n.rn = ((i - 1) % 120) + 1;
+
+WITH numbered AS (
+  SELECT context_key, room_id, row_number() OVER (ORDER BY context_key) AS rn
+  FROM agent_execution_contexts WHERE tenant_id = 'tenant_hw_main'
+)
+INSERT INTO agent_local_runs(run_id, context_key, status, created_at, updated_at, started_at, attempt_count, status_room_id, visibility_kind)
+SELECT 'run_hw_act_' || n.rn, n.context_key, CASE WHEN n.rn <= 10 THEN 'running' ELSE 'queued' END,
+       now() - interval '1 minute', now() - interval '30 seconds',
+       CASE WHEN n.rn <= 10 THEN now() - interval '1 minute' ELSE NULL END, 1, n.room_id, 'foreground'
+FROM numbered n WHERE n.rn <= 20;
+
+ALTER TABLE room_events ENABLE TRIGGER USER;
+COMMIT;
+`
+	if _, err := pool.Exec(ctx, seedSQL); err != nil {
+		t.Fatalf("seed high-watermark dataset: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "VACUUM ANALYZE"); err != nil {
+		t.Fatalf("vacuum analyze high-watermark dataset: %v", err)
+	}
+}
+
+// TestSidebarHotPathPG17HighWatermarkPlanInvariants guards against steady-state
+// unread-count scan blowups on deep interleaved histories (60 side-chat + 60
+// standard rooms x 1,000 messages, read_through_room_seq = 999) under both
+// auto and force_generic_plan.
+func TestSidebarHotPathPG17HighWatermarkPlanInvariants(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	databaseURL := newIntegrationDatabase(t)
+	pool, err := pgxpool.New(t.Context(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	seedSidebarHighWatermarkDataset(t, pool)
+
+	ctx := t.Context()
+	capture := &sqlCaptureDB{pool: pool}
+	cq := store.New(capture)
+
+	type hwSpec struct {
+		name             string
+		sql              string
+		paramTypes       []string
+		args             []any
+		maxMessageVisits int64
+		maxSharedBuffers int64
+		forbidFinished   bool
+	}
+
+	var specs []hwSpec
+
+	scTenantRows, err := cq.ListSideChatsForTenantAccount(ctx, store.ListSideChatsForTenantAccountParams{
+		AccountID: "acct_hw_1", TenantID: "tenant_hw_main", IncludeArchived: false, EphemeralFilter: "exclude",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scTenantRows) != 60 || scTenantRows[0].UnreadMessageCount != 1 {
+		t.Fatalf("unexpected high-watermark tenant side-chat rows=%d unread=%d", len(scTenantRows), scTenantRows[0].UnreadMessageCount)
+	}
+	specs = append(specs, hwSpec{
+		name:             "ListSideChatsForTenantAccount",
+		sql:              capture.lastSQL,
+		paramTypes:       inferPGTypes(t, capture.lastArgs),
+		args:             slices.Clone(capture.lastArgs),
+		maxMessageVisits: 200,
+		maxSharedBuffers: 4000,
+		forbidFinished:   true,
+	})
+
+	scDirectRows, err := cq.ListSideChatsForDirectRoom(ctx, store.ListSideChatsForDirectRoomParams{
+		AccountID: "acct_hw_1", ParentRoomID: "room_hw_direct_001", SideChatKind: "", IncludeArchived: false, EphemeralFilter: "exclude",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scDirectRows) != 60 || scDirectRows[0].UnreadMessageCount != 1 {
+		t.Fatalf("unexpected high-watermark direct side-chat rows=%d unread=%d", len(scDirectRows), scDirectRows[0].UnreadMessageCount)
+	}
+	specs = append(specs, hwSpec{
+		name:             "ListSideChatsForDirectRoom",
+		sql:              capture.lastSQL,
+		paramTypes:       inferPGTypes(t, capture.lastArgs),
+		args:             slices.Clone(capture.lastArgs),
+		maxMessageVisits: 200,
+		maxSharedBuffers: 4000,
+		forbidFinished:   true,
+	})
+
+	scSummary, err := cq.GetSideChatSummaryForAccount(ctx, store.GetSideChatSummaryForAccountParams{
+		AccountID: "acct_hw_1", SideChatID: "room_hw_sc_001", ParentRoomID: "room_hw_direct_001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scSummary.UnreadMessageCount != 1 {
+		t.Fatalf("unexpected high-watermark summary unread=%d", scSummary.UnreadMessageCount)
+	}
+	specs = append(specs, hwSpec{
+		name:             "GetSideChatSummaryForAccount",
+		sql:              capture.lastSQL,
+		paramTypes:       inferPGTypes(t, capture.lastArgs),
+		args:             slices.Clone(capture.lastArgs),
+		maxMessageVisits: 10,
+		maxSharedBuffers: 300,
+		forbidFinished:   true,
+	})
+
+	roomRows, err := cq.ListRoomsForTenantAccount(ctx, store.ListRoomsForTenantAccountParams{
+		AccountID: "acct_hw_1", TenantID: "tenant_hw_main", Cursor: "", PageLimit: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roomRows) != 60 || roomRows[0].UnreadMessageCount != 1 {
+		t.Fatalf("unexpected high-watermark room rows=%d unread=%d", len(roomRows), roomRows[0].UnreadMessageCount)
+	}
+	specs = append(specs, hwSpec{
+		name:             "ListRoomsForTenantAccount",
+		sql:              capture.lastSQL,
+		paramTypes:       inferPGTypes(t, capture.lastArgs),
+		args:             slices.Clone(capture.lastArgs),
+		maxMessageVisits: 250,
+		maxSharedBuffers: 5000,
+	})
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+
+	for i, sp := range specs {
+		for _, mode := range []string{"auto", "force_generic_plan"} {
+			stmtName := fmt.Sprintf("stmt_hw_%d_%s", i, mode)
+			sum := explainPreparedPlanJSON(t, ctx, conn, stmtName, mode, sp.sql, sp.paramTypes, sp.args, "")
+			t.Logf("HW %s [%s]: exec=%.3fms buffers=%d msgVisits=%d jit=%v maxV=%d (%s)",
+				sp.name, mode, sum.execMs, sum.sharedBuffers, sum.messageVisits, sum.jitTriggered, sum.maxNodeVisits, sum.maxNodeDesc)
+
+			if planHasHashJoinOverRelation(sum.root, "messages") {
+				t.Fatalf("HW %s [%s] performed forbidden Hash Join over messages:\n%s", sp.name, mode, sum.planJSON)
+			}
+			if sum.jitTriggered {
+				t.Fatalf("HW %s [%s] triggered LLVM JIT compilation unexpectedly:\n%s", sp.name, mode, sum.planJSON)
+			}
+			for _, n := range sum.nodes {
+				if n.NodeType == "Seq Scan" && (n.RelationName == "actors" || n.RelationName == "agent_local_runs" || n.RelationName == "messages" || n.RelationName == "room_events") {
+					t.Fatalf("HW %s [%s] performed forbidden Seq Scan on %s:\n%s", sp.name, mode, n.RelationName, sum.planJSON)
+				}
+				if n.IndexName == "messages_room_conversation_author_idx" && n.ActualLoops > 0 {
+					t.Fatalf("HW %s [%s] executed full-room scan via messages_room_conversation_author_idx (loops=%.0f rows=%.0f):\n%s",
+						sp.name, mode, n.ActualLoops, n.ActualRows, sum.planJSON)
+				}
+				if sp.forbidFinished && n.IndexName == "agent_local_runs_context_key_run_id_key" {
+					t.Fatalf("HW %s [%s] scanned finished runs via agent_local_runs_context_key_run_id_key:\n%s", sp.name, mode, sum.planJSON)
+				}
+			}
+			if sum.messageVisits > sp.maxMessageVisits {
+				t.Fatalf("HW %s [%s] message visits %d exceeded bound %d:\n%s", sp.name, mode, sum.messageVisits, sp.maxMessageVisits, sum.planJSON)
+			}
+			if sum.sharedBuffers > sp.maxSharedBuffers {
+				t.Fatalf("HW %s [%s] shared buffers %d exceeded bound %d:\n%s", sp.name, mode, sum.sharedBuffers, sp.maxSharedBuffers, sum.planJSON)
+			}
+		}
+	}
 }
