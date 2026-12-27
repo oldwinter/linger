@@ -129,6 +129,54 @@ it("filters names, padded photo numbers and hidden figure IDs without playing or
   expect(onPlay).not.toHaveBeenCalled();
 });
 
+it("highlights each of the 81 printed seats before any other result", () => {
+  const { roster } = openAlbum();
+  fireEvent.click(roster);
+  const input = screen.getByRole("combobox");
+  for (const [index, seat] of cast.entries()) {
+    const number = String(index + 1);
+    fireEvent.change(input, { target: { value: number } });
+    const active = screen.getByRole("option", { selected: true });
+    expect(input).toHaveAttribute("aria-activedescendant", active.id);
+    expect(active).toHaveTextContent(players[seat.id].source);
+    expect(active.textContent?.startsWith(number.padStart(2, "0"))).toBe(true);
+  }
+});
+
+it.each([2, 3, 10, 11, 16, 19, 22])(
+  "selects printed seat %i despite an earlier figure with the same suffix",
+  (seat) => {
+    const { roster, photo } = openAlbum();
+    const padded = String(seat).padStart(2, "0");
+    const fullWidth = padded.replace(/\d/g, (digit) =>
+      String.fromCharCode(0xff10 + Number(digit)),
+    );
+    for (const term of [padded, fullWidth]) {
+      fireEvent.click(roster);
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: term } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(photo).toHaveAttribute("aria-valuenow", String(seat));
+    }
+  },
+);
+
+it("respects a deliberate prefix selection and keeps full figure ID search", () => {
+  const { roster, photo } = openAlbum();
+  fireEvent.click(roster);
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "2" } });
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(photo).toHaveAttribute("aria-valuenow", "20");
+  fireEvent.click(roster);
+  const search = screen.getByRole("combobox");
+  fireEvent.change(search, { target: { value: "note_16" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(photo).toHaveAttribute("aria-valuenow", "10");
+  expect(photo).toHaveAttribute("aria-valuetext", players.note_16.source);
+});
+
 it("keeps IME confirmation local, supports empty search recovery and consumes only the roster Escape", () => {
   const { roster, onClose } = openAlbum("beat_12");
   fireEvent.click(roster);

@@ -155,7 +155,7 @@ function GuestSelector({
             className={
               "flex min-h-11 items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-xs leading-tight text-balance hover:bg-white/8 " +
               (short
-                ? "flex-row"
+                ? "flex-row @max-[740px]:gap-0.5 @max-[740px]:px-0.5 @max-[740px]:text-[11px]"
                 : "flex-col @[1050px]:flex-row @[1050px]:gap-2 @[1050px]:rounded-full @[1050px]:py-2")
             }
             style={
@@ -178,7 +178,12 @@ function GuestSelector({
       </div>
       <button
         type="button"
-        className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border px-4 text-sm font-semibold hover:brightness-110 active:translate-y-px @[950px]:px-6"
+        className={
+          "inline-flex min-h-11 items-center justify-center gap-2 rounded-full border px-4 text-sm font-semibold hover:brightness-110 active:translate-y-px @[950px]:px-6" +
+          (short
+            ? " @max-[740px]:w-40 @max-[740px]:px-2 @max-[740px]:leading-tight @max-[740px]:text-balance"
+            : "")
+        }
         style={{
           borderColor: "#ffe5ad",
           backgroundImage:
@@ -188,7 +193,7 @@ function GuestSelector({
         }}
         onClick={() => onPlay(lead)}
       >
-        <Icon icon={PlayIcon} />
+        <Icon icon={PlayIcon} className={short ? "shrink-0" : undefined} />
         {t(m.play, { name: t(players[lead]) })}
       </button>
     </footer>
@@ -279,7 +284,7 @@ export default function PocketAlbum({
         className={
           "relative flex h-full data-[roster=true]:min-h-60 flex-col " +
           (short
-            ? "min-h-[335px] gap-2 px-5 py-3"
+            ? "min-h-[320px] gap-2 px-5 py-3"
             : "min-h-[616px] gap-3 px-5 py-4 @[700px]:min-h-[448px] @[700px]:gap-5 @[700px]:px-7 @[950px]:px-10 @[950px]:py-6")
         }
         style={{
@@ -344,7 +349,7 @@ export default function PocketAlbum({
             expanded
               ? "flex min-h-0 flex-1"
               : short
-                ? "grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_45%] gap-4"
+                ? "grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(18rem,45%)] gap-4"
                 : "grid min-h-0 flex-1 grid-rows-[minmax(212px,1.55fr)_minmax(144px,1fr)] gap-2 @[700px]:grid-cols-[minmax(0,1fr)_minmax(222px,25%)] @[700px]:grid-rows-1 @[700px]:gap-6 @[1000px]:gap-9"
           }
         >
@@ -361,13 +366,20 @@ export default function PocketAlbum({
               (expanded
                 ? "grid-rows-[minmax(0,1fr)_auto] @[610px]:grid-cols-[minmax(0,1fr)_32%] @[610px]:grid-rows-1"
                 : short
-                  ? "grid-cols-[43%_1fr]"
+                  ? "grid-cols-[minmax(0,1fr)_minmax(10rem,57%)]"
                   : "grid-cols-[43%_1fr] @[700px]:grid-cols-1 @[700px]:grid-rows-[auto_minmax(0,1fr)_auto]") +
               " relative grid w-full min-h-0 items-center gap-1 rounded-xs p-3 @[700px]:gap-2 @[700px]:p-5"
             }
             style={portraitPaper(dark)}
           >
-            <div className="absolute top-1.5 left-1.5 z-10 @[700px]:right-2 @[700px]:left-auto">
+            <div
+              className={
+                "absolute top-1.5 left-1.5 z-10" +
+                (short && !expanded
+                  ? ""
+                  : " @[700px]:right-2 @[700px]:left-auto")
+              }
+            >
               <AlbumButton
                 label={t(expanded ? m.shrink : m.enlarge)}
                 icon={expanded ? MinimizeScreenIcon : MaximizeScreenIcon}

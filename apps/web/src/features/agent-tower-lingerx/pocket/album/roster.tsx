@@ -66,19 +66,19 @@ export function Roster({
   }, [language]);
 
   const key = query.normalize("NFKC").trim().toLowerCase();
-  const matches = entries.filter(
-    ({ number, id }) =>
-      !key ||
-      number.startsWith(key) ||
-      String(Number(number)) === key ||
-      [
-        id,
-        players[id].source,
-        t(players[id]),
-        t(family(id)),
-        aliases[id] ?? "",
-      ].some((value) => value.toLowerCase().includes(key)),
-  );
+  // Digits refer to printed seats, never to the suffix of a hidden figure ID.
+  const seat = /^\d+$/.test(key) ? Number(key) : null;
+  const matches = entries.filter(({ number, index, id }) => {
+    if (!key) return true;
+    if (seat !== null) return index + 1 === seat || number.startsWith(key);
+    return [
+      id,
+      players[id].source,
+      t(players[id]),
+      t(family(id)),
+      aliases[id] ?? "",
+    ].some((value) => value.toLowerCase().includes(key));
+  });
   const active = matches[cursor] ?? matches[0];
 
   useLayoutEffect(() => {
