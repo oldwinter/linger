@@ -38,7 +38,7 @@ export function createTurntable(canvas: HTMLCanvasElement, onLost: () => void) {
     disposeTree(scene);
     lightMap?.dispose();
     renderer.dispose();
-    renderer.forceContextLoss();
+    if (!context?.isContextLost()) renderer.forceContextLoss();
   }
 
   function draw() {

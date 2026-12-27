@@ -66,16 +66,18 @@ function openAlbum(figure?: string, guest = "note_01") {
     />,
   );
   const photo = screen.getByRole("slider", { name: "Group portrait" });
-  const roster = screen.getByRole("combobox");
+  const roster = screen.getByRole("button", { name: "Roster" });
   return { photo, roster, onPlay, onClose, unmount };
 }
 
 it("locates the owner at seat 80 while keeping the one-show lead independent of browsing", () => {
   const { photo, roster, onPlay, onClose, unmount } = openAlbum("beat_12");
   expect(photo).toHaveAttribute("aria-valuenow", "80");
-  expect(within(roster).getAllByRole("option")).toHaveLength(81);
   expect(screen.getByText("Still portrait")).toBeInTheDocument();
-  fireEvent.change(roster, { target: { value: "0" } });
+  fireEvent.click(roster);
+  const options = within(screen.getByRole("listbox")).getAllByRole("option");
+  expect(options).toHaveLength(81);
+  fireEvent.click(options[0]!);
   expect(
     screen.getByRole("heading", { name: "Double Flag" }),
   ).toBeInTheDocument();
@@ -97,6 +99,70 @@ it("locates the owner at seat 80 while keeping the one-show lead independent of 
   expect(
     screen.getByRole("button", { name: "Headphone Note" }),
   ).toHaveAttribute("aria-pressed", "true");
+});
+
+it("filters names, padded photo numbers and hidden figure IDs without playing or replacing the current lead", async () => {
+  const { roster, photo, onPlay } = openAlbum("note_02");
+  for (const term of [
+    "80",
+    "\u6696\u9633",
+    "Sunshine",
+    "BEAT_12",
+    "\uff18\uff10",
+  ]) {
+    fireEvent.click(roster);
+    const input = screen.getByRole("combobox");
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: term } });
+    const choice = await screen.findByRole("option", { name: /Sunshine/ });
+    expect(choice).toHaveAttribute("aria-selected", "true");
+    expect(choice.textContent).not.toContain("beat_12");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(roster).toHaveFocus();
+    expect(photo).toHaveAttribute("aria-valuenow", "80");
+  }
+  expect(
+    screen.getByRole("button", { name: "Headphone Note" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  expect(onPlay).not.toHaveBeenCalled();
+});
+
+it("keeps IME confirmation local, supports empty search recovery and consumes only the roster Escape", () => {
+  const { roster, onClose } = openAlbum("beat_12");
+  fireEvent.click(roster);
+  const input = screen.getByRole("combobox");
+  fireEvent.compositionStart(input);
+  fireEvent.change(input, { target: { value: "Guitar" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  fireEvent.compositionEnd(input);
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  expect(input).toHaveFocus();
+  expect(screen.getByRole("option")).toHaveTextContent("Acoustic Guitar");
+  fireEvent.change(input, { target: { value: "no such musician" } });
+  expect(screen.getByText("No players found")).toBeVisible();
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  expect(screen.getByRole("option", { selected: true })).toHaveTextContent(
+    "Crescent Wave",
+  );
+  expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(false);
+  expect(roster).toHaveFocus();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(fireEvent.keyDown(roster, { key: "Escape" })).toBe(true);
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+it("keeps the selected seat while inspecting a larger still without WebGL", () => {
+  const { photo } = openAlbum("band_01");
+  fireEvent.click(screen.getByRole("button", { name: "Enlarge figure" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next player" }));
+  expect(screen.getByText("Still portrait")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Sunshine" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Show group portrait" }));
+  expect(photo).toHaveAttribute("aria-valuenow", "80");
 });
 
 it("does not impersonate an unknown owner or let an arbitrary ID reach the theatre", () => {
