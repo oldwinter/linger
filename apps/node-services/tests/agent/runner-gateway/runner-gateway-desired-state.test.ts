@@ -21,6 +21,7 @@ import { AgentRunnerDesiredState } from "../../../src/agent/runner-gateway/agent
 import { AgentRunnerLifecycle } from "../../../src/agent/runner-gateway/agent-runner-lifecycle.js";
 import { RemoteCodexProvider } from "../../../src/agent/runner-gateway/remote-codex-provider.js";
 import {
+  LocalAgentRunnerReadinessError,
   LocalRuntimeAdmissionUnavailableError,
   LocalRuntimeAuthenticationRequiredError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
@@ -538,13 +539,17 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
   });
 
   it("treats omitted pending as legacy only before an explicit true", async () => {
-    const frame = (revision: number, pending?: boolean) => ({
+    const frame = (
+      revision: number,
+      pending?: boolean,
+      ready: readonly ("codex" | "antigravity")[] = ["codex"],
+    ) => ({
       type: "runner.runtime_diagnostics" as const,
       protocol_version: "2" as const,
       runner_id: "computer-local",
       sent_at: `2026-07-30T00:00:0${revision}.000Z`,
       revision,
-      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      runtime_diagnostics: runtimeDiagnostics({ ready }),
       ...(pending === undefined
         ? {}
         : { runtime_diagnostics_pending: pending }),
@@ -553,7 +558,13 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
     const legacyGateway = createTestRunnerGateway({
       heartbeatIntervalMs: 1_000,
     });
-    placeAgent(legacyGateway, placement({ agentId: "agent-legacy-undefined" }));
+    placeAgent(
+      legacyGateway,
+      placement({
+        agentId: "agent-legacy-undefined",
+        runtime: { type: "antigravity" },
+      }),
+    );
     const legacyPeer = new RecordingPeer();
     const legacyConnection = await legacyGateway.acceptConnection(
       principal(),
@@ -565,19 +576,28 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       },
       legacyPeer,
     );
+    const legacyBarrier =
+      legacyGateway.awaitInitialRuntimeDiagnostics("computer-local");
     const legacyReadiness = legacyGateway.ensureReadyLocalAgentRunner(
-      localRequirement("agent-legacy-undefined"),
+      localRequirement("agent-legacy-undefined", {
+        runtimeType: "antigravity",
+      }),
     );
     await legacyConnection.receive(frame(1));
-    const legacyEnsure = await vi.waitFor(() =>
-      requireCommand(legacyPeer, "agent_runner.ensure"),
+    await expect(legacyBarrier).resolves.toBeUndefined();
+    await expect(legacyReadiness).rejects.toBeInstanceOf(
+      LocalRuntimeAdmissionUnavailableError,
     );
-    await acknowledgeReady(legacyConnection, legacyEnsure);
-    await expect(legacyReadiness).resolves.toBe(1);
     legacyConnection.disconnect();
 
     const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
-    placeAgent(gateway, placement({ agentId: "agent-codex" }));
+    placeAgent(
+      gateway,
+      placement({
+        agentId: "agent-antigravity",
+        runtime: { type: "antigravity" },
+      }),
+    );
     const peer = new RecordingPeer();
     const connection = await gateway.acceptConnection(
       principal(),
@@ -590,21 +610,308 @@ describe("RunnerGateway Agent Runner lifecycle", () => {
       peer,
     );
     await connection.receive(frame(1, true));
+    let barrierSettled = false;
+    const computerWideBarrier = gateway
+      .awaitInitialRuntimeDiagnostics("computer-local")
+      .finally(() => {
+        barrierSettled = true;
+      });
     const readiness = gateway.ensureReadyLocalAgentRunner(
-      localRequirement("agent-codex", { runtimeType: "codex" }),
+      localRequirement("agent-antigravity", { runtimeType: "antigravity" }),
     );
     await connection.receive(frame(2));
     await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(barrierSettled).toBe(false);
     expect(peer.sent.some(({ type }) => type === "agent_runner.ensure")).toBe(
       false,
     );
-    await connection.receive(frame(3, false));
+    await connection.receive(frame(3, false, ["codex", "antigravity"]));
+    await expect(computerWideBarrier).resolves.toBeUndefined();
     const ensure = await vi.waitFor(() =>
       requireCommand(peer, "agent_runner.ensure"),
     );
     await acknowledgeReady(connection, ensure);
     await expect(readiness).resolves.toBe(1);
     connection.disconnect();
+  });
+
+  it("isolates ready runtimes from backfilling runtimes during initial diagnostics sync without false unavailable warnings", async () => {
+    vi.stubEnv("AGENT_LOG_LEVEL", "info");
+    setAgentLogOptions({ format: "json" });
+    const warningOutput = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+    });
+    placeAgent(
+      gateway,
+      placement({ agentId: "agent-codex", runtime: { type: "codex" } }),
+    );
+    placeAgent(
+      gateway,
+      placement({ agentId: "agent-agy", runtime: { type: "antigravity" } }),
+    );
+    placeAgent(
+      gateway,
+      placement({ agentId: "agent-claude", runtime: { type: "claude" } }),
+    );
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+
+    // Ready Codex reconciles immediately on connect while backfilling runtimes
+    // stay deferred with zero false placement.unavailable warnings.
+    const codexEnsure = commands(peer, "agent_runner.ensure");
+    expect(codexEnsure.map((cmd) => cmd.agent_id)).toEqual(["agent-codex"]);
+    expect(loggedWarningEvents(warningOutput)).not.toContain(
+      "runner.placement.unavailable",
+    );
+    await acknowledgeReady(connection, codexEnsure[0]!);
+    expect(
+      gateway.isLocalRuntimeExecutionReady("computer-local", "codex"),
+    ).toBe(true);
+    expect(
+      gateway.isLocalRuntimeExecutionReady("computer-local", "antigravity"),
+    ).toBe(false);
+
+    // Even after runtime_diagnostics_pending: true arrives, ready Codex must
+    // return immediately from awaitInitialRuntimeDiagnostics, ensureReady, and
+    // startOperation without hitting the 10s barrier.
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:01.000Z",
+      revision: 1,
+      runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      runtime_diagnostics_pending: true,
+    });
+
+    const codexWaitStarted = Date.now();
+    await gateway.awaitInitialRuntimeDiagnostics(
+      "computer-local",
+      AbortSignal.timeout(500),
+      "codex",
+    );
+    expect(Date.now() - codexWaitStarted).toBeLessThan(500);
+    await expect(
+      gateway.ensureReadyLocalAgentRunner(
+        localRequirement("agent-codex", { runtimeType: "codex" }),
+      ),
+    ).resolves.toBe(1);
+    await expect(
+      gateway.startOperation(
+        operationTarget({
+          agentId: "agent-codex",
+          runtime: { type: "codex" },
+        }),
+      ),
+    ).resolves.toMatchObject({ operationId: expect.any(String) });
+
+    // Simultaneously, still-pending runtimes and unscoped waits remain parked
+    // without emitting runner.placement.unavailable warnings.
+    let agyBarrierSettled = false;
+    const agyBarrier = gateway
+      .awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        undefined,
+        "antigravity",
+      )
+      .finally(() => {
+        agyBarrierSettled = true;
+      });
+    let agyReadySettled = false;
+    const agyReadiness = gateway
+      .ensureReadyLocalAgentRunner(
+        localRequirement("agent-agy", { runtimeType: "antigravity" }),
+      )
+      .finally(() => {
+        agyReadySettled = true;
+      });
+    let claudeBarrierSettled = false;
+    const claudeBarrier = gateway
+      .awaitInitialRuntimeDiagnostics("computer-local", undefined, "claude")
+      .finally(() => {
+        claudeBarrierSettled = true;
+      });
+    let computerWideSettled = false;
+    const computerWideBarrier = gateway
+      .awaitInitialRuntimeDiagnostics("computer-local")
+      .finally(() => {
+        computerWideSettled = true;
+      });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(agyBarrierSettled).toBe(false);
+    expect(agyReadySettled).toBe(false);
+    expect(claudeBarrierSettled).toBe(false);
+    expect(computerWideSettled).toBe(false);
+    expect(
+      commands(peer, "agent_runner.ensure").map((cmd) => cmd.agent_id),
+    ).toEqual(["agent-codex"]);
+    expect(loggedWarningEvents(warningOutput)).not.toContain(
+      "runner.placement.unavailable",
+    );
+
+    // Partial backfill update makes Antigravity ready while Claude is still
+    // pending: Antigravity unblocks immediately after its registration snapshot,
+    // while Claude and the unscoped computer-wide waiter stay parked.
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:02.000Z",
+      revision: 2,
+      runtime_diagnostics: runtimeDiagnostics({
+        ready: ["codex", "antigravity"],
+      }),
+      runtime_diagnostics_pending: true,
+    });
+    await expect(agyBarrier).resolves.toBeUndefined();
+    const agyEnsure = await vi.waitFor(() => {
+      const found = commands(peer, "agent_runner.ensure").find(
+        (cmd) => cmd.agent_id === "agent-agy",
+      );
+      if (!found) throw new Error("expected agent-agy ensure");
+      return found;
+    });
+    const lastRegistrationIndex = Math.max(
+      ...peer.allSent.reduce<number[]>((indices, frame, index) => {
+        if (frame.type === "runtime.registration.snapshot") indices.push(index);
+        return indices;
+      }, []),
+    );
+    const agyEnsureIndex = peer.allSent.findIndex(
+      (frame) =>
+        frame.type === "agent_runner.ensure" && frame.agent_id === "agent-agy",
+    );
+    expect(lastRegistrationIndex).toBeLessThan(agyEnsureIndex);
+    await acknowledgeReady(connection, agyEnsure);
+    await expect(agyReadiness).resolves.toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(claudeBarrierSettled).toBe(false);
+    expect(computerWideSettled).toBe(false);
+    expect(
+      commands(peer, "agent_runner.ensure").some(
+        (cmd) => cmd.agent_id === "agent-claude",
+      ),
+    ).toBe(false);
+
+    // Final backfill frame releases Claude and computer-wide waiters.
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "computer-local",
+      sent_at: "2026-07-30T00:00:03.000Z",
+      revision: 3,
+      runtime_diagnostics: runtimeDiagnostics({
+        ready: ["codex", "antigravity", "claude"],
+      }),
+      runtime_diagnostics_pending: false,
+    });
+    await expect(claudeBarrier).resolves.toBeUndefined();
+    await expect(computerWideBarrier).resolves.toBeUndefined();
+    const claudeEnsure = await vi.waitFor(() => {
+      const found = commands(peer, "agent_runner.ensure").find(
+        (cmd) => cmd.agent_id === "agent-claude",
+      );
+      if (!found) throw new Error("expected agent-claude ensure");
+      return found;
+    });
+    await acknowledgeReady(connection, claudeEnsure);
+    expect(loggedWarningEvents(warningOutput)).not.toContain(
+      "runner.placement.unavailable",
+    );
+    connection.disconnect();
+  });
+
+  it("cleans up runtime-scoped initial diagnostics waiters on abort and disconnect without leaks", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+    });
+    const peer = new RecordingPeer();
+    const connection = await gateway.acceptConnection(
+      principal(),
+      {
+        ...hello(),
+        daemon_version: "dev",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+      },
+      peer,
+    );
+
+    // 1. Pre-aborted signal rejects immediately for a pending runtime.
+    const preAborted = new AbortController();
+    const preReason = new Error("already aborted");
+    preAborted.abort(preReason);
+    await expect(
+      gateway.awaitInitialRuntimeDiagnostics(
+        "computer-local",
+        preAborted.signal,
+        "antigravity",
+      ),
+    ).rejects.toBe(preReason);
+
+    // 2. Mid-wait abort cleans up listeners and rejects without poisoning retry.
+    const abortController = new AbortController();
+    const abortRemoveSpy = vi.spyOn(
+      abortController.signal,
+      "removeEventListener",
+    );
+    const abortReason = new Error("caller cancelled");
+    const waitingBarrier = gateway.awaitInitialRuntimeDiagnostics(
+      "computer-local",
+      abortController.signal,
+      "antigravity",
+    );
+    const waitingEnsure = gateway.ensureReadyLocalAgentRunner({
+      ...localRequirement("agent-agy-abort", { runtimeType: "antigravity" }),
+      signal: abortController.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    abortController.abort(abortReason);
+    await expect(waitingBarrier).rejects.toBe(abortReason);
+    await expect(waitingEnsure).rejects.toBe(abortReason);
+    expect(abortRemoveSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+
+    // 3. Disconnect releases waiting promises, cleans up abort listeners, and
+    // fails pending ensureReadyLocalAgentRunner with disconnected readiness error.
+    const disconnectController = new AbortController();
+    const disconnectRemoveSpy = vi.spyOn(
+      disconnectController.signal,
+      "removeEventListener",
+    );
+    const disconnectBarrier = gateway.awaitInitialRuntimeDiagnostics(
+      "computer-local",
+      disconnectController.signal,
+      "antigravity",
+    );
+    const disconnectEnsure = gateway.ensureReadyLocalAgentRunner({
+      ...localRequirement("agent-agy-disconnect", {
+        runtimeType: "antigravity",
+      }),
+      signal: disconnectController.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    connection.disconnect();
+    await expect(disconnectBarrier).resolves.toBeUndefined();
+    await expect(disconnectEnsure).rejects.toThrow(
+      LocalAgentRunnerReadinessError,
+    );
+    expect(disconnectRemoveSpy).toHaveBeenCalledTimes(2);
   });
 
   it("does not arm the initial diagnostics barrier for the previous release", async () => {

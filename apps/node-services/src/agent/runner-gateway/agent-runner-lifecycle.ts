@@ -33,6 +33,7 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
 } from "./runner-operation.js";
+import { mergeAgentRunnerSnapshots } from "./runner-connections.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 
 /**
@@ -113,7 +114,11 @@ export class AgentRunnerLifecycle {
       }
       await this.owners
         .connections()
-        .awaitInitialRuntimeDiagnostics(computerId, options.signal);
+        .awaitInitialRuntimeDiagnostics(
+          computerId,
+          options.signal,
+          options.placement.runtimeType,
+        );
       options.signal?.throwIfAborted();
       if (
         !connection.connected ||
@@ -243,17 +248,25 @@ export class AgentRunnerLifecycle {
         new Map(placements.map((placement) => [placement.agentId, placement])),
       );
     }
-    // Keep raw TeamHub placements while the Daemon finishes its startup
-    // diagnostics backfill. Resolving against a partial model catalog would
-    // emit false placement.unavailable warnings and reject queued activation.
-    if (
-      this.owners.connections().getConnection(computerId)
-        ?.awaitingInitialRuntimeDiagnosticsSync
-    ) {
-      return [];
-    }
+    const connection = this.owners.connections().getConnection(computerId);
+    const awaitingInitialDiagnostics = Boolean(
+      connection?.awaitingInitialRuntimeDiagnosticsSync,
+    );
     return placements.flatMap((placement) => {
-      const resolved = this.#tryResolveRawPlacement(computerId, placement);
+      // Keep raw TeamHub placements for runtimes that are still backfilling
+      // diagnostics while allowing already execution-ready runtimes to
+      // reconcile immediately without waiting on unrelated backfilling runtimes.
+      if (
+        awaitingInitialDiagnostics &&
+        !this.owners
+          .connections()
+          .isInitialRuntimeDiagnosticsReady(computerId, placement.runtimeType)
+      ) {
+        return [];
+      }
+      const resolved = this.#tryResolveRawPlacement(computerId, placement, {
+        suppressUnavailableWarning: awaitingInitialDiagnostics,
+      });
       return resolved ? [resolved] : [];
     });
   }
@@ -284,15 +297,27 @@ export class AgentRunnerLifecycle {
     reportedSnapshots?: readonly AgentRunnerSnapshot[],
   ): Promise<void> {
     const connection = this.owners.connections().getConnection(computerId);
-    if (
-      connection?.awaitingInitialRuntimeDiagnosticsSync ||
-      connection?.awaitingPostWelcomeDshSync
-    ) {
+    if (connection?.awaitingPostWelcomeDshSync) {
       connection.pendingPlacementRefresh = true;
-      if (reportedSnapshots !== undefined) {
-        connection.pendingPlacementSnapshots = [...reportedSnapshots];
+      if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
+        connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
+          connection.pendingPlacementSnapshots,
+          reportedSnapshots,
+        );
       }
       return;
+    }
+    const awaitingInitialDiagnostics = Boolean(
+      connection?.awaitingInitialRuntimeDiagnosticsSync,
+    );
+    if (awaitingInitialDiagnostics && connection) {
+      connection.pendingPlacementRefresh = true;
+      if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
+        connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
+          connection.pendingPlacementSnapshots,
+          reportedSnapshots,
+        );
+      }
     }
     const reportedByKey = new Map<string, AgentRunnerSnapshot>(
       (reportedSnapshots ?? []).map((snapshot) => [
@@ -320,7 +345,20 @@ export class AgentRunnerLifecycle {
         });
         const reported = reportedByKey.get(key);
         reportedByKey.delete(key);
-        const resolved = this.#tryResolveRawPlacement(computerId, placement);
+        if (
+          awaitingInitialDiagnostics &&
+          !this.owners
+            .connections()
+            .isInitialRuntimeDiagnosticsReady(computerId, placement.runtimeType)
+        ) {
+          if (reported) {
+            this.#agentRunners.rememberReportedSnapshot(computerId, reported);
+          }
+          continue;
+        }
+        const resolved = this.#tryResolveRawPlacement(computerId, placement, {
+          suppressUnavailableWarning: awaitingInitialDiagnostics,
+        });
         if (!resolved) {
           if (reported) {
             this.#agentRunners.rememberReportedSnapshot(computerId, reported);
@@ -352,6 +390,9 @@ export class AgentRunnerLifecycle {
           await this.#apply(record);
         }
       }
+    }
+    if (awaitingInitialDiagnostics) {
+      return;
     }
     for (const snapshot of reportedByKey.values()) {
       if (!this.owners.connections().getConnection(computerId)?.connected) {
@@ -399,6 +440,7 @@ export class AgentRunnerLifecycle {
   #tryResolveRawPlacement(
     computerId: string,
     placement: RunnerPlacement,
+    options?: { readonly suppressUnavailableWarning?: boolean },
   ): AgentRunnerPlacement | undefined {
     try {
       return this.#runnerPlacement(
@@ -421,11 +463,13 @@ export class AgentRunnerLifecycle {
         },
       );
     } catch (error) {
-      logAgentEvent("warn", "runner.placement.unavailable", {
-        computerId,
-        agentId: placement.agentId,
-        error,
-      });
+      if (!options?.suppressUnavailableWarning) {
+        logAgentEvent("warn", "runner.placement.unavailable", {
+          computerId,
+          agentId: placement.agentId,
+          error,
+        });
+      }
       return undefined;
     }
   }

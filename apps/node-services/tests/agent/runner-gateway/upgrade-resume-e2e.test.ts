@@ -3640,6 +3640,20 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       ).toEqual([]);
 
       // Step 2: Verify ready Codex resumes immediately with ZERO blocking from gated Antigravity!
+      // Regression guard (#2836): runtime-scoped diagnostics barrier must let
+      // already-ready Codex bypass gated Antigravity's 10s backfill barrier.
+      const codexBarrierStartedAtMs = Date.now();
+      await stack.gateway.awaitInitialRuntimeDiagnostics(
+        enrolled.computerId,
+        AbortSignal.timeout(1_000),
+        "codex",
+      );
+      expect(
+        Date.now() - codexBarrierStartedAtMs,
+        "ready Codex must not wait behind gated Antigravity's initial diagnostics barrier",
+      ).toBeLessThan(1_000);
+
+      const codexTurnStartedAtMs = Date.now();
       const codexMsg = await stack.postHumanRoomMessage({
         roomId: codexRoomId,
         text: "TURN_TOKEN=s4_codex_unblocked Resume Codex while Antigravity probe gate is closed",
@@ -3649,9 +3663,14 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         sourceMessageId: codexMsg.messageId,
         daemonStderr: daemon.getStderr,
       });
+      const codexTurnElapsedMs = Date.now() - codexTurnStartedAtMs;
       expect(codexRun.status, JSON.stringify(codexRun.terminal)).toBe(
         "succeeded",
       );
+      expect(
+        codexTurnElapsedMs,
+        `ready Codex turn stalled (${codexTurnElapsedMs}ms) behind the 10s initial diagnostics sync barrier`,
+      ).toBeLessThan(8_000);
       expect(codexRun.replyMessageIds).toHaveLength(1);
       const codexReply = await stack.getMessageViaApi(
         codexRoomId,

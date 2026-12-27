@@ -110,7 +110,7 @@ import {
 const POST_WELCOME_DSH_SYNC_TIMEOUT_MS = 10_000;
 const INITIAL_RUNTIME_DIAGNOSTICS_SYNC_TIMEOUT_MS = 10_000;
 
-function mergeAgentRunnerSnapshots(
+export function mergeAgentRunnerSnapshots(
   ...groups: readonly (readonly AgentRunnerSnapshot[] | undefined)[]
 ): AgentRunnerSnapshot[] {
   const merged = new Map<string, AgentRunnerSnapshot>();
@@ -137,6 +137,14 @@ export class RunnerConnections {
   readonly #localComputerReconnectWaiters = new Map<string, Set<() => void>>();
 
   readonly #connections = new Map<string, ConnectedRunner>();
+
+  readonly #publishedReadyRuntimeTypes = new WeakMap<
+    ConnectedRunner,
+    {
+      readonly revision: number;
+      readonly runtimes: ReadonlySet<LocalRuntimeType>;
+    }
+  >();
 
   // Strictly monotonic across the lifetime of this RunnerConnections instance
   // (O(1) memory, never evicted or reset on TTL/LRU/remove/close) so a
@@ -252,22 +260,62 @@ export class RunnerConnections {
     return isRuntimeDiagnosticExecutionReady(diagnostic);
   }
 
-  /** Waits for the negotiated first runtime diagnostics catalog to settle. */
+  isInitialRuntimeDiagnosticsReady(
+    computerId: string,
+    runtimeType?: LocalRuntimeType,
+  ): boolean {
+    const connection = this.#connections.get(computerId);
+    if (!connection) return true;
+    return this.#isConnectionInitialRuntimeDiagnosticsReady(
+      connection,
+      runtimeType,
+    );
+  }
+
+  /**
+   * Waits for the negotiated first runtime diagnostics catalog to settle.
+   * When `runtimeType` is supplied and already execution-ready on the
+   * connection's published diagnostics catalog, returns immediately without
+   * waiting behind unrelated backfilling Runtimes.
+   */
   async awaitInitialRuntimeDiagnostics(
     computerId: string,
     signal?: AbortSignal,
+    runtimeType?: LocalRuntimeType,
   ): Promise<void> {
     const connection = this.#connections.get(computerId);
-    if (!connection?.awaitingInitialRuntimeDiagnosticsSync) return;
+    if (
+      !connection ||
+      this.#isConnectionInitialRuntimeDiagnosticsReady(connection, runtimeType)
+    ) {
+      return;
+    }
     signal?.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const waiters = (connection.initialRuntimeDiagnosticsWaiters ??=
         new Set());
+      let settled = false;
       const finish = (): void => {
+        if (settled) return;
+        settled = true;
         signal?.removeEventListener("abort", onAbort);
         waiters.delete(wake);
+        if (
+          waiters.size === 0 &&
+          connection.initialRuntimeDiagnosticsWaiters === waiters
+        ) {
+          delete connection.initialRuntimeDiagnosticsWaiters;
+        }
       };
       const wake = (): void => {
+        if (
+          !this.#isConnectionInitialRuntimeDiagnosticsReady(
+            connection,
+            runtimeType,
+          )
+        ) {
+          return;
+        }
         finish();
         resolve();
       };
@@ -737,6 +785,10 @@ export class RunnerConnections {
       localTtsRevision: 0,
     };
     this.#connections.set(hello.runner_id, connection);
+    this.#publishedReadyRuntimeTypes.set(connection, {
+      revision: 0,
+      runtimes: new Set(executionReadyRuntimeTypes(hello)),
+    });
     if (previous?.connected) {
       this.owners
         .queue()
@@ -1144,6 +1196,11 @@ export class RunnerConnections {
             ),
           });
         }
+        this.#recordPublishedReadyRuntimeTypes(
+          connection,
+          envelope.revision,
+          envelope.runtime_diagnostics,
+        );
         if (connection.awaitingInitialRuntimeDiagnosticsSync) {
           if (envelope.runtime_diagnostics_pending === true) {
             connection.initialRuntimeDiagnosticsPendingSeenTrue = true;
@@ -1162,6 +1219,18 @@ export class RunnerConnections {
               ),
             );
             releasedInitialRuntimeDiagnostics = true;
+          }
+          if (
+            connection.awaitingInitialRuntimeDiagnosticsSync &&
+            !connection.awaitingPostWelcomeDshSync
+          ) {
+            await this.owners
+              .lifecycle()
+              .refreshComputerPlacements(
+                connection.runnerId,
+                envelope.agent_runners,
+              );
+            this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
           }
         }
         if (
@@ -1195,6 +1264,7 @@ export class RunnerConnections {
           await this.owners
             .lifecycle()
             .refreshComputerPlacements(connection.runnerId, dshSnapshots);
+          this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
           this.#finishAgentRunnerHandshake(connection);
         } else if (addedActiveOperations.length > 0) {
           await this.owners
@@ -1836,6 +1906,47 @@ export class RunnerConnections {
     return model;
   }
 
+  #isConnectionInitialRuntimeDiagnosticsReady(
+    connection: ConnectedRunner,
+    runtimeType?: LocalRuntimeType,
+  ): boolean {
+    if (!connection.connected) return true;
+    if (!connection.awaitingInitialRuntimeDiagnosticsSync) return true;
+    if (runtimeType === undefined) return false;
+    if (runtimeType === "dsh" && connection.awaitingPostWelcomeDshSync) {
+      return false;
+    }
+    const published = this.#publishedReadyRuntimeTypes.get(connection);
+    return (
+      published?.runtimes.has(runtimeType) === true &&
+      isConnectionRuntimeDiagnosticReady(connection, runtimeType)
+    );
+  }
+
+  #recordPublishedReadyRuntimeTypes(
+    connection: ConnectedRunner,
+    revision: number,
+    runtimeDiagnostics: RunnerHello["runtime_diagnostics"],
+  ): void {
+    const previous = this.#publishedReadyRuntimeTypes.get(connection);
+    if (previous && revision < previous.revision) return;
+    const publishedRuntimes = executionReadyRuntimeTypesFromDiagnostics(
+      runtimeDiagnostics,
+    ).filter((runtimeType) =>
+      isConnectionRuntimeDiagnosticReady(connection, runtimeType),
+    );
+    this.#publishedReadyRuntimeTypes.set(connection, {
+      revision,
+      runtimes: new Set(publishedRuntimes),
+    });
+  }
+
+  #wakeInitialRuntimeDiagnosticsWaiters(connection: ConnectedRunner): void {
+    const waiters = connection.initialRuntimeDiagnosticsWaiters;
+    if (!waiters || waiters.size === 0) return;
+    for (const wake of [...waiters]) wake();
+  }
+
   async #releaseInitialRuntimeDiagnosticsSync(
     connection: ConnectedRunner,
     _reason: "complete" | "legacy" | "timeout",
@@ -1848,40 +1959,37 @@ export class RunnerConnections {
       clearTimeout(connection.initialRuntimeDiagnosticsSyncTimer);
       delete connection.initialRuntimeDiagnosticsSyncTimer;
     }
-    for (const wake of [...(connection.initialRuntimeDiagnosticsWaiters ?? [])])
-      wake();
-    delete connection.initialRuntimeDiagnosticsWaiters;
-    if (
-      !connection.connected ||
-      this.#connections.get(connection.runnerId) !== connection
-    ) {
+    try {
+      if (
+        !connection.connected ||
+        this.#connections.get(connection.runnerId) !== connection
+      ) {
+        return;
+      }
+      const snapshots = mergeAgentRunnerSnapshots(
+        connection.hello.agent_runners,
+        connection.pendingPlacementSnapshots,
+        reportedSnapshots,
+      );
+      if (connection.awaitingPostWelcomeDshSync) {
+        connection.pendingPlacementRefresh = true;
+        connection.pendingPlacementSnapshots = snapshots;
+      } else {
+        connection.pendingPlacementRefresh = false;
+        delete connection.pendingPlacementSnapshots;
+      }
+      await this.owners
+        .lifecycle()
+        .refreshComputerPlacements(connection.runnerId, snapshots);
+    } finally {
+      this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
+      delete connection.initialRuntimeDiagnosticsWaiters;
       this.#finishAgentRunnerHandshake(connection);
-      return;
     }
-    const snapshots = mergeAgentRunnerSnapshots(
-      connection.hello.agent_runners,
-      connection.pendingPlacementSnapshots,
-      reportedSnapshots,
-    );
-    if (connection.awaitingPostWelcomeDshSync) {
-      connection.pendingPlacementRefresh = true;
-      connection.pendingPlacementSnapshots = snapshots;
-    } else {
-      connection.pendingPlacementRefresh = false;
-      delete connection.pendingPlacementSnapshots;
-    }
-    await this.owners
-      .lifecycle()
-      .refreshComputerPlacements(connection.runnerId, snapshots);
-    this.#finishAgentRunnerHandshake(connection);
   }
 
   #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
-    if (
-      connection.awaitingInitialRuntimeDiagnosticsSync ||
-      connection.awaitingPostWelcomeDshSync
-    )
-      return;
+    if (connection.awaitingPostWelcomeDshSync) return;
     const waiters = connection.agentRunnerHandshake;
     if (!waiters) return;
     delete connection.agentRunnerHandshake;
@@ -1901,8 +2009,8 @@ export class RunnerConnections {
     }
     connection.awaitingInitialRuntimeDiagnosticsSync = false;
     connection.initialRuntimeDiagnosticsPendingSeenTrue = false;
-    for (const wake of [...(connection.initialRuntimeDiagnosticsWaiters ?? [])])
-      wake();
+    this.#publishedReadyRuntimeTypes.delete(connection);
+    this.#wakeInitialRuntimeDiagnosticsWaiters(connection);
     delete connection.initialRuntimeDiagnosticsWaiters;
     delete connection.pendingPlacementSnapshots;
     connection.pendingPlacementRefresh = false;
@@ -2237,6 +2345,39 @@ export const isRuntimeDiagnosticExecutionReady = (
   diagnostic: RunnerHello["runtime_diagnostics"][number] | undefined,
 ): boolean =>
   diagnostic?.status === "ready" && hasDiagnosticOfferedModels(diagnostic);
+
+const isConnectionRuntimeDiagnosticReady = (
+  connection: ConnectedRunner,
+  runtimeType: LocalRuntimeType,
+): boolean => {
+  if (
+    !connection.connected ||
+    !connection.hello.runtimes.includes(runtimeType)
+  ) {
+    return false;
+  }
+  const diagnostic = connection.hello.runtime_diagnostics.find(
+    ({ type }) => type === runtimeType,
+  );
+  return isRuntimeDiagnosticExecutionReady(diagnostic);
+};
+
+const executionReadyRuntimeTypes = (
+  hello: Pick<RunnerHello, "runtimes" | "runtime_diagnostics">,
+): LocalRuntimeType[] =>
+  hello.runtimes.filter((runtimeType) => {
+    const diagnostic = hello.runtime_diagnostics.find(
+      ({ type }) => type === runtimeType,
+    );
+    return isRuntimeDiagnosticExecutionReady(diagnostic);
+  });
+
+const executionReadyRuntimeTypesFromDiagnostics = (
+  runtimeDiagnostics: RunnerHello["runtime_diagnostics"],
+): LocalRuntimeType[] =>
+  runtimeDiagnostics
+    .filter((diagnostic) => isRuntimeDiagnosticExecutionReady(diagnostic))
+    .map(({ type }) => type);
 
 // TeamHub treats a connection observation as fresh for 60s.
 const LAST_SEEN_WRITE_INTERVAL_MS = 20_000;
