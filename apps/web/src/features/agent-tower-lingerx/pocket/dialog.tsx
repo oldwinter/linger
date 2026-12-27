@@ -131,7 +131,25 @@ function Notice({
 }: Pick<Props, "view" | "onClose"> & { retry?: () => void }) {
   const t = useT();
   return (
-    <div className="flex size-full flex-col items-center justify-center gap-4 bg-app-canvas text-sm text-app-ink">
+    <div
+      className="flex size-full flex-col items-center gap-4 overflow-auto p-4 text-center text-sm"
+      style={{
+        backgroundColor: "#0b302f",
+        backgroundImage:
+          "radial-gradient(ellipse at 50% 42%, #205552, transparent 72%)",
+        color: "#fff0cd",
+      }}
+    >
+      <span
+        aria-hidden="true"
+        className="mt-auto size-12 shrink-0 rounded-full border"
+        style={{
+          borderColor: "#e0b672",
+          backgroundImage:
+            "radial-gradient(circle, #103b39 0 2px, #efbf77 2px 8px, transparent 8px), repeating-radial-gradient(circle, #253835 0 1px, #101d1d 1px 3px)",
+          boxShadow: "0 3px 6px #061e1c80",
+        }}
+      />
       <p role="status">
         {t(
           retry
@@ -141,22 +159,39 @@ function Notice({
               : m.openTheatre,
         )}
       </p>
-      {retry && (
-        <button
-          className="rounded-full bg-app-ink px-4 py-2 text-app-surface"
-          type="button"
-          onClick={retry}
-        >
-          {t(m.retry)}
-        </button>
-      )}
-      <button
-        className="rounded-full border border-border px-4 py-2"
-        type="button"
-        onClick={onClose}
+      <div
+        className="flex flex-wrap justify-center gap-3"
+        style={{ marginBottom: "auto" }}
       >
-        {t(m.close)}
-      </button>
+        {retry && (
+          <button
+            className="min-h-11 rounded-full border px-5 py-2 font-medium"
+            style={{
+              backgroundColor: "#f4d295",
+              borderColor: "#f4d295",
+              color: "#183836",
+              outlineColor: "#ffe6ab",
+              outlineOffset: 3,
+            }}
+            type="button"
+            onClick={retry}
+          >
+            {t(m.retry)}
+          </button>
+        )}
+        <button
+          className="min-h-11 rounded-full border px-5 py-2"
+          style={{
+            borderColor: "#dcb77a",
+            outlineColor: "#ffe6ab",
+            outlineOffset: 3,
+          }}
+          type="button"
+          onClick={onClose}
+        >
+          {t(m.close)}
+        </button>
+      </div>
     </div>
   );
 }
