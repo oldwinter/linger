@@ -1604,6 +1604,11 @@ func (e *handoffWireEngine) ApproveRun(
 		switch r.Status {
 		case HandoffRunStatusCancelled:
 			return e.checkCancelledZonePauseError(scope, *w, *r)
+		case HandoffRunStatusFailed:
+			if err := e.checkFailedZoneCheckError(scope, *w, *r); err != nil {
+				return err
+			}
+			return ErrHandoffRunNotAwaitingReview
 		case HandoffRunStatusNeedsYouEscalated:
 			return &SendBackCircuitBreakerError{
 				WireID:        w.WireID,
@@ -1619,9 +1624,9 @@ func (e *handoffWireEngine) ApproveRun(
 		}
 
 		// Fail-closed revalidation of zone attribution and pause epochs before approval dispatch.
-		if cancelled, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
+		if halted, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
 			return zoneLockErr
-		} else if cancelled {
+		} else if halted {
 			returnedErr = zoneRetErr
 			shouldPublish = true
 			return nil
@@ -1961,6 +1966,11 @@ func (e *handoffWireEngine) SendBackRun(
 			return ErrHandoffRunAlreadyDispatched
 		case HandoffRunStatusCancelled:
 			return e.checkCancelledZonePauseError(scope, *w, *r)
+		case HandoffRunStatusFailed:
+			if err := e.checkFailedZoneCheckError(scope, *w, *r); err != nil {
+				return err
+			}
+			return ErrHandoffRunNotReviewGate
 		case HandoffRunStatusNeedsYouEscalated:
 			return &SendBackCircuitBreakerError{
 				WireID:        w.WireID,
@@ -1976,9 +1986,9 @@ func (e *handoffWireEngine) SendBackRun(
 		}
 
 		// Fail-closed revalidation of zone attribution and pause epochs before send-back dispatch.
-		if cancelled, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
+		if halted, zoneRetErr, zoneLockErr := e.revalidatePendingRunZoneInPlace(scope, &state, w, r, now); zoneLockErr != nil {
 			return zoneLockErr
-		} else if cancelled {
+		} else if halted {
 			returnedErr = zoneRetErr
 			shouldPublish = true
 			return nil
@@ -2996,6 +3006,9 @@ func failRunForZoneCheckErrorInPlace(w *persistedHandoffWire, r *persistedHandof
 	r.ReasonCode = "zone_pause_check_failed"
 	r.Message = "Handoff halted: unable to verify project zone pause state"
 	r.UpdatedAt = now
+	r.ClaimToken = ""
+	r.ClaimOwner = ""
+	r.ClaimExpiresAt = nil
 	rec := r.toReceipt()
 	w.LastRunReceipt = &rec
 	w.UpdatedAt = now
@@ -3008,6 +3021,39 @@ func wrapZoneCheckUnavailable(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: verify project zone state: %w", ErrUnavailable, err)
+}
+
+func (e *handoffWireEngine) checkFailedZoneCheckError(scope Scope, w persistedHandoffWire, r persistedHandoffRun) error {
+	if r.ReasonCode != "zone_pause_check_failed" {
+		return nil
+	}
+	if r.ZoneAttributionRecorded {
+		if len(r.ZoneBindings) > 0 {
+			if validator := e.getZoneAttributionValidator(); validator != nil {
+				if _, _, _, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target); valErr != nil {
+					return wrapZoneCheckUnavailable(valErr)
+				}
+			}
+			return nil
+		}
+		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+			if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); pauseErr != nil {
+				return wrapZoneCheckUnavailable(pauseErr)
+			}
+		}
+		return nil
+	}
+	if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+		if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); pauseErr != nil {
+			return wrapZoneCheckUnavailable(pauseErr)
+		}
+	}
+	if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
+		if _, _, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, w.Source, w.Target); staleErr != nil {
+			return wrapZoneCheckUnavailable(staleErr)
+		}
+	}
+	return nil
 }
 
 func (e *handoffWireEngine) checkCancelledZonePauseError(scope Scope, w persistedHandoffWire, r persistedHandoffRun) error {
@@ -3046,13 +3092,20 @@ func (e *handoffWireEngine) revalidatePendingRunZoneInPlace(
 	w *persistedHandoffWire,
 	r *persistedHandoffRun,
 	now time.Time,
-) (cancelled bool, returnedErr error, lockErr error) {
+) (halted bool, returnedErr error, lockErr error) {
+	failOnZoneCheckError := func(checkErr error) (bool, error, error) {
+		failRunForZoneCheckErrorInPlace(w, r, now)
+		if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, *state); writeErr != nil {
+			return false, nil, writeErr
+		}
+		return true, wrapZoneCheckUnavailable(checkErr), nil
+	}
 	if r.ZoneAttributionRecorded {
 		if len(r.ZoneBindings) > 0 {
 			if validator := e.getZoneAttributionValidator(); validator != nil {
 				invalidZoneID, reasonCode, currentlyPaused, valErr := validator(scope.TenantID, scope.AccountID, r.ZoneBindings, w.Source, w.Target)
 				if valErr != nil {
-					return false, nil, wrapZoneCheckUnavailable(valErr)
+					return failOnZoneCheckError(valErr)
 				}
 				if invalidZoneID != "" {
 					cancelRunForZoneInPlace(w, r, invalidZoneID, reasonCode, now)
@@ -3069,7 +3122,7 @@ func (e *handoffWireEngine) revalidatePendingRunZoneInPlace(
 		}
 		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
 			if _, _, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); pauseErr != nil {
-				return false, nil, pauseErr
+				return failOnZoneCheckError(pauseErr)
 			}
 		}
 		return false, nil, nil
@@ -3079,7 +3132,7 @@ func (e *handoffWireEngine) revalidatePendingRunZoneInPlace(
 	if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
 		zonePaused, pausedZoneID, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target)
 		if pauseErr != nil {
-			return false, nil, pauseErr
+			return failOnZoneCheckError(pauseErr)
 		}
 		if zonePaused {
 			cancelRunForZoneInPlace(w, r, pausedZoneID, "zone_paused", now)
@@ -3092,7 +3145,7 @@ func (e *handoffWireEngine) revalidatePendingRunZoneInPlace(
 	if legacyChecker := e.getLegacyPauseEpochChecker(); legacyChecker != nil {
 		staleZoneID, currentlyPaused, staleErr := legacyChecker(scope.TenantID, scope.AccountID, r.CreatedAt, w.Source, w.Target)
 		if staleErr != nil {
-			return false, nil, wrapZoneCheckUnavailable(staleErr)
+			return failOnZoneCheckError(staleErr)
 		}
 		if staleZoneID != "" {
 			cancelRunForZoneInPlace(w, r, staleZoneID, "zone_paused", now)

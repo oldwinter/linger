@@ -1348,3 +1348,184 @@ func TestP1_6_PauseZoneCheckFailsClosedOnStoreError(t *testing.T) {
 		t.Fatalf("expected IsRoutinePausedByZone to fail closed on store error, got paused=%v reason=%q", paused, reason)
 	}
 }
+
+func TestBoundZoneStoreErrorPersistsReceiptOnApproveAndSendBack(t *testing.T) {
+	ctx := context.Background()
+
+	setupBoundPendingRun := func(t *testing.T, sourceEventID string) (
+		svc *Service,
+		scope Scope,
+		wireID string,
+		opID string,
+		zonesFile string,
+		zonesBackup []byte,
+		downstreamCount *atomic.Int32,
+		upstreamCount *atomic.Int32,
+	) {
+		t.Helper()
+		downstreamCount = &atomic.Int32{}
+		upstreamCount = &atomic.Int32{}
+		svc, scope = newPhase3TestService(t, phase3SampleRawState(), func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+			if ev.IsSendBack {
+				upstreamCount.Add(1)
+			} else {
+				downstreamCount.Add(1)
+			}
+			return HandoffDispatchReceipt{MessageID: newRandomHexID("msg")}, nil
+		})
+
+		zoneRes, err := svc.CreateZone(ctx, scope, CreateProjectZoneInput{
+			Title:          "Bound Zone",
+			MemberAgentIDs: []string{"act_writer"},
+		})
+		if err != nil {
+			t.Fatalf("CreateZone failed: %v", err)
+		}
+
+		youRev := true
+		wire, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_team"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Deliver bound weekly brief",
+			YouReview:             &youRev,
+		})
+		if err != nil {
+			t.Fatalf("CreateHandoffWire failed: %v", err)
+		}
+		receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+			TenantID:      scope.TenantID,
+			Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+			Trigger:       HandoffTriggerOnComplete,
+			SourceEventID: sourceEventID,
+		})
+		if err != nil || len(receipts) != 1 || receipts[0].Status != HandoffRunStatusAwaitingReview {
+			t.Fatalf("TriggerHandoff failed: err=%v receipts=%+v", err, receipts)
+		}
+		opID = receipts[0].OperationID
+
+		// Verify the queued run recorded the zone binding so revalidation takes the binding validator path.
+		state, err := svc.store.readHandoffStateUnlocked(scope.TenantID)
+		if err != nil || len(state.Wires) != 1 || len(state.Wires[0].Runs) != 1 {
+			t.Fatalf("expected persisted run before corruption, state=%+v err=%v", state, err)
+		}
+		persistedRun := state.Wires[0].Runs[0]
+		if !persistedRun.ZoneAttributionRecorded || len(persistedRun.ZoneBindings) != 1 || persistedRun.ZoneBindings[0].ZoneID != zoneRes.Zone.ZoneID {
+			t.Fatalf("expected run bound to zone %s, got attributed=%v bindings=%+v", zoneRes.Zone.ZoneID, persistedRun.ZoneAttributionRecorded, persistedRun.ZoneBindings)
+		}
+
+		zonesFile = svc.store.projectZonesPath(scope.TenantID)
+		zonesBackup, err = os.ReadFile(zonesFile)
+		if err != nil {
+			t.Fatalf("read zones backup failed: %v", err)
+		}
+		if err := os.WriteFile(zonesFile, []byte("{corrupted-zone-json"), 0o600); err != nil {
+			t.Fatalf("corrupt zones file failed: %v", err)
+		}
+		return svc, scope, wire.Wire.WireID, opID, zonesFile, zonesBackup, downstreamCount, upstreamCount
+	}
+
+	assertZoneCheckFailurePersisted := func(t *testing.T, svc *Service, scope Scope, wireID, opID string) {
+		t.Helper()
+		wires, err := svc.ListHandoffWires(ctx, scope)
+		if err != nil || len(wires) != 1 || wires[0].WireID != wireID {
+			t.Fatalf("ListHandoffWires failed: err=%v wires=%+v", err, wires)
+		}
+		if len(wires[0].PendingRuns) != 0 {
+			t.Fatalf("expected 0 pending runs after zone_pause_check_failed, got %+v", wires[0].PendingRuns)
+		}
+		if wires[0].LastRunReceipt == nil ||
+			wires[0].LastRunReceipt.OperationID != opID ||
+			wires[0].LastRunReceipt.Status != HandoffRunStatusFailed ||
+			wires[0].LastRunReceipt.ReasonCode != "zone_pause_check_failed" {
+			t.Fatalf("expected persisted zone_pause_check_failed LastRunReceipt for %s, got %+v", opID, wires[0].LastRunReceipt)
+		}
+
+		state, err := svc.store.readHandoffStateUnlocked(scope.TenantID)
+		if err != nil || len(state.Wires) != 1 {
+			t.Fatalf("readHandoffStateUnlocked failed: err=%v state=%+v", err, state)
+		}
+		runIdx := findRunIndexByOpID(state.Wires[0].Runs, opID)
+		if runIdx < 0 {
+			t.Fatalf("expected run %s to remain persisted in store", opID)
+		}
+		persisted := state.Wires[0].Runs[runIdx]
+		if persisted.Status != HandoffRunStatusFailed || persisted.ReasonCode != "zone_pause_check_failed" {
+			t.Fatalf("expected persisted run status=failed reasonCode=zone_pause_check_failed, got status=%s reasonCode=%s", persisted.Status, persisted.ReasonCode)
+		}
+		if persisted.SendBackCount != 0 {
+			t.Fatalf("expected SendBackCount=0 on fail-closed run, got %d", persisted.SendBackCount)
+		}
+	}
+
+	t.Run("ApproveRun", func(t *testing.T) {
+		svc, scope, wireID, opID, zonesFile, zonesBackup, downstreamCount, upstreamCount := setupBoundPendingRun(t, "ev-bound-approve-err")
+
+		if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireID, opID); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected ApproveHandoffWireRun to fail closed with ErrUnavailable, got: %v", err)
+		}
+		if downstreamCount.Load() != 0 || upstreamCount.Load() != 0 {
+			t.Fatalf("approve bypassed corrupted zone store: downstream=%d upstream=%d", downstreamCount.Load(), upstreamCount.Load())
+		}
+		assertZoneCheckFailurePersisted(t, svc, scope, wireID, opID)
+
+		// Retrying while zone store is still broken continues to return ErrUnavailable without dispatching.
+		if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireID, opID); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected retry ApproveHandoffWireRun while store broken to return ErrUnavailable, got: %v", err)
+		}
+		if downstreamCount.Load() != 0 {
+			t.Fatalf("retry approve dispatched while store broken: downstream=%d", downstreamCount.Load())
+		}
+
+		// Restoring the zone store must never resurrect the failed run.
+		if err := os.WriteFile(zonesFile, zonesBackup, 0o600); err != nil {
+			t.Fatalf("restore zones file failed: %v", err)
+		}
+		if _, err := svc.ApproveHandoffWireRun(ctx, scope, wireID, opID); !errors.Is(err, ErrHandoffRunNotAwaitingReview) {
+			t.Fatalf("expected failed run to stay terminal after zone store recovery, got: %v", err)
+		}
+		if downstreamCount.Load() != 0 {
+			t.Fatalf("failed run resurrected after zone store recovery: downstream=%d", downstreamCount.Load())
+		}
+	})
+
+	t.Run("SendBackRun", func(t *testing.T) {
+		svc, scope, wireID, opID, zonesFile, zonesBackup, downstreamCount, upstreamCount := setupBoundPendingRun(t, "ev-bound-sendback-err")
+
+		if _, err := svc.SendBackHandoffWireRun(ctx, scope, wireID, SendBackHandoffInput{
+			OperationID: opID,
+			Feedback:    "Should fail closed and persist receipt",
+		}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected SendBackHandoffWireRun to fail closed with ErrUnavailable, got: %v", err)
+		}
+		if downstreamCount.Load() != 0 || upstreamCount.Load() != 0 {
+			t.Fatalf("send-back bypassed corrupted zone store: downstream=%d upstream=%d", downstreamCount.Load(), upstreamCount.Load())
+		}
+		assertZoneCheckFailurePersisted(t, svc, scope, wireID, opID)
+
+		// Retrying while zone store is still broken continues to return ErrUnavailable without dispatching.
+		if _, err := svc.SendBackHandoffWireRun(ctx, scope, wireID, SendBackHandoffInput{
+			OperationID: opID,
+			Feedback:    "Retry while broken",
+		}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected retry SendBackHandoffWireRun while store broken to return ErrUnavailable, got: %v", err)
+		}
+		if upstreamCount.Load() != 0 {
+			t.Fatalf("retry send-back dispatched while store broken: upstream=%d", upstreamCount.Load())
+		}
+
+		// Restoring the zone store must never resurrect the failed run.
+		if err := os.WriteFile(zonesFile, zonesBackup, 0o600); err != nil {
+			t.Fatalf("restore zones file failed: %v", err)
+		}
+		if _, err := svc.SendBackHandoffWireRun(ctx, scope, wireID, SendBackHandoffInput{
+			OperationID: opID,
+			Feedback:    "Retry after recovery",
+		}); !errors.Is(err, ErrHandoffRunNotReviewGate) {
+			t.Fatalf("expected failed run to stay terminal after zone store recovery, got: %v", err)
+		}
+		if upstreamCount.Load() != 0 {
+			t.Fatalf("failed run resurrected on send-back after zone store recovery: upstream=%d", upstreamCount.Load())
+		}
+	})
+}
