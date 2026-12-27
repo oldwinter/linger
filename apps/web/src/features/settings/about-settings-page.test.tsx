@@ -2048,4 +2048,204 @@ describe("AboutSettingsPage", () => {
       "Could not complete this update action. Please try again.",
     );
   });
+
+  it("releases a hung check() lock when cancel transitions back to idle and prevents stale hung check or cancel settlements from unlocking newer operations", async () => {
+    const info = sampleAboutInfo();
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    let resolveCheck1!: () => void;
+    let resolveCheck2!: () => void;
+    let checkCalls = 0;
+    const check = vi.fn(() => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveCheck1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCheck2 = resolve;
+      });
+    });
+
+    let resolveCancel1!: () => void;
+    let resolveCancel2!: () => void;
+    let cancelCalls = 0;
+    const cancelDownload = vi.fn(() => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveCancel1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCancel2 = resolve;
+      });
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        check,
+        cancelDownload,
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    renderAboutPage();
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const checkBtn = within(heroActions).getByRole("button", {
+      name: "Check for updates",
+    });
+
+    // 1. Start hung check 1 -> state enters downloading -> click Cancel download (cancel 1 hangs).
+    fireEvent.click(checkBtn);
+    expect(check).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      pushState?.({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    });
+    const cancelBtn = await screen.findByRole("button", {
+      name: "Cancel download",
+    });
+    fireEvent.click(cancelBtn);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // 2. State returns to idle while check 1 and cancel 1 are STILL hung -> check lock releases cleanly!
+    act(() => {
+      pushState?.({ kind: "idle" });
+    });
+    const checkBtnAfterCancel = within(
+      screen.getByTestId("about-hero-actions"),
+    ).getByRole("button", { name: "Check for updates" });
+    expect(checkBtnAfterCancel).toBeEnabled();
+
+    // 3. Start check 2 -> holds check lock.
+    fireEvent.click(checkBtnAfterCancel);
+    expect(check).toHaveBeenCalledTimes(2);
+
+    // 4. Stale check 1 settles late -> MUST NOT unlock check 2!
+    await act(async () => {
+      resolveCheck1();
+    });
+    fireEvent.click(checkBtnAfterCancel);
+    expect(check).toHaveBeenCalledTimes(2);
+
+    // 5. Download 2 starts and user clicks Cancel download (cancel 2 hangs).
+    act(() => {
+      pushState?.({ kind: "downloading", version: "0.4.1", scope: "shell" });
+    });
+    const cancelBtn2 = await screen.findByRole("button", {
+      name: "Cancel download",
+    });
+    fireEvent.click(cancelBtn2);
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    // 6. Stale cancel 1 settles late -> MUST NOT unlock cancel 2!
+    await act(async () => {
+      resolveCancel1();
+    });
+    expect(cancelBtn2).toBeDisabled();
+    act(() => {
+      cancelBtn2.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    // 7. Settle cancel 2 and check 2 cleanly.
+    await act(async () => {
+      resolveCancel2();
+      resolveCheck2();
+    });
+  });
+
+  it("rejects partial or wrong-typed setPreferences responses missing patched fields instead of reporting Saved", async () => {
+    const info = sampleAboutInfo({ autoDownloadUpdates: true });
+    const setPreferences = vi.fn(
+      async (patch: DesktopUpdatePreferencesPatch) => {
+        if (patch.autoDownloadUpdates !== undefined) {
+          // Response contains only channel + appVersion, missing patched autoDownloadUpdates.
+          return {
+            channel: "stable",
+            appVersion: "0.3.12",
+          } as unknown as DesktopAboutInfo;
+        }
+        if (patch.updateMirrorUrl !== undefined) {
+          // Response contains wrong type for updateMirrorUrl.
+          return {
+            channel: "stable",
+            appVersion: "0.3.12",
+            updateMirrorUrl: 999,
+          } as unknown as DesktopAboutInfo;
+        }
+        return info;
+      },
+    );
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences,
+      },
+    };
+
+    renderAboutPage();
+
+    // 1. Toggle autoDownloadUpdates: response omits autoDownloadUpdates -> MUST report save failure, NOT Saved.
+    const autoDownloadSwitch = await screen.findByRole("switch", {
+      name: "Download updates automatically",
+    });
+    expect(autoDownloadSwitch).toBeChecked();
+    fireEvent.click(autoDownloadSwitch);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+    // UI state was NOT overwritten.
+    expect(autoDownloadSwitch).toBeChecked();
+
+    // 2. Save updateMirrorUrl: response returns wrong type -> MUST report save failure, NOT Saved.
+    fireEvent.click(screen.getByText("Technical & update diagnostics"));
+    const mirrorInput = screen.getByLabelText("GitHub download mirror");
+    fireEvent.change(mirrorInput, {
+      target: { value: "https://mirror.example" },
+    });
+    const mirrorForm = mirrorInput.closest("form")!;
+    fireEvent.submit(mirrorForm);
+
+    await waitFor(() =>
+      expect(setPreferences).toHaveBeenCalledWith({
+        updateMirrorUrl: "https://mirror.example",
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save update preferences. Check the input and try again.",
+    );
+    expect(screen.queryByText("Update preferences saved.")).toBeNull();
+  });
 });

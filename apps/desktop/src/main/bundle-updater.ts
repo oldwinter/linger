@@ -178,10 +178,18 @@ export interface BundleUpdaterOptions {
     readonly manifest: AppManifestV3;
     readonly minShellVersion: string;
     readonly background: boolean;
+    readonly signal?: AbortSignal;
+    readonly sourceGeneration?: number;
   }) =>
     | Promise<DelegatedShellCheckResult | void>
     | DelegatedShellCheckResult
     | void;
+  /**
+   * Returns a monotonic source-preference generation token captured when a
+   * bundle check begins so delegated Shell upgrades from a stale source are
+   * discarded even if they race behind a newer source check.
+   */
+  readonly getSourceGeneration?: () => number;
   /**
    * Invoked when `app-manifest.json(.sig)` is not present (HTTP 404) on the
    * feed so legacy v2-only releases can fall back to the Shell updater.
@@ -189,6 +197,7 @@ export interface BundleUpdaterOptions {
   readonly onManifestMissing?: (options: {
     readonly channel: UpdateChannel;
     readonly background: boolean;
+    readonly signal?: AbortSignal;
   }) =>
     | Promise<DelegatedShellCheckResult | void>
     | DelegatedShellCheckResult
@@ -260,6 +269,7 @@ export class BundleUpdaterModule implements Module {
   #staged: Extract<BundleUpdaterState, { kind: "staged" }> | undefined;
   #timer: NodeJS.Timeout | undefined;
   #checking: Promise<void> | undefined;
+  #retiringCheck: Promise<void> | undefined;
   #activeCheckBackground = false;
   #abortController: AbortController | undefined;
   #generation = 0;
@@ -439,6 +449,22 @@ export class BundleUpdaterModule implements Module {
     }
   }
 
+  #retireCheck(prevChecking: Promise<void> | undefined): void {
+    if (!prevChecking) return;
+    const prevRetiring = this.#retiringCheck;
+    const retiring = (async (): Promise<void> => {
+      if (prevRetiring) {
+        await prevRetiring.catch(() => undefined);
+      }
+      await prevChecking.catch(() => undefined);
+    })().finally(() => {
+      if (this.#retiringCheck === retiring) {
+        this.#retiringCheck = undefined;
+      }
+    });
+    this.#retiringCheck = retiring;
+  }
+
   onPreferencesChanged(
     options: {
       readonly recheck?: boolean;
@@ -452,6 +478,7 @@ export class BundleUpdaterModule implements Module {
       const prevChecking = this.#checking;
       const nextGen = ++this.#generation;
       this.#lifecycleEpoch += 1;
+      this.#retireCheck(prevChecking);
       this.#checking = undefined;
       this.#activeCheckBackground = false;
       this.#abortController?.abort();
@@ -471,17 +498,7 @@ export class BundleUpdaterModule implements Module {
         );
       }
       if (options.recheck) {
-        if (prevChecking) {
-          void prevChecking
-            .catch(() => undefined)
-            .finally(() => {
-              if (this.#started && this.#generation === nextGen) {
-                void this.check();
-              }
-            });
-        } else {
-          void this.check();
-        }
+        void this.check();
       }
       return;
     }
@@ -504,7 +521,9 @@ export class BundleUpdaterModule implements Module {
     this.#generation += 1;
     clearTimeout(this.#timer);
     this.#timer = undefined;
+    const prevChecking = this.#checking;
     this.#checking = undefined;
+    this.#retireCheck(prevChecking);
     this.#abortController?.abort();
     this.#abortController = undefined;
     this.#state = { kind: "idle" };
@@ -537,7 +556,30 @@ export class BundleUpdaterModule implements Module {
     }
     const generation = this.#generation;
     this.#activeCheckBackground = background;
-    const pending: Promise<void> = this.#check(background).finally(() => {
+    const runRef: { pending?: Promise<void> } = {};
+    const run = async (): Promise<void> => {
+      while (this.#retiringCheck) {
+        const retiring = this.#retiringCheck;
+        await retiring;
+        if (
+          !this.#started ||
+          this.#generation !== generation ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+        if (this.#retiringCheck === retiring) break;
+      }
+      if (
+        !this.#started ||
+        this.#generation !== generation ||
+        this.#checking !== runRef.pending
+      ) {
+        return;
+      }
+      await this.#check(background);
+    };
+    const pending: Promise<void> = run().finally(() => {
       if (this.#checking === pending) {
         this.#checking = undefined;
         this.#activeCheckBackground = false;
@@ -559,6 +601,7 @@ export class BundleUpdaterModule implements Module {
         );
       }
     });
+    runRef.pending = pending;
     this.#checking = pending;
     return pending;
   }
@@ -567,6 +610,7 @@ export class BundleUpdaterModule implements Module {
     if (!this.#started || !this.#abortController) return;
     const generation = this.#generation;
     const stopSignal = this.#abortController.signal;
+    const sourceGeneration = this.#options.getSourceGeneration?.();
     if (stopSignal.aborted) return;
     const ctx = this.#ctx!;
     if (this.#options.isLocalMode && !(await this.#options.isLocalMode())) {
@@ -667,6 +711,7 @@ export class BundleUpdaterModule implements Module {
         const delegated = await this.#options.onManifestMissing?.({
           channel,
           background: this.#activeCheckBackground,
+          signal: stopSignal,
         });
         if (stopSignal.aborted || this.#generation !== generation) {
           if (this.#generation === generation) this.#setState({ kind: "idle" });
@@ -705,6 +750,7 @@ export class BundleUpdaterModule implements Module {
         installId,
         stopSignal,
         generation,
+        sourceGeneration,
       );
       if (stopSignal.aborted || this.#generation !== generation) {
         if (this.#generation === generation) this.#setState({ kind: "idle" });
@@ -934,6 +980,7 @@ export class BundleUpdaterModule implements Module {
     installId: string,
     stopSignal: AbortSignal,
     generation: number,
+    sourceGeneration?: number,
   ): Promise<{
     readonly signed?: SignedAppManifest;
     readonly delegatedFailure?: boolean;
@@ -955,6 +1002,7 @@ export class BundleUpdaterModule implements Module {
         installId,
         stopSignal,
         generation,
+        sourceGeneration,
       );
     }
 
@@ -972,6 +1020,7 @@ export class BundleUpdaterModule implements Module {
         installId,
         stopSignal,
         generation,
+        sourceGeneration,
       );
     }
     const recheck = evaluateShellCompatibility(
@@ -993,6 +1042,7 @@ export class BundleUpdaterModule implements Module {
         installId,
         stopSignal,
         generation,
+        sourceGeneration,
       );
     }
     return { signed: fallback };
@@ -1004,7 +1054,11 @@ export class BundleUpdaterModule implements Module {
     installId: string,
     stopSignal: AbortSignal,
     generation: number,
+    sourceGeneration?: number,
   ): Promise<{ readonly delegatedFailure: boolean }> {
+    if (stopSignal.aborted || this.#generation !== generation) {
+      return { delegatedFailure: false };
+    }
     if (
       !isInRolloutBucket(
         installId,
@@ -1023,6 +1077,8 @@ export class BundleUpdaterModule implements Module {
       manifest,
       minShellVersion,
       background: this.#activeCheckBackground,
+      signal: stopSignal,
+      ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
     });
     if (stopSignal.aborted || this.#generation !== generation) {
       return { delegatedFailure: false };

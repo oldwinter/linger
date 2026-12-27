@@ -893,7 +893,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
     fetch: observeDesktop(bundleUpdateFetch),
-    onShellUpgradeRequired: async ({ manifest, background }) => {
+    getSourceGeneration: () => updater.sourceGeneration(),
+    onShellUpgradeRequired: async ({
+      manifest,
+      background,
+      signal,
+      sourceGeneration,
+    }) => {
+      if (signal?.aborted) return { failed: false };
       if (
         manifest.shell &&
         compareVersions(manifest.shell.version, shellVersion) > 0
@@ -904,18 +911,21 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               ? manifest.releaseNotesUrl
               : undefined,
           background,
+          ...(signal ? { signal } : {}),
+          ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
         });
-        return { failed: updater.lastCheckFailed() };
+        return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
       }
       await updater.check({ background });
-      return { failed: updater.lastCheckFailed() };
+      return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
     },
-    onManifestMissing: async ({ background }) => {
+    onManifestMissing: async ({ background, signal }) => {
+      if (signal?.aborted) return { failed: false };
       // Schema 2 release channels remain the fallback when a Schema 3 app-
       // manifest is missing, including `latest`'s Shell manifest at
       // `latest/download/manifest.json`.
       await updater.check({ background });
-      return { failed: updater.lastCheckFailed() };
+      return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
     },
     onCompatibleManifest: () => {
       updater.clearFailure();

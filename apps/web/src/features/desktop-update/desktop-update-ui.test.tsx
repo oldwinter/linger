@@ -2743,4 +2743,118 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       "Could not switch the background engine right now. Please try again.",
     );
   });
+
+  it("prevents stale superseded cancelDownload and sheet action settlements from unlocking newer active operations", async () => {
+    let resolveDownload1!: () => void;
+    let resolveDownload2!: () => void;
+    let downloadCalls = 0;
+    const download = vi.fn(() => {
+      downloadCalls += 1;
+      if (downloadCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveDownload1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveDownload2 = resolve;
+      });
+    });
+
+    let resolveCancel1!: () => void;
+    let resolveCancel2!: () => void;
+    let cancelCalls = 0;
+    const cancelDownload = vi.fn(() => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveCancel1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCancel2 = resolve;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    // 1. Start action 1 (download 1) -> downloading -> click Cancel Download (cancel 1 hangs).
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+
+    mock.push({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    const cancelBtn1 = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn1);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // 2. State returns to idle while download 1 and cancel 1 are still unsettled -> action lock releases cleanly.
+    mock.push({ kind: "idle" });
+    mock.push({
+      kind: "failed",
+      phase: "download",
+      errorKind: "network",
+      version: "0.4.1",
+      error: "Connection reset again",
+    });
+
+    // 3. Start action 2 (download 2) -> holds sheetAction lock.
+    const retryBtn2 = await within(dialog).findByRole("button", {
+      name: "Retry Download",
+    });
+    fireEvent.click(retryBtn2);
+    expect(download).toHaveBeenCalledTimes(2);
+
+    // 4. Stale action 1 settles late -> MUST NOT unlock action 2!
+    await act(async () => {
+      resolveDownload1();
+    });
+    expect(retryBtn2).toBeDisabled();
+    act(() => {
+      retryBtn2.click();
+    });
+    expect(download).toHaveBeenCalledTimes(2);
+
+    // 5. Download 2 begins and user clicks Cancel Download (cancel 2 hangs).
+    mock.push({ kind: "downloading", version: "0.4.1", scope: "shell" });
+    const cancelBtn2 = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn2);
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    // 6. Stale cancel 1 settles late -> MUST NOT unlock cancel 2!
+    await act(async () => {
+      resolveCancel1();
+    });
+    expect(cancelBtn2).toBeDisabled();
+    act(() => {
+      cancelBtn2.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveCancel2();
+      resolveDownload2();
+    });
+  });
 });

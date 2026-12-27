@@ -596,6 +596,45 @@ export function rankHighlightsForUser(
   };
 }
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidIsoTimestamp(value: string): boolean {
+  const trimmed = value.trim();
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const tzOffsetHour = match[10] ? Number(match[10]) : 0;
+  const tzOffsetMinute = match[11] ? Number(match[11]) : 0;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    tzOffsetHour > 23 ||
+    tzOffsetMinute > 59
+  ) {
+    return false;
+  }
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() + 1 !== month ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(trimmed));
+}
+
 export function selectGuardReportSummary(
   report: DesktopUpdateGuardReport | null | undefined,
 ): GuardReportSummary {
@@ -646,8 +685,7 @@ export function selectGuardReportSummary(
     typeof lastInstall.version === "string" &&
     lastInstall.version.trim().length > 0 &&
     typeof lastInstall.installedAt === "string" &&
-    lastInstall.installedAt.trim().length > 0 &&
-    Number.isFinite(Date.parse(lastInstall.installedAt))
+    isValidIsoTimestamp(lastInstall.installedAt)
   ) {
     return { kind: "clean_upgrade" };
   }

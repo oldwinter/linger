@@ -8762,6 +8762,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     );
 
     let packageAttempt = 0;
+    const timeline: string[] = [];
     let firstChunkDelivered!: () => void;
     const gotFirstChunk = new Promise<void>((resolve) => {
       firstChunkDelivered = resolve;
@@ -8775,7 +8776,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       secondAttemptStarted = resolve;
     });
 
-    const raceFetch = async (url: URL, init?: RequestInit) => {
+    const raceFetch = async (url: URL) => {
       if (url.pathname.endsWith("/manifest.json")) {
         return new Response(new Uint8Array(manifest));
       }
@@ -8785,15 +8786,23 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       packageAttempt += 1;
       const attempt = packageAttempt;
       if (attempt === 1) {
+        timeline.push("attempt1:fetch-start");
+        let sentFirstChunk = false;
         const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(payload.subarray(0, 10)));
+          pull(controller) {
+            if (!sentFirstChunk) {
+              sentFirstChunk = true;
+              controller.enqueue(new Uint8Array(payload.subarray(0, 10)));
+              timeline.push("attempt1:chunk-enqueued");
+              return;
+            }
+            // pull() runs a second time only after chunk 1 was read, written to .part,
+            // and the downloader is parked on the next reader.read() with onAttemptAbort armed.
             firstChunkDelivered();
-            init?.signal?.addEventListener("abort", () => {
-              void cancelStreamGate.then(() => {
-                controller.error(init.signal?.reason ?? new Error("aborted"));
-              });
-            });
+          },
+          async cancel() {
+            await cancelStreamGate;
+            timeline.push("attempt1:abort-stream-error");
           },
         });
         return new Response(stream, {
@@ -8801,6 +8810,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
           headers: { "content-length": String(payload.length) },
         });
       }
+      timeline.push("attempt2:fetch-start");
       secondAttemptStarted();
       return new Response(new Uint8Array(payload), {
         status: 200,
@@ -8819,6 +8829,32 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       { updateChannel: "daily" },
     );
 
+    const { open: realOpen, rm: realRm } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    const rmSpy = vi
+      .spyOn(fsPromises, "rm")
+      .mockImplementation(async (target, opts) => {
+        const result = await realRm(target, opts);
+        if (String(target).endsWith(".part")) {
+          timeline.push("attempt1:part-removed");
+        }
+        return result;
+      });
+    const openSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        if (String(target).endsWith(".part")) {
+          timeline.push(
+            packageAttempt <= 1 ? "attempt1:part-open" : "attempt2:part-open",
+          );
+        }
+        return mode !== undefined
+          ? realOpen(target, flags, mode)
+          : realOpen(target, flags);
+      });
+
     try {
       const checkA = run.updater.check();
       await gotFirstChunk;
@@ -8833,16 +8869,138 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       });
       const checkB = run.updater.check();
 
+      // While download A's cleanup is still paused, download B MUST NOT start fetching or opening the .part file.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(packageAttempt).toBe(1);
+      expect(timeline).not.toContain("attempt2:fetch-start");
+      expect(timeline).not.toContain("attempt2:part-open");
+
       // Release download A's delayed abort cleanup.
       allowCancelStreamEnd();
       await Promise.all([checkA, checkB, gotSecondAttempt]);
 
-      // Download B completes cleanly without download A deleting its .part file.
+      // Exact chronological ordering: attempt 1 aborts and removes its .part file BEFORE attempt 2 fetches or opens the same .part path.
       expect(packageAttempt).toBe(2);
+      const abortIdx = timeline.indexOf("attempt1:abort-stream-error");
+      const removeIdx = timeline.indexOf("attempt1:part-removed");
+      const attempt2FetchIdx = timeline.indexOf("attempt2:fetch-start");
+      const attempt2OpenIdx = timeline.indexOf("attempt2:part-open");
+      expect(abortIdx).toBeGreaterThan(-1);
+      expect(removeIdx).toBeGreaterThan(abortIdx);
+      expect(attempt2FetchIdx).toBeGreaterThan(removeIdx);
+      expect(attempt2OpenIdx).toBeGreaterThan(attempt2FetchIdx);
+
       expect(run.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
       expect(
         existsSync(path.join(run.downloads, ".LingerX-update-0.17.0")),
       ).toBe(true);
+    } finally {
+      rmSpy.mockRestore();
+      openSpy.mockRestore();
+      await run.host.stop("quit");
+    }
+  });
+
+  it("discards stale delegated applyVerifiedShell after a source switch even when it waited behind a new-source check", async () => {
+    const oldPayload = Buffer.from("stale-channel-a-shell-archive");
+    const oldSha = createHash("sha256").update(oldPayload).digest("hex");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const upToDateStableManifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.1.0",
+        packages: {},
+      }),
+    );
+    const stableSig = Buffer.from(
+      sign(null, upToDateStableManifest, privateKey).toString("base64"),
+    );
+
+    let stableManifestEntered!: () => void;
+    const gotStableManifest = new Promise<void>((resolve) => {
+      stableManifestEntered = resolve;
+    });
+    let releaseStableManifest!: () => void;
+    const stableManifestGate = new Promise<void>((resolve) => {
+      releaseStableManifest = resolve;
+    });
+    const fetchedUrls: string[] = [];
+
+    const mockFetch = async (url: URL) => {
+      fetchedUrls.push(url.href);
+      if (url.pathname.endsWith("/manifest.json")) {
+        stableManifestEntered();
+        await stableManifestGate;
+        return new Response(new Uint8Array(upToDateStableManifest));
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(new Uint8Array(stableSig));
+      }
+      return new Response(new Uint8Array(oldPayload), {
+        status: 200,
+        headers: { "content-length": String(oldPayload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: mockFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      {},
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const staleSourceGen = run.updater.sourceGeneration();
+      const staleShell = {
+        version: "0.99.0-daily",
+        packages: {
+          "darwin-arm64": {
+            file: "Linger-0.99.0-daily-macos-arm64.app.tar.gz",
+            url: `${RELEASES}/download/v0.99.0-daily/Linger-0.99.0-daily-macos-arm64.app.tar.gz`,
+            sha256: oldSha,
+            size: oldPayload.length,
+          },
+        },
+      };
+
+      // Switch channel daily -> stable and start new-source check on stable.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      const newSourceCheck = run.updater.check();
+      await gotStableManifest;
+
+      // Case A: Stale delegation carrying pre-switch sourceGeneration arrives while new-source check is active.
+      const staleDelegationWithGen = run.updater.applyVerifiedShell(
+        staleShell,
+        { sourceGeneration: staleSourceGen },
+      );
+
+      // Case B: Delegation entered before another reset waits behind #checking, then source switches again before #checking settles.
+      const midFlightDelegation = run.updater.applyVerifiedShell(staleShell);
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+
+      releaseStableManifest();
+      await Promise.all([
+        newSourceCheck,
+        staleDelegationWithGen,
+        midFlightDelegation,
+      ]);
+
+      // 0 downloads of the stale channel A shell package, and state remains idle.
+      expect(fetchedUrls.some((href) => href.includes("0.99.0-daily"))).toBe(
+        false,
+      );
+      expect(run.updater.state()).toEqual({ kind: "idle" });
     } finally {
       await run.host.stop("quit");
     }

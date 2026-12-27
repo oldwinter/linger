@@ -370,6 +370,9 @@ export function DesktopUpdateRuntime() {
   const sheetCheckTrackingRef = useRef(false);
   const runtimeMountedRef = useRef(false);
   const consumePendingInFlightRef = useRef(false);
+  const consumePendingSeqRef = useRef(0);
+  const cancelDownloadSeqRef = useRef(0);
+  const canceledSheetActionSeqRef = useRef<number | null>(null);
   const openPanelRequestHandlerRef = useRef<
     (payload?: DesktopUpdateOpenPanelPayload | null) => void
   >(() => undefined);
@@ -625,19 +628,30 @@ export function DesktopUpdateRuntime() {
         downloadEpochRef.current += 1;
         canceledDownloadEpochRef.current = null;
         setCancelDownloadRequested(false);
+        if (cancelDownloadInFlightRef.current) {
+          cancelDownloadSeqRef.current += 1;
+          cancelDownloadInFlightRef.current = false;
+          setCancelDownloadBusy(false);
+        }
       } else if (next.kind !== "downloading") {
         canceledDownloadEpochRef.current = null;
         setCancelDownloadRequested(false);
+        if (cancelDownloadInFlightRef.current) {
+          cancelDownloadSeqRef.current += 1;
+          cancelDownloadInFlightRef.current = false;
+          setCancelDownloadBusy(false);
+        }
       }
       if (
         (next.kind === "idle" || next.kind === "failed") &&
         sheetActionInFlightRef.current &&
         (downloadCanceledDuringActionRef.current ||
-          cancelDownloadInFlightRef.current)
+          canceledSheetActionSeqRef.current === sheetActionSeqRef.current)
       ) {
         sheetActionSeqRef.current += 1;
         sheetActionInFlightRef.current = false;
         downloadCanceledDuringActionRef.current = false;
+        canceledSheetActionSeqRef.current = null;
         setSheetActionBusy(false);
       }
       stateRef.current = next;
@@ -667,16 +681,21 @@ export function DesktopUpdateRuntime() {
       typeof api.consumePendingOpenPanel === "function" &&
       !consumePendingInFlightRef.current
     ) {
+      const consumeSeq = ++consumePendingSeqRef.current;
       consumePendingInFlightRef.current = true;
       void api
         .consumePendingOpenPanel()
         .then((pending) => {
-          consumePendingInFlightRef.current = false;
+          if (consumePendingSeqRef.current === consumeSeq) {
+            consumePendingInFlightRef.current = false;
+          }
           if (!runtimeMountedRef.current || !pending) return;
           openPanelRequestHandlerRef.current(pending);
         })
         .catch(() => {
-          consumePendingInFlightRef.current = false;
+          if (consumePendingSeqRef.current === consumeSeq) {
+            consumePendingInFlightRef.current = false;
+          }
         });
     }
     let receivedLiveDeferred = false;
@@ -1057,6 +1076,7 @@ export function DesktopUpdateRuntime() {
       const actionTarget = sheetTargetKeyRef.current;
       const actionSeq = ++sheetActionSeqRef.current;
       downloadCanceledDuringActionRef.current = false;
+      canceledSheetActionSeqRef.current = null;
       sheetActionInFlightRef.current = true;
       setSheetActionBusy(true);
       setSheetActionError(null);
@@ -1083,6 +1103,9 @@ export function DesktopUpdateRuntime() {
         if (sheetActionSeqRef.current === actionSeq) {
           sheetActionInFlightRef.current = false;
           downloadCanceledDuringActionRef.current = false;
+          if (canceledSheetActionSeqRef.current === actionSeq) {
+            canceledSheetActionSeqRef.current = null;
+          }
           if (runtimeMountedRef.current) {
             setSheetActionBusy(false);
           }
@@ -1106,6 +1129,7 @@ export function DesktopUpdateRuntime() {
       } catch {
         if (
           runtimeMountedRef.current &&
+          deferredActionSeqRef.current === actionSeq &&
           deferredGenerationRef.current === actionGen
         ) {
           setDeferredActionError(t(m.deferredActionFailed));
@@ -1161,12 +1185,17 @@ export function DesktopUpdateRuntime() {
             }
             const actionGen = sheetGenerationRef.current;
             const actionTarget = sheetTargetKeyRef.current;
-            const activeActionSeq = sheetActionSeqRef.current;
+            const cancelSeq = ++cancelDownloadSeqRef.current;
+            const activeActionSeq = sheetActionInFlightRef.current
+              ? sheetActionSeqRef.current
+              : null;
+            canceledSheetActionSeqRef.current = activeActionSeq;
             cancelDownloadInFlightRef.current = true;
             setCancelDownloadBusy(true);
             setSheetActionError(null);
             void api.cancelDownload!()
               .then(() => {
+                if (cancelDownloadSeqRef.current !== cancelSeq) return;
                 if (
                   downloadEpochRef.current === currentDownloadEpoch &&
                   stateRef.current?.kind === "downloading"
@@ -1177,6 +1206,7 @@ export function DesktopUpdateRuntime() {
                   }
                 }
                 if (
+                  activeActionSeq !== null &&
                   sheetActionInFlightRef.current &&
                   sheetActionSeqRef.current === activeActionSeq
                 ) {
@@ -1187,6 +1217,7 @@ export function DesktopUpdateRuntime() {
                     sheetActionSeqRef.current += 1;
                     sheetActionInFlightRef.current = false;
                     downloadCanceledDuringActionRef.current = false;
+                    canceledSheetActionSeqRef.current = null;
                     if (runtimeMountedRef.current) {
                       setSheetActionBusy(false);
                     }
@@ -1196,6 +1227,7 @@ export function DesktopUpdateRuntime() {
                 }
               })
               .catch(() => {
+                if (cancelDownloadSeqRef.current !== cancelSeq) return;
                 if (
                   runtimeMountedRef.current &&
                   sheetGenerationRef.current === actionGen &&
@@ -1205,9 +1237,11 @@ export function DesktopUpdateRuntime() {
                 }
               })
               .finally(() => {
-                cancelDownloadInFlightRef.current = false;
-                if (runtimeMountedRef.current) {
-                  setCancelDownloadBusy(false);
+                if (cancelDownloadSeqRef.current === cancelSeq) {
+                  cancelDownloadInFlightRef.current = false;
+                  if (runtimeMountedRef.current) {
+                    setCancelDownloadBusy(false);
+                  }
                 }
               });
           }

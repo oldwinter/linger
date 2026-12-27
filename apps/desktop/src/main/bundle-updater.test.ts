@@ -1,4 +1,5 @@
 import {
+  createHash,
   generateKeyPairSync,
   randomBytes,
   sign,
@@ -28,6 +29,7 @@ import {
 import { ConfigStore } from "./config.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import type { AppManifestV3 } from "./update-manifest.js";
+import { UpdaterModule } from "./updater.js";
 
 const tempDirs: string[] = [];
 
@@ -4825,6 +4827,505 @@ describe("BundleUpdaterModule", () => {
       });
       // Old-channel 0.3.1 was never re-emitted after switching to stable.
       expect(stagedEvents).toEqual(["0.3.1"]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("serializes replacement check B behind aborted check A's staging cleanup so shared staging files never overlap", async () => {
+    const home = await makeTempDir("linger-bundle-serial-home-");
+    const payloadV1 = await makeTempDir("linger-bundle-serial-p1-");
+    const payloadV2 = await makeTempDir("linger-bundle-serial-p2-");
+    const out = await makeTempDir("linger-bundle-serial-out-");
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "index.html"), "v2", "utf8");
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const basePackBytes = await readFile(basePack.filePath);
+    const webPack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webBytes = await readFile(webPack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "daily",
+      autoCheckUpdates: false,
+      installId: "serial-cleanup-test",
+    });
+    const bus = new EventBus();
+    const nodeDepsHash = `sha256:${"b".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"b".repeat(16)}`;
+    const webArtifactId = `web-shared-${webPack.sha256.slice(0, 12)}`;
+    const mkManifest = (channel: "beta" | "stable"): AppManifestV3 => ({
+      schema: 3,
+      channel,
+      releaseId: `r-0.4.1-${channel}`,
+      appVersion: "0.4.1",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.1.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.4.1",
+          inputHash: webPack.sha256,
+          artifact: {
+            artifactId: webArtifactId,
+            format: "tar.zst",
+            url: `https://cdn.example.com/linger/bundles/${webArtifactId}.tar.zst`,
+            sha256: webPack.sha256,
+            size: webPack.size,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.4.0",
+          inputHash: basePack.sha256,
+          nativeDepsHash: nodeDepsHash,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `backend-${basePack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend.tar.zst",
+              sha256: basePack.sha256,
+              size: basePack.size,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.4.0",
+          inputHash: "4".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: nodeDepsShortId,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/nd.tar.zst",
+              sha256: basePack.sha256,
+              size: basePack.size,
+            },
+          },
+        },
+      },
+    });
+    const signedDaily = makeSignedPayload(mkManifest("beta"), privateKey);
+    const signedStable = makeSignedPayload(mkManifest("stable"), privateKey);
+
+    const timeline: string[] = [];
+    let webDownloadCount = 0;
+    let checkADownloadStarted!: () => void;
+    const gotCheckADownload = new Promise<void>((resolve) => {
+      checkADownloadStarted = resolve;
+    });
+    let allowCheckACleanup!: () => void;
+    const checkACleanupGate = new Promise<void>((resolve) => {
+      allowCheckACleanup = resolve;
+    });
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.4.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const href =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (href.includes("/beta/") && href.endsWith(".sig")) {
+          return new Response(signedDaily.sig, { status: 200 });
+        }
+        if (href.includes("/beta/")) {
+          return new Response(new Uint8Array(signedDaily.bytes), {
+            status: 200,
+          });
+        }
+        if (href.includes("/stable/") && href.endsWith(".sig")) {
+          timeline.push("checkB:manifest-fetch");
+          return new Response(signedStable.sig, { status: 200 });
+        }
+        if (href.includes("/stable/")) {
+          return new Response(new Uint8Array(signedStable.bytes), {
+            status: 200,
+          });
+        }
+        if (href.includes(webArtifactId)) {
+          webDownloadCount += 1;
+          const attempt = webDownloadCount;
+          if (attempt === 1) {
+            timeline.push("checkA:download-start");
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(webBytes.subarray(0, 8)));
+                checkADownloadStarted();
+              },
+              async cancel() {
+                await checkACleanupGate;
+                timeline.push("checkA:abort-released");
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(webBytes.length) },
+            });
+          }
+          timeline.push("checkB:download-start");
+          return new Response(new Uint8Array(webBytes), {
+            status: 200,
+            headers: { "content-length": String(webBytes.length) },
+          });
+        }
+        return new Response(new Uint8Array(basePackBytes), { status: 200 });
+      },
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor({
+        schema: 1,
+        appVersion: "0.4.0",
+        channel: "stable",
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "shell-seed",
+        compat: mkManifest("stable").compat,
+        modules: {
+          web: {
+            artifactId: `web-${basePack.sha256.slice(0, 12)}`,
+            originAppVersion: "0.4.0",
+            sha256: basePack.sha256,
+            inputHash: basePack.sha256,
+            path: "bundles/web/seed",
+          },
+          backend: {
+            artifactId: `backend-${basePack.sha256.slice(0, 12)}`,
+            originAppVersion: "0.4.0",
+            sha256: basePack.sha256,
+            inputHash: basePack.sha256,
+            path: "bundles/backend/seed",
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: `infra/node-deps/${nodeDepsShortId}`,
+        },
+      });
+      await store.beginPending({
+        appVersion: "0.4.0",
+        releaseFile: "releases/0.4.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      const checkA = updater.check();
+      await gotCheckADownload;
+
+      // Channel switch + reset + concurrent manual check() while check A is still unwinding before staging cleanup.
+      config.update({ updateChannel: "stable" });
+      updater.onPreferencesChanged({ resetPending: true, recheck: true });
+      const checkB = updater.check();
+
+      // While check A's abort/cleanup is held, check B MUST NOT fetch stable manifest or touch staging files.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(timeline).not.toContain("checkB:manifest-fetch");
+      expect(timeline).not.toContain("checkB:download-start");
+
+      // Release check A's abort so it finishes cleanup; check B runs strictly after check A finishes.
+      allowCheckACleanup();
+      await Promise.all([checkA, checkB]);
+
+      expect(webDownloadCount).toBe(2);
+      const abortIdx = timeline.indexOf("checkA:abort-released");
+      const checkBManifestIdx = timeline.indexOf("checkB:manifest-fetch");
+      const checkBDownloadIdx = timeline.indexOf("checkB:download-start");
+      expect(abortIdx).toBeGreaterThan(-1);
+      expect(checkBManifestIdx).toBeGreaterThan(abortIdx);
+      expect(checkBDownloadIdx).toBeGreaterThan(checkBManifestIdx);
+      expect(updater.state()).toMatchObject({
+        kind: "staged",
+        version: "0.4.1",
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("prevents a stale channel A onShellUpgradeRequired delegation from downloading old manifest after channel switch and new-source check", async () => {
+    const home = await makeTempDir("linger-bundle-shell-delegation-home-");
+    const downloadsDir = await makeTempDir(
+      "linger-bundle-shell-delegation-dl-",
+    );
+    const appDir = await makeTempDir("linger-bundle-shell-delegation-app-");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const oldShellPayload = Buffer.from("stale-channel-a-shell-package");
+    const oldShellSha = createHash("sha256")
+      .update(oldShellPayload)
+      .digest("hex");
+
+    const dailyManifest: AppManifestV3 = {
+      schema: 3,
+      channel: "beta",
+      releaseId: "r-0.9.0-daily",
+      appVersion: "0.9.0-daily",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.9.0",
+        minNativeDepsHash: `sha256:${"c".repeat(64)}`,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      shell: {
+        version: "0.9.0-daily",
+        packages: {
+          "darwin-arm64": {
+            file: "Linger-0.9.0-daily-macos-arm64.app.tar.gz",
+            url: "https://cdn.example.com/linger/shell/Linger-0.9.0-daily-macos-arm64.app.tar.gz",
+            sha256: oldShellSha,
+            size: oldShellPayload.length,
+          },
+        },
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.9.0-daily",
+          inputHash: "1".repeat(64),
+          artifact: {
+            artifactId: "web-daily",
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/bundles/web-daily.tar.zst",
+            sha256: "1".repeat(64),
+            size: 10,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.9.0-daily",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: `sha256:${"c".repeat(64)}`,
+          targets: {
+            "darwin-arm64": {
+              artifactId: "backend-daily",
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend-daily.tar.zst",
+              sha256: "2".repeat(64),
+              size: 10,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.9.0-daily",
+          inputHash: "3".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: `nd-${"c".repeat(16)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/nd.tar.zst",
+              sha256: "3".repeat(64),
+              size: 10,
+            },
+          },
+        },
+      },
+    };
+    const signedDaily = makeSignedPayload(dailyManifest, privateKey);
+
+    const stableShellManifestBytes = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.3.0",
+        packages: {},
+      }),
+    );
+    const stableShellSig = sign(
+      null,
+      stableShellManifestBytes,
+      privateKey,
+    ).toString("base64");
+
+    const shellFetchedUrls: string[] = [];
+    let delegationEntered!: () => void;
+    const gotDelegation = new Promise<void>((resolve) => {
+      delegationEntered = resolve;
+    });
+    let releaseDelegation!: () => void;
+    const delegationGate = new Promise<void>((resolve) => {
+      releaseDelegation = resolve;
+    });
+    let stableCheckEntered!: () => void;
+    const gotStableCheck = new Promise<void>((resolve) => {
+      stableCheckEntered = resolve;
+    });
+    let releaseStableCheck!: () => void;
+    const stableCheckGate = new Promise<void>((resolve) => {
+      releaseStableCheck = resolve;
+    });
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "daily",
+      autoCheckUpdates: false,
+      installId: "shell-delegation-test",
+    });
+    const bus = new EventBus();
+
+    const shellUpdater = new UpdaterModule({
+      version: "0.3.0",
+      platform: "darwin",
+      arch: "arm64",
+      install: {
+        kind: "app-bundle",
+        appBundle: path.join(appDir, "Linger.app"),
+      },
+      downloadDirectory: downloadsDir,
+      logDirectory: downloadsDir,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      publicKey: publicPem,
+      fetch: async (url: URL) => {
+        shellFetchedUrls.push(url.href);
+        if (url.pathname.endsWith("/manifest.json")) {
+          stableCheckEntered();
+          await stableCheckGate;
+          return new Response(new Uint8Array(stableShellManifestBytes));
+        }
+        if (url.pathname.endsWith("/manifest.json.sig")) {
+          return new Response(stableShellSig);
+        }
+        return new Response(new Uint8Array(oldShellPayload), {
+          status: 200,
+          headers: { "content-length": String(oldShellPayload.length) },
+        });
+      },
+    });
+
+    const bundleUpdater = new BundleUpdaterModule({
+      shellVersion: "0.3.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      getSourceGeneration: () => shellUpdater.sourceGeneration(),
+      fetch: async (input) => {
+        const href =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (href.includes("/beta/") && href.endsWith(".sig")) {
+          return new Response(signedDaily.sig, { status: 200 });
+        }
+        if (href.includes("/beta/")) {
+          return new Response(new Uint8Array(signedDaily.bytes), {
+            status: 200,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      onShellUpgradeRequired: async ({
+        manifest,
+        background,
+        signal,
+        sourceGeneration,
+      }) => {
+        delegationEntered();
+        await delegationGate;
+        // Even if the wrapper forgets to check signal?.aborted and forwards straight into applyVerifiedShell,
+        // applyVerifiedShell MUST discard the stale delegation based on sourceGeneration/signal.
+        if (manifest.shell) {
+          await shellUpdater.applyVerifiedShell(manifest.shell, {
+            background,
+            ...(signal ? { signal } : {}),
+            ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
+          });
+        }
+        return { failed: shellUpdater.lastCheckFailed() };
+      },
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        {
+          name: "ComputerDaemon",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        shellUpdater,
+        bundleUpdater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      // 1. Start channel A (daily) bundle check which reaches onShellUpgradeRequired(oldManifest).
+      const checkA = bundleUpdater.check();
+      await gotDelegation;
+
+      // 2. Switch channel to B (stable), reset both updaters, and start a new-source shell check.
+      config.update({ updateChannel: "stable" });
+      shellUpdater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      bundleUpdater.onPreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      const stableCheck = shellUpdater.check();
+      await gotStableCheck;
+
+      // 3. Release the stale channel A delegation while channel B's check is in flight, then settle channel B's check.
+      releaseDelegation();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      releaseStableCheck();
+      await Promise.all([checkA, stableCheck]);
+
+      // Stale channel A shell archive MUST NEVER be downloaded, and both updaters stay idle.
+      expect(
+        shellFetchedUrls.some((href) => href.includes("0.9.0-daily")),
+      ).toBe(false);
+      expect(shellUpdater.state()).toEqual({ kind: "idle" });
+      expect(bundleUpdater.state()).toEqual({ kind: "idle" });
     } finally {
       await host.stop("quit");
     }

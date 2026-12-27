@@ -1536,6 +1536,7 @@ export class UpdaterModule implements Module {
   #downloadProgress: ShellDownloadProgress | undefined;
   #lastProgressPercent = -1;
   #generation = 0;
+  #sourceGeneration = 0;
   #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
@@ -1576,6 +1577,7 @@ export class UpdaterModule implements Module {
     this.#partPathOwners.clear();
     this.#retiringCheck = undefined;
     this.#checkRunId += 1;
+    this.#sourceGeneration += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
@@ -1702,6 +1704,7 @@ export class UpdaterModule implements Module {
   // `applyWaitingOnQuit()` by triggering an automatic restart-install.
   prepareQuit(): void {
     this.#generation += 1;
+    this.#sourceGeneration += 1;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
@@ -2249,6 +2252,9 @@ export class UpdaterModule implements Module {
         this.#effectiveCheckIntervalMs(),
       );
     }
+    if (options.resetPending) {
+      this.#sourceGeneration += 1;
+    }
     if (options.resetPending && this.#state.kind !== "installing") {
       const current = this.#state;
       const hasInFlightCheck = Boolean(
@@ -2325,6 +2331,10 @@ export class UpdaterModule implements Module {
     return this.#state;
   }
 
+  sourceGeneration(): number {
+    return this.#sourceGeneration;
+  }
+
   lastCheckFailed(): boolean {
     return this.#consecutiveCheckFailures > 0;
   }
@@ -2397,15 +2407,25 @@ export class UpdaterModule implements Module {
     options: {
       readonly releaseNotesUrl?: string;
       readonly background?: boolean;
+      readonly sourceGeneration?: number;
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<void> {
     if (!this.#options.install) return;
     const generation = this.#generation;
+    const expectedSourceGeneration =
+      options.sourceGeneration ?? this.#sourceGeneration;
+    const isStaleDelegation = (): boolean =>
+      this.#stopped ||
+      this.#generation !== generation ||
+      this.#sourceGeneration !== expectedSourceGeneration ||
+      Boolean(options.signal?.aborted);
+    if (isStaleDelegation()) return;
     const promotionSeqAtEntry = this.#manualPromotionSeq;
     while (this.#checking) {
       const pending = this.#checking;
       await pending;
-      if (this.#generation !== generation) return;
+      if (isStaleDelegation()) return;
       const current = this.#state;
       if (
         (current.kind === "ready" ||
@@ -2418,11 +2438,14 @@ export class UpdaterModule implements Module {
       }
       if (this.#checking === pending) break;
     }
+    if (isStaleDelegation()) return;
     const isBackground =
       (options.background ?? false) &&
       this.#manualPromotionSeq === promotionSeqAtEntry;
-    return this.#enqueueCheck(isBackground, () =>
-      this.#runSingleCheck(isBackground, async (scope) => {
+    return this.#enqueueCheck(isBackground, () => {
+      if (isStaleDelegation()) return Promise.resolve();
+      return this.#runSingleCheck(isBackground, async (scope) => {
+        if (isStaleDelegation()) return;
         const { feed, install, mirror } = scope;
         const pkg = shellPackageFor(
           shell,
@@ -2477,8 +2500,8 @@ export class UpdaterModule implements Module {
           manifestCompat: {},
           forceDownload: false,
         });
-      }),
-    );
+      });
+    });
   }
 
   #runCheck(background: boolean, forceDownload = false): Promise<void> {
@@ -4477,8 +4500,11 @@ export class UpdaterModule implements Module {
       armIdleTimer();
       let received = startOffset;
       const reader = response.body.getReader();
+      let cancelPromise: Promise<void> | undefined;
       const onAttemptAbort = () => {
-        void reader.cancel(attemptAbort.signal.reason).catch(() => undefined);
+        cancelPromise = reader
+          .cancel(attemptAbort.signal.reason)
+          .catch(() => undefined);
       };
       attemptAbort.signal.addEventListener("abort", onAttemptAbort, {
         once: true,
@@ -4490,7 +4516,9 @@ export class UpdaterModule implements Module {
           attemptAbort.signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) {
-            streamCompleted = true;
+            if (!attemptAbort.signal.aborted) {
+              streamCompleted = true;
+            }
             break;
           }
           deadline.check();
@@ -4522,7 +4550,7 @@ export class UpdaterModule implements Module {
       } finally {
         attemptAbort.signal.removeEventListener("abort", onAttemptAbort);
         if (!streamCompleted) {
-          await reader.cancel().catch(() => undefined);
+          await (cancelPromise ?? reader.cancel().catch(() => undefined));
         }
         reader.releaseLock();
       }

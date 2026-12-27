@@ -396,16 +396,24 @@ export class ReleaseOrchestratorModule implements Module {
     this.#completedUpdate = undefined;
   }
 
+  #isIrrevocableTransition(): boolean {
+    return Boolean(
+      this.#recoveryPromise ||
+      this.#activeRollback ||
+      this.#state.kind === "applying",
+    );
+  }
+
   /**
    * Discards staged, ready, waiting, or queued updates from a previous update
-   * channel/source without disrupting an already-running apply or rollback.
+   * channel/source without disrupting an already-committed apply or rollback.
    */
   resetPendingUpdates(): void {
     if (this.#shuttingDown) return;
     this.#sourceEpoch += 1;
     this.#stagingSeq += 1;
     this.#deferredStagedVersion = undefined;
-    if (this.isTransitioning()) return;
+    if (this.#isIrrevocableTransition()) return;
     this.#clearCooldownTimer();
     this.#clearIdleDebounceTimer();
     this.#releaseDrainFence();
@@ -1022,7 +1030,7 @@ export class ReleaseOrchestratorModule implements Module {
     const version = this.#stagedVersion;
     if (!version) return false;
     onVersionResolved?.(version);
-    return this.#applyVersion(version, force, userInitiated);
+    return this.#applyVersion(version, force, userInitiated, sourceEpoch);
   }
 
   #cooldownMs(): number {
@@ -1091,14 +1099,18 @@ export class ReleaseOrchestratorModule implements Module {
     version: string,
     force: boolean,
     userInitiated: boolean,
+    sourceEpoch: number,
   ): Promise<boolean> {
     const ctx = this.#ctx!;
     const store = ctx.get<BundleStoreModule>("BundleStore");
     const watchdog = ctx.get<HealthWatchdogModule>("HealthWatchdog");
     this.#clearIdleDebounceTimer();
     const next = await store.readRelease(version);
-    if (!next) return false;
+    if (!next || this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+      return false;
+    }
     const current = await store.currentRelease();
+    if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     const diff = diffReleaseModules(current, next);
 
     if (diff.scope === "localmodels") {
@@ -1121,6 +1133,9 @@ export class ReleaseOrchestratorModule implements Module {
             remaining_ms: remainingCooldownMs,
           });
         } else if (force || !userInitiated) {
+          if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+            return false;
+          }
           ctx.log.info("release_orchestrator.apply_deferred_cooldown", {
             version,
             ...(last ? { last_version: last.version } : {}),
@@ -1139,7 +1154,9 @@ export class ReleaseOrchestratorModule implements Module {
         : true;
       const activeOps = this.#hooks.activeOperations();
       const busy = activeOps > 0 || !voiceIdle;
-      if (this.#shuttingDown) return false;
+      if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+        return false;
+      }
       if (busy) {
         if (!force) {
           if (userInitiated) {
@@ -1168,13 +1185,15 @@ export class ReleaseOrchestratorModule implements Module {
               error: String(error),
             });
           });
-          if (this.#shuttingDown) return false;
+          if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+            return false;
+          }
         }
       }
     }
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
-    if (this.#shuttingDown) return false;
+    if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     if (this.#hooks.isRollbackInProgress?.()) {
       ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
         version,
@@ -1524,8 +1543,17 @@ export class ReleaseOrchestratorModule implements Module {
               });
           }
         }
-        this.#autoApplyDismissedVersions.add(version);
-        this.#setState({ kind: "ready", version, diff });
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#autoApplyDismissedVersions.add(version);
+          this.#setState({ kind: "ready", version, diff });
+        } else {
+          if (this.#stagedVersion === version) {
+            this.#stagedVersion = undefined;
+          }
+          if (this.#state.kind !== "idle") {
+            this.#setState({ kind: "idle" });
+          }
+        }
         await this.#hooks.onAbort?.(version, reason);
         return false;
       }

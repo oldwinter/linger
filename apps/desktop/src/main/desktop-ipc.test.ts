@@ -2709,18 +2709,158 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
 
     expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledOnce();
     expect(f.updater.onUpdatePreferencesChanged).toHaveBeenCalledWith({
-      recheck: true,
+      recheck: false,
       resetPending: true,
     });
     expect(f.bundleUpdater.onPreferencesChanged).toHaveBeenCalledWith({
-      recheck: true,
+      recheck: false,
       resetPending: true,
     });
+    // AboutSettingsPage drives the single post-switch check() on channel changes,
+    // so main process does not fire a competing duplicate check.
+    expect(f.updater.check).not.toHaveBeenCalled();
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
     expect(await f.invoke(IPC.updateState)).toEqual({ kind: "idle" });
 
     // Installing after channel switch must NOT invoke orchestrator.applyStaged().
     await f.invoke(IPC.updateInstall);
     expect(f.orchestrator.applyStaged).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("synchronously invalidates pending updates before async resolveLocalMode settles during updateSetChannel and updateSetPreferences", async () => {
+    let pauseOwnsWindow = false;
+    const ownsGate: { resolve?: (value: boolean) => void } = {};
+    const releaseOwns = (value: boolean) => {
+      const fn = ownsGate.resolve;
+      ownsGate.resolve = undefined;
+      fn?.(value);
+    };
+    const ownsWindow = vi.fn(async () => {
+      if (!pauseOwnsWindow) return true;
+      return await new Promise<boolean>((resolve) => {
+        ownsGate.resolve = resolve;
+      });
+    });
+
+    const f = await fixture(
+      { ownsWindow },
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+    const diff = {
+      changedModules: ["backend"] as const,
+      nodeDepsChanged: false,
+      requiresDrain: true,
+      scope: "backend" as const,
+      action: "restart-services" as const,
+    };
+    const armOldChannelPending = (version: string) => {
+      f.setUpdate({ kind: "ready", version });
+      f.setBundleUpdate({
+        kind: "staged",
+        version,
+        changedModules: ["backend"],
+      });
+      f.setOrchestrator({ kind: "ready", version, diff });
+    };
+    f.orchestrator.resetPendingUpdates.mockImplementation(() => {
+      f.setOrchestrator({ kind: "idle" });
+    });
+    f.updater.onUpdatePreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setUpdate({ kind: "idle" });
+        }
+      },
+    );
+    f.bundleUpdater.onPreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setBundleUpdate({ kind: "idle" });
+        }
+      },
+    );
+
+    // 1. Pause resolveLocalMode() during updateSetChannel: pending updates MUST already be invalidated BEFORE resolveLocalMode resolves.
+    armOldChannelPending("0.4.1-stable");
+    pauseOwnsWindow = true;
+    const setChannelPromise = Promise.resolve(
+      f.invoke(IPC.updateSetChannel, SERVER, "daily"),
+    );
+
+    // Synchronously (before ownsGate.resolve fires), every pending update is already cleared.
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(1);
+    expect(f.updater.onUpdatePreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    expect(f.bundleUpdater.onPreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+
+    // Resolving ownsWindow lets updateSetChannel finish and trigger strictly 1 serialized check (bundleUpdater only, not shell + bundle).
+    pauseOwnsWindow = false;
+    releaseOwns(true);
+    await setChannelPromise;
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(1),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    // 2. Pause resolveLocalMode() during updateSetPreferences (mirror change): pending updates MUST already be invalidated BEFORE resolveLocalMode resolves.
+    armOldChannelPending("0.4.2-daily");
+    pauseOwnsWindow = true;
+    const setMirrorPromise = Promise.resolve(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "https://mirror.example.com",
+      }),
+    );
+
+    // Wait for assertCanUpdateCustomSources (which awaits ownsWindow once before mutating config).
+    await vi.waitFor(() => expect(ownsGate.resolve).toBeDefined());
+    releaseOwns(true);
+
+    // Wait until post-commit resolveLocalMode() pauses on the next ownsWindow call.
+    await vi.waitFor(() => expect(ownsGate.resolve).toBeDefined());
+
+    // BEFORE resolveLocalMode resolves, old-channel updates MUST already be synchronously invalidated.
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(2);
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+
+    pauseOwnsWindow = false;
+    releaseOwns(true);
+    await setMirrorPromise;
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(2),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    // 3. Channel change via updateSetPreferences also invalidates synchronously before aboutInfo() resolves, without firing a duplicate background check.
+    armOldChannelPending("0.4.3-daily");
+    pauseOwnsWindow = true;
+    const setPrefsChannelPromise = Promise.resolve(
+      f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" }),
+    );
+    await vi.waitFor(() => expect(ownsGate.resolve).toBeDefined());
+
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(3);
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+
+    pauseOwnsWindow = false;
+    releaseOwns(true);
+    await setPrefsChannelPromise;
+    expect(f.bundleUpdater.check).toHaveBeenCalledTimes(2);
+    expect(f.updater.check).not.toHaveBeenCalled();
 
     await f.host.stop("quit");
   });

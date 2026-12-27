@@ -179,8 +179,11 @@ function isActiveUpdateOperationState(
   );
 }
 
-function isValidDesktopAboutInfoPayload(
+const VALID_UPDATE_CHECK_INTERVALS = new Set<number>([60, 360, 720, 1440]);
+
+function isValidPreferencesResponse(
   value: unknown,
+  patch: DesktopUpdatePreferencesPatch,
 ): value is DesktopAboutInfo {
   if (!isRecord(value)) return false;
   const validChannel =
@@ -189,7 +192,79 @@ function isValidDesktopAboutInfoPayload(
     value.channel === "latest";
   const validVersion =
     typeof value.appVersion === "string" && value.appVersion.trim().length > 0;
-  return validChannel && validVersion;
+  if (!validChannel || !validVersion) return false;
+  if (
+    patch.autoCheckUpdates !== undefined &&
+    typeof value.autoCheckUpdates !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    patch.autoDownloadUpdates !== undefined &&
+    typeof value.autoDownloadUpdates !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    patch.autoInstallUpdatesWhenIdle !== undefined &&
+    typeof value.autoInstallUpdatesWhenIdle !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    patch.updateCheckIntervalMinutes !== undefined &&
+    (typeof value.updateCheckIntervalMinutes !== "number" ||
+      !VALID_UPDATE_CHECK_INTERVALS.has(value.updateCheckIntervalMinutes))
+  ) {
+    return false;
+  }
+  if (patch.updateMirrorUrl !== undefined) {
+    if (patch.updateMirrorUrl === null || patch.updateMirrorUrl === "") {
+      if (
+        typeof value.updateFeedUrl !== "string" ||
+        value.updateFeedUrl.trim().length === 0
+      ) {
+        return false;
+      }
+      if (
+        value.updateMirrorUrl !== undefined &&
+        value.updateMirrorUrl !== null &&
+        (typeof value.updateMirrorUrl !== "string" ||
+          value.updateMirrorUrl.trim().length > 0)
+      ) {
+        return false;
+      }
+    } else if (
+      typeof value.updateMirrorUrl !== "string" ||
+      value.updateMirrorUrl.trim().length === 0
+    ) {
+      return false;
+    }
+  }
+  if (patch.updateFeedUrl !== undefined) {
+    if (
+      typeof value.updateFeedUrl !== "string" ||
+      value.updateFeedUrl.trim().length === 0
+    ) {
+      return false;
+    }
+    if (patch.updateFeedUrl === null || patch.updateFeedUrl === "") {
+      if (
+        value.customUpdateFeedUrl !== undefined &&
+        value.customUpdateFeedUrl !== null &&
+        (typeof value.customUpdateFeedUrl !== "string" ||
+          value.customUpdateFeedUrl.trim().length > 0)
+      ) {
+        return false;
+      }
+    } else if (
+      typeof value.customUpdateFeedUrl !== "string" ||
+      value.customUpdateFeedUrl.trim().length === 0
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function failureStateSignature(state: DesktopUpdateState | undefined): string {
@@ -587,6 +662,7 @@ export function AboutSettingsPage() {
     readonly checkedAt: string;
   } | null>(null);
   const checkIpcInFlightRef = useRef(false);
+  const checkLockSeqRef = useRef(0);
   const manualCheckPendingResultRef = useRef(false);
   const mountedRef = useRef(true);
   const prefsRequestSeqRef = useRef(0);
@@ -595,7 +671,11 @@ export function AboutSettingsPage() {
   const aboutInfoSeqRef = useRef(0);
   const actionInFlightRef = useRef(false);
   const cancelDownloadInFlightRef = useRef(false);
+  const cancelDownloadSeqRef = useRef(0);
   const downloadCanceledDuringActionRef = useRef(false);
+  const downloadCanceledDuringCheckRef = useRef(false);
+  const canceledActionSeqRef = useRef<number | null>(null);
+  const canceledCheckSeqRef = useRef<number | null>(null);
   const downloadEpochRef = useRef(0);
   const canceledDownloadEpochRef = useRef<number | null>(null);
   const actionSeqRef = useRef(0);
@@ -701,20 +781,53 @@ export function AboutSettingsPage() {
               downloadEpochRef.current += 1;
               canceledDownloadEpochRef.current = null;
               setCancelDownloadRequested(false);
+              if (cancelDownloadInFlightRef.current) {
+                cancelDownloadSeqRef.current += 1;
+                cancelDownloadInFlightRef.current = false;
+                setCancelDownloadBusy(false);
+              }
             } else if (next.kind !== "downloading") {
               canceledDownloadEpochRef.current = null;
               setCancelDownloadRequested(false);
+              if (cancelDownloadInFlightRef.current) {
+                cancelDownloadSeqRef.current += 1;
+                cancelDownloadInFlightRef.current = false;
+                setCancelDownloadBusy(false);
+              }
             }
-            if (
-              (next.kind === "idle" || next.kind === "failed") &&
-              actionInFlightRef.current &&
-              (downloadCanceledDuringActionRef.current ||
-                cancelDownloadInFlightRef.current)
-            ) {
-              actionSeqRef.current += 1;
-              actionInFlightRef.current = false;
-              downloadCanceledDuringActionRef.current = false;
-              setActionBusy(false);
+            if (next.kind === "idle" || next.kind === "failed") {
+              let releasedAny = false;
+              if (
+                actionInFlightRef.current &&
+                (downloadCanceledDuringActionRef.current ||
+                  canceledActionSeqRef.current === actionSeqRef.current)
+              ) {
+                actionSeqRef.current += 1;
+                actionInFlightRef.current = false;
+                downloadCanceledDuringActionRef.current = false;
+                canceledActionSeqRef.current = null;
+                releasedAny = true;
+              }
+              if (
+                checkIpcInFlightRef.current &&
+                (downloadCanceledDuringCheckRef.current ||
+                  canceledCheckSeqRef.current === checkLockSeqRef.current)
+              ) {
+                checkLockSeqRef.current += 1;
+                checkIpcInFlightRef.current = false;
+                downloadCanceledDuringCheckRef.current = false;
+                canceledCheckSeqRef.current = null;
+                manualCheckPendingResultRef.current = false;
+                setManualChecking(false);
+                releasedAny = true;
+              }
+              if (
+                releasedAny &&
+                !actionInFlightRef.current &&
+                !checkIpcInFlightRef.current
+              ) {
+                setActionBusy(false);
+              }
             }
             latestUpdateStateRef.current = next;
             setUpdateState(next);
@@ -808,7 +921,7 @@ export function AboutSettingsPage() {
     try {
       const updated = await host.update.setPreferences(patch);
       if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
-      if (!isValidDesktopAboutInfoPayload(updated)) {
+      if (!isValidPreferencesResponse(updated, patch)) {
         setPrefMessage({ tone: "error", text: t(m.savePreferencesFailed) });
         return;
       }
@@ -837,22 +950,40 @@ export function AboutSettingsPage() {
         releasedPrefsLock = true;
         setSavingPrefs(false);
         const failureSeqBefore = failureReportSeqRef.current;
+        const checkSeq = ++checkLockSeqRef.current;
+        downloadCanceledDuringCheckRef.current = false;
+        canceledCheckSeqRef.current = null;
         checkIpcInFlightRef.current = true;
         setActionBusy(true);
         void host.update
           .check()
           .catch(() => {
+            if (checkLockSeqRef.current !== checkSeq) return;
             const reportedViaState =
               failureReportSeqRef.current > failureSeqBefore &&
               latestUpdateStateRef.current?.kind === "failed";
-            if (mountedRef.current && !reportedViaState) {
+            if (
+              mountedRef.current &&
+              !reportedViaState &&
+              !downloadCanceledDuringCheckRef.current
+            ) {
               setActionError(t(desktopUpdateMessages.actionFailed));
             }
           })
           .finally(() => {
-            checkIpcInFlightRef.current = false;
-            if (mountedRef.current) {
-              setActionBusy(false);
+            if (checkLockSeqRef.current === checkSeq) {
+              checkIpcInFlightRef.current = false;
+              downloadCanceledDuringCheckRef.current = false;
+              if (canceledCheckSeqRef.current === checkSeq) {
+                canceledCheckSeqRef.current = null;
+              }
+              if (
+                mountedRef.current &&
+                !actionInFlightRef.current &&
+                !checkIpcInFlightRef.current
+              ) {
+                setActionBusy(false);
+              }
             }
           });
       }
@@ -881,6 +1012,7 @@ export function AboutSettingsPage() {
     const failureSeqBefore = failureReportSeqRef.current;
     const actionSeq = ++actionSeqRef.current;
     downloadCanceledDuringActionRef.current = false;
+    canceledActionSeqRef.current = null;
     actionInFlightRef.current = true;
     setActionError(null);
     setActionBusy(true);
@@ -921,7 +1053,14 @@ export function AboutSettingsPage() {
       if (actionSeqRef.current === actionSeq) {
         actionInFlightRef.current = false;
         downloadCanceledDuringActionRef.current = false;
-        if (mountedRef.current) {
+        if (canceledActionSeqRef.current === actionSeq) {
+          canceledActionSeqRef.current = null;
+        }
+        if (
+          mountedRef.current &&
+          !actionInFlightRef.current &&
+          !checkIpcInFlightRef.current
+        ) {
           setActionBusy(false);
         }
       }
@@ -944,12 +1083,21 @@ export function AboutSettingsPage() {
       return;
     }
     const failureSeqBefore = failureReportSeqRef.current;
-    const activeActionSeq = actionSeqRef.current;
+    const cancelSeq = ++cancelDownloadSeqRef.current;
+    const activeActionSeq = actionInFlightRef.current
+      ? actionSeqRef.current
+      : null;
+    const activeCheckSeq = checkIpcInFlightRef.current
+      ? checkLockSeqRef.current
+      : null;
+    canceledActionSeqRef.current = activeActionSeq;
+    canceledCheckSeqRef.current = activeCheckSeq;
     cancelDownloadInFlightRef.current = true;
     setCancelDownloadBusy(true);
     setActionError(null);
     try {
       await cancelFn();
+      if (cancelDownloadSeqRef.current !== cancelSeq) return;
       if (
         downloadEpochRef.current === currentDownloadEpoch &&
         latestUpdateStateRef.current?.kind === "downloading"
@@ -959,23 +1107,48 @@ export function AboutSettingsPage() {
           setCancelDownloadRequested(true);
         }
       }
+      const settledAfterCancel =
+        latestUpdateStateRef.current?.kind === "idle" ||
+        latestUpdateStateRef.current?.kind === "failed";
       if (
+        activeActionSeq !== null &&
         actionInFlightRef.current &&
         actionSeqRef.current === activeActionSeq
       ) {
-        if (
-          latestUpdateStateRef.current?.kind === "idle" ||
-          latestUpdateStateRef.current?.kind === "failed"
-        ) {
+        if (settledAfterCancel) {
           actionSeqRef.current += 1;
           actionInFlightRef.current = false;
           downloadCanceledDuringActionRef.current = false;
-          if (mountedRef.current) {
-            setActionBusy(false);
-          }
+          canceledActionSeqRef.current = null;
         } else {
           downloadCanceledDuringActionRef.current = true;
         }
+      }
+      if (
+        activeCheckSeq !== null &&
+        checkIpcInFlightRef.current &&
+        checkLockSeqRef.current === activeCheckSeq
+      ) {
+        if (settledAfterCancel) {
+          checkLockSeqRef.current += 1;
+          checkIpcInFlightRef.current = false;
+          downloadCanceledDuringCheckRef.current = false;
+          canceledCheckSeqRef.current = null;
+          manualCheckPendingResultRef.current = false;
+          if (mountedRef.current) {
+            setManualChecking(false);
+          }
+        } else {
+          downloadCanceledDuringCheckRef.current = true;
+        }
+      }
+      if (
+        settledAfterCancel &&
+        mountedRef.current &&
+        !actionInFlightRef.current &&
+        !checkIpcInFlightRef.current
+      ) {
+        setActionBusy(false);
       }
       if (
         typeof host.about?.getInfo === "function" &&
@@ -986,6 +1159,7 @@ export function AboutSettingsPage() {
         const refreshed = await host.about.getInfo().catch(() => undefined);
         if (
           mountedRef.current &&
+          cancelDownloadSeqRef.current === cancelSeq &&
           seq === aboutInfoSeqRef.current &&
           prefEpoch === prefEpochRef.current &&
           prefsInFlightPatchRef.current === null &&
@@ -995,6 +1169,7 @@ export function AboutSettingsPage() {
         }
       }
     } catch {
+      if (cancelDownloadSeqRef.current !== cancelSeq) return;
       const reportedViaState =
         failureReportSeqRef.current > failureSeqBefore &&
         latestUpdateStateRef.current?.kind === "failed";
@@ -1002,9 +1177,11 @@ export function AboutSettingsPage() {
         setActionError(t(desktopUpdateMessages.actionFailed));
       }
     } finally {
-      cancelDownloadInFlightRef.current = false;
-      if (mountedRef.current) {
-        setCancelDownloadBusy(false);
+      if (cancelDownloadSeqRef.current === cancelSeq) {
+        cancelDownloadInFlightRef.current = false;
+        if (mountedRef.current) {
+          setCancelDownloadBusy(false);
+        }
       }
     }
   };
@@ -1023,6 +1200,9 @@ export function AboutSettingsPage() {
       return;
     }
     const failureSeqBefore = failureReportSeqRef.current;
+    const checkSeq = ++checkLockSeqRef.current;
+    downloadCanceledDuringCheckRef.current = false;
+    canceledCheckSeqRef.current = null;
     checkIpcInFlightRef.current = true;
     manualCheckPendingResultRef.current = true;
     setManualChecking(true);
@@ -1031,6 +1211,7 @@ export function AboutSettingsPage() {
     setActionBusy(true);
     try {
       await checkFn();
+      if (checkLockSeqRef.current !== checkSeq) return;
       let refreshed: DesktopAboutInfo | undefined;
       if (
         typeof host.about?.getInfo === "function" &&
@@ -1041,6 +1222,7 @@ export function AboutSettingsPage() {
         const nextInfo = await host.about.getInfo().catch(() => undefined);
         if (
           mountedRef.current &&
+          checkLockSeqRef.current === checkSeq &&
           seq === aboutInfoSeqRef.current &&
           prefEpoch === prefEpochRef.current &&
           prefsInFlightPatchRef.current === null &&
@@ -1050,7 +1232,11 @@ export function AboutSettingsPage() {
           setAboutInfo(refreshed);
         }
       }
-      if (manualCheckPendingResultRef.current && mountedRef.current) {
+      if (
+        checkLockSeqRef.current === checkSeq &&
+        manualCheckPendingResultRef.current &&
+        mountedRef.current
+      ) {
         const latest = latestUpdateStateRef.current;
         const checkedAt =
           readUpdateDiagnostics(refreshed)?.lastCheckedAt ??
@@ -1074,18 +1260,31 @@ export function AboutSettingsPage() {
         }
       }
     } catch {
+      if (checkLockSeqRef.current !== checkSeq) return;
       manualCheckPendingResultRef.current = false;
       const reportedViaState =
         failureReportSeqRef.current > failureSeqBefore &&
         latestUpdateStateRef.current?.kind === "failed";
-      if (mountedRef.current && !reportedViaState) {
+      if (
+        mountedRef.current &&
+        !reportedViaState &&
+        !downloadCanceledDuringCheckRef.current
+      ) {
         setActionError(t(desktopUpdateMessages.actionFailed));
       }
     } finally {
-      checkIpcInFlightRef.current = false;
-      if (mountedRef.current) {
-        setManualChecking(false);
-        setActionBusy(false);
+      if (checkLockSeqRef.current === checkSeq) {
+        checkIpcInFlightRef.current = false;
+        downloadCanceledDuringCheckRef.current = false;
+        if (canceledCheckSeqRef.current === checkSeq) {
+          canceledCheckSeqRef.current = null;
+        }
+        if (mountedRef.current) {
+          setManualChecking(false);
+          if (!actionInFlightRef.current && !checkIpcInFlightRef.current) {
+            setActionBusy(false);
+          }
+        }
       }
     }
   };

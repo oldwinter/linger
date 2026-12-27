@@ -3753,4 +3753,123 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("aborts in-flight pre-apply validation on resetPendingUpdates so a previously ready old-channel release never enters applying or retries", async () => {
+    const home = await makeTempDir("linger-orch-preapply-reset-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    const restartServices = vi.fn(async () => {});
+    const enterUpdateDrain = vi.fn();
+
+    let voiceCheckEntered!: () => void;
+    let resolveVoiceIdle!: (idle: boolean) => void;
+    const armVoiceGate = () => {
+      const entered = new Promise<void>((resolve) => {
+        voiceCheckEntered = resolve;
+      });
+      const gate = new Promise<boolean>((resolve) => {
+        resolveVoiceIdle = resolve;
+      });
+      return { entered, gate };
+    };
+
+    let currentVoiceGate = armVoiceGate();
+    const isVoiceIdle = vi.fn(async () => {
+      voiceCheckEntered();
+      return await currentVoiceGate.gate;
+    });
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      isVoiceIdle,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      idleDebounceMs: 10,
+      enterUpdateDrain,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "0.5.0",
+        releaseFile: "releases/0.5.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Case 1: Pre-apply isVoiceIdle resolves TRUE (idle) after resetPendingUpdates -> MUST NOT enter applying!
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.1-daily", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.5.1-daily");
+      expect(orch.state()).toMatchObject({
+        kind: "ready",
+        version: "0.5.1-daily",
+      });
+
+      const applyPromise1 = orch.applyStaged({ userInitiated: true });
+      await currentVoiceGate.entered;
+
+      // Channel switch fires mid-flight during pre-apply validation.
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      resolveVoiceIdle(true);
+      expect(await applyPromise1).toBe(false);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("0.5.0");
+
+      // Case 2: Pre-apply isVoiceIdle resolves FALSE (busy) after resetPendingUpdates -> MUST NOT enter waiting or schedule retry!
+      currentVoiceGate = armVoiceGate();
+      await orch.onBundleStaged("0.5.1-daily");
+      expect(orch.state()).toMatchObject({
+        kind: "ready",
+        version: "0.5.1-daily",
+      });
+
+      const applyPromise2 = orch.applyStaged({ userInitiated: true });
+      await currentVoiceGate.entered;
+
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      resolveVoiceIdle(false);
+      expect(await applyPromise2).toBe(false);
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(enterUpdateDrain).not.toHaveBeenCalled();
+
+      // Waiting past debounce timer confirms no stale retry ever fires.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(restartServices).not.toHaveBeenCalled();
+      expect(orch.state()).toEqual({ kind: "idle" });
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

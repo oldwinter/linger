@@ -1307,6 +1307,7 @@ export class DesktopIpcModule implements Module {
       }
     });
     handle(IPC.updateInfo, () => versionInfo());
+    let sourceChangeSeq = 0;
     handle(IPC.updateSetChannel, async (channel) => {
       const parsed = channelInput.parse(channel);
       const previous = ctx.config.get().updateChannel ?? "stable";
@@ -1314,15 +1315,22 @@ export class DesktopIpcModule implements Module {
       if (parsed !== previous) {
         ctx.bus.emit("update.channel_changed", parsed);
       }
-      const localMode = Boolean(await resolveLocalMode());
+      const seq = ++sourceChangeSeq;
       resetPendingDesktopUpdates({
         updater,
         bundleUpdater,
         orchestrator,
-        recheckShell: true,
-        recheckBundle: localMode,
+        recheckShell: false,
+        recheckBundle: false,
       });
       this.#optionalPacks?.invalidateManifest();
+      const localMode = Boolean(await resolveLocalMode());
+      if (seq === sourceChangeSeq) {
+        void checkDesktopUpdates({
+          updater,
+          ...(localMode ? { bundleUpdater } : {}),
+        }).catch(() => undefined);
+      }
       return versionInfo();
     });
     handle(IPC.updateSetPreferences, async (patch) => {
@@ -1351,14 +1359,15 @@ export class DesktopIpcModule implements Module {
         before.updateChannel !== updated.updateChannel ||
         before.updateFeedUrl !== updated.updateFeedUrl ||
         before.updateMirrorUrl !== updated.updateMirrorUrl;
-      const localMode = Boolean(await resolveLocalMode());
+      let changeSeq: number | undefined;
       if (sourceChanged) {
+        changeSeq = ++sourceChangeSeq;
         resetPendingDesktopUpdates({
           updater,
           bundleUpdater,
           orchestrator,
-          recheckShell: true,
-          recheckBundle: localMode,
+          recheckShell: false,
+          recheckBundle: false,
         });
         this.#optionalPacks?.invalidateManifest();
       } else {
@@ -1376,6 +1385,15 @@ export class DesktopIpcModule implements Module {
           parsed.autoInstallUpdatesWhenIdle,
         );
         sendToWindow(IPC.settingsEvent, settings());
+      }
+      if (sourceChanged && parsed.channel === undefined) {
+        const localMode = Boolean(await resolveLocalMode());
+        if (changeSeq === sourceChangeSeq) {
+          void checkDesktopUpdates({
+            updater,
+            ...(localMode ? { bundleUpdater } : {}),
+          }).catch(() => undefined);
+        }
       }
       return aboutInfo();
     });
