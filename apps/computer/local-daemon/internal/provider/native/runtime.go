@@ -126,9 +126,7 @@ type Profile struct {
 	// PiConfigDigest identifies the user's Pi settings.json and models.json as
 	// the Daemon read them while preparing this Operation.
 	PiConfigDigest string
-	// LocalEngine names the structured local serving engine ("polystrata" or
-	// "llama.cpp") resolved from the local model catalog; empty leaves engine
-	// classification to strata_pin and provider/endpoint metadata.
+	// LocalEngine carries a verified serving label for telemetry only.
 	LocalEngine string
 	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
 	// per-request prefill progress polling and single-request abort.

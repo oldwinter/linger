@@ -8,7 +8,12 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { Suspense } from "react";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  redirect,
+  RouterProvider,
+} from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ActionMenu } from "@/components/ui/action-menu";
@@ -85,7 +90,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
 
-  it("keeps Everyday mode on non-chat routes, shows EngineeringRouteBanner only on Apps, and hot-switches cleanly from Settings > General", async () => {
+  it("keeps Everyday mode on non-chat routes including /apps, shows EngineeringRouteBanner on developer webhooks, and hot-switches cleanly from Settings > General", async () => {
     const runtime = createTestTeamHubRuntime();
     const accountId = runtime.seed.identity.account.id;
     window.localStorage.setItem(
@@ -109,7 +114,15 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
               element: <div data-testid="studio-page-body">Live studio</div>,
               path: "studio",
             },
-            { element: <div>Connectors</div>, path: "apps" },
+            {
+              element: <div data-testid="apps-page-body">Connectors</div>,
+              path: "apps",
+            },
+            {
+              loader: ({ params }) =>
+                redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
+              path: "apps/webhooks",
+            },
             {
               children: [
                 {
@@ -157,7 +170,7 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 1b. Everyday routes like Wiki render with no legacy SimpleNonChatBar.
+    // 1b. Everyday routes like Wiki and Connectors (/apps) render with no EngineeringRouteBanner.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/library/wiki");
     });
@@ -165,16 +178,26 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     expect(shell).toHaveAttribute("data-interface", "simple");
 
-    // 2. Studio stays in Everyday. Connectors shows the gentle
-    // single-line banner and hot-switches in place when clicked.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/apps");
+    });
+    expect(await screen.findByTestId("apps-page-body")).toBeVisible();
+    expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
+    expect(shell).toHaveAttribute("data-interface", "simple");
+
+    // 2. Labs routes like Studio rely on ExperimentalRouteGate (no duplicate banner here).
+    // Developer webhooks (/apps/webhooks) shows the gentle single-line banner and
+    // hot-switches in place when clicked.
     await act(async () => {
       await router.navigate("/t/tenant-northstar/studio");
     });
     expect(await screen.findByTestId("studio-page-body")).toBeVisible();
     expect(screen.queryByTestId("engineering-route-banner")).toBeNull();
     await act(async () => {
-      await router.navigate("/t/tenant-northstar/apps");
+      await router.navigate("/t/tenant-northstar/apps/webhooks");
     });
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/apps");
+    expect(router.state.location.search).toBe("?tab=webhooks");
     expect(await screen.findByTestId("engineering-route-banner")).toBeVisible();
     fireEvent.click(screen.getByTestId("engineering-route-switch-btn"));
     await waitFor(() =>

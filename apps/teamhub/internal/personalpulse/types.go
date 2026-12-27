@@ -16,23 +16,36 @@ import (
 
 // Bounded retention and per-edition limits for Personal Pulse records.
 const (
-	MaxIdeasPerOwner       = 80
-	MaxIdeasQueryLimit     = 240
-	MaxGoalsPerOwner       = 40
-	MaxCheckpointsPerGoal  = 24
-	MaxLinkedWorkItems     = 32
-	MaxTagsPerIdea         = 8
-	MaxEvidencePerIdea     = 12
-	MaxMomentsPerEdition   = 40
-	MaxDreamingRulesInFeed = 6
-	MaxGoalRecommendations = 3
-	DefaultSnoozeHours     = 8
+	MaxIdeasPerOwner             = 80
+	MaxIdeasQueryLimit           = 240
+	MaxGoalsPerOwner             = 40
+	MaxCheckpointsPerGoal        = 24
+	MaxLinkedWorkItems           = 32
+	MaxTagsPerIdea               = 8
+	MaxEvidencePerIdea           = 12
+	MaxMomentsPerEdition         = 40
+	MaxCuratedMomentsPerEdition  = 5
+	MinDistilledIdeasPerEdition  = 3
+	MaxDistilledIdeasPerEdition  = 6
+	MaxDreamingRulesInFeed       = 6
+	MaxGoalRecommendations       = 3
+	DefaultSnoozeHours           = 8
+	SuppressionCooldownDays      = 30
+	ExposureFatigueQuietDays     = 7
+	IncrementalSynthesisCooldown = 6 * time.Hour
+	GeneratingInFlightWindow     = 3 * time.Minute
 )
 
 // Synthesis mode labels returned to callers for transparency.
 const (
 	SynthesisModeLLM           = "llm"
 	SynthesisModeDeterministic = "deterministic"
+)
+
+// Generation source labels persisted on personal_pulse_editions rows.
+const (
+	GenerationSourceLLM      = "llm"
+	GenerationSourceFallback = "fallback"
 )
 
 // Domain sentinel errors mapped cleanly to HTTP envelopes in internal/app.
@@ -90,6 +103,49 @@ type WikiRelatedReader interface {
 	) (memoryclient.PersonalWikiRelatedResponse, error)
 }
 
+// WikiSearchReader is an optional capability on MemoryReader that executes
+// hybrid RRF semantic + lexical Personal Wiki search.
+type WikiSearchReader interface {
+	SearchPersonalWiki(
+		ctx context.Context,
+		tenantID string,
+		ownerActorID string,
+		query string,
+		collection *string,
+		limit *int,
+	) (memoryclient.PersonalWikiSearchResponse, error)
+}
+
+// ActionHomeMute represents one owner mute preference mirrored from Action Home
+// so muted categories stay silent consistently across Action Home and Pulse.
+type ActionHomeMute struct {
+	RuleKey  string
+	Source   string
+	Category string
+	Label    string
+}
+
+// ActionHomeMuteReader optionally reads the owner's Action Home mute rules.
+type ActionHomeMuteReader interface {
+	ListMutesForPulse(tenantID, ownerActorID string) ([]ActionHomeMute, error)
+}
+
+// SynthesisJobRequest describes one asynchronous Personal Pulse synthesis job.
+type SynthesisJobRequest struct {
+	TenantID     string
+	OwnerActorID string
+	EditionDay   string
+	Locale       string
+	Force        bool
+	Reason       string
+	HighPriority bool
+}
+
+// SynthesisEnqueuer optionally enqueues asynchronous River synthesis jobs.
+type SynthesisEnqueuer interface {
+	EnqueuePersonalPulseSynthesis(ctx context.Context, req SynthesisJobRequest) error
+}
+
 // EvidenceItem records one scrubbed local source citation backing an Idea.
 type EvidenceItem struct {
 	Label string `json:"label"`
@@ -116,6 +172,9 @@ type Idea struct {
 	PromotedGoalID     string
 	LastRunRoomID      string
 	Locale             string
+	SuggestionCategory string
+	RunPrompt          string
+	TopicSignature     string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -163,6 +222,8 @@ type CreateIdeaInput struct {
 	OriginKind         string
 	Tags               []string
 	Evidence           []EvidenceItem
+	SuggestionCategory string
+	RunPrompt          string
 }
 
 // UpdateIdeaInput carries optional partial updates to an existing Idea.
@@ -174,6 +235,8 @@ type UpdateIdeaInput struct {
 	SuggestedFirstStep *string
 	Tags               *[]string
 	LastRunRoomID      *string
+	SuggestionCategory *string
+	RunPrompt          *string
 }
 
 // LinkedWorkItemSummary carries live execution status for a Work Item linked
@@ -253,6 +316,7 @@ type Goal struct {
 	ProgressPercent       int
 	RecommendedNextAction string
 	RecommendedNextStep   string
+	NextStepNudge         string
 	LastCheckinAt         *time.Time
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
@@ -372,25 +436,37 @@ type MomentProof struct {
 	Detail string
 }
 
+// MomentRecommendedAction describes one human-first next step button on a Moment card.
+type MomentRecommendedAction struct {
+	Label      string `json:"label"`
+	ActionKind string `json:"action_kind"`
+	RoutePath  string `json:"route_path,omitempty"`
+	RunPrompt  string `json:"run_prompt,omitempty"`
+}
+
 // MomentItem is one editorial entry in the private Moments feed.
 type MomentItem struct {
-	Key            string
-	Category       string
-	Kind           string
-	Title          string
-	Summary        string
-	Timestamp      time.Time
-	SourceLabel    string
-	SourceRef      string
-	RoutePath      string
-	Proof          *MomentProof
-	FeedbackAction string
-	FeedbackRuleID string
-	IsNew          bool
-	SnoozedUntil   *time.Time
-	Muted          bool
-	PriorityScore  int
-	GoalID         string
+	Key               string                   `json:"key"`
+	Category          string                   `json:"category"`
+	Kind              string                   `json:"kind"`
+	Title             string                   `json:"title"`
+	Summary           string                   `json:"summary"`
+	Timestamp         time.Time                `json:"timestamp"`
+	SourceLabel       string                   `json:"source_label"`
+	SourceRef         string                   `json:"source_ref,omitempty"`
+	RoutePath         string                   `json:"route_path,omitempty"`
+	Proof             *MomentProof             `json:"proof,omitempty"`
+	FeedbackAction    string                   `json:"feedback_action,omitempty"`
+	FeedbackRuleID    string                   `json:"feedback_rule_id,omitempty"`
+	IsNew             bool                     `json:"is_new,omitempty"`
+	SnoozedUntil      *time.Time               `json:"snoozed_until,omitempty"`
+	Muted             bool                     `json:"muted,omitempty"`
+	PriorityScore     int                      `json:"priority_score,omitempty"`
+	GoalID            string                   `json:"goal_id,omitempty"`
+	EvidenceRefs      []EvidenceItem           `json:"evidence_refs,omitempty"`
+	RecommendedAction *MomentRecommendedAction `json:"recommended_action,omitempty"`
+	TopicSignature    string                   `json:"topic_signature,omitempty"`
+	EntityAnchors     []string                 `json:"-"`
 }
 
 // FocusPriority is one of the top three daily anchors shown on the Moments masthead.
@@ -443,6 +519,8 @@ type MomentsEditionResult struct {
 	Metrics          MomentsMetrics
 	FocusPriorities  []FocusPriority
 	Moments          []MomentItem
+	OverflowMoments  []MomentItem
+	CuratedCount     int
 	DreamingRules    []DreamingRuleView
 	LastSeenAt       *time.Time
 	HiddenCount      int
@@ -450,6 +528,9 @@ type MomentsEditionResult struct {
 	CluesCount       int
 	Locale           string
 	SynthesisMode    string
+	GenerationSource string
+	Generating       bool
+	ModelName        string
 	Highlights       []string
 }
 
@@ -465,6 +546,60 @@ type RecordMomentFeedbackInput struct {
 	SnoozeHours    int
 	Locale         string
 	AcceptLanguage string
+	TopicSignature string
+	EntityAnchors  []string
+}
+
+// Curation stores the owner's explicit Personal Pulse focus, muted topics, and
+// nightly/morning async synthesis schedule.
+type Curation struct {
+	FocusPrompt        string
+	MutedTopics        []string
+	AutoNightlyEnabled bool
+	LocalMorningHour   int
+	Timezone           string
+	UpdatedAt          *time.Time
+}
+
+// UpdateCurationInput carries partial updates to the owner's Personal Pulse curation.
+type UpdateCurationInput struct {
+	FocusPrompt        *string
+	MutedTopics        *[]string
+	AutoNightlyEnabled *bool
+	LocalMorningHour   *int
+	Timezone           *string
+}
+
+// DreamCurationStatus is a lightweight read-only status summary for the Wiki
+// DreamCurationCard so Wiki Home never fetches full Moments editions.
+type DreamCurationStatus struct {
+	ActiveProactiveRules int
+	ShadowProactiveRules int
+	CluesCount           int
+	DreamingRules        []DreamingRuleView
+	AutoNightlyEnabled   bool
+	LocalMorningHour     int
+	Timezone             string
+	LastSynthesizedAt    *time.Time
+	Generating           bool
+}
+
+// SynthesisRunSummary captures structured telemetry for one async or manual synthesis pass.
+type SynthesisRunSummary struct {
+	TenantID          string
+	OwnerActorID      string
+	EditionDay        string
+	Locale            string
+	GenerationSource  string
+	ModelPath         string
+	ModelName         string
+	Duration          time.Duration
+	CuratedCardsCount int
+	IdeasCount        int
+	GoalRecsCount     int
+	DroppedUngrounded int
+	JargonRewrites    int
+	FallbackReason    string
 }
 
 // RecordMomentFeedbackResult reports persisted feedback and any clue, snooze, mute, rule, or Pocket Note write.

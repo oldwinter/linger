@@ -149,6 +149,7 @@ export function resolveHybridTaskKind(
       case "agent_memory":
       case "profile":
       case "insight":
+      case "personal_pulse":
         return "background_memory";
     }
   }

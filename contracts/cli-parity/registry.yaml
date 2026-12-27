@@ -3924,6 +3924,27 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Personal Profile UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/curation
+    operation_id: getPersonalPulseCuration
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Personal Pulse curation settings UI workflow endpoint.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/personal-pulse/curation
+    operation_id: updatePersonalPulseCuration
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Editing Personal Pulse focus directives, muted topics, and nightly synthesis schedule is strictly human-only.
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-pulse/dream-curation-status
+    operation_id: getPersonalPulseDreamCurationStatus
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight read-only nightly Dreaming curation status for Wiki home card without loading full Moments.
+  - method: GET
     path: /v0/tenants/{tenantId}/personal-pulse/goals
     operation_id: listPersonalGoals
     domain: personal-pulse

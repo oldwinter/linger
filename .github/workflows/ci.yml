@@ -1043,11 +1043,9 @@ jobs:
           restore-keys: |
             go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-computer-go-${{ runner.os }}-
-      # The Codex and Claude Code the pinned localmodels kit installs, so a
-      # Daemon change or a kit pin that breaks the managed Runtimes fails this
-      # required check. The daily canaries cover the newest releases.
+      # Exercise the versions embedded in the daemon. Daily canaries cover newer releases.
       - id: pins
-        run: jq -r '.localmodelsTool.runtimeVersions | "codex=\(.codex)", "claude=\(.claude)"' apps/desktop/distribution/linux-x64.json >>"$GITHUB_OUTPUT"
+        run: jq -er '.versions | "codex=\(.codex)", "claude=\(.claude)"' apps/computer/local-daemon/internal/runtimesetup/subscription-lock.json >>"$GITHUB_OUTPUT"
       - uses: ./.github/actions/native-runtimes
         id: runtimes
         with:

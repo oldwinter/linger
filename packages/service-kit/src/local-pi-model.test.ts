@@ -132,6 +132,53 @@ describe("findRuntimeModelMatch", () => {
     expect(managedPiModelSource("localmodels-byok/gpt-5")).toBe("byok");
     expect(managedPiModelSource("anthropic/claude-sonnet-4")).toBeUndefined();
   });
+
+  it("ignores null, non-object, and malformed elements in runtime models without throwing (#2750)", () => {
+    const malformedCatalog = [
+      null,
+      undefined,
+      { id: null },
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+    ] as unknown as readonly { id: string; label?: string }[];
+
+    expect(
+      findRuntimeModelMatch(malformedCatalog, "claude", "claude-sonnet-4-5"),
+    ).toEqual({ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" });
+    expect(
+      findRuntimeModelMatch(malformedCatalog, "claude", "claude-default"),
+    ).toEqual({ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" });
+    expect(
+      findRuntimeModelMatch(
+        "not-an-array" as unknown as readonly { id: string }[],
+        "claude",
+        "claude-sonnet-4-5",
+      ),
+    ).toBeUndefined();
+    expect(
+      findRuntimeModelMatch(
+        [
+          null,
+          { id: "localmodels-lib-qwen3-4b/Qwen3-4B" },
+        ] as unknown as readonly {
+          id: string;
+        }[],
+        "pi",
+        "localmodels/localmodels-agent",
+      )?.id,
+    ).toBe("localmodels-lib-qwen3-4b/Qwen3-4B");
+    expect(
+      findRuntimeModelMatch(
+        [
+          null,
+          { id: "deepseek-official/deepseek-flash" },
+        ] as unknown as readonly {
+          id: string;
+        }[],
+        "dsh",
+        "deepseek-v4-flash",
+      )?.id,
+    ).toBe("deepseek-official/deepseek-flash");
+  });
 });
 
 describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {

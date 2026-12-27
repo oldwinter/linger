@@ -191,11 +191,13 @@ fun computeTownAdaptiveLayout(
     } else {
         0f
     }
+    // D10: Always preserve physical vertical hinge bounds inside the window (never discard below
+    // an arbitrary 220dp threshold so asymmetric/narrow Book postures avoid hinge occlusion).
     val fullWindowSplitStart = if (
         posture == TownFoldPosture.BOOK &&
         hinge != null &&
-        hinge.startDp >= 220f &&
-        (safeW - (hinge.startDp + fullWindowHingeGap)) >= 220f
+        hinge.startDp > 0f &&
+        (hinge.startDp + fullWindowHingeGap) < safeW
     ) {
         hinge.startDp.dp
     } else {

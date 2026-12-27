@@ -222,7 +222,7 @@ func (t *claudeTurn) review(frame claudeFrame) {
 	// The loopback bridge owns review for its exact qualified tools. Returning
 	// here lets the call reach the bridge so its denied latch and typed receipt
 	// are applied exactly once.
-	if isActiveRunCommunicationTool(t.spec, request.ToolName) {
+	if shouldAutoAllowActiveRunCommunicationToolCall(t.spec.RunCommunicationBridgeActive, t.spec.PermissionReviewer, request.ToolName, request.Input) {
 		if err := t.proc.write(t.runCtx, claudeControlReply(frame.RequestID, permission.CanUseToolResponse(permission.Verdict{Decision: permission.Allow}, input, request.ToolUseID))); err != nil {
 			t.proc.conv.abort(claudeAuthorizeFailed)
 		}

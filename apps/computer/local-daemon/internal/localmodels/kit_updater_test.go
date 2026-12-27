@@ -24,9 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 type builtTestKitArchive struct {
@@ -389,9 +391,9 @@ func TestKitUpdaterIncompatibleManifestSurfacesReasonAndMinLinger(t *testing.T) 
 		wantMinLinger string
 	}{
 		{
-			name: "unsupported cliContract major 5",
+			name: "unsupported cliContract major 6",
 			customize: func(doc map[string]any) {
-				doc["compatibility"].(map[string]any)["cliContract"] = "5.0"
+				doc["compatibility"].(map[string]any)["cliContract"] = "6.0"
 			},
 			wantReason:    string(ErrCodeIncompatibleCLIContract),
 			wantMinLinger: "0.2.2",
@@ -1374,21 +1376,37 @@ func TestKitUpdaterManualRollbackRestoresPreviousAndBundled(t *testing.T) {
 	})
 	defer updater.Close()
 
+	startPrefetch := func() context.Context {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		lib.mu.Lock()
+		lib.prefetchCancel = cancel
+		lib.mu.Unlock()
+		return ctx
+	}
+	prefetch := startPrefetch()
 	// Apply dev115, then dev118 (so active.json.Previous == dev115).
 	if st, err := updater.Apply(context.Background(), KitApplyOptions{}); err != nil || st.CurrentVersion != "0.1.0.dev115" {
 		t.Fatalf("Apply v115: st=%+v err=%v", st, err)
 	}
 	v115Py := env.handle.Current().Python
+	if prefetch.Err() == nil {
+		t.Fatal("apply did not cancel engine prefetch")
+	}
 
 	stage.Store(1)
 	if st, err := updater.Apply(context.Background(), KitApplyOptions{}); err != nil || st.CurrentVersion != "0.1.0.dev118" {
 		t.Fatalf("Apply v118: st=%+v err=%v", st, err)
 	}
 
+	prefetch = startPrefetch()
 	// First Rollback: v118 -> v115 (previous active snapshot).
 	st, err := updater.Rollback(context.Background())
 	if err != nil {
 		t.Fatalf("Rollback v118->v115: %v", err)
+	}
+	if prefetch.Err() == nil {
+		t.Fatal("rollback did not cancel engine prefetch")
 	}
 	if st.State != KitUpdateStateRolledBack || st.RolledBackFrom != "0.1.0.dev118" || st.RolledBackTo != "0.1.0.dev115" || st.CurrentOrigin != KitOriginActive {
 		t.Fatalf("unexpected rollback status: %+v", st)
@@ -1479,7 +1497,15 @@ func TestKitUpdaterDevOverrideDisabledAndDismiss(t *testing.T) {
 }
 
 func TestKitUpdaterRollbackAcrossRestartPreservesBundledBaseline(t *testing.T) {
+	t.Run("active", func(t *testing.T) { testBundledRollbackAcrossRestart(t, false) })
+	t.Run("deferred", func(t *testing.T) { testBundledRollbackAcrossRestart(t, true) })
+}
+
+func testBundledRollbackAcrossRestart(t *testing.T, deferred bool) {
 	env := setupKitUpdaterTestEnv(t, "0.1.0.dev111")
+	if deferred {
+		env.handle.DeferInference()
+	}
 	v2Arch := buildRunnableKitArchive(t, "0.1.0.dev120", strings.Repeat("2", 40), fakeKitPythonConfig{})
 	rawV2, sigV2 := signKitManifestForArchive(t, env.signer, KitChannelNext, 120, v2Arch, nil, nil)
 
@@ -1918,7 +1944,7 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 		t.Fatal("Close() returned before in-flight Apply status cleanup finished")
 	}
 	updater.mu.Lock()
-	busy := updater.opBusy
+	busy := updater.opDone != nil
 	updater.mu.Unlock()
 	if busy {
 		t.Fatal("Close() returned before in-flight Apply released updater op")
@@ -2365,7 +2391,7 @@ func TestIsFakeIPProxyAddr(t *testing.T) {
 
 func TestFilterKitDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 	t.Parallel()
-	t.Run("permits_fakeip_for_validated_public_host", func(t *testing.T) {
+	t.Run("permits_fakeip_only_with_validated_public_host_active_tun_and_no_airgap", func(t *testing.T) {
 		t.Parallel()
 		ips := []netip.Addr{
 			netip.MustParseAddr("fc00::1234"),
@@ -2373,16 +2399,58 @@ func TestFilterKitDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 			netip.MustParseAddr("::ffff:198.18.0.95"),
 			netip.MustParseAddr("127.0.0.1"),
 		}
-		got, err := filterKitDialAddrs("releases.heylinger.com", ips)
+		got, fakeSet, err := filterKitDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return true }, func() bool { return false })
 		if err != nil {
-			t.Fatalf("filterKitDialAddrs unexpected error: %v", err)
+			t.Fatalf("filterKitDialAddrsWithDeps unexpected error: %v", err)
 		}
 		want := []netip.Addr{
 			netip.MustParseAddr("198.18.167.61"),
 			netip.MustParseAddr("198.18.0.95"),
 		}
 		if !slices.Equal(got, want) {
-			t.Fatalf("filterKitDialAddrs = %v, want %v", got, want)
+			t.Fatalf("filterKitDialAddrsWithDeps = %v, want %v", got, want)
+		}
+		for _, ip := range want {
+			if _, ok := fakeSet[ip]; !ok {
+				t.Errorf("expected %s in allowedFakeIPs set", ip)
+			}
+		}
+	})
+
+	t.Run("rejects_fakeip_without_active_tun_interface", func(t *testing.T) {
+		t.Parallel()
+		ips := []netip.Addr{
+			netip.MustParseAddr("198.18.167.61"),
+			netip.MustParseAddr("::ffff:198.18.0.95"),
+		}
+		got, fakeSet, err := filterKitDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return false }, func() bool { return false })
+		if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 || len(fakeSet) != 0 {
+			t.Fatalf("filterKitDialAddrsWithDeps(no TUN) = (%v, %v, %v), want (nil, nil, ErrDisallowedIP)", got, fakeSet, err)
+		}
+	})
+
+	t.Run("rejects_fakeip_when_airgap_enabled_even_with_active_tun", func(t *testing.T) {
+		t.Parallel()
+		ips := []netip.Addr{netip.MustParseAddr("198.18.167.61")}
+		got, fakeSet, err := filterKitDialAddrsWithDeps("releases.heylinger.com", ips, func() bool { return true }, func() bool { return true })
+		if !errors.Is(err, airgap.ErrBlocked) || len(got) != 0 || len(fakeSet) != 0 {
+			t.Fatalf("filterKitDialAddrsWithDeps(airgap) = (%v, %v, %v), want (nil, nil, airgap.ErrBlocked)", got, fakeSet, err)
+		}
+	})
+
+	t.Run("control_pinning_enforces_allowed_fakeips_and_airgap", func(t *testing.T) {
+		t.Parallel()
+		pinned := map[netip.Addr]struct{}{netip.MustParseAddr("198.18.167.61"): {}}
+		ctrl := publicKitDialControl(pinned, func() bool { return false })
+		if err := ctrl("tcp4", "198.18.167.61:443", nil); err != nil {
+			t.Fatalf("expected pinned FakeIP to pass Control, got %v", err)
+		}
+		if err := ctrl("tcp4", "198.18.167.62:443", nil); !errors.Is(err, netguard.ErrDisallowedIP) {
+			t.Fatalf("expected unpinned FakeIP to fail Control with ErrDisallowedIP, got %v", err)
+		}
+		airgapCtrl := publicKitDialControl(pinned, func() bool { return true })
+		if err := airgapCtrl("tcp4", "198.18.167.61:443", nil); !errors.Is(err, airgap.ErrBlocked) {
+			t.Fatalf("expected Control under airgap to return airgap.ErrBlocked, got %v", err)
 		}
 	})
 
@@ -2410,9 +2478,9 @@ func TestFilterKitDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 			"::ffff:198.18.0.1%eth0",
 		}
 		for _, raw := range disallowed {
-			got, err := filterKitDialAddrs("releases.heylinger.com", []netip.Addr{netip.MustParseAddr(raw)})
+			got, _, err := filterKitDialAddrsWithDeps("releases.heylinger.com", []netip.Addr{netip.MustParseAddr(raw)}, func() bool { return true }, func() bool { return false })
 			if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 {
-				t.Errorf("filterKitDialAddrs(releases.heylinger.com, [%s]) = (%v, %v), want (nil, ErrDisallowedIP)", raw, got, err)
+				t.Errorf("filterKitDialAddrsWithDeps(releases.heylinger.com, [%s]) = (%v, %v), want (nil, ErrDisallowedIP)", raw, got, err)
 			}
 		}
 	})
@@ -2432,9 +2500,9 @@ func TestFilterKitDialAddrsFakeIPAndDisallowedRanges(t *testing.T) {
 		}
 		fakeIP := []netip.Addr{netip.MustParseAddr("198.18.1.1")}
 		for _, host := range badHosts {
-			got, err := filterKitDialAddrs(host, fakeIP)
+			got, _, err := filterKitDialAddrsWithDeps(host, fakeIP, func() bool { return true }, func() bool { return false })
 			if !errors.Is(err, netguard.ErrDisallowedIP) || len(got) != 0 {
-				t.Errorf("filterKitDialAddrs(%q, [198.18.1.1]) = (%v, %v), want (nil, ErrDisallowedIP)", host, got, err)
+				t.Errorf("filterKitDialAddrsWithDeps(%q, [198.18.1.1]) = (%v, %v), want (nil, ErrDisallowedIP)", host, got, err)
 			}
 		}
 	})
@@ -2445,7 +2513,7 @@ func TestNewKitHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	t.Run("permits_dns_resolved_fakeip_for_public_host", func(t *testing.T) {
+	t.Run("permits_dns_resolved_fakeip_for_public_host_when_tun_active", func(t *testing.T) {
 		var dialed []string
 		var peerConns []net.Conn
 		defer func() {
@@ -2454,26 +2522,30 @@ func TestNewKitHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 			}
 		}()
 
-		client := newKitHTTPClientWithDialDeps(
+		client := newKitHTTPClientWithDeps(
 			nil,
-			func(_ context.Context, _, host string) ([]netip.Addr, error) {
-				switch host {
-				case "releases.heylinger.com":
-					return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
-				case "registry.npmmirror.com":
-					return []netip.Addr{
-						netip.MustParseAddr("fc00::42"),
-						netip.MustParseAddr("198.18.0.95"),
-					}, nil
-				default:
-					return nil, fmt.Errorf("unexpected lookup for %q", host)
-				}
-			},
-			func(_ context.Context, _, address string) (net.Conn, error) {
-				dialed = append(dialed, address)
-				clientConn, serverConn := net.Pipe()
-				peerConns = append(peerConns, serverConn)
-				return clientConn, nil
+			kitDialDeps{
+				lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+					switch host {
+					case "releases.heylinger.com":
+						return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
+					case "registry.npmmirror.com":
+						return []netip.Addr{
+							netip.MustParseAddr("fc00::42"),
+							netip.MustParseAddr("198.18.0.95"),
+						}, nil
+					default:
+						return nil, fmt.Errorf("unexpected lookup for %q", host)
+					}
+				},
+				publicDial: func(_ context.Context, _, address string) (net.Conn, error) {
+					dialed = append(dialed, address)
+					clientConn, serverConn := net.Pipe()
+					peerConns = append(peerConns, serverConn)
+					return clientConn, nil
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
 			},
 		)
 		transport := client.Transport.(*http.Transport)
@@ -2497,6 +2569,57 @@ func TestNewKitHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_dns_resolved_fakeip_when_no_tun_interface", func(t *testing.T) {
+		var dialCalled bool
+		client := newKitHTTPClientWithDeps(
+			nil,
+			kitDialDeps{
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
+				},
+				publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+					dialCalled = true
+					return nil, errors.New("dial must not be called")
+				},
+				hasTUNFakeIP:  func() bool { return false },
+				airgapEnabled: func() bool { return false },
+			},
+		)
+		transport := client.Transport.(*http.Transport)
+		if conn, err := transport.DialContext(ctx, "tcp", "releases.heylinger.com:443"); !errors.Is(err, netguard.ErrDisallowedIP) || conn != nil {
+			t.Fatalf("DialContext(no TUN) = (%v, %v), want (nil, ErrDisallowedIP)", conn, err)
+		}
+		if dialCalled {
+			t.Fatal("publicDial was invoked without active TUN FakeIP interface")
+		}
+	})
+
+	t.Run("rejects_dns_resolved_fakeip_when_airgap_enabled", func(t *testing.T) {
+		var lookupCalled, dialCalled bool
+		client := newKitHTTPClientWithDeps(
+			nil,
+			kitDialDeps{
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+					lookupCalled = true
+					return []netip.Addr{netip.MustParseAddr("198.18.167.61")}, nil
+				},
+				publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+					dialCalled = true
+					return nil, errors.New("dial must not be called")
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return true },
+			},
+		)
+		transport := client.Transport.(*http.Transport)
+		if conn, err := transport.DialContext(ctx, "tcp", "releases.heylinger.com:443"); !errors.Is(err, airgap.ErrBlocked) || conn != nil {
+			t.Fatalf("DialContext(airgap) = (%v, %v), want (nil, airgap.ErrBlocked)", conn, err)
+		}
+		if lookupCalled || dialCalled {
+			t.Fatalf("expected zero DNS/dial under airgap, got lookup=%v dial=%v", lookupCalled, dialCalled)
+		}
+	})
+
 	t.Run("rejects_literal_fakeip_disallowed_dns_ips_and_non_public_hosts", func(t *testing.T) {
 		var dialCalled bool
 		var lookupHosts []string
@@ -2516,18 +2639,22 @@ func TestNewKitHTTPClientDialContextFakeIPAndPolicy(t *testing.T) {
 			"internal.local":        {netip.MustParseAddr("198.18.1.1")},
 			"localhost":             {netip.MustParseAddr("198.18.1.1")},
 		}
-		client := newKitHTTPClientWithDialDeps(
+		client := newKitHTTPClientWithDeps(
 			nil,
-			func(_ context.Context, _, host string) ([]netip.Addr, error) {
-				lookupHosts = append(lookupHosts, host)
-				if ips, ok := resolvedByHost[host]; ok {
-					return ips, nil
-				}
-				return nil, fmt.Errorf("unexpected lookup for %q", host)
-			},
-			func(_ context.Context, _, _ string) (net.Conn, error) {
-				dialCalled = true
-				return nil, errors.New("dial must not be called")
+			kitDialDeps{
+				lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+					lookupHosts = append(lookupHosts, host)
+					if ips, ok := resolvedByHost[host]; ok {
+						return ips, nil
+					}
+					return nil, fmt.Errorf("unexpected lookup for %q", host)
+				},
+				publicDial: func(_ context.Context, _, _ string) (net.Conn, error) {
+					dialCalled = true
+					return nil, errors.New("dial must not be called")
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
 			},
 		)
 		transport := client.Transport.(*http.Transport)
@@ -3104,7 +3231,7 @@ func TestKitUpdaterChannelFeedFallbackLogsWarnDiagnosticsAndNpmSource(t *testing
 		t.Fatalf("expected WARN channel_feed_fallback_npm log, got:\n%s", logs)
 	}
 	for _, want := range []string{
-		"url=https://releases.heylinger.com/cli/localmodels/channels/v4/next/manifest.json",
+		"url=https://releases.heylinger.com/cli/localmodels/channels/v5/next/manifest.json",
 		"status_code=503",
 		"reason=upstream_server_error",
 		"server=AmazonS3",
@@ -3166,7 +3293,9 @@ func TestKitUpdaterChannelFeedPersistsChannelSourceAndRollbackPreservesSource(t 
 			return
 		}
 		switch r.URL.Path {
-		case "/cli/localmodels/channels/v4/next/manifest.json", "/cli/localmodels/channels/next/manifest.json":
+		case "/cli/localmodels/channels/v5/next/manifest.json",
+			"/cli/localmodels/channels/v4/next/manifest.json",
+			"/cli/localmodels/channels/next/manifest.json":
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 		case "/@simplexai/localmodels/next":
 			_, _ = w.Write([]byte(`{"name":"@simplexai/localmodels","version":"0.1.0-dev.121"}`))
@@ -3281,13 +3410,13 @@ func TestKitUpdaterCurrentEffectiveRegionReadsInstallerCacheAndIgnoresLocalmodel
 
 	// $LOCALMODELS_STATE/region.json and non-user legacy runtime/region.json are ignored.
 	writeRegion(filepath.Join(env.stateDir, "region.json"), map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
 	})
 	writeRegion(LegacyRuntimeRegionFile(env.stateDir), map[string]any{
-		"schema":      legacyRegionSchema,
+		"schema":      artifact.LegacyRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -3299,7 +3428,7 @@ func TestKitUpdaterCurrentEffectiveRegionReadsInstallerCacheAndIgnoresLocalmodel
 	// Linger's installer/region.json probe drives KitUpdater's mirror ordering
 	// even when Desktop injects HTTPS_PROXY into the daemon environment.
 	writeRegion(InstallerRegionFile(env.stateDir), map[string]any{
-		"schema":      installerRegionSchema,
+		"schema":      artifact.InstallerRegionSchema,
 		"region":      "cn",
 		"resolved_at": now.Format(time.RFC3339Nano),
 		"method":      "probe",
@@ -3539,7 +3668,7 @@ func TestKitUpdaterVerifyLiveSwapCatchesSilentCatalogWipeout(t *testing.T) {
 					}
 					observeMu.Unlock()
 					if isTracking && lib != nil {
-						piCatalog.Merge([]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready"}}, nil, lib.Snapshot())
+						piCatalog.Merge([]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready"}}, nil, PiCapabilities{}, lib.Snapshot())
 					}
 				},
 				WithPiSettingsSync: func(fn func()) {
@@ -3563,7 +3692,7 @@ func TestKitUpdaterVerifyLiveSwapCatchesSilentCatalogWipeout(t *testing.T) {
 				t.Fatalf("expected populated pre-swap library with 1 model, got %+v", initial)
 			}
 			// Seed pi-catalog.json with the loaded model and verify models.json exists.
-			piCatalog.Merge(basePiDiag, nil, &initial)
+			piCatalog.Merge(basePiDiag, nil, PiCapabilities{}, &initial)
 			if data, err := os.ReadFile(modelsJSONPath); err != nil || !strings.Contains(string(data), "localmodels-lib-qwen3-4b") {
 				t.Fatalf("expected pre-swap models.json to contain localmodels-lib-qwen3-4b, err=%v data=%q", err, string(data))
 			}
@@ -4331,7 +4460,7 @@ func TestKitUpdaterHTTP403And404NeverFallbackToNpmDistTags(t *testing.T) {
 					}
 					return
 				}
-				if strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v4/") {
+				if strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v4/") || strings.HasPrefix(r.URL.Path, "/cli/localmodels/channels/v5/") {
 					if tc.v4TransportError {
 						closeConn(w)
 						return

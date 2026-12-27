@@ -98,6 +98,7 @@ import {
   localmodelsToolFromEnvironment,
   type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
+import { localmodelsStateDirectory } from "@linger/local-installation/localmodels-tool";
 import { windowsTreeTermination } from "@linger/local-installation/process";
 import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-proxy";
 
@@ -264,8 +265,13 @@ export interface ComputerDaemonOptions {
   readonly cuaDaemonHosted?: boolean;
   // Platform override for unit tests; defaults to process.platform.
   readonly platform?: NodeJS.Platform;
-  // Reconciles persisted localmodels runtimeEnvironment against distribution.json
-  // and active.json before writing computer/config.json on daemon launch/restart.
+  readonly localmodelsKit?: {
+    readonly home: string;
+    prepareLocalmodelsKit(): Promise<
+      { python: string; module_dir: string } | undefined
+    >;
+  };
+  // Reconcile persisted Kit paths before writing computer/config.json on launch.
   readonly reconcileLocalmodelsRuntime?: (
     ctx: ModuleContext,
     env: Readonly<Record<string, string>>,
@@ -345,7 +351,6 @@ const SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS = 5;
 const SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS = 100;
 const DETACHED_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DETACHED_LOG_MAX_ROTATIONS = 3;
-
 interface PermissionRequest {
   readonly id: string;
   readonly op: unknown;
@@ -1093,6 +1098,7 @@ export class ComputerDaemonModule implements Module {
   #cancelIdleRestart?: () => void;
   #restarting: Promise<void> = Promise.resolve();
   #env: Readonly<Record<string, string>> | undefined;
+  #activeLocalmodelsKit: ComputerDaemonOptions["localmodelsKit"];
   #launchedKitChannel: KitChannel | undefined;
   #failure: string | undefined;
   // Consecutive launches that never reported a status.
@@ -3953,6 +3959,7 @@ export class ComputerDaemonModule implements Module {
       }
       const ctx = this.#ctx!;
       let child: DaemonChild;
+      let kit: ComputerDaemonOptions["localmodelsKit"];
       let launchKind: DaemonInstanceKind = "managed";
       let startingDriver: HostDriver | undefined;
       let closeProxy: (() => void) | undefined;
@@ -4243,6 +4250,20 @@ export class ComputerDaemonModule implements Module {
           }
           return { kind: "skipped" };
         }
+        // A separately enrolled Computer owns its own model state and signed installer.
+        const state = env.LINGER_LOCALMODELS_STATE;
+        const { localmodelsKit } = this.#options;
+        if (
+          localmodelsKit &&
+          state &&
+          path.isAbsolute(state) &&
+          path.relative(
+            localmodelsStateDirectory(localmodelsKit.home),
+            state,
+          ) === ""
+        ) {
+          kit = localmodelsKit;
+        }
         const configFile = standalone
           ? this.#writeStandaloneConfig(config, env)
           : this.#writeConfig(config, credential!, env, activeLingerHome);
@@ -4362,6 +4383,7 @@ export class ComputerDaemonModule implements Module {
       }
       this.#child = child;
       this.#childKind = launchKind;
+      this.#activeLocalmodelsKit = kit;
       this.#daemonInstanceGeneration += 1;
       this.#observedDaemonMode = launchedGatewayOnly ? "gateway_only" : "full";
       this.#observedDaemonModeEpoch += 1;
@@ -4373,8 +4395,11 @@ export class ComputerDaemonModule implements Module {
       }
       pendingStandalone?.finish();
       pendingStandalone = undefined;
-      if (this.#options.permissions)
-        this.#send(child, { type: "hello", features: DAEMON_FEATURES });
+      const { permissions } = this.#options;
+      const features = [];
+      if (permissions) features.push("permissions.v1");
+      if (kit) features.push("localmodels.prepare.v1");
+      if (features.length) this.#send(child, { type: "hello", features });
       child.onLine((line) => this.#handleChildLine(child, line));
       this.#wireChildExit(child, launchKind);
       ctx.bus.emit("computer.bridge_connected");
@@ -4521,6 +4546,23 @@ export class ComputerDaemonModule implements Module {
           });
         }
       }
+      return;
+    }
+    if (
+      status.type === "localmodels.prepare" &&
+      typeof status.id === "string" &&
+      this.#activeLocalmodelsKit
+    ) {
+      const response = { type: "localmodels.prepared", id: status.id };
+      void this.#activeLocalmodelsKit.prepareLocalmodelsKit().then(
+        (tool) => this.#send(child, { ...response, ok: true, ...tool }),
+        (error) => {
+          this.#ctx?.log.warn("computer_daemon.kit_prepare_failed", {
+            error: String(error),
+          });
+          this.#send(child, { ...response, ok: false });
+        },
+      );
       return;
     }
     if (status.type === "permission.request") {

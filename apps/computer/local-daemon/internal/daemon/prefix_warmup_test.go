@@ -24,6 +24,27 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+func testWarmupRequest(id, storage string) native.PiWarmupRequest {
+	return native.PiWarmupRequest{
+		Headers:   map[string]string{"X-Fixture-Warmup": "true"},
+		ExtraBody: map[string]map[string]any{"fixture_pin": {"name": id, "resident": storage, "anchor": lingercontext.StaticPrefixEndMarker, "prefill_only": true}},
+	}
+}
+
+func testWarmupPlan(primary string, others ...string) *localmodels.PrefixWarmupPlan {
+	var steps []localmodels.PrefixWarmupStep
+	for i, effort := range append([]string{primary}, others...) {
+		priority, storage, name := "normal", "ram", "${prefix_id}"
+		if i > 0 {
+			priority, storage, name = "idle", "disk", name+"-"+effort
+		}
+		request := testWarmupRequest(name, storage)
+		request.ExtraBody["fixture_pin"]["anchor"] = "${prefix_anchor}"
+		steps = append(steps, localmodels.PrefixWarmupStep{Priority: priority, Effort: effort, Request: request})
+	}
+	return &localmodels.PrefixWarmupPlan{Schema: "localmodels.prefix-warmup/v1", Steps: steps}
+}
+
 func seedPinnedSkills(cache *native.PinnedMinimalSkillsCache, model string, entries []native.PiSkillEntry) {
 	gen := cache.Reserve(model)
 	cache.Commit(model, gen, entries)
@@ -54,7 +75,7 @@ func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
 		},
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			invoked.Add(1)
 			return nil
 		},
@@ -63,7 +84,7 @@ func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
 	target := localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen3-4b",
 		PiModel:       "localmodels/qwen3-4b",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 65536,
 	}
 
@@ -146,7 +167,7 @@ func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
 				},
 				ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 				HTTPClient:          server.Client(),
-				RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+				RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 					invoked.Add(1)
 					return nil
 				},
@@ -155,7 +176,7 @@ func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
 			done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 				ModelID:       "qwen3-4b",
 				PiModel:       "localmodels/qwen3-4b",
-				Engine:        "polystrata",
+				Plan:          testWarmupPlan(""),
 				ContextTokens: 65536,
 			})
 			if err == nil || done {
@@ -208,7 +229,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 		dir          string
 		instructions string
 		model        string
-		pin          native.StrataPinSpec
+		pin          native.PiWarmupRequest
 		mcpConfig    json.RawMessage
 	}
 	var calls []recordedCall
@@ -233,7 +254,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 		TeamHubCLI:           true,
 		TempBase:             tempBase,
 		HTTPClient:           server.Client(),
-		RunWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model, _ string, pin native.PiWarmupRequest, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			content, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				t.Fatal(err)
@@ -256,7 +277,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "model-compact",
 		PiModel:       "localmodels/model-compact",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 128 * 1024,
 	})
 	if err != nil || !done {
@@ -265,10 +286,10 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("compact calls = %d, want 2", len(calls))
 	}
-	if calls[0].pin != (native.StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram", Anchor: lingercontext.StaticPrefixEndMarker}) {
+	if !reflect.DeepEqual(calls[0].pin, testWarmupRequest("linger-meta", "ram")) {
 		t.Fatalf("unexpected meta pin: %+v", calls[0].pin)
 	}
-	if calls[1].pin != (native.StrataPinSpec{Name: "linger-alter-ego", PrefillOnly: true, Resident: "ram", Anchor: lingercontext.StaticPrefixEndMarker}) {
+	if !reflect.DeepEqual(calls[1].pin, testWarmupRequest("linger-alter-ego", "ram")) {
 		t.Fatalf("unexpected alter-ego pin: %+v", calls[1].pin)
 	}
 	wantMetaCompact := lingercontext.AssembleWarmupSystemPrompt("META-COMPACT-A", guides)
@@ -290,7 +311,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "model-full",
 		PiModel:       "localmodels/model-full",
-		Engine:        "strata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 256 * 1024,
 	})
 	if err != nil || !done {
@@ -310,7 +331,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "model-b",
 		PiModel:       "localmodels/model-b",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 0,
 	})
 	if err != nil || !done || fetchesB.Load() != 1 {
@@ -351,7 +372,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 		},
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _, _ string, _ native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			raw, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -366,6 +387,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 		ModelID:       "model-256k",
 		PiModel:       "localmodels/model-256k",
 		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 256 * 1024,
 	})
 	if err != nil || !done || len(recorded) != 2 {
@@ -381,6 +403,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 		ModelID:       "model-64k",
 		PiModel:       "localmodels/model-64k",
 		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 64 * 1024,
 	})
 	if err != nil || !done || len(recorded) != 2 {
@@ -430,7 +453,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 		ToolGuide:           "ToolGuide",
 		TeamHubCLI:          true,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			data, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -444,7 +467,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "model-16k",
 		PiModel:       "localmodels/model-16k",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 16 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 {
@@ -461,7 +484,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "model-16k",
 		PiModel:       "localmodels/model-16k",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 16 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 {
@@ -509,7 +532,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 		ToolGuide:           "ToolGuide",
 		TeamHubCLI:          true,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, _ native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			data, err := os.ReadFile(instructionsFile)
 			if err != nil {
 				return err
@@ -534,7 +557,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       "localmodels-lib-qwen4/qwen4",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 64 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 || instructions[0] != wantMinimal[0] || instructions[1] != wantMinimal[1] {
@@ -546,7 +569,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       "localmodels-lib-qwen4/qwen4",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 128 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 || instructions[0] != wantCompact[0] || instructions[1] != wantCompact[1] {
@@ -558,7 +581,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "claude",
 		PiModel:       "anthropic/claude-sonnet-4",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 64 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 || instructions[0] != wantCompact[0] || instructions[1] != wantCompact[1] {
@@ -571,7 +594,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       "localmodels-lib-qwen4/qwen4",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 64 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 || instructions[0] != wantCompact[0] || instructions[1] != wantCompact[1] {
@@ -581,7 +604,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       "localmodels-lib-qwen4/qwen4",
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan(""),
 		ContextTokens: 32 * 1024,
 	})
 	if err != nil || !done || len(instructions) != 2 || instructions[0] != wantMinimal[0] || instructions[1] != wantMinimal[1] {
@@ -626,11 +649,11 @@ func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
 			opens.Add(1)
 			return wantMCP, func() { closes.Add(1) }, nil
 		},
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _, _ string, pin native.PiWarmupRequest, mcpConfig json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			if closes.Load() != 0 {
-				t.Fatalf("MCP server closed before warm-up pin %s completed", pin.Name)
+				t.Fatalf("MCP server closed before warm-up pin %s completed", pin.ExtraBody["fixture_pin"]["name"].(string))
 			}
-			seenPins = append(seenPins, pin.Name)
+			seenPins = append(seenPins, pin.ExtraBody["fixture_pin"]["name"].(string))
 			seenConfigs = append(seenConfigs, string(mcpConfig))
 			return nil
 		},
@@ -639,7 +662,7 @@ func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID: "qwen3-4b",
 		PiModel: "localmodels/qwen3-4b",
-		Engine:  "polystrata",
+		Plan:    testWarmupPlan(""),
 	})
 	if err != nil || !done {
 		t.Fatalf("Warmup = (%t, %v), want (true, nil)", done, err)
@@ -688,23 +711,23 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 		WindowsGitBashPath:   `C:\Linger\resources\runtime\git-bash\bin\bash.exe`,
 		WindowsGitBashReport: func() *bool { return report },
 		HTTPClient:           server.Client(),
-		RunWarmup: func(_ context.Context, profile native.Profile, _ string, _ string, _, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, profile native.Profile, _ string, _ string, _, _ string, _ native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			seenBashPaths = append(seenBashPaths, profile.WindowsGitBashPath)
 			return nil
 		},
 	}
 
-	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Engine: "polystrata"}); err != nil || !done {
+	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Plan: testWarmupPlan("")}); err != nil || !done {
 		t.Fatalf("unnegotiated Warmup = (%t, %v)", done, err)
 	}
 	disabled := false
 	report = &disabled
-	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Engine: "polystrata"}); err != nil || !done {
+	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Plan: testWarmupPlan("")}); err != nil || !done {
 		t.Fatalf("windows_git_bash=0 Warmup = (%t, %v)", done, err)
 	}
 	enabled := true
 	report = &enabled
-	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Engine: "polystrata"}); err != nil || !done {
+	if done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{ModelID: "m1", PiModel: "localmodels/m1", Plan: testWarmupPlan("")}); err != nil || !done {
 		t.Fatalf("windows_git_bash=1 Warmup = (%t, %v)", done, err)
 	}
 
@@ -736,59 +759,9 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	}))
 	defer contentServer.Close()
 
-	var statusHits, propsHits atomic.Int32
-	var seenAuth atomic.Value
-	var statusMode atomic.Value
-	statusMode.Store("start_in_status")
-	polyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenAuth.Store(r.Header.Get("Authorization"))
-		mode, _ := statusMode.Load().(string)
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/v1/status":
-			statusHits.Add(1)
-			switch mode {
-			case "start_in_status":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"reasoning_effort": map[string]any{
-						"effort_position":   "start",
-						"default_effort":    "low",
-						"supported_efforts": []string{"none", "low", "medium", "high", "xhigh"},
-					},
-				})
-			case "end_in_status":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"reasoning_effort": map[string]any{
-						"effort_position":   "end",
-						"default_effort":    "low",
-						"supported_efforts": []string{"low", "high", "xhigh"},
-					},
-				})
-			case "props_fallback", "legacy_empty":
-				_ = json.NewEncoder(w).Encode(map[string]any{"service": "strata"})
-			}
-		case "/props":
-			propsHits.Add(1)
-			if mode == "props_fallback" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"reasoning_effort": map[string]any{
-						"effort_position":   "start",
-						"default_effort":    "low",
-						"supported_efforts": []string{"low", "high", "xhigh"},
-					},
-				})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"total_slots": 1})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer polyServer.Close()
-
 	type warmupCall struct {
 		effort string
-		pin    native.StrataPinSpec
+		pin    native.PiWarmupRequest
 	}
 
 	makeRunner := func(calls *[]warmupCall, failPin string) *PrefixWarmupRunner {
@@ -799,10 +772,9 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 			},
 			ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 			HTTPClient:          contentServer.Client(),
-			EndpointHTTPClient:  polyServer.Client(),
-			RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+			RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 				*calls = append(*calls, warmupCall{effort: effort, pin: pin})
-				if failPin != "" && pin.Name == failPin {
+				if failPin != "" && pin.ExtraBody["fixture_pin"]["name"].(string) == failPin {
 					return os.ErrDeadlineExceeded
 				}
 				return nil
@@ -811,17 +783,12 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	}
 
 	// 1. effort_position == "start": default low warms into RAM first, then high & xhigh warm into SSD ("disk")
-	//    after BeginIdleStep, intersecting with target.Efforts so unused "none"/"medium" are skipped.
 	var calls []warmupCall
 	var beginIdleCalls atomic.Int32
 	done, err := makeRunner(&calls, "").Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		EndpointAPIKey:  "secret-token",
-		Efforts:         []string{"low", "high", "xhigh", "high"},
-		DefaultEffort:   "low",
+		ModelID: "qwen4",
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low", "high", "xhigh"),
 		BeginIdleStep: func(parentCtx, _ context.Context) (context.Context, func() bool, func(), error) {
 			beginIdleCalls.Add(1)
 			return parentCtx, func() bool { return false }, func() {}, nil
@@ -830,28 +797,22 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	if err != nil || !done {
 		t.Fatalf("start position Warmup = (%t, %v)", done, err)
 	}
-	if seenAuth.Load() != "Bearer secret-token" {
-		t.Fatalf("probe Authorization = %v, want Bearer secret-token", seenAuth.Load())
-	}
-	if statusHits.Load() != 1 || propsHits.Load() != 0 {
-		t.Fatalf("probe hits status=%d props=%d, want 1/0", statusHits.Load(), propsHits.Load())
-	}
 	if beginIdleCalls.Load() != 4 {
 		t.Fatalf("BeginIdleStep calls = %d, want 4 (one per non-default disk pin)", beginIdleCalls.Load())
 	}
 	wantCalls := []warmupCall{
-		{effort: "low", pin: native.StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram", Anchor: lingercontext.StaticPrefixEndMarker}},
-		{effort: "low", pin: native.StrataPinSpec{Name: "linger-alter-ego", PrefillOnly: true, Resident: "ram", Anchor: lingercontext.StaticPrefixEndMarker}},
-		{effort: "high", pin: native.StrataPinSpec{Name: "linger-meta-high", PrefillOnly: true, Resident: "disk", Anchor: lingercontext.StaticPrefixEndMarker}},
-		{effort: "high", pin: native.StrataPinSpec{Name: "linger-alter-ego-high", PrefillOnly: true, Resident: "disk", Anchor: lingercontext.StaticPrefixEndMarker}},
-		{effort: "xhigh", pin: native.StrataPinSpec{Name: "linger-meta-xhigh", PrefillOnly: true, Resident: "disk", Anchor: lingercontext.StaticPrefixEndMarker}},
-		{effort: "xhigh", pin: native.StrataPinSpec{Name: "linger-alter-ego-xhigh", PrefillOnly: true, Resident: "disk", Anchor: lingercontext.StaticPrefixEndMarker}},
+		{effort: "low", pin: testWarmupRequest("linger-meta", "ram")},
+		{effort: "low", pin: testWarmupRequest("linger-alter-ego", "ram")},
+		{effort: "high", pin: testWarmupRequest("linger-meta-high", "disk")},
+		{effort: "high", pin: testWarmupRequest("linger-alter-ego-high", "disk")},
+		{effort: "xhigh", pin: testWarmupRequest("linger-meta-xhigh", "disk")},
+		{effort: "xhigh", pin: testWarmupRequest("linger-alter-ego-xhigh", "disk")},
 	}
 	if len(calls) != len(wantCalls) {
 		t.Fatalf("calls = %+v, want %d calls", calls, len(wantCalls))
 	}
 	for i := range wantCalls {
-		if calls[i] != wantCalls[i] {
+		if !reflect.DeepEqual(calls[i], wantCalls[i]) {
 			t.Fatalf("call[%d] = %+v, want %+v", i, calls[i], wantCalls[i])
 		}
 	}
@@ -859,74 +820,32 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	// 2. Transient failure on one non-default disk pin does not abort remaining disk pins or fail Warmup.
 	calls = nil
 	done, err = makeRunner(&calls, "linger-meta-high").Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "high", "xhigh"},
-		DefaultEffort:   "low",
+		ModelID: "qwen4",
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low", "high", "xhigh"),
 	})
 	if err != nil || !done || len(calls) != 6 {
 		t.Fatalf("partial disk failure Warmup = (%t, %v, calls=%d), want (true, nil, 6)", done, err, len(calls))
 	}
 
 	// 3. effort_position == "end": only the single default RAM pair is warmed.
-	statusMode.Store("end_in_status")
 	calls = nil
 	done, err = makeRunner(&calls, "").Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "high", "xhigh"},
-		DefaultEffort:   "low",
+		ModelID: "qwen4",
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low"),
 	})
-	if err != nil || !done || len(calls) != 2 || calls[0].pin.Resident != "ram" || calls[1].pin.Resident != "ram" {
+	if err != nil || !done || len(calls) != 2 || calls[0].pin.ExtraBody["fixture_pin"]["resident"] != "ram" || calls[1].pin.ExtraBody["fixture_pin"]["resident"] != "ram" {
 		t.Fatalf("end position Warmup = (%t, %v, calls=%+v), want 2 RAM calls", done, err, calls)
 	}
 
-	// 4. Fallback to /props when /v1/status omits reasoning_effort.
-	statusMode.Store("props_fallback")
-	propsHits.Store(0)
-	calls = nil
-	done, err = makeRunner(&calls, "").Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "xhigh"},
-		DefaultEffort:   "low",
-	})
-	if err != nil || !done || propsHits.Load() != 1 || len(calls) != 4 || calls[2].pin.Name != "linger-meta-xhigh" || calls[2].pin.Resident != "disk" {
-		t.Fatalf("props fallback Warmup = (%t, %v, propsHits=%d, calls=%+v)", done, err, propsHits.Load(), calls)
-	}
-
-	// 5. Legacy engine omitting reasoning_effort on both /v1/status and /props stays single default RAM warm-up.
-	statusMode.Store("legacy_empty")
-	calls = nil
-	done, err = makeRunner(&calls, "").Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "high", "xhigh"},
-		DefaultEffort:   "low",
-	})
-	if err != nil || !done || len(calls) != 2 {
-		t.Fatalf("legacy empty Warmup = (%t, %v, calls=%+v), want 2 RAM calls", done, err, calls)
-	}
-
 	// 6. BeginIdleStep cancellation interrupts background disk pins cleanly without blocking.
-	statusMode.Store("start_in_status")
 	calls = nil
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	done, err = makeRunner(&calls, "").Warmup(cancelCtx, localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "xhigh"},
-		DefaultEffort:   "low",
+		ModelID: "qwen4",
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low", "xhigh"),
 		BeginIdleStep: func(_, waitCtx context.Context) (context.Context, func() bool, func(), error) {
 			cancel()
 			return nil, nil, nil, waitCtx.Err()
@@ -946,12 +865,12 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	runner7.WarmupMCPServers = func(context.Context) (json.RawMessage, func(), error) {
 		return json.RawMessage(`{"mcpServers":{}}`), func() { mcpClosed.Store(true) }, nil
 	}
-	runner7.RunWarmup = func(stepCtx context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.StrataPinSpec, mcpCfg json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+	runner7.RunWarmup = func(stepCtx context.Context, _ native.Profile, _ string, _ string, _ string, effort string, pin native.PiWarmupRequest, mcpCfg json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 		if mcpClosed.Load() || len(mcpCfg) == 0 {
-			t.Errorf("MCP was closed or empty during %s", pin.Name)
+			t.Errorf("MCP was closed or empty during %s", pin.ExtraBody["fixture_pin"]["name"].(string))
 		}
 		calls = append(calls, warmupCall{effort: effort, pin: pin})
-		if pin.Name == "linger-meta-xhigh" && diskAttempts.Add(1) == 1 {
+		if pin.ExtraBody["fixture_pin"]["name"].(string) == "linger-meta-xhigh" && diskAttempts.Add(1) == 1 {
 			closeStepStarted.Do(func() { close(stepStarted) })
 			<-stepCtx.Done()
 			return stepCtx.Err()
@@ -960,12 +879,9 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	}
 	var preemptOnce atomic.Bool
 	done, err = runner7.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "xhigh"},
-		DefaultEffort:   "low",
+		ModelID: "qwen4",
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low", "xhigh"),
 		BeginIdleStep: func(parentCtx, _ context.Context) (context.Context, func() bool, func(), error) {
 			stepCtx, stepCancel := context.WithCancel(parentCtx)
 			var preempted atomic.Bool
@@ -988,44 +904,98 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 	if diskAttempts.Load() != 2 || len(calls) != 5 {
 		t.Fatalf("preempted retry diskAttempts=%d len(calls)=%d, want 2 and 5", diskAttempts.Load(), len(calls))
 	}
+	// A matched Kit plan must not fetch effort metadata again. Both variants
+	// retain the Pi prompt and pin codec, with only the requested disk effort.
+	calls = nil
+	runner := makeRunner(&calls, "")
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		PiModel: "localmodels/qwen4",
+		Plan:    testWarmupPlan("low", "high"),
+	})
+	if err != nil || !done || len(calls) != 4 {
+		t.Fatalf("planned warmup failed: done=%t calls=%+v err=%v", done, calls, err)
+	}
+	for i, call := range calls {
+		if !reflect.DeepEqual(call, wantCalls[i]) {
+			t.Fatalf("planned pin %d = %+v, want %+v", i, call, wantCalls[i])
+		}
+	}
+
 }
 
-func TestResolvePrefixWarmupEffortsEdgeCases(t *testing.T) {
+func TestPrefixWarmupRunnerPrefillsVoiceLastAndOnlyOnDisk(t *testing.T) {
 	t.Parallel()
-	// Disjoint model and server capabilities: avoid unsupported explicit efforts.
-	ram, disk := resolvePrefixWarmupEfforts(
-		localmodels.PrefixWarmupTarget{Efforts: []string{"low", "xhigh"}, DefaultEffort: "low"},
-		localmodels.PolyStrataReasoningEffortMeta{EffortPosition: "start", SupportedEfforts: []string{"high", "max"}, DefaultEffort: "high"},
-	)
-	if ram != "" || len(disk) != 0 {
-		t.Fatalf("disjoint = (%q, %v), want (\"\", nil)", ram, disk)
+	voice := map[string]any{"instructions": "Voice rules\n\n## Call Context\n- Room: \"\"", "anchor": "## Call Context", "effort": "none"}
+	run := func(t *testing.T, voice any, plan *localmodels.PrefixWarmupPlan) (order []string, voiceCalls int) {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			bundle := map[string]any{
+				"version": 1, "marker": lingercontext.StaticPrefixEndMarker, "compact_max_context_tokens": 128 * 1024,
+				"prefixes": map[string]any{
+					"meta":      map[string]any{"full": "META", "compact": "META"},
+					"alter_ego": map[string]any{"full": "ALTER", "compact": "ALTER"},
+				},
+			}
+			if voice != nil {
+				bundle["voice"] = voice
+			}
+			_ = json.NewEncoder(w).Encode(bundle)
+		}))
+		defer server.Close()
+		runner := &PrefixWarmupRunner{
+			ContentURL: func() string { return server.URL + "/conn" },
+			PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+				return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+			},
+			ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+			HTTPClient:          server.Client(),
+			RunWarmup: func(_ context.Context, _ native.Profile, _, _, _, _ string, pin native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+				order = append(order, pin.ExtraBody["fixture_pin"]["name"].(string))
+				return nil
+			},
+			RunWarmupWithOptions: func(_ context.Context, _ native.Profile, opts native.PiPrefixWarmupOptions, file, _, effort string, pin native.PiWarmupRequest, mcp json.RawMessage) (int, error) {
+				voiceCalls++
+				order = append(order, "voice")
+				text, err := os.ReadFile(file)
+				options := pin.ExtraBody["fixture_pin"]
+				if err != nil || !strings.HasPrefix(string(text), "Voice rules") || !opts.ToolFree || !opts.AllowEffortClamp ||
+					effort != "none" || mcp != nil || options["resident"] != "disk" || options["anchor"] != "## Call Context" {
+					t.Errorf("voice step = (%q, %+v, %q, %v), err %v", text, opts, effort, options, err)
+				}
+				if voiceCalls == 1 {
+					return 0, os.ErrDeadlineExceeded
+				}
+				return 0, nil
+			},
+		}
+		done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+			PiModel: "localmodels/qwen4", Plan: plan,
+			BeginIdleStep: func(ctx, _ context.Context) (context.Context, func() bool, func(), error) {
+				// The first voice attempt loses its slot to a user's Run.
+				return ctx, func() bool { return voiceCalls == 1 }, func() {}, nil
+			},
+		})
+		if err != nil || !done {
+			t.Fatalf("Warmup = (%t, %v)", done, err)
+		}
+		return order, voiceCalls
 	}
 
-	// Partial overlap where model default is unsupported by server: fall back to common effort.
-	ram, disk = resolvePrefixWarmupEfforts(
-		localmodels.PrefixWarmupTarget{Efforts: []string{"low", "high"}, DefaultEffort: "low"},
-		localmodels.PolyStrataReasoningEffortMeta{EffortPosition: "start", SupportedEfforts: []string{"high"}, DefaultEffort: "high"},
-	)
-	if ram != "high" || len(disk) != 0 {
-		t.Fatalf("single overlap = (%q, %v), want (\"high\", nil)", ram, disk)
+	order, _ := run(t, voice, testWarmupPlan("low", "high"))
+	if got := strings.Join(order, ","); got != "linger-meta,linger-alter-ego,linger-meta-high,linger-alter-ego-high,voice,voice" {
+		t.Fatalf("order = %s, want voice last and retried after a preemption", got)
 	}
-
-	// Empty model efforts + omitted server default: do not duplicate unknown default.
-	ram, disk = resolvePrefixWarmupEfforts(
-		localmodels.PrefixWarmupTarget{},
-		localmodels.PolyStrataReasoningEffortMeta{EffortPosition: "start", SupportedEfforts: []string{"low", "high"}},
-	)
-	if ram != "" || len(disk) != 0 {
-		t.Fatalf("missing default = (%q, %v), want (\"\", nil)", ram, disk)
-	}
-
-	// Empty model efforts + declared server default: exclude default and none.
-	ram, disk = resolvePrefixWarmupEfforts(
-		localmodels.PrefixWarmupTarget{},
-		localmodels.PolyStrataReasoningEffortMeta{EffortPosition: "start", SupportedEfforts: []string{"off", "high", "max"}, DefaultEffort: "high"},
-	)
-	if ram != "" || len(disk) != 1 || disk[0] != "max" {
-		t.Fatalf("server fallback = (%q, %v), want (\"\", [max])", ram, disk)
+	for name, tc := range map[string]struct {
+		voice any
+		plan  *localmodels.PrefixWarmupPlan
+	}{
+		"older Agent Service":     {nil, testWarmupPlan("low", "high")},
+		"anchor not in the text":  {map[string]any{"instructions": "Voice rules", "anchor": "## Call Context", "effort": "none"}, testWarmupPlan("low", "high")},
+		"no disk step from a Kit": {voice, testWarmupPlan("low")},
+	} {
+		if _, calls := run(t, tc.voice, tc.plan); calls != 0 {
+			t.Fatalf("%s: voice steps = %d, want 0", name, calls)
+		}
 	}
 }
 
@@ -1049,44 +1019,31 @@ func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
 	}))
 	defer contentServer.Close()
 
-	polyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/status" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"reasoning_effort":{"effort_position":"start","default_effort":"low","supported_efforts":["low","xhigh"]}}`))
-	}))
-	defer polyServer.Close()
-
-	var layer1Pins []native.StrataPinSpec
-	var layer2Pins []native.StrataPinSpec
+	var layer1Pins []native.PiWarmupRequest
+	var layer2Pins []native.PiWarmupRequest
 	runner := &PrefixWarmupRunner{
 		ContentURL:          func() string { return contentServer.URL + "/conn" },
 		ManagedMCPExtension: "/tmp/pi-mcp.mjs",
 		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
 			return lingercontext.ProviderInstallation{ExecutablePath: "/tmp/pi"}, true
 		},
-		TempBase:           t.TempDir(),
-		HTTPClient:         contentServer.Client(),
-		EndpointHTTPClient: polyServer.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, _ string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		TempBase:   t.TempDir(),
+		HTTPClient: contentServer.Client(),
+
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, _ string, _ string, _ string, pin native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			layer1Pins = append(layer1Pins, pin)
 			return nil
 		},
-		RunRoomWarmup: func(_ context.Context, _ native.Profile, _ native.PiPrefixWarmupOptions, _ string, _ string, _ string, pin native.StrataPinSpec, _ json.RawMessage) (int, error) {
+		RunWarmupWithOptions: func(_ context.Context, _ native.Profile, _ native.PiPrefixWarmupOptions, _ string, _ string, _ string, pin native.PiWarmupRequest, _ json.RawMessage) (int, error) {
 			layer2Pins = append(layer2Pins, pin)
 			return 250, nil
 		},
 	}
 
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
-		ModelID:         "qwen4",
-		PiModel:         "localmodels/qwen4",
-		Engine:          "polystrata",
-		EndpointBaseURL: polyServer.URL + "/v1",
-		Efforts:         []string{"low", "xhigh"},
-		DefaultEffort:   "low",
+		ModelID:      "qwen4",
+		PiModel:      "localmodels/qwen4",
+		EngineFamily: "polystrata", Plan: testWarmupPlan("low", "xhigh"),
 	})
 	if err != nil || !done {
 		t.Fatalf("Layer-1 Warmup = (%t, %v), want (true, nil)", done, err)
@@ -1095,9 +1052,6 @@ func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
 		t.Fatalf("len(layer1Pins) = %d, want 4 (2 ram + 2 disk)", len(layer1Pins))
 	}
 	for _, pin := range layer1Pins {
-		if pin.RequireTransactional {
-			t.Fatalf("Layer-1 pin %+v unexpectedly set RequireTransactional=true", pin)
-		}
 		raw, marshalErr := json.Marshal(pin)
 		if marshalErr != nil {
 			t.Fatal(marshalErr)
@@ -1107,7 +1061,7 @@ func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
 		}
 	}
 
-	tokens, err := runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{
+	tokens, err := runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{Request: roomRequestFixture(),
 		Model:        "localmodels/qwen4",
 		Effort:       "low",
 		Engine:       "polystrata",
@@ -1117,21 +1071,8 @@ func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
 	if err != nil || tokens != 250 {
 		t.Fatalf("Layer-2 WarmupRoomPrefix = (%d, %v), want (250, nil)", tokens, err)
 	}
-	wantLayer2Pin := native.StrataPinSpec{
-		Name:                 "linger-room-ephemeral",
-		PrefillOnly:          true,
-		Resident:             "cache",
-		RequireTransactional: true,
-	}
-	if len(layer2Pins) != 1 || layer2Pins[0] != wantLayer2Pin {
-		t.Fatalf("layer2Pins = %+v, want [%+v]", layer2Pins, wantLayer2Pin)
-	}
-	rawLayer2, err := json.Marshal(layer2Pins[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(rawLayer2), `"require_transactional":true`) {
-		t.Fatalf("Layer-2 pin JSON = %s, want require_transactional:true", rawLayer2)
+	if len(layer2Pins) != 1 || !reflect.DeepEqual(layer2Pins[0], roomRequestFixture()) {
+		t.Fatalf("room request: %+v", layer2Pins)
 	}
 }
 
@@ -1201,7 +1142,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 		ContextViewsDir:     contextViewsDir,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, model, _ string, _ native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, _ string, instructionsFile, model, _ string, _ native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
 			// Pin must be cleared before warmup completes so no Run observes an unconfirmed pin.
 			if got := cache.Get(model); got != nil {
 				t.Fatalf("cache should be cleared during warmup, got %#v", got)
@@ -1227,7 +1168,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-24k",
 		PiModel:       model24K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if err != nil || !done {
@@ -1252,7 +1193,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err = deferredRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-24k",
 		PiModel:       model24K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if err != nil || done {
@@ -1268,7 +1209,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-24k",
 		PiModel:       model24K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if err == nil || done {
@@ -1286,7 +1227,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err = earlyFailRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-24k",
 		PiModel:       model24K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if err != nil || !done {
@@ -1303,7 +1244,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-128k",
 		PiModel:       model128K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 128 * 1024,
 	})
 	if err != nil || !done {
@@ -1325,7 +1266,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4-24k",
 		PiModel:       model24K,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if err != nil || !done {
@@ -1382,7 +1323,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     oldViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			select {
 			case <-inFirstRun:
 			default:
@@ -1398,7 +1339,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		_, err := firstRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 			ModelID:       "qwen4",
 			PiModel:       model,
-			Engine:        "polystrata",
+			Plan:          testWarmupPlan("low"),
 			ContextTokens: 24 * 1024,
 		})
 		firstDone <- err
@@ -1415,14 +1356,14 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     newViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			return nil
 		},
 	}
 	if done, err := secondRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       model,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	}); err != nil || !done {
 		t.Fatalf("second Warmup = (%t, %v)", done, err)
@@ -1449,7 +1390,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 		ContextViewsDir:     oldViews,
 		PinnedSkills:        cache,
 		HTTPClient:          server.Client(),
-		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 			cancel()
 			return nil
 		},
@@ -1457,7 +1398,7 @@ func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
 	done, err := canceledRunner.Warmup(canceledCtx, localmodels.PrefixWarmupTarget{
 		ModelID:       "qwen4",
 		PiModel:       model,
-		Engine:        "polystrata",
+		Plan:          testWarmupPlan("low"),
 		ContextTokens: 24 * 1024,
 	})
 	if done || !errors.Is(err, context.Canceled) {
@@ -1486,18 +1427,11 @@ type pinnedSkillsLocalModels struct {
 	managedPiDir    string
 }
 
-func (m *pinnedSkillsLocalModels) PiModelEffectiveContextWindow(piModel string) int {
+func (m *pinnedSkillsLocalModels) ResolvePiModel(piModel string) localmodels.PiModelBinding {
 	if localmodels.NormalizeLocalPiModel(piModel) == "localmodels-lib-qwen4/Qwen4-24K" {
-		return m.effectiveWindow
+		return localmodels.PiModelBinding{LoadedWindow: m.effectiveWindow, Directory: m.managedPiDir}
 	}
-	return 0
-}
-
-func (m *pinnedSkillsLocalModels) ManagedPiDirFor(piModel string) string {
-	if localmodels.NormalizeLocalPiModel(piModel) == "localmodels-lib-qwen4/Qwen4-24K" {
-		return m.managedPiDir
-	}
-	return ""
+	return localmodels.PiModelBinding{}
 }
 
 func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
@@ -1622,7 +1556,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 				t.Fatal(err)
 			}
 			d.applyLocalModelPiProfile(&spec)
-			spec.ContextWindow = d.resolveLocalModelContextWindowForSpec(spec)
+			d.applyLocalModelPiProfile(&spec)
 			d.applyPinnedMinimalSkills(&spec)
 			if !spec.SkillsIndexed {
 				t.Fatalf("%s: SkillsIndexed = false, want true", tc.name)
@@ -1645,7 +1579,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.applyLocalModelPiProfile(&supersetSpec)
-	supersetSpec.ContextWindow = d.resolveLocalModelContextWindowForSpec(supersetSpec)
+	d.applyLocalModelPiProfile(&supersetSpec)
 	d.applyPinnedMinimalSkills(&supersetSpec)
 	if !supersetSpec.SkillsIndexed || !strings.HasPrefix(supersetSpec.SystemPrompt, warmupBeforeAnchor) ||
 		!strings.HasSuffix(supersetSpec.SystemPrompt, "\n\nDynamicMeta\n\n"+wantExtraBlock) {
@@ -1667,7 +1601,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded128K.applyLocalModelPiProfile(&spec128K)
-	spec128K.ContextWindow = reloaded128K.resolveLocalModelContextWindowForSpec(spec128K)
+	reloaded128K.applyLocalModelPiProfile(&spec128K)
 	reloaded128K.applyPinnedMinimalSkills(&spec128K)
 	if spec128K.ContextWindow != 128*1024 || spec128K.SkillsIndexed || strings.Contains(spec128K.SystemPrompt, "<skills>") {
 		t.Fatalf("128K live posture should not inject minimal skills: ContextWindow=%d SkillsIndexed=%t prompt=%q",
@@ -1681,7 +1615,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 			t.Fatal(err)
 		}
 		reloaded128K.applyLocalModelPiProfile(&specDefault128K)
-		specDefault128K.ContextWindow = reloaded128K.resolveLocalModelContextWindowForSpec(specDefault128K)
+		reloaded128K.applyLocalModelPiProfile(&specDefault128K)
 		reloaded128K.applyPinnedMinimalSkills(&specDefault128K)
 		if specDefault128K.ContextWindow != 128*1024 || specDefault128K.SkillsIndexed || strings.Contains(specDefault128K.SystemPrompt, "<skills>") {
 			t.Fatalf("selector=%q 128K live posture should resolve via DefaultModel and skip minimal skills: ContextWindow=%d SkillsIndexed=%t",
@@ -1704,7 +1638,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 	disabledDaemon.applyLocalModelPiProfile(&specDisabled)
-	specDisabled.ContextWindow = disabledDaemon.resolveLocalModelContextWindowForSpec(specDisabled)
+	disabledDaemon.applyLocalModelPiProfile(&specDisabled)
 	disabledDaemon.applyPinnedMinimalSkills(&specDisabled)
 	if specDisabled.SkillsIndexed || strings.Contains(specDisabled.SystemPrompt, "<skills>") {
 		t.Fatalf("DisableMicroPrefix=true on 24K should skip pinned skills: SkillsIndexed=%t prompt=%q",
@@ -1717,7 +1651,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.applyLocalModelPiProfile(&missingSpec)
-	missingSpec.ContextWindow = d.resolveLocalModelContextWindowForSpec(missingSpec)
+	d.applyLocalModelPiProfile(&missingSpec)
 	d.applyPinnedMinimalSkills(&missingSpec)
 	if missingSpec.SkillsIndexed || strings.Contains(missingSpec.SystemPrompt, "<skills>") {
 		t.Fatalf("missing skill should fall back: SkillsIndexed=%t prompt=%q", missingSpec.SkillsIndexed, missingSpec.SystemPrompt)
@@ -1751,7 +1685,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 	if wantFP != gotFP {
 		t.Fatalf("concurrent warmup changed preparation fingerprint: want=%s got=%s", wantFP, gotFP)
 	}
-	wantSpec.ContextWindow = d.resolveLocalModelContextWindowForSpec(wantSpec)
+	d.applyLocalModelPiProfile(&wantSpec)
 	d.applyPinnedMinimalSkills(&wantSpec)
 	if !wantSpec.SkillsIndexed || !strings.HasPrefix(wantSpec.SystemPrompt, warmupBeforeAnchor) {
 		t.Fatalf("post-fingerprint applyPinnedMinimalSkills failed: SkillsIndexed=%t prompt=%q", wantSpec.SkillsIndexed, wantSpec.SystemPrompt)
@@ -1768,7 +1702,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.applyLocalModelPiProfile(&baseSpec)
-	baseSpec.ContextWindow = d.resolveLocalModelContextWindowForSpec(baseSpec)
+	d.applyLocalModelPiProfile(&baseSpec)
 
 	preparedSpec := baseSpec
 	prePinnedPrompt := preparedSpec.SystemPrompt
@@ -1849,7 +1783,7 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 		done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 			ModelID:       "qwen4",
 			PiModel:       model,
-			Engine:        "polystrata",
+			Plan:          testWarmupPlan("low"),
 			ContextTokens: 24 * 1024,
 		})
 		if done || err == nil {
@@ -1867,7 +1801,7 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 		done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 			ModelID:       "qwen4",
 			PiModel:       model,
-			Engine:        "polystrata",
+			Plan:          testWarmupPlan("low"),
 			ContextTokens: 24 * 1024,
 		})
 		if !done || err != nil {
@@ -1923,15 +1857,8 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 			ContextViewsDir:     viewsDir,
 			PinnedSkills:        cache,
 			HTTPClient:          server.Client(),
-			ProbeEffortMeta: func(context.Context, localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta {
-				return localmodels.PolyStrataReasoningEffortMeta{
-					EffortPosition:   "start",
-					DefaultEffort:    "low",
-					SupportedEfforts: []string{"low", "high"},
-				}
-			},
-			RunWarmup: func(ctx context.Context, _ native.Profile, _, _, _, _ string, pin native.StrataPinSpec, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
-				if pin.Resident == "disk" {
+			RunWarmup: func(ctx context.Context, _ native.Profile, _, _, _, _ string, pin native.PiWarmupRequest, _ json.RawMessage, _ ...native.PiPrefixWarmupOptions) error {
+				if pin.ExtraBody["fixture_pin"]["resident"] == "disk" {
 					seenDuringDisk = cache.Get(model)
 					cancelWarmup()
 					return ctx.Err()
@@ -1941,12 +1868,8 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 		}
 
 		done, err := runner.Warmup(warmupCtx, localmodels.PrefixWarmupTarget{
-			ModelID:       "qwen4",
-			PiModel:       model,
-			Engine:        "polystrata",
-			ContextTokens: 24 * 1024,
-			Efforts:       []string{"low", "high"},
-			DefaultEffort: "low",
+			ModelID: "qwen4",
+			PiModel: model, Plan: testWarmupPlan("low", "high"), ContextTokens: 24 * 1024,
 		})
 		if done || !errors.Is(err, context.Canceled) {
 			t.Fatalf("disk-canceled Warmup = (%t, %v), want (false, context.Canceled)", done, err)
@@ -2097,7 +2020,7 @@ func TestPrepareRoomPrefixWarmupTargetAlignsPinnedMinimalSkills(t *testing.T) {
 		"input":{"type":"text","text":"Hi"}
 	}`)
 
-	d := &Daemon{
+	d := &Daemon{localModels: &fakeLocalModels{engines: map[string]string{model64K: "polystrata"}},
 		executor:            provider.Executor{RuntimeHomeRoot: t.TempDir()},
 		pinnedMinimalSkills: cache,
 	}
@@ -2215,7 +2138,7 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 				cancelWarmup()
 				return nil, nil, nil
 			},
-			RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
+			RunWarmup: func(context.Context, native.Profile, string, string, string, string, native.PiWarmupRequest, json.RawMessage, ...native.PiPrefixWarmupOptions) error {
 				runCalls.Add(1)
 				return nil
 			},
@@ -2224,7 +2147,7 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 		done, err := runner.Warmup(warmupCtx, localmodels.PrefixWarmupTarget{
 			ModelID:       "qwen4",
 			PiModel:       model,
-			Engine:        "polystrata",
+			Plan:          testWarmupPlan("low"),
 			ContextTokens: 24 * 1024,
 		})
 		if done || !errors.Is(err, context.Canceled) {
@@ -2274,7 +2197,7 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 			done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
 				ModelID:       "qwen4",
 				PiModel:       model,
-				Engine:        "polystrata",
+				Plan:          testWarmupPlan("low"),
 				ContextTokens: 24 * 1024,
 			})
 			resCh <- warmupResult{done: done, err: err}
@@ -2317,7 +2240,7 @@ func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
 		done, err := runner.Warmup(canceledCtx, localmodels.PrefixWarmupTarget{
 			ModelID:       "qwen4",
 			PiModel:       model,
-			Engine:        "polystrata",
+			Plan:          testWarmupPlan("low"),
 			ContextTokens: 24 * 1024,
 		})
 		if done || !errors.Is(err, context.Canceled) {
@@ -2436,6 +2359,7 @@ func TestApplyPinnedMinimalSkillsAndRoomWarmupSeparateContextWorkspace(t *testin
 
 		for _, engine := range []string{localmodels.EngineOMLX, "polystrata"} {
 			t.Run(engine, func(t *testing.T) {
+				d.localModels = fakePolyStrataLibrary{engine: engine, contextWindow: 64 * 1024}
 				rawSpec := resolveSeparateSpec(t, 64*1024, engine)
 
 				// Live Pi path: applyPinnedMinimalSkills + EffectivePiSystemPrompt(executor RunSpec).
@@ -2508,6 +2432,7 @@ func TestApplyPinnedMinimalSkillsAndRoomWarmupSeparateContextWorkspace(t *testin
 		d := &Daemon{
 			executor:            provider.Executor{RuntimeHomeRoot: t.TempDir()},
 			pinnedMinimalSkills: native.NewPinnedMinimalSkillsCache(),
+			localModels:         fakePolyStrataLibrary{engine: localmodels.EngineOMLX, contextWindow: 128 * 1024},
 		}
 		rawSpec := resolveSeparateSpec(t, 128*1024, localmodels.EngineOMLX)
 
@@ -2562,7 +2487,7 @@ func TestPrefixWarmupRunnerForwardsWarmupOptions(t *testing.T) {
 	defer server.Close()
 
 	type captured struct {
-		pin  native.StrataPinSpec
+		pin  native.PiWarmupRequest
 		dir  string
 		opts native.PiPrefixWarmupOptions
 	}
@@ -2575,16 +2500,9 @@ func TestPrefixWarmupRunnerForwardsWarmupOptions(t *testing.T) {
 		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
 		DisableMicroPrefix:  true,
 		HTTPClient:          server.Client(),
-		ProbeEffortMeta: func(context.Context, localmodels.PrefixWarmupTarget) localmodels.PolyStrataReasoningEffortMeta {
-			return localmodels.PolyStrataReasoningEffortMeta{
-				EffortPosition:   "start",
-				DefaultEffort:    "low",
-				SupportedEfforts: []string{"low", "high"},
-			}
-		},
-		RunWarmup: func(_ context.Context, _ native.Profile, dir, _, _, _ string, pin native.StrataPinSpec, _ json.RawMessage, opts ...native.PiPrefixWarmupOptions) error {
+		RunWarmup: func(_ context.Context, _ native.Profile, dir, _, _, _ string, pin native.PiWarmupRequest, _ json.RawMessage, opts ...native.PiPrefixWarmupOptions) error {
 			if len(opts) != 1 {
-				t.Fatalf("expected 1 PiPrefixWarmupOptions for pin %s, got %d", pin.Name, len(opts))
+				t.Fatalf("expected 1 PiPrefixWarmupOptions for pin %s, got %d", pin.ExtraBody["fixture_pin"]["name"], len(opts))
 			}
 			calls = append(calls, captured{pin: pin, dir: dir, opts: opts[0]})
 			return nil
@@ -2596,8 +2514,7 @@ func TestPrefixWarmupRunnerForwardsWarmupOptions(t *testing.T) {
 		PiModel:       "localmodels-lib-qwen4/Qwen4-64K",
 		Engine:        "polystrata",
 		ContextTokens: 64 * 1024,
-		Efforts:       []string{"low", "high"},
-		DefaultEffort: "low",
+		Plan:          testWarmupPlan("low", "high"),
 	})
 	if err != nil || !done {
 		t.Fatalf("Warmup = (%t, %v), want (true, nil)", done, err)
@@ -2607,7 +2524,7 @@ func TestPrefixWarmupRunnerForwardsWarmupOptions(t *testing.T) {
 	}
 	for i, c := range calls {
 		if c.opts.ContextWindow != 64*1024 || !c.opts.DisableMicroPrefix || c.opts.ScratchDir != c.dir || c.opts.WorkDir != c.dir {
-			t.Fatalf("call[%d] (%s) forwarded unexpected opts: %+v (dir=%q)", i, c.pin.Name, c.opts, c.dir)
+			t.Fatalf("call[%d] (%s) forwarded unexpected opts: %+v (dir=%q)", i, c.pin.ExtraBody["fixture_pin"]["name"], c.opts, c.dir)
 		}
 	}
 }

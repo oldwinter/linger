@@ -35,6 +35,7 @@ export type SystemWorkloadKind =
   | "memory"
   | "agent_memory"
   | "profile_insight"
+  | "personal_pulse"
   | "voice"
   | "approval"
   | "look_around"
@@ -242,6 +243,7 @@ const SYSTEM_WORKLOAD_KINDS: ReadonlySet<SystemWorkloadKind> = new Set([
   "memory",
   "agent_memory",
   "profile_insight",
+  "personal_pulse",
   "voice",
   "approval",
   "look_around",

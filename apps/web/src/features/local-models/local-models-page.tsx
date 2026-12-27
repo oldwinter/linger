@@ -148,6 +148,7 @@ import {
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
+import { independentKitModel } from "@/features/rooms/members/runtime-model-label";
 import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
@@ -159,6 +160,7 @@ import {
   localMultimodalActionMutationKey,
   localMultimodalStatusQueryKey,
   localMultimodalStatusQueryOptions,
+  normalizeMultimodalStatus,
   refreshLocalComputerModels,
   type LocalModelAction,
   type LocalModelActionInput,
@@ -230,6 +232,11 @@ import {
 import { ResetDefaultsActionButton } from "./locmodel-ux-lingerx/reset-defaults-action";
 
 const offlinePollIntervalMs = 5_000;
+
+function setupAction(view?: LocalModelsView) {
+  if (view?.reason?.code === "TOOL_INACTIVE") return m.libraryEnable;
+  if (view?.reason?.code === "TOOL_NOT_INSTALLED") return m.librarySetup;
+}
 
 function isModelSourceOffline(
   data: ModelSourceView | undefined,
@@ -777,7 +784,7 @@ function ComputerModels({
   const refresh = useMutation<
     LocalModelsRefreshAccepted,
     Error,
-    { automatic?: boolean; reconnected?: boolean } | undefined
+    { automatic?: boolean; reconnected?: boolean; setupAt?: string } | undefined
   >({
     mutationFn: () => refreshLocalComputerModels(client, tenantId, computerId),
     mutationKey: localModelsRefreshMutationKey(tenantId, computerId),
@@ -818,8 +825,18 @@ function ComputerModels({
   const { mutate: triggerRefresh } = refresh;
   function recheckMemory() {
     if (refresh.isPending) return;
-    triggerRefresh(undefined);
+    triggerRefresh(
+      view && setupAction(view) ? { setupAt: view.observed_at } : undefined,
+    );
   }
+  // Setup is acknowledged before download. Keep the action busy until the
+  // Computer reports a new snapshot, even if an immediate refetch is stale.
+  const settingUp =
+    refresh.isSuccess &&
+    refresh.variables?.setupAt !== undefined &&
+    refresh.variables.setupAt === view?.observed_at &&
+    Boolean(setupAction(view)) &&
+    !offline;
   const canRecheck = Boolean(
     view?.available && view.viewer_is_owner && !offline,
   );
@@ -1295,7 +1312,7 @@ function ComputerModels({
                 onRefresh={recheckMemory}
                 onSwitchToByok={status ? () => changeTab("byok") : undefined}
                 handoff={handoff}
-                rechecking={refresh.isPending}
+                rechecking={refresh.isPending || settingUp}
                 setDialog={setDialog}
                 status={status}
                 switching={switching}
@@ -1561,6 +1578,13 @@ function Library({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
   });
+  const multimodalStatus = useMemo(
+    () =>
+      multimodalStatusQuery.data === undefined
+        ? undefined
+        : normalizeMultimodalStatus(multimodalStatusQuery.data),
+    [multimodalStatusQuery.data],
+  );
   const hardwareAccelQuery = useQuery({
     ...localHardwareAccelQueryOptions(client, tenantId, computerId),
     enabled: view.available && view.viewer_is_owner,
@@ -1600,10 +1624,13 @@ function Library({
       });
     },
     onSuccess: (response) => {
-      queryClient.setQueryData(
-        localMultimodalStatusQueryKey(tenantId, computerId),
-        response.status,
-      );
+      const normalized = normalizeMultimodalStatus(response?.status);
+      if (normalized.computer_id === computerId) {
+        queryClient.setQueryData(
+          localMultimodalStatusQueryKey(tenantId, computerId),
+          normalized,
+        );
+      }
     },
   });
   const find = (modelId: string) =>
@@ -2015,8 +2042,13 @@ function Library({
     : libraryUnavailableCopy(view.reason?.code, name, t, {
         modelSourceUnavailable,
       });
+  const independent =
+    status?.mode === "local"
+      ? independentKitModel(status.runtime_model)
+      : undefined;
+  const setup = setupAction(view);
   const canRetryUnavailable =
-    !offline && !readOnly && view.reason?.code === "TOOL_FAILED";
+    !offline && !readOnly && (view.reason?.code === "TOOL_FAILED" || setup);
   const pendingSwitchTarget = pendingSwitch
     ? find(pendingSwitch.modelId)
     : undefined;
@@ -2113,7 +2145,7 @@ function Library({
 
   const pageStorageFootprint = buildPageStorageSegments(
     view,
-    multimodalStatusQuery.data,
+    multimodalStatus,
     t,
   );
 
@@ -2288,12 +2320,14 @@ function Library({
       );
     }
   }
-  const liveMultimodalModels = multimodalStatusQuery.data?.available
-    ? (multimodalStatusQuery.data.models ?? [])
-    : [];
+  const liveMultimodalModels =
+    multimodalStatus?.available === true &&
+    Array.isArray(multimodalStatus.models)
+      ? multimodalStatus.models
+      : [];
   const retrievalCount =
     liveMultimodalModels.length > 0
-      ? liveMultimodalModels.filter((item) => item.modality === "retrieval")
+      ? liveMultimodalModels.filter((item) => item?.modality === "retrieval")
           .length
       : isUnifiedHost
         ? 2
@@ -2301,20 +2335,22 @@ function Library({
   const mediaCount =
     liveMultimodalModels.length > 0
       ? liveMultimodalModels.filter(
-          (item) => item.modality === "image" || item.modality === "video",
+          (item) => item?.modality === "image" || item?.modality === "video",
         ).length
       : isUnifiedHost
         ? 3
         : 0;
   const ocrCount =
     liveMultimodalModels.length > 0
-      ? liveMultimodalModels.filter((item) => item.modality === "ocr").length
+      ? liveMultimodalModels.filter((item) => item?.modality === "ocr").length
       : 1;
   const asrCount = voiceCounts.asrTotal ?? 0;
   const ttsCount = voiceCounts.ttsTotal ?? 0;
-  const liveCustomCount = multimodalStatusQuery.data?.available
-    ? (multimodalStatusQuery.data.custom_models?.length ?? 0)
-    : null;
+  const liveCustomCount =
+    multimodalStatus?.available === true &&
+    Array.isArray(multimodalStatus.custom_models)
+      ? multimodalStatus.custom_models.length
+      : null;
   const angleCounts: LocalModelAngleCounts = {
     all:
       allChatGroups.length +
@@ -2335,9 +2371,10 @@ function Library({
   const showCrossPlatformInAll =
     !isUnifiedHost &&
     Boolean(
-      multimodalStatusQuery.data?.available &&
-      ((multimodalStatusQuery.data.engines?.length ?? 0) > 0 ||
-        (multimodalStatusQuery.data.models?.length ?? 0) > 0),
+      multimodalStatus?.available === true &&
+      ((Array.isArray(multimodalStatus.engines) &&
+        multimodalStatus.engines.length > 0) ||
+        liveMultimodalModels.length > 0),
     );
   const matchesChatFilters = (group: ModelCardGroup) =>
     isGroupMatchingFilters(group, activeFilterCriteria, view);
@@ -2388,6 +2425,9 @@ function Library({
         <Notice>{t(m.readOnlyNotice, { name })}</Notice>
       ) : null}
 
+      {independent ? (
+        <Notice>{t(m.independentKit, { model: independent })}</Notice>
+      ) : null}
       {unavailable ? (
         <EmptyState
           action={
@@ -2410,7 +2450,7 @@ function Library({
                     onClick={onRefresh}
                     size="compact"
                   >
-                    {t(commonMessages.tryAgain)}
+                    {t(setup ?? commonMessages.tryAgain)}
                   </Button>
                 ) : null}
                 {modelSourceUnavailable && !readOnly ? (
@@ -2421,7 +2461,11 @@ function Library({
               </div>
             ) : undefined
           }
-          title={unavailable.title}
+          title={
+            independent && view.reason?.code === "TOOL_NOT_INSTALLED"
+              ? t(m.libraryOnDevice, { computer: name })
+              : unavailable.title
+          }
         >
           {unavailable.body}
         </EmptyState>
@@ -2452,7 +2496,7 @@ function Library({
                 <LiveHardwareBudgetBar
                   client={client}
                   computerId={computerId}
-                  liveMultimodalStatus={multimodalStatusQuery.data}
+                  liveMultimodalStatus={multimodalStatus}
                   offline={offline}
                   tenantId={tenantId}
                   view={view}
@@ -2618,7 +2662,7 @@ function Library({
               <MultimodalBudgetSection
                 actionError={multimodalError}
                 hideSummaryBar
-                liveStatus={multimodalStatusQuery.data}
+                liveStatus={multimodalStatus}
                 offline={offline}
                 onManageAction={(request) => multimodalAction.mutate(request)}
                 pendingTargetKey={multimodalPendingKey}
@@ -2630,7 +2674,7 @@ function Library({
                   actionError={multimodalError}
                   focus="all"
                   hardwareAccel={hardwareAccelQuery.data}
-                  liveStatus={multimodalStatusQuery.data}
+                  liveStatus={multimodalStatus}
                   offline={offline}
                   onManageAction={(request) => multimodalAction.mutate(request)}
                   pendingTargetKey={multimodalPendingKey}
@@ -2659,7 +2703,7 @@ function Library({
               {computerId ? (
                 <LocalAiTopologyPanel
                   computerId={computerId}
-                  liveMultimodalStatus={multimodalStatusQuery.data}
+                  liveMultimodalStatus={multimodalStatus}
                   offline={offline}
                   status={status}
                   tenantId={tenantId}
@@ -2700,7 +2744,7 @@ function Library({
               actionError={multimodalError}
               focus="retrieval"
               hardwareAccel={hardwareAccelQuery.data}
-              liveStatus={multimodalStatusQuery.data}
+              liveStatus={multimodalStatus}
               offline={offline}
               onManageAction={(request) => multimodalAction.mutate(request)}
               pendingTargetKey={multimodalPendingKey}
@@ -2712,7 +2756,7 @@ function Library({
               actionError={multimodalError}
               computerId={computerId}
               hardwareAccel={hardwareAccelQuery.data}
-              liveStatus={multimodalStatusQuery.data}
+              liveStatus={multimodalStatus}
               offline={offline}
               onManageAction={(request) => multimodalAction.mutate(request)}
               onOpenVisionModels={() => {
@@ -2729,7 +2773,7 @@ function Library({
               actionError={multimodalError}
               focus="media"
               hardwareAccel={hardwareAccelQuery.data}
-              liveStatus={multimodalStatusQuery.data}
+              liveStatus={multimodalStatus}
               offline={offline}
               onManageAction={(request) => multimodalAction.mutate(request)}
               pendingTargetKey={multimodalPendingKey}

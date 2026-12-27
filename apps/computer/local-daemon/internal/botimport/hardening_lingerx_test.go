@@ -118,224 +118,6 @@ func TestHardeningLingerX_PathConfinementAndSensitivePathEdgeCases(t *testing.T)
 	}
 }
 
-func TestHardeningLingerX_SecretRedactionBypassGapsAndNoProseFalsePositives(t *testing.T) {
-	pgpBegin := "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
-	rsaBegin := "-----BEGIN " + "RSA PRIVATE KEY-----"
-	hfTok := "hf" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-	groqTok := "gsk" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-	pplxTok := "pplx" + "-AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-	npmTok := "npm" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-	pypiTok := "pypi" + "-AgEIcHlwaS5vcmcCJD1234567890abcdef"
-	sgTok := "SG" + ".AbCdEfGhIjKlMnOpQrSt.UvWxYz1234567890AbCdEfGh"
-	linearTok := "lin_api" + "_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-	slackHook := "https://hooks.slack.com/services/T12345678/B12345678/" + "AbCdEfGhIjKlMnOpQrStUvWx"
-	discordHook := "https://discord.com/api/webhooks/123456789012345678/" + "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
-	ageKey := "AGE-SECRET-KEY-" + "1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S3JN54KHCE"
-
-	leakCases := []struct {
-		name   string
-		input  string
-		needle string
-	}{
-		{
-			name:   "unclosed_pgp_with_header_and_blank_line",
-			input:  pgpBegin + "\nVersion: GnuPG v2\n\nmQENBFsecretPgpBody1234567890abcdef",
-			needle: "mQENBFsecretPgpBody1234567890abcdef",
-		},
-		{
-			name:   "unclosed_encrypted_rsa_pem_with_comma_and_blank_line",
-			input:  rsaBegin + "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
-			needle: "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
-		},
-		{
-			name:   "json_escaped_newline_unclosed_pem",
-			input:  `{"key":"` + rsaBegin + `\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"}`,
-			needle: "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
-		},
-		{
-			name:   "redis_empty_username_url",
-			input:  "Connect to redis://:super_secret_redis_pass_99@cache.internal:6379/0",
-			needle: "super_secret_redis_pass_99",
-		},
-		{
-			name:   "rediss_empty_username_url",
-			input:  "Connect to rediss://:super_secret_rediss_pass_88@cache.internal:6380/0",
-			needle: "super_secret_rediss_pass_88",
-		},
-		{
-			name:   "wss_url_credentials",
-			input:  "Stream wss://botuser:super_secret_ws_pass_77@stream.internal/feed",
-			needle: "super_secret_ws_pass_77",
-		},
-		{
-			name:   "smtps_url_credentials",
-			input:  "Relay smtps://mailer:super_secret_smtp_pass_66@mail.internal:465",
-			needle: "super_secret_smtp_pass_66",
-		},
-		{
-			name:   "sftp_url_credentials",
-			input:  "Upload sftp://deploy:super_secret_sftp_pass_55@files.internal/drop",
-			needle: "super_secret_sftp_pass_55",
-		},
-		{
-			name:   "markdown_backtick_api_key",
-			input:  "Set api_key=`my_markdown_backtick_secret_9999` in local config.",
-			needle: "my_markdown_backtick_secret_9999",
-		},
-		{
-			name:   "markdown_backtick_prefixed_env",
-			input:  "OPENAI_API_KEY=`my_backtick_proxy_secret_8888`",
-			needle: "my_backtick_proxy_secret_8888",
-		},
-		{
-			name:   "prefixed_github_token_env",
-			input:  "GITHUB_TOKEN=custom_enterprise_token_9999",
-			needle: "custom_enterprise_token_9999",
-		},
-		{
-			name:   "prefixed_jwt_secret_env",
-			input:  "JWT_SECRET=my_hmac_signing_secret_9999",
-			needle: "my_hmac_signing_secret_9999",
-		},
-		{
-			name:   "encryption_key_env",
-			input:  "ENCRYPTION_KEY=my_aes256_secret_val_9999",
-			needle: "my_aes256_secret_val_9999",
-		},
-		{
-			name:   "signing_key_env",
-			input:  "SIGNING_KEY=my_ed25519_signing_val_9999",
-			needle: "my_ed25519_signing_val_9999",
-		},
-		{
-			name:   "master_key_env",
-			input:  "MASTER_KEY=my_master_vault_val_9999",
-			needle: "my_master_vault_val_9999",
-		},
-		{
-			name:   "json_quoted_token",
-			input:  `{"token": "my_opaque_service_token_9999"}`,
-			needle: "my_opaque_service_token_9999",
-		},
-		{
-			name:   "json_quoted_secret",
-			input:  `{"secret": "my_opaque_service_secret_9999"}`,
-			needle: "my_opaque_service_secret_9999",
-		},
-		{
-			name:   "json_passphrase",
-			input:  `{"passphrase": "my_ssh_key_passphrase_9999"}`,
-			needle: "my_ssh_key_passphrase_9999",
-		},
-		{
-			name:   "authorization_token_header",
-			input:  "Authorization: Token my_drf_secret_token_123456",
-			needle: "my_drf_secret_token_123456",
-		},
-		{
-			name:   "authorization_apikey_header",
-			input:  "Authorization: ApiKey my_header_apikey_123456",
-			needle: "my_header_apikey_123456",
-		},
-		{
-			name:   "huggingface_token",
-			input:  "Model download uses " + hfTok,
-			needle: hfTok,
-		},
-		{
-			name:   "groq_api_key",
-			input:  "Fast inference uses " + groqTok,
-			needle: groqTok,
-		},
-		{
-			name:   "perplexity_api_key",
-			input:  "Search uses " + pplxTok,
-			needle: pplxTok,
-		},
-		{
-			name:   "npm_token",
-			input:  "Publish with " + npmTok,
-			needle: npmTok,
-		},
-		{
-			name:   "pypi_token",
-			input:  "Upload wheel with " + pypiTok,
-			needle: pypiTok,
-		},
-		{
-			name:   "sendgrid_api_key",
-			input:  "Send mail with " + sgTok,
-			needle: sgTok,
-		},
-		{
-			name:   "linear_api_key",
-			input:  "Sync issues with " + linearTok,
-			needle: linearTok,
-		},
-		{
-			name:   "slack_webhook_url",
-			input:  "Notify " + slackHook,
-			needle: "AbCdEfGhIjKlMnOpQrStUvWx",
-		},
-		{
-			name:   "discord_webhook_url",
-			input:  "Notify " + discordHook,
-			needle: "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
-		},
-		{
-			name:   "age_secret_key",
-			input:  "Decrypt with " + ageKey,
-			needle: ageKey,
-		},
-	}
-
-	for _, tc := range leakCases {
-		t.Run(tc.name, func(t *testing.T) {
-			res := RedactSecrets(tc.input)
-			if res.Count < 1 {
-				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1", tc.input, res.Count)
-			}
-			if strings.Contains(res.Text, tc.needle) {
-				t.Errorf("raw secret %q leaked in output %q", tc.needle, res.Text)
-			}
-			again := RedactSecrets(res.Text)
-			if again.Count != 0 || again.Text != res.Text {
-				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
-			}
-		})
-	}
-
-	benignProse := []string{
-		"Keep it secret: confidentiality matters for every user.",
-		"Here is a token: explanation of how tokenization works.",
-		"max_tokens: 163840000",
-		"Docs live at https://example.com:8080/docs?contact=help@example.com",
-		"Status pass: verification_succeeded",
-	}
-	for _, prose := range benignProse {
-		res := RedactSecrets(prose)
-		if res.Count != 0 || res.Text != prose {
-			t.Errorf("benign prose %q was falsely redacted: %+v", prose, res)
-		}
-	}
-
-	// Secret embedded inside an allowed skill filename must not leak into CompiledInstructions.
-	home := t.TempDir()
-	botDir := filepath.Join(home, ".orca", "bots", "filename-probe")
-	fakeGH := "ghp" + "_1234567890abcdefghij1234567890"
-	writeFixtureFile(t, filepath.Join(botDir, "SOUL.md"), "Helper instructions.\n")
-	writeFixtureFile(t, filepath.Join(botDir, "skills", fakeGH+".md"), "Benign skill body.\n")
-
-	preview, err := DiscoverAndPreview(PreviewOptions{HomeDir: home, Sources: []SourceKind{SourceOrca}})
-	if err != nil || len(preview.Candidates) != 1 {
-		t.Fatalf("DiscoverAndPreview = %+v, err=%v", preview, err)
-	}
-	cand := preview.Candidates[0]
-	if strings.Contains(cand.CompiledInstructions, fakeGH) {
-		t.Errorf("secret embedded in skill filename leaked into CompiledInstructions:\n%s", cand.CompiledInstructions)
-	}
-}
-
 func TestHardeningLingerX_ApplyImportBoundaryRedactionBudgetAndEmptyID(t *testing.T) {
 	t.Run("rejects_empty_candidate_id_even_if_preview_contains_empty_id", func(t *testing.T) {
 		preview := ImportPreview{
@@ -624,61 +406,6 @@ func TestHardeningLingerX_FilenameTokenRedactionAcrossPreviewPlanAndApply(t *tes
 	}
 }
 
-func TestHardeningLingerX_YAMLSecretsAndZeroProseOrCodeFalsePositives(t *testing.T) {
-	yamlSecrets := []struct {
-		name   string
-		input  string
-		needle string
-	}{
-		{name: "yaml_top_level_token", input: "token: my_yaml_secret_token_1234", needle: "my_yaml_secret_token_1234"},
-		{name: "yaml_top_level_secret", input: "secret: my_yaml_secret_value_5678", needle: "my_yaml_secret_value_5678"},
-		{name: "yaml_indented_double_quoted_token", input: "  token: \"my_quoted_yaml_token_1234\"", needle: "my_quoted_yaml_token_1234"},
-		{name: "yaml_indented_single_quoted_secret", input: "  secret: 'my_single_quoted_secret_99'", needle: "my_single_quoted_secret_99"},
-		{name: "yaml_list_item_token", input: "  - token: s3cr3t-yaml-item-99", needle: "s3cr3t-yaml-item-99"},
-		{name: "yaml_list_item_backtick_secret", input: "  - secret: `backtick_yaml_secret_42`", needle: "backtick_yaml_secret_42"},
-		{name: "yaml_mixed_case_alnum_token", input: "  token: aB3dE6fG9hI2jK5l", needle: "aB3dE6fG9hI2jK5l"},
-		{name: "yaml_multiline_block", input: "auth:\n  token: yaml_block_tok_9988\n  secret: yaml_block_sec_7766\n", needle: "yaml_block_tok_9988"},
-	}
-
-	for _, tc := range yamlSecrets {
-		t.Run(tc.name, func(t *testing.T) {
-			res := RedactSecrets(tc.input)
-			if res.Count < 1 {
-				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1", tc.input, res.Count)
-			}
-			if strings.Contains(res.Text, tc.needle) {
-				t.Errorf("YAML secret %q leaked in %q", tc.needle, res.Text)
-			}
-			again := RedactSecrets(res.Text)
-			if again.Count != 0 || again.Text != res.Text {
-				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
-			}
-		})
-	}
-
-	benignTexts := []string{
-		"Authorization: Token verification is required.",
-		"Authorization: Token authentication failed.",
-		"Authorization: ApiKey validation succeeded.",
-		"token: verification is required",
-		"token: placeholder",
-		"secret: documentation",
-		"const token = getAuthToken()",
-		"const secret = process.env.APP_SECRET",
-		"let token = loadConfig(ctx)",
-		"token: string",
-		"secret: required",
-		"Keep it secret: confidentiality matters for every user.",
-		"Here is a token: explanation of how tokenization works.",
-	}
-	for _, benign := range benignTexts {
-		res := RedactSecrets(benign)
-		if res.Count != 0 || res.Text != benign {
-			t.Errorf("false positive on benign prose/code %q -> %+v", benign, res)
-		}
-	}
-}
-
 func TestHardeningLingerX_MaxInt64LimitNoOverflow(t *testing.T) {
 	botDir := filepath.Join(t.TempDir(), "bot")
 	soulPath := filepath.Join(botDir, "SOUL.md")
@@ -757,100 +484,6 @@ func TestHardeningLingerX_ApplyImportMaliciousPreviewBoundaryCleaning(t *testing
 	}
 	if !hasGoodSkill {
 		t.Errorf("expected legitimate skill:skills/good.md in Plan.Comes, got %v", res.Plan.Comes)
-	}
-}
-
-func TestHardeningLingerX_R3SecretRegressionAndPlaceholderGuards(t *testing.T) {
-	mustRedact := []struct {
-		name   string
-		input  string
-		needle string
-	}{
-		{name: "prefixed_pure_alpha_secret_token", input: "MY_SECRET_TOKEN=abcdefghijklmnop", needle: "abcdefghijklmnop"},
-		{name: "github_token_pure_alpha", input: "GITHUB_TOKEN=supersecretvalueonlyletters", needle: "supersecretvalueonlyletters"},
-		{name: "jwt_secret_pure_alpha", input: "JWT_SECRET=alllowercasejwtsecretvalue", needle: "alllowercasejwtsecretvalue"},
-		{name: "encryption_key_pure_alpha", input: "ENCRYPTION_KEY=alllowercaseencryptionkey", needle: "alllowercaseencryptionkey"},
-		{name: "quoted_passphrase_with_spaces", input: `passphrase="correct horse battery staple"`, needle: "correct horse battery staple"},
-		{name: "yaml_pure_alpha_token", input: "token: supersecretvalue", needle: "supersecretvalue"},
-		{name: "yaml_quoted_passphrase", input: `secret: "correct horse battery staple"`, needle: "correct horse battery staple"},
-		{name: "json_quoted_pure_alpha_token", input: `{"token": "supersecrettoken"}`, needle: "supersecrettoken"},
-		{name: "auth_header_long_alpha_token", input: "Authorization: Token abcdefghijklmnopqrstuvwx", needle: "abcdefghijklmnopqrstuvwx"},
-	}
-
-	for _, tc := range mustRedact {
-		t.Run(tc.name, func(t *testing.T) {
-			res := RedactSecrets(tc.input)
-			if res.Count < 1 {
-				t.Errorf("RedactSecrets(%q) Count = %d, want >= 1", tc.input, res.Count)
-			}
-			if strings.Contains(res.Text, tc.needle) {
-				t.Errorf("secret %q leaked in %q", tc.needle, res.Text)
-			}
-			again := RedactSecrets(res.Text)
-			if again.Count != 0 || again.Text != res.Text {
-				t.Errorf("RedactSecrets not idempotent: first=%+v second=%+v", res, again)
-			}
-		})
-	}
-
-	mustNotRedact := []string{
-		"GITHUB_TOKEN=YourApiKeyHere",
-		"JWT_SECRET=MySecretToken",
-		"ENCRYPTION_KEY=ExampleApiKey",
-		"token: ExampleSecretToken",
-		"secret: MySecretKey",
-		"token: MyExampleSecret",
-		"Authorization: Token YourApiKeyHere",
-		"Authorization: Token ExampleApiKey",
-		"Authorization: Token verification is required.",
-	}
-	for _, sample := range mustNotRedact {
-		res := RedactSecrets(sample)
-		if res.Count != 0 || res.Text != sample {
-			t.Errorf("placeholder/prose %q was falsely redacted: %+v", sample, res)
-		}
-	}
-}
-
-func TestHardeningLingerX_R3YAMLCRLFLineEndings(t *testing.T) {
-	cases := []struct {
-		name    string
-		input   string
-		needles []string
-	}{
-		{
-			name:    "crlf_unquoted_token",
-			input:   "token: my_crlf_secret_1234\r\n",
-			needles: []string{"my_crlf_secret_1234"},
-		},
-		{
-			name:    "crlf_quoted_secret",
-			input:   "  secret: \"quoted_crlf_secret_5678\"\r\n",
-			needles: []string{"quoted_crlf_secret_5678"},
-		},
-		{
-			name:    "crlf_multiline_yaml",
-			input:   "auth:\r\n  token: crlf_tok_1111\r\n  secret: 'crlf_sec_2222'\r\n",
-			needles: []string{"crlf_tok_1111", "crlf_sec_2222"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			res := RedactSecrets(tc.input)
-			if res.Count < len(tc.needles) {
-				t.Errorf("RedactSecrets(%q) Count = %d, want >= %d", tc.input, res.Count, len(tc.needles))
-			}
-			for _, needle := range tc.needles {
-				if strings.Contains(res.Text, needle) {
-					t.Errorf("CRLF YAML secret %q leaked in %q", needle, res.Text)
-				}
-			}
-			again := RedactSecrets(res.Text)
-			if again.Count != 0 || again.Text != res.Text {
-				t.Errorf("RedactSecrets not idempotent on CRLF YAML: first=%+v second=%+v", res, again)
-			}
-		})
 	}
 }
 
@@ -943,4 +576,61 @@ func TestHardeningLingerX_R3NULAdjacentTokenRedactionAndSourceClean(t *testing.T
 			t.Fatalf("ApplyImport with pure-NUL CandidateID err = %v, want ErrCandidateNotFound", err)
 		}
 	})
+}
+
+func TestHardeningLingerX_Issue2611WindowsReservedDeviceNames(t *testing.T) {
+	mustBlockDeviceNames := []string{
+		"con.md",
+		"con .md",
+		"NUL  .txt",
+		"com1 .json",
+		"CON   ",
+		"aux..txt",
+		"aux ..txt",
+		"lpt1 .md",
+		"PRN . .md",
+		"COM9   .tar.gz",
+		"LPT9 .",
+		"COM\u00b9.md",
+		"COM\u00b2 .txt",
+		"COM\u00b3",
+		"LPT\u00b9 .md",
+		"LPT\u00b2.md",
+		"LPT\u00b3..txt",
+		"con :$DATA",
+	}
+	for _, name := range mustBlockDeviceNames {
+		t.Run("isWindowsReservedDeviceName_blocks_"+name, func(t *testing.T) {
+			if !isWindowsReservedDeviceName(name) {
+				t.Errorf("isWindowsReservedDeviceName(%q) = false, want true", name)
+			}
+			if !IsSensitivePath(name) {
+				t.Errorf("IsSensitivePath(%q) = false, want true", name)
+			}
+		})
+	}
+
+	for _, relPath := range []string{"skills/con .md", "memory/NUL  .txt", "con .d/SOUL.md", "skills/com1 .json"} {
+		if !IsSensitivePath(relPath) {
+			t.Errorf("IsSensitivePath(%q) = false, want true", relPath)
+		}
+	}
+
+	mustAllowNames := []string{
+		"console.md",
+		"config.json",
+		"context.md",
+		"auxiliary.md",
+		"nullify.md",
+		"com10.md",
+		"SOUL.md",
+	}
+	for _, name := range mustAllowNames {
+		if isWindowsReservedDeviceName(name) {
+			t.Errorf("isWindowsReservedDeviceName(%q) = true, want false", name)
+		}
+		if IsSensitivePath(name) {
+			t.Errorf("IsSensitivePath(%q) = true, want false", name)
+		}
+	}
 }

@@ -29,11 +29,35 @@ const (
 )
 
 type roomSendPayload struct {
-	RoomID          string   `json:"room_id"`
-	Text            string   `json:"text"`
-	ReplyToID       *string  `json:"reply_to_id,omitempty"`
-	UploadIDs       []string `json:"upload_ids,omitempty"`
-	ObserveDelivery bool     `json:"observe_delivery,omitempty"`
+	RoomID               string   `json:"room_id"`
+	Text                 string   `json:"text"`
+	ReplyToID            *string  `json:"reply_to_id,omitempty"`
+	UploadIDs            []string `json:"upload_ids,omitempty"`
+	ObserveDelivery      bool     `json:"observe_delivery,omitempty"`
+	PreserveDraft        bool     `json:"preserveDraft,omitempty"`
+	PreserveDraftSnake   bool     `json:"preserve_draft,omitempty"`
+	ClientMessageID      string   `json:"clientMessageId,omitempty"`
+	ClientMessageIDSnake string   `json:"client_message_id,omitempty"`
+}
+
+func (p roomSendPayload) effectivePreserveDraft() bool {
+	return p.PreserveDraft || p.PreserveDraftSnake
+}
+
+func (p roomSendPayload) effectiveClientMessageID() (string, error) {
+	camel := strings.TrimSpace(p.ClientMessageID)
+	snake := strings.TrimSpace(p.ClientMessageIDSnake)
+	if camel != "" && snake != "" && camel != snake {
+		return "", errors.New("corebridge: conflicting clientMessageId and client_message_id")
+	}
+	id := camel
+	if id == "" {
+		id = snake
+	}
+	if id != "" && !state.IsValidClientMessageID(id) {
+		return "", errors.New("corebridge: invalid clientMessageId")
+	}
+	return id, nil
 }
 
 // Only a failed connection attempt proves this request never reached the host.

@@ -8,14 +8,17 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -52,6 +56,7 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-activity reactive state holder backed by mobile/corebridge over JNI.
@@ -68,6 +73,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     val experimentalFeatures = ExperimentalFeaturesStore(application)
     val powerObserver = DevicePowerObserver(application.applicationContext)
     val uxPrefs = UxPreferencesStore(application.applicationContext)
+    private val appShortcutsManager = AppShortcutsManager(application.applicationContext)
+    private val workspaceAlertTracker = WorkspaceAlertTracker()
+    private val unlockCatchUpPolicy = UnlockCatchUpPolicy()
+    private val unlockCatchUpInFlight = AtomicBoolean(false)
+    private val screenStateObserver = ScreenStateObserver(
+        appContext = application.applicationContext,
+        onScreenOff = ::handleScreenOff,
+        onUserPresent = ::handleUserPresent,
+    )
     private val hapticDriver = AndroidHapticDriver(application.applicationContext)
     private val _flipMutedHintActive = MutableStateFlow(false)
     val flipMutedHintActive: StateFlow<Boolean> = _flipMutedHintActive.asStateFlow()
@@ -87,7 +101,39 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             AttachmentImageLoader.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         }
     }
-    private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
+    private val draftTouchRegistry = DraftEditorTouchRegistry()
+    // A: Single serial IO dispatcher shared by BOTH ScopedDrafts writes and cold share disk reads
+    // so queued LRU eviction flushes strictly complete before any cold share read executes.
+    private val draftIoDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val draftStoreReader by lazy {
+        KeystoreSecretStore(
+            context = application.applicationContext,
+            prefsFile = KeystoreSecretStore.DRAFTS_PREFS_FILE,
+            keyAlias = KeystoreSecretStore.DRAFTS_KEY_ALIAS,
+            syncCommit = false,
+        )
+    }
+    private val legacyDraftStore by lazy { KeystoreSecretStore(application.applicationContext) }
+    // P2-3 + A: Wrap ScopedDrafts persistence adapter directly in LingerAppViewModel (0 bytes diff
+    // on ScopedDrafts.kt) on draftIoDispatcher so completed disk writes/deletes retire pending entries!
+    private val drafts = ScopedDrafts(
+        scope = viewModelScope,
+        read = { key -> draftStoreReader.get(key)?.decodeToString() },
+        write = { key, text ->
+            if (text.isEmpty()) {
+                draftStoreReader.delete(key)
+            } else {
+                draftStoreReader.set(key, text.encodeToByteArray())
+            }
+            draftTouchRegistry.onPersisted(key, text)
+        },
+        io = draftIoDispatcher,
+        deletePrefix = { prefix -> draftStoreReader.deleteByPrefix(prefix) },
+        clearStorage = {
+            draftStoreReader.clearAll()
+            legacyDraftStore.deleteByPrefix("draft.")
+        },
+    )
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
@@ -263,9 +309,198 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         override fun onServiceNotificationUpdateFailed(token: Long) {
-            voiceNotifCoordinator.onServiceNotificationUpdateFailed(token)
+            voiceNotifCoordinator.onServiceNotificationUpdateFailed(token) {
+                VoiceCallForegroundService.stop(getApplication())
+            }
+        }
+
+        override fun onServiceNotificationPosted(token: Long, lockScreenPrivate: Boolean) {
+            voiceNotifCoordinator.onServiceNotificationPosted(token, lockScreenPrivate)
         }
     }
+
+    private val notificationActionCallbacks = object : NotificationActionCallbacks {
+        override fun isBiometricLockEnforced(): Boolean {
+            val core = _uiState.value.core
+            return core.prefs.biometricLock || core.biometricLocked
+        }
+
+        override fun onDirectReplyFromNotification(
+            scope: NotificationTargetScope,
+            text: String,
+            actionRequestId: String,
+            notificationId: Int,
+            onOutcome: (NotificationActionOutcome) -> Unit,
+        ) {
+            val state = _uiState.value
+            val roomId = scope.roomId
+            if (roomId == null ||
+                state.core.biometricLocked ||
+                state.core.prefs.biometricLock ||
+                state.restricted ||
+                state.workspaceBlocked ||
+                state.core.pairingEnded ||
+                state.core.suspended ||
+                !matchesLiveWorkspace(scope.hostKey, scope.workspaceKey, state) ||
+                !state.canWriteRoom(roomId)
+            ) {
+                onOutcome(NotificationActionOutcome.FALLBACK_OPEN_APP)
+                return
+            }
+            if (isLocalDemoRoom(roomId)) {
+                sendMessage(
+                    roomId = roomId,
+                    text = text,
+                    clearComposerDraft = false,
+                    clientMessageId = actionRequestId,
+                )
+                onOutcome(NotificationActionOutcome.SUCCEEDED)
+                return
+            }
+            if (!state.nativeCoreActive) {
+                onOutcome(NotificationActionOutcome.FAILED_DEFINITE_PRE_DELIVERY)
+                return
+            }
+            sendMessage(
+                roomId = roomId,
+                text = text,
+                clearComposerDraft = false,
+                clientMessageId = actionRequestId,
+                observeAlways = { resp, dispatchedToCore ->
+                    // #5: Strictly split pre-dispatch vs post-dispatch failures (post-dispatch STALE_SCOPE -> UNCERTAIN).
+                    onOutcome(
+                        NotificationActionPolicy.classifyDispatchedOutcome(
+                            dispatchedToCore = dispatchedToCore,
+                            ok = resp.ok,
+                            code = resp.code,
+                        ),
+                    )
+                },
+            )
+        }
+
+        override fun onApprovalDecisionFromNotification(
+            scope: NotificationTargetScope,
+            approve: Boolean,
+            actionRequestId: String,
+            notificationId: Int,
+            onOutcome: (NotificationActionOutcome) -> Unit,
+        ) {
+            val state = _uiState.value
+            val roomId = scope.roomId
+            val decisionId = scope.approvalId
+            val expectedVersion = scope.expectedVersion
+            if (roomId == null ||
+                decisionId == null ||
+                state.core.biometricLocked ||
+                state.core.prefs.biometricLock ||
+                state.restricted ||
+                state.workspaceBlocked ||
+                state.core.pairingEnded ||
+                state.core.suspended ||
+                !matchesLiveWorkspace(scope.hostKey, scope.workspaceKey, state) ||
+                !state.canWriteRoom(roomId)
+            ) {
+                onOutcome(NotificationActionOutcome.FALLBACK_OPEN_APP)
+                return
+            }
+            val pending = (state.liveScope.pendingDecisions + state.roomsScope.pendingDecisions)
+                .firstOrNull { it.roomId == roomId && it.card.decisionId == decisionId }
+            if (pending == null) {
+                onOutcome(NotificationActionOutcome.FALLBACK_OPEN_APP)
+                return
+            }
+            // P1-5: Strictly require posted notification expectedVersion to match live card version.
+            if (!NotificationActionPolicy.isApprovalVersionMatch(
+                    payloadExpectedVersion = expectedVersion,
+                    liveCardVersion = pending.card.version,
+                    liveCardPending = pending.card.isPending,
+                )
+            ) {
+                onOutcome(NotificationActionOutcome.VERSION_MISMATCH_REVIEW)
+                return
+            }
+            val decoded = pending.card.decodeTyped()
+            // Outbound message cards always require full in-app visual review before sending.
+            if ((decoded.payload as? DecisionCardPayload.ConnectorWrite)?.kind == "message") {
+                onOutcome(NotificationActionOutcome.FALLBACK_OPEN_APP)
+                return
+            }
+            val verb = if (approve) DecisionVerb.APPROVE else DecisionVerb.DENY
+            val submission = DecisionSubmission(decision = verb, expectedVersion = requireNotNull(expectedVersion))
+                .sanitizedFor(decoded, state.core.currentActorId())
+            if (submission == null) {
+                onOutcome(NotificationActionOutcome.FALLBACK_OPEN_APP)
+                return
+            }
+            submitDecision(
+                roomId = roomId,
+                decisionId = decisionId,
+                submission = submission,
+                origin = state,
+                onDone = { ok, errCode ->
+                    val dispatchedToCore = errCode != PRE_DISPATCH_REJECTED_CODE
+                    onOutcome(
+                        NotificationActionPolicy.classifyDispatchedOutcome(
+                            dispatchedToCore = dispatchedToCore,
+                            ok = ok,
+                            code = errCode,
+                        ),
+                    )
+                },
+            )
+        }
+
+        override fun onDirectReplyTerminal(
+            replyId: String,
+            outcome: NotificationActionOutcome,
+        ) {
+            val cleanId = replyId.trim()
+            if (cleanId.isEmpty()) return
+            when (outcome) {
+                NotificationActionOutcome.SUCCEEDED -> {
+                    if (pendingReplyTap?.replyId == cleanId) {
+                        pendingReplyTap = null
+                    }
+                    val matching = _uiState.value.pendingDirectReplyConfirmation
+                        ?.takeIf { it.replyId == cleanId }
+                    clearPendingDirectReplyIfMatching(cleanId)
+                    if (matching != null) {
+                        PushBridgeHost.cancelDirectReplyRecovery(
+                            getApplication(),
+                            matching.recoveryNotificationTag,
+                            matching.recoveryNotificationId,
+                        )
+                    }
+                }
+                NotificationActionOutcome.FAILED_DELIVERY_UNCERTAIN -> {
+                    if (NotificationActionBridge.actionLedger.isDismissed(cleanId)) {
+                        clearPendingDirectReplyIfMatching(cleanId)
+                        val recoverySlot = NotificationActionPolicy.directReplyRecoverySlot(cleanId)
+                        PushBridgeHost.cancelDirectReplyRecovery(getApplication(), recoverySlot.tag, recoverySlot.id)
+                    } else {
+                        updatePendingDirectReplyStatus(
+                            replyId = cleanId,
+                            status = DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN,
+                            errorMessage = null,
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    private data class DynamicShortcutsInput(
+        val rooms: List<RoomListItemDto>,
+        val biometricLocked: Boolean,
+        val biometricLockEnabled: Boolean,
+        val restricted: Boolean,
+        val hasWorkspaceOwner: Boolean,
+        val hasLiveConnectedOwnership: Boolean,
+        val hostKey: String,
+        val workspaceKey: String,
+    )
 
     private data class VoiceContinuityInputs(
         val callActive: Boolean,
@@ -276,6 +511,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val phase: VoiceSessionPhase,
         val proximityEnabled: Boolean,
         val flipToMuteEnabled: Boolean,
+        val lockScreenPrivate: Boolean,
         val coreSuspended: Boolean,
         val retryEpoch: Long,
     )
@@ -284,9 +520,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var appInBackground: Boolean = false
     private val _lockedVoiceContinuation = MutableStateFlow<LockedVoiceCallContinuation?>(null)
     private val _voiceNotifRetryEpoch = MutableStateFlow(0L)
+    private val _voiceCleanupForcePrivate = MutableStateFlow(false)
+    private val voiceForceReconcilePending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val voiceNotifCoordinator = VoiceCallNotificationCoordinator()
     private val nativeBiometricLockTracker = NativeBiometricLockSyncTracker()
     private val biometricPromptGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val privacyEdgeDetector = PrivacyRisingEdgeDetector()
 
     /**
      * Hosted in ViewModelStore (matching AndroidX Biometric 1.1.0 `BiometricViewModel` lifetime)
@@ -332,63 +571,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         lockedSession = _lockedVoiceContinuation.value?.session,
     )
 
-    init {
-        runCatching { powerObserver.start() }
-        runCatching { networkObserver.start() }
-        runCatching { application.registerComponentCallbacks(memoryCallbacks) }
-        VoiceCallControlBridge.register(voiceCallServiceCallbacks)
-        // A deep link, native navigation event or lock can replace the call
-        // without going through the voice screen's Back handler.
-        viewModelScope.launch {
-            var lastDiscoveryEligible = false
-            _uiState.collect { current ->
-                reconcileRunStopState(current)
-                val discoveryEligible = current.nativeCoreActive && current.allowsNativeAction("discovery.start")
-                if (discoveryEligible && !lastDiscoveryEligible) {
-                    val retry = discoveryGate.reconcileNow()
-                    if (retry is DiscoveryCommand.START) applyDiscoveryCommand(retry)
-                }
-                lastDiscoveryEligible = discoveryEligible
-                val session = current.activeVoiceSession ?: return@collect
-                if (!current.hasVoiceSurface(session)) voiceClient.endCall()
-            }
-        }
-        viewModelScope.launch {
-            combine(
-                _uiState,
-                voiceController.state,
-                uxPrefs.state,
-                _lockedVoiceContinuation,
-                _voiceNotifRetryEpoch,
-            ) { ui, voice, prefs, lockedCont, retryEpoch ->
-                val rawCallerName = when {
-                    lockedCont != null -> lockedCont.callerName
-                    ui.route is AppRoute.Voice -> ui.route.roomName
-                    else -> ui.minimizedVoice?.roomName.orEmpty()
-                }
-                VoiceContinuityInputs(
-                    callActive = VoiceCallServicePolicy.isCallActive(ui, voice, lockedCont?.session),
-                    sessionId = ui.activeVoiceSession?.sessionId ?: lockedCont?.session?.sessionId ?: voice.sessionId.orEmpty(),
-                    rawCallerName = rawCallerName,
-                    muted = voice.muted,
-                    speakerOn = voice.speakerOn,
-                    phase = voice.phase,
-                    proximityEnabled = prefs.proximityEarpieceEnabled,
-                    flipToMuteEnabled = prefs.flipToMuteEnabled,
-                    coreSuspended = ui.core.suspended,
-                    retryEpoch = retryEpoch,
-                )
-            }
-                .distinctUntilChanged()
-                .collect { inputs ->
-                    reconcileVoiceContinuity(inputs)
-                }
-        }
-    }
-
     private var bootStarted = false
     private var pendingPush: PendingPush? = null // Main, consumed once in the foreground
+    @Volatile private var pendingShortcutAction: ShortcutActionTarget? = null
+    @Volatile private var pendingNotificationNavigation: PendingNotificationNavigation? = null
+    @Volatile private var pendingReplyTap: PendingReplyTap? = null
+    @Volatile private var activeLiveSubTab: String = "overview"
+    private val liveApprovalFocusSeq = java.util.concurrent.atomic.AtomicLong()
+    private val _liveApprovalFocus = MutableStateFlow<LiveApprovalFocusRequest?>(null)
+    val liveApprovalFocus: StateFlow<LiveApprovalFocusRequest?> = _liveApprovalFocus.asStateFlow()
+    private val _shortcutsRetryEpoch = MutableStateFlow(0L)
+    private var shortcutsRetryJob: Job? = null
     private val startupHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
+    private val startupReconnectHost = java.util.concurrent.atomic.AtomicReference<HostProfileDto?>()
+    private val startupReconnectInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastSyncedGoPrivacyEpoch = java.util.concurrent.atomic.AtomicLong(-1L)
     private val hostRequest = java.util.concurrent.atomic.AtomicLong()
     private val hosts = HostConnection(
         { type, payload -> CoreBridge.dispatch(type, payload) }, ::afterNativeDisconnect,
@@ -430,6 +627,24 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val roomDetailsCache get() = cacheFor(_uiState.value)
     private val demoUnreadOverrides = ConcurrentHashMap<String, Long>()
     private val previousWorkStatuses = ConcurrentHashMap<String, String>()
+
+    // Snapshot revisions can be shared by several updates while Go coalesces
+    // events. Serialize the local JNI read and commit, including equal revisions.
+    private val snapshotLock = Any()
+    private var authenticating = false // guarded by snapshotLock
+    @Volatile private var scopedBridge = false
+    private val legacyOwners get() = if (scopedBridge) null else cacheOwners
+    private val cacheOwners by lazy {
+        val prefs = getApplication<Application>().getSharedPreferences("workspace_cache_owners", 0)
+        HostCacheOwners({ prefs.getString(it, null) }, { slot, value -> prefs.edit().putString(slot, value).commit() })
+    }
+    // Settings can enqueue before it enters the shared client lane.
+    private val lockGeneration = java.util.concurrent.atomic.AtomicLong()
+    private var toolReturn: Pair<String, AppRoute.RoomChat>? = null
+    // An interrupted request may have reached the connector. Never retry the same approval
+    // automatically, including when another copy of the card is visible in Live.
+    internal val reviewEdits = ReviewEdits()
+    private val outboundAttempts = mutableSetOf<OutboundAttempt>()
 
     /** More/Settings connection management actions (SettingsController.kt). */
     val settings = SettingsController(
@@ -473,6 +688,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         useClient = { block -> voiceClient.start(block) },
         changeClient = { block ->
             startupHost.set(null)
+            startupReconnectHost.set(null)
+            startupReconnectInFlight.set(false)
             val ticket = hostRequest.incrementAndGet()
             voiceClient.change {
                 if (ticket == hostRequest.get() && !_uiState.value.restricted) block()
@@ -480,17 +697,106 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         },
         onSignedOut = {
             biometricPromptGeneration.incrementAndGet()
+            startupReconnectHost.set(null)
+            startupReconnectInFlight.set(false)
+            NotificationActionBridge.actionLedger.clear()
+            pendingReplyTap = null
+            stashedSystemShare = null
+            _voiceCleanupForcePrivate.value = false
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.reset()
+            _uiState.update {
+                it.copy(
+                    pendingDirectReplyConfirmation = null,
+                    pendingSystemShare = null,
+                    pendingShareOverflow = null,
+                )
+            }
+            BriefingPlaybackService.stop(getApplication())
+            appShortcutsManager.clear()
+            workspaceAlertTracker.reset()
+            PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
+            unlockCatchUpPolicy.reset()
             clearPerHostCaches(clearPersistedDrafts = true)
             resetToConnect()
         },
-        onHostUnpaired = { hostId -> drafts.clearPrefix(hostDraftPrefix(hostId)) },
+        onHostUnpaired = { hostId ->
+            startupReconnectHost.set(null)
+            startupReconnectInFlight.set(false)
+            val current = _uiState.value
+            val unpairedActiveHost = current.core.activeHost?.id?.trim() == hostId
+            pendingReplyTap = if (unpairedActiveHost) null else pendingReplyTap?.takeUnless { it.hostKey == hostId }
+            if (unpairedActiveHost) {
+                stashedSystemShare = null
+            }
+            _uiState.update { st ->
+                val pending = st.pendingDirectReplyConfirmation
+                val nextReply = if (pending != null && (unpairedActiveHost || pending.hostId == hostId)) {
+                    null
+                } else {
+                    pending
+                }
+                val nextShare = if (unpairedActiveHost) null else st.pendingSystemShare
+                val nextOverflow = if (unpairedActiveHost) null else st.pendingShareOverflow
+                if (nextReply != st.pendingDirectReplyConfirmation ||
+                    nextShare != st.pendingSystemShare ||
+                    nextOverflow != st.pendingShareOverflow
+                ) {
+                    st.copy(
+                        pendingDirectReplyConfirmation = nextReply,
+                        pendingSystemShare = nextShare,
+                        pendingShareOverflow = nextOverflow,
+                    )
+                } else {
+                    st
+                }
+            }
+            if (unpairedActiveHost) {
+                _voiceCleanupForcePrivate.value = false
+                _briefingForcePrivate.value = false
+                briefingTrackSyncCoordinator.reset()
+                _lockedVoiceContinuation.value = null
+                voiceClient.endCall()
+                VoiceCallForegroundService.stop(getApplication())
+                BriefingPlaybackService.stop(getApplication())
+                PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
+            } else {
+                // P2-4 + P2-8: Unpairing inactive host B clears notifications without revoking active host A,
+                // AND forces private/redacted reconciliation on any surviving active voice call AND briefing!
+                PushBridgeHost.cancelAllForPrivacyTightening(getApplication())
+                _briefingForcePrivate.value = true
+                BriefingPlaybackBridge.refreshPrivacyNotification()
+                if (isVoiceCallActive()) {
+                    _voiceCleanupForcePrivate.value = true
+                    forceVoiceCallReconcile()
+                }
+            }
+            draftTouchRegistry.clearPrefix(hostDraftPrefix(hostId))
+            drafts.clearPrefix(hostDraftPrefix(hostId))
+        },
         onBiometricLocked = {
             biometricPromptGeneration.incrementAndGet()
+            pendingReplyTap = null
+            val openShare = _uiState.value.pendingSystemShare
+            if (openShare != null) {
+                stashedSystemShare = openShare
+            }
+            _uiState.update {
+                it.copy(
+                    pendingDirectReplyConfirmation = null,
+                    pendingSystemShare = null,
+                    pendingShareOverflow = null,
+                )
+            }
+            BriefingPlaybackBridge.refreshPrivacyNotification()
+            appShortcutsManager.clear()
             _lockedVoiceContinuation.value = null
             revokeHostWork()
             voiceClient.endCall()
         },
         onBiometricUnlocked = {
+            BriefingPlaybackBridge.refreshPrivacyNotification()
+            reconcilePendingSystemShare(_uiState.value)
             val cont = _lockedVoiceContinuation.value
             if (cont != null && _uiState.value.core.demoMode) {
                 val voice = voiceController.state.value
@@ -511,7 +817,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     voiceClient.endCall()
                 }
             }
-            if (!_uiState.value.core.demoMode) refreshScopes(workspaceScopes)
+            if (!_uiState.value.core.demoMode) {
+                // P2-K: Arm a fixed deadline after biometric unlock and consume ONLY once a
+                // real non-metadata full workspace refresh confirms completion.
+                unlockCatchUpPolicy.onBiometricUnlocked(SystemClock.elapsedRealtime())
+                maybeRunUnlockCatchUp(fromSettlement = true)
+            }
+            // R10 Fix #2: Ensure any privacy epoch bumped while locked is synced into Go on unlock.
+            syncNotificationPrivacyEpochToNative(PushBridgeHost.currentPrivacyEpoch())
             viewModelScope.launch { resumeNavigation() }
         },
     )
@@ -537,7 +850,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     val chatActions: ChatActionsController
         get() {
-            val target = modes.current?.target
+            val target = SystemShareIntentPolicy.canonicalDraftTarget(_uiState.value.core) ?: modes.current?.target
             chatController?.takeIf { target == chatTarget }?.let { return it }
             chatScope?.cancel()
             chatTarget = target
@@ -620,6 +933,296 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             desktopNotesProvider = { collectCachedLocalSnippets() },
             onShowToast = { msg, isError -> showToast(message = msg, isError = isError) },
         )
+    }
+
+    // In-memory-only hold for external ACTION_SEND shares arriving while biometric-locked or booting.
+    @Volatile private var stashedSystemShare: PendingSystemShare? = null
+    private val shareConfirmInFlight = AtomicBoolean(false)
+    private val _briefingForcePrivate = MutableStateFlow(false)
+    private val briefingTrackSyncCoordinator = BriefingTrackSyncCoordinator()
+    private val workspaceEntrySeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var workspaceControllerKey: Pair<String, Boolean>? = null
+    private var workspaceControllerInstance: WorkspaceController? = null
+
+    private val briefingPlaybackCallbacks = object : BriefingPlaybackBridgeCallbacks {
+        override fun isBriefingSessionSignedIn(): Boolean {
+            val st = _uiState.value
+            if (st.workspaceBlocked || st.restricted || st.core.pairingEnded) return false
+            return st.core.demoMode || st.core.activeHost != null || isStartupReconnectPending(st)
+        }
+
+        override fun isBriefingLockScreenPrivate(): Boolean =
+            uxPrefs.state.value.lockScreenPrivateNotifications
+
+        override fun isBriefingBiometricLocked(): Boolean =
+            _uiState.value.core.biometricLocked
+
+        override fun isBriefingBiometricLockEnabled(): Boolean =
+            _uiState.value.core.prefs.biometricLock
+
+        override fun isBriefingForcePrivate(): Boolean = _briefingForcePrivate.value
+
+        override fun isBriefingAutoPlayRequested(): Boolean = companion.briefing.value.autoPlayRequested
+
+        override fun activeBriefingChapterIndex(): Int? =
+            companion.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+
+        override fun currentBriefingPlayRequestGen(): Long = companion.currentPlayRequestGen()
+
+        override fun onBriefingExplicitPlayRequestedFromService(): Long = companion.requestExplicitPlay()
+
+        override fun onBriefingReloadCurrentChapterForPlayFromService() {
+            companion.loadBriefingChapterAudio(
+                chapterIndex = companion.briefing.value.chapterIndex,
+                autoPlay = true,
+            )
+        }
+
+        override fun onBriefingPlayingChangedFromService(playing: Boolean) {
+            companion.setBriefingPlaying(playing)
+        }
+
+        override fun onBriefingNextChapterFromService(): Boolean {
+            val cur = companion.briefing.value
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
+            return companion.nextBriefingChapter(autoPlay = shouldAutoPlay)
+        }
+
+        override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) {
+            val cur = companion.briefing.value
+            val runtimePhase = BriefingPlaybackBridge.runtime.value.snapshot.phase
+            val shouldAutoPlay = BriefingPlaybackPolicy.shouldAutoPlayOnChapterNavigation(
+                runtimePhase = runtimePhase,
+                controllerPlaying = cur.isPlaying,
+                controllerAutoPlayRequested = cur.autoPlayRequested,
+            )
+            companion.previousBriefingChapter(
+                currentChapterPosMs = currentPositionMs,
+                autoPlay = shouldAutoPlay,
+            )
+        }
+
+        override fun onBriefingStoppedFromService() {
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.onServiceStopped()
+            companion.stopBriefingPlayback()
+        }
+    }
+
+    // P0: Placed strictly AFTER ALL class property initializers so ZERO fields are uninitialized
+    // when viewModelScope.launch runs synchronously on Dispatchers.Main.immediate during cold boot!
+    init {
+        NotificationActionBridge.ensureAuthGenerationStore(application)
+        retryPendingNotificationCleanup()
+        runCatching { powerObserver.start() }
+        runCatching { networkObserver.start() }
+        runCatching { screenStateObserver.start() }
+        runCatching { application.registerComponentCallbacks(memoryCallbacks) }
+        VoiceCallControlBridge.register(voiceCallServiceCallbacks)
+        BriefingPlaybackBridge.register(briefingPlaybackCallbacks)
+        NotificationActionBridge.register(notificationActionCallbacks)
+        PushBridgeHost.setPrivacyEpochListener { epoch ->
+            syncNotificationPrivacyEpochToNative(epoch)
+        }
+        // P1-5 + P1-6: Drive BriefingPlaybackService track transitions from ViewModel scope so
+        // off-screen chapter completion/Next/Prev advance cleanly, failed/blank chapter loads stop
+        // stale audio immediately, and one-shot play tokens are consumed strictly once.
+        viewModelScope.launch {
+            companion.briefing.collect { bState ->
+                reconcileBriefingBackgroundPlayback(bState)
+            }
+        }
+        // D3: Drive core suspension from combined (BriefingPlaybackBridge.runtime, companion.briefing)
+        // so pausing mid-load suspends immediately and background NEXT/PREV fetches never suspend prematurely.
+        viewModelScope.launch {
+            combine(
+                BriefingPlaybackBridge.runtime.map { it.snapshot.phase }.distinctUntilChanged(),
+                companion.briefing.map { it.audioLoading to it.autoPlayRequested }.distinctUntilChanged(),
+            ) { phase, (loading, autoPlay) ->
+                BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+                    runtimePhase = phase,
+                    audioLoading = loading,
+                    autoPlayRequested = autoPlay,
+                )
+            }
+                .distinctUntilChanged()
+                .collect {
+                    reconcileCoreSuspension(fromLifecycleEdge = false)
+                }
+        }
+        // A deep link, native navigation event or lock can replace the call
+        // without going through the voice screen's Back handler.
+        viewModelScope.launch {
+            var lastDiscoveryEligible = false
+            _uiState.collect { current ->
+                syncAuthGenerationFromState(current)
+                reconcilePendingSystemShare(current)
+                reconcileRunStopState(current)
+                reconcileWorkspaceAlerts(current)
+                val discoveryEligible = current.nativeCoreActive && current.allowsNativeAction("discovery.start")
+                if (discoveryEligible && !lastDiscoveryEligible) {
+                    val retry = discoveryGate.reconcileNow()
+                    if (retry is DiscoveryCommand.START) applyDiscoveryCommand(retry)
+                }
+                lastDiscoveryEligible = discoveryEligible
+                val session = current.activeVoiceSession ?: return@collect
+                if (!current.hasVoiceSurface(session)) voiceClient.endCall()
+            }
+        }
+        viewModelScope.launch {
+            var retryAttempt = 0
+            var lastInput: DynamicShortcutsInput? = null
+            combine(
+                _uiState
+                    .map { ui ->
+                        val hostKey = ui.core.activeHost?.id?.trim().orEmpty()
+                        val workspaceKey = activeNotificationWorkspaceKey(ui).orEmpty()
+                        val hasLiveConnected = ui.core.hasWorkspaceOwner() &&
+                            ui.core.identity != null &&
+                            !ui.core.offlineViewingCache &&
+                            !ui.core.demoMode &&
+                            ui.core.isConnected
+                        DynamicShortcutsInput(
+                            rooms = ui.roomsScope.rooms,
+                            biometricLocked = ui.core.biometricLocked,
+                            biometricLockEnabled = ui.core.prefs.biometricLock,
+                            restricted = ui.restricted,
+                            hasWorkspaceOwner = ui.core.hasWorkspaceOwner(),
+                            hasLiveConnectedOwnership = hasLiveConnected,
+                            hostKey = hostKey,
+                            workspaceKey = workspaceKey,
+                        )
+                    }
+                    .distinctUntilChanged(),
+                _shortcutsRetryEpoch,
+            ) { input, _ -> input }
+                .collect { input ->
+                    if (input != lastInput) {
+                        lastInput = input
+                        retryAttempt = 0
+                        shortcutsRetryJob?.cancel()
+                        shortcutsRetryJob = null
+                    }
+                    UxPreferencesStore.writeBiometricLockMirror(
+                        getApplication(),
+                        input.biometricLockEnabled || input.biometricLocked,
+                    )
+                    val authorizedSpecs = AppShortcutsPolicy.selectAuthorizedRoomShortcutSpecs(
+                        rooms = input.rooms,
+                        biometricLocked = input.biometricLocked,
+                        restricted = input.restricted,
+                        hasWorkspaceOwner = input.hasWorkspaceOwner,
+                        biometricLockEnabled = input.biometricLockEnabled,
+                        hasLiveConnectedOwnership = input.hasLiveConnectedOwnership,
+                        hostKey = input.hostKey,
+                        workspaceKey = input.workspaceKey,
+                        fallbackRoomLabel = appString(R.string.common_default_room),
+                    )
+                    val dynamicCap = appShortcutsManager.dynamicShortcutCap()
+                    val specs = authorizedSpecs.values.take(dynamicCap)
+                    when (appShortcutsManager.syncWithStatus(specs, authorizedSpecs)) {
+                        ShortcutSyncResult.SUCCEEDED,
+                        ShortcutSyncResult.NO_OP_UNCHANGED,
+                        -> {
+                            retryAttempt = 0
+                            shortcutsRetryJob?.cancel()
+                            shortcutsRetryJob = null
+                        }
+
+                        ShortcutSyncResult.FAILED_RETRYABLE -> {
+                            // #13: Schedule bounded backoff retry even when input state stays unchanged!
+                            if (retryAttempt < MAX_SHORTCUT_SYNC_RETRIES) {
+                                val delayMs = 1_000L shl retryAttempt
+                                retryAttempt += 1
+                                shortcutsRetryJob?.cancel()
+                                shortcutsRetryJob = viewModelScope.launch {
+                                    delay(delayMs)
+                                    _shortcutsRetryEpoch.update { it + 1L }
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+        // P1-4: Observe raw rising edges of biometricLocked, biometricLock pref, and
+        // lockScreenPrivateNotifications independently (never OR-merged before edge detection!).
+        viewModelScope.launch {
+            _uiState
+                .map { it.core.biometricLocked }
+                .distinctUntilChanged()
+                .collect { locked ->
+                    if (privacyEdgeDetector.onBiometricLocked(locked)) {
+                        triggerPrivacyTighteningCleanup()
+                    }
+                }
+        }
+        viewModelScope.launch {
+            _uiState
+                .map { it.core.prefs.biometricLock }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (privacyEdgeDetector.onBiometricLockPref(enabled)) {
+                        triggerPrivacyTighteningCleanup()
+                    }
+                }
+        }
+        viewModelScope.launch {
+            uxPrefs.state
+                .map { it.lockScreenPrivateNotifications }
+                .distinctUntilChanged()
+                .collect { privateMode ->
+                    if (privacyEdgeDetector.onLockScreenPrivate(privateMode)) {
+                        triggerPrivacyTighteningCleanup()
+                    }
+                }
+        }
+        viewModelScope.launch {
+            combine(
+                _uiState,
+                voiceController.state,
+                uxPrefs.state,
+                _lockedVoiceContinuation,
+                combine(_voiceNotifRetryEpoch, _voiceCleanupForcePrivate) { epoch, forcePriv ->
+                    Pair(epoch, forcePriv)
+                },
+            ) { ui, voice, prefs, lockedCont, (retryEpoch, cleanupForcePrivate) ->
+                val rawCallerName = when {
+                    lockedCont != null -> lockedCont.callerName
+                    ui.route is AppRoute.Voice -> ui.route.roomName
+                    else -> ui.minimizedVoice?.roomName.orEmpty()
+                }
+                val callActive = VoiceCallServicePolicy.isCallActive(ui, voice, lockedCont?.session)
+                if (cleanupForcePrivate && !callActive) {
+                    _voiceCleanupForcePrivate.value = false
+                }
+                val effectiveForcePrivate = cleanupForcePrivate && callActive
+                VoiceContinuityInputs(
+                    callActive = callActive,
+                    sessionId = ui.activeVoiceSession?.sessionId ?: lockedCont?.session?.sessionId ?: voice.sessionId.orEmpty(),
+                    rawCallerName = rawCallerName,
+                    muted = voice.muted,
+                    speakerOn = voice.speakerOn,
+                    phase = voice.phase,
+                    proximityEnabled = prefs.proximityEarpieceEnabled,
+                    flipToMuteEnabled = prefs.flipToMuteEnabled,
+                    lockScreenPrivate = prefs.lockScreenPrivateNotifications ||
+                        ui.core.biometricLocked ||
+                        ui.core.prefs.biometricLock ||
+                        effectiveForcePrivate,
+                    coreSuspended = ui.core.suspended,
+                    retryEpoch = retryEpoch,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { inputs ->
+                    reconcileVoiceContinuity(inputs)
+                }
+        }
     }
 
     private fun seedLocalDemoCaches(seed: LingerUiState) {
@@ -806,6 +1409,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                             route = nextRoute,
                         )
                     }
+                    lastSyncedGoPrivacyEpoch.set(-1L)
+                    syncNotificationPrivacyEpochToNative(PushBridgeHost.currentPrivacyEpoch())
                     if (_uiState.value.core.suspended) syncSuspended(true)
                     syncNetworkOnline(networkObserver.isCurrentlyOnline)
                     applyDiscoveryCommand(discoveryGate.setNativeReady(true))
@@ -877,27 +1482,34 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // Snapshot revisions can be shared by several updates while Go coalesces
-    // events. Serialize the local JNI read and commit, including equal revisions.
-    private val snapshotLock = Any()
-    private var authenticating = false // guarded by snapshotLock
-    @Volatile private var scopedBridge = false
-    private val legacyOwners get() = if (scopedBridge) null else cacheOwners
-    private val cacheOwners by lazy {
-        val prefs = getApplication<Application>().getSharedPreferences("workspace_cache_owners", 0)
-        HostCacheOwners({ prefs.getString(it, null) }, { slot, value -> prefs.edit().putString(slot, value).commit() })
-    }
-
-    // Settings can enqueue before it enters the shared client lane.
-    private val lockGeneration = java.util.concurrent.atomic.AtomicLong()
-
     // Wait for any in-flight snapshot on IO after host.disconnect completed.
     // No old scope or retained room map can survive into the next connect.
     private fun afterNativeDisconnect() = synchronized(snapshotLock) {
         biometricPromptGeneration.incrementAndGet()
+        NotificationActionBridge.actionLedger.clear()
+        pendingReplyTap = null
+        stashedSystemShare = null
+        _voiceCleanupForcePrivate.value = false
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        BriefingPlaybackService.stop(getApplication())
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
+        appShortcutsManager.clear()
+        workspaceAlertTracker.reset()
+        PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
+        unlockCatchUpPolicy.reset()
+        pendingShortcutAction = null
+        pendingNotificationNavigation = null
         deepLinks.revoke()
-        _uiState.update { it.afterNativeDisconnect() }
+        _uiState.update {
+            it.afterNativeDisconnect().copy(
+                pendingDirectReplyConfirmation = null,
+                pendingSystemShare = null,
+                pendingShareOverflow = null,
+            )
+        }
         clearPerHostCaches()
     }
 
@@ -944,6 +1556,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             openPush(target, state)
             return
         }
+        if (drainPendingReplyOrShortcut(state)) {
+            return
+        }
         if (boot && deepLinks.pendingDeepLink.isNullOrBlank() && state.core.pendingDeepLink.isBlank() &&
             !deepLinks.holdsStartup(state)) handleVoicePackResume()
         deepLinks.flushPendingIfReady()
@@ -956,13 +1571,25 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!origin.canStartHost(host) || deepLinks.holdsStartup(origin)) return
         val token = hostRequest.get()
         val generation = lockGeneration.get()
+        startupReconnectHost.set(host)
+        startupReconnectInFlight.set(true)
         viewModelScope.launch(Dispatchers.IO) {
-            voiceClient.start {
-                val state = _uiState.value
-                if (token == hostRequest.get() && state.route === origin.route && state.canStartHost(host) &&
-                    !deepLinks.holdsStartup(state) && startupHost.compareAndSet(host, null)) {
-                    hosts.connect(host, replace = false) { generation == lockGeneration.get() && token == hostRequest.get() }
-                    refreshScopes(workspaceScopes)
+            try {
+                voiceClient.start {
+                    val state = _uiState.value
+                    if (token == hostRequest.get() && state.route === origin.route && state.canStartHost(host) &&
+                        !deepLinks.holdsStartup(state) && startupHost.compareAndSet(host, null)) {
+                        hosts.connect(host, replace = false) { generation == lockGeneration.get() && token == hostRequest.get() }
+                        refreshScopes(workspaceScopes)
+                    }
+                }
+            } finally {
+                startupReconnectInFlight.set(false)
+                startupReconnectHost.set(null)
+                withContext(Dispatchers.Main.immediate) {
+                    val settled = _uiState.value
+                    syncAuthGenerationFromState(settled)
+                    drainPendingReplyOrShortcut(settled)
                 }
             }
         }
@@ -992,17 +1619,22 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (Looper.myLooper() == Looper.getMainLooper()) {
             val origin = queuedVisit.get() ?: CoreBridge.visit()
             viewModelScope.launch(Dispatchers.IO) {
-                if (origin == CoreBridge.visit()) refreshScopes(scopes)
+                if (origin == CoreBridge.visit()) refreshScopesAndReport(scopes)
             }
             return
         }
+        refreshScopesAndReport(scopes)
+    }
+
+    private fun refreshScopesAndReport(scopes: List<String>): Boolean {
         var reload = false
         var recheck: AppRoute.RoomChat? = null
         var conflict: LingerUiState? = null
         var ended: HostProfileDto? = null
+        var confirmedFullSync = false
         val ticket: Long
         synchronized(snapshotLock) {
-            if (authenticating) return
+            if (authenticating) return false
             ticket = hostRequest.get()
             val before = _uiState.value
             val requested = before.identityKey()
@@ -1020,7 +1652,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             while (true) {
                 val prev = _uiState.value
-                val next = snapshot.merge(prev) ?: return
+                val next = snapshot.merge(prev) ?: return false
                 val changed = prev.identityKey() != next.identityKey() ||
                     prev.core.hasWorkspaceOwner() != next.core.hasWorkspaceOwner()
                 val lostVoice = prev.activeVoiceSession?.let { !next.canWriteRoom(it.roomId) } == true ||
@@ -1029,6 +1661,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val isolating = !prev.workspaceBlocked && next.workspaceBlocked
                 val activeLockedCont = _lockedVoiceContinuation.value
                 val roomsHydrated = !read.metadataOnly && "rooms" in resp.data
+                val liveHydrated = !read.metadataOnly && "live" in resp.data
                 val lockedContSettled = activeLockedCont != null && (
                     next.core.demoMode ||
                         next.workspaceBlocked ||
@@ -1120,7 +1753,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         true
                     }
                     if (!committed) continue
-                    if (isolating || changed && !prev.sharesHistoryWith(next)) clearPerHostCaches()
+                    if (isolating || changed && !prev.sharesHistoryWith(next)) {
+                        clearPerHostCaches()
+                    }
                 } else if (!_uiState.compareAndSet(prev, next)) continue
                 if (isolating) conflict = next
                 if ((prev.verifyingHost != null || prev.busy && !prev.core.pairingEnded) &&
@@ -1142,6 +1777,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     cache.computeIfPresent(room.id) { _, existing ->
                         existing.copy(room = room, actorAvatars = next.roomsScope.actorAvatars + existing.actorAvatars)
                     }
+                }
+                // #14: Confirm online full sync ONLY when verified online (not offline cache probe!) and
+                // both rooms and live scopes actually decoded cleanly!
+                if (UnlockCatchUpPolicy.isConfirmedOnlineFullSync(
+                        respOk = resp.ok,
+                        metadataOnly = read.metadataOnly,
+                        roomsDecoded = snapshot.lastMergeDecodedRooms,
+                        liveDecoded = snapshot.lastMergeDecodedLive,
+                        hasWorkspaceOwner = next.core.hasWorkspaceOwner(),
+                        isOnline = next.core.online,
+                        hasVerifiedIdentity = next.core.identity != null,
+                        offlineViewingCache = next.core.offlineViewingCache,
+                        isBiometricLocked = next.core.biometricLocked,
+                        isRestricted = next.restricted,
+                    )
+                ) {
+                    confirmedFullSync = true
                 }
                 if (next.core.demoMode || next.canUseBotOperations()) applyHelpersSnapshotElement(resp.data["helpers"])
                 break
@@ -1169,28 +1821,43 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (reload) {
             val fresh = CoreBridge.visit()
             if (queuedVisit.get()?.let { it != fresh } == true) {
-                viewModelScope.launch(Dispatchers.IO + workspaceContext(fresh)) { refreshScopes(workspaceScopes) }
-                return
+                viewModelScope.launch(Dispatchers.IO + workspaceContext(fresh)) { refreshScopesAndReport(workspaceScopes) }
+                return false
             }
-            return refreshScopes(if (_uiState.value.core.demoMode) (workspaceScopes + scopes).distinct() else workspaceScopes)
+            return refreshScopesAndReport(if (_uiState.value.core.demoMode) (workspaceScopes + scopes).distinct() else workspaceScopes)
         }
         recheck?.let { chat ->
             val state = _uiState.value
             if (state.route === chat && state.canUseBotOperations()) loadRoomVisit(state, chat, true,
                 state.activeRoomDetail ?: RoomDetailScopeDto(chat.roomId))
         }
+        if (confirmedFullSync && unlockCatchUpPolicy.pendingUnlockCatchUp) {
+            unlockCatchUpPolicy.onCatchUpCompleted(SystemClock.elapsedRealtime(), succeededFullSync = true)
+        }
         deepLinks.flushPendingIfReady()
         val state = _uiState.value
+        if (pendingNotificationNavigation != null ||
+            pendingShortcutAction != null ||
+            pendingReplyTap != null
+        ) {
+            viewModelScope.launch {
+                drainPendingReplyOrShortcut(_uiState.value)
+            }
+        }
+        if (unlockCatchUpPolicy.pendingUnlockCatchUp) {
+            viewModelScope.launch {
+                maybeRunUnlockCatchUp(fromSettlement = true)
+            }
+        }
         if (state.canUseBotOperations() && !state.core.demoMode && voicePack.hasPendingResume()) {
             viewModelScope.launch {
                 if (sameOrigin(state)) handleVoicePackResume()
             }
         }
+        return confirmedFullSync
     }
 
     // --- Navigation ---
-
-    private var toolReturn: Pair<String, AppRoute.RoomChat>? = null
 
     fun openTool(tab: RootTab) {
         if (_uiState.value.restricted) return
@@ -1659,11 +2326,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     fun openWorkspace(initialCwd: String? = null) {
         val current = _uiState.value.route
         val backRoute = if (current is AppRoute.Workspace) current.returnRoute else current
+        val token = workspaceEntrySeq.incrementAndGet()
         _uiState.update {
             it.copy(
                 route = AppRoute.Workspace(
                     initialCwd = initialCwd?.trim()?.takeIf { cwd -> cwd.isNotEmpty() },
                     returnRoute = backRoute,
+                    entryToken = token,
                 ),
             )
         }
@@ -1723,23 +2392,217 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun onLiveSubTabChanged(filter: String) {
+        activeLiveSubTab = filter
+    }
+
+    fun consumeLiveApprovalFocus(requestToken: Long) {
+        _liveApprovalFocus.update { current ->
+            if (current?.requestToken == requestToken) null else current
+        }
+    }
+
+    fun openApprovalsTab(decisionId: String? = null, roomId: String? = null) {
+        val cleanDecision = decisionId?.trim()?.takeIf(NotificationActionPolicy::isValidEntityId)
+        val cleanRoom = roomId?.trim()?.takeIf(NotificationActionPolicy::isValidEntityId)
+        val current = _uiState.value
+        val requestedRev = current.liveHydrationRevision
+        selectTab(RootTab.LIVE)
+        _liveApprovalFocus.value = LiveApprovalFocusRequest(
+            decisionId = cleanDecision,
+            roomId = cleanRoom,
+            requestToken = liveApprovalFocusSeq.incrementAndGet(),
+            requestedAtLiveRev = requestedRev,
+        )
+        // P2-5: If warm live approvals don't yet contain the tapped decision B, trigger a fresh
+        // live sync so B arrives instead of dropping focus on stale hydrated [A]!
+        if (cleanDecision != null && current.nativeCoreActive && !current.core.demoMode) {
+            val alreadyPresent = current.liveScope.pendingDecisions.any { item ->
+                item.card.decisionId == cleanDecision && (cleanRoom == null || item.roomId == cleanRoom)
+            }
+            if (!alreadyPresent) {
+                refreshScopes(listOf("core", "live"))
+            }
+        }
+    }
+
+    fun handleTrustedNotificationTap(tap: NotificationTapPayload) {
+        if (tap.scopeConflict) return
+        val app = getApplication<Application>()
+        val state = _uiState.value
+        val nav = PendingNotificationNavigation(
+            deepLinkUri = tap.deepLinkUri,
+            pushPayloadJson = tap.pushPayloadJson,
+            authGeneration = tap.authGeneration,
+            hostKey = tap.prefillHostId,
+            workspaceKey = tap.prefillWorkspaceKey,
+            roomId = tap.approvalRoomId ?: tap.prefillRoomId,
+            decisionId = tap.approvalDecisionId,
+        )
+        // P2-1: Require valid non-blank authGeneration on ALL workspace/approval fallback taps
+        // (with or without text prefill) and NEVER queue while signed out!
+        val requiresAuthGen = NotificationNavigationGate.requiresAuthGeneration(nav)
+        val reconnectPending = isStartupReconnectPending(state)
+        val signedOut = isSignedOutForNotificationRecovery(state)
+        val authGenValid = if (requiresAuthGen) {
+            NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = nav.authGeneration,
+                expectedHostId = nav.hostKey,
+                expectedWorkspaceKey = nav.workspaceKey,
+            )
+        } else {
+            true
+        }
+        val workspaceReady = !reconnectPending && (
+            state.core.demoMode ||
+                state.canUseBotOperations() ||
+                (nav.pushPayloadJson == null && state.core.hasWorkspaceOwner())
+            )
+        when (
+            NotificationNavigationGate.evaluateTap(
+                nav = nav,
+                nativeCoreActive = state.nativeCoreActive,
+                biometricLocked = state.core.biometricLocked,
+                suspended = state.core.suspended,
+                busy = state.busy,
+                restricted = state.restricted && !reconnectPending,
+                pendingPairConfirmation = state.pendingPairConfirmation != null,
+                holdsStartup = deepLinks.holdsStartup(state),
+                workspaceReady = workspaceReady,
+                signedOut = signedOut,
+                authGenerationValid = authGenValid,
+            )
+        ) {
+            NotificationTapRouteDecision.DROP -> return
+            NotificationTapRouteDecision.QUEUE_UNTIL_UNLOCKED_READY -> {
+                pendingNotificationNavigation = nav
+            }
+            NotificationTapRouteDecision.EXECUTE_NOW -> {
+                executeNotificationNavigation(nav, state)
+            }
+        }
+    }
+
+    private fun executeNotificationNavigation(
+        nav: PendingNotificationNavigation,
+        state: LingerUiState,
+    ) {
+        val app = getApplication<Application>()
+        if (isSignedOutForNotificationRecovery(state)) return
+        if (NotificationNavigationGate.requiresAuthGeneration(nav) &&
+            !NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = nav.authGeneration,
+                expectedHostId = nav.hostKey,
+                expectedWorkspaceKey = nav.workspaceKey,
+            )
+        ) {
+            return
+        }
+        // P2-E + R9 Fix #5: Normalize Relay host ID aliases against verified hosts BEFORE conflict detection.
+        val knownHosts = (listOfNotNull(state.core.activeHost) + state.settingsScope.hosts).distinctBy { it.id }
+        val validatedTargets = NotificationActionPolicy.extractTargets(
+            deepLinkUri = nav.deepLinkUri,
+            pushPayloadJson = nav.pushPayloadJson,
+            explicitHostId = nav.hostKey,
+            explicitWorkspaceKey = nav.workspaceKey,
+            explicitRoomId = nav.roomId,
+            explicitDecisionId = nav.decisionId,
+            knownHosts = knownHosts,
+        )
+        if (validatedTargets.scopeConflict) {
+            return
+        }
+        val explicitScopeBound = !nav.hostKey.isNullOrBlank() || !nav.workspaceKey.isNullOrBlank()
+        if (explicitScopeBound && !matchesLiveWorkspace(validatedTargets.hostKey, validatedTargets.workspaceKey, state)) {
+            return
+        }
+        val targetDecisionId = validatedTargets.decisionId
+        if (!nav.pushPayloadJson.isNullOrBlank()) {
+            // If approval target belongs to the live workspace, focus that exact card directly (P2-G).
+            if (targetDecisionId != null &&
+                matchesLiveWorkspace(validatedTargets.hostKey, validatedTargets.workspaceKey, state)
+            ) {
+                openApprovalsTab(decisionId = targetDecisionId, roomId = validatedTargets.roomId)
+                return
+            }
+            notifyPushOpened(nav.pushPayloadJson)
+            return
+        }
+        if (targetDecisionId != null) {
+            openApprovalsTab(decisionId = targetDecisionId, roomId = validatedTargets.roomId)
+            return
+        }
+        val uri = nav.deepLinkUri?.takeIf { it.isNotBlank() } ?: return
+        routeDeepLinkUri(uri)
+    }
+
     fun notifyPushOpened(payloadJson: String) {
         val current = _uiState.value
-        if (current.core.biometricLocked) return
         val trimmed = payloadJson.trim()
         if (trimmed.isEmpty()) return
+        val knownHosts = (listOfNotNull(current.core.activeHost) + current.settingsScope.hosts).distinctBy { it.id }
+        val parsedTargets = NotificationActionPolicy.extractTargets(
+            deepLinkUri = null,
+            pushPayloadJson = trimmed,
+            knownHosts = knownHosts,
+        )
+        if (parsedTargets.scopeConflict) return
+        if (current.core.biometricLocked) {
+            // P2-1 + P2-G: Preserve full scoped approval/room identity across biometric unlock.
+            if (!current.restricted) {
+                pendingNotificationNavigation = PendingNotificationNavigation(
+                    deepLinkUri = null,
+                    pushPayloadJson = trimmed,
+                    authGeneration = NotificationActionBridge.currentAuthGeneration(getApplication()).takeIf { it.isNotBlank() },
+                    hostKey = parsedTargets.hostKey,
+                    workspaceKey = parsedTargets.workspaceKey,
+                    roomId = parsedTargets.roomId,
+                    decisionId = parsedTargets.decisionId,
+                )
+            }
+            return
+        }
         if (!current.nativeCoreActive || current.core.suspended) {
             pendingPush = PendingPush.defer(trimmed, current, hostRequest.get())
             return
         }
         if (deepLinks.holdsStartup(current)) return
         val target = PushDestination.resolve(trimmed, current) ?: return
-        openPush(target, current)
+        val expectedWs = parsedTargets.workspaceKey
+        // R9 Fix #6: Validate against Go's authoritative native workspace key (`ws:<scope>:<tenant>:<account>`).
+        if (!NotificationActionPolicy.matchesPushDestinationWorkspace(
+                expectedWorkspaceKey = expectedWs,
+                targetHost = target.host,
+                liveHost = current.core.activeHost,
+                liveTenantId = current.core.tenantId,
+                liveAccountId = current.core.identity?.account?.id,
+                liveNativeWorkspaceScope = current.core.workspaceScope,
+            )
+        ) {
+            return
+        }
+        openPush(
+            target = target,
+            current = current,
+            decisionId = parsedTargets.decisionId,
+            decisionRoomId = parsedTargets.roomId,
+            expectedWorkspaceKey = expectedWs,
+        )
     }
 
-    private fun openPush(target: PushDestination, current: LingerUiState) {
+    private fun openPush(
+        target: PushDestination,
+        current: LingerUiState,
+        decisionId: String? = null,
+        decisionRoomId: String? = null,
+        expectedWorkspaceKey: String? = null,
+    ) {
         if (current.core.activeHost == null && startupHost.get()?.let(current::canStartHost) != true) return
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
         val ticket = hostRequest.incrementAndGet()
         fun valid() = ticket == hostRequest.get() && !_uiState.value.core.biometricLocked &&
             !_uiState.value.restricted && !_uiState.value.core.suspended && !_uiState.value.busy &&
@@ -1773,7 +2636,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             val latest = _uiState.value
             if (!valid() || !arrived || !target.ready(latest) || latest.route !== destination) return@launch
-            if (target.roomId == null) selectTab(RootTab.LIVE) else openRoom(target.roomId)
+            if (!expectedWorkspaceKey.isNullOrBlank() &&
+                !matchesLiveWorkspace(target.host.id, expectedWorkspaceKey, latest)
+            ) {
+                return@launch
+            }
+            if (target.roomId == null) {
+                openApprovalsTab(decisionId = decisionId, roomId = decisionRoomId)
+            } else {
+                openRoom(target.roomId)
+            }
         }
     }
 
@@ -1854,7 +2726,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val origin = _uiState.value
                 val target = origin.connectBackDestination() ?: return false
                 if (origin.busy) hostRequest.incrementAndGet()
-                if (origin.core.activeHost == null) startupHost.set(null)
+                if (origin.core.activeHost == null) {
+                    startupHost.set(null)
+                    startupReconnectHost.set(null)
+                    startupReconnectInFlight.set(false)
+                }
                 _uiState.update {
                     if (it.connectBackDestination() != target || it.identityKey() != origin.identityKey()) it
                     else it.copy(route = target, connectReturnRoute = null, bannerError = null)
@@ -1887,6 +2763,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         message: String,
         actionLabel: String? = null,
         isError: Boolean = false,
+        durationMs: Long = TOAST_AUTO_DISMISS_MS,
         onAction: (() -> Unit)? = null,
     ) {
         val trimmed = if (isError) {
@@ -1909,7 +2786,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         toastDismissJob = viewModelScope.launch {
-            delay(TOAST_AUTO_DISMISS_MS)
+            delay(durationMs.coerceAtLeast(TOAST_AUTO_DISMISS_MS))
             _uiState.update { st ->
                 if (st.toast?.id == nextId) st.copy(toast = null) else st
             }
@@ -2170,31 +3047,44 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun draftId(roomId: String): String? {
-        val state = uiState.value
-        if (!state.nativeCoreActive || state.core.demoMode || !state.canWriteRoom(roomId) || isLocalDemoRoom(roomId)) return null
-        return modes.current?.let { draftKey(it.target, roomId, state.core.activeHost?.id.orEmpty()) }
+    private fun draftId(roomId: String, state: LingerUiState = _uiState.value): String? {
+        if (isLocalDemoRoom(roomId)) return null
+        return SystemShareIntentPolicy.canonicalDraftKey(state, roomId)
     }
 
     fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
 
-    fun setDraft(roomId: String, text: String) {
-        val origin = _uiState.value
-        if (!origin.canWriteRoom(roomId)) return
-        draftId(roomId)?.let { drafts.edit(it, text) }
+    private fun updateRoomDetailDraftCopies(roomId: String, text: String) {
+        val bounded = SystemShareIntentPolicy.clampComposerDraft(text)
         roomDetailsCache[roomId]?.let { cached ->
-            roomDetailsCache[roomId] = cached.copy(draft = text)
+            roomDetailsCache[roomId] = cached.copy(draft = bounded)
         }
         _uiState.update { st ->
             val detail = st.activeRoomDetail?.takeIf { it.roomId == roomId } ?: return@update st
-            st.copy(activeRoomDetail = detail.copy(draft = text))
+            st.copy(activeRoomDetail = detail.copy(draft = bounded))
         }
+    }
+
+    fun setDraft(roomId: String, text: String) {
+        val origin = _uiState.value
+        if (!origin.canWriteRoom(roomId)) return
+        val key = draftId(roomId, origin)
+        val clamped = if (key != null) {
+            drafts.edit(key, text)
+            val editor = drafts.open(key)
+            val bounded = SystemShareIntentPolicy.clampComposerDraft(editor.value)
+            draftTouchRegistry.recordWrite(key, editor, bounded)
+            bounded
+        } else {
+            SystemShareIntentPolicy.clampComposerDraft(text)
+        }
+        updateRoomDetailDraftCopies(roomId, clamped)
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             return
         }
         dispatchAsync("rooms.setDraft", buildJsonObject {
             put("room_id", roomId)
-            put("text", text)
+            put("text", clamped)
         }, allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId) })
     }
 
@@ -2203,12 +3093,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         text: String,
         uploadIds: List<String> = emptyList(),
         observe: ((ActionResponseDto) -> Unit)? = null,
+        clearComposerDraft: Boolean = true,
+        clientMessageId: String? = null,
+        observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
     ) {
         val origin = _uiState.value
-        if (!origin.canWriteRoom(roomId)) return
+        if (!origin.canWriteRoom(roomId)) {
+            observeAlways?.invoke(ActionResponseDto(ok = false, code = "STALE_SCOPE"), false)
+            return
+        }
         val trimmed = text.trim()
         val cleanUploads = uploadIds.map { it.trim() }.filter { it.isNotEmpty() }
-        if (trimmed.isEmpty() && cleanUploads.isEmpty()) return
+        if (trimmed.isEmpty() && cleanUploads.isEmpty()) {
+            observeAlways?.invoke(ActionResponseDto(ok = false, code = "INVALID_PAYLOAD"), false)
+            return
+        }
         demoUnreadOverrides.remove(roomId)
 
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
@@ -2266,11 +3165,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 if (updatedRoom != null && isLocalDemoRoom(roomId)) {
                     localDemoRooms[roomId] = updatedRoom
                 }
-                val updatedDetail = (st.activeRoomDetail?.takeIf { it.roomId == roomId }
-                    ?: buildCachedOrFallbackDetail(roomId, st)).copy(
+                val existingDetail = st.activeRoomDetail?.takeIf { it.roomId == roomId }
+                    ?: buildCachedOrFallbackDetail(roomId, st)
+                val updatedDetail = existingDetail.copy(
                     room = updatedRoom ?: st.activeRoomDetail?.room,
                     messages = updatedList,
-                    draft = "",
+                    draft = if (clearComposerDraft) "" else existingDetail.draft,
                 )
                 roomDetailsCache[roomId] = updatedDetail
                 st.copy(
@@ -2285,9 +3185,49 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             return
         }
-        val onResult = draftId(roomId)?.let(drafts::sending)
+        val draftKeyForRoom = if (clearComposerDraft) draftId(roomId, origin) else null
+        val editorAtSend = draftKeyForRoom?.let(drafts::open)
+        var sendToken: Long? = null
+        val onResult = draftKeyForRoom?.let { key ->
+            val handler = drafts.sending(key)
+            val editor = editorAtSend ?: drafts.open(key)
+            sendToken = draftTouchRegistry.beginSend(key, editor)
+            updateRoomDetailDraftCopies(roomId, "")
+            handler
+        }
+        // P1-1: Guarantee every in-flight sendToken settles EXACTLY ONCE on Main unconditionally
+        // using the raw native JNI disposition (before UI-level canAccessContent suspension filtering!)
+        // while strictly verifying runtime, owner, and canonical RoomAccess invariants.
+        val sendSettled = AtomicBoolean(false)
+        val settleSendDraft: (ActionResponseDto, Boolean) -> Unit = { result, settlementAllowed ->
+            if (sendSettled.compareAndSet(false, true)) {
+                val key = draftKeyForRoom
+                val activeToken = sendToken
+                if (key != null && activeToken != null) {
+                    settleInFlightSendDraft(
+                        draftKeyForRoom = key,
+                        roomId = roomId,
+                        sendToken = activeToken,
+                        result = result,
+                        origin = origin,
+                        current = _uiState.value,
+                        drafts = drafts,
+                        editorAtSend = editorAtSend,
+                        onResult = onResult,
+                        draftTouchRegistry = draftTouchRegistry,
+                        updateRoomDetailDraftCopies = ::updateRoomDetailDraftCopies,
+                        settlementAllowed = settlementAllowed,
+                    )
+                } else {
+                    onResult?.invoke(result)
+                }
+            }
+        }
+        val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
         dispatchAsync("rooms.sendMessage", buildJsonObject {
-            if (observe != null) put("observe_delivery", true)
+            if (observe != null || observeAlways != null) put("observe_delivery", true)
+            if (!clearComposerDraft) put("preserveDraft", true)
+            if (cleanClientMsgId != null) put("clientMessageId", cleanClientMsgId)
             put("room_id", roomId)
             put("text", trimmed)
             if (cleanUploads.isNotEmpty()) {
@@ -2295,10 +3235,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
-        }) { result ->
-            onResult?.invoke(result)
+        }, observe = { result ->
             observe?.invoke(result)
-        }
+        }, observeAlways = { result, dispatchedToCore ->
+            observeAlways?.invoke(result, dispatchedToCore)
+        }, settleOnMain = if (draftKeyForRoom != null) settleSendDraft else null)
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -2308,11 +3249,6 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             submission = DecisionSubmission(decision = decision, expectedVersion = expectedVersion),
         )
     }
-
-    // An interrupted request may have reached the connector. Never retry the same approval
-    // automatically, including when another copy of the card is visible in Live.
-    internal val reviewEdits = ReviewEdits()
-    private val outboundAttempts = mutableSetOf<OutboundAttempt>()
 
     fun submitDecision(
         roomId: String,
@@ -2398,13 +3334,27 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val payload = submission.toCoreBridgePayload(roomId, decisionId)
         workspaceJobs.launch(Dispatchers.IO) {
-            val resp = if (allowed()) CoreBridge.dispatch("rooms.decideCard", payload)
-                else ActionResponseDto(ok = false, message = appString(R.string.graphite_access))
-            if (resp.ok) {
-                refreshScopes(listOf("core", "rooms", "live", "room:$roomId"))
-            }
-            withContext(Dispatchers.Main) {
-                onDone(resp.ok, resp.message)
+            var settled = false
+            var dispatchedToCore = false
+            try {
+                val resp = if (allowed()) {
+                    dispatchedToCore = true
+                    CoreBridge.dispatch("rooms.decideCard", payload)
+                } else {
+                    ActionResponseDto(ok = false, code = PRE_DISPATCH_REJECTED_CODE, message = appString(R.string.graphite_access))
+                }
+                if (resp.ok) {
+                    refreshScopes(listOf("core", "rooms", "live", "room:$roomId"))
+                }
+                settled = true
+                withContext(Dispatchers.Main + NonCancellable) {
+                    onDone(resp.ok, resp.code ?: resp.message)
+                }
+            } finally {
+                // P2-I & #5: Guarantee completion callback fires; if cancelled after dispatch, errCode=null -> UNCERTAIN.
+                if (!settled) {
+                    runCatching { onDone(false, if (dispatchedToCore) null else PRE_DISPATCH_REJECTED_CODE) }
+                }
             }
         }
     }
@@ -2706,6 +3656,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun changeHost(block: () -> Unit) {
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
         val ticket = hostRequest.incrementAndGet()
         viewModelScope.launch {
             voiceClient.change { if (ticket == hostRequest.get() && !_uiState.value.core.biometricLocked) block() }
@@ -2713,8 +3665,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun revokeHostWork(clearQueued: Boolean = true, keepApproval: Boolean = false) {
-        if (!keepApproval) startupHost.set(null)
+        if (!keepApproval) {
+            startupHost.set(null)
+            startupReconnectHost.set(null)
+            startupReconnectInFlight.set(false)
+        }
         pendingPush = null
+        if (clearQueued) {
+            pendingShortcutAction = null
+            pendingNotificationNavigation = null
+        }
         clearRunStopRetryState()
         hostRequest.incrementAndGet()
         lockGeneration.incrementAndGet()
@@ -2751,6 +3711,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (current.route is AppRoute.Voice) endVoice(current)
         val origin = _uiState.value
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
         deepLinks.revoke()
         val ticket = hostRequest.incrementAndGet()
         _uiState.update { it.copy(busy = true, bannerError = null) }
@@ -2943,9 +3905,30 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Hoists WorkspaceController per host key across foldable posture/width transitions (P1-7). */
+    fun workspaceController(hostKey: String, nativeCoreActive: Boolean): WorkspaceController {
+        val targetKey = hostKey to nativeCoreActive
+        val existing = workspaceControllerInstance
+        if (existing != null && workspaceControllerKey == targetKey) {
+            return existing
+        }
+        val created = WorkspaceController(
+            scope = workspaceJobs,
+            gateway = if (nativeCoreActive) NativeWorkspaceGateway else PreviewWorkspaceGateway,
+        )
+        workspaceControllerKey = targetKey
+        workspaceControllerInstance = created
+        return created
+    }
+
     private fun clearPerHostCaches(clearPersistedDrafts: Boolean = false) {
         sourceRequest.incrementAndGet()
         terminalsReturnTab = RootTab.LIVE
+        draftTouchRegistry.clear()
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        workspaceControllerKey = null
+        workspaceControllerInstance = null
         if (clearPersistedDrafts) drafts.clearAll() else drafts.clearMemory()
         toolReturn = null
         chatScope?.cancel()
@@ -2963,10 +3946,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // Drop per-host private UI state immediately so the next host never
     // sees the previous host's rooms, approvals, work or library (#620).
     private fun resetToConnect() {
+        NotificationActionBridge.actionLedger.clear()
+        pendingReplyTap = null
+        stashedSystemShare = null
+        _voiceCleanupForcePrivate.value = false
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        BriefingPlaybackService.stop(getApplication())
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
+        appShortcutsManager.clear()
+        workspaceAlertTracker.reset()
+        PushBridgeHost.cancelAllWorkspaceAlerts(getApplication(), clearAuth = true)
+        unlockCatchUpPolicy.reset()
+        pendingShortcutAction = null
+        pendingNotificationNavigation = null
         _uiState.update {
             it.copy(
                 workspaceBlocked = false, unverifiedStore = false, conflictingHost = null, verifyingHost = null, roomAccess = null,
+                pendingDirectReplyConfirmation = null,
+                pendingSystemShare = null,
+                pendingShareOverflow = null,
                 core = it.core.copy(
                     phase = "disconnected", demoMode = false, relayPendingCode = "", activeHost = null,
                     identity = null, tenantId = null, offlineViewingCache = false,
@@ -3043,6 +4044,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val st = _uiState.value
         val host = st.reconnectTarget() ?: return
         startupHost.set(null)
+        startupReconnectHost.set(null)
+        startupReconnectInFlight.set(false)
         val ticket = hostRequest.incrementAndGet()
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
@@ -3203,6 +4206,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             CoreBridge.dispatch("lifecycle.setOnline", buildJsonObject { put("online", online) })
         }
+        if (online) {
+            viewModelScope.launch {
+                maybeRunUnlockCatchUp(fromSettlement = true)
+            }
+        }
     }
 
     private fun handleFlipToMuteTriggered() {
@@ -3240,6 +4248,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
 
         val fallbackCaller = appString(R.string.voice_call_notif_fallback_caller)
+        if (QuickTileVoiceStateRegistry.setVoiceCallActive(callActive)) {
+            LingerQuickTileService.requestTileSync(getApplication())
+        }
         val nextNotif = VoiceCallNotificationState(
             active = callActive,
             sessionId = inputs.sessionId,
@@ -3248,10 +4259,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             speakerOn = inputs.speakerOn,
             connected = inputs.phase == VoiceSessionPhase.CONNECTED,
             reconnecting = inputs.phase == VoiceSessionPhase.RECONNECTING,
+            lockScreenPrivate = inputs.lockScreenPrivate,
         )
+        val forceReconcile = voiceForceReconcilePending.getAndSet(false)
         voiceNotifCoordinator.reconcile(
             next = nextNotif,
             fallbackCallerName = fallbackCaller,
+            forceReconcile = forceReconcile,
             onStart = { state, token ->
                 VoiceCallForegroundService.startOrUpdate(
                     context = getApplication(),
@@ -3276,6 +4290,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val shouldSuspend = AppSuspendPolicy.shouldSuspendCore(
             appInBackground = appInBackground,
             hasActiveVoiceCall = callActive,
+            hasActiveBriefingPlayback = isBriefingPlaybackActiveForCore(),
         )
         if (shouldSuspend != inputs.coreSuspended) {
             reconcileCoreSuspension(fromLifecycleEdge = false)
@@ -3299,9 +4314,1187 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         applyDiscoveryCommand(discoveryGate.setSuspended(suspended))
         reconcileCoreSuspension(fromLifecycleEdge = true)
-        if (!suspended && voiceNotifCoordinator.lastCommittedState == null && isVoiceCallActive()) {
-            _voiceNotifRetryEpoch.update { it + 1L }
+        if (!suspended) {
+            retryPendingNotificationCleanup()
+            if (voiceNotifCoordinator.lastCommittedState == null && isVoiceCallActive()) {
+                forceVoiceCallReconcile()
+            }
+            maybeRunUnlockCatchUp(fromSettlement = true)
         }
+    }
+
+    private fun handleScreenOff() {
+        unlockCatchUpPolicy.onScreenOff(SystemClock.elapsedRealtime())
+    }
+
+    private fun handleUserPresent() {
+        maybeRunUnlockCatchUp(fromSettlement = false)
+    }
+
+    private fun maybeRunUnlockCatchUp(fromSettlement: Boolean) {
+        val state = _uiState.value
+        val nowMs = SystemClock.elapsedRealtime()
+        val appInForeground = !appInBackground && !state.core.suspended
+        val hasOwner = state.core.hasWorkspaceOwner() && !state.core.demoMode && state.nativeCoreActive
+        val isOnline = state.core.online && networkObserver.isCurrentlyOnline
+        val inFlight = unlockCatchUpInFlight.get()
+        val shouldRefresh = if (fromSettlement) {
+            unlockCatchUpPolicy.onForegroundOrBiometricSettled(
+                nowMs = nowMs,
+                appInForeground = appInForeground,
+                hasWorkspaceOwner = hasOwner,
+                isOnline = isOnline,
+                isBiometricLocked = state.core.biometricLocked,
+                isRestricted = state.restricted,
+                inFlight = inFlight,
+            )
+        } else {
+            unlockCatchUpPolicy.shouldTriggerCatchUp(
+                nowMs = nowMs,
+                appInForeground = appInForeground,
+                hasWorkspaceOwner = hasOwner,
+                isOnline = isOnline,
+                isBiometricLocked = state.core.biometricLocked,
+                isRestricted = state.restricted,
+                inFlight = inFlight,
+            )
+        }
+        if (!shouldRefresh) return
+        if (!unlockCatchUpInFlight.compareAndSet(false, true)) return
+        workspaceJobs.launch(Dispatchers.IO) {
+            var synced = false
+            try {
+                val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
+                val scopes = buildList {
+                    addAll(workspaceScopes)
+                    if (openRoomId != null && !isLocalDemoRoom(openRoomId)) {
+                        add("room:$openRoomId")
+                    }
+                }
+                synced = refreshScopesAndReport(scopes)
+            } finally {
+                // P2-K: Consume pending catch-up ONLY when a non-metadata full sync actually succeeded.
+                unlockCatchUpPolicy.onCatchUpCompleted(
+                    nowMs = SystemClock.elapsedRealtime(),
+                    succeededFullSync = synced,
+                )
+                unlockCatchUpInFlight.set(false)
+            }
+        }
+    }
+
+    /** Handles static/dynamic launcher shortcuts and Quick Settings Tile launches behind unlock gates. */
+    fun handleShortcutAction(target: ShortcutActionTarget) {
+        val state = _uiState.value
+        if (state.restricted) return
+        if (target is ShortcutActionTarget.ResumeVoice) {
+            if (state.core.biometricLocked) {
+                // Preserve ResumeVoice across unlock so a live call continues cleanly
+                // without popping QuickTalk on top, falling back to QuickTalk if ended.
+                pendingShortcutAction = target
+                return
+            }
+            if (isVoiceCallActive(state, voiceController.state.value)) {
+                if (state.minimizedVoice != null) resumeVoice()
+                return
+            }
+            handleShortcutAction(ShortcutActionTarget.QuickTalk)
+            return
+        }
+        if (canExecuteShortcutNow(state, target)) {
+            executeShortcutTarget(target)
+        } else {
+            pendingShortcutAction = target
+        }
+    }
+
+    private fun activeNotificationWorkspaceKey(state: LingerUiState): String? =
+        NotificationActionPolicy.buildAuthoritativeWorkspaceKey(
+            nativeWorkspaceScope = state.core.workspaceScope,
+            tenantId = state.core.tenantId ?: state.core.activeHost?.tenantId,
+            accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
+        )
+
+    private fun matchesLiveWorkspace(
+        hostKey: String?,
+        workspaceKey: String?,
+        state: LingerUiState,
+    ): Boolean = NotificationActionPolicy.matchesLiveWorkspace(
+        targetHostKey = hostKey,
+        targetWorkspaceKey = workspaceKey,
+        liveHost = state.core.activeHost,
+        liveTenantId = state.core.tenantId,
+        liveAccountId = state.core.identity?.account?.id,
+        liveNativeWorkspaceScope = state.core.workspaceScope,
+    )
+
+    private fun forceVoiceCallReconcile() {
+        voiceForceReconcilePending.set(true)
+        _voiceNotifRetryEpoch.update { it + 1L }
+    }
+
+    private fun triggerPrivacyTighteningCleanup() {
+        PushBridgeHost.cancelAllForPrivacyTightening(getApplication())
+        BriefingPlaybackBridge.refreshPrivacyNotification()
+        if (isVoiceCallActive()) {
+            forceVoiceCallReconcile()
+        }
+    }
+
+    /** Retries fail-closed `cancelAll()` cleanup on startup and foreground resume (P1-3 + P2-1). */
+    fun retryPendingNotificationCleanup() {
+        val app = getApplication<Application>()
+        val wasPending = PushBridgeHost.isPendingCleanup(app)
+        val cleaned = PushBridgeHost.retryPendingCleanupIfNeeded(app)
+        if (wasPending && cleaned) {
+            BriefingPlaybackBridge.refreshPrivacyNotification()
+            if (isVoiceCallActive()) {
+                forceVoiceCallReconcile()
+            }
+        }
+    }
+
+    /**
+     * Handles an incoming external Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share payload.
+     * Sanitizes and validates fail-closed, holds silently in memory while locked/reconnecting,
+     * rejects cleanly when signed out, and NEVER auto-sends without explicit room confirmation.
+     */
+    fun handleIncomingSystemShare(raw: RawSystemShareInput) {
+        val app = getApplication<Application>()
+        val ownAuthorities = setOf("${app.packageName}.updates")
+        when (val parsed = SystemShareIntentPolicy.parse(raw, ownPackageName = app.packageName, ownAuthorities = ownAuthorities)) {
+            is SystemShareParseResult.Rejected -> {
+                if (parsed.reason == SharePayloadRejectionReason.ALL_URIS_REJECTED) {
+                    val state = _uiState.value
+                    if (!state.core.biometricLocked && !state.restricted && !state.workspaceBlocked) {
+                        showToast(appString(R.string.share_target_all_uris_rejected_toast), isError = true)
+                    }
+                }
+            }
+
+            is SystemShareParseResult.Accepted -> {
+                val state = _uiState.value
+                val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+                val payload = SystemShareIntentPolicy.pinExpectedHost(parsed.payload, candidateHostId) ?: parsed.payload
+                when (evaluateSystemShareGate(state, pendingShare = payload)) {
+                    SystemShareGateDecision.HOLD_PENDING_LOCKED,
+                    SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+                    -> {
+                        stashedSystemShare = payload
+                        if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        }
+                    }
+
+                    SystemShareGateDecision.REJECT_SIGNED_OUT,
+                    SystemShareGateDecision.REJECT_HOST_MISMATCH,
+                    -> {
+                        stashedSystemShare = null
+                        if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        }
+                        showToast(appString(R.string.share_target_sign_in_required), isError = true)
+                    }
+
+                    SystemShareGateDecision.SHOW_PICKER -> {
+                        val bound = SystemShareIntentPolicy.bindOrValidateOwner(payload, currentShareOwnerKey(state))
+                        if (bound == null) {
+                            stashedSystemShare = payload
+                            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                        } else {
+                            stashedSystemShare = null
+                            _uiState.update { it.copy(pendingSystemShare = bound, pendingShareOverflow = null) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Explicitly confirms a pending system share into a writable [roomId]:
+     * - Strictly verifies [shareId], live `(hostId, nativeWorkspaceScope)` owner binding, and room writability (P1-2);
+     * - Restores the target room's persisted draft BEFORE merging so unsaved drafts are never overwritten (P1-1);
+     * - Checks the 32,768-char composer cap BEFORE clearing `pendingSystemShare` and surfaces explicit recovery
+     *   choices on overflow instead of silently truncating/dropping shared text (P1-1 + P2-3);
+     * - Synchronously registers pending shared attachments before opening the room so text cannot be sent
+     *   ahead of slow cloud ContentResolver copies (P2-2). NEVER auto-sends!
+     */
+    fun confirmSystemShareToRoom(
+        shareId: String,
+        roomId: String,
+        mode: SystemShareDraftMergeMode = SystemShareDraftMergeMode.APPEND,
+    ) {
+        val origin = _uiState.value
+        val pending = origin.pendingSystemShare ?: return
+        if (pending.id != shareId) return
+        val originOwnerKey = currentShareOwnerKey(origin)
+        if (origin.core.biometricLocked ||
+            origin.restricted ||
+            origin.workspaceBlocked ||
+            !origin.canWriteRoom(roomId) ||
+            SystemShareIntentPolicy.bindOrValidateOwner(pending, originOwnerKey) == null
+        ) {
+            return
+        }
+        if (!shareConfirmInFlight.compareAndSet(false, true)) return
+
+        // D1 + D2: Resolve draft key strictly from verified live core snapshot, consult
+        // authoritative in-process latest writes before IO, and recheck current live editor after IO.
+        val keyForDraft = draftId(roomId, origin)
+        val cachedFallback = roomDetailsCache[roomId]?.draft
+            ?: origin.activeRoomDetail?.takeIf { it.roomId == roomId }?.draft
+            ?: ""
+
+        viewModelScope.launch {
+            try {
+                // P1-1 + D1 + P1-2 + P1-3: Hydrate target room's persisted draft on serial draftIoDispatcher
+                // pinned by a non-evictable revision watch; never commit a known-stale read on conflict.
+                val hydration = SystemShareIntentPolicy.resolveHydratedShareDraftResult(
+                    draftKey = keyForDraft,
+                    openCurrentEditor = { keyForDraft?.let(drafts::open) },
+                    touchRegistry = draftTouchRegistry,
+                    cachedFallback = cachedFallback,
+                    readPersisted = { key ->
+                        // A: Execute cold share disk reads on the EXACT SAME serial draftIoDispatcher
+                        // as ScopedDrafts writes so queued LRU eviction flushes complete first.
+                        withContext(draftIoDispatcher) {
+                            runCatching { draftStoreReader.get(key)?.decodeToString() }.getOrNull()
+                        }
+                    },
+                )
+                val existingDraft = when (hydration) {
+                    is ShareDraftHydrationResult.Ready -> hydration.baseDraft
+                    ShareDraftHydrationResult.StaleConflict -> return@launch
+                }
+
+                // Re-verify live state, shareId, owner binding, draft key, and room writability after IO (P1-2 + D2).
+                val live = _uiState.value
+                val livePending = live.pendingSystemShare
+                val liveOwnerKey = currentShareOwnerKey(live)
+                if (livePending == null ||
+                    livePending.id != shareId ||
+                    live.core.biometricLocked ||
+                    live.restricted ||
+                    live.workspaceBlocked ||
+                    !live.canWriteRoom(roomId) ||
+                    draftId(roomId, live) != keyForDraft ||
+                    SystemShareIntentPolicy.bindOrValidateOwner(livePending, liveOwnerKey) == null
+                ) {
+                    return@launch
+                }
+
+                val sharedText = livePending.combinedComposerText
+                if (sharedText.isNotBlank()) {
+                    val eval = SystemShareIntentPolicy.evaluateDraftMerge(existingDraft, sharedText)
+                    if (eval.wouldOverflow && mode == SystemShareDraftMergeMode.APPEND) {
+                        // P1-1 + P2-3: Do NOT clear pendingSystemShare or drop shared text — prompt user!
+                        val roomLabel = live.roomsScope.rooms.firstOrNull { it.id == roomId }?.let { rm ->
+                            rm.name.ifBlank { rm.directPeer?.displayName.orEmpty().ifBlank { rm.id } }
+                        } ?: roomId
+                        _uiState.update {
+                            it.copy(
+                                pendingShareOverflow = SystemShareOverflowPrompt(
+                                    shareId = livePending.id,
+                                    roomId = roomId,
+                                    roomName = roomLabel,
+                                    existingLength = eval.existingLength,
+                                    sharedLength = eval.sharedLength,
+                                    overflowChars = eval.overflowChars,
+                                    sharedText = sharedText,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                    val chosenText = SystemShareIntentPolicy.resolveMergedTextForMode(eval, mode)
+                    setDraft(roomId, chosenText)
+                }
+
+                // P2-2: Synchronously register every shared attachment as UPLOADING BEFORE opening room.
+                val app = getApplication<Application>()
+                if (livePending.attachments.isNotEmpty()) {
+                    val tooLargeMsg = appString(R.string.chat_actions_upload_too_large)
+                    val readFailedMsg = appString(R.string.chat_actions_upload_read_failed)
+                    livePending.attachments.forEach { att ->
+                        chatActions.stageAndUploadUri(
+                            context = app,
+                            roomId = roomId,
+                            uri = Uri.parse(att.uriString),
+                            defaultMediaType = att.mimeType,
+                            tooLargeMessage = tooLargeMsg,
+                            readFailedMessage = readFailedMsg,
+                            onError = { err -> showToast(err, isError = true) },
+                            initialDisplayLabel = att.displayLabel,
+                        )
+                    }
+                }
+
+                stashedSystemShare = null
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                openRoom(roomId)
+            } finally {
+                shareConfirmInFlight.set(false)
+            }
+        }
+    }
+
+    fun clearPendingShareOverflow() {
+        _uiState.update { it.copy(pendingShareOverflow = null) }
+    }
+
+    fun dismissPendingSystemShare() {
+        stashedSystemShare = null
+        _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+    }
+
+    fun openBriefingFromNotification() {
+        val state = _uiState.value
+        if (state.core.biometricLocked || state.restricted || state.workspaceBlocked) return
+        if (!state.core.demoMode && state.core.activeHost == null) return
+        openBriefing()
+    }
+
+    private fun reconcileBriefingBackgroundPlayback(bState: BriefingUiState) {
+        val app = getApplication<Application>()
+        val runtime = BriefingPlaybackBridge.runtime.value
+        val decision = briefingTrackSyncCoordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = bState.manifest?.id,
+                chapterIndex = bState.chapterIndex,
+                audioPath = bState.audioPath,
+                audioReloadToken = bState.audioReloadToken,
+                autoPlayRequested = bState.autoPlayRequested,
+                audioLoading = bState.audioLoading,
+                audioError = bState.audioError,
+                playbackRate = bState.playbackRate,
+                bargeInSubmitting = bState.bargeInSubmitting,
+                serviceActive = runtime.isServiceActive,
+                serviceAudioPath = runtime.audioPath,
+                controllerEpoch = bState.controllerEpoch,
+            ),
+        )
+        when (decision.command) {
+            BriefingTrackSyncCommand.NO_OP -> Unit
+
+            BriefingTrackSyncCommand.START_OR_UPDATE_TRACK -> {
+                val manifest = bState.manifest ?: return
+                val path = bState.audioPath?.takeIf { it.isNotBlank() } ?: return
+                val dispatchTrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+                val started = BriefingPlaybackService.startOrUpdate(
+                    context = app,
+                    audioPath = path,
+                    briefingId = manifest.id,
+                    briefingTitle = manifest.title,
+                    chapterTitle = bState.currentChapter?.title.orEmpty(),
+                    chapterIndex = bState.chapterIndex,
+                    totalChapters = bState.chapters.size.coerceAtLeast(1),
+                    playbackRate = bState.playbackRate,
+                    autoPlay = bState.autoPlayRequested,
+                    restartIfSame = decision.restartIfSame,
+                    trackRequestGen = dispatchTrackGen,
+                )
+                if (!started) {
+                    briefingTrackSyncCoordinator.onServiceStopped()
+                    companion.stopBriefingPlayback()
+                }
+            }
+
+            BriefingTrackSyncCommand.APPLY_RATE -> {
+                BriefingPlaybackBridge.setPlaybackRate(bState.playbackRate)
+            }
+
+            BriefingTrackSyncCommand.PAUSE_FOR_BARGE_IN -> {
+                BriefingPlaybackService.sendControlAction(app, BriefingPlaybackPolicy.ACTION_PAUSE)
+                companion.setBriefingPlaying(false)
+            }
+
+            BriefingTrackSyncCommand.STOP_SERVICE -> {
+                BriefingPlaybackService.stop(app)
+                companion.stopBriefingPlayback()
+            }
+        }
+    }
+
+    private fun currentShareOwnerKey(state: LingerUiState): String? =
+        SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = state.core.demoMode,
+            hostId = state.core.activeHost?.id,
+            nativeWorkspaceScope = state.core.workspaceScope,
+            tenantId = state.core.tenantId ?: state.core.activeHost?.tenantId,
+            accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
+        )
+
+    private fun evaluateSystemShareGate(
+        state: LingerUiState,
+        pendingShare: PendingSystemShare? = null,
+    ): SystemShareGateDecision =
+        evaluateSystemShareGate(
+            state = state,
+            startupHostCandidate = startupHost.get(),
+            reconnectInFlight = startupReconnectInFlight.get(),
+            reconnectTargetHost = startupReconnectHost.get(),
+            pendingShare = pendingShare,
+        )
+
+    private fun reconcilePendingSystemShare(state: LingerUiState) {
+        val held = stashedSystemShare
+        val visible = state.pendingSystemShare
+        if (held == null && visible == null) return
+
+        // P1-2: Immediately invalidate any already-bound share on host or native workspaceScope switch!
+        val liveOwnerKey = currentShareOwnerKey(state)
+        if (held != null && SystemShareIntentPolicy.hasBoundOwnerMismatch(held, liveOwnerKey)) {
+            stashedSystemShare = null
+        }
+        if (visible != null && SystemShareIntentPolicy.hasBoundOwnerMismatch(visible, liveOwnerKey)) {
+            stashedSystemShare = null
+            _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            return
+        }
+
+        // P2-8: Pin expectedHostId as soon as active/verifying host becomes known; reject host mismatch!
+        val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+        val pinnedHeld = stashedSystemShare?.let { current ->
+            SystemShareIntentPolicy.pinExpectedHost(current, candidateHostId)
+        }
+        if (stashedSystemShare != null && pinnedHeld == null) {
+            stashedSystemShare = null
+            if (visible != null || state.pendingShareOverflow != null) {
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            }
+            return
+        }
+        if (pinnedHeld != null && pinnedHeld != stashedSystemShare) {
+            stashedSystemShare = pinnedHeld
+        }
+
+        val activeHeld = stashedSystemShare
+        if (activeHeld == null && visible == null) return
+
+        when (evaluateSystemShareGate(state, pendingShare = visible ?: activeHeld)) {
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            -> {
+                if (visible != null) {
+                    val pinned = SystemShareIntentPolicy.pinExpectedHost(visible, candidateHostId)
+                    stashedSystemShare = pinned
+                    _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                }
+            }
+
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            SystemShareGateDecision.REJECT_HOST_MISMATCH,
+            -> {
+                stashedSystemShare = null
+                if (visible != null || state.pendingShareOverflow != null) {
+                    _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                }
+            }
+
+            SystemShareGateDecision.SHOW_PICKER -> {
+                if (visible != null) {
+                    val validated = SystemShareIntentPolicy.bindOrValidateOwner(visible, liveOwnerKey)
+                    if (validated == null) {
+                        stashedSystemShare = null
+                        _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+                    } else if (validated != visible) {
+                        _uiState.update { it.copy(pendingSystemShare = validated) }
+                    }
+                } else if (activeHeld != null) {
+                    val bound = SystemShareIntentPolicy.bindOrValidateOwner(activeHeld, liveOwnerKey)
+                    if (bound != null) {
+                        stashedSystemShare = null
+                        _uiState.update { it.copy(pendingSystemShare = bound, pendingShareOverflow = null) }
+                    } else if (activeHeld.boundOwnerKey != null) {
+                        // Bound to a different workspace -> invalidate cleanly.
+                        stashedSystemShare = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun syncNotificationPrivacyEpochToNative(epoch: Long = PushBridgeHost.currentPrivacyEpoch()) {
+        if (epoch < 0L || !_uiState.value.nativeCoreActive) return
+        if (lastSyncedGoPrivacyEpoch.get() >= epoch) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val latestEpoch = maxOf(epoch, PushBridgeHost.currentPrivacyEpoch())
+            if (lastSyncedGoPrivacyEpoch.get() >= latestEpoch) return@launch
+            val resp = CoreBridge.dispatch(
+                "lifecycle.setNotificationPrivacyEpoch",
+                buildJsonObject { put("privacy_epoch", latestEpoch) },
+            )
+            if (resp.ok) {
+                lastSyncedGoPrivacyEpoch.accumulateAndGet(latestEpoch, ::maxOf)
+            }
+        }
+    }
+
+    internal fun isStartupReconnectPending(state: LingerUiState): Boolean =
+        isStartupReconnectPending(
+            state = state,
+            startupHostCandidate = startupHost.get(),
+            reconnectInFlight = startupReconnectInFlight.get(),
+            reconnectTargetHost = startupReconnectHost.get(),
+        )
+
+    internal fun isSignedOutForNotificationRecovery(state: LingerUiState): Boolean =
+        isSignedOutForNotificationRecovery(
+            state = state,
+            startupHostCandidate = startupHost.get(),
+            reconnectInFlight = startupReconnectInFlight.get(),
+            reconnectTargetHost = startupReconnectHost.get(),
+        )
+
+    private fun syncAuthGenerationFromState(state: LingerUiState) {
+        val app = getApplication<Application>()
+        // R10 Fix #2: Always retry syncing Go's producer privacy epoch whenever out of sync!
+        val currentPrivacyEpoch = PushBridgeHost.currentPrivacyEpoch()
+        if (state.nativeCoreActive && lastSyncedGoPrivacyEpoch.get() < currentPrivacyEpoch) {
+            syncNotificationPrivacyEpochToNative(currentPrivacyEpoch)
+        }
+        // P1-1 + R9 Fix #1 + R10 Fix #1 + R12 Fix #2: Never clear or rotate persisted
+        // AuthGenerationStore while cold-start hydration, locked saved-host cold start, or
+        // saved-host async startup reconnect / verifyingHost is still pending!
+        if (isStartupReconnectPending(state)) {
+            PushBridgeHost.syncAtomicSession(null, null, null, null)
+            return
+        }
+        if (isSignedOutForNotificationRecovery(state)) {
+            // R12 Fix #3: Synchronously cancel ALL sensitive & progress notification slots
+            // (including ongoing progress slot 4213) atomically with dropping the outgoing
+            // session & auth state so a delayed Go async Clear IPC never strands old progress cards!
+            PushBridgeHost.cancelAllSensitiveNotificationsOnSessionDrop(app)
+            BriefingPlaybackBridge.syncAuthGeneration(null)
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
+                BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
+            }
+            pendingReplyTap = null
+            pendingNotificationNavigation = null
+            if (state.pendingDirectReplyConfirmation != null) {
+                _uiState.update { it.copy(pendingDirectReplyConfirmation = null) }
+            }
+            return
+        }
+        if (state.core.biometricLocked) {
+            // Biometric lock pauses live progress IPC while retaining signed-in AuthGenerationStore.
+            PushBridgeHost.syncAtomicSession(null, null, null, null)
+            return
+        }
+        val activeHost = state.core.activeHost ?: return
+        if (!state.core.hasWorkspaceOwner()) {
+            PushBridgeHost.syncAtomicSession(null, null, null, null)
+            return
+        }
+        val hostId = activeHost.id.trim()
+        val accountId = (state.core.identity?.account?.id ?: activeHost.accountId)?.trim().orEmpty()
+        val workspaceKey = activeNotificationWorkspaceKey(state) ?: return
+        val sessionProof = listOfNotNull(
+            hostId.takeIf { it.isNotEmpty() },
+            activeHost.relayHostId?.trim()?.takeIf { it.isNotEmpty() },
+            activeHost.hostPublicKey?.trim()?.takeIf { it.isNotEmpty() },
+            state.core.workspaceScope?.trim()?.takeIf { it.isNotEmpty() },
+        ).joinToString("|")
+        val previousGen = NotificationActionBridge.currentAuthGeneration(app)
+        val activeGen = NotificationActionBridge.activateAuthSession(
+            context = app,
+            hostId = hostId,
+            accountId = accountId,
+            workspaceKey = workspaceKey,
+            sessionProof = sessionProof,
+        )
+        BriefingPlaybackBridge.syncAuthGeneration(activeGen)
+        // R9 Fix #4: On native partition switch (G_A -> G_B), clean up outgoing workspace A
+        // notifications immediately BEFORE publishing B (and never touch G_B posts)!
+        if (previousGen.isNotBlank() && activeGen != previousGen) {
+            _briefingForcePrivate.value = false
+            briefingTrackSyncCoordinator.reset()
+            stashedSystemShare = null
+            if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            }
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
+                BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
+            }
+            PushBridgeHost.cancelAllSlotsForAuthGeneration(app, previousGen)
+            pendingReplyTap = null
+            pendingNotificationNavigation = null
+            if (state.pendingDirectReplyConfirmation != null) {
+                _uiState.update { it.copy(pendingDirectReplyConfirmation = null) }
+            }
+        }
+        // R9 Fix #2: Atomically bind native session + verified auth snapshot + privacy epoch in ONE call!
+        val authSnap = NotificationActionBridge.currentAuthSnapshot(app)
+        if (activeGen.isNotBlank() && authSnap.isActive) {
+            PushBridgeHost.syncAtomicSession(
+                host = activeHost,
+                workspaceScope = state.core.workspaceScope,
+                workspaceGeneration = state.core.workspaceGeneration,
+                authSnapshot = authSnap,
+            )
+        } else {
+            PushBridgeHost.syncAtomicSession(null, null, null, null)
+        }
+    }
+
+    private fun reconcileWorkspaceAlerts(current: LingerUiState) {
+        val app = getApplication<Application>()
+        // P1-3: Never post new alerts while fail-closed cleanup is still failing.
+        if (!PushBridgeHost.retryPendingCleanupIfNeeded(app)) return
+        // P1-2: Capture authGeneration, privacyEpoch, and owner scope synchronously BEFORE diffing!
+        val publishStamp = PushBridgeHost.captureCurrentPublishStamp(app)
+        // #9: Read atomic hydration flags committed in the exact same LingerUiState snapshot!
+        val roomsSynced = current.core.demoMode || current.roomsHydratedForAlerts
+        val liveSynced = current.core.demoMode || current.liveHydratedForAlerts
+        val diff = workspaceAlertTracker.evaluate(
+            state = current,
+            appInForeground = !appInBackground,
+            roomsSynced = roomsSynced,
+            liveSynced = liveSynced,
+            activeLiveFilter = activeLiveSubTab,
+            snapshotSeq = current.lastRev,
+            fallbackRoomLabel = appString(R.string.common_default_room),
+            fallbackApprovalLabel = appString(R.string.notif_public_approval_title),
+            chatBurstTitleFormat = appString(R.string.notif_public_chat_plural_title),
+            chatBurstBody = appString(R.string.notif_burst_chat_body),
+            approvalBurstTitleFormat = appString(R.string.notif_public_approval_plural_title),
+            approvalBurstBody = appString(R.string.notif_burst_approval_body),
+        ).copy(publishStamp = publishStamp)
+        // P2-6 + R9 Fix #4: Cancel ONLY tracked slots matching exact `(expectedPostId, expectedAuthGeneration)`
+        // (supporting outgoing G_A proof on partition switch without ever touching G_B replacements!).
+        val cancelAuthGen = publishStamp?.authGeneration ?: NotificationActionBridge.currentAuthGeneration(app)
+        for (cancel in diff.cancellations) {
+            val targetAuthGen = cancel.expectedAuthGeneration.ifBlank { cancelAuthGen }
+            PushBridgeHost.cancelTrackedSlotIfMatches(
+                context = app,
+                slot = cancel.slot,
+                expectedPostId = cancel.expectedPostId,
+                expectedAuthGeneration = targetAuthGen,
+                allowOutgoingGeneration = cancel.expectedAuthGeneration.isNotBlank(),
+            )
+        }
+        val validStamp = diff.publishStamp?.takeIf { it.isBound } ?: return
+        // R9 Fix #9: Two-phase proof commit — commit replacement slot proof ONLY on confirmed post success!
+        for (alert in diff.alertsToPost) {
+            val posted = PushBridgeHost.postWorkspaceAlert(app, alert, validStamp)
+            workspaceAlertTracker.confirmAlertPostResult(
+                event = alert,
+                authGeneration = validStamp.authGeneration,
+                posted = posted,
+            )
+        }
+    }
+
+    /**
+     * Handles an explicit user tap on a Direct-Reply recovery notification (P1-1 + P2-2 + P2-3 + R9 Fix #8):
+     * - Requires non-blank restart-safe `authGeneration` matching the active signed-in session;
+     * - Immediately rejects and drops while signed out (NEVER queues across sign-out/re-login!);
+     * - Parks behind `biometricLocked` or saved-host startup reconnect ONLY while still signed in with matching `authGeneration`;
+     * - Surfaces a room-scoped confirmation banner inside `RoomChatScreen` (no global toast, no 15s expiry).
+     */
+    fun handleNotificationReplyFallback(
+        roomId: String,
+        replyText: String,
+        authGeneration: String? = null,
+        hostId: String? = null,
+        workspaceKey: String? = null,
+        pendingReplyId: String? = null,
+        notificationTag: String? = null,
+        notificationId: Int = NotificationActionPolicy.NOTIFICATION_ID_DIRECT_REPLY_RECOVERY,
+        roomTitle: String? = null,
+        recoveryDisposition: DirectReplyRecoveryDisposition? = null,
+    ) {
+        val app = getApplication<Application>()
+        val cleanRoom = roomId.trim().takeIf(NotificationActionPolicy::isValidEntityId) ?: return
+        val cleanReply = NotificationActionPolicy.sanitizeReplyText(replyText) ?: return
+        val cleanHost = hostId?.trim()?.takeIf(NotificationActionPolicy::isValidEntityId) ?: return
+        val cleanWorkspace = workspaceKey?.trim()?.takeIf(NotificationActionPolicy::isValidWorkspaceKey) ?: return
+        val cleanAuthGen = authGeneration?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val state = _uiState.value
+        // P1-1: Never queue while signed out or when authGeneration mismatches live session.
+        if (isSignedOutForNotificationRecovery(state)) return
+        if (!NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = cleanAuthGen,
+                expectedHostId = cleanHost,
+                expectedWorkspaceKey = cleanWorkspace,
+            )
+        ) {
+            return
+        }
+        val replyId = pendingReplyId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: NotificationActionPolicy.newActionRequestId()
+        val recoverySlot = if (NotificationActionPolicy.isDirectReplyRecoveryTag(notificationTag) && notificationId >= 0) {
+            NotificationSlotKey(tag = requireNotNull(notificationTag), id = notificationId)
+        } else {
+            NotificationActionPolicy.directReplyRecoverySlot(replyId)
+        }
+        val tap = PendingReplyTap(
+            replyId = replyId,
+            authGeneration = cleanAuthGen,
+            hostKey = cleanHost,
+            workspaceKey = cleanWorkspace,
+            roomId = cleanRoom,
+            text = cleanReply,
+            recoveryNotificationTag = recoverySlot.tag,
+            recoveryNotificationId = recoverySlot.id,
+            roomTitle = roomTitle?.trim().orEmpty(),
+            recoveryDisposition = recoveryDisposition,
+        )
+        val ledgerState = NotificationActionBridge.actionLedger.stateOf(replyId)
+        if (NotificationActionBridge.actionLedger.isDismissed(replyId)) {
+            clearPendingDirectReplyIfMatching(replyId)
+            PushBridgeHost.cancelDirectReplyRecovery(app, tap.recoveryNotificationTag, tap.recoveryNotificationId)
+            return
+        }
+        // P2-5: Only confirmed SUCCEEDED cancels the recovery entry; IN_FLIGHT and UNKNOWN_TIMEOUT
+        // retain BOTH the recovery notification and a non-resubmittable banner!
+        if (ledgerState == ActionLedgerState.SUCCEEDED) {
+            if (canExecuteReplyTapNow(state, tap)) {
+                openRoom(cleanRoom)
+                clearPendingDirectReplyIfMatching(replyId)
+                PushBridgeHost.cancelDirectReplyRecovery(app, tap.recoveryNotificationTag, tap.recoveryNotificationId)
+            }
+            return
+        }
+        if (canExecuteReplyTapNow(state, tap)) {
+            presentPendingReplyTap(state, tap)
+        } else {
+            pendingReplyTap = tap
+        }
+    }
+
+    private fun canExecuteReplyTapNow(state: LingerUiState, tap: PendingReplyTap): Boolean {
+        val app = getApplication<Application>()
+        if (isStartupReconnectPending(state) ||
+            isSignedOutForNotificationRecovery(state) ||
+            state.core.biometricLocked ||
+            state.core.suspended ||
+            state.restricted ||
+            state.busy ||
+            state.pendingPairConfirmation != null ||
+            deepLinks.holdsStartup(state)
+        ) {
+            return false
+        }
+        if (!NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = tap.authGeneration,
+                expectedHostId = tap.hostKey,
+                expectedWorkspaceKey = tap.workspaceKey,
+            )
+        ) {
+            return false
+        }
+        return matchesLiveWorkspace(tap.hostKey, tap.workspaceKey, state) && state.canWriteRoom(tap.roomId)
+    }
+
+    private fun presentPendingReplyTap(state: LingerUiState, tap: PendingReplyTap) {
+        val app = getApplication<Application>()
+        if (!NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = tap.authGeneration,
+                expectedHostId = tap.hostKey,
+                expectedWorkspaceKey = tap.workspaceKey,
+            )
+        ) {
+            return
+        }
+        val ledgerState = NotificationActionBridge.actionLedger.stateOf(tap.replyId)
+        if (NotificationActionBridge.actionLedger.isDismissed(tap.replyId)) {
+            clearPendingDirectReplyIfMatching(tap.replyId)
+            PushBridgeHost.cancelDirectReplyRecovery(app, tap.recoveryNotificationTag, tap.recoveryNotificationId)
+            return
+        }
+        if (ledgerState == ActionLedgerState.SUCCEEDED) {
+            openRoom(tap.roomId)
+            clearPendingDirectReplyIfMatching(tap.replyId)
+            PushBridgeHost.cancelDirectReplyRecovery(app, tap.recoveryNotificationTag, tap.recoveryNotificationId)
+            return
+        }
+        // R9 Fix #8: Fail closed to DELIVERY_UNCERTAIN whenever ledger says UNKNOWN_TIMEOUT OR
+        // signed recoveryDisposition is VERIFY_ONLY_UNCERTAIN / missing / unproven!
+        val bannerStatus = resolveDirectReplyBannerStatus(
+            ledgerState = ledgerState,
+            recoveryDisposition = tap.recoveryDisposition,
+        )
+        val liveRoomName = state.roomsScope.rooms.firstOrNull { it.id == tap.roomId }
+            ?.let { it.name.trim().ifBlank { it.directPeer?.displayName?.trim().orEmpty() } }
+            ?.takeIf { it.isNotEmpty() }
+            ?: tap.roomTitle.ifBlank { appString(R.string.common_default_room) }
+        openRoom(tap.roomId)
+        _uiState.update { st ->
+            st.copy(
+                pendingDirectReplyConfirmation = PendingDirectReplyConfirmation(
+                    replyId = tap.replyId,
+                    authGeneration = tap.authGeneration,
+                    hostId = tap.hostKey,
+                    workspaceScope = tap.workspaceKey,
+                    roomId = tap.roomId,
+                    roomTitle = liveRoomName,
+                    replyText = tap.text,
+                    recoveryNotificationTag = tap.recoveryNotificationTag,
+                    recoveryNotificationId = tap.recoveryNotificationId,
+                    status = bannerStatus,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Strictly room-scoped confirmation submit for a pending Direct-Reply recovery banner (P1-4 + P2-3 + P2-5 + R9 Fix #8):
+     * re-verifies live authGeneration, hostId, authoritative native workspaceScope, active route roomId,
+     * !biometricLocked, and room writability, downgrades the recovery notification in-place to
+     * `VERIFY_ONLY_UNCERTAIN` BEFORE dispatch, and sends with `clearComposerDraft = false` (Go `preserveDraft = true`).
+     */
+    fun confirmSendPendingDirectReply(replyId: String): Boolean {
+        val app = getApplication<Application>()
+        val current = _uiState.value
+        val pending = current.pendingDirectReplyConfirmation ?: return false
+        if (pending.replyId != replyId || !pending.canSubmit) return false
+        val currentRouteRoomId = (current.route as? AppRoute.RoomChat)?.roomId ?: return false
+        if (currentRouteRoomId != pending.roomId) return false
+        if (isSignedOutForNotificationRecovery(current) ||
+            current.core.biometricLocked ||
+            current.core.suspended ||
+            current.restricted ||
+            !NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = pending.authGeneration,
+                expectedHostId = pending.hostId,
+                expectedWorkspaceKey = pending.workspaceScope,
+            ) ||
+            !matchesLiveWorkspace(pending.hostId, pending.workspaceScope, current) ||
+            !current.canWriteRoom(pending.roomId)
+        ) {
+            return false
+        }
+        val claim = NotificationActionBridge.tryClaimAction(pending.replyId)
+        if (claim != ActionClaimResult.CLAIMED) {
+            when (claim) {
+                ActionClaimResult.ALREADY_SUCCEEDED -> {
+                    clearPendingDirectReplyIfMatching(pending.replyId)
+                    PushBridgeHost.cancelDirectReplyRecovery(
+                        app,
+                        pending.recoveryNotificationTag,
+                        pending.recoveryNotificationId,
+                    )
+                }
+                ActionClaimResult.ALREADY_IN_FLIGHT -> {
+                    updatePendingDirectReplyStatus(pending.replyId, DirectReplyRecoveryStatus.SENDING, null)
+                }
+                ActionClaimResult.ALREADY_UNCERTAIN_TIMEOUT -> {
+                    updatePendingDirectReplyStatus(pending.replyId, DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN, null)
+                }
+                ActionClaimResult.CLAIMED -> Unit
+            }
+            return false
+        }
+        val recoveryScope = NotificationTargetScope(
+            hostKey = pending.hostId,
+            workspaceKey = pending.workspaceScope,
+            roomId = pending.roomId,
+        )
+        if (!current.nativeCoreActive) {
+            NotificationActionBridge.recordActionLedgerState(
+                pending.replyId,
+                ActionLedgerState.FAILED_DEFINITE_NOT_DELIVERED,
+            )
+            // P2-2: Keep BOTH banner (with error) and recovery notification intact on definite failure.
+            updatePendingDirectReplyStatus(
+                replyId = pending.replyId,
+                status = DirectReplyRecoveryStatus.READY_TO_SEND,
+                errorMessage = appString(R.string.notif_reply_send_failed),
+            )
+            return false
+        }
+        // R9 Fix #8 + R10 Fix #8: Immediately downgrade recovery notification in-place to
+        // VERIFY_ONLY_UNCERTAIN BEFORE dispatching — and strictly check the Boolean return value!
+        // If downgrade fails while a retryable notification could remain alive, ABORT BEFORE sendMessage!
+        val canProceed = prepareRecoveryBeforeInAppSend(
+            replyId = pending.replyId,
+            notificationsEnabled = PushBridgeHost.areNotificationsEnabled(app),
+            pendingCleanup = PushBridgeHost.isPendingCleanup(app),
+            downgradeRecovery = {
+                NotificationActionReceiver.updateDirectReplyRecoveryDisposition(
+                    context = app,
+                    scope = recoveryScope,
+                    authGeneration = pending.authGeneration,
+                    replyText = pending.replyText,
+                    replyId = pending.replyId,
+                    roomTitle = pending.roomTitle,
+                    disposition = DirectReplyRecoveryDisposition.VERIFY_ONLY_UNCERTAIN,
+                    expectedStateCheck = {
+                        NotificationActionBridge.actionLedger.stateOf(pending.replyId) == ActionLedgerState.IN_FLIGHT &&
+                            !NotificationActionBridge.actionLedger.isDismissed(pending.replyId)
+                    },
+                )
+            },
+            cancelRecovery = {
+                PushBridgeHost.cancelDirectReplyRecovery(
+                    app,
+                    pending.recoveryNotificationTag,
+                    pending.recoveryNotificationId,
+                )
+            },
+        )
+        if (!canProceed) {
+            updatePendingDirectReplyStatus(
+                replyId = pending.replyId,
+                status = DirectReplyRecoveryStatus.READY_TO_SEND,
+                errorMessage = appString(R.string.notif_reply_send_failed),
+            )
+            return false
+        }
+        updatePendingDirectReplyStatus(pending.replyId, DirectReplyRecoveryStatus.SENDING, null)
+        sendMessage(
+            roomId = pending.roomId,
+            text = pending.replyText,
+            clearComposerDraft = false,
+            clientMessageId = pending.replyId,
+            observeAlways = { resp, dispatchedToCore ->
+                val outcome = NotificationActionPolicy.classifyDispatchedOutcome(
+                    dispatchedToCore = dispatchedToCore,
+                    ok = resp.ok,
+                    code = resp.code,
+                )
+                val ledgerState = when (outcome) {
+                    NotificationActionOutcome.SUCCEEDED -> ActionLedgerState.SUCCEEDED
+                    NotificationActionOutcome.FAILED_DELIVERY_UNCERTAIN -> ActionLedgerState.UNKNOWN_TIMEOUT
+                    else -> ActionLedgerState.FAILED_DEFINITE_NOT_DELIVERED
+                }
+                NotificationActionBridge.recordActionLedgerState(pending.replyId, ledgerState)
+                // R10 Fix #7: If the user explicitly dismissed the banner during SENDING, NEVER
+                // repost the discarded recovery notification or resurrect the banner!
+                if (NotificationActionBridge.actionLedger.isDismissed(pending.replyId)) {
+                    clearPendingDirectReplyIfMatching(pending.replyId)
+                    PushBridgeHost.cancelDirectReplyRecovery(
+                        app,
+                        pending.recoveryNotificationTag,
+                        pending.recoveryNotificationId,
+                    )
+                    return@sendMessage
+                }
+                when (outcome) {
+                    NotificationActionOutcome.SUCCEEDED -> {
+                        clearPendingDirectReplyIfMatching(pending.replyId)
+                        PushBridgeHost.cancelDirectReplyRecovery(
+                            app,
+                            pending.recoveryNotificationTag,
+                            pending.recoveryNotificationId,
+                        )
+                    }
+                    NotificationActionOutcome.FAILED_DELIVERY_UNCERTAIN -> {
+                        // P2-5: Keep BOTH recovery notification (already VERIFY_ONLY_UNCERTAIN) and
+                        // non-resubmittable banner until user explicitly dismisses!
+                        updatePendingDirectReplyStatus(
+                            replyId = pending.replyId,
+                            status = DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN,
+                            errorMessage = null,
+                        )
+                    }
+                    else -> {
+                        // Confirmed definite pre-delivery failure: revert recovery notification to
+                        // RETRYABLE_DEFINITE_FAILURE and keep banner intact for explicit retry.
+                        NotificationActionReceiver.updateDirectReplyRecoveryDisposition(
+                            context = app,
+                            scope = recoveryScope,
+                            authGeneration = pending.authGeneration,
+                            replyText = pending.replyText,
+                            replyId = pending.replyId,
+                            roomTitle = pending.roomTitle,
+                            disposition = DirectReplyRecoveryDisposition.RETRYABLE_DEFINITE_FAILURE,
+                            expectedStateCheck = {
+                                NotificationActionBridge.actionLedger.stateOf(pending.replyId) ==
+                                    ActionLedgerState.FAILED_DEFINITE_NOT_DELIVERED &&
+                                    !NotificationActionBridge.actionLedger.isDismissed(pending.replyId)
+                            },
+                        )
+                        updatePendingDirectReplyStatus(
+                            replyId = pending.replyId,
+                            status = DirectReplyRecoveryStatus.READY_TO_SEND,
+                            errorMessage = appString(R.string.notif_reply_send_failed),
+                        )
+                    }
+                }
+            },
+        )
+        return true
+    }
+
+    /** Explicitly discards/dismisses a pending Direct-Reply banner in ANY status, records dismissal, and cancels its recovery notification (P2-2 + P2-5 + R9 Fix #7 + R10 Fix #7). */
+    fun discardPendingDirectReply(replyId: String) {
+        val cleanId = replyId.trim()
+        if (cleanId.isEmpty()) return
+        NotificationActionBridge.actionLedger.markDismissed(cleanId)
+        if (pendingReplyTap?.replyId == cleanId) {
+            pendingReplyTap = null
+        }
+        val pending = _uiState.value.pendingDirectReplyConfirmation
+        if (pending != null && pending.replyId == cleanId) {
+            clearPendingDirectReplyIfMatching(cleanId)
+            PushBridgeHost.cancelDirectReplyRecovery(
+                getApplication(),
+                pending.recoveryNotificationTag,
+                pending.recoveryNotificationId,
+            )
+        } else {
+            val recoverySlot = NotificationActionPolicy.directReplyRecoverySlot(cleanId)
+            PushBridgeHost.cancelDirectReplyRecovery(getApplication(), recoverySlot.tag, recoverySlot.id)
+        }
+    }
+
+    private fun updatePendingDirectReplyStatus(
+        replyId: String,
+        status: DirectReplyRecoveryStatus,
+        errorMessage: String?,
+    ) {
+        if (NotificationActionBridge.actionLedger.isDismissed(replyId)) {
+            clearPendingDirectReplyIfMatching(replyId)
+            return
+        }
+        _uiState.update { st ->
+            val cur = st.pendingDirectReplyConfirmation
+            if (cur?.replyId == replyId) {
+                st.copy(pendingDirectReplyConfirmation = cur.copy(status = status, errorMessage = errorMessage))
+            } else {
+                st
+            }
+        }
+    }
+
+    private fun clearPendingDirectReplyIfMatching(replyId: String) {
+        _uiState.update { st ->
+            if (st.pendingDirectReplyConfirmation?.replyId == replyId) {
+                st.copy(pendingDirectReplyConfirmation = null)
+            } else {
+                st
+            }
+        }
+    }
+
+    private fun canExecuteShortcutNow(state: LingerUiState, target: ShortcutActionTarget): Boolean {
+        if (state.core.biometricLocked ||
+            state.core.suspended ||
+            state.restricted ||
+            state.busy ||
+            state.pendingPairConfirmation != null ||
+            deepLinks.holdsStartup(state)
+        ) {
+            return false
+        }
+        val workspaceReady = (state.nativeCoreActive || state.core.demoMode) &&
+            (state.core.demoMode || state.canUseBotOperations())
+        if (!workspaceReady) return false
+        return when (target) {
+            ShortcutActionTarget.QuickTalk,
+            ShortcutActionTarget.Approvals,
+            ShortcutActionTarget.ResumeVoice,
+            -> true
+
+            is ShortcutActionTarget.OpenRoom -> {
+                state.core.hasWorkspaceOwner() &&
+                    matchesLiveWorkspace(target.hostKey, target.workspaceKey, state) &&
+                    state.roomsScope.rooms.any { it.id == target.roomId }
+            }
+        }
+    }
+
+    private fun executeShortcutTarget(target: ShortcutActionTarget) {
+        when (target) {
+            ShortcutActionTarget.QuickTalk -> openQuickTalk()
+            ShortcutActionTarget.Approvals -> openApprovalsTab()
+            ShortcutActionTarget.ResumeVoice -> {
+                if (isVoiceCallActive()) {
+                    if (_uiState.value.minimizedVoice != null) resumeVoice()
+                } else {
+                    openQuickTalk()
+                }
+            }
+            is ShortcutActionTarget.OpenRoom -> openRoom(target.roomId)
+        }
+    }
+
+    private fun drainPendingReplyOrShortcut(state: LingerUiState): Boolean {
+        if (isStartupReconnectPending(state) ||
+            state.core.biometricLocked ||
+            state.core.suspended ||
+            state.restricted ||
+            state.busy ||
+            state.pendingPairConfirmation != null ||
+            deepLinks.holdsStartup(state)
+        ) {
+            return false
+        }
+        val replyTap = pendingReplyTap
+        if (replyTap != null) {
+            val app = getApplication<Application>()
+            val genValid = NotificationActionBridge.matchesCurrentAuthGeneration(
+                context = app,
+                candidateGeneration = replyTap.authGeneration,
+                expectedHostId = replyTap.hostKey,
+                expectedWorkspaceKey = replyTap.workspaceKey,
+            )
+            if (!genValid || isSignedOutForNotificationRecovery(state)) {
+                pendingReplyTap = null
+            } else if (canExecuteReplyTapNow(state, replyTap)) {
+                pendingReplyTap = null
+                presentPendingReplyTap(state, replyTap)
+                return true
+            } else if (state.canUseBotOperations()) {
+                val wrongScope = !matchesLiveWorkspace(replyTap.hostKey, replyTap.workspaceKey, state)
+                val roomsHydrated = state.roomsHydratedForAlerts || state.roomsScope.rooms.isNotEmpty()
+                val missingRoom = roomsHydrated && !state.canWriteRoom(replyTap.roomId)
+                if (wrongScope || missingRoom) {
+                    pendingReplyTap = null
+                }
+            }
+        }
+        val nav = pendingNotificationNavigation
+        if (nav != null) {
+            val app = getApplication<Application>()
+            val authOk = !NotificationNavigationGate.requiresAuthGeneration(nav) ||
+                NotificationActionBridge.matchesCurrentAuthGeneration(
+                    context = app,
+                    candidateGeneration = nav.authGeneration,
+                    expectedHostId = nav.hostKey,
+                    expectedWorkspaceKey = nav.workspaceKey,
+                )
+            if (isSignedOutForNotificationRecovery(state) || !authOk) {
+                pendingNotificationNavigation = null
+            } else {
+                val workspaceReady = state.core.demoMode ||
+                    state.canUseBotOperations() ||
+                    (nav.pushPayloadJson == null && state.core.hasWorkspaceOwner())
+                if (workspaceReady) {
+                    pendingNotificationNavigation = null
+                    executeNotificationNavigation(nav, state)
+                    return true
+                }
+            }
+        }
+        val shortcut = pendingShortcutAction ?: return false
+        if (canExecuteShortcutNow(state, shortcut)) {
+            pendingShortcutAction = null
+            executeShortcutTarget(shortcut)
+            return true
+        }
+        if (shortcut is ShortcutActionTarget.OpenRoom &&
+            state.canUseBotOperations() &&
+            state.roomsScope.rooms.isNotEmpty()
+        ) {
+            val wrongScope = !matchesLiveWorkspace(shortcut.hostKey, shortcut.workspaceKey, state)
+            val missingRoom = state.roomsScope.rooms.none { it.id == shortcut.roomId }
+            if (wrongScope || missingRoom) {
+                pendingShortcutAction = null
+            }
+        }
+        return false
     }
 
     private fun captureLockedVoiceContinuation(state: LingerUiState): LockedVoiceCallContinuation? {
@@ -3320,10 +5513,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    private fun isBriefingPlaybackActiveForCore(
+        state: LingerUiState = _uiState.value,
+        runtime: BriefingPlaybackRuntimeState = BriefingPlaybackBridge.runtime.value,
+        bState: BriefingUiState = companion.briefing.value,
+    ): Boolean {
+        if (state.workspaceBlocked || state.restricted || state.core.pairingEnded || state.core.biometricLocked) {
+            return false
+        }
+        return BriefingPlaybackPolicy.shouldKeepCoreActiveForBriefing(
+            runtimePhase = runtime.snapshot.phase,
+            audioLoading = bState.audioLoading,
+            autoPlayRequested = bState.autoPlayRequested,
+        )
+    }
+
     private fun reconcileCoreSuspension(fromLifecycleEdge: Boolean) {
         val state = _uiState.value
         val voiceState = voiceController.state.value
         val hasActiveVoice = isVoiceCallActive(state, voiceState)
+        val hasActiveBriefing = isBriefingPlaybackActiveForCore(state = state)
         val engageBiometricLock = AppSuspendPolicy.shouldEngageBiometricLockOnBackground(
             appInBackground = appInBackground,
             biometricLockEnabled = state.core.prefs.biometricLock,
@@ -3332,12 +5541,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val shouldSuspend = AppSuspendPolicy.shouldSuspendCore(
             appInBackground = appInBackground,
             hasActiveVoiceCall = hasActiveVoice,
+            hasActiveBriefingPlayback = hasActiveBriefing && !engageBiometricLock,
         )
         val wasSuspended = state.core.suspended
 
         if (shouldSuspend) {
             _lockedVoiceContinuation.value = null
             if (!wasSuspended) {
+                if (state.core.prefs.biometricLock) {
+                    pendingReplyTap = null
+                    appShortcutsManager.clear()
+                }
                 revokeHostWork(keepApproval = !state.core.prefs.biometricLock && !state.core.biometricLocked)
                 if (state.core.prefs.biometricLock || state.route is AppRoute.Voice ||
                     state.activeVoiceSession != null || state.minimizedVoice != null
@@ -3347,15 +5561,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         voiceClient.retire()
                     } else voiceClient.endCall()
                 }
-                _uiState.update { it.suspendForBackground(true) }
+                _uiState.update { st ->
+                    val suspendedState = st.suspendForBackground(true)
+                    if (suspendedState.core.biometricLocked) {
+                        suspendedState.copy(pendingDirectReplyConfirmation = null)
+                    } else {
+                        suspendedState
+                    }
+                }
                 if (_uiState.value.nativeCoreActive) syncSuspended(true)
             } else if (engageBiometricLock) {
+                pendingReplyTap = null
+                appShortcutsManager.clear()
                 revokeHostWork(keepApproval = false)
-                _uiState.update { it.withBiometricWorkspaceLock() }
+                _uiState.update { it.withBiometricWorkspaceLock().copy(pendingDirectReplyConfirmation = null) }
                 if (_uiState.value.nativeCoreActive) syncBiometricLocked(true)
             }
         } else {
             if (engageBiometricLock) {
+                pendingReplyTap = null
+                appShortcutsManager.clear()
                 // Decoupled biometric lock: scrub workspace/messages/approvals/captions
                 // immediately and notify Go core even while keeping active voice audio
                 // and VoiceCallForegroundService alive in background.
@@ -3364,7 +5589,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 revokeHostWork(keepApproval = false)
                 _uiState.update { st ->
-                    val locked = st.withBiometricWorkspaceLock()
+                    val locked = st.withBiometricWorkspaceLock().copy(pendingDirectReplyConfirmation = null)
                     if (hasActiveVoice) {
                         locked.copy(
                             activeVoiceSession = null,
@@ -3451,26 +5676,33 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         scopes: List<String> = emptyList(),
         allowed: (LingerUiState) -> Boolean = { true },
         observe: ((ActionResponseDto) -> Unit)? = null,
+        observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+        settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
     ) {
         val origin = _uiState.value
-        if (!origin.nativeCoreActive) return
+        if (!origin.nativeCoreActive) {
+            val notConnected = ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED")
+            if (settleOnMain != null) runCatching { settleOnMain(notConnected, false) }
+            observeAlways?.invoke(notConnected, false)
+            return
+        }
         val content = workspaceAction(type)
         val jobs = if (content) workspaceJobs else viewModelScope
         jobs.launch(Dispatchers.IO) {
-            val resp = if (allowed(_uiState.value)) CoreBridge.dispatch(type, payload)
-                else ActionResponseDto(ok = false, code = "STALE_SCOPE")
-            fun current() = !content || _uiState.value.let {
-                it.identityKey() == origin.identityKey() && it.canAccessContent(type)
-            }
-            if (!current()) return@launch
-            if (observe != null) withContext(Dispatchers.Main) { if (current()) observe(resp) }
-            if (!current()) return@launch
-            if (!resp.ok && !resp.message.isNullOrBlank()) {
-                _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
-            }
-            if (scopes.isNotEmpty()) {
-                refreshScopes(scopes)
-            }
+            executeAsyncDispatch(
+                type = type,
+                payload = payload,
+                content = content,
+                scopes = scopes,
+                origin = origin,
+                currentState = { _uiState.value },
+                allowed = allowed,
+                observe = observe,
+                observeAlways = observeAlways,
+                settleOnMain = settleOnMain,
+                onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+                onRefreshScopes = { refreshScopes(it) },
+            )
         }
     }
 
@@ -3501,9 +5733,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         biometricPromptTracker.reset()
         onBiometricTerminalDrained = null
         voiceNotifCoordinator.reset()
+        if (QuickTileVoiceStateRegistry.setVoiceCallActive(false)) {
+            LingerQuickTileService.requestTileSync(getApplication())
+        }
         runCatching { voiceSensorController.stop() }
         VoiceCallControlBridge.unregister(voiceCallServiceCallbacks)
+        BriefingPlaybackBridge.unregister(briefingPlaybackCallbacks)
+        NotificationActionBridge.unregister(notificationActionCallbacks)
+        PushBridgeHost.setPrivacyEpochListener(null)
         runCatching { VoiceCallForegroundService.stop(getApplication()) }
+        runCatching { BriefingPlaybackService.stop(getApplication()) }
+        _briefingForcePrivate.value = false
+        briefingTrackSyncCoordinator.reset()
+        workspaceControllerKey = null
+        workspaceControllerInstance = null
+        draftTouchRegistry.clear()
+        stashedSystemShare = null
+        runCatching { screenStateObserver.stop() }
         runCatching { powerObserver.stop() }
         runCatching { networkObserver.stop() }
         runCatching { getApplication<Application>().unregisterComponentCallbacks(memoryCallbacks) }
@@ -3526,6 +5772,435 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         // A replacement Activity can start before asynchronous teardown finishes.
         // Only Main reads or publishes this handoff for the process-wide Go core.
         private var pendingStop: Job? = null
+
+        /**
+         * Compiled async dispatch pipeline shared by [dispatchAsync] and deterministic JVM tests (P1-1):
+         * preserves the raw native JNI disposition on [settleOnMain] before UI-level `canAccessContent`
+         * filtering maps plain background suspension to `STALE_SCOPE`, while keeping ordinary UI
+         * callbacks (`observe`, banners, `refreshScopes`) strictly gated by `canAccessContent`.
+         */
+        internal suspend fun executeAsyncDispatch(
+            type: String,
+            payload: JsonObject? = null,
+            content: Boolean = workspaceAction(type),
+            scopes: List<String> = emptyList(),
+            origin: LingerUiState,
+            currentState: () -> LingerUiState,
+            allowed: (LingerUiState) -> Boolean = { true },
+            dispatchUiOnly: (String, JsonObject?) -> ActionResponseDto = { t, p -> CoreBridge.dispatch(t, p) },
+            dispatchWithRaw: (String, JsonObject?) -> ContentDispatchOutcome = { t, p ->
+                CoreBridge.dispatchWithRawSettlement(t, p)
+            },
+            canSettleVisit: (WorkspaceVisit) -> Boolean = CoreBridge::canSettleVisit,
+            mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            observe: ((ActionResponseDto) -> Unit)? = null,
+            observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            onBannerError: (String?) -> Unit = {},
+            onRefreshScopes: (List<String>) -> Unit = {},
+        ) {
+            val visitAtDispatch = queuedVisit.get() ?: CoreBridge.visit()
+            var settledResp: ActionResponseDto? = null
+            var settlementAllowed = false
+            var dispatchedToCore = false
+            var alwaysInvoked = false
+            var mainSettled = false
+            try {
+                val resp: ActionResponseDto
+                if (allowed(currentState())) {
+                    if (content && settleOnMain != null) {
+                        val outcome = dispatchWithRaw(type, payload)
+                        dispatchedToCore = outcome.dispatchedToNative
+                        resp = outcome.uiResponse
+                        settledResp = outcome.settlementResponse
+                        settlementAllowed = outcome.settlementAllowed
+                    } else {
+                        dispatchedToCore = true
+                        resp = dispatchUiOnly(type, payload)
+                        settledResp = resp
+                        settlementAllowed = false
+                    }
+                } else {
+                    resp = ActionResponseDto(ok = false, code = "STALE_SCOPE")
+                    settledResp = resp
+                    settlementAllowed = false
+                }
+                if (settleOnMain != null) {
+                    mainSettled = true
+                    val rawForSettlement = settledResp
+                    val allowAfterIo = settlementAllowed
+                    withContext(mainDispatcher + NonCancellable) {
+                        val runtimeStillValid = allowAfterIo && (visitAtDispatch == null || canSettleVisit(visitAtDispatch))
+                        runCatching { settleOnMain(rawForSettlement, runtimeStillValid) }
+                    }
+                }
+                if (observeAlways != null) {
+                    alwaysInvoked = true
+                    runCatching { observeAlways(resp, dispatchedToCore) }
+                }
+                fun current() = !content || currentState().let {
+                    it.identityKey() == origin.identityKey() && it.canAccessContent(type)
+                }
+                if (!current()) return
+                if (observe != null) withContext(mainDispatcher) { if (current()) observe(resp) }
+                if (!current()) return
+                if (!resp.ok && !resp.message.isNullOrBlank()) {
+                    onBannerError(sanitizeCoreErrorMessage(resp.message))
+                }
+                if (scopes.isNotEmpty()) {
+                    onRefreshScopes(scopes)
+                }
+            } finally {
+                // P1-1: Unconditionally settle non-UI draft state/guards on Main even on cancellation
+                // or plain background suspension where canAccessContent(type) returns false.
+                if (settleOnMain != null && !mainSettled) {
+                    withContext(mainDispatcher + NonCancellable) {
+                        runCatching { settleOnMain(settledResp ?: ActionResponseDto(ok = false), false) }
+                    }
+                }
+                // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
+                // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
+                if (observeAlways != null && !alwaysInvoked) {
+                    runCatching { observeAlways(settledResp ?: ActionResponseDto(ok = false), dispatchedToCore) }
+                }
+            }
+        }
+
+        /**
+         * Returns `true` iff [current] STILL owns the exact same live workspace as [origin] AND
+         * retains canonical write permission (`canWriteRoom` -> `roomForAccess` / `RoomAccess` /
+         * thread-parent / tenant / non-left / non-archived, P1-2) for non-UI draft persistence
+         * settlement — intentionally permitting plain background suspension (`core.suspended == true`
+         * with biometric lock OFF) regardless of whether [roomId] is listed or unlisted (P1-1 + P1-2).
+         */
+        internal fun isSameOwnerForDraftSettlement(
+            origin: LingerUiState,
+            current: LingerUiState,
+            roomId: String,
+        ): Boolean {
+            if (!origin.nativeCoreActive || !current.nativeCoreActive) return false
+            if (!current.canSettleContentVisit(origin.identityKey())) return false
+            return current.canWriteRoom(roomId)
+        }
+
+        /**
+         * Unconditional one-shot draft settlement executed on Main for every `sendMessage` outcome (P1-1 + P1-2):
+         * - Retires [sendToken] without touching drafts when [settlementAllowed] is `false` or the
+         *   workspace owner/room access was revoked/changed;
+         * - Settles disk, live/reopened editor, registry, and both room-detail caches cleanly using
+         *   the raw native JNI disposition even while [current] is plainly background-suspended.
+         */
+        internal fun settleInFlightSendDraft(
+            draftKeyForRoom: String,
+            roomId: String,
+            sendToken: Long,
+            result: ActionResponseDto,
+            origin: LingerUiState,
+            current: LingerUiState,
+            drafts: ScopedDrafts,
+            editorAtSend: androidx.compose.runtime.MutableState<String>?,
+            onResult: ((ActionResponseDto) -> Unit)?,
+            draftTouchRegistry: DraftEditorTouchRegistry,
+            updateRoomDetailDraftCopies: (roomId: String, text: String) -> Unit,
+            settlementAllowed: Boolean = true,
+        ): Boolean {
+            if (!settlementAllowed || !isSameOwnerForDraftSettlement(origin, current, roomId)) {
+                draftTouchRegistry.cancelSend(sendToken)
+                return false
+            }
+            val stillUnmodified = draftTouchRegistry.completeSend(
+                sendToken = sendToken,
+                succeeded = result.ok,
+            )
+            if (!stillUnmodified) return false
+            if (result.ok) {
+                onResult?.invoke(result)
+                updateRoomDetailDraftCopies(roomId, "")
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend) {
+                    drafts.edit(draftKeyForRoom, "")
+                    draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                }
+            } else {
+                onResult?.invoke(result)
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend && editorAtSend != null) {
+                    drafts.edit(draftKeyForRoom, editorAtSend.value)
+                }
+                val restoredEditor = drafts.open(draftKeyForRoom)
+                val restoredBounded = SystemShareIntentPolicy.clampComposerDraft(restoredEditor.value)
+                draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredBounded)
+                updateRoomDetailDraftCopies(roomId, restoredBounded)
+            }
+            return true
+        }
+
+        /**
+         * Pure helper identifying the transient cold-start / saved-host async reconnect window
+         * (`disconnected` with `canStartHost == true`, locked cold start with saved/verifying host,
+         * OR `connecting`/`reconnecting`/`verifyingHost` with `reconnectInFlight == true` for the
+         * SAME saved host) where `AuthGenerationStore` MUST NOT be cleared and valid `G1` taps MUST
+         * be held pending rather than dropped or prematurely executed (R9 Fix #1 + R10 Fix #1 + R12 Fix #2).
+         */
+        internal fun isStartupReconnectPending(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+            allowWhileBiometricLocked: Boolean = false,
+        ): Boolean {
+            if (state.core.demoMode || state.workspaceBlocked ||
+                state.awaitingRelayApproval ||
+                state.pendingPairConfirmation != null
+            ) {
+                return false
+            }
+            if (state.core.phase == "expired") return false
+            if (!state.nativeCoreActive) {
+                // P2-7: Reject known locked/hydrated unpaired disconnected snapshots immediately even
+                // before nativeCoreActive flips true, while still holding pre-snapshot boot placeholders.
+                val hasSavedReconnect = state.verifyingHost != null ||
+                    state.core.activeHost != null ||
+                    reconnectInFlight ||
+                    startupHostCandidate != null ||
+                    reconnectTargetHost != null ||
+                    state.settingsScope.hosts.isNotEmpty()
+                val knownDisconnectedNoHost = state.core.phase == "disconnected" &&
+                    !hasSavedReconnect &&
+                    (state.lastRev > 0L || state.core.biometricLocked)
+                return !knownDisconnectedNoHost
+            }
+            if (state.core.activeHost != null && state.core.hasWorkspaceOwner()) return false
+            val targetHost = reconnectTargetHost ?: startupHostCandidate
+            if (state.core.biometricLocked) {
+                // R12 Fix #2 + D8: Go store.go:402-405 cold-starts into `disconnected + biometricLocked=true`
+                // when biometric lock is enabled with a saved host. Preserve G1 auth generation, queued
+                // taps, and same-host cold-start shares until biometric unlock whenever a valid non-expired
+                // saved/verifying host matches targetHost, while still failing closed on foreign
+                // verifyingHost, real `expired`, or `disconnected` with NO saved host!
+                val activeSame = state.core.activeHost == null ||
+                    targetHost == null ||
+                    state.core.activeHost.hydratesTo(targetHost)
+                if (!activeSame) return false
+                val verifyingHost = state.verifyingHost
+                if (verifyingHost != null) {
+                    if (targetHost != null && !verifyingHost.hydratesTo(targetHost)) return false
+                    if (state.core.activeHost != null && !verifyingHost.hydratesTo(state.core.activeHost)) return false
+                    val hosts = state.settingsScope.hosts
+                    val hasExplicitSavedHost = if (targetHost != null) {
+                        hosts.singleOrNull { it.id == targetHost.id }?.hydratesTo(targetHost) == true
+                    } else {
+                        hosts.any { verifyingHost.hydratesTo(it) }
+                    }
+                    if (hosts.isNotEmpty() && !hasExplicitSavedHost) return false
+                    return when (state.core.phase) {
+                        "connecting", "reconnecting", "connected" -> true
+                        "disconnected" -> hasExplicitSavedHost
+                        else -> false
+                    }
+                }
+                val phaseAllowed = state.core.phase in setOf("disconnected", "connecting", "reconnecting", "connected")
+                if (!phaseAllowed) return false
+                return if (targetHost != null) {
+                    state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                        ?.hydratesTo(targetHost) == true
+                } else {
+                    state.settingsScope.hosts.any { it.id.isNotBlank() }
+                }
+            }
+            if (state.core.activeHost == null && state.core.phase == "disconnected" && state.verifyingHost == null) {
+                if (reconnectInFlight) {
+                    return targetHost == null || state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                        ?.hydratesTo(targetHost) == true
+                }
+                return startupHostCandidate != null && (
+                    state.canStartHost(startupHostCandidate) ||
+                        (allowWhileBiometricLocked && state.core.biometricLocked &&
+                            !state.restricted && !state.busy &&
+                            state.settingsScope.hosts.singleOrNull { it.id == startupHostCandidate.id }
+                                ?.hydratesTo(startupHostCandidate) == true)
+                    )
+            }
+            if (reconnectInFlight && targetHost != null) {
+                // WorkspaceSnapshot strips settingsScope.hosts while restricted (verifyingHost != null)
+                // and Go store.go:599-604 strips AccountID while session.Scope == ""! Match with hydratesTo()
+                // and treat stripped empty hosts as intact only while verifyingHost != null.
+                val matchingSavedHost = state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                val hostStillValid = if (state.verifyingHost != null && state.settingsScope.hosts.isEmpty()) {
+                    true
+                } else {
+                    matchingSavedHost?.hydratesTo(targetHost) == true
+                }
+                val verifyingSame = state.verifyingHost == null || state.verifyingHost.hydratesTo(targetHost)
+                val activeSame = state.core.activeHost == null || state.core.activeHost.hydratesTo(targetHost)
+                val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
+                return hostStillValid && verifyingSame && activeSame && phaseAllowed
+            }
+            // D8: Preserve a valid non-expired same-host verifyingHost across BOTH biometric-locked
+            // cold start AND the immediate post-unlock window before workspace hydration settles.
+            if (allowWhileBiometricLocked && state.verifyingHost != null) {
+                val phaseAllowed = state.core.phase in setOf("connecting", "reconnecting", "connected")
+                if (!phaseAllowed) return false
+                if (targetHost != null) {
+                    val matchingSavedHost = state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                    val hostStillValid = if (state.settingsScope.hosts.isEmpty()) {
+                        true
+                    } else {
+                        matchingSavedHost?.hydratesTo(targetHost) == true
+                    }
+                    val verifyingSame = state.verifyingHost.hydratesTo(targetHost)
+                    val activeSame = state.core.activeHost == null || state.core.activeHost.hydratesTo(targetHost)
+                    return hostStillValid && verifyingSame && activeSame
+                }
+                val hosts = state.settingsScope.hosts
+                val hostStillValid = hosts.isEmpty() || hosts.any { state.verifyingHost.hydratesTo(it) }
+                val activeSame = state.core.activeHost == null || state.verifyingHost.hydratesTo(state.core.activeHost)
+                return hostStillValid && activeSame
+            }
+            return false
+        }
+
+        /**
+         * Pure signed-out classifier for notification recovery & auth generation invalidation
+         * (R12 Fix #2): returns `false` while cold-start reconnect (including locked cold start with
+         * a saved/verifying host) is still pending, and immediately returns `true` on real `expired`,
+         * `workspaceBlocked`, `demoMode`, or `disconnected` with NO saved/verifying host.
+         */
+        internal fun isSignedOutForNotificationRecovery(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+        ): Boolean {
+            if (state.core.demoMode || state.workspaceBlocked || state.core.phase == "expired") {
+                return true
+            }
+            if (isStartupReconnectPending(state, startupHostCandidate, reconnectInFlight, reconnectTargetHost)) {
+                return false
+            }
+            if (state.restricted && !state.core.biometricLocked) {
+                return true
+            }
+            if (state.core.pairingEnded) {
+                return true
+            }
+            return state.core.activeHost == null &&
+                state.verifyingHost == null &&
+                !state.core.biometricLocked &&
+                !state.busy
+        }
+
+        /**
+         * Pure share-gate evaluator (D8 + P2-7 + P2-8):
+         * - Preserves a valid same-host cold-start `verifyingHost` across lock (`HOLD_PENDING_LOCKED`)
+         *   AND immediately upon biometric unlock (`HOLD_PENDING_RECONNECT`) until hydration settles.
+         * - Immediately rejects known terminal `expired` or `unpaired` snapshots even when
+         *   `nativeCoreActive == false` or `biometricLocked == true` (`REJECT_SIGNED_OUT`).
+         * - Rejects fail-closed (`REJECT_HOST_MISMATCH`) if a share pinned to `expectedHostId` A
+         *   reconciles against a different ready/verifying host B!
+         */
+        internal fun evaluateSystemShareGate(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+            pendingShare: PendingSystemShare? = null,
+        ): SystemShareGateDecision {
+            val activeNonExpiredHost = state.core.activeHost != null &&
+                !state.core.pairingEnded &&
+                state.core.phase != "expired"
+            val hasSavedReconnect = state.verifyingHost != null ||
+                activeNonExpiredHost ||
+                (reconnectInFlight && (reconnectTargetHost != null || startupHostCandidate != null)) ||
+                (startupHostCandidate != null && state.settingsScope.hosts.any {
+                    it.id == startupHostCandidate.id && it.hydratesTo(startupHostCandidate)
+                }) ||
+                (!state.nativeCoreActive && state.settingsScope.hosts.isNotEmpty())
+            val isKnownTerminalSignedOut = !state.core.demoMode && (
+                state.core.phase == "expired" ||
+                    (state.core.phase == "disconnected" &&
+                        !hasSavedReconnect &&
+                        (state.nativeCoreActive || state.lastRev > 0L || state.core.biometricLocked))
+                )
+            val reconnectPending = !state.core.demoMode && !isKnownTerminalSignedOut && isStartupReconnectPending(
+                state = state,
+                startupHostCandidate = startupHostCandidate,
+                reconnectInFlight = reconnectInFlight,
+                reconnectTargetHost = reconnectTargetHost,
+                allowWhileBiometricLocked = true,
+            )
+            val startupPending = !state.core.demoMode && !isKnownTerminalSignedOut && (
+                reconnectPending || (
+                    state.nativeCoreActive &&
+                        activeNonExpiredHost &&
+                        !state.roomsHydratedForAlerts
+                    )
+                )
+            val signedIn = state.core.demoMode || (
+                activeNonExpiredHost && (
+                    state.core.hasWorkspaceOwner() ||
+                        state.core.biometricLocked
+                    )
+                )
+            val readyHostId = if (state.core.demoMode) {
+                "demo"
+            } else {
+                (state.core.activeHost?.id ?: state.verifyingHost?.id)?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            return SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = state.core.biometricLocked,
+                restricted = state.restricted,
+                workspaceBlocked = state.workspaceBlocked,
+                isSignedIn = signedIn,
+                isStartupPending = startupPending,
+                isStartupReconnectPending = reconnectPending,
+                isKnownTerminalSignedOut = isKnownTerminalSignedOut,
+                expectedHostId = pendingShare?.expectedHostId,
+                readyHostId = readyHostId,
+            )
+        }
+
+        /**
+         * Pure fail-closed pre-send gate for in-app Direct-Reply confirmation sends (R10 Fix #8 + R11 Fix #2):
+         * returns `true` ONLY when the recovery notification has been durably downgraded to
+         * `VERIFY_ONLY_UNCERTAIN`. Whenever downgrade returns `false` (regardless of notification
+         * permission, cleanup state, or cancel availability), unconditionally rolls back the ledger
+         * claim from `IN_FLIGHT` to `FAILED_DEFINITE_NOT_DELIVERED` and returns `false` so the caller
+         * ABORTS BEFORE dispatching `sendMessage`!
+         */
+        internal fun prepareRecoveryBeforeInAppSend(
+            replyId: String,
+            notificationsEnabled: Boolean,
+            pendingCleanup: Boolean,
+            downgradeRecovery: () -> Boolean,
+            cancelRecovery: () -> Boolean,
+            ledger: ActionCompletionLedger = NotificationActionBridge.actionLedger,
+        ): Boolean {
+            val downgraded = runCatching(downgradeRecovery).getOrDefault(false)
+            if (!downgraded) {
+                ledger.markState(replyId, ActionLedgerState.FAILED_DEFINITE_NOT_DELIVERED)
+                return false
+            }
+            return true
+        }
+
+        /**
+         * Pure fail-closed banner status resolver for Direct-Reply recovery taps (R9 Fix #8):
+         * returns `READY_TO_SEND` ONLY when the ledger is neither `IN_FLIGHT` nor `UNKNOWN_TIMEOUT`
+         * AND the signed recovery disposition explicitly proves `RETRYABLE_DEFINITE_FAILURE`.
+         */
+        internal fun resolveDirectReplyBannerStatus(
+            ledgerState: ActionLedgerState?,
+            recoveryDisposition: DirectReplyRecoveryDisposition?,
+        ): DirectReplyRecoveryStatus = when (ledgerState) {
+            ActionLedgerState.IN_FLIGHT -> DirectReplyRecoveryStatus.SENDING
+            ActionLedgerState.UNKNOWN_TIMEOUT -> DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN
+            else -> if (recoveryDisposition == DirectReplyRecoveryDisposition.RETRYABLE_DEFINITE_FAILURE) {
+                DirectReplyRecoveryStatus.READY_TO_SEND
+            } else {
+                DirectReplyRecoveryStatus.DELIVERY_UNCERTAIN
+            }
+        }
         private const val TOAST_AUTO_DISMISS_MS: Long = 3_200L
         private const val REFRESH_MIN_SETTLE_MS: Long = 350L
         private val LOCAL_HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
@@ -3869,5 +6544,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             workItems = defaultWorkItems(),
             libraryDocs = defaultLibraryDocs(),
         )
+
+        private const val PRE_DISPATCH_REJECTED_CODE: String = "PRE_DISPATCH_REJECTED"
+        private const val MAX_SHORTCUT_SYNC_RETRIES: Int = 4
     }
 }

@@ -169,11 +169,22 @@ func (s *Service) CreateMessageWithTxGuard(
 		return idempotency.Result{}, err
 	}
 	// A Thread Message also writes its parent's Thread summary, and mention
-	// admission mirrors membership to standard Group Side Chats, so every
-	// written Room locks here in id order.
+	// admission mirrors membership to standard Group Side Chats and snapshots
+	// active child Thread floors, so every touched Room locks here in id order.
 	deliveryRoomIDs := []string{room.ID, collaborationRoomID}
-	if len(missingMembers) > 0 && len(mirrorSideChatIDs) > 0 {
-		deliveryRoomIDs = append(deliveryRoomIDs, mirrorSideChatIDs...)
+	if len(missingMembers) > 0 {
+		parentRoomIDs := []string{collaborationRoomID}
+		if len(mirrorSideChatIDs) > 0 {
+			deliveryRoomIDs = append(deliveryRoomIDs, mirrorSideChatIDs...)
+			parentRoomIDs = append(parentRoomIDs, mirrorSideChatIDs...)
+		}
+		childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+			ParentRoomIds: parentRoomIDs, TenantID: room.TenantID,
+		})
+		if threadErr != nil {
+			return idempotency.Result{}, threadErr
+		}
+		deliveryRoomIDs = append(deliveryRoomIDs, childThreadIDs...)
 	}
 	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
 		TenantID: room.TenantID, RoomIds: deliveryRoomIDs,

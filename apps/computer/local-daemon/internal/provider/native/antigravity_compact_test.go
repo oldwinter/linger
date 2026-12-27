@@ -369,6 +369,7 @@ func TestAntigravityCompactionOpenToolAndMissingTranscriptRetire(t *testing.T) {
 }
 
 func TestInspectAntigravityCheckpointsHandlesLongLines(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "large.jsonl")
 	huge := `{"step_index":1,"type":"MODEL_OUTPUT","payload":"` + strings.Repeat("a", 2<<20) + `"}`
 	content := strings.Join([]string{
@@ -574,6 +575,7 @@ func TestAntigravityCompactionPreCanceledContextRetiresWithoutPrompt(t *testing.
 }
 
 func TestScanAntigravityTranscriptRejectsSymlinks(t *testing.T) {
+	t.Parallel()
 	storeRoot := t.TempDir()
 	sessionID := "agy-sym-compact"
 	logsDir := filepath.Join(storeRoot, "brain", sessionID, ".system_generated", "logs")

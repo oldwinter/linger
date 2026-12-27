@@ -251,7 +251,13 @@ export function useCreateMeetingTemplate(tenantId: string) {
         meetingTemplatesQueryKey(tenantId),
         (current) =>
           current
-            ? { ...current, items: [...current.items, created] }
+            ? {
+                ...current,
+                items: [
+                  ...(Array.isArray(current.items) ? current.items : []),
+                  created,
+                ],
+              }
             : current,
       );
       void queryClient.invalidateQueries({
@@ -282,8 +288,8 @@ export function useUpdateMeetingTemplate(tenantId: string) {
           current
             ? {
                 ...current,
-                items: current.items.map((item) =>
-                  item.id === updated.id ? updated : item,
+                items: (Array.isArray(current.items) ? current.items : []).map(
+                  (item) => (item?.id === updated.id ? updated : item),
                 ),
               }
             : current,
@@ -311,7 +317,10 @@ export function useDeleteMeetingTemplate(tenantId: string) {
           current
             ? {
                 ...current,
-                items: current.items.filter((item) => item.id !== templateId),
+                items: (Array.isArray(current.items)
+                  ? current.items
+                  : []
+                ).filter((item) => item && item.id !== templateId),
               }
             : current,
       );
@@ -343,8 +352,8 @@ export function useToggleMeetingTemplateFavorite(tenantId: string) {
           current
             ? {
                 ...current,
-                items: current.items.map((item) =>
-                  item.id === updated.id ? updated : item,
+                items: (Array.isArray(current.items) ? current.items : []).map(
+                  (item) => (item?.id === updated.id ? updated : item),
                 ),
               }
             : current,

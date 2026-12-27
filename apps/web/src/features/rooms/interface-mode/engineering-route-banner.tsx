@@ -23,7 +23,10 @@ export function EngineeringRouteBanner({
   const location = useLocation();
   const t = useT();
 
-  if (!mode?.simple || !isEngineeringOnlyRoute(location.pathname, tenantId)) {
+  if (
+    !mode?.simple ||
+    !isEngineeringOnlyRoute(location.pathname, tenantId, location.search)
+  ) {
     return null;
   }
 

@@ -15,6 +15,11 @@ const hostDefaults: Readonly<Record<string, string>> = {
 const DEFAULT_PREFIX_RE = /^default(?:\s*\(recommended\))?\s*[·•]\s*(.+)$/i;
 const ALIAS_SLUG_RE = /^([^·]+?)\s*·\s*([a-z0-9][a-z0-9._/:[\]@-]*)$/;
 const LOCAL_LIB_PREFIX_RE = /^(?:localmodels-library\/)?localmodels-lib-/i;
+const INDEPENDENT_KIT_RE =
+  /^(?:localmodels-library\/)?localmodels-lib-remote\.[^/]+\/(.+)$/i;
+export function independentKitModel(selector?: string) {
+  return INDEPENDENT_KIT_RE.exec(selector ?? "")?.[1];
+}
 const LOCAL_LIBRARY_PREFIX_RE = /^localmodels-library\//i;
 const PROVIDER_PREFIX_RE =
   /^(?:anthropic|openai|google|gemini|xai|deepseek|meta-llama|meta|mistralai|mistral|qwen|cohere|openrouter|bedrock|vertex|localmodels-byok)\//i;
@@ -121,7 +126,7 @@ function formatSlugToken(token: string): string {
   if (PARAM_SIZE_RE.test(lower)) {
     return lower.toUpperCase();
   }
-  if (/^[a-z]\d+$/.test(lower)) {
+  if (/^[a-z]\d+(?:\.\d+)?$/.test(lower)) {
     return lower.toUpperCase();
   }
   if (/^\d/.test(lower)) {
@@ -191,10 +196,12 @@ interface ParsedSlug {
   readonly rawIdentifier: string;
 }
 
-function parseModelSlug(rawSlug: string): ParsedSlug {
+function parseModelSlug(rawSlug: string, independent = false): ParsedSlug {
   const trimmed = rawSlug.trim();
   const isLocalSlug =
-    LOCAL_LIB_PREFIX_RE.test(trimmed) || LOCAL_LIBRARY_PREFIX_RE.test(trimmed);
+    independent ||
+    LOCAL_LIB_PREFIX_RE.test(trimmed) ||
+    LOCAL_LIBRARY_PREFIX_RE.test(trimmed);
 
   let withoutPrefix = trimmed;
   let servedTail: string | undefined;
@@ -222,6 +229,13 @@ function parseModelSlug(rawSlug: string): ParsedSlug {
       quant = normalizeQuantToken(quantMatch[1]!);
       quantBadge = compactQuantBadge(quant);
       coreForName = coreForName.slice(0, quantMatch.index);
+      // A catalog id may repeat the variant, e.g. model-q4km:Q4_K_M.
+      if (
+        independent &&
+        coreForName.toUpperCase().endsWith("-" + quant.replaceAll("_", ""))
+      ) {
+        coreForName = coreForName.slice(0, coreForName.lastIndexOf("-"));
+      }
     } else if (servedTail) {
       const tailQuant = TRAILING_QUANT_RE.exec(servedTail);
       if (tailQuant) {
@@ -257,8 +271,10 @@ export function formatRuntimeModel(
   model: RuntimeModelInput,
   t: Translate,
 ): FormattedRuntimeModel {
-  const app = Object.hasOwn(hostDefaults, model.id)
-    ? hostDefaults[model.id]
+  const rawId = typeof model?.id === "string" ? model.id : "";
+  const rawLabel = typeof model?.label === "string" ? model.label : "";
+  const app = Object.hasOwn(hostDefaults, rawId)
+    ? hostDefaults[rawId]
     : undefined;
   if (app) {
     return {
@@ -266,34 +282,64 @@ export function formatRuntimeModel(
       isHostDefault: true,
       isLocalSlug: false,
       name:
-        getLanguage() === SOURCE_LANGUAGE
-          ? model.label
-          : t(runtimeModelMessages.hostDefault, { app }),
-      rawId: model.id,
+        (getLanguage() === SOURCE_LANGUAGE && rawLabel.trim()) ||
+        t(runtimeModelMessages.hostDefault, { app }),
+      rawId,
     };
   }
 
-  const modelId = model.id.trim();
-  const trimmedLabel = model.label.trim() || modelId;
+  const modelId = rawId.trim();
+  const trimmedLabel = rawLabel.trim() || modelId;
+  const parsedResult = (
+    parsed: ParsedSlug,
+    isDefault: boolean,
+    name: string,
+    rawModelId: string,
+    fallbackSubtitle: string,
+  ): FormattedRuntimeModel => ({
+    isDefault,
+    isHostDefault: false,
+    isLocalSlug: parsed.isLocalSlug,
+    name,
+    quant: parsed.quant,
+    quantBadge: parsed.quantBadge,
+    rawId: rawModelId,
+    subtitle:
+      parsed.isLocalSlug && parsed.quant
+        ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
+        : fallbackSubtitle,
+  });
 
   // Case 1: "Default (recommended) · <slug>" -> clean name + Default badge + slug subtitle.
   const defaultMatch = DEFAULT_PREFIX_RE.exec(trimmedLabel);
-  if (defaultMatch) {
-    const slug = defaultMatch[1]!.trim();
-    const parsed = parseModelSlug(slug);
+  // The independent provider is an opaque routing key. Display the served model.
+  const independent =
+    independentKitModel(modelId) ??
+    independentKitModel(defaultMatch?.[1]?.trim() ?? trimmedLabel);
+  if (independent) {
+    const parsed = parseModelSlug(independent, true);
+    const source = t(agentRuntimeMessages.independentKitSource);
     return {
-      isDefault: true,
+      isDefault: Boolean(defaultMatch || model.is_default),
       isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
+      isLocalSlug: true,
       name: parsed.name,
       quant: parsed.quant,
       quantBadge: parsed.quantBadge,
-      rawId: modelId || slug,
-      subtitle:
-        parsed.isLocalSlug && parsed.quant
-          ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-          : parsed.rawIdentifier,
+      rawId: modelId || defaultMatch?.[1]?.trim() || trimmedLabel,
+      subtitle: parsed.quant ? source + " · " + parsed.quant : source,
     };
+  }
+  if (defaultMatch) {
+    const slug = defaultMatch[1]!.trim();
+    const parsed = parseModelSlug(slug);
+    return parsedResult(
+      parsed,
+      true,
+      parsed.name,
+      modelId || slug,
+      parsed.rawIdentifier,
+    );
   }
 
   // Case 2: "<Alias> · <slug>" (for example "Opus · claude-opus-5-5").
@@ -311,51 +357,36 @@ export function formatRuntimeModel(
     const name = parsed.name.toLowerCase().includes(alias.toLowerCase())
       ? parsed.name
       : alias;
-    const subtitle =
-      parsed.isLocalSlug && parsed.quant
-        ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-        : modelId && modelId !== slug && modelId !== "default"
-          ? `${modelId} · ${parsed.rawIdentifier}`
-          : parsed.rawIdentifier;
-    return {
-      isDefault: Boolean(model.is_default),
-      isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
+    return parsedResult(
+      parsed,
+      Boolean(model?.is_default),
       name,
-      quant: parsed.quant,
-      quantBadge: parsed.quantBadge,
-      rawId: modelId || slug,
-      subtitle,
-    };
+      modelId || slug,
+      modelId && modelId !== slug && modelId !== "default"
+        ? `${modelId} · ${parsed.rawIdentifier}`
+        : parsed.rawIdentifier,
+    );
   }
 
   // Case 3: Raw provider-prefixed or machine slug with no friendly display_name.
   if (isRawModelSlug(trimmedLabel)) {
     const parsed = parseModelSlug(trimmedLabel);
-    const rawId = modelId || trimmedLabel;
-    const rawIdForSub = modelId
-      ? modelId.replace(/^localmodels-byok\//i, "")
-      : parsed.rawIdentifier;
-    return {
-      isDefault: Boolean(model.is_default),
-      isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
-      name: parsed.name,
-      quant: parsed.quant,
-      quantBadge: parsed.quantBadge,
-      rawId,
-      subtitle:
-        parsed.isLocalSlug && parsed.quant
-          ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-          : rawIdForSub,
-    };
+    return parsedResult(
+      parsed,
+      Boolean(model?.is_default),
+      parsed.name,
+      modelId || trimmedLabel,
+      modelId
+        ? modelId.replace(/^localmodels-byok\//i, "")
+        : parsed.rawIdentifier,
+    );
   }
 
   // Case 4: Friendly display label already supplied by Runtime.
   const idParsed = modelId ? parseModelSlug(modelId) : undefined;
   const labelSaysDefault = /^default\b/i.test(trimmedLabel);
   return {
-    isDefault: Boolean(model.is_default) && !labelSaysDefault,
+    isDefault: Boolean(model?.is_default) && !labelSaysDefault,
     isHostDefault: false,
     isLocalSlug: Boolean(idParsed?.isLocalSlug),
     name: trimmedLabel,

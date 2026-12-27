@@ -41,6 +41,7 @@ func piNewHarness(t *testing.T, mode string, extra map[string]string) *piHarness
 	for key, value := range extra {
 		h.env[key] = value
 	}
+	h.env = withFakeGoRace(h.env)
 	h.runtime, err = Open("pi", Profile{Program: program, Env: h.env})
 	if err != nil {
 		t.Fatal(err)
@@ -1003,12 +1004,12 @@ func TestPiExtensionNodePath(t *testing.T) {
 	modules := filepath.Join("tools", "node_modules")
 	env := map[string]string{}
 	piExtensionNodePath(env, extension)
-	if env[piNodePathKey] != modules || env[piInheritedNodePathKey] != "" || len(env) != 2 {
+	if env[piNodePathKey] != modules || env[piInheritedNodePathKey] != "" || len(env) != 3 || !json.Valid([]byte(env["LINGER_PI_STREAM_FIELDS"])) {
 		t.Fatalf("fresh env = %q", env)
 	}
 	env = map[string]string{"Node_Path": "own"}
 	piExtensionNodePath(env, extension)
-	if len(env) != 2 || env["Node_Path"] != modules+string(filepath.ListSeparator)+"own" || env[piInheritedNodePathKey] != "own" {
+	if len(env) != 3 || !json.Valid([]byte(env["LINGER_PI_STREAM_FIELDS"])) || env["Node_Path"] != modules+string(filepath.ListSeparator)+"own" || env[piInheritedNodePathKey] != "own" {
 		t.Fatalf("existing NODE_PATH = %q", env)
 	}
 }
@@ -1112,7 +1113,7 @@ func TestPiCatalogCorrelationAndCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	invocation := NewInvocation(program, nil).WithEnvironment(map[string]string{piFakeEnv: "catalog"})
+	invocation := NewInvocation(program, nil).WithEnvironment(withFakeGoRace(map[string]string{piFakeEnv: "catalog"}))
 	list, err := DiscoverModels(t.Context(), "pi", invocation)
 	if err != nil {
 		t.Fatal(err)
@@ -1143,7 +1144,7 @@ func TestPiCatalogFailures(t *testing.T) {
 		t.Fatal("absent program discovered")
 	}
 	program, _ := os.Executable()
-	silent := NewInvocation(program, nil).WithEnvironment(map[string]string{fixtureEnvKey: "print", "FIXTURE_STDOUT": `{"type":"response","id":"linger-state","command":"get_state","success":false}` + "\n"})
+	silent := NewInvocation(program, nil).WithEnvironment(withFakeGoRace(map[string]string{fixtureEnvKey: "print", "FIXTURE_STDOUT": `{"type":"response","id":"linger-state","command":"get_state","success":false}` + "\n"}))
 	if _, err := DiscoverPiModels(t.Context(), silent); err == nil || err.Error() != errPiNoModels.Error() {
 		t.Fatalf("rejected reply = %v", err)
 	}
@@ -1629,7 +1630,7 @@ func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
 				}
 				outcome, _, err := InvokePiModel(t.Context(), Profile{
 					Program: program,
-					Env:     env,
+					Env:     withFakeGoRace(env),
 				}, t.TempDir(), t.TempDir(), "", "", tc.prompt, "low")
 				if err != nil || outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode ||
 					outcome.Diagnostics.Code != tc.wantDiag || !outcome.ExitConfirmed {

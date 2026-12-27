@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_quick_talk"
+        android:enabled="true"
+        android:icon="@drawable/ic_town_waveform"
+        android:shortcutShortLabel="@string/shortcut_quick_talk_short"
+        android:shortcutLongLabel="@string/shortcut_quick_talk_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/shortcut_target_package"
+            android:targetClass="dev.oldwinter.lingerx.MainActivity">
+            <extra
+                android:name="dev.oldwinter.lingerx.EXTRA_SHORTCUT_ACTION"
+                android:value="quick_talk" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_approvals"
+        android:enabled="true"
+        android:icon="@drawable/ic_town_live"
+        android:shortcutShortLabel="@string/shortcut_approvals_short"
+        android:shortcutLongLabel="@string/shortcut_approvals_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/shortcut_target_package"
+            android:targetClass="dev.oldwinter.lingerx.MainActivity">
+            <extra
+                android:name="dev.oldwinter.lingerx.EXTRA_SHORTCUT_ACTION"
+                android:value="approvals" />
+        </intent>
+    </shortcut>
+</shortcuts>

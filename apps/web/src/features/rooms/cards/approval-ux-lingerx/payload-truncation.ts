@@ -61,6 +61,10 @@ export function countTextLines(text: string): number {
   return lines;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
 function isEmailApp(app: string): boolean {
   return app === "gmail" || app === "outlook" || app === "feishu_mail";
 }
@@ -134,20 +138,26 @@ function detectRuntimePermissionTruncation(
 
   // GUI app/window permissions show app name, bundle ID, and pending screenshot directly.
   if (permission.computer_app) {
-    if (permission.script?.body?.trim()) {
+    if (
+      typeof permission.script?.body === "string" &&
+      permission.script.body.trim()
+    ) {
       return { isTruncatedOrCollapsed: true, reason: "collapsed_command" };
     }
-    if (permission.patch?.trim()) {
+    if (typeof permission.patch === "string" && permission.patch.trim()) {
       return { isTruncatedOrCollapsed: true, reason: "collapsed_diff" };
     }
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
 
-  if (permission.script?.body?.trim()) {
+  if (
+    typeof permission.script?.body === "string" &&
+    permission.script.body.trim()
+  ) {
     return { isTruncatedOrCollapsed: true, reason: "collapsed_command" };
   }
 
-  if (permission.patch?.trim()) {
+  if (typeof permission.patch === "string" && permission.patch.trim()) {
     if (
       guardedSurface ||
       simplifyApprovalCards ||
@@ -164,11 +174,12 @@ function detectRuntimePermissionTruncation(
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
 
-  if (permission.page?.url?.trim()) {
+  if (typeof permission.page?.url === "string" && permission.page.url.trim()) {
     return { isTruncatedOrCollapsed: true, reason: "collapsed_details" };
   }
 
-  const rawInput = (permission.input ?? "").trim();
+  const rawInput =
+    typeof permission.input === "string" ? permission.input.trim() : "";
   if (!rawInput || rawInput === "{}") {
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
@@ -202,7 +213,9 @@ function detectCliActionTruncation(
   if (!cliAction) {
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
-  const hasCollapsedCommand = Boolean(cliAction.command_preview?.trim());
+  const hasCollapsedCommand =
+    typeof cliAction.command_preview === "string" &&
+    cliAction.command_preview.trim().length > 0;
   const hasCollapsedDiff =
     simplifyApprovalCards &&
     Array.isArray(cliAction.frozen_diff) &&
@@ -222,16 +235,21 @@ function detectConnectorWriteTruncation(
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
 
-  if (write.kind === "message" && write.message) {
+  if (write.kind === "message" && isRecord(write.message)) {
     const msg = write.message;
-    const body = (msg.body ?? "").trim();
+    const body = typeof msg.body === "string" ? msg.body.trim() : "";
+    const toList = Array.isArray(msg.to)
+      ? msg.to.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    const hasAttachments =
+      Array.isArray(msg.attachments) && msg.attachments.length > 0;
     if (isEmailApp(write.app)) {
       const hasHiddenRecipientsOrAttachments =
-        Boolean(msg.cc?.length) ||
-        Boolean(msg.bcc?.length) ||
-        Boolean(msg.attachments?.length);
-      const recipientsJoined = (msg.to ?? []).join(", ");
-      const subject = (msg.subject ?? "").trim();
+        (Array.isArray(msg.cc) && msg.cc.length > 0) ||
+        (Array.isArray(msg.bcc) && msg.bcc.length > 0) ||
+        hasAttachments;
+      const recipientsJoined = toList.join(", ");
+      const subject = typeof msg.subject === "string" ? msg.subject.trim() : "";
       const nonPlainBodyHidden = msg.format !== "text" && body.length > 0;
       const plainBodyTruncated =
         msg.format === "text" &&
@@ -240,7 +258,7 @@ function detectConnectorWriteTruncation(
           body.length > EMAIL_PREVIEW_VISIBLE_CHARS ||
           hasEllipsisTruncation(body));
       const headerTruncated =
-        (msg.to?.length ?? 0) > 2 ||
+        toList.length > 2 ||
         recipientsJoined.length > SINGLE_LINE_RECIPIENTS_VISIBLE_CHARS ||
         subject.length > SINGLE_LINE_SUBJECT_VISIBLE_CHARS;
 
@@ -261,7 +279,7 @@ function detectConnectorWriteTruncation(
     }
 
     // Non-email outbound messages (Slack, GitHub, etc.) fold their full body until expanded.
-    if (body.length > 0 || Boolean(msg.attachments?.length)) {
+    if (body.length > 0 || hasAttachments) {
       return {
         isTruncatedOrCollapsed: true,
         reason: "collapsed_outbound_body",
@@ -270,12 +288,17 @@ function detectConnectorWriteTruncation(
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
 
-  const fields = write.fields ?? [];
+  const fields = Array.isArray(write.fields)
+    ? write.fields.filter((field): field is NonNullable<typeof field> =>
+        isRecord(field),
+      )
+    : [];
   if (fields.length > 0) {
     if (guardedSurface || fields.length > 1) {
       return { isTruncatedOrCollapsed: true, reason: "collapsed_fields" };
     }
-    const firstValue = fields[0]?.value ?? "";
+    const firstValue =
+      typeof fields[0]?.value === "string" ? fields[0].value : "";
     if (
       countTextLines(firstValue) > FIELD_PREVIEW_VISIBLE_LINES ||
       firstValue.length > FIELD_PREVIEW_VISIBLE_CHARS ||
@@ -286,7 +309,7 @@ function detectConnectorWriteTruncation(
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
 
-  const rawInput = (write.input ?? "").trim();
+  const rawInput = typeof write.input === "string" ? write.input.trim() : "";
   if (rawInput && rawInput !== "{}") {
     return { isTruncatedOrCollapsed: true, reason: "collapsed_details" };
   }
@@ -307,9 +330,10 @@ function detectAgentChangeTruncation(
   }
   const hasSubstantiveChange = changes.some(
     (item) =>
-      item.field === "prompt" ||
-      (typeof item.after === "string" && item.after.trim().length > 0) ||
-      (typeof item.before === "string" && item.before.trim().length > 0),
+      isRecord(item) &&
+      (item.field === "prompt" ||
+        (typeof item.after === "string" && item.after.trim().length > 0) ||
+        (typeof item.before === "string" && item.before.trim().length > 0)),
   );
   if (hasSubstantiveChange) {
     return { isTruncatedOrCollapsed: true, reason: "collapsed_details" };
@@ -329,13 +353,20 @@ function detectRoomCreationTruncation(
   if (!creation) {
     return { isTruncatedOrCollapsed: false, reason: "none" };
   }
-  const hasMessage = (creation.initial_message_segments ?? []).some(
+  const segments = Array.isArray(creation.initial_message_segments)
+    ? creation.initial_message_segments
+    : [];
+  const hasMessage = segments.some(
     (segment) =>
+      isRecord(segment) &&
       segment.type === "text" &&
       typeof segment.content === "string" &&
       segment.content.trim().length > 0,
   );
-  if (hasMessage || (creation.member_ids?.length ?? 0) > 2) {
+  const memberCount = Array.isArray(creation.member_ids)
+    ? creation.member_ids.length
+    : 0;
+  if (hasMessage || memberCount > 2) {
     return { isTruncatedOrCollapsed: true, reason: "collapsed_details" };
   }
   return { isTruncatedOrCollapsed: false, reason: "none" };

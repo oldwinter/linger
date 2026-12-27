@@ -201,6 +201,7 @@ func TestClaudeCompactionCancelRetiresTheProcess(t *testing.T) {
 }
 
 func TestSummarizeCompactUsageFoldsUnknownModels(t *testing.T) {
+	t.Parallel()
 	t.Run("unknown-only usage sums without creating an unknown model entry", func(t *testing.T) {
 		usageMap := map[string]TokenCount{
 			"unknown": {Input: 100, CacheRead: 40, CacheWrite: 10, Output: 25, Reasoning: 8},

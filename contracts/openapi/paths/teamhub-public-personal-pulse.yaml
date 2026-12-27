@@ -467,3 +467,74 @@ tenantPersonalGoalSpawnWorkItem:
         $ref: "../components/common.yaml#/components/responses/Conflict"
       "413":
         $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+tenantPersonalPulseCuration:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Pulse]
+    operationId: getPersonalPulseCuration
+    summary: Read the signed-in Human's Personal Pulse curation focus, muted topics, and nightly synthesis schedule.
+    responses:
+      "200":
+        description: Current Personal Pulse curation preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/personal-pulse.yaml#/components/schemas/PersonalPulseCuration"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [Personal Pulse]
+    operationId: updatePersonalPulseCuration
+    summary: Update the signed-in Human's Personal Pulse curation focus, muted topics, or morning synthesis schedule.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/personal-pulse.yaml#/components/schemas/UpdatePersonalPulseCurationRequest"
+    responses:
+      "200":
+        description: Saved Personal Pulse curation preferences.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/personal-pulse.yaml#/components/schemas/PersonalPulseCuration"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+tenantPersonalPulseDreamCurationStatus:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Personal Pulse]
+    operationId: getPersonalPulseDreamCurationStatus
+    summary: Read lightweight nightly Dreaming rule counts, queued clues, and Pulse synthesis schedule status without loading full Moments.
+    responses:
+      "200":
+        description: Lightweight nightly Dreaming and curation status summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/personal-pulse.yaml#/components/schemas/PersonalPulseDreamCurationStatusResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

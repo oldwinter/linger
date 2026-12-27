@@ -2609,6 +2609,9 @@ type PersonalIdea struct {
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	Locale             string             `json:"locale"`
+	SuggestionCategory string             `json:"suggestion_category"`
+	RunPrompt          string             `json:"run_prompt"`
+	TopicSignature     string             `json:"topic_signature"`
 }
 
 type PersonalInsight struct {
@@ -2696,6 +2699,38 @@ type PersonalProfileRevision struct {
 	Language                  pgtype.Text        `json:"language"`
 }
 
+type PersonalPulseCuration struct {
+	TenantID           string             `json:"tenant_id"`
+	OwnerActorID       string             `json:"owner_actor_id"`
+	FocusPrompt        string             `json:"focus_prompt"`
+	MutedTopics        []byte             `json:"muted_topics"`
+	AutoNightlyEnabled bool               `json:"auto_nightly_enabled"`
+	LocalMorningHour   int16              `json:"local_morning_hour"`
+	Timezone           string             `json:"timezone"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalPulseEdition struct {
+	TenantID                string             `json:"tenant_id"`
+	OwnerActorID            string             `json:"owner_actor_id"`
+	EditionDay              pgtype.Date        `json:"edition_day"`
+	Locale                  string             `json:"locale"`
+	EditionSlot             string             `json:"edition_slot"`
+	Headline                string             `json:"headline"`
+	SummaryNarration        string             `json:"summary_narration"`
+	HighlightsJson          []byte             `json:"highlights_json"`
+	CardsJson               []byte             `json:"cards_json"`
+	OverflowCardsJson       []byte             `json:"overflow_cards_json"`
+	IdeaSuggestionsJson     []byte             `json:"idea_suggestions_json"`
+	GoalRecommendationsJson []byte             `json:"goal_recommendations_json"`
+	ActiveGoalNudgesJson    []byte             `json:"active_goal_nudges_json"`
+	GenerationSource        string             `json:"generation_source"`
+	ModelName               string             `json:"model_name"`
+	InputFingerprint        string             `json:"input_fingerprint"`
+	GeneratedAt             pgtype.Timestamptz `json:"generated_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PersonalPulseState struct {
 	TenantID             string             `json:"tenant_id"`
 	OwnerActorID         string             `json:"owner_actor_id"`
@@ -2705,6 +2740,20 @@ type PersonalPulseState struct {
 	LastDistilledLocale  string             `json:"last_distilled_locale"`
 	LastMomentsLocale    string             `json:"last_moments_locale"`
 	MomentsSynthesisJson []byte             `json:"moments_synthesis_json"`
+	SynthesisRequestedAt pgtype.Timestamptz `json:"synthesis_requested_at"`
+}
+
+type PersonalPulseSuppression struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	TopicKey        string             `json:"topic_key"`
+	EntityAnchors   []byte             `json:"entity_anchors"`
+	Reason          string             `json:"reason"`
+	ExposureCount   int32              `json:"exposure_count"`
+	SuppressedUntil pgtype.Timestamptz `json:"suppressed_until"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
 type PersonalWiki struct {
@@ -3078,6 +3127,12 @@ type RoomMemberState struct {
 	LeftRoomSeq          int64              `json:"left_room_seq"`
 	PinnedAt             pgtype.Timestamptz `json:"pinned_at"`
 	ThreadOpenedAt       pgtype.Timestamptz `json:"thread_opened_at"`
+}
+
+type RoomMembershipEventFloor struct {
+	MembershipEpochID string `json:"membership_epoch_id"`
+	RoomID            string `json:"room_id"`
+	FloorRoomSeq      int64  `json:"floor_room_seq"`
 }
 
 type RoomReminder struct {

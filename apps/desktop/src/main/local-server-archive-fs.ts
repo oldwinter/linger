@@ -22,6 +22,7 @@ import {
 } from "@linger/local-installation/archive";
 import { removeRetrying } from "@linger/local-installation/fs-retry";
 import type { LocalmodelsComputerTool } from "@linger/local-installation/localmodels-computer";
+import { hasNativeInferenceKit } from "@linger/local-installation/localmodels-tool";
 
 import type { SetupLocationError } from "../shared/setup.js";
 import { createDesktopZstdDecompress } from "./archive-extract.js";
@@ -731,7 +732,18 @@ export function kitDirForModuleDirectory(
   return undefined;
 }
 
-export async function isExistingLocalmodelsTool(
+export async function isReadyLocalmodelsTool(
+  tool: LocalmodelsComputerTool,
+): Promise<boolean> {
+  return (
+    (await isInstalledLocalmodelsTool(tool)) &&
+    (await hasNativeInferenceKit(tool.moduleDirectory))
+  );
+}
+
+// Offline upgrades retain the installed paths even when the next local
+// action needs a signed upgrade before this Kit can be activated.
+export async function isInstalledLocalmodelsTool(
   tool: LocalmodelsComputerTool,
 ): Promise<boolean> {
   const [pyInfo, modInfo] = await Promise.all([

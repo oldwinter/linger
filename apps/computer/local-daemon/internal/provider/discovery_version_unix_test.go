@@ -209,16 +209,18 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 
 func TestDiscoveryCandidateWalkSharesOneDeadline(t *testing.T) {
 	// Spawns 16 shell candidates against a tight shared deadline; keep non-parallel to avoid 4-vCPU contention.
-	// Each candidate is a definitive handshake failure that spends a quarter
-	// of a stage first. Unbounded, the walk would take candidates*delay.
+	// Each candidate is a definitive handshake failure that spends 500ms inside
+	// a 1500ms stage budget (1000ms per-stage headroom under -race and CPU
+	// contention, while 15 * 500ms = 7500ms > 4 * 1500ms = 6000ms walk budget).
+	// Unbounded, the walk would take candidates*delay.
 	const candidates = 16
-	const budget = 500 * time.Millisecond
+	const budget = 1500 * time.Millisecond
 	root := t.TempDir()
 	dirs := make([]string, candidates)
 	for i := range dirs {
 		dirs[i] = filepath.Join(root, fmt.Sprintf("bin-%02d", i))
 		executable := filepath.Join(dirs[i], "codex")
-		writeFixtureScript(t, executable, "#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.171.0'; exit 0; fi\necho probe >> \"$HOME/probes\"\n/bin/sleep 0.12\nexit 2\n")
+		writeFixtureScript(t, executable, "#!/bin/sh\nif [ \"$1\" = \"--fixture-warmup\" ]; then exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.171.0'; exit 0; fi\necho probe >> \"$HOME/probes\"\n/bin/sleep 0.50\nexit 2\n")
 		warmVersionFixture(t, executable)
 	}
 	started := time.Now()
