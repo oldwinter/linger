@@ -1,8 +1,15 @@
 import * as T from "three";
 import type { Crew } from "../../crew-director";
 import { homeId, type Plan, type Slot } from "../../plan";
-import type { SceneInput } from "../../stage-controller";
 import { elevation } from "../../tower-builder";
+
+type CuePlan = Pick<Plan, "slots" | "snapshotAt">;
+interface CueInput {
+  plan: CuePlan;
+  selected: string | null;
+  reduce: boolean;
+  pocket?: { suspended?: boolean };
+}
 
 // Mirrors Studio's DoneTTL. Never compare a server instant with local time.
 const completionWindow = 15_000;
@@ -69,7 +76,7 @@ export class DeskCues {
   }
   // A completion can first be masked by running activity, then appear
   // within the same snapshot. Only initial or muted snapshots set a baseline.
-  private advance(previous: Plan | undefined, next: Plan, now: number) {
+  private advance(previous: CuePlan | undefined, next: CuePlan, now: number) {
     const before = timestamp(previous?.snapshotAt);
     const current = timestamp(next.snapshotAt);
     // A late response must neither rearm a completed job nor hide a rerun.
@@ -136,7 +143,7 @@ export class DeskCues {
     // version across task refreshes, but only nod on entry into done.
     return old.state !== "done";
   }
-  observe(previous: SceneInput | undefined, next: SceneInput, now: number) {
+  observe(previous: CueInput | undefined, next: CueInput, now: number) {
     const prior = this.advance(previous?.plan, next.plan, now);
     if (
       !previous ||

@@ -322,6 +322,7 @@ export default function PocketAlbum({
           <AlbumButton
             icon={Cancel01Icon}
             label={t(m.close)}
+            data-voice-close=""
             onKeyDown={rosterKey}
             onClick={onClose}
           />

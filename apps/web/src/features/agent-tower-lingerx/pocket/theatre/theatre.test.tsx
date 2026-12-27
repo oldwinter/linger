@@ -38,6 +38,16 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
+it("offers just the theatre exit to voice control without moving stage focus", () => {
+  const { container, close } = mount();
+  const exit = screen.getByRole("button", { name: "Leave the theatre" });
+  expect(screen.getByRole("button", { name: "Pocket Ensemble" })).toHaveFocus();
+  const targets = container.querySelectorAll("[data-voice-close]");
+  expect(targets).toHaveLength(1);
+  expect(targets[0]).toBe(exit);
+  fireEvent.click(exit);
+  expect(close).toHaveBeenCalledOnce();
+});
 it("keeps the player across season, motion, and callback changes while updating controls", async () => {
   const { controller, release, close, props, rerender, unmount } = mount();
   const changed = vi.fn();

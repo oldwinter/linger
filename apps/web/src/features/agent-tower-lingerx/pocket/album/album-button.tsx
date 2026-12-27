@@ -7,18 +7,21 @@ export function AlbumButton({
   onClick,
   onKeyDown,
   disabled,
+  "data-voice-close": voiceClose,
 }: {
   icon: IconSvgElement;
   label: string;
   onClick: () => void;
   onKeyDown?: KeyboardEventHandler;
   disabled?: boolean;
+  "data-voice-close"?: "";
 }) {
   return (
     <button
       type="button"
       title={label}
       aria-label={label}
+      data-voice-close={voiceClose}
       disabled={disabled}
       onClick={onClick}
       onKeyDown={onKeyDown}

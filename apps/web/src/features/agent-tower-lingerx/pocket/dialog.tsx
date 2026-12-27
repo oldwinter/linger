@@ -187,6 +187,7 @@ function Notice({
             outlineOffset: 3,
           }}
           type="button"
+          data-voice-close=""
           onClick={onClose}
         >
           {t(m.close)}

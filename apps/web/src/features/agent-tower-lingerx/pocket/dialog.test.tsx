@@ -46,6 +46,69 @@ function holdImport() {
 const button = (name: string) => screen.getByRole("button", { name });
 const photo = () => screen.getByRole("slider", { name: "Group portrait" });
 
+function expectOnlyClose(name: string) {
+  const dialog = screen.getByRole("dialog");
+  const target = button(name);
+  expect(target).toHaveAttribute("data-voice-close", "");
+  // Voice Mode uses attribute presence, including on hidden controls.
+  for (const control of dialog.querySelectorAll('button, [role="button"]')) {
+    if (control !== target)
+      expect(control).not.toHaveAttribute("data-voice-close");
+  }
+}
+
+it("marks only the loading exit when a desk notification arrives", async () => {
+  const pending = holdImport();
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} />);
+  const close = button("Close");
+  expect(close).toHaveFocus();
+  rerender(<PocketDialog {...initial} notify />);
+  expect(button("Back to desk")).toBeVisible();
+  expectOnlyClose("Close");
+  await pending.reveal();
+  expect(photo()).toHaveFocus();
+  expectOnlyClose("Close album");
+});
+
+it("keeps retry and notification controls distinct from the failure exit", async () => {
+  vi.spyOn(preload, "withLocalPreloadRetry").mockRejectedValueOnce(
+    new Error("Scene unavailable"),
+  );
+  const initial = props();
+  render(<PocketDialog {...initial} view="theatre" notify />);
+  await screen.findByRole("button", { name: "Try again" });
+  expect(button("Back to desk")).toBeVisible();
+  expectOnlyClose("Close");
+  fireEvent.click(button("Close"));
+  expect(initial.onClose).toHaveBeenCalledOnce();
+});
+
+it("keeps the album exit distinct from roster navigation, zoom and page controls", async () => {
+  const initial = props();
+  render(<PocketDialog {...initial} notify />);
+  await screen.findByRole("slider", { name: "Group portrait" });
+  expect(button("Back to desk")).toBeVisible();
+  expect(button("Previous player")).toBeVisible();
+  expect(button("Next player")).toBeVisible();
+  expect(button("Enlarge figure")).toBeVisible();
+  expectOnlyClose("Close album");
+  const roster = button("Roster");
+  fireEvent.click(roster);
+  const search = screen.getByRole("combobox");
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: "beat_12" } });
+  expect(button("Clear search")).toBeVisible();
+  expect(button("Back")).toBe(roster);
+  expectOnlyClose("Close album");
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(roster).toHaveFocus();
+  expect(initial.onClose).not.toHaveBeenCalled();
+  expectOnlyClose("Close album");
+  fireEvent.click(button("Close album"));
+  expect(initial.onClose).toHaveBeenCalledOnce();
+});
+
 it("reveals the album on resolution using current props and one Strict Mode request", async () => {
   const pending = holdImport();
   const initial = props();

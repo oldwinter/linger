@@ -151,6 +151,7 @@ export function PerformanceHeader({
           type="button"
           aria-label={t(m.close)}
           title={t(m.close)}
+          data-voice-close=""
           className={
             button + " pointer-events-auto size-12 border hover:brightness-110"
           }
