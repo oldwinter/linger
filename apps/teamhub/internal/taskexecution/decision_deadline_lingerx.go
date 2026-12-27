@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -134,6 +135,12 @@ func mergeIntervalsDuration(intervals []timeInterval, capDuration time.Duration)
 // to that Attempt (decisions created at or after attemptCreatedAt).
 //
 // Invariants:
+//   - The hard 24h ceiling is anchored strictly to the immutable attempt origin
+//     (attemptCreatedAt + baseBudget when baseBudget > 0, otherwise
+//     attemptCreatedAt), never to the mutable currentDeadline, so repeated
+//     reconciles cannot slide the ceiling forward.
+//   - Without an immutable attemptCreatedAt timestamp, evaluation fails closed
+//     against currentDeadline without crediting extensions.
 //   - Settled and expired approvals credit their merged wait duration up to
 //     the cumulative 24h cap (hardWallCeiling = baseDeadline + 24h), even if a
 //     crash dropped the post-commit hook.
@@ -154,9 +161,16 @@ func EvaluateHumanApprovalAttemptDeadline(
 	nowUTC := now.UTC()
 	curDeadlineUTC := currentDeadline.UTC()
 	attemptStartUTC := attemptCreatedAt.UTC()
+	if attemptStartUTC.IsZero() {
+		return AttemptDeadlineEvaluation{
+			TimedOut:          !nowUTC.Before(curDeadlineUTC),
+			EffectiveDeadline: curDeadlineUTC,
+		}
+	}
 
-	baseDeadline := curDeadlineUTC
-	if baseBudget > 0 && !attemptStartUTC.IsZero() {
+	hasBaseBudget := baseBudget > 0
+	baseDeadline := attemptStartUTC
+	if hasBaseBudget {
 		baseDeadline = attemptStartUTC.Add(baseBudget)
 	}
 	hardWallCeiling := baseDeadline.Add(MaxHumanApprovalDeadlineExtension)
@@ -173,7 +187,7 @@ func EvaluateHumanApprovalAttemptDeadline(
 		// Scope strictly to decisions belonging to this Attempt (created at or
 		// after the Attempt began). Decisions from older attempts/generations
 		// must never extend a newer Attempt.
-		if !attemptStartUTC.IsZero() && createdUTC.Before(attemptStartUTC) {
+		if createdUTC.Before(attemptStartUTC) {
 			continue
 		}
 		if createdUTC.After(nowUTC) {
@@ -223,20 +237,33 @@ func EvaluateHumanApprovalAttemptDeadline(
 	}
 
 	if hasPending {
-		pendingDeadline := baseDeadline.Add(totalWait)
-		if pendingDeadline.After(hardWallCeiling) {
-			pendingDeadline = hardWallCeiling
-		}
-		if pendingDeadline.After(effectiveDeadline) {
-			effectiveDeadline = pendingDeadline
-		}
-		if !nowUTC.Before(effectiveDeadline) || !nowUTC.Before(hardWallCeiling) {
+		if hasBaseBudget {
+			pendingDeadline := baseDeadline.Add(totalWait)
+			if pendingDeadline.After(hardWallCeiling) {
+				pendingDeadline = hardWallCeiling
+			}
+			if pendingDeadline.After(effectiveDeadline) {
+				effectiveDeadline = pendingDeadline
+			}
+			if !nowUTC.Before(effectiveDeadline) || !nowUTC.Before(hardWallCeiling) {
+				if effectiveDeadline.After(hardWallCeiling) {
+					effectiveDeadline = hardWallCeiling
+				}
+				return AttemptDeadlineEvaluation{
+					TimedOut:               true,
+					HasPendingApproval:     true,
+					EffectiveDeadline:      effectiveDeadline,
+					CreditedWaitDuration:   totalWait,
+					ShouldExtendDeadlineTo: nil,
+				}
+			}
+		} else if !nowUTC.Before(hardWallCeiling) {
 			return AttemptDeadlineEvaluation{
 				TimedOut:               true,
 				HasPendingApproval:     true,
-				EffectiveDeadline:      effectiveDeadline,
+				EffectiveDeadline:      hardWallCeiling,
 				CreditedWaitDuration:   totalWait,
-				ShouldExtendDeadlineTo: shouldExtendTo,
+				ShouldExtendDeadlineTo: nil,
 			}
 		}
 		// While an approval is pending and the original persisted deadline has
@@ -252,6 +279,9 @@ func EvaluateHumanApprovalAttemptDeadline(
 			if bump.After(hardWallCeiling) {
 				bump = hardWallCeiling
 			}
+			if bump.After(effectiveDeadline) {
+				effectiveDeadline = bump
+			}
 			if bump.After(curDeadlineUTC) {
 				shouldExtendTo = &bump
 			}
@@ -266,6 +296,9 @@ func EvaluateHumanApprovalAttemptDeadline(
 	}
 
 	timedOut := !nowUTC.Before(effectiveDeadline)
+	if timedOut {
+		shouldExtendTo = nil
+	}
 	return AttemptDeadlineEvaluation{
 		TimedOut:               timedOut,
 		HasPendingApproval:     false,
@@ -288,6 +321,11 @@ func attemptBaseBudgetFromSpec(specRaw []byte) time.Duration {
 
 type decisionWindowQuerier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+type attemptDeadlineTx interface {
+	decisionWindowQuerier
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
 func listTaskApprovalDecisionWindows(
@@ -347,7 +385,7 @@ ORDER BY created_at ASC, id ASC`,
 // task_attempts.deadline_at (strictly capped at baseDeadline + 24h) inside tx.
 func reconcileAttemptHumanApprovalDeadlineTx(
 	ctx context.Context,
-	tx pgx.Tx,
+	tx attemptDeadlineTx,
 	snapshot store.LockTaskExecutionSnapshotRow,
 	current store.TaskAttempt,
 	now time.Time,
@@ -357,6 +395,9 @@ func reconcileAttemptHumanApprovalDeadlineTx(
 	}
 	if now.UTC().Before(current.DeadlineAt.Time.UTC()) {
 		return false, nil
+	}
+	if !current.CreatedAt.Valid || current.CreatedAt.Time.IsZero() {
+		return true, nil
 	}
 	since := current.CreatedAt.Time
 	windows, err := listTaskApprovalDecisionWindows(ctx, tx, snapshot.TenantID, snapshot.TaskID, since)
@@ -371,7 +412,7 @@ func reconcileAttemptHumanApprovalDeadlineTx(
 		windows,
 		now,
 	)
-	if eval.ShouldExtendDeadlineTo != nil && eval.ShouldExtendDeadlineTo.After(current.DeadlineAt.Time.UTC()) {
+	if !eval.TimedOut && eval.ShouldExtendDeadlineTo != nil && eval.ShouldExtendDeadlineTo.After(current.DeadlineAt.Time.UTC()) {
 		if _, execErr := tx.Exec(ctx, `
 UPDATE task_attempts
 SET deadline_at = GREATEST(deadline_at, $1::timestamptz),
@@ -489,7 +530,7 @@ LIMIT 1`,
 		windows,
 		nowUTC,
 	)
-	if eval.ShouldExtendDeadlineTo == nil || !eval.ShouldExtendDeadlineTo.After(currentDeadline.Time.UTC()) {
+	if eval.TimedOut || eval.ShouldExtendDeadlineTo == nil || !eval.ShouldExtendDeadlineTo.After(currentDeadline.Time.UTC()) {
 		return 0, nil
 	}
 	tag, err := s.pool.Exec(ctx, `

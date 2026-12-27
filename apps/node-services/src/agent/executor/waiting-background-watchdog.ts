@@ -147,6 +147,7 @@ export class WaitingBackgroundWatchdog {
   #activeStartedAtMs = 0;
   #remainingActiveMs: number | null = null;
   #pausedSinceMs: number | null = null;
+  #accumulatedPausedMs = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #timerGeneration = 0;
   #wallCapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -222,12 +223,15 @@ export class WaitingBackgroundWatchdog {
     if (this.#humanApprovalTokens.size > 0) {
       return;
     }
-    this.#pausedSinceMs = null;
+    const nowMs = this.#now();
+    if (this.#pausedSinceMs !== null) {
+      this.#accumulatedPausedMs += Math.max(0, nowMs - this.#pausedSinceMs);
+      this.#pausedSinceMs = null;
+    }
     this.#clearWallCapTimer();
     if (this.#disposed || this.#triggered !== null || !this.#waiting) {
       return;
     }
-    const nowMs = this.#now();
     const remainingMs = this.#remainingActiveMs ?? this.#idleTimeoutMs;
     this.#remainingActiveMs = remainingMs;
     this.#activeStartedAtMs = nowMs;
@@ -323,6 +327,7 @@ export class WaitingBackgroundWatchdog {
     this.#waiting = false;
     this.#remainingActiveMs = null;
     this.#pausedSinceMs = null;
+    this.#accumulatedPausedMs = 0;
     this.#humanApprovalTokens.clear();
     this.#clearActiveTimer();
     this.#clearWallCapTimer();
@@ -357,13 +362,13 @@ export class WaitingBackgroundWatchdog {
   }
 
   #resetIdleDeadline(): void {
+    if (this.#humanApprovalTokens.size > 0) {
+      return;
+    }
     const nowMs = this.#now();
     this.#lastProgressMs = nowMs;
     this.#activeStartedAtMs = nowMs;
     this.#remainingActiveMs = this.#idleTimeoutMs;
-    if (this.#humanApprovalTokens.size > 0) {
-      return;
-    }
     this.#armTimer(this.#idleTimeoutMs);
   }
 
@@ -393,15 +398,25 @@ export class WaitingBackgroundWatchdog {
     }
   }
 
+  #totalPausedMs(nowMs: number): number {
+    const currentPausedMs =
+      this.#pausedSinceMs !== null
+        ? Math.max(0, nowMs - this.#pausedSinceMs)
+        : 0;
+    return this.#accumulatedPausedMs + currentPausedMs;
+  }
+
   #armWallCapTimer(nowMs: number): void {
     this.#clearWallCapTimer();
-    const pausedSince = this.#pausedSinceMs ?? nowMs;
-    const elapsedPausedMs = Math.max(0, nowMs - pausedSince);
     const remainingWallMs = Math.max(
       0,
-      this.#humanApprovalWallClockCapMs - elapsedPausedMs,
+      this.#humanApprovalWallClockCapMs - this.#totalPausedMs(nowMs),
     );
     const generation = ++this.#wallCapTimerGeneration;
+    if (remainingWallMs <= 0) {
+      this.#fire(generation, true);
+      return;
+    }
     let settled = false;
     const timer = this.#setTimer(() => {
       if (
@@ -451,17 +466,14 @@ export class WaitingBackgroundWatchdog {
     ) {
       return;
     }
+    const nowMs = this.#now();
+    const idleDurationMs = wallClockCapHit
+      ? Math.max(this.#humanApprovalWallClockCapMs, this.#totalPausedMs(nowMs))
+      : Math.max(this.#idleTimeoutMs, nowMs - this.#lastProgressMs);
     this.#waiting = false;
     this.#remainingActiveMs = null;
     this.#clearActiveTimer();
     this.#clearWallCapTimer();
-    const nowMs = this.#now();
-    const idleDurationMs = wallClockCapHit
-      ? Math.max(
-          this.#humanApprovalWallClockCapMs,
-          nowMs - (this.#pausedSinceMs ?? this.#lastProgressMs),
-        )
-      : Math.max(this.#idleTimeoutMs, nowMs - this.#lastProgressMs);
     const orderedActivities = [...this.#openActivities.values()].sort(
       (left, right) => Number(right.isCommand) - Number(left.isCommand),
     );
