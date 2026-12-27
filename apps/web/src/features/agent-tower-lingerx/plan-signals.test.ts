@@ -121,6 +121,73 @@ const build = (data: Parameters<typeof source>[0]) =>
   plan(source(data), "auto");
 
 describe("Tower work and approval identities", () => {
+  it.each(["D1", "D2"])(
+    "does not preselect or notify when only %s fits on the inbox page",
+    (id) => {
+      const tasks = [running];
+      const origin = deskIdentity(build({ tasks }).slots[0]!);
+      const locked = deskIdentity(
+        build({ tasks, cards: [decision(id)] }).slots[0]!,
+      );
+      const others = Array.from({ length: 99 }, (_, i) =>
+        decision("other-" + i, "work", "X"),
+      );
+      for (const ids of [
+        ["D1", "D2"],
+        ["D2", "D1"],
+      ]) {
+        const cards = [...others, decision(id)];
+        const inbox = normalizeNeedsYouInbox({ decisions: cards });
+        const next = build({
+          tasks,
+          cards,
+          items: [waiting("W", ids)],
+          entry: { ...studio, decision_id: id },
+        });
+        expect(inbox.decisions).toHaveLength(100);
+        expect(next.slots.filter((s) => s.work === "W")).toMatchObject([
+          { decision: id },
+        ]);
+        const selected = findDesk(next, origin);
+        expect(
+          selected && pendingFor(selected, inbox.decisions),
+        ).toBeUndefined();
+        expect(selected).toBeUndefined();
+        const exact = findDesk(next, locked);
+        expect(exact && pendingFor(exact, inbox.decisions)?.decision_id).toBe(
+          id,
+        );
+      }
+    },
+  );
+
+  it("counts distinct IDs per work, including across copies, without creating phantom seats", () => {
+    const tasks = [running];
+    const origin = deskIdentity(build({ tasks }).slots[0]!);
+    for (const ids of [[], ["D1"], ["D1", "D1", ""]]) {
+      const next = build({
+        tasks,
+        cards: [decision("D1")],
+        entry: studio,
+        items: [waiting("W", ids), waiting("X", ["D2", "D3"])],
+      });
+      expect(findDesk(next, origin)?.decision).toBe("D1");
+      expect(next.slots).toHaveLength(2);
+    }
+    const unloaded = build({ tasks, items: [waiting("W", ["D1", "D2"])] });
+    expect(unloaded.slots).toHaveLength(1);
+    expect(findDesk(unloaded, origin)).toBeUndefined();
+    const split = build({
+      tasks,
+      cards: [decision("D1")],
+      items: [waiting("W", ["D2"])],
+    });
+    expect(findDesk(split, origin)).toBeUndefined();
+    expect(split.structureSignature).toBe(build({ tasks }).structureSignature);
+    const single = build({ tasks, items: [waiting("W")] });
+    expect(findDesk(single, origin)).toMatchObject({ work: "W", task: "W" });
+  });
+
   it("returns to neither approval when two cards arrive for the departing task in either order", () => {
     const tasks = [running];
     const origin = deskIdentity(build({ tasks }).slots[0]!);
