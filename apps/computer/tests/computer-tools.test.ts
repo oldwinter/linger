@@ -9728,7 +9728,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         }
         if (req.url === "/detach-wait") {
           res.end(
-            `<!doctype html><title>Detach Wait</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="detach"){const el=document.getElementById("save");if(el)el.remove();}};</script>`,
+            `<!doctype html><title>Detach Wait</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>{const cur=document.getElementById("save");if(cur)cur.remove();},15);}});</script>`,
           );
           return;
         }
@@ -9745,7 +9745,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
           return;
         }
         res.end(
-          `<!doctype html><title>Close Child</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="close")window.close();};</script>`,
+          `<!doctype html><title>Close Child</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>window.close(),15);}});</script>`,
         );
       });
       srv.on("error", reject);
@@ -10214,13 +10214,11 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_navigate",
         arguments: { url: `http://127.0.0.1:${port}/detach-wait` },
       });
-      await waitSseClient();
       const nav3Text = await readSnapText(nav3);
       const saveDetach = nav3Text.match(
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveDetach).not.toBeNull();
-      setTimeout(() => broadcast("detach"), 25);
       const detachedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveDetach![1] },
@@ -10319,7 +10317,21 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_click",
         arguments: { target: openChild![1] },
       });
-      await waitSseClient();
+      const childTabDeadline = Date.now() + 5_000;
+      while (Date.now() < childTabDeadline) {
+        const tabsRes = await rpc("tools/call", {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        });
+        const tabsText = String(
+          ((tabsRes.result?.content as Array<{ text?: string }>) ?? [])[0]
+            ?.text ?? "",
+        );
+        if (tabsText.includes("/close-child")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
       await rpc("tools/call", {
         name: "browser_tabs",
         arguments: { action: "select", index: 1 },
@@ -10333,7 +10345,6 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveClose).not.toBeNull();
-      setTimeout(() => broadcast("close"), 25);
       const closedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveClose![1] },
@@ -10366,6 +10377,219 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
     });
   }
 }, 90_000);
+
+it("preserves fail-closed BROWSER_DISCONNECTED across the in-process toImpl disposal window without masking unrelated open-page errors", async () => {
+  interface PreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+    };
+  }
+  interface PatchedTabLike {
+    page: {
+      _guid?: string;
+      isClosed: () => boolean;
+      _connection: {
+        _objects?: Map<string, unknown>;
+        toImpl: (target: unknown) => unknown;
+      };
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    resolvePageImpl: (knownPageImpl?: unknown) => {
+      impl: unknown;
+      closed: boolean;
+    };
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+    clickThroughAssociatedLabel: (
+      locator: { selectorForQuery: () => string },
+      options: Record<string, unknown>,
+      doubleClick: boolean,
+      rawTarget: string,
+    ) => Promise<void>;
+    viewportSession: () => unknown;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: { prototype: PatchedTabLike };
+    };
+  };
+
+  const makeTabHarness = (
+    pageIsClosed: () => boolean,
+    toImpl: (target: unknown) => unknown,
+    opts?: { guid?: string; objects?: Map<string, unknown> },
+  ): PatchedTabLike => {
+    const tab = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+      context: { redactSecrets: (text: string) => string };
+    };
+    tab.context = { redactSecrets: (text: string) => text };
+    tab.page = {
+      ...(opts?.guid ? { _guid: opts.guid } : {}),
+      isClosed: pageIsClosed,
+      _connection: {
+        ...(opts?.objects ? { _objects: opts.objects } : {}),
+        toImpl,
+      },
+    };
+    tab._initializedPromise = Promise.resolve();
+    tab.modalStates = () => [];
+    tab._raceAgainstModalStates = async (action: () => Promise<void>) => {
+      await action();
+      return [];
+    };
+    return tab;
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+
+  // 1a. Structural in-process 1-tick disposal window: Connection._objects and
+  //     dispatcherConnection._dispatcherByGuid exist, and page._guid has already
+  //     been removed by Dispatcher._disposeRecursively while page.isClosed() is
+  //     still false. resolvePageImpl must detect disposal without throwing.
+  const emptyDispatchers = { _dispatcherByGuid: new Map<string, unknown>() };
+  const structuralDisposedTab = makeTabHarness(
+    () => false,
+    (target) => {
+      if (target === structuralDisposedTab.page._connection) {
+        return emptyDispatchers;
+      }
+      throw new Error("toImpl(page) must not be called when guid is disposed");
+    },
+    { guid: "page@disposed", objects: new Map<string, unknown>() },
+  );
+  expect(structuralDisposedTab.resolvePageImpl()).toEqual({
+    impl: null,
+    closed: true,
+  });
+
+  // 1b. Fallback in-process 1-tick disposal window without _dispatcherByGuid:
+  //     clientConnection.toImpl(page) throws TypeError reading '_object'.
+  const disposedTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError(
+        "Cannot read properties of undefined (reading '_object')",
+      );
+    },
+  );
+  expect(disposedTab.resolvePageImpl()).toEqual({ impl: null, closed: true });
+  for (const tabUnderTest of [structuralDisposedTab, disposedTab]) {
+    for (const invoke of [
+      () => tabUnderTest.checkClickTargetActionable(locator, "e1", 500),
+      () => tabUnderTest.clickThroughAssociatedLabel(locator, {}, false, "e1"),
+      () => Promise.resolve().then(() => tabUnderTest.viewportSession()),
+    ]) {
+      let caught: PreClickError | undefined;
+      try {
+        await invoke();
+      } catch (err) {
+        caught = err as PreClickError;
+      }
+      expect(caught?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+    }
+  }
+
+  // 2. Server page closes mid-check while client page.isClosed() is still false
+  //    and evaluation fails with "Unable to adopt element handle from a different document".
+  let serverClosed = false;
+  const closingPageImpl = {
+    isClosedOrClosingOrCrashed: () => serverClosed,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            serverClosed = true;
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const closingTab = makeTabHarness(
+    () => false,
+    () => {
+      if (serverClosed) {
+        throw new TypeError(
+          "Cannot read properties of undefined (reading '_object')",
+        );
+      }
+      return closingPageImpl;
+    },
+  );
+  let closingErr: PreClickError | undefined;
+  try {
+    await closingTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    closingErr = err as PreClickError;
+  }
+  expect(closingErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "BROWSER_DISCONNECTED",
+  });
+
+  // 3. On an OPEN page, cross-document handle adoption failure must report
+  //    COMPUTER_STALE_SNAPSHOT rather than masking as BROWSER_DISCONNECTED.
+  const openPageImpl = {
+    isClosedOrClosingOrCrashed: () => false,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const openNavTab = makeTabHarness(
+    () => false,
+    () => openPageImpl,
+  );
+  let openNavErr: PreClickError | undefined;
+  try {
+    await openNavTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    openNavErr = err as PreClickError;
+  }
+  expect(openNavErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "COMPUTER_STALE_SNAPSHOT",
+  });
+
+  // 4. Unrelated non-_object TypeErrors on an open page must NOT be masked as
+  //    BROWSER_DISCONNECTED.
+  const unrelatedErrTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError("Unexpected internal type mismatch");
+    },
+  );
+  expect(() => unrelatedErrTab.resolvePageImpl()).toThrow(
+    "Unexpected internal type mismatch",
+  );
+});
 
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
