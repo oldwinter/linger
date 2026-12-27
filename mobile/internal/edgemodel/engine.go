@@ -96,10 +96,21 @@ type unloadBarrierKey struct {
 }
 
 type unloadBarrier struct {
-	done          chan struct{}
-	succeeded     bool
-	gen           uint64
-	residentBytes int64
+	done                 chan struct{}
+	succeeded            bool
+	gen                  uint64
+	residentBytes        int64
+	retainOnFailureBytes int64
+}
+
+type retainedEvictionKey struct {
+	engKey  any
+	modelID ModelID
+}
+
+type retainedEvictionEntry struct {
+	gen   uint64
+	bytes int64
 }
 
 type unloadHandle struct {
@@ -115,6 +126,9 @@ func (h *unloadHandle) finishLocked(succeeded bool) {
 	}
 	h.once.Do(func() {
 		h.b.succeeded = succeeded
+		if !succeeded && h.b.retainOnFailureBytes != 0 {
+			h.m.recordRetainedEvictionLocked(h.b.gen, h.key.engine, h.key.modelID, h.b.retainOnFailureBytes)
+		}
 		if cur, ok := h.m.inFlightUnloads[h.key]; ok && cur == h.b {
 			delete(h.m.inFlightUnloads, h.key)
 		}
@@ -129,6 +143,29 @@ func (h *unloadHandle) finish(succeeded bool) {
 	h.m.mu.Lock()
 	h.finishLocked(succeeded)
 	h.m.mu.Unlock()
+}
+
+// cancelSuperseded closes an unload barrier without recording a failed
+// eviction when the bridge generation changed before loader.UnloadModel was
+// invoked.
+func (h *unloadHandle) cancelSuperseded() {
+	if h == nil || h.b == nil {
+		return
+	}
+	h.m.mu.Lock()
+	h.once.Do(func() {
+		h.b.succeeded = false
+		if cur, ok := h.m.inFlightUnloads[h.key]; ok && cur == h.b {
+			delete(h.m.inFlightUnloads, h.key)
+		}
+		close(h.b.done)
+	})
+	h.m.mu.Unlock()
+}
+
+// sameBridgeEngineKey compares two keys previously produced by bridgeEngineKey.
+func sameBridgeEngineKey(a, b any) bool {
+	return a != nil && b != nil && a == b
 }
 
 // bridgeEngineKey returns a panic-safe comparable map key identifying eng.
@@ -242,6 +279,7 @@ type EdgeModel struct {
 	nextLeaseID        uint64
 	inFlightLeases     map[uint64]inFlightLease
 	inFlightUnloads    map[unloadBarrierKey]*unloadBarrier
+	retainedEvictions  map[retainedEvictionKey]retainedEvictionEntry
 	bridgeHealth       *BridgeHealth
 	bridgeHealthSynced time.Time
 	lastProbeAt        time.Time
@@ -268,6 +306,7 @@ func New(prefs config.EdgeAIPreferences) *EdgeModel {
 		catalogDefaults:   defaults,
 		inFlightLeases:    make(map[uint64]inFlightLease),
 		inFlightUnloads:   make(map[unloadBarrierKey]*unloadBarrier),
+		retainedEvictions: make(map[retainedEvictionKey]retainedEvictionEntry),
 		loadPaused:        make(map[ModelID]bool),
 		unloadGen:         make(map[ModelID]uint64),
 		modelLifecycleSeq: make(map[string]uint64),
@@ -795,6 +834,25 @@ func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error, lifecycle
 	}
 	m.bridgeResident = resident
 
+	// Reconcile retained failed-eviction entries for the current bridge engine:
+	// when a model is not deferred (no active unload barrier, no active load
+	// lease, and modelLifecycleSeq did not advance during the probe), this
+	// reachable probe is authoritative for m.bridge. Loaded models are already
+	// adopted into m.bridgeResident above (preventing ABA double-counting), and
+	// absent models are cleared so failed evictions never permanently wedge.
+	if m.bridge != nil && len(m.retainedEvictions) > 0 {
+		ek := bridgeEngineKey(m.bridge)
+		for k := range m.retainedEvictions {
+			if !sameBridgeEngineKey(k.engKey, ek) {
+				continue
+			}
+			if shouldDeferProbeResidency(string(k.modelID)) {
+				continue
+			}
+			delete(m.retainedEvictions, k)
+		}
+	}
+
 	for i := range m.models {
 		idStr := string(m.models[i].ID)
 		if shouldDeferProbeResidency(idStr) {
@@ -1081,12 +1139,25 @@ func (m *EdgeModel) residentBridgeOnlyBytesLocked(excludeID ModelID) int64 {
 	}
 
 	var detachedByKey map[leaseKey]int64
+	addDetached := func(gen uint64, modelID string, bytes int64) {
+		if detachedByKey == nil {
+			detachedByKey = make(map[leaseKey]int64, len(m.inFlightUnloads)+len(m.retainedEvictions))
+		}
+		lk := leaseKey{gen: gen, modelID: modelID}
+		if prev, exists := detachedByKey[lk]; exists {
+			detachedByKey[lk] = maxFootprintBytes(prev, bytes)
+		} else {
+			detachedByKey[lk] = bytes
+		}
+	}
+
+	currentEngKey := bridgeEngineKey(m.bridge)
 	for key, b := range m.inFlightUnloads {
 		if b == nil || b.residentBytes == 0 {
 			continue
 		}
 		modelID := string(key.modelID)
-		if m.bridgeReachable && b.gen == m.bridgeGen {
+		if m.bridgeReachable && b.gen == m.bridgeGen && sameBridgeEngineKey(key.engine, currentEngKey) {
 			if excludeID != "" && modelID == string(excludeID) {
 				continue
 			}
@@ -1097,15 +1168,26 @@ func (m *EdgeModel) residentBridgeOnlyBytesLocked(excludeID ModelID) int64 {
 			}
 			continue
 		}
-		if detachedByKey == nil {
-			detachedByKey = make(map[leaseKey]int64, len(m.inFlightUnloads))
+		addDetached(b.gen, modelID, b.residentBytes)
+	}
+
+	for key, entry := range m.retainedEvictions {
+		if entry.bytes == 0 {
+			continue
 		}
-		lk := leaseKey{gen: b.gen, modelID: modelID}
-		if prev, exists := detachedByKey[lk]; exists {
-			detachedByKey[lk] = maxFootprintBytes(prev, b.residentBytes)
-		} else {
-			detachedByKey[lk] = b.residentBytes
+		modelID := string(key.modelID)
+		if m.bridgeReachable && entry.gen == m.bridgeGen && sameBridgeEngineKey(key.engKey, currentEngKey) {
+			if excludeID != "" && modelID == string(excludeID) {
+				continue
+			}
+			if prev, exists := currentByID[modelID]; exists {
+				currentByID[modelID] = maxFootprintBytes(prev, entry.bytes)
+			} else {
+				currentByID[modelID] = entry.bytes
+			}
+			continue
 		}
+		addDetached(entry.gen, modelID, entry.bytes)
 	}
 
 	var total int64
@@ -1120,16 +1202,16 @@ func (m *EdgeModel) residentBridgeOnlyBytesLocked(excludeID ModelID) int64 {
 
 // residentBridgeBytesLocked returns the deduplicated cumulative footprint in bytes
 // of all models currently resident on the reachable bridge plus all active
-// in-flight load, inference, and unload reservations (including detached entries
-// from prior bridge generations and entries still executing while the bridge is
-// unreachable).
+// in-flight load, inference, and unload reservations and retained failed-eviction
+// footprints (including detached entries from prior bridge generations and
+// entries while the bridge is unreachable).
 //
 // When excludeID is non-empty and the current bridge is reachable, current-
-// generation resident entries and current-generation leases/unloads for
-// excludeID are excluded so callers evaluating excludeID on the active bridge
-// do not double-count it. Detached entries (gen != m.bridgeGen) and entries
-// while the bridge is unreachable are never excluded and never deduplicated
-// across different bridge generations.
+// generation resident entries and current-generation leases/unloads/retained
+// evictions for excludeID are excluded so callers evaluating excludeID on the
+// active bridge do not double-count it. Detached entries (gen != m.bridgeGen or
+// different engine) and entries while the bridge is unreachable are never
+// excluded and never deduplicated across different bridge generations.
 func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 	var currentByID map[string]int64
 	if m.bridgeReachable {
@@ -1159,7 +1241,7 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 	var detachedByKey map[leaseKey]int64
 	addDetached := func(gen uint64, modelID string, bytes int64) {
 		if detachedByKey == nil {
-			detachedByKey = make(map[leaseKey]int64, len(m.inFlightLeases)+len(m.inFlightUnloads))
+			detachedByKey = make(map[leaseKey]int64, len(m.inFlightLeases)+len(m.inFlightUnloads)+len(m.retainedEvictions))
 		}
 		key := leaseKey{gen: gen, modelID: modelID}
 		if prev, exists := detachedByKey[key]; exists {
@@ -1184,12 +1266,13 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 		addDetached(lease.gen, lease.modelID, lease.bytes)
 	}
 
+	currentEngKey := bridgeEngineKey(m.bridge)
 	for key, b := range m.inFlightUnloads {
 		if b == nil || b.residentBytes == 0 {
 			continue
 		}
 		modelID := string(key.modelID)
-		if m.bridgeReachable && b.gen == m.bridgeGen {
+		if m.bridgeReachable && b.gen == m.bridgeGen && sameBridgeEngineKey(key.engine, currentEngKey) {
 			if excludeID != "" && modelID == string(excludeID) {
 				continue
 			}
@@ -1201,6 +1284,25 @@ func (m *EdgeModel) residentBridgeBytesLocked(excludeID ModelID) int64 {
 			continue
 		}
 		addDetached(b.gen, modelID, b.residentBytes)
+	}
+
+	for key, entry := range m.retainedEvictions {
+		if entry.bytes == 0 {
+			continue
+		}
+		modelID := string(key.modelID)
+		if m.bridgeReachable && entry.gen == m.bridgeGen && sameBridgeEngineKey(key.engKey, currentEngKey) {
+			if excludeID != "" && modelID == string(excludeID) {
+				continue
+			}
+			if prev, exists := currentByID[modelID]; exists {
+				currentByID[modelID] = maxFootprintBytes(prev, entry.bytes)
+			} else {
+				currentByID[modelID] = entry.bytes
+			}
+			continue
+		}
+		addDetached(entry.gen, modelID, entry.bytes)
 	}
 
 	var total int64
@@ -1298,7 +1400,58 @@ func (m *EdgeModel) confirmedBridgeResidentBytesLocked(id ModelID) int64 {
 	return bytes
 }
 
-func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID, gen uint64, residentBytes int64) *unloadHandle {
+func (m *EdgeModel) recordRetainedEvictionLocked(gen uint64, engKey any, id ModelID, bytes int64) {
+	if engKey == nil || bytes == 0 {
+		return
+	}
+	if m.retainedEvictions == nil {
+		m.retainedEvictions = make(map[retainedEvictionKey]retainedEvictionEntry)
+	}
+	k := retainedEvictionKey{engKey: engKey, modelID: id}
+	if prev, exists := m.retainedEvictions[k]; exists {
+		bytes = maxFootprintBytes(prev.bytes, bytes)
+	}
+	m.retainedEvictions[k] = retainedEvictionEntry{
+		gen:   gen,
+		bytes: bytes,
+	}
+	if m.bridge != nil && sameBridgeEngineKey(bridgeEngineKey(m.bridge), engKey) {
+		if m.modelLifecycleSeq == nil {
+			m.modelLifecycleSeq = make(map[string]uint64)
+		}
+		m.modelLifecycleSeq[string(id)]++
+		if m.bridgeGen == gen {
+			if m.bridgeResident == nil {
+				m.bridgeResident = make(map[string]int64)
+			}
+			if prev, exists := m.bridgeResident[string(id)]; exists {
+				m.bridgeResident[string(id)] = maxFootprintBytes(prev, bytes)
+			} else {
+				m.bridgeResident[string(id)] = bytes
+			}
+		}
+	}
+}
+
+func (m *EdgeModel) clearRetainedEvictionsForEngineModelLocked(engKey any, id ModelID) {
+	if engKey == nil || len(m.retainedEvictions) == 0 {
+		return
+	}
+	delete(m.retainedEvictions, retainedEvictionKey{engKey: engKey, modelID: id})
+}
+
+func (m *EdgeModel) retainedEvictionBytesForEngineModelLocked(eng Engine, id ModelID) int64 {
+	ek := bridgeEngineKey(eng)
+	if ek == nil || len(m.retainedEvictions) == 0 {
+		return 0
+	}
+	if entry, ok := m.retainedEvictions[retainedEvictionKey{engKey: ek, modelID: id}]; ok {
+		return entry.bytes
+	}
+	return 0
+}
+
+func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID, gen uint64, residentBytes, retainOnFailureBytes int64) *unloadHandle {
 	ek := bridgeEngineKey(eng)
 	if ek == nil {
 		return nil
@@ -1310,10 +1463,21 @@ func (m *EdgeModel) beginUnloadLocked(eng Engine, id ModelID, gen uint64, reside
 	if m.inFlightUnloads == nil {
 		m.inFlightUnloads = make(map[unloadBarrierKey]*unloadBarrier)
 	}
+	// Align any existing retained eviction entry for this physical (engine, id)
+	// with gen so retrying unload on a reattached ABA generation merges cleanly
+	// without double-counting across generations.
+	if len(m.retainedEvictions) > 0 {
+		rk := retainedEvictionKey{engKey: ek, modelID: id}
+		if entry, ok := m.retainedEvictions[rk]; ok {
+			entry.gen = gen
+			m.retainedEvictions[rk] = entry
+		}
+	}
 	b := &unloadBarrier{
-		done:          make(chan struct{}),
-		gen:           gen,
-		residentBytes: residentBytes,
+		done:                 make(chan struct{}),
+		gen:                  gen,
+		residentBytes:        residentBytes,
+		retainOnFailureBytes: retainOnFailureBytes,
 	}
 	m.inFlightUnloads[key] = b
 	return &unloadHandle{
@@ -1547,6 +1711,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 					m.models[idx].State = ModelStateLoaded
 					m.models[idx].ActiveBackend = targetBackend
 					delete(m.loadPaused, id)
+					m.clearRetainedEvictionsForEngineModelLocked(bridgeEngineKey(eng), id)
 					if m.modelLifecycleSeq == nil {
 						m.modelLifecycleSeq = make(map[string]uint64)
 					}
@@ -1562,9 +1727,11 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 				shouldUnload := m.canRollbackUnloadLocked(eng, gen, id, leaseID)
 				if shouldUnload {
 					// Rollback keeps leaseID active in m.inFlightLeases through
-					// unload completion, so barrier residentBytes stays 0 to
-					// avoid double-counting ReservedMemoryBytes + ResidentMemoryBytes.
-					unloadH = m.beginUnloadLocked(eng, id, gen, 0)
+					// unload completion, so barrier residentBytes stays 0 while
+					// in-flight to avoid double-counting ReservedMemoryBytes +
+					// ResidentMemoryBytes, while retainOnFailureBytes transfers
+					// reserveBytes into m.retainedEvictions if rollback fails.
+					unloadH = m.beginUnloadLocked(eng, id, gen, 0, reserveBytes)
 				} else {
 					// When handing off eviction to an already-active same-gen
 					// unload barrier, transfer reserveBytes onto the barrier
@@ -1573,6 +1740,7 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 					// active UnloadModel actually completes.
 					if b := m.activeUnloadBarrierLocked(eng, id); b != nil && b.gen == gen && reserveBytes != 0 {
 						b.residentBytes = maxFootprintBytes(b.residentBytes, reserveBytes)
+						b.retainOnFailureBytes = maxFootprintBytes(b.retainOnFailureBytes, reserveBytes)
 						if m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng) {
 							if m.bridgeResident == nil {
 								m.bridgeResident = make(map[string]int64)
@@ -1626,10 +1794,12 @@ func (m *EdgeModel) LoadModelContext(ctx context.Context, id ModelID) error {
 
 // recordEvictionCompletedLocked must be called under m.mu.Lock() by the exclusive
 // unload owner after loader.UnloadModel(id) succeeds and before closing the
-// unload barrier. It clears any stale bridgeResident/catalog state on eng and
-// advances modelLifecycleSeq[id] so concurrent probes that began before eviction
+// unload barrier. It clears any retained failed-eviction entry for (eng, id),
+// clears any stale bridgeResident/catalog state on eng, and advances
+// modelLifecycleSeq[id] so concurrent probes that began before eviction
 // finished cannot resurrect bridgeResident[id].
 func (m *EdgeModel) recordEvictionCompletedLocked(gen uint64, eng Engine, id ModelID) bool {
+	m.clearRetainedEvictionsForEngineModelLocked(bridgeEngineKey(eng), id)
 	if !sameBridgeEngine(m.bridge, eng) {
 		return true
 	}
@@ -1674,7 +1844,7 @@ func (m *EdgeModel) evictModelForGen(
 	waitB *unloadBarrier,
 ) (bool, error) {
 	if eng == nil || loader == nil {
-		unloadH.finish(false)
+		unloadH.cancelSuperseded()
 		return true, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -1718,7 +1888,14 @@ func (m *EdgeModel) evictModelForGen(
 				evictBytes = maxFootprintBytes(evictBytes, confirmed)
 			}
 		}
-		if evictBytes != 0 {
+		if retained := m.retainedEvictionBytesForEngineModelLocked(eng, id); retained != 0 {
+			if evictBytes == 0 {
+				evictBytes = retained
+			} else {
+				evictBytes = maxFootprintBytes(evictBytes, retained)
+			}
+		}
+		if evictBytes != 0 && m.bridgeReachable {
 			if m.bridgeResident == nil {
 				m.bridgeResident = make(map[string]int64)
 			}
@@ -1728,7 +1905,7 @@ func (m *EdgeModel) evictModelForGen(
 				m.bridgeResident[string(id)] = evictBytes
 			}
 		}
-		unloadH = m.beginUnloadLocked(eng, id, gen, evictBytes)
+		unloadH = m.beginUnloadLocked(eng, id, gen, evictBytes, evictBytes)
 		m.mu.Unlock()
 	}
 
@@ -1737,6 +1914,7 @@ func (m *EdgeModel) evictModelForGen(
 	stillCurrent := m.bridgeGen == gen && sameBridgeEngine(m.bridge, eng)
 	m.mu.RUnlock()
 	if !stillCurrent {
+		unloadH.cancelSuperseded()
 		return true, nil
 	}
 	if err := loader.UnloadModel(ctx, id); err != nil {
@@ -1787,26 +1965,37 @@ func (m *EdgeModel) UnloadModelContext(ctx context.Context, id ModelID) error {
 		residentBytes int64
 	)
 	gen := m.bridgeGen
-	if m.bridgeReachable && m.bridge != nil {
+	if m.bridge != nil {
 		if l, ok := m.bridge.(ModelLifecycleEngine); ok {
-			eng = m.bridge
-			loader = l
-			residentBytes = m.confirmedBridgeResidentBytesLocked(id)
-			if residentBytes != 0 {
-				if m.bridgeResident == nil {
-					m.bridgeResident = make(map[string]int64)
+			retainedBytes := m.retainedEvictionBytesForEngineModelLocked(m.bridge, id)
+			hasActiveUnload := m.activeUnloadBarrierLocked(m.bridge, id) != nil
+			if m.bridgeReachable || retainedBytes != 0 || hasActiveUnload {
+				eng = m.bridge
+				loader = l
+				residentBytes = m.confirmedBridgeResidentBytesLocked(id)
+				if retainedBytes != 0 {
+					if residentBytes == 0 {
+						residentBytes = retainedBytes
+					} else {
+						residentBytes = maxFootprintBytes(residentBytes, retainedBytes)
+					}
 				}
-				if prev, exists := m.bridgeResident[string(id)]; exists {
-					m.bridgeResident[string(id)] = maxFootprintBytes(prev, residentBytes)
-				} else {
-					m.bridgeResident[string(id)] = residentBytes
+				if residentBytes != 0 && m.bridgeReachable {
+					if m.bridgeResident == nil {
+						m.bridgeResident = make(map[string]int64)
+					}
+					if prev, exists := m.bridgeResident[string(id)]; exists {
+						m.bridgeResident[string(id)] = maxFootprintBytes(prev, residentBytes)
+					} else {
+						m.bridgeResident[string(id)] = residentBytes
+					}
 				}
-			}
-			if ctx.Err() == nil {
-				if b := m.activeUnloadBarrierLocked(eng, id); b != nil {
-					waitB = b
-				} else {
-					unloadH = m.beginUnloadLocked(eng, id, gen, residentBytes)
+				if ctx.Err() == nil {
+					if b := m.activeUnloadBarrierLocked(eng, id); b != nil {
+						waitB = b
+					} else {
+						unloadH = m.beginUnloadLocked(eng, id, gen, residentBytes, residentBytes)
+					}
 				}
 			}
 		}
@@ -1842,7 +2031,7 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 		loader ModelLifecycleEngine
 	)
 	gen := m.bridgeGen
-	if m.bridgeReachable && m.bridge != nil {
+	if m.bridge != nil {
 		if l, ok := m.bridge.(ModelLifecycleEngine); ok {
 			eng = m.bridge
 			loader = l
@@ -1858,10 +2047,24 @@ func (m *EdgeModel) UnloadAllContext(ctx context.Context) error {
 		m.unloadGen[id]++
 		wasActive := m.models[i].State == ModelStateLoaded || m.models[i].State == ModelStatePaused
 		_, bridgeRes := m.bridgeResident[string(id)]
-		activeUnload := m.bridgeReachable && m.bridge != nil && m.activeUnloadBarrierLocked(m.bridge, id) != nil
-		if (wasActive && m.isBridgeBackedModelLocked(m.models[i])) || bridgeRes || activeUnload {
+		activeUnload := m.bridge != nil && m.activeUnloadBarrierLocked(m.bridge, id) != nil
+		retainedBytes := m.retainedEvictionBytesForEngineModelLocked(m.bridge, id)
+		var shouldEvictOnBridge bool
+		if m.bridgeReachable {
+			shouldEvictOnBridge = (wasActive && m.isBridgeBackedModelLocked(m.models[i])) || bridgeRes || activeUnload || retainedBytes != 0
+		} else {
+			shouldEvictOnBridge = activeUnload || retainedBytes != 0
+		}
+		if shouldEvictOnBridge {
 			residentBytes := m.confirmedBridgeResidentBytesLocked(id)
-			if loader != nil && residentBytes != 0 {
+			if retainedBytes != 0 {
+				if residentBytes == 0 {
+					residentBytes = retainedBytes
+				} else {
+					residentBytes = maxFootprintBytes(residentBytes, retainedBytes)
+				}
+			}
+			if loader != nil && residentBytes != 0 && m.bridgeReachable {
 				if m.bridgeResident == nil {
 					m.bridgeResident = make(map[string]int64)
 				}
