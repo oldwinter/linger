@@ -21,6 +21,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -2345,5 +2346,218 @@ class BriefingPlaybackPolicyTest {
         assertEquals(BriefingPlaybackPhase.PAUSED, BriefingPlaybackBridge.runtime.value.snapshot.phase)
         assertEquals(0, play2.startCount)
         assertFalse(controller.briefing.value.autoPlayRequested)
+    }
+
+    @Test
+    fun p2_4_r8_sameChapterRestartAt9sRebindsCompletionListenerSoNaturalCompletionAdvances0To1WhileStaleIntentsStillReject(): Unit = runBlocking {
+        // Exact Codex R7 schedule [P2-4]:
+        // Play chapter 0 of 3 -> press PREVIOUS at 9s -> deliver valid same-chapter restart Intent
+        // normally (NO NEXT pressed!) -> player is reused (seekTo(0)), trackRequestGen bumped 1->2,
+        // completion listener MUST be rebound to gen 2 so firing natural completion advances 0 -> 1
+        // and leaves chapter 0 PLAYING (while old gen-1 listener AND delayed stale Intents stay rejected)!
+        val manifest = BriefingManifestDto(
+            id = "brief_restart_rebind",
+            title = "Restart Rebind Brief",
+            style = "duo",
+            audioFormat = "audio/wav",
+            chapters = listOf(
+                BriefingChapterDto(index = 0, title = "Ch 0"),
+                BriefingChapterDto(index = 1, title = "Ch 1"),
+                BriefingChapterDto(index = 2, title = "Ch 2"),
+            ),
+        )
+        val ch1Started = CompletableDeferred<Unit>()
+        val releaseCh1 = CompletableDeferred<Unit>()
+        val ch2Started = CompletableDeferred<Unit>()
+        val releaseCh2 = CompletableDeferred<Unit>()
+        var blockCh1 = true
+
+        val controller = CompanionSurfacesController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            isNativeCoreActive = { true },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "briefing.latest" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            BriefingLatestResponseDto(session = BriefingSessionDto(manifest = manifest)),
+                        ),
+                    )
+                    "briefing.chapterAudio" -> {
+                        val idx = (payload as? JsonObject)?.get("chapter_index")?.jsonPrimitive?.content?.toInt() ?: 0
+                        if (idx == 1 && blockCh1) {
+                            ch1Started.complete(Unit)
+                            runBlocking { releaseCh1.await() }
+                        } else if (idx == 2) {
+                            ch2Started.complete(Unit)
+                            runBlocking { releaseCh2.await() }
+                        }
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                BriefingChapterAudioDto(path = "/cache/rebind_$idx.wav", mime = "audio/wav"),
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val players = mutableListOf<FakeBriefingMediaPlayerHandle>()
+        val engine = BriefingPlaybackEngine(
+            playerFactory = { FakeBriefingMediaPlayerHandle().also { players += it } },
+            requestAudioFocus = { true },
+            abandonAudioFocus = {},
+            publishNotification = { true },
+            stopService = { _, _ -> },
+        )
+        BriefingPlaybackBridge.attachEngineForTests(engine)
+        BriefingPlaybackBridge.register(
+            object : BriefingPlaybackBridgeCallbacks {
+                override fun isBriefingSessionSignedIn(): Boolean = true
+                override fun isBriefingLockScreenPrivate(): Boolean = false
+                override fun isBriefingBiometricLocked(): Boolean = false
+                override fun isBriefingBiometricLockEnabled(): Boolean = false
+                override fun isBriefingAutoPlayRequested(): Boolean = controller.briefing.value.autoPlayRequested
+                override fun activeBriefingChapterIndex(): Int? =
+                    controller.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+                override fun currentBriefingPlayRequestGen(): Long = controller.currentPlayRequestGen()
+                override fun onBriefingExplicitPlayRequestedFromService(): Long = controller.requestExplicitPlay()
+                override fun onBriefingPlayingChangedFromService(playing: Boolean) = controller.setBriefingPlaying(playing)
+                override fun onBriefingNextChapterFromService(): Boolean = controller.nextBriefingChapter(autoPlay = true)
+                override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) =
+                    controller.previousBriefingChapter(currentPositionMs, autoPlay = true)
+                override fun onBriefingStoppedFromService() = controller.stopBriefingPlayback()
+            },
+        )
+
+        // 1. Load manifest and play chapter 0 on player0
+        controller.loadBriefingLatest()
+        var attempts = 0
+        while (controller.briefing.value.manifest == null && attempts++ < 100) Thread.sleep(10)
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        attempts = 0
+        while (controller.briefing.value.audioPath != "/cache/rebind_0.wav" && attempts++ < 100) Thread.sleep(10)
+
+        val genBeforeRestart = BriefingPlaybackBridge.currentTrackRequestGen()
+        val (ep, tok) = BriefingPlaybackBridge.ensureSessionToken()
+        assertTrue(
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/rebind_0.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 0",
+                chapterIndex = 0,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = false,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = genBeforeRestart,
+            ),
+        )
+        val player0 = players.single()
+        player0.firePrepared()
+        player0.currentPosition = 9_000
+        assertEquals(BriefingPlaybackPhase.PLAYING, engine.currentSnapshot.phase)
+        val preRestartCompletionListener = player0.completionListener
+        assertNotNull(preRestartCompletionListener)
+
+        // 2. Press PREVIOUS at 9s -> bumps trackRequestGen, NO NEXT pressed!
+        handleBriefingScreenPreviousChapter(controller = controller, positionMs = 9_000L, autoPlay = true)
+        val genAfterRestart = BriefingPlaybackBridge.currentTrackRequestGen()
+        assertTrue("PREVIOUS at 9s must advance trackRequestGen", genAfterRestart > genBeforeRestart)
+        assertEquals(0, controller.briefing.value.chapterIndex)
+
+        // 3. Deliver valid same-chapter restart Intent normally -> reuses player0 and rebinds completion listener!
+        assertTrue(
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/rebind_0.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 0",
+                chapterIndex = 0,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = true,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = genAfterRestart,
+            ),
+        )
+        assertEquals("Valid restart reuses existing prepared player", 1, players.size)
+        assertEquals(0, player0.currentPosition)
+        assertEquals(genAfterRestart, engine.activePlayerTrackGen)
+        assertEquals(BriefingPlaybackPhase.PLAYING, engine.currentSnapshot.phase)
+
+        // Firing the OLD pre-restart completion listener MUST be dropped as stale
+        preRestartCompletionListener!!.invoke(player0)
+        assertEquals(0, controller.briefing.value.chapterIndex)
+        assertEquals(BriefingPlaybackPhase.PLAYING, engine.currentSnapshot.phase)
+
+        // 4. Firing player0's CURRENT rebound completion listener MUST advance cleanly 0 -> 1!
+        player0.fireCompletion()
+        ch1Started.await()
+        assertEquals("Rebound completion listener MUST advance controller 0 -> 1", 1, controller.briefing.value.chapterIndex)
+        assertEquals("Runtime MUST leave chapter 0 PLAYING and enter chapter 1 LOADING", BriefingPlaybackPhase.LOADING, engine.currentSnapshot.phase)
+        assertEquals(1, engine.currentSnapshot.chapterIndex)
+        assertNull(engine.mediaPlayer)
+
+        // 5. Stale delayed Intents for index 0 (genAfterRestart) AND cached index 1 after NEXT->2 still reject 2/2!
+        assertFalse(
+            "Delayed ch0 Intent MUST still be rejected after natural advance to ch1",
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/rebind_0.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 0",
+                chapterIndex = 0,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = true,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = genAfterRestart,
+            ),
+        )
+        assertEquals(1, players.size)
+
+        blockCh1 = false
+        releaseCh1.complete(Unit)
+        attempts = 0
+        while (controller.briefing.value.audioPath != "/cache/rebind_1.wav" && attempts++ < 100) Thread.sleep(10)
+        val genForCh1 = BriefingPlaybackBridge.currentTrackRequestGen()
+        assertTrue(handleBriefingScreenNextChapter(controller = controller, autoPlay = true))
+        ch2Started.await()
+        assertEquals(2, controller.briefing.value.chapterIndex)
+
+        assertFalse(
+            "Delayed ch1 Intent MUST still be rejected after NEXT to ch2",
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/rebind_1.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 1",
+                chapterIndex = 1,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = false,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = genForCh1,
+            ),
+        )
+        assertEquals(1, players.size)
+        assertEquals(2, controller.briefing.value.chapterIndex)
+        releaseCh2.complete(Unit)
     }
 }

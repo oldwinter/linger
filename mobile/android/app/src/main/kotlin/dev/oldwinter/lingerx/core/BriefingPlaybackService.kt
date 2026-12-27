@@ -148,6 +148,106 @@ internal class BriefingPlaybackEngine(
         private set
     internal var playbackEpoch: Long = 0L
         private set
+    internal var activePlayerTrackGen: Long = -1L
+        private set
+
+    /**
+     * Installs completion & error listeners bound strictly to `(sourceEpoch, sourceTrackGen)` on
+     * [mp] — called BOTH when preparing a fresh player AND when reusing an already-prepared player
+     * on a valid same-chapter restart (`PREVIOUS` > 3s) so natural completion advances cleanly
+     * while stale pre-restart listeners stay inert (P2-4).
+     */
+    private fun bindCompletionAndErrorListeners(
+        mp: BriefingMediaPlayerHandle,
+        sourceEpoch: Long,
+        sourceTrackGen: Long,
+    ) {
+        activePlayerTrackGen = sourceTrackGen
+        mp.setOnCompletionListener { ready ->
+            if (mediaPlayer !== ready ||
+                (sourceTrackGen >= 0L && sourceTrackGen != BriefingPlaybackBridge.currentTrackRequestGen()) ||
+                !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
+                    callbackEpoch = sourceEpoch,
+                    activeEpoch = playbackEpoch,
+                    currentPhase = currentSnapshot.phase,
+                )
+            ) {
+                return@setOnCompletionListener
+            }
+            val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
+            val completedPath = currentAudioPath
+            // P2-4: Detach outgoing player and bump playbackEpoch BEFORE advancing chapter.
+            detachOutgoingPlayerForChapterSwitch()
+            val cb = BriefingPlaybackBridge.currentCallbacks()
+            val advanced = cb?.onBriefingNextChapterFromService() ?: false
+            if (!advanced) {
+                // F: Preserve replayable final-chapter path while publishing prepared=false
+                // so BOTH Notification Play and Screen Play cleanly re-prepare & replay!
+                currentAudioPath = completedPath
+                abandonAudioFocus()
+                hasAudioFocus = false
+                currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+                BriefingPlaybackBridge.updateRuntime {
+                    it.copy(
+                        snapshot = currentSnapshot,
+                        audioPath = completedPath,
+                        prepared = false,
+                        positionMs = dur,
+                    )
+                }
+                BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+                if (!publishNotification()) {
+                    stopService(null, true)
+                }
+            } else if (mediaPlayer == null && currentAudioPath == null) {
+                val nextIdx = (currentSnapshot.chapterIndex + 1).coerceAtMost(
+                    (currentSnapshot.totalChapters - 1).coerceAtLeast(0),
+                )
+                currentSnapshot = currentSnapshot.copy(
+                    chapterIndex = nextIdx,
+                    phase = BriefingPlaybackPhase.LOADING,
+                )
+                BriefingPlaybackBridge.updateRuntime {
+                    it.copy(
+                        snapshot = currentSnapshot,
+                        audioPath = null,
+                        prepared = false,
+                        positionMs = 0,
+                        durationMs = 0,
+                    )
+                }
+                if (!publishNotification()) {
+                    stopService(null, true)
+                }
+            }
+        }
+        mp.setOnErrorListener { ready, _, _ ->
+            if (mediaPlayer !== ready ||
+                sourceEpoch != playbackEpoch ||
+                (sourceTrackGen >= 0L && sourceTrackGen != BriefingPlaybackBridge.currentTrackRequestGen())
+            ) {
+                return@setOnErrorListener true
+            }
+            prepared = false
+            hasAudioFocus = false
+            onStopPositionPolling()
+            abandonAudioFocus()
+            currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
+            val errText = errorFallbackMessage()
+            BriefingPlaybackBridge.updateRuntime {
+                it.copy(
+                    snapshot = currentSnapshot,
+                    prepared = false,
+                    errorMessage = errText,
+                )
+            }
+            BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
+            if (!publishNotification()) {
+                stopService(null, true)
+            }
+            true
+        }
+    }
 
     fun handleStartOrUpdate(
         audioPath: String,
@@ -212,6 +312,18 @@ internal class BriefingPlaybackEngine(
         if (sameSource && prepared) {
             val mp = mediaPlayer
             if (mp != null) {
+                // P2-4: Rebind completion & error listeners to the newly accepted (resolvedTrackGen,
+                // reboundEpoch) whenever reusing the prepared player (e.g., same-chapter PREVIOUS > 3s
+                // restart) so natural completion advances chapters cleanly while old listeners stay inert!
+                val reboundEpoch = ++playbackEpoch
+                runCatching { mp.setOnPreparedListener(null) }
+                runCatching {
+                    bindCompletionAndErrorListeners(
+                        mp = mp,
+                        sourceEpoch = reboundEpoch,
+                        sourceTrackGen = resolvedTrackGen,
+                    )
+                }
                 if (restartIfSame) {
                     runCatching {
                         mp.seekTo(0)
@@ -305,85 +417,11 @@ internal class BriefingPlaybackEngine(
                     }
                 }
             }
-            mp.setOnCompletionListener { ready ->
-                if (mediaPlayer !== ready ||
-                    (sourceTrackGen >= 0L && sourceTrackGen != BriefingPlaybackBridge.currentTrackRequestGen()) ||
-                    !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
-                        callbackEpoch = sourceEpoch,
-                        activeEpoch = playbackEpoch,
-                        currentPhase = currentSnapshot.phase,
-                    )
-                ) {
-                    return@setOnCompletionListener
-                }
-                val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
-                val completedPath = currentAudioPath
-                // P2-4: Detach outgoing player and bump playbackEpoch BEFORE advancing chapter.
-                detachOutgoingPlayerForChapterSwitch()
-                val cb = BriefingPlaybackBridge.currentCallbacks()
-                val advanced = cb?.onBriefingNextChapterFromService() ?: false
-                if (!advanced) {
-                    // F: Preserve replayable final-chapter path while publishing prepared=false
-                    // so BOTH Notification Play and Screen Play cleanly re-prepare & replay!
-                    currentAudioPath = completedPath
-                    abandonAudioFocus()
-                    hasAudioFocus = false
-                    currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-                    BriefingPlaybackBridge.updateRuntime {
-                        it.copy(
-                            snapshot = currentSnapshot,
-                            audioPath = completedPath,
-                            prepared = false,
-                            positionMs = dur,
-                        )
-                    }
-                    BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-                    if (!publishNotification()) {
-                        stopService(null, true)
-                    }
-                } else if (mediaPlayer == null && currentAudioPath == null) {
-                    val nextIdx = (currentSnapshot.chapterIndex + 1).coerceAtMost(
-                        (currentSnapshot.totalChapters - 1).coerceAtLeast(0),
-                    )
-                    currentSnapshot = currentSnapshot.copy(
-                        chapterIndex = nextIdx,
-                        phase = BriefingPlaybackPhase.LOADING,
-                    )
-                    BriefingPlaybackBridge.updateRuntime {
-                        it.copy(
-                            snapshot = currentSnapshot,
-                            audioPath = null,
-                            prepared = false,
-                            positionMs = 0,
-                            durationMs = 0,
-                        )
-                    }
-                    if (!publishNotification()) {
-                        stopService(null, true)
-                    }
-                }
-            }
-            mp.setOnErrorListener { ready, _, _ ->
-                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnErrorListener true
-                prepared = false
-                hasAudioFocus = false
-                onStopPositionPolling()
-                abandonAudioFocus()
-                currentSnapshot = currentSnapshot.copy(phase = BriefingPlaybackPhase.PAUSED)
-                val errText = errorFallbackMessage()
-                BriefingPlaybackBridge.updateRuntime {
-                    it.copy(
-                        snapshot = currentSnapshot,
-                        prepared = false,
-                        errorMessage = errText,
-                    )
-                }
-                BriefingPlaybackBridge.dispatchOnMain { it.onBriefingPlayingChangedFromService(false) }
-                if (!publishNotification()) {
-                    stopService(null, true)
-                }
-                true
-            }
+            bindCompletionAndErrorListeners(
+                mp = mp,
+                sourceEpoch = sourceEpoch,
+                sourceTrackGen = sourceTrackGen,
+            )
             mp.prepareAsync()
         }
         if (initResult.isFailure) {
@@ -510,6 +548,14 @@ internal class BriefingPlaybackEngine(
                 }
                 val mp = mediaPlayer
                 if (mp != null && prepared) {
+                    val reboundEpoch = ++playbackEpoch
+                    runCatching {
+                        bindCompletionAndErrorListeners(
+                            mp = mp,
+                            sourceEpoch = reboundEpoch,
+                            sourceTrackGen = currentTrackGen,
+                        )
+                    }
                     startMediaPlayerWithFocus(mp)
                 } else {
                     // F: Re-prepare & auto-play from currentAudioPath after final chapter completion or detach.
@@ -653,6 +699,7 @@ internal class BriefingPlaybackEngine(
 
     fun releaseMediaPlayer() {
         playbackEpoch += 1L
+        activePlayerTrackGen = -1L
         val mp = mediaPlayer ?: return
         mediaPlayer = null
         prepared = false

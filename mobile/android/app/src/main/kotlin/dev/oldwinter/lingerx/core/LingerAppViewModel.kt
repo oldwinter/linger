@@ -3196,10 +3196,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             handler
         }
         // P1-1: Guarantee every in-flight sendToken settles EXACTLY ONCE on Main unconditionally
-        // (including during plain background suspension with biometric lock OFF!) while checking
-        // owner/workspace validity so revoked/switched scopes retire guards without writing.
+        // using the raw native JNI disposition (before UI-level canAccessContent suspension filtering!)
+        // while strictly verifying runtime, owner, and canonical RoomAccess invariants.
         val sendSettled = AtomicBoolean(false)
-        val settleSendDraft: (ActionResponseDto) -> Unit = { result ->
+        val settleSendDraft: (ActionResponseDto, Boolean) -> Unit = { result, settlementAllowed ->
             if (sendSettled.compareAndSet(false, true)) {
                 val key = draftKeyForRoom
                 val activeToken = sendToken
@@ -3216,6 +3216,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         onResult = onResult,
                         draftTouchRegistry = draftTouchRegistry,
                         updateRoomDetailDraftCopies = ::updateRoomDetailDraftCopies,
+                        settlementAllowed = settlementAllowed,
                     )
                 } else {
                     onResult?.invoke(result)
@@ -3235,11 +3236,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
-            settleSendDraft(result)
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
             observeAlways?.invoke(result, dispatchedToCore)
-        }, settleOnMain = settleSendDraft)
+        }, settleOnMain = if (draftKeyForRoom != null) settleSendDraft else null)
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -4548,10 +4548,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         viewModelScope.launch {
             try {
-                // P1-1 + D1: Hydrate target room's persisted draft on IO whenever this live editor
-                // instance has not been explicitly edited yet, beating ScopedDrafts LRU flush races
-                // and preserving concurrent typing on live or replaced editors after IO.
-                val existingDraft = SystemShareIntentPolicy.resolveHydratedShareDraft(
+                // P1-1 + D1 + P1-2 + P1-3: Hydrate target room's persisted draft on serial draftIoDispatcher
+                // pinned by a non-evictable revision watch; never commit a known-stale read on conflict.
+                val hydration = SystemShareIntentPolicy.resolveHydratedShareDraftResult(
                     draftKey = keyForDraft,
                     openCurrentEditor = { keyForDraft?.let(drafts::open) },
                     touchRegistry = draftTouchRegistry,
@@ -4564,6 +4563,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     },
                 )
+                val existingDraft = when (hydration) {
+                    is ShareDraftHydrationResult.Ready -> hydration.baseDraft
+                    ShareDraftHydrationResult.StaleConflict -> return@launch
+                }
 
                 // Re-verify live state, shareId, owner binding, draft key, and room writability after IO (P1-2 + D2).
                 val live = _uiState.value
@@ -5674,66 +5677,32 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         allowed: (LingerUiState) -> Boolean = { true },
         observe: ((ActionResponseDto) -> Unit)? = null,
         observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
-        settleOnMain: ((ActionResponseDto) -> Unit)? = null,
+        settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
     ) {
         val origin = _uiState.value
         if (!origin.nativeCoreActive) {
             val notConnected = ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED")
-            if (settleOnMain != null) runCatching { settleOnMain(notConnected) }
+            if (settleOnMain != null) runCatching { settleOnMain(notConnected, false) }
             observeAlways?.invoke(notConnected, false)
             return
         }
         val content = workspaceAction(type)
         val jobs = if (content) workspaceJobs else viewModelScope
         jobs.launch(Dispatchers.IO) {
-            var settledResp: ActionResponseDto? = null
-            var dispatchedToCore = false
-            var alwaysInvoked = false
-            var mainSettled = false
-            try {
-                val resp = if (allowed(_uiState.value)) {
-                    dispatchedToCore = true
-                    CoreBridge.dispatch(type, payload)
-                } else {
-                    ActionResponseDto(ok = false, code = "STALE_SCOPE")
-                }
-                settledResp = resp
-                if (settleOnMain != null) {
-                    mainSettled = true
-                    withContext(Dispatchers.Main.immediate + NonCancellable) {
-                        runCatching { settleOnMain(resp) }
-                    }
-                }
-                if (observeAlways != null) {
-                    alwaysInvoked = true
-                    runCatching { observeAlways(resp, dispatchedToCore) }
-                }
-                fun current() = !content || _uiState.value.let {
-                    it.identityKey() == origin.identityKey() && it.canAccessContent(type)
-                }
-                if (!current()) return@launch
-                if (observe != null) withContext(Dispatchers.Main) { if (current()) observe(resp) }
-                if (!current()) return@launch
-                if (!resp.ok && !resp.message.isNullOrBlank()) {
-                    _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
-                }
-                if (scopes.isNotEmpty()) {
-                    refreshScopes(scopes)
-                }
-            } finally {
-                // P1-1: Unconditionally settle non-UI draft state/guards on Main even on cancellation
-                // or plain background suspension where canAccessContent(type) returns false.
-                if (settleOnMain != null && !mainSettled) {
-                    withContext(Dispatchers.Main.immediate + NonCancellable) {
-                        runCatching { settleOnMain(settledResp ?: ActionResponseDto(ok = false)) }
-                    }
-                }
-                // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
-                // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
-                if (observeAlways != null && !alwaysInvoked) {
-                    runCatching { observeAlways(settledResp ?: ActionResponseDto(ok = false), dispatchedToCore) }
-                }
-            }
+            executeAsyncDispatch(
+                type = type,
+                payload = payload,
+                content = content,
+                scopes = scopes,
+                origin = origin,
+                currentState = { _uiState.value },
+                allowed = allowed,
+                observe = observe,
+                observeAlways = observeAlways,
+                settleOnMain = settleOnMain,
+                onBannerError = { msg -> _uiState.update { it.copy(bannerError = msg) } },
+                onRefreshScopes = { refreshScopes(it) },
+            )
         }
     }
 
@@ -5805,10 +5774,104 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         private var pendingStop: Job? = null
 
         /**
-         * Returns `true` iff [current] STILL owns the exact same live workspace as [origin] for
-         * non-UI draft persistence settlement — intentionally permitting plain background suspension
-         * (`core.suspended == true` with biometric lock OFF) while strictly failing closed on host/
-         * account/tenant/workspace change, sign-out, expiry, unpair, biometric lock, or restriction (P1-1).
+         * Compiled async dispatch pipeline shared by [dispatchAsync] and deterministic JVM tests (P1-1):
+         * preserves the raw native JNI disposition on [settleOnMain] before UI-level `canAccessContent`
+         * filtering maps plain background suspension to `STALE_SCOPE`, while keeping ordinary UI
+         * callbacks (`observe`, banners, `refreshScopes`) strictly gated by `canAccessContent`.
+         */
+        internal suspend fun executeAsyncDispatch(
+            type: String,
+            payload: JsonObject? = null,
+            content: Boolean = workspaceAction(type),
+            scopes: List<String> = emptyList(),
+            origin: LingerUiState,
+            currentState: () -> LingerUiState,
+            allowed: (LingerUiState) -> Boolean = { true },
+            dispatchUiOnly: (String, JsonObject?) -> ActionResponseDto = { t, p -> CoreBridge.dispatch(t, p) },
+            dispatchWithRaw: (String, JsonObject?) -> ContentDispatchOutcome = { t, p ->
+                CoreBridge.dispatchWithRawSettlement(t, p)
+            },
+            canSettleVisit: (WorkspaceVisit) -> Boolean = CoreBridge::canSettleVisit,
+            mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+            observe: ((ActionResponseDto) -> Unit)? = null,
+            observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            settleOnMain: ((ActionResponseDto, Boolean) -> Unit)? = null,
+            onBannerError: (String?) -> Unit = {},
+            onRefreshScopes: (List<String>) -> Unit = {},
+        ) {
+            val visitAtDispatch = queuedVisit.get() ?: CoreBridge.visit()
+            var settledResp: ActionResponseDto? = null
+            var settlementAllowed = false
+            var dispatchedToCore = false
+            var alwaysInvoked = false
+            var mainSettled = false
+            try {
+                val resp: ActionResponseDto
+                if (allowed(currentState())) {
+                    if (content && settleOnMain != null) {
+                        val outcome = dispatchWithRaw(type, payload)
+                        dispatchedToCore = outcome.dispatchedToNative
+                        resp = outcome.uiResponse
+                        settledResp = outcome.settlementResponse
+                        settlementAllowed = outcome.settlementAllowed
+                    } else {
+                        dispatchedToCore = true
+                        resp = dispatchUiOnly(type, payload)
+                        settledResp = resp
+                        settlementAllowed = false
+                    }
+                } else {
+                    resp = ActionResponseDto(ok = false, code = "STALE_SCOPE")
+                    settledResp = resp
+                    settlementAllowed = false
+                }
+                if (settleOnMain != null) {
+                    mainSettled = true
+                    val rawForSettlement = settledResp
+                    val allowAfterIo = settlementAllowed
+                    withContext(mainDispatcher + NonCancellable) {
+                        val runtimeStillValid = allowAfterIo && (visitAtDispatch == null || canSettleVisit(visitAtDispatch))
+                        runCatching { settleOnMain(rawForSettlement, runtimeStillValid) }
+                    }
+                }
+                if (observeAlways != null) {
+                    alwaysInvoked = true
+                    runCatching { observeAlways(resp, dispatchedToCore) }
+                }
+                fun current() = !content || currentState().let {
+                    it.identityKey() == origin.identityKey() && it.canAccessContent(type)
+                }
+                if (!current()) return
+                if (observe != null) withContext(mainDispatcher) { if (current()) observe(resp) }
+                if (!current()) return
+                if (!resp.ok && !resp.message.isNullOrBlank()) {
+                    onBannerError(sanitizeCoreErrorMessage(resp.message))
+                }
+                if (scopes.isNotEmpty()) {
+                    onRefreshScopes(scopes)
+                }
+            } finally {
+                // P1-1: Unconditionally settle non-UI draft state/guards on Main even on cancellation
+                // or plain background suspension where canAccessContent(type) returns false.
+                if (settleOnMain != null && !mainSettled) {
+                    withContext(mainDispatcher + NonCancellable) {
+                        runCatching { settleOnMain(settledResp ?: ActionResponseDto(ok = false), false) }
+                    }
+                }
+                // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
+                // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
+                if (observeAlways != null && !alwaysInvoked) {
+                    runCatching { observeAlways(settledResp ?: ActionResponseDto(ok = false), dispatchedToCore) }
+                }
+            }
+        }
+
+        /**
+         * Returns `true` iff [current] STILL owns the exact same live workspace as [origin] AND
+         * retains canonical write permission (`canWriteRoom` -> `roomForAccess` / `RoomAccess` /
+         * thread-parent / tenant / non-left / non-archived, P1-2) for non-UI draft persistence
+         * settlement — intentionally permitting plain background suspension (`core.suspended == true`
+         * with biometric lock OFF) regardless of whether [roomId] is listed or unlisted (P1-1 + P1-2).
          */
         internal fun isSameOwnerForDraftSettlement(
             origin: LingerUiState,
@@ -5816,19 +5879,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             roomId: String,
         ): Boolean {
             if (!origin.nativeCoreActive || !current.nativeCoreActive) return false
-            if (current.workspaceBlocked || current.restricted || current.core.biometricLocked) return false
-            if (current.core.pairingEnded || current.core.phase == "expired") return false
-            if (current.identityKey() != origin.identityKey()) return false
-            if (!current.core.demoMode && !current.core.hasWorkspaceOwner()) return false
-            return current.roomsScope.rooms.isEmpty() ||
-                current.roomsScope.rooms.any { it.id == roomId && !it.isLeft && !it.isArchived }
+            if (!current.canSettleContentVisit(origin.identityKey())) return false
+            return current.canWriteRoom(roomId)
         }
 
         /**
-         * Unconditional one-shot draft settlement executed on Main for every `sendMessage` outcome (P1-1):
-         * - Retires [sendToken] without touching drafts when the workspace owner was revoked/changed;
-         * - Settles disk, live/reopened editor, registry, and both room-detail caches cleanly even
-         *   while [current] is plainly background-suspended (`suspendForBackground(true)`).
+         * Unconditional one-shot draft settlement executed on Main for every `sendMessage` outcome (P1-1 + P1-2):
+         * - Retires [sendToken] without touching drafts when [settlementAllowed] is `false` or the
+         *   workspace owner/room access was revoked/changed;
+         * - Settles disk, live/reopened editor, registry, and both room-detail caches cleanly using
+         *   the raw native JNI disposition even while [current] is plainly background-suspended.
          */
         internal fun settleInFlightSendDraft(
             draftKeyForRoom: String,
@@ -5842,8 +5902,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             onResult: ((ActionResponseDto) -> Unit)?,
             draftTouchRegistry: DraftEditorTouchRegistry,
             updateRoomDetailDraftCopies: (roomId: String, text: String) -> Unit,
+            settlementAllowed: Boolean = true,
         ): Boolean {
-            if (!isSameOwnerForDraftSettlement(origin, current, roomId)) {
+            if (!settlementAllowed || !isSameOwnerForDraftSettlement(origin, current, roomId)) {
                 draftTouchRegistry.cancelSend(sendToken)
                 return false
             }

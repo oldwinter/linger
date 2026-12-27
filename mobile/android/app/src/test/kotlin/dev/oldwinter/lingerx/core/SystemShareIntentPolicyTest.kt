@@ -2139,4 +2139,507 @@ class SystemShareIntentPolicyTest {
             serialExec.shutdownNow()
         }
     }
+
+    @Test
+    fun p1_1_r8_rawNativeJniSendSuccessDuringPlainBackgroundSuspensionClearsDraftAcrossCoreBridgeAndWorkspaceRequest(): Unit = runBlocking {
+        // Exact Codex R7 schedule [P1-1] exercised through REAL compiled CoreBridge + WorkspaceRequest +
+        // LingerAppViewModel.executeAsyncDispatch + settleInFlightSendDraft + ScopedDrafts across 3/3 runs:
+        // Persist "sent" -> sendMessage -> hold native JNI response -> suspendForBackground(true)
+        // (biometrics OFF, same owner) -> return raw JNI {"ok":true} -> UI observe stays blocked by
+        // canAccessContent, while raw settlement deletes disk, clears editor & both room-detail copies,
+        // and leaks 0 guards -> resume -> evict 64x & reopen -> stays empty "" in 3/3 trials!
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val room = RoomListItemDto(id = "room_a", name = "Room A", tenantId = "ten_1")
+        val baseOrigin = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                online = true,
+                activeHost = host,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "scope_1",
+                workspaceGeneration = 1uL,
+            ),
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+        )
+
+        repeat(3) { trial ->
+            var liveState = baseOrigin
+            val disk = ConcurrentHashMap<String, String>()
+            val keyA = "draft.h.host1.r8_p1_1_trial_$trial.roomA"
+            val serialExec = Executors.newSingleThreadExecutor()
+            val serialDispatcher = serialExec.asCoroutineDispatcher()
+            val registry = DraftEditorTouchRegistry()
+            val parentJob = SupervisorJob()
+            val scope = CoroutineScope(parentJob + Dispatchers.Unconfined)
+            var roomDetailsCacheDraft = "sent_$trial"
+            var activeRoomDetailDraft = "sent_$trial"
+            var uiObserveCalled = false
+
+            val jniEntered = CountDownLatch(1)
+            val releaseJni = CountDownLatch(1)
+
+            try {
+                CoreBridge.attachForTests(
+                    state = { liveState },
+                    nativeDispatch = { _ ->
+                        jniEntered.countDown()
+                        releaseJni.await(5, TimeUnit.SECONDS)
+                        """{"ok":true}""".encodeToByteArray()
+                    },
+                )
+                val drafts = ScopedDrafts(
+                    scope = scope,
+                    read = { key -> disk[key] },
+                    write = { key, text ->
+                        if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                        registry.onPersisted(key, text)
+                    },
+                    io = serialDispatcher,
+                    debounceMs = 0L,
+                    maxEditors = 64,
+                )
+
+                // Seed persisted "sent_trial" on disk
+                drafts.edit(keyA, "sent_$trial")
+                val editorAtSend = drafts.open(keyA)
+                registry.recordWrite(keyA, editorAtSend, "sent_$trial")
+                drafts.flush()
+                withContext(serialDispatcher) { /* ensure disk persisted */ }
+                assertEquals("sent_$trial", disk[keyA])
+
+                // Begin send exactly as LingerAppViewModel.sendMessage does
+                val onResult = drafts.sending(keyA)
+                val sendToken = registry.beginSend(keyA, editorAtSend)
+                roomDetailsCacheDraft = ""
+                activeRoomDetailDraft = ""
+
+                val workspaceJobs = scope.captureWorkspaceOnLaunch()
+                val sendJob = workspaceJobs.launch(Dispatchers.Default) {
+                    LingerAppViewModel.executeAsyncDispatch(
+                        type = "rooms.sendMessage",
+                        payload = buildJsonObject {
+                            put("room_id", "room_a")
+                            put("text", "sent_$trial")
+                        },
+                        origin = baseOrigin,
+                        currentState = { liveState },
+                        allowed = { it.identityKey() == baseOrigin.identityKey() && it.canWriteRoom("room_a") },
+                        mainDispatcher = Dispatchers.Unconfined,
+                        observe = { uiObserveCalled = true },
+                        settleOnMain = { rawResp, allowed ->
+                            LingerAppViewModel.settleInFlightSendDraft(
+                                draftKeyForRoom = keyA,
+                                roomId = "room_a",
+                                sendToken = sendToken,
+                                result = rawResp,
+                                origin = baseOrigin,
+                                current = liveState,
+                                drafts = drafts,
+                                editorAtSend = editorAtSend,
+                                onResult = onResult,
+                                draftTouchRegistry = registry,
+                                updateRoomDetailDraftCopies = { _, txt ->
+                                    roomDetailsCacheDraft = txt
+                                    activeRoomDetailDraft = txt
+                                },
+                                settlementAllowed = allowed,
+                            )
+                        },
+                    )
+                }
+
+                // Wait for native JNI dispatch to block, then apply plain suspendForBackground(true)
+                assertTrue(jniEntered.await(5, TimeUnit.SECONDS))
+                liveState = baseOrigin.suspendForBackground(true)
+                assertFalse(liveState.canAccessContent("rooms.sendMessage"))
+
+                // Release raw JNI {"ok":true} while suspended and await completion + serial IO drain
+                releaseJni.countDown()
+                sendJob.join()
+                withContext(serialDispatcher) { /* drain ScopedDrafts disk delete */ }
+
+                assertFalse("UI observe MUST remain blocked during suspension", uiObserveCalled)
+                assertEquals("Trial $trial: 0 leaked send guards", 0, registry.inFlightSendCountForTest())
+                assertNull("Trial $trial: raw JNI success MUST delete disk draft (never restore!)", disk[keyA])
+                assertEquals("", roomDetailsCacheDraft)
+                assertEquals("", activeRoomDetailDraft)
+
+                // Resume, evict A with 64 other editors, reopen A -> MUST stay empty ""!
+                liveState = baseOrigin.suspendForBackground(false)
+                for (i in 1..64) drafts.open("draft.h.host1.r8_evict_${trial}_$i")
+                val reopened = drafts.open(keyA)
+                withContext(serialDispatcher) { /* drain restore */ }
+                assertEquals("Trial $trial: reopened editor after resume + 64-eviction MUST be empty", "", reopened.value)
+                assertNull(disk[keyA])
+            } finally {
+                releaseJni.countDown()
+                CoreBridge.resetForTests()
+                parentJob.cancel()
+                serialDispatcher.close()
+                serialExec.shutdownNow()
+            }
+        }
+
+        // Verify revocation cases through the SAME real CoreBridge + WorkspaceRequest pipeline:
+        // (1) Biometric lock, (2) workspace scope change, (3) raw JNI WORKSPACE_CHANGED ->
+        // ALL retire sendToken with 0 leaks and perform ZERO writes!
+        for (mode in listOf("biometric_lock", "scope_change", "workspace_changed")) {
+            var liveState = baseOrigin
+            val disk = ConcurrentHashMap<String, String>()
+            val keyA = "draft.h.host1.r8_revoke_$mode"
+            disk[keyA] = "preserved_disk"
+            val registry = DraftEditorTouchRegistry()
+            val parentJob = SupervisorJob()
+            val scope = CoroutineScope(parentJob + Dispatchers.Unconfined)
+            var cacheMutated = false
+            val jniEntered = CountDownLatch(1)
+            val releaseJni = CountDownLatch(1)
+            try {
+                CoreBridge.attachForTests(
+                    state = { liveState },
+                    nativeDispatch = { _ ->
+                        jniEntered.countDown()
+                        releaseJni.await(5, TimeUnit.SECONDS)
+                        if (mode == "workspace_changed") {
+                            """{"ok":false,"code":"WORKSPACE_CHANGED"}""".encodeToByteArray()
+                        } else {
+                            """{"ok":true}""".encodeToByteArray()
+                        }
+                    },
+                )
+                val drafts = ScopedDrafts(
+                    scope = scope,
+                    read = { key -> disk[key] },
+                    write = { key, text ->
+                        if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                        registry.onPersisted(key, text)
+                    },
+                    io = Dispatchers.Unconfined,
+                    debounceMs = 0L,
+                    maxEditors = 64,
+                )
+                val ed = drafts.open(keyA)
+                val onRes = drafts.sending(keyA)
+                val tok = registry.beginSend(keyA, ed)
+                val job = scope.captureWorkspaceOnLaunch().launch(Dispatchers.Default) {
+                    LingerAppViewModel.executeAsyncDispatch(
+                        type = "rooms.sendMessage",
+                        payload = buildJsonObject { put("room_id", "room_a"); put("text", "hi") },
+                        origin = baseOrigin,
+                        currentState = { liveState },
+                        allowed = { it.identityKey() == baseOrigin.identityKey() && it.canWriteRoom("room_a") },
+                        mainDispatcher = Dispatchers.Unconfined,
+                        settleOnMain = { rawResp, allowed ->
+                            LingerAppViewModel.settleInFlightSendDraft(
+                                draftKeyForRoom = keyA,
+                                roomId = "room_a",
+                                sendToken = tok,
+                                result = rawResp,
+                                origin = baseOrigin,
+                                current = liveState,
+                                drafts = drafts,
+                                editorAtSend = ed,
+                                onResult = onRes,
+                                draftTouchRegistry = registry,
+                                updateRoomDetailDraftCopies = { _, _ -> cacheMutated = true },
+                                settlementAllowed = allowed,
+                            )
+                        },
+                    )
+                }
+                assertTrue(jniEntered.await(5, TimeUnit.SECONDS))
+                liveState = when (mode) {
+                    "biometric_lock" -> baseOrigin.withBiometricWorkspaceLock()
+                    "scope_change" -> baseOrigin.copy(core = baseOrigin.core.copy(workspaceScope = "scope_2"))
+                    else -> baseOrigin.suspendForBackground(true)
+                }
+                releaseJni.countDown()
+                job.join()
+
+                assertEquals("$mode MUST retire guard with 0 leaks", 0, registry.inFlightSendCountForTest())
+                assertFalse("$mode MUST NOT mutate room-detail caches", cacheMutated)
+                assertEquals("$mode MUST NOT touch disk", "preserved_disk", disk[keyA])
+            } finally {
+                releaseJni.countDown()
+                CoreBridge.resetForTests()
+                parentJob.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun p1_2_r8_unlistedRoomWithValidJoinedRoomAccessViaInspectAccessRestoresFailedDraftWhenRoomListHasOnlyRoomB(): Unit = runBlocking {
+        // Exact Codex R7 schedule [P1-2]:
+        // Room list contains ONLY room B; user has valid joined RoomAccess for UNLISTED room A
+        // obtained via REAL inspectAccess on its current RoomChat route (canWriteRoom(A) == true) ->
+        // block draft IO -> edit A -> sendMessage returning TEST_FAILURE in foreground -> drain IO ->
+        // guard retires AND A's failed draft is restored on disk, editor, and both room-detail caches!
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val humanActor = ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")
+        val identity = CurrentIdentityDto(
+            actors = listOf(humanActor),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val roomB = RoomListItemDto(id = "room_b", name = "Listed B", tenantId = "ten_1")
+        val unlistedRoomA = RoomListItemDto(
+            id = "room_a",
+            name = "Unlisted A",
+            tenantId = "ten_1",
+            participation = RoomParticipation.JOINED,
+        )
+        val chatRouteA = AppRoute.RoomChat(roomId = "room_a")
+        val baseWithoutAccess = LingerUiState(
+            nativeCoreActive = true,
+            route = chatRouteA,
+            core = CoreScopeDto(
+                phase = "connected",
+                online = true,
+                activeHost = host,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "scope_1",
+                workspaceGeneration = 1uL,
+            ),
+            roomsScope = RoomsScopeDto(rooms = listOf(roomB)),
+        )
+        val inspectDto = RoomInspectDto(
+            roomId = "room_a",
+            room = unlistedRoomA,
+            members = listOf(
+                RoomMemberDto(
+                    roomId = "room_a",
+                    actor = ActorRefDto(id = "act_1", tenantId = "ten_1", kind = "human", displayName = "Alex"),
+                ),
+            ),
+        )
+        val accessA = baseWithoutAccess.inspectAccess(chatRouteA, inspectDto)
+        assertNotNull("Real inspectAccess MUST authorize joined unlisted room A", accessA)
+        val origin = baseWithoutAccess.copy(roomAccess = accessA)
+        assertTrue("canWriteRoom(room_a) MUST be true via RoomAccess", origin.canWriteRoom("room_a"))
+        assertTrue(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin, "room_a"))
+        assertTrue(
+            "Plain background suspension MUST also permit unlisted room A settlement",
+            LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin.suspendForBackground(true), "room_a"),
+        )
+
+        // Negative cases: left room, archived room, wrong tenant, or navigated away from unlisted chat route
+        val leftAccess = RoomAccess(origin.identityKey(), chatRouteA, unlistedRoomA.copy(participation = RoomParticipation.LEFT), true)
+        val archivedAccess = RoomAccess(origin.identityKey(), chatRouteA, unlistedRoomA.copy(archivedAt = "2026-12-27T00:00:00Z"), true)
+        val foreignTenantAccess = RoomAccess(origin.identityKey(), chatRouteA, unlistedRoomA.copy(tenantId = "ten_other"), true)
+        assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin.copy(roomAccess = leftAccess), "room_a"))
+        assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin.copy(roomAccess = archivedAccess), "room_a"))
+        assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin.copy(roomAccess = foreignTenantAccess), "room_a"))
+        assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, origin.copy(route = AppRoute.Main()), "room_a"))
+
+        val disk = ConcurrentHashMap<String, String>()
+        val keyA = "draft.h.host1.unlisted_room_a"
+        val serialExec = Executors.newSingleThreadExecutor()
+        val serialDispatcher = serialExec.asCoroutineDispatcher()
+        val registry = DraftEditorTouchRegistry()
+        val parentJob = SupervisorJob()
+        val scope = CoroutineScope(parentJob + Dispatchers.Unconfined)
+        var roomDetailsCacheDraft = ""
+        var activeRoomDetailDraft = ""
+
+        val ioBlocked = CountDownLatch(1)
+        val releaseIo = CountDownLatch(1)
+
+        try {
+            CoreBridge.attachForTests(
+                state = { origin },
+                nativeDispatch = { _ -> """{"ok":false,"code":"TEST_FAILURE"}""".encodeToByteArray() },
+            )
+            val drafts = ScopedDrafts(
+                scope = scope,
+                read = { key -> disk[key] },
+                write = { key, text ->
+                    if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                    registry.onPersisted(key, text)
+                },
+                io = serialDispatcher,
+                debounceMs = 60_000L,
+                maxEditors = 64,
+            )
+
+            // Block draft IO -> edit unlisted room A -> immediately sendMessage returning TEST_FAILURE in foreground
+            scope.launch(serialDispatcher) {
+                ioBlocked.countDown()
+                releaseIo.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioBlocked.await(5, TimeUnit.SECONDS))
+
+            drafts.edit(keyA, "unsent_unlisted_a")
+            val edA = drafts.open(keyA)
+            registry.recordWrite(keyA, edA, "unsent_unlisted_a")
+            roomDetailsCacheDraft = "unsent_unlisted_a"
+            activeRoomDetailDraft = "unsent_unlisted_a"
+
+            val onResult = drafts.sending(keyA)
+            val sendToken = registry.beginSend(keyA, edA)
+            roomDetailsCacheDraft = ""
+            activeRoomDetailDraft = ""
+
+            val sendJob = scope.captureWorkspaceOnLaunch().launch(Dispatchers.Default) {
+                LingerAppViewModel.executeAsyncDispatch(
+                    type = "rooms.sendMessage",
+                    payload = buildJsonObject {
+                        put("room_id", "room_a")
+                        put("text", "unsent_unlisted_a")
+                    },
+                    origin = origin,
+                    currentState = { origin },
+                    allowed = { it.identityKey() == origin.identityKey() && it.canWriteRoom("room_a") },
+                    mainDispatcher = Dispatchers.Unconfined,
+                    settleOnMain = { rawResp, allowed ->
+                        LingerAppViewModel.settleInFlightSendDraft(
+                            draftKeyForRoom = keyA,
+                            roomId = "room_a",
+                            sendToken = sendToken,
+                            result = rawResp,
+                            origin = origin,
+                            current = origin,
+                            drafts = drafts,
+                            editorAtSend = edA,
+                            onResult = onResult,
+                            draftTouchRegistry = registry,
+                            updateRoomDetailDraftCopies = { _, txt ->
+                                roomDetailsCacheDraft = txt
+                                activeRoomDetailDraft = txt
+                            },
+                            settlementAllowed = allowed,
+                        )
+                    },
+                )
+            }
+            sendJob.join()
+            releaseIo.countDown()
+            withContext(serialDispatcher) { /* drain serial IO */ }
+
+            assertEquals("Guard MUST retire with 0 leaks", 0, registry.inFlightSendCountForTest())
+            assertEquals("Unlisted room A failed draft MUST be restored on disk", "unsent_unlisted_a", disk[keyA])
+            assertEquals("Unlisted room A failed draft MUST be restored in editor", "unsent_unlisted_a", drafts.open(keyA).value)
+            assertEquals("unsent_unlisted_a", roomDetailsCacheDraft)
+            assertEquals("unsent_unlisted_a", activeRoomDetailDraft)
+        } finally {
+            releaseIo.countDown()
+            CoreBridge.resetForTests()
+            parentJob.cancel()
+            serialDispatcher.close()
+            serialExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun p1_3_r8_fourConsecutiveEvictionsDuringShareHydrationMergesFresh4AndExhaustedConflictNeverCommitsStale(): Unit = runBlocking {
+        // Exact Codex R7 4-invalidation schedule [P1-3]:
+        // Persist "old" -> evict A -> start share confirmation -> across ALL 4 successive merge reads,
+        // each time hold serial IO, edit A to "fresh_N" (1..4), evict A with 64 other editors,
+        // release & drain IO BEFORE Main resumes (so disk reaches "fresh_4", onPersisted retired
+        // "fresh_4", replacement editor is empty unhydrated) -> MUST resolve "fresh_4" and merge
+        // "fresh_4\n\nshare" (NEVER stale "fresh_3\n\nshare"!)!
+        val disk = ConcurrentHashMap<String, String>()
+        val keyA = "draft.h.host1.r8_p1_3.roomA"
+        disk[keyA] = "old"
+
+        val serialExec = Executors.newSingleThreadExecutor()
+        val serialDispatcher = serialExec.asCoroutineDispatcher()
+        val registry = DraftEditorTouchRegistry()
+        val parentJob = SupervisorJob()
+        val scope = CoroutineScope(parentJob + Dispatchers.Unconfined)
+        var readAttempts = 0
+
+        try {
+            val drafts = ScopedDrafts(
+                scope = scope,
+                read = { null }, // simulates unhydrated replacement editor when Main resumes
+                write = { key, text ->
+                    if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                    registry.onPersisted(key, text)
+                },
+                io = serialDispatcher,
+                debounceMs = 60_000L,
+                maxEditors = 64,
+            )
+
+            val readGates = List(4) { CountDownLatch(1) to CompletableDeferred<Unit>() }
+            val hydrationDeferred = async(Dispatchers.Default) {
+                SystemShareIntentPolicy.resolveHydratedShareDraftResult(
+                    draftKey = keyA,
+                    openCurrentEditor = { drafts.open(keyA) },
+                    touchRegistry = registry,
+                    cachedFallback = "old",
+                    readPersisted = { key ->
+                        val idx = readAttempts++
+                        val value = withContext(serialDispatcher) { disk[key] }
+                        if (idx < readGates.size) {
+                            readGates[idx].first.countDown()
+                            readGates[idx].second.await()
+                        }
+                        value
+                    },
+                )
+            }
+
+            // Across all 4 merge reads, edit A -> "fresh_N", evict A with 64 other editors, and drain IO!
+            for (n in 1..4) {
+                assertTrue("Read #$n must enter promptly", readGates[n - 1].first.await(5, TimeUnit.SECONDS))
+                drafts.edit(keyA, "fresh_$n")
+                registry.recordWrite(keyA, drafts.open(keyA), "fresh_$n")
+                for (i in 1..64) {
+                    drafts.open("draft.h.host1.r8_4x_${n}_$i")
+                }
+                withContext(serialDispatcher) { /* drain queued flush & onPersisted retire */ }
+                assertEquals("fresh_$n", disk[keyA])
+                assertNull("onPersisted must have retired fresh_$n", registry.latestKnownDraft(keyA))
+                readGates[n - 1].second.complete(Unit)
+            }
+
+            val result = hydrationDeferred.await()
+            assertEquals(4, readAttempts)
+            assertTrue("Expected Ready with pinned fresh_4, got $result", result is ShareDraftHydrationResult.Ready)
+            val resolvedBase = (result as ShareDraftHydrationResult.Ready).baseDraft
+            assertEquals("fresh_4", resolvedBase)
+            val merged = SystemShareIntentPolicy.mergeSharedTextIntoDraft(resolvedBase, "share")
+            assertEquals("fresh_4\n\nshare", merged)
+            assertEquals("Active merge pin MUST clean up in finally", 0, registry.activeMergePinCountForTest())
+
+            // Sub-case 2: Retry exhaustion WITHOUT pinned authoritative text (e.g. non-text invalidation
+            // via clearPrefix/cancelSend on every retry) -> MUST return StaleConflict and NEVER commit stale!
+            val keyConflict = "draft.h.host1.r8_p1_3.conflict"
+            disk[keyConflict] = "stale_disk"
+            var conflictReads = 0
+            val conflictResult = SystemShareIntentPolicy.resolveHydratedShareDraftResult(
+                draftKey = keyConflict,
+                openCurrentEditor = { mutableStateOf("") },
+                touchRegistry = registry,
+                cachedFallback = "stale_fallback",
+                readPersisted = { key ->
+                    conflictReads++
+                    val v = disk[key]
+                    // Simulate non-text revision bump (clearPrefix) on every retry
+                    registry.clearPrefix("draft.h.host1.r8_p1_3.")
+                    v
+                },
+            )
+            assertEquals(4, conflictReads)
+            assertEquals(
+                "Exhausted retries without authoritative pinned text MUST return StaleConflict (never stale_disk!)",
+                ShareDraftHydrationResult.StaleConflict,
+                conflictResult,
+            )
+            assertEquals(0, registry.activeMergePinCountForTest())
+        } finally {
+            parentJob.cancel()
+            serialDispatcher.close()
+            serialExec.shutdownNow()
+        }
+    }
 }
