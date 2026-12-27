@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -21,10 +22,10 @@ const (
 	piCompactionBudget          = 10 * time.Minute
 	piProbeBudget               = 2 * time.Second
 	piUserStopAbortBudget       = 150 * time.Millisecond
-	piUserStopTotalBudget       = 425 * time.Millisecond
+	piUserStopTotalBudget       = 445 * time.Millisecond
 	piAbortProbeBudget          = 500 * time.Millisecond
 	piAbortExitWait             = 50 * time.Millisecond
-	piAbortTermWait             = 50 * time.Millisecond
+	piAbortTermWait             = 25 * time.Millisecond
 	piAbortGroupGrace           = 25 * time.Millisecond
 	piAbortGroupConfirmWait     = 100 * time.Millisecond
 	piAbortPipeDrain            = 50 * time.Millisecond
@@ -38,8 +39,9 @@ const (
 )
 
 var (
-	piAbortBudget   = 2 * time.Second
-	piAbortKillWait = 200 * time.Millisecond
+	piAbortBudget            = 2 * time.Second
+	piPlainCancelAbortBudget = piUserStopAbortBudget
+	piAbortKillWait          = 245 * time.Millisecond
 	// piAbortSignal replaces process.Signal inside urgent abort teardown in tests.
 	piAbortSignal atomic.Pointer[func(*exec.Cmd, syscall.Signal) error]
 	// piCancelledCtx is a pre-cancelled context used to bound first-call urgent
@@ -74,21 +76,112 @@ func (t *piTurn) isSettledCleanly() bool {
 	return t.settledClosed && !t.settleAborted && !t.aborted && t.failure == ""
 }
 
+// piCancelTracker captures the first observation of ctx cancellation once
+// (even while the turn goroutine is blocked in an RPC) and derives one
+// immutable teardown deadline from that timestamp.
+type piCancelTracker struct {
+	ctx context.Context
+
+	mu         sync.Mutex
+	observedAt time.Time
+	deadlineAt time.Time
+	stopWatch  func() bool
+}
+
+func newPiCancelTracker(ctx context.Context) *piCancelTracker {
+	tracker := &piCancelTracker{ctx: ctx}
+	if ctx == nil {
+		return tracker
+	}
+	if ctx.Err() != nil {
+		tracker.record(time.Now())
+		return tracker
+	}
+	tracker.stopWatch = context.AfterFunc(ctx, func() {
+		tracker.record(time.Now())
+	})
+	if ctx.Err() != nil {
+		tracker.record(time.Now())
+	}
+	return tracker
+}
+
+func (c *piCancelTracker) record(at time.Time) (time.Time, time.Time) {
+	if c == nil {
+		return time.Time{}, time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.observedAt.IsZero() {
+		c.observedAt = at
+		c.deadlineAt = piCancelDeadlineFrom(at)
+	}
+	return c.observedAt, c.deadlineAt
+}
+
+func (c *piCancelTracker) snapshot() (observedAt, deadlineAt time.Time) {
+	if c == nil {
+		return time.Time{}, time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.observedAt.IsZero() && c.ctx != nil && c.ctx.Err() != nil {
+		now := time.Now()
+		c.observedAt = now
+		c.deadlineAt = piCancelDeadlineFrom(now)
+	}
+	return c.observedAt, c.deadlineAt
+}
+
+func (c *piCancelTracker) deadline() time.Time {
+	_, deadlineAt := c.snapshot()
+	return deadlineAt
+}
+
+func (c *piCancelTracker) stop() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	stopWatch := c.stopWatch
+	c.stopWatch = nil
+	c.mu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
+}
+
+func piIsUserStop(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), ErrUserStop)
+}
+
+func piAbortStepDeadline(observedAt, cancelDeadline time.Time, isUserStop bool) time.Time {
+	stepCap := piUserStopAbortBudget
+	if !isUserStop && piPlainCancelAbortBudget > 0 {
+		stepCap = piPlainCancelAbortBudget
+	}
+	stepBudget := min(piAbortBudget, stepCap)
+	stepDeadline := observedAt.Add(stepBudget)
+	if (isUserStop || piPlainCancelAbortBudget <= piUserStopAbortBudget) &&
+		!cancelDeadline.IsZero() && stepDeadline.After(cancelDeadline) {
+		stepDeadline = cancelDeadline
+	}
+	return stepDeadline
+}
+
 // drive runs the startup exchange, waits for the turn to settle (and runs any
 // stop-hook continuation on the same bound Pi process), then parks the process
 // or stops it, and delivers the single Outcome.
 func (t *piTurn) drive(prompt string) {
 	began := time.Now()
+	tracker := newPiCancelTracker(t.runCtx)
+	defer tracker.stop()
 	status, failure, startupFailureCode := statusCompleted, "", ""
 	settled := false
-	var cancelObserved time.Time
 	if err := t.startup(prompt); err != nil {
 		status, failure = statusFailed, err.Error()
 		if errors.Is(err, ErrPiModelAuthenticationRequired) {
 			startupFailureCode = "authentication_required"
-		}
-		if t.runCtx.Err() != nil {
-			cancelObserved = time.Now()
 		}
 	} else {
 		stopHookActive := false
@@ -106,7 +199,6 @@ func (t *piTurn) drive(prompt string) {
 				default:
 				}
 			case <-t.runCtx.Done():
-				cancelObserved = time.Now()
 			}
 			if !settled {
 				break
@@ -207,9 +299,6 @@ func (t *piTurn) drive(prompt string) {
 			}
 		}
 	}
-	if cancelObserved.IsZero() && t.runCtx.Err() != nil {
-		cancelObserved = time.Now()
-	}
 	t.mu.Lock()
 	t.stopping = true
 	streamFailure, aborted := t.failure, t.aborted
@@ -227,14 +316,10 @@ func (t *piTurn) drive(prompt string) {
 		}
 	}
 	t.recordTurnLink(true)
-	if status == statusCompleted && settled && t.park(began, status, failure) {
+	if status == statusCompleted && settled && t.parkWithTracker(began, status, failure, tracker) {
 		return
 	}
-	var cancelDeadline time.Time
-	if !cancelObserved.IsZero() {
-		cancelDeadline = piCancelDeadlineFrom(cancelObserved)
-	}
-	t.finishWithCancelDeadline(began, status, failure, startupFailureCode, interrupted, cancelDeadline)
+	t.finishWithCancelTracker(began, status, failure, startupFailureCode, interrupted, tracker)
 }
 
 // startup checks the session identity of a fresh process, then submits the
@@ -399,10 +484,10 @@ func piInterruption(ctx context.Context) (string, string) {
 // park keeps a cleanly settled process for the next turn on its session.
 // The Outcome then goes out while Pi still runs, with neither exit flag.
 func (t *piTurn) park(began time.Time, status, failure string) bool {
-	return t.parkWithDeadline(began, status, failure, time.Time{})
+	return t.parkWithTracker(began, status, failure, nil)
 }
 
-func (t *piTurn) parkWithDeadline(began time.Time, status, failure string, cancelDeadline time.Time) bool {
+func (t *piTurn) parkWithTracker(began time.Time, status, failure string, tracker *piCancelTracker) bool {
 	p := t.proc
 	t.mu.Lock()
 	cancelled := status == piStatusCancelled
@@ -422,16 +507,22 @@ func (t *piTurn) parkWithDeadline(began time.Time, status, failure string, cance
 	if cancelled && probeBudget > piAbortProbeBudget {
 		probeBudget = piAbortProbeBudget
 	}
-	if cancelled && !cancelDeadline.IsZero() {
-		remaining := time.Until(cancelDeadline)
-		if remaining <= 0 {
-			return false
-		}
-		if probeBudget > remaining {
-			probeBudget = remaining
+	if cancelled {
+		if cancelDeadline := tracker.deadline(); !cancelDeadline.IsZero() {
+			remaining := time.Until(cancelDeadline)
+			if remaining <= 0 {
+				return false
+			}
+			if probeBudget > remaining {
+				probeBudget = remaining
+			}
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(context.Background(), probeBudget)
+	baseCtx := context.Background()
+	if !cancelled && t.runCtx != nil {
+		baseCtx = t.runCtx
+	}
+	probeCtx, cancel := context.WithTimeout(baseCtx, probeBudget)
 	err := p.probeIdle(probeCtx)
 	cancel()
 	if err != nil {
@@ -451,6 +542,7 @@ func (t *piTurn) parkWithDeadline(began time.Time, status, failure string, cance
 	if !piResidents.park(p, t.fence, false, t.logger, t.readiness) {
 		return false
 	}
+	tracker.stop()
 	t.timing("pi.turn.parked")
 	t.deliver(outcome)
 	return true
@@ -459,47 +551,47 @@ func (t *piTurn) parkWithDeadline(began time.Time, status, failure string, cance
 // finish retires the process unless a user stop settled safely in place.
 // An unconfirmed exit blocks spawning a second writer for the session.
 func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode string, interrupted bool) {
-	t.finishWithCancelDeadline(began, status, failure, startupFailureCode, interrupted, time.Time{})
+	tracker := newPiCancelTracker(t.runCtx)
+	defer tracker.stop()
+	t.finishWithCancelTracker(began, status, failure, startupFailureCode, interrupted, tracker)
 }
 
-func (t *piTurn) finishWithCancelDeadline(began time.Time, status, failure, startupFailureCode string, interrupted bool, cancelDeadline time.Time) {
+func (t *piTurn) finishWithCancelTracker(began time.Time, status, failure, startupFailureCode string, interrupted bool, tracker *piCancelTracker) {
 	p := t.proc
-	if cancelDeadline.IsZero() && t.runCtx.Err() != nil {
-		cancelDeadline = piCancelDeadlineFrom(time.Now())
+	if tracker == nil {
+		tracker = newPiCancelTracker(t.runCtx)
+		defer tracker.stop()
 	}
-	isUserStop := errors.Is(context.Cause(t.runCtx), ErrUserStop)
 	// Skip abortQueue when startup failed with a pre-prompt rejection so we do
 	// not synthesize an abort turn on an idle process.
-	var abortAccepted bool
-	var abortElapsed time.Duration
+	var (
+		abortAccepted      bool
+		extensionGraceUsed bool
+	)
 	if status != statusCompleted && startupFailureCode == "" {
-		abortBegan := time.Now()
 		var cleared bool
-		abortAccepted, cleared = t.abortQueue(cancelDeadline)
-		abortElapsed = time.Since(abortBegan)
-		isUserStop = errors.Is(context.Cause(t.runCtx), ErrUserStop)
-		if status == piStatusCancelled && isUserStop &&
-			abortAccepted && cleared && t.parkWithDeadline(began, status, failure, cancelDeadline) {
+		abortAccepted, cleared, extensionGraceUsed = t.abortQueue(tracker)
+		if status == piStatusCancelled && piIsUserStop(t.runCtx) &&
+			abortAccepted && cleared && t.parkWithTracker(began, status, failure, tracker) {
 			return
 		}
 	}
-	if cancelDeadline.IsZero() && t.runCtx.Err() != nil {
-		cancelDeadline = piCancelDeadlineFrom(time.Now())
-		isUserStop = errors.Is(context.Cause(t.runCtx), ErrUserStop)
-	}
-	teardownDeadline := cancelDeadline
-	if !isUserStop && !teardownDeadline.IsZero() &&
-		(abortElapsed > piUserStopAbortBudget || time.Until(teardownDeadline) < piAbortExitWait+piAbortTermWait) {
-		// Non-user-stop cancellations (for example slow extension settle grace)
-		// may legitimately spend piAbortBudget/piExitWait inside abortQueue;
-		// keep a full bounded teardown window so clean stdin-EOF exits confirm.
-		teardownDeadline = piCancelDeadlineFrom(time.Now())
-	}
+	isUserStop := piIsUserStop(t.runCtx)
+	teardownDeadline := tracker.deadline()
+	ctxCancelled := !teardownDeadline.IsZero()
 	// Closing stdin during stop can make Pi exit cleanly without emitting agent_settled.
 	endedBeforeStop := piDone(p.closed) || piDone(p.exited)
+	if (extensionGraceUsed || (endedBeforeStop && piPlainCancelAbortBudget > piUserStopAbortBudget)) &&
+		!isUserStop && ctxCancelled && time.Until(teardownDeadline) < piAbortKillWait {
+		// A non-user-stop abort that explicitly waited past the abort step budget
+		// for a slow extension settle hook (or observed a child exit during
+		// clear_queue under a widened plain-cancel budget) needs a bounded
+		// exit-confirmation window so a clean exit can still confirm.
+		teardownDeadline = piCancelDeadlineFrom(time.Now())
+	}
 	settledCleanly := t.isSettledCleanly()
 	var confirmed bool
-	if (interrupted || t.runCtx.Err() != nil) && !settledCleanly {
+	if (interrupted || ctxCancelled) && !settledCleanly {
 		confirmed = p.stopAfterAbortWithDeadline(teardownDeadline, t.isSettledCleanly)
 	} else {
 		if !teardownDeadline.IsZero() {
@@ -554,6 +646,7 @@ func (t *piTurn) finishWithCancelDeadline(began time.Time, status, failure, star
 	} else {
 		piResidents.hold(p)
 	}
+	tracker.stop()
 	t.timing("pi.cleanup_completed", "code", status)
 	t.deliver(outcome)
 }
@@ -597,26 +690,82 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 }
 
 // abortQueue clears queued steering before aborting and reports whether Pi
-// accepted the abort while the turn was pending and whether the queue was empty.
-func (t *piTurn) abortQueue(cancelDeadline time.Time) (accepted, empty bool) {
-	isUserStop := errors.Is(context.Cause(t.runCtx), ErrUserStop)
-	abortBudget := piAbortBudget
-	if isUserStop && abortBudget > piUserStopAbortBudget {
-		abortBudget = piUserStopAbortBudget
-	}
+// accepted the abort while the turn was pending, whether the queue was empty,
+// and whether a non-user-stop abort entered delayed extension settle grace.
+func (t *piTurn) abortQueue(tracker *piCancelTracker) (accepted, empty, extensionGraceUsed bool) {
+	observedAt, cancelDeadline := tracker.snapshot()
 	now := time.Now()
-	if isUserStop && !cancelDeadline.IsZero() && !now.Before(cancelDeadline) {
-		return false, false
+	isUserStop := piIsUserStop(t.runCtx)
+	var budgetDeadline time.Time
+	if !cancelDeadline.IsZero() {
+		if (isUserStop || piPlainCancelAbortBudget <= piUserStopAbortBudget) && !now.Before(cancelDeadline) {
+			return false, false, false
+		}
+		budgetDeadline = piAbortStepDeadline(observedAt, cancelDeadline, isUserStop)
+		if !now.Before(budgetDeadline) {
+			return false, false, false
+		}
+	} else {
+		budgetDeadline = now.Add(piAbortBudget)
 	}
-	deadline := now.Add(abortBudget)
-	if isUserStop && !cancelDeadline.IsZero() && deadline.After(cancelDeadline) {
-		deadline = cancelDeadline
-	}
-	budget, endBudget := context.WithDeadline(context.Background(), deadline)
+	budget, endBudget := context.WithDeadline(context.Background(), budgetDeadline)
 	defer endBudget()
+
+	var (
+		tightenMu        sync.Mutex
+		tightenClosed    bool
+		tightenTimer     *time.Timer
+		rpcCancelFn      context.CancelFunc
+		rpcDeadlineTimer *time.Timer
+		stopCancelWatch  func() bool
+	)
+	capActiveRPCLocked := func(obs, dl time.Time) {
+		if tightenClosed {
+			return
+		}
+		userStop := piIsUserStop(t.runCtx)
+		stepCap := piAbortStepDeadline(obs, dl, userStop)
+		if stepCap.Before(budgetDeadline) && tightenTimer == nil {
+			if rem := time.Until(stepCap); rem <= 0 {
+				endBudget()
+			} else {
+				tightenTimer = time.AfterFunc(rem, endBudget)
+			}
+		}
+		if rpcCancelFn != nil && rpcDeadlineTimer == nil && userStop {
+			if rem := time.Until(dl); rem <= 0 {
+				rpcCancelFn()
+			} else {
+				rpcDeadlineTimer = time.AfterFunc(rem, rpcCancelFn)
+			}
+		}
+	}
+	if cancelDeadline.IsZero() && t.runCtx != nil {
+		stopCancelWatch = context.AfterFunc(t.runCtx, func() {
+			obs, dl := tracker.record(time.Now())
+			tightenMu.Lock()
+			capActiveRPCLocked(obs, dl)
+			tightenMu.Unlock()
+		})
+	}
+	defer func() {
+		if stopCancelWatch != nil {
+			stopCancelWatch()
+		}
+		tightenMu.Lock()
+		tightenClosed = true
+		if tightenTimer != nil {
+			tightenTimer.Stop()
+		}
+		if rpcDeadlineTimer != nil {
+			rpcDeadlineTimer.Stop()
+		}
+		tightenMu.Unlock()
+	}()
+
 	reply, clearErr := t.proc.call(budget, "clear_queue", nil, nil)
 	if budget.Err() != nil {
-		return false, false
+		return false, false, false
 	}
 	var queue struct {
 		Steering []string `json:"steering"`
@@ -624,20 +773,57 @@ func (t *piTurn) abortQueue(cancelDeadline time.Time) (accepted, empty bool) {
 	}
 	empty = clearErr == nil && json.Unmarshal(reply.Data, &queue) == nil &&
 		queue.Steering != nil && queue.FollowUp != nil && len(queue.Steering)+len(queue.FollowUp) == 0
+
+	observedAt, cancelDeadline = tracker.snapshot()
+	now = time.Now()
+	isUserStop = piIsUserStop(t.runCtx)
+	effectiveBudgetDeadline := budgetDeadline
+	abortStepBudget := budget
+	if !cancelDeadline.IsZero() {
+		if (isUserStop || piPlainCancelAbortBudget <= piUserStopAbortBudget) && !now.Before(cancelDeadline) {
+			return false, empty, false
+		}
+		stepCap := piAbortStepDeadline(observedAt, cancelDeadline, isUserStop)
+		if stepCap.Before(effectiveBudgetDeadline) {
+			effectiveBudgetDeadline = stepCap
+		}
+		if !now.Before(effectiveBudgetDeadline) {
+			return false, empty, false
+		}
+		var endAbortStep context.CancelFunc
+		abortStepBudget, endAbortStep = context.WithDeadline(budget, effectiveBudgetDeadline)
+		defer endAbortStep()
+	}
+
 	// An aborted assistant message may precede a slow extension's settle hook.
 	// Keep the RPC open for a bounded grace period to receive Pi's actual verdict.
-	rpcDeadline := deadline.Add(piExitWait)
+	rpcDeadline := effectiveBudgetDeadline.Add(piExitWait)
 	if isUserStop && !cancelDeadline.IsZero() && rpcDeadline.After(cancelDeadline) {
 		rpcDeadline = cancelDeadline
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), rpcDeadline)
 	defer cancel()
-	stopTimer := context.AfterFunc(budget, func() {
+
+	if cancelDeadline.IsZero() && t.runCtx != nil {
+		tightenMu.Lock()
+		rpcCancelFn = cancel
+		if obs, dl := tracker.snapshot(); !dl.IsZero() {
+			capActiveRPCLocked(obs, dl)
+		}
+		tightenMu.Unlock()
+	}
+
+	var graceUsed atomic.Bool
+	stopTimer := context.AfterFunc(abortStepBudget, func() {
 		t.mu.Lock()
 		aborted := t.aborted
 		t.mu.Unlock()
 		if !aborted {
 			cancel()
+			return
+		}
+		if !piIsUserStop(t.runCtx) {
+			graceUsed.Store(true)
 		}
 	})
 	defer stopTimer()
@@ -647,7 +833,7 @@ func (t *piTurn) abortQueue(cancelDeadline time.Time) (accepted, empty bool) {
 		// Pi can report its own interruption while clear_queue is in flight.
 		return !t.aborted && !t.settledClosed
 	})
-	return err == nil, empty
+	return err == nil, empty, graceUsed.Load()
 }
 
 // stopAfterAbort retires a process after an explicit cancellation or timeout
