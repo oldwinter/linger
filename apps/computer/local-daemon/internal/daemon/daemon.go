@@ -409,7 +409,8 @@ type Daemon struct {
 	prestartRuntimeStages   atomic.Bool
 	activityProgress        atomic.Bool
 	modelResponseTelemetry  atomic.Bool
-	modelResponseTruncation atomic.Bool
+	modelResponseTruncation  atomic.Bool
+	modelResponsePromptCache atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool

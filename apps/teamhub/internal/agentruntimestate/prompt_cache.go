@@ -1,0 +1,147 @@
+package agentruntimestate
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+const (
+	// anthropicMinPromptCacheTTLSeconds is Anthropic's documented default
+	// ephemeral prompt cache minimum retention window (5 minutes).
+	anthropicMinPromptCacheTTLSeconds = 300
+	// openaiMinPromptCacheTTLSeconds is OpenAI's documented standard prompt
+	// cache minimum retention window (5 minutes).
+	openaiMinPromptCacheTTLSeconds = 300
+	// maxPromptCacheTTLSeconds caps accepted wire TTL values to 24 hours.
+	maxPromptCacheTTLSeconds = 86400
+)
+
+// PromptCacheTelemetryInput carries session and turn metadata used to derive
+// honest prompt cache expiry telemetry for one Room Agent.
+type PromptCacheTelemetryInput struct {
+	IsLocal               bool
+	Availability          httpapi.RoomContextTelemetryAvailability
+	Provider              string
+	RuntimeType           string
+	Model                 string
+	CacheReadTokens       int64
+	CacheWriteTokens      int64
+	LastTurnAt            time.Time
+	HasLastTurnTime       bool
+	PersistedUsageUpdated []byte
+}
+
+// PromptCacheTelemetry holds the resolved prompt cache expiry countdown state.
+type PromptCacheTelemetry struct {
+	ExpiresAt  time.Time
+	Estimated  bool
+	Tokens     int64
+	TTLSeconds int32
+}
+
+type persistedPromptCachePayload struct {
+	PromptCacheExpiresAt  *string `json:"prompt_cache_expires_at"`
+	PromptCacheEstimated  *bool   `json:"prompt_cache_estimated"`
+	PromptCacheTokens     *int64  `json:"prompt_cache_tokens"`
+	PromptCacheTTLSeconds *int32  `json:"prompt_cache_ttl_seconds"`
+}
+
+// isLocalOrUnknownPromptCacheTarget returns true for local inference engines
+// (Ollama, LM Studio, MLX, llama.cpp, oMLX, Pi local) whose prompt/KV cache
+// retention is managed in host memory with no cloud TTL clock.
+func isLocalOrUnknownPromptCacheTarget(isLocal bool, provider, runtimeType, model string) bool {
+	if isLocal || IsLocalPiModel(model) {
+		return true
+	}
+	lowerModel := strings.ToLower(strings.TrimSpace(model))
+	lowerProvider := strings.ToLower(strings.TrimSpace(provider))
+	for _, marker := range []string{"ollama", "lmstudio", "lm-studio", "llama.cpp", "llamacpp", "local-llama", "omlx", "o-mlx", "mlx"} {
+		if strings.Contains(lowerProvider, marker) || strings.Contains(lowerModel, marker) {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(runtimeType), "pi") && lowerProvider == "pi" {
+		return true
+	}
+	return false
+}
+
+// conservativeCloudPromptCacheTTLSeconds returns the documented minimum prompt
+// cache retention window for known short-TTL cloud caching providers, or 0 for
+// unknown/unsupported providers so countdowns are never fabricated.
+func conservativeCloudPromptCacheTTLSeconds(provider, runtimeType, model string) int32 {
+	lowerProvider := strings.ToLower(strings.TrimSpace(provider))
+	lowerRuntime := strings.ToLower(strings.TrimSpace(runtimeType))
+	normalizedModel := NormalizePricingModelID(model)
+
+	if lowerProvider == "anthropic" || lowerRuntime == "claude" || strings.HasPrefix(normalizedModel, "claude-") {
+		return anthropicMinPromptCacheTTLSeconds
+	}
+	if lowerProvider == "openai" || lowerRuntime == "codex" ||
+		strings.HasPrefix(normalizedModel, "gpt-") ||
+		strings.HasPrefix(normalizedModel, "codex-") ||
+		strings.HasPrefix(normalizedModel, "o1") ||
+		strings.HasPrefix(normalizedModel, "o3") ||
+		strings.HasPrefix(normalizedModel, "o4") {
+		return openaiMinPromptCacheTTLSeconds
+	}
+	return 0
+}
+
+// ResolvePromptCacheTelemetry computes honest prompt cache expiry metadata.
+// Returns nil for local models, unknown providers, unavailable context, or
+// turns with zero cached prompt tokens.
+func ResolvePromptCacheTelemetry(input PromptCacheTelemetryInput) *PromptCacheTelemetry {
+	if input.Availability != httpapi.RoomContextTelemetryAvailabilityExact {
+		return nil
+	}
+	if isLocalOrUnknownPromptCacheTarget(input.IsLocal, input.Provider, input.RuntimeType, input.Model) {
+		return nil
+	}
+	cachedTokens := max(input.CacheReadTokens, 0) + max(input.CacheWriteTokens, 0)
+	if cachedTokens <= 0 {
+		return nil
+	}
+
+	if len(input.PersistedUsageUpdated) > 0 {
+		var wire persistedPromptCachePayload
+		if json.Unmarshal(input.PersistedUsageUpdated, &wire) == nil {
+			if wire.PromptCacheExpiresAt != nil && strings.TrimSpace(*wire.PromptCacheExpiresAt) != "" &&
+				wire.PromptCacheTTLSeconds != nil && *wire.PromptCacheTTLSeconds > 0 && *wire.PromptCacheTTLSeconds <= maxPromptCacheTTLSeconds {
+				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*wire.PromptCacheExpiresAt)); err == nil {
+					tokens := cachedTokens
+					if wire.PromptCacheTokens != nil && *wire.PromptCacheTokens > 0 {
+						tokens = *wire.PromptCacheTokens
+					}
+					estimated := false
+					if wire.PromptCacheEstimated != nil {
+						estimated = *wire.PromptCacheEstimated
+					}
+					return &PromptCacheTelemetry{
+						ExpiresAt:  parsed.UTC(),
+						Estimated:  estimated,
+						Tokens:     tokens,
+						TTLSeconds: *wire.PromptCacheTTLSeconds,
+					}
+				}
+			}
+		}
+	}
+
+	if !input.HasLastTurnTime || input.LastTurnAt.IsZero() {
+		return nil
+	}
+	ttl := conservativeCloudPromptCacheTTLSeconds(input.Provider, input.RuntimeType, input.Model)
+	if ttl <= 0 {
+		return nil
+	}
+	return &PromptCacheTelemetry{
+		ExpiresAt:  input.LastTurnAt.UTC().Add(time.Duration(ttl) * time.Second),
+		Estimated:  true,
+		Tokens:     cachedTokens,
+		TTLSeconds: ttl,
+	}
+}

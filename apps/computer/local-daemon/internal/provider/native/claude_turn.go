@@ -94,12 +94,13 @@ func claudeNewTurn(callerCtx, runCtx context.Context, proc *claudeProcess, runCa
 // claudePendingResponse is a model message streamed one frame per content
 // block, each frame repeating the message's usage so far.
 type claudePendingResponse struct {
-	id, model  string
-	stopReason string
-	hasText    bool
-	hasToolUse bool
-	usage      *TokenCount
-	observed   time.Time
+	id, model             string
+	stopReason            string
+	hasText               bool
+	hasToolUse            bool
+	usage                 *TokenCount
+	promptCacheTTLSeconds int
+	observed              time.Time
 }
 
 // claudeSyntheticModel names assistant messages the CLI writes itself, such
@@ -143,6 +144,9 @@ func (t *claudeTurn) noteMessage(agent string, message claudeMessage, observed t
 	if message.Usage != nil {
 		count := message.Usage.count()
 		pending.usage = &count
+		if ttl := message.Usage.promptCacheTTLSeconds(); ttl > 0 {
+			pending.promptCacheTTLSeconds = ttl
+		}
 	}
 }
 
@@ -154,7 +158,12 @@ func (t *claudeTurn) flushResponse(agent string) {
 		return
 	}
 	delete(t.pending, agent)
-	response := ModelResponse{Model: pending.model, MessageID: pending.id, Engine: "claude"}
+	response := ModelResponse{
+		Model:                 pending.model,
+		MessageID:             pending.id,
+		Engine:                "claude",
+		PromptCacheTTLSeconds: pending.promptCacheTTLSeconds,
+	}
 	if agent == "" && pending.stopReason == "max_tokens" && !pending.hasToolUse && pending.hasText {
 		response.TruncatedReason = TruncatedReasonMaxTokens
 	}
@@ -255,13 +264,32 @@ func normalizeClaudeTokenCount(input, output, cacheRead, cacheWrite int64, reaso
 	return count, hasReasoning
 }
 
+type claudeCacheCreationTally struct {
+	Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+}
+
 type claudeTokenTally struct {
-	InputTokens              int64  `json:"input_tokens"`
-	OutputTokens             int64  `json:"output_tokens"`
-	CacheReadInputTokens     int64  `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64  `json:"cache_creation_input_tokens"`
-	ReasoningTokens          *int64 `json:"reasoning_tokens"`
-	ThinkingTokens           *int64 `json:"thinking_tokens"`
+	InputTokens              int64                     `json:"input_tokens"`
+	OutputTokens             int64                     `json:"output_tokens"`
+	CacheReadInputTokens     int64                     `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64                     `json:"cache_creation_input_tokens"`
+	CacheCreation            *claudeCacheCreationTally `json:"cache_creation"`
+	ReasoningTokens          *int64                    `json:"reasoning_tokens"`
+	ThinkingTokens           *int64                    `json:"thinking_tokens"`
+}
+
+func (u claudeTokenTally) promptCacheTTLSeconds() int {
+	if u.CacheCreation == nil {
+		return 0
+	}
+	if u.CacheCreation.Ephemeral1hInputTokens > 0 {
+		return 3600
+	}
+	if u.CacheCreation.Ephemeral5mInputTokens > 0 {
+		return 300
+	}
+	return 0
 }
 
 func (u claudeTokenTally) count() TokenCount {

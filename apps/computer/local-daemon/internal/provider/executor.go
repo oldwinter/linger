@@ -64,6 +64,9 @@ type OperationSpec struct {
 	// SupportsModelResponseTruncation enables optional truncated_reason on
 	// model.responded wire events when negotiated via service_features.
 	SupportsModelResponseTruncation bool
+	// SupportsModelResponsePromptCache enables optional prompt_cache_ttl_seconds
+	// and prompt_cache_expires_at on model.responded wire events when negotiated.
+	SupportsModelResponsePromptCache bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -1532,7 +1535,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
 			supportsActivityProgress:        spec.SupportsActivityProgress,
 			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
-			supportsModelResponseTruncation: spec.SupportsModelResponseTruncation,
+			supportsModelResponseTruncation:  spec.SupportsModelResponseTruncation,
+			supportsModelResponsePromptCache: spec.SupportsModelResponsePromptCache,
 			requireRunStarted:               nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)

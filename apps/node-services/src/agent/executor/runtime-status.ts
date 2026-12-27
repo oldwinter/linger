@@ -75,6 +75,10 @@ export interface RuntimeUsageUpdatedEvent {
   readonly tokensPerSecond?: number;
   readonly truncatedReason?: RuntimeTruncatedReason;
   readonly truncatedMessageId?: string;
+  readonly promptCacheExpiresAt?: string;
+  readonly promptCacheEstimated?: boolean;
+  readonly promptCacheTokens?: number;
+  readonly promptCacheTtlSeconds?: number;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -290,6 +294,14 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
       );
+      const hasPromptCacheFields = events.some(
+        ({ event }) =>
+          event.type === "usage.updated" &&
+          ("prompt_cache_expires_at" in event ||
+            "prompt_cache_estimated" in event ||
+            "prompt_cache_tokens" in event ||
+            "prompt_cache_ttl_seconds" in event),
+      );
       const hasTruncationReasonFields = events.some(
         ({ event }) =>
           event.type === "usage.updated" &&
@@ -332,6 +344,19 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         if (hasYieldedStage) {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
+            return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
+        if (hasPromptCacheFields) {
+          if (event.type === "usage.updated") {
+            const {
+              prompt_cache_expires_at: _cacheExpires,
+              prompt_cache_estimated: _cacheEstimated,
+              prompt_cache_tokens: _cacheTokens,
+              prompt_cache_ttl_seconds: _cacheTtl,
+              ...rest
+            } = event;
             return [{ ...offered, event: rest }];
           }
           return [offered];
@@ -971,6 +996,28 @@ const toContractUsageUpdatedEvent = (
         ...(update.truncatedMessageId === undefined
           ? {}
           : { truncated_message_id: update.truncatedMessageId.trim() }),
+        ...(update.promptCacheExpiresAt === undefined
+          ? {}
+          : { prompt_cache_expires_at: update.promptCacheExpiresAt.trim() }),
+        ...(update.promptCacheEstimated === undefined
+          ? {}
+          : { prompt_cache_estimated: update.promptCacheEstimated }),
+        ...(update.promptCacheTokens === undefined
+          ? {}
+          : {
+              prompt_cache_tokens: assertNonNegativeInt(
+                update.promptCacheTokens,
+                "prompt_cache_tokens",
+              ),
+            }),
+        ...(update.promptCacheTtlSeconds === undefined
+          ? {}
+          : {
+              prompt_cache_ttl_seconds: assertNonNegativeInt(
+                update.promptCacheTtlSeconds,
+                "prompt_cache_ttl_seconds",
+              ),
+            }),
       };
     })(),
     ...(update.final === undefined ? {} : { final: update.final }),

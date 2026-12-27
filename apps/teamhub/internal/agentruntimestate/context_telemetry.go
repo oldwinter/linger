@@ -510,6 +510,7 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		latestUsageRaw     []byte
 		latestUsage        *RunTokenCounts
 		latestUsageModel   string
+		latestUsageProv    string
 		latestUsageRunTime time.Time
 		hasLatestUsageTime bool
 		hasAnyUsageRun     bool
@@ -539,6 +540,9 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 				}
 				if entry.CompactionCount != nil && *entry.CompactionCount > 0 {
 					compactionTotal += *entry.CompactionCount
+				}
+				if prov := strings.TrimSpace(entry.Provider); prov != "" {
+					latestUsageProv = prov
 				}
 			}
 		}
@@ -709,6 +713,28 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		}
 		applyPersistedUsageUpdatedKV(last, selectedUsageUpdatedPayload, runtimeType, kvExpectedModel)
 		entry.LastUsage = last
+
+		if cacheTelemetry := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			IsLocal:               isLocal,
+			Availability:          availability,
+			Provider:              latestUsageProv,
+			RuntimeType:           runtimeType,
+			Model:                 displayModel,
+			CacheReadTokens:       cacheRead,
+			CacheWriteTokens:      cacheWrite,
+			LastTurnAt:            latestUsageRunTime,
+			HasLastTurnTime:       hasLatestUsageTime,
+			PersistedUsageUpdated: selectedUsageUpdatedPayload,
+		}); cacheTelemetry != nil {
+			expiresAt := cacheTelemetry.ExpiresAt
+			estimated := cacheTelemetry.Estimated
+			tokens := cacheTelemetry.Tokens
+			ttlSeconds := cacheTelemetry.TTLSeconds
+			entry.PromptCacheExpiresAt = &expiresAt
+			entry.PromptCacheEstimated = &estimated
+			entry.PromptCacheTokens = &tokens
+			entry.PromptCacheTtlSeconds = &ttlSeconds
+		}
 	}
 
 	if sessionRunCount > 0 {

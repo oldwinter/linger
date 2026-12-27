@@ -21124,6 +21124,53 @@ export interface components {
       failure_code?: string;
       created_at: components["schemas"]["Timestamp"];
     };
+    TenantUsageHeatmapDay: {
+      /** @description UTC calendar day in YYYY-MM-DD format. */
+      date: string;
+      /** Format: int64 */
+      tokens: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: double */
+      estimated_cost_usd: number;
+      /**
+       * Format: int32
+       * @description Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+       */
+      level: number;
+    };
+    TenantUsageTokenComposition: {
+      /**
+       * Format: int64
+       * @description Uncached prompt input tokens in the selected period.
+       */
+      input_tokens: number;
+      /**
+       * Format: int64
+       * @description Completion output tokens in the selected period.
+       */
+      output_tokens: number;
+      /**
+       * Format: int64
+       * @description Thinking and reasoning tokens in the selected period.
+       */
+      reasoning_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens served from provider or local prefix cache.
+       */
+      cache_read_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens written to create or refresh prompt cache entries.
+       */
+      cache_write_tokens: number;
+      /**
+       * Format: double
+       * @description Estimated USD saved by prompt cache reads versus uncached input pricing for catalog-matched cloud models; null when pricing is unavailable.
+       */
+      cache_savings_usd?: number | null;
+    };
     TenantUsageSummary: {
       tenant_id: components["schemas"]["Id"];
       range: components["schemas"]["TenantUsageSummaryRange"];
@@ -21134,6 +21181,9 @@ export interface components {
       by_model: components["schemas"]["TenantUsageModelBreakdown"][];
       by_failure_code: components["schemas"]["TenantUsageFailureCodeCount"][];
       recent_runs?: components["schemas"]["TenantUsageRecentRun"][];
+      /** @description Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest. */
+      activity_heatmap?: components["schemas"]["TenantUsageHeatmapDay"][];
+      token_composition?: components["schemas"]["TenantUsageTokenComposition"];
       /** @description Version tag of the reference cloud pricing catalog used for cost and savings estimates. */
       pricing_catalog_version?: string;
     };
@@ -21430,6 +21480,23 @@ export interface components {
       instruction_tier: components["schemas"]["RoomContextInstructionTier"];
       is_local: boolean;
       estimated_context_breakdown?: components["schemas"]["RoomContextEstimatedBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire. Omitted for local models, unknown providers, or when cached prompt tokens are zero.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /**
+       * Format: int64
+       * @description Cached prompt token count currently covered by the warm prompt cache.
+       */
+      prompt_cache_tokens?: number;
+      /**
+       * Format: int32
+       * @description Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
+       */
+      prompt_cache_ttl_seconds?: number;
       updated_at?: components["schemas"]["Timestamp"];
     };
     RoomContextTelemetryList: {
@@ -22638,6 +22705,17 @@ export interface components {
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /** Format: int64 */
+      prompt_cache_tokens?: number;
+      /** Format: int32 */
+      prompt_cache_ttl_seconds?: number;
     };
     AgentRuntimePersistedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]

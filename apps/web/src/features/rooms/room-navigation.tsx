@@ -41,11 +41,16 @@ import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
 import { isNavItemDisabledByCoreModules } from "@/features/core-modules/core-modules";
 import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+import { useSidebarQuotaBadgeMode } from "@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-preference";
 import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 
 const LazyAirgapCapsule = lazy(async () => ({
   default: (await import("@/features/airgap/airgap-capsule")).AirgapCapsule,
 }));
+const LazySidebarQuotaRailEntry = lazy(
+  () =>
+    import("@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-rail-entry"),
+);
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -243,6 +248,7 @@ export function RoomNavigation({
     resetPreferences: resetNavPreferences,
     updatePreferences: updateNavPreferences,
   } = usePrimaryNavPreferences(accountId);
+  const sidebarQuotaBadgeMode = useSidebarQuotaBadgeMode();
 
   const [uncontrolledActionCenter, setUncontrolledActionCenter] = useState<{
     open: boolean;
@@ -1685,6 +1691,19 @@ export function RoomNavigation({
             </Suspense>
           ) : null}
           <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
+            {sidebarQuotaBadgeMode !== "off" ? (
+              <Suspense fallback={null}>
+                <LazySidebarQuotaRailEntry
+                  active={
+                    effectivePathname.includes("/settings/system") &&
+                    location.search.includes("tab=usage")
+                  }
+                  expanded={railExpanded}
+                  onNavigate={onCloseMobile}
+                  tenantId={tenant.id}
+                />
+              </Suspense>
+            ) : null}
             {typeof accountMenu === "function"
               ? accountMenu({ expanded: railExpanded })
               : accountMenu}

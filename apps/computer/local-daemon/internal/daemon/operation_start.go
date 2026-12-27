@@ -261,6 +261,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	spec.SupportsActivityProgress = d.activityProgress.Load()
 	spec.SupportsModelResponseTelemetry = d.modelResponseTelemetry.Load()
 	spec.SupportsModelResponseTruncation = d.modelResponseTruncation.Load()
+	spec.SupportsModelResponsePromptCache = d.modelResponsePromptCache.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
 	localModelLoadingStatus := d.localModelLoadingStatus.Load()
 	localModelUnavailable := d.localModelUnavailable.Load()

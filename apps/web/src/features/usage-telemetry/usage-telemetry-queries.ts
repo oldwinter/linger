@@ -9,7 +9,9 @@ import type {
 
 import {
   isPlainRecord,
+  normalizeActivityHeatmap,
   normalizeRecentRuns,
+  normalizeTokenComposition,
   normalizeUsageKpi,
 } from "./usage-telemetry-normalize";
 
@@ -71,6 +73,10 @@ export function tenantUsageSummaryQueryOptions(
         typeof raw.pricing_catalog_version === "string"
           ? raw.pricing_catalog_version
           : undefined;
+      const activityHeatmap = Array.isArray(raw.activity_heatmap)
+        ? normalizeActivityHeatmap(raw.activity_heatmap)
+        : undefined;
+      const tokenComposition = normalizeTokenComposition(raw.token_composition);
       return {
         tenant_id: typeof raw.tenant_id === "string" ? raw.tenant_id : "",
         range: resolvedRange,
@@ -90,6 +96,12 @@ export function tenantUsageSummaryQueryOptions(
           ? (raw.by_model as TeamHubTenantUsageSummary["by_model"])
           : [],
         recent_runs: normalizeRecentRuns(raw.recent_runs),
+        ...(activityHeatmap !== undefined
+          ? { activity_heatmap: activityHeatmap }
+          : {}),
+        ...(tokenComposition !== null
+          ? { token_composition: tokenComposition }
+          : {}),
         ...(pricingCatalogVersion !== undefined
           ? { pricing_catalog_version: pricingCatalogVersion }
           : {}),

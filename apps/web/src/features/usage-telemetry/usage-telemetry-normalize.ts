@@ -2,9 +2,11 @@ import type {
   TeamHubTenantUsageAgentBreakdown,
   TeamHubTenantUsageDailyBucket,
   TeamHubTenantUsageFailureCodeCount,
+  TeamHubTenantUsageHeatmapDay,
   TeamHubTenantUsageKpiSummary,
   TeamHubTenantUsageModelBreakdown,
   TeamHubTenantUsageRecentRun,
+  TeamHubTenantUsageTokenComposition,
 } from "@/features/teamhub/teamhub-types";
 
 const RECENT_RUN_STATUSES: ReadonlySet<TeamHubTenantUsageRecentRun["status"]> =
@@ -229,4 +231,49 @@ export function normalizeRecentRuns(
     });
   }
   return runs;
+}
+
+export function normalizeActivityHeatmap(
+  raw: unknown,
+): TeamHubTenantUsageHeatmapDay[] {
+  if (!Array.isArray(raw)) return [];
+  const days: TeamHubTenantUsageHeatmapDay[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const date = nonEmptyString(item.date);
+    if (!date) continue;
+    const rawLevel =
+      typeof item.level === "number" && Number.isFinite(item.level)
+        ? Math.min(4, Math.max(0, Math.round(item.level)))
+        : 0;
+    days.push({
+      date,
+      tokens: nonNegativeFinite(item.tokens),
+      runs: nonNegativeFinite(item.runs),
+      estimated_cost_usd: nonNegativeFinite(item.estimated_cost_usd),
+      level: rawLevel,
+    });
+  }
+  return days;
+}
+
+export function normalizeTokenComposition(
+  raw: unknown,
+): TeamHubTenantUsageTokenComposition | null {
+  if (!isPlainRecord(raw)) return null;
+  const rawSavings = raw.cache_savings_usd;
+  const cacheSavingsUsd =
+    typeof rawSavings === "number" &&
+    Number.isFinite(rawSavings) &&
+    rawSavings >= 0
+      ? rawSavings
+      : null;
+  return {
+    input_tokens: nonNegativeFinite(raw.input_tokens),
+    output_tokens: nonNegativeFinite(raw.output_tokens),
+    reasoning_tokens: nonNegativeFinite(raw.reasoning_tokens),
+    cache_read_tokens: nonNegativeFinite(raw.cache_read_tokens),
+    cache_write_tokens: nonNegativeFinite(raw.cache_write_tokens),
+    cache_savings_usd: cacheSavingsUsd,
+  };
 }

@@ -5207,17 +5207,25 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
 
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
-	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
-	Model             *string                        `json:"model,omitempty"`
-	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
-	RequestCount      int32                          `json:"request_count"`
-	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
-	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
-	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
-	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
-	ToolCount         int32                          `json:"tool_count"`
-	ToolErrorCount    int32                          `json:"tool_error_count"`
-	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	LastUsageSource *AgentRuntimeLastUsageSource `json:"last_usage_source,omitempty"`
+	Model           *string                      `json:"model,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+	PromptCacheExpiresAt  *time.Time                     `json:"prompt_cache_expires_at,omitempty"`
+	PromptCacheTokens     *int64                         `json:"prompt_cache_tokens,omitempty"`
+	PromptCacheTtlSeconds *int32                         `json:"prompt_cache_ttl_seconds,omitempty"`
+	PromptMs              *int64                         `json:"prompt_ms,omitempty"`
+	RequestCount          int32                          `json:"request_count"`
+	RespondedAtUnixMs     *int64                         `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs       *int64                         `json:"started_at_unix_ms,omitempty"`
+	Steps                 *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond       *float64                       `json:"tokens_per_second,omitempty"`
+	ToolCount             int32                          `json:"tool_count"`
+	ToolErrorCount        int32                          `json:"tool_error_count"`
+	ToolTotalMs           int64                          `json:"tool_total_ms"`
 
 	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
 	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`

@@ -296,4 +296,112 @@ func TestBuildTenantUsageSummaryFromBuckets90dAndExpandedPricing(t *testing.T) {
 	}
 }
 
+func TestBuildTenantUsageSummary53WeekHeatmapAndFiveWayComposition(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	day200Ago := time.Date(2026, 6, 9, 0, 0, 0, 0, time.UTC)
+	dayToday := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	summary := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "tenant_hm",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{
+			{
+				// Outside the 7d range, inside the 371d heatmap window.
+				BucketDay:        pgtype.Date{Time: day200Ago, Valid: true},
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				Provider:         "anthropic",
+				Model:            "claude-sonnet-4-5",
+				InputTokens:      50_000,
+				CacheReadTokens:  150_000,
+				CacheWriteTokens: 10_000,
+				OutputTokens:     20_000,
+				ReasoningTokens:  5_000,
+				CloudTokens:      230_000,
+				RunCount:         4,
+				SucceededCount:   4,
+			},
+			{
+				// Inside the 7d range with matched catalog pricing.
+				BucketDay:        pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				Provider:         "anthropic",
+				Model:            "claude-sonnet-4-5",
+				InputTokens:      100_000,
+				CacheReadTokens:  1_000_000,
+				CacheWriteTokens: 50_000,
+				OutputTokens:     40_000,
+				ReasoningTokens:  12_000,
+				CloudTokens:      1_190_000,
+				RunCount:         8,
+				SucceededCount:   8,
+			},
+		},
+	})
+
+	if summary.ActivityHeatmap == nil || len(*summary.ActivityHeatmap) != TenantUsageHeatmapDays {
+		t.Fatalf("len(ActivityHeatmap) = %v, want %d", summary.ActivityHeatmap, TenantUsageHeatmapDays)
+	}
+	// KPI and 5-way composition must reflect ONLY the selected 7d range, not day200Ago.
+	if summary.Kpi.TotalRuns != 8 {
+		t.Fatalf("Kpi.TotalRuns = %d, want 8", summary.Kpi.TotalRuns)
+	}
+	if summary.TokenComposition == nil {
+		t.Fatal("TokenComposition is nil")
+	}
+	comp := *summary.TokenComposition
+	if comp.InputTokens != 100_000 || comp.OutputTokens != 40_000 || comp.ReasoningTokens != 12_000 ||
+		comp.CacheReadTokens != 1_000_000 || comp.CacheWriteTokens != 50_000 {
+		t.Fatalf("unexpected 5-way TokenComposition: %+v", comp)
+	}
+	// Claude Sonnet 4: $3.00/M input - $0.30/M cache read = $2.70 saved per 1M cache read tokens.
+	if comp.CacheSavingsUsd == nil || *comp.CacheSavingsUsd != 2.7 {
+		t.Fatalf("CacheSavingsUsd = %v, want 2.7", comp.CacheSavingsUsd)
+	}
+
+	// Verify day200Ago appears in the 53-week heatmap with positive intensity level.
+	foundOld := false
+	foundToday := false
+	for _, cell := range *summary.ActivityHeatmap {
+		if cell.Date == "2026-06-09" {
+			foundOld = true
+			if cell.Tokens != 230_000 || cell.Runs != 4 || cell.Level < 1 || cell.Level > 4 {
+				t.Fatalf("unexpected historical heatmap cell: %+v", cell)
+			}
+		}
+		if cell.Date == "2026-12-26" {
+			foundToday = true
+			if cell.Tokens != 1_190_000 || cell.Runs != 8 || cell.Level != 4 {
+				t.Fatalf("unexpected today heatmap cell: %+v", cell)
+			}
+		}
+	}
+	if !foundOld || !foundToday {
+		t.Fatalf("expected both historical and today cells in heatmap (old=%v today=%v)", foundOld, foundToday)
+	}
+
+	// Local-only or unmatched models must return CacheSavingsUsd == nil (never fabricate savings).
+	localOnly := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "tenant_local",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{{
+			BucketDay:       pgtype.Date{Time: dayToday, Valid: true},
+			Provider:        "pi",
+			Model:           "localmodels-lib-omlx-qwen/qwen3-32b",
+			InputTokens:     10_000,
+			CacheReadTokens: 80_000,
+			OutputTokens:    5_000,
+			LocalTokens:     95_000,
+			RunCount:        2,
+			SucceededCount:  2,
+		}},
+	})
+	if localOnly.TokenComposition == nil || localOnly.TokenComposition.CacheSavingsUsd != nil {
+		t.Fatalf("expected nil CacheSavingsUsd for local-only models, got %+v", localOnly.TokenComposition)
+	}
+}
+
 func int64Ptr(v int64) *int64 { return &v }

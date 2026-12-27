@@ -121,6 +121,7 @@ export type ServiceFeature =
   | "cli_tools"
   | "dsh_extensions"
   | "model_response_truncation"
+  | "model_response_prompt_cache"
   | "system_telemetry_pinned_source";
 export type JsonValue =
   | null
@@ -2183,6 +2184,8 @@ export type RunEvent =
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
       truncated_reason?: "max_tokens";
+      prompt_cache_ttl_seconds?: number;
+      prompt_cache_expires_at?: Timestamp;
     }
   | {
       type: "file.created" | "file.updated" | "file.deleted";

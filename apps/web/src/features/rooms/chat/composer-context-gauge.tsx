@@ -26,6 +26,19 @@ import {
 } from "../room-queries";
 import { usePiThreshold } from "./context-compaction-lingerx/use-pi-threshold";
 import { ContextCompactionFooter } from "./context-compaction-lingerx/context-compaction-footer";
+import {
+  PromptCacheDetailCard,
+  PromptCacheExpiryPill,
+} from "./prompt-cache-lingerx/prompt-cache-countdown";
+import {
+  resolveLivePromptCacheFields,
+  resolvePromptCacheStateFromEntry,
+  type ResolvedPromptCacheState,
+} from "./prompt-cache-lingerx/prompt-cache-model";
+import {
+  usePromptCacheCountdown,
+  type PromptCacheCountdownSnapshot,
+} from "./prompt-cache-lingerx/use-prompt-cache-countdown";
 import { composerMessages as m } from "./composer.messages";
 import { interfaceLayoutMessages as lm } from "../interface-mode/interface-layout.messages";
 import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
@@ -190,14 +203,21 @@ export function ComposerContextGauge({
     selectAgentTelemetry(query.data?.items ?? [], agentActorId),
     enabled && open && !agentWorking,
   );
-  if (!enabled || !baseEntry) return null;
+  const resolved =
+    enabled && baseEntry
+      ? applyLiveUsageToEntry(
+          sanitizeEntryOccupancy(baseEntry),
+          liveUsage,
+          agentWorking,
+        )
+      : null;
+  const promptCache = resolved
+    ? resolvePromptCacheStateFromEntry(resolved.entry)
+    : null;
+  const cacheCountdown = usePromptCacheCountdown(promptCache, open);
+  if (!resolved) return null;
 
-  const safeBaseEntry = sanitizeEntryOccupancy(baseEntry);
-  const { entry, liveOverlayApplied } = applyLiveUsageToEntry(
-    safeBaseEntry,
-    liveUsage,
-    agentWorking,
-  );
+  const { entry, liveOverlayApplied } = resolved;
   const isLiveMidTurn = Boolean(agentWorking && liveOverlayApplied);
   const lastUsage = entry.last_usage;
   const contextWindow = entry.context_window;
@@ -231,7 +251,15 @@ export function ComposerContextGauge({
         : undefined
     : undefined;
 
-  if (simple && !showPercentAtGlance && !hasKvWarning && !open) return null;
+  if (
+    simple &&
+    !showPercentAtGlance &&
+    !hasKvWarning &&
+    !cacheCountdown.inWarningWindow &&
+    !open
+  ) {
+    return null;
+  }
   const triggerAriaLabel =
     entry.availability === "exact" &&
     lastUsage &&
@@ -332,10 +360,17 @@ export function ComposerContextGauge({
             {roundedPct}%
           </span>
         ) : null}
+        {promptCache ? (
+          <PromptCacheExpiryPill
+            cache={promptCache}
+            snapshot={cacheCountdown}
+          />
+        ) : null}
       </button>
 
       {open ? (
         <ComposerContextPopover
+          cacheCountdown={cacheCountdown}
           footer={
             <ContextCompactionFooter
               key={JSON.stringify([
@@ -364,6 +399,7 @@ export function ComposerContextGauge({
             setPinnedOpen(false);
             setHoverOpen(false);
           }}
+          promptCache={promptCache}
           tenantId={tenantId}
         />
       ) : null}
@@ -615,6 +651,11 @@ function applyLiveUsageToEntry(
     liveUsage.kv_degraded_reason ??
     sanitizedEntry.last_usage?.kv_degraded_reason;
 
+  const promptCacheFields = resolveLivePromptCacheFields(
+    sanitizedEntry,
+    liveUsage,
+  );
+
   // Overlay live tokens when actively running or when persisted telemetry has
   // no usage yet; otherwise still propagate Pi KV diagnostics cleanly.
   if (
@@ -622,17 +663,23 @@ function applyLiveUsageToEntry(
     sanitizedEntry.availability === "exact" &&
     sanitizedEntry.last_usage
   ) {
+    const hasPromptCacheUpdate =
+      promptCacheFields.prompt_cache_expires_at !== undefined &&
+      promptCacheFields.prompt_cache_expires_at !==
+        sanitizedEntry.prompt_cache_expires_at;
     if (
       kvHitRatio === sanitizedEntry.last_usage.kv_hit_ratio &&
       cumulativeKvHitRatio ===
         sanitizedEntry.last_usage.cumulative_kv_hit_ratio &&
-      kvDegradedReason === sanitizedEntry.last_usage.kv_degraded_reason
+      kvDegradedReason === sanitizedEntry.last_usage.kv_degraded_reason &&
+      !hasPromptCacheUpdate
     ) {
       return { entry: sanitizedEntry, liveOverlayApplied: false };
     }
     return {
       entry: {
         ...sanitizedEntry,
+        ...(hasPromptCacheUpdate ? promptCacheFields : {}),
         last_usage: {
           ...sanitizedEntry.last_usage,
           ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
@@ -683,6 +730,7 @@ function applyLiveUsageToEntry(
   return {
     entry: {
       ...sanitizedEntry,
+      ...promptCacheFields,
       availability: "exact",
       last_usage: {
         input,
@@ -716,6 +764,7 @@ function selectAgentTelemetry(
 }
 
 function ComposerContextPopover({
+  cacheCountdown,
   footer,
   warning,
   computerId,
@@ -723,8 +772,10 @@ function ComposerContextPopover({
   id,
   isLiveMidTurn = false,
   onClose,
+  promptCache,
   tenantId,
 }: {
+  readonly cacheCountdown: PromptCacheCountdownSnapshot;
   readonly computerId?: string;
   readonly footer: React.ReactNode;
   readonly warning?: string;
@@ -732,6 +783,7 @@ function ComposerContextPopover({
   readonly id: string;
   readonly isLiveMidTurn?: boolean;
   readonly onClose: () => void;
+  readonly promptCache: ResolvedPromptCacheState | null;
   readonly tenantId: string;
 }) {
   const t = useT();
@@ -959,6 +1011,15 @@ function ComposerContextPopover({
                 : t(m.contextKvWarningDegraded)}
           </span>
         </div>
+      ) : null}
+
+      {promptCache ? (
+        <PromptCacheDetailCard
+          cache={promptCache}
+          isLocal={entry.is_local}
+          model={entry.model}
+          snapshot={cacheCountdown}
+        />
       ) : null}
 
       {entry.estimated_context_breakdown ? (

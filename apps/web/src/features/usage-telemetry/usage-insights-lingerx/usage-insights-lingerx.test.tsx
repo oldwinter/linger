@@ -1,0 +1,606 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ComposerContextGauge } from "@/features/rooms/chat/composer-context-gauge";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubRoomContextTelemetryList,
+  TeamHubTenantUsageSummary,
+} from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import usageInsightsZhCN from "@/i18n/locales/lingerx/usage-insights.zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import {
+  normalizeActivityHeatmap,
+  normalizeTokenComposition,
+} from "../usage-telemetry-normalize";
+import { UsageTelemetryView } from "../usage-telemetry-view";
+import {
+  clearSidebarQuotaBadgePreference,
+  readSidebarQuotaBadgeMode,
+  writeSidebarQuotaBadgeMode,
+} from "./sidebar-quota-preference";
+import { SidebarQuotaTail } from "./sidebar-quota-tail";
+import { SidebarQuotaTailSetting } from "./sidebar-quota-tail-setting";
+import { usageInsightsMessages } from "./usage-insights.messages";
+
+function makeHeatmapDays(count: number, endDateIso = "2026-12-26") {
+  const end = new Date(`${endDateIso}T00:00:00Z`);
+  return Array.from({ length: count }, (_, idx) => {
+    const d = new Date(end.getTime() - (count - 1 - idx) * 86_400_000);
+    const date = d.toISOString().slice(0, 10);
+    const active = idx % 5 === 0 || idx === count - 1;
+    return {
+      date,
+      tokens: idx === count - 1 ? 42_800 : active ? 18_500 : 0,
+      runs: idx === count - 1 ? 6 : active ? 2 : 0,
+      estimated_cost_usd: idx === count - 1 ? 1.42 : active ? 0.35 : 0,
+      level: idx === count - 1 ? 4 : active ? 2 : 0,
+    };
+  });
+}
+
+function makeRichSummary(
+  overrides: Partial<TeamHubTenantUsageSummary> = {},
+): TeamHubTenantUsageSummary {
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  return {
+    tenant_id: "tenant-1",
+    range: "7d",
+    generated_at: new Date().toISOString(),
+    kpi: {
+      total_tokens: 310_000,
+      local_tokens: 60_000,
+      cloud_tokens: 250_000,
+      cache_read_tokens: 180_000,
+      cache_hit_pct: 72.0,
+      compaction_count: 1,
+      total_runs: 14,
+      succeeded_runs: 13,
+      failed_runs: 1,
+      canceled_runs: 0,
+      estimated_cloud_cost_usd: 1.42,
+      local_savings_usd: 0.45,
+    },
+    daily: [
+      {
+        date: todayUtc,
+        local_tokens: 10_000,
+        cloud_cached_tokens: 22_000,
+        cloud_uncached_tokens: 6_800,
+        output_tokens: 4_000,
+        runs: 6,
+        compactions: 0,
+        failures: 0,
+      },
+    ],
+    by_agent: [],
+    by_model: [],
+    by_failure_code: [],
+    activity_heatmap: makeHeatmapDays(371, todayUtc),
+    token_composition: {
+      input_tokens: 45_000,
+      output_tokens: 35_000,
+      reasoning_tokens: 12_000,
+      cache_read_tokens: 210_000,
+      cache_write_tokens: 20_000,
+      cache_savings_usd: 0.567,
+    },
+    ...overrides,
+  };
+}
+
+function renderGaugeWithTelemetry(response: TeamHubRoomContextTelemetryList) {
+  const runtime = createTestTeamHubRuntime();
+  runtime.server.on(
+    "GET",
+    "/v0/rooms/{roomId}/context-telemetry",
+    () => response,
+  );
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <ComposerContextGauge
+          agentActorId="actor-agent-1"
+          client={runtime.client}
+          roomId="room-1"
+          tenantId="tenant-1"
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    clearSidebarQuotaBadgePreference();
+    resetLanguageForTest();
+  });
+
+  describe("ComposerContextGauge prompt cache countdown", () => {
+    it("hides warning pill outside final 60s for 5m TTL and shows exact remaining time + re-read cost in popover", async () => {
+      const expiresAt = new Date(Date.now() + 220_000).toISOString();
+      renderGaugeWithTelemetry({
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: false,
+            prompt_cache_tokens: 100_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 5_000,
+              cache_read: 90_000,
+              cache_write: 10_000,
+              output: 2_000,
+              context_used_tokens: 107_000,
+              occupancy_pct: 53.5,
+              cache_hit_pct: 85.7,
+            },
+          },
+        ],
+      });
+
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(trigger);
+      const card = screen.getByTestId("composer-context-prompt-cache-card");
+      expect(card).toHaveAttribute("data-estimated", "false");
+      expect(card).toHaveTextContent(/Cache 3m \d{2}s left/u);
+      expect(card).toHaveTextContent("Exact");
+      // 100k tokens * ($3.00 - $0.30) / 1M = $0.27
+      expect(
+        screen.getByTestId("composer-context-prompt-cache-reread"),
+      ).toHaveTextContent("100K cached tokens (~+$0.27 extra if re-read");
+    });
+
+    it("distinguishes estimated cache window and omits cost for unknown pricing", async () => {
+      const expiresAt = new Date(Date.now() + 180_000).toISOString();
+      renderGaugeWithTelemetry({
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "custom-cloud-preview",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: true,
+            prompt_cache_tokens: 48_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 2_000,
+              cache_read: 48_000,
+              cache_write: 0,
+              output: 1_000,
+              context_used_tokens: 51_000,
+              occupancy_pct: 25.5,
+              cache_hit_pct: 96,
+            },
+          },
+        ],
+      });
+
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      fireEvent.click(trigger);
+      const card = screen.getByTestId("composer-context-prompt-cache-card");
+      expect(card).toHaveAttribute("data-estimated", "true");
+      expect(card).toHaveTextContent(/Cache ~[23]m/u);
+      expect(card).toHaveTextContent("Estimated");
+      const reread = screen.getByTestId("composer-context-prompt-cache-reread");
+      expect(reread).toHaveTextContent("48K cached tokens will re-read");
+      expect(reread.textContent).not.toContain("$");
+      expect(reread.textContent).not.toContain("NaN");
+    });
+
+    it("reveals amber warning pill in final 60s (5m TTL) and collapses automatically upon expiry", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-12-26T12:00:00Z"));
+      const expiresAt = new Date("2026-12-26T12:00:45Z").toISOString();
+
+      renderGaugeWithTelemetry({
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: true,
+            prompt_cache_tokens: 60_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 2_000,
+              cache_read: 60_000,
+              cache_write: 0,
+              output: 1_000,
+              context_used_tokens: 63_000,
+              occupancy_pct: 31.5,
+              cache_hit_pct: 96.8,
+            },
+          },
+        ],
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      const pill = screen.getByTestId("composer-cache-expiry-pill");
+      expect(pill).toHaveTextContent("~45s");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(46_000);
+      });
+
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("uses 5-minute warning window for 1-hour cache TTL", async () => {
+      const expiresAt = new Date(Date.now() + 240_000).toISOString();
+      renderGaugeWithTelemetry({
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: false,
+            prompt_cache_tokens: 80_000,
+            prompt_cache_ttl_seconds: 3600,
+            last_usage: {
+              input: 4_000,
+              cache_read: 80_000,
+              cache_write: 0,
+              output: 1_000,
+              context_used_tokens: 85_000,
+              occupancy_pct: 42.5,
+              cache_hit_pct: 95.2,
+            },
+          },
+        ],
+      });
+
+      const pill = await screen.findByTestId("composer-cache-expiry-pill");
+      expect(pill).toHaveAttribute("data-estimated", "false");
+      expect(pill).toHaveTextContent(/[34]m/u);
+    });
+
+    it("omits prompt cache countdown completely for local models", async () => {
+      const expiresAt = new Date(Date.now() + 45_000).toISOString();
+      renderGaugeWithTelemetry({
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "pi",
+            model: "localmodels-lib-omlx-qwen/qwen3-32b",
+            availability: "exact",
+            context_window: 32_768,
+            compaction_count: 0,
+            instruction_tier: "minimal",
+            is_local: true,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: true,
+            prompt_cache_tokens: 12_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 2_000,
+              cache_read: 12_000,
+              cache_write: 0,
+              output: 1_000,
+              context_used_tokens: 15_000,
+              occupancy_pct: 45.8,
+              cache_hit_pct: 85.7,
+            },
+          },
+        ],
+      });
+
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      fireEvent.click(trigger);
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  describe("UsageTelemetryView 53-week heatmap, 5-way composition & null guards", () => {
+    it("renders 371-day heatmap with interactive tooltip, 5-way composition, and honest savings", async () => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+        makeRichSummary(),
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <UsageTelemetryView tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const heatmap = await screen.findByTestId("usage-activity-heatmap");
+      const cells = screen.getAllByTestId("usage-heatmap-cell");
+      expect(cells).toHaveLength(371);
+
+      const lastCell = cells[cells.length - 1]!;
+      fireEvent.mouseEnter(lastCell);
+      expect(screen.getByTestId("usage-heatmap-tooltip")).toHaveTextContent(
+        /6 runs · 42\.8K tokens · \$1\.42/u,
+      );
+      expect(heatmap).toBeInTheDocument();
+
+      expect(screen.getByTestId("usage-composition-input")).toHaveTextContent(
+        "45K",
+      );
+      expect(screen.getByTestId("usage-composition-output")).toHaveTextContent(
+        "35K",
+      );
+      expect(
+        screen.getByTestId("usage-composition-reasoning"),
+      ).toHaveTextContent("12K");
+      expect(
+        screen.getByTestId("usage-composition-cache_read"),
+      ).toHaveTextContent("210K");
+      expect(
+        screen.getByTestId("usage-composition-cache_write"),
+      ).toHaveTextContent("20K");
+      expect(
+        screen.getByTestId("usage-cache-savings-amount"),
+      ).toHaveTextContent("$0.57");
+    });
+
+    it("renders honest unavailable savings when cache_savings_usd is null and guards malformed payloads", async () => {
+      expect(
+        normalizeActivityHeatmap([
+          null,
+          42,
+          { date: "" },
+          { date: "2026-12-26", tokens: -5, level: 99 },
+        ]),
+      ).toEqual([
+        {
+          date: "2026-12-26",
+          tokens: 0,
+          runs: 0,
+          estimated_cost_usd: 0,
+          level: 4,
+        },
+      ]);
+      expect(normalizeTokenComposition(null)).toBeNull();
+
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+        makeRichSummary({
+          activity_heatmap:
+            null as unknown as TeamHubTenantUsageSummary["activity_heatmap"],
+          token_composition: {
+            input_tokens: 10_000,
+            output_tokens: 5_000,
+            reasoning_tokens: 0,
+            cache_read_tokens: 40_000,
+            cache_write_tokens: 0,
+            cache_savings_usd: null,
+          },
+        }),
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <UsageTelemetryView tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByTestId("usage-cache-savings-unavailable"),
+      ).toHaveTextContent("Pricing unavailable for active models");
+      expect(
+        screen.queryByTestId("usage-activity-heatmap"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  describe("Opt-in 4-mode sidebar quota tail", () => {
+    it("defaults to off with zero rendered DOM and updates cleanly across all 4 modes", async () => {
+      expect(readSidebarQuotaBadgeMode()).toBe("off");
+
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+        makeRichSummary(),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              computer_id: "comp-1",
+              display_name: "Studio Mac",
+              status: "online",
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts",
+        () => ({
+          computer_id: "comp-1",
+          viewer_is_owner: true,
+          source: "orca",
+          orca_installed: true,
+          storage_mode: "orca",
+          current_account: { present: true, storage_mode: "orca" },
+          accounts: [
+            {
+              id: "acct-1",
+              display_name: "Primary",
+              is_active: true,
+              quota_buckets: [
+                { id: "b1", bucket: "gemini", window: "5h", used_percent: 34 },
+                { id: "b2", bucket: "3p", window: "weekly", used_percent: 82 },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <SidebarQuotaTailSetting />
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      // Default OFF renders zero badge DOM.
+      expect(screen.getByTestId("sidebar-quota-option-off")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      expect(
+        screen.queryByTestId("sidebar-quota-tail"),
+      ).not.toBeInTheDocument();
+
+      // Switch to today_tokens.
+      fireEvent.click(screen.getByTestId("sidebar-quota-option-today_tokens"));
+      expect(readSidebarQuotaBadgeMode()).toBe("today_tokens");
+      await waitFor(() => {
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "42.8K",
+        );
+      });
+
+      // Switch to today_cost.
+      fireEvent.click(screen.getByTestId("sidebar-quota-option-today_cost"));
+      expect(readSidebarQuotaBadgeMode()).toBe("today_cost");
+      await waitFor(() => {
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "$1.42",
+        );
+      });
+
+      // Switch to tightest_plan_limit.
+      fireEvent.click(
+        screen.getByTestId("sidebar-quota-option-tightest_plan_limit"),
+      );
+      expect(readSidebarQuotaBadgeMode()).toBe("tightest_plan_limit");
+      await waitFor(() => {
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "82%",
+        );
+      });
+
+      // Switch back to off -> disappears cleanly.
+      writeSidebarQuotaBadgeMode("off");
+      await waitFor(() => {
+        expect(
+          screen.queryByTestId("sidebar-quota-tail"),
+        ).not.toBeInTheDocument();
+      });
+    });
+  });
+
+  describe("zh-CN i18n parity", () => {
+    it("translates every usageInsights key in zh-CN with matching placeholders", async () => {
+      const zhBundle = usageInsightsZhCN.usageInsights as Record<
+        string,
+        string
+      >;
+      const messageKeys = Object.keys(usageInsightsMessages);
+      expect(Object.keys(zhBundle).sort()).toEqual(messageKeys.sort());
+
+      const placeholderRe = /\{[a-zA-Z0-9_]+\}/gu;
+      for (const key of messageKeys) {
+        const source = (
+          usageInsightsMessages as Record<string, { readonly source: string }>
+        )[key]!.source;
+        const translated = zhBundle[key];
+        expect(translated, `missing zh-CN for ${key}`).toBeTruthy();
+        const sourceVars = [...source.matchAll(placeholderRe)]
+          .map((m) => m[0])
+          .sort();
+        const zhVars = [...(translated ?? "").matchAll(placeholderRe)]
+          .map((m) => m[0])
+          .sort();
+        expect(zhVars, `placeholder mismatch on ${key}`).toEqual(sourceVars);
+      }
+
+      await setLanguage("zh-CN");
+      render(<SidebarQuotaTailSetting />);
+      expect(screen.getByTestId("sidebar-quota-option-off")).toHaveTextContent(
+        "\u4e0d\u663e\u793a",
+      );
+      expect(
+        screen.getByTestId("sidebar-quota-option-today_tokens"),
+      ).toHaveTextContent("\u4eca\u65e5 Token");
+    });
+  });
+});

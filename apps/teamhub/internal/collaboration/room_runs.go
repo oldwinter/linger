@@ -375,13 +375,14 @@ func (s *Service) TenantUsageSummary(
 	days := agentruntimestate.TenantUsageRangeDays(normalizedRange)
 	todayStart := agentruntimestate.StartOfUTCDay(now)
 	since := todayStart.AddDate(0, 0, -(days - 1))
+	sinceHeatmap := todayStart.AddDate(0, 0, -(agentruntimestate.TenantUsageHeatmapDays - 1))
 	trimmedAgent := strings.TrimSpace(agentActorID)
 	trimmedRoom := strings.TrimSpace(roomID)
 
 	bucketRows, err := s.queries.ListTenantUsageBucketsForAccount(ctx, store.ListTenantUsageBucketsForAccountParams{
 		AccountID:    accountID,
 		TenantID:     tenantID,
-		SinceDay:     pgtype.Date{Time: since, Valid: true},
+		SinceDay:     pgtype.Date{Time: sinceHeatmap, Valid: true},
 		AgentActorID: trimmedAgent,
 		RoomID:       trimmedRoom,
 	})

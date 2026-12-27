@@ -737,6 +737,29 @@ components:
           type: boolean
         estimated_context_breakdown:
           $ref: "#/components/schemas/RoomContextEstimatedBreakdown"
+        prompt_cache_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Optional RFC 3339 UTC timestamp when the provider's prompt cache is
+            expected to expire. Omitted for local models, unknown providers, or
+            when cached prompt tokens are zero.
+        prompt_cache_estimated:
+          type: boolean
+          description: >-
+            True when prompt_cache_expires_at is derived from a documented
+            provider minimum TTL rather than an exact server-reported expiry.
+        prompt_cache_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cached prompt token count currently covered by the warm prompt cache.
+        prompt_cache_ttl_seconds:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
     RoomContextTelemetryList:
@@ -1065,6 +1088,83 @@ components:
           maxLength: 128
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+    TenantUsageHeatmapDay:
+      type: object
+      additionalProperties: false
+      required:
+        - date
+        - tokens
+        - runs
+        - estimated_cost_usd
+        - level
+      properties:
+        date:
+          type: string
+          minLength: 10
+          maxLength: 10
+          description: UTC calendar day in YYYY-MM-DD format.
+        tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        runs:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        level:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 4
+          description: Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+    TenantUsageTokenComposition:
+      type: object
+      additionalProperties: false
+      required:
+        - input_tokens
+        - output_tokens
+        - reasoning_tokens
+        - cache_read_tokens
+        - cache_write_tokens
+      properties:
+        input_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Uncached prompt input tokens in the selected period.
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Completion output tokens in the selected period.
+        reasoning_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Thinking and reasoning tokens in the selected period.
+        cache_read_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Prompt tokens served from provider or local prefix cache.
+        cache_write_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Prompt tokens written to create or refresh prompt cache entries.
+        cache_savings_usd:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+          description: >-
+            Estimated USD saved by prompt cache reads versus uncached input
+            pricing for catalog-matched cloud models; null when pricing is
+            unavailable.
     TenantUsageSummary:
       type: object
       additionalProperties: false
@@ -1107,6 +1207,14 @@ components:
           maxItems: 10
           items:
             $ref: "#/components/schemas/TenantUsageRecentRun"
+        activity_heatmap:
+          type: array
+          maxItems: 371
+          description: Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest.
+          items:
+            $ref: "#/components/schemas/TenantUsageHeatmapDay"
+        token_composition:
+          $ref: "#/components/schemas/TenantUsageTokenComposition"
         pricing_catalog_version:
           type: string
           minLength: 1

@@ -52,6 +52,10 @@ type ModelResponse struct {
 	// TruncatedReasonMaxTokens) when a non-error assistant reply stopped
 	// early at the output token limit while preserving visible text.
 	TruncatedReason string
+	// PromptCacheTTLSeconds carries an explicit provider-reported prompt cache
+	// TTL window in seconds (for example 300 for 5m or 3600 for 1h) when
+	// observed in native response usage metadata.
+	PromptCacheTTLSeconds int
 }
 
 // modelRequestClock derives each agent's request start and first item from
