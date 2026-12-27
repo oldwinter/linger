@@ -9,13 +9,13 @@
 import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  registerActivitySummaryStore,
+  type ActivityGroupSummaryRecord,
+} from "./activity-summary-bridge";
 import type { ActivitySummaryRequestItem } from "./payload-builder";
 
-export interface ActivityGroupSummaryRecord {
-  readonly zh: string;
-  readonly en: string;
-  readonly model?: string;
-}
+export type { ActivityGroupSummaryRecord };
 
 interface BatchResponsePayload {
   readonly summaries?: Readonly<Record<string, ActivityGroupSummaryRecord>>;
@@ -442,6 +442,8 @@ async function postActivityGroupSummaryBatch(
 }
 
 export const activitySummaryStore = new ActivitySummaryStore();
+
+registerActivitySummaryStore(activitySummaryStore);
 
 // The browser API instance survives sign-out and reauthentication.
 registerTeamHubCacheCleaner(() => activitySummaryStore.reset());
