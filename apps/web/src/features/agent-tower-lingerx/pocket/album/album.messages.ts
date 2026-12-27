@@ -119,3 +119,9 @@ export const players = defineMessages("pocketPlayer", {
   note_26: "Rising Melody",
   note_27: "Triplet",
 });
+
+export function family(id: keyof typeof players) {
+  if (id.startsWith("band_")) return m.groupBand;
+  if (id.startsWith("beat_")) return m.groupBeat;
+  return m.groupNote;
+}

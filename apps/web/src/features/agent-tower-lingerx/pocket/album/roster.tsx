@@ -16,15 +16,9 @@ import {
 import { useTranslation } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 import { AlbumButton } from "./album-button";
-import { m, players } from "./album.messages";
+import { family, m, players } from "./album.messages";
 import PocketMini from "./mini";
-import { cast, type Player } from "./seating";
-
-export function family(id: Player) {
-  if (id.startsWith("band_")) return m.groupBand;
-  if (id.startsWith("beat_")) return m.groupBeat;
-  return m.groupNote;
-}
+import { cast } from "./seating";
 
 const entries = cast.map(({ id }, index) => ({
   id,
@@ -34,11 +28,11 @@ const entries = cast.map(({ id }, index) => ({
 }));
 
 export function Roster({
-  index,
+  initialIndex,
   onSelect,
   onKeyDown,
 }: {
-  index: number;
+  initialIndex: number;
   onSelect: (index: number) => void;
   onKeyDown: KeyboardEventHandler;
 }) {
@@ -48,7 +42,8 @@ export function Roster({
   const current = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [query, setQuery] = useState("");
-  const [cursor, setCursor] = useState(index);
+  // Each opening starts at the photo seat. Browsing then belongs to the search field.
+  const [cursor, setCursor] = useState(initialIndex);
   const [aliases, setAliases] = useState<Record<string, string>>({});
   useEffect(() => {
     // Only the roster needs alternate names in an English session.

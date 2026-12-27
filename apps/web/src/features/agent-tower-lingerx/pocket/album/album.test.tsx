@@ -5,7 +5,8 @@ import { AGENT_FIGURE_NAMES } from "@/features/rooms/members/agent-avatar";
 import { figureUrl } from "../figures";
 import PocketAlbum from "./album";
 import { players } from "./album.messages";
-import PocketMini, { tile } from "./mini";
+import PocketMini from "./mini";
+import { tile } from "./mini-atlas";
 import {
   cast,
   fit,
