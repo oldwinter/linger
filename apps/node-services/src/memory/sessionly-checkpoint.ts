@@ -202,8 +202,9 @@ function parseCheckpoint(
       if (
         !isRecord(value.summary) ||
         typeof value.summary.markdown !== "string" ||
+        value.summary.markdown.trim().length === 0 ||
         typeof value.summary.rawSha256 !== "string" ||
-        value.summary.rawSha256.length === 0
+        value.summary.rawSha256.trim().length === 0
       ) {
         return undefined;
       }
