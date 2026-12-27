@@ -794,6 +794,45 @@ func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
 		t.Fatalf("expected Max-Age=3600 to take precedence over past Expires, got %v (now=%v)", maxAgeCookies[0].Expires, nowUnix)
 	}
 
+	// [R4 P2-1] Non-existent calendar dates fail date parsing and import as session cookies (Expires == 0),
+	// matching Desktop TS parseSetCookieDate parity, while real leap days parse accurately.
+	for _, invalidDatePayload := range []string{
+		"Set-Cookie: sid=leapfail; Expires=Sat, 29 Feb 2025 00:00:00 GMT; Path=/",
+		"Set-Cookie: sid=feb31; Expires=Mon, 31 Feb 2031 00:00:00 GMT; Path=/",
+		"Set-Cookie: sid=apr31; Expires=Thu, 31 Apr 2030 00:00:00 GMT; Path=/",
+		"Set-Cookie: sid=badhour; Expires=Wed, 21 Oct 2030 25:00:00 GMT; Path=/",
+	} {
+		invPreview, invCookies, invErr := ParseManualCookiesForDomain("github.com", invalidDatePayload)
+		if invErr != nil || !invPreview.CanImport || len(invCookies) != 1 {
+			t.Fatalf("invalid-date payload %q failed: preview=%+v err=%v", invalidDatePayload, invPreview, invErr)
+		}
+		if invCookies[0].Expires != 0 {
+			t.Fatalf("invalid-date payload %q: expected session cookie Expires=0, got %v", invalidDatePayload, invCookies[0].Expires)
+		}
+	}
+
+	pastLeapPreview, pastLeapCookies, err := ParseManualCookiesForDomain(
+		"github.com",
+		"Set-Cookie: sid=leap2024; Expires=Thu, 29 Feb 2024 00:00:00 GMT; Path=/",
+	)
+	if err != nil || !pastLeapPreview.CanImport || len(pastLeapCookies) != 1 {
+		t.Fatalf("valid past leap day failed: preview=%+v err=%v", pastLeapPreview, err)
+	}
+	if pastLeapCookies[0].Expires != expiredCookieUnixTimestamp {
+		t.Fatalf("expected valid past leap day normalized to %v, got %v", expiredCookieUnixTimestamp, pastLeapCookies[0].Expires)
+	}
+
+	futureLeapPreview, futureLeapCookies, err := ParseManualCookiesForDomain(
+		"github.com",
+		"Set-Cookie: sid=leap2028; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
+	)
+	if err != nil || !futureLeapPreview.CanImport || len(futureLeapCookies) != 1 {
+		t.Fatalf("valid future leap day failed: preview=%+v err=%v", futureLeapPreview, err)
+	}
+	if futureLeapCookies[0].Expires != 1835395200 {
+		t.Fatalf("expected valid future leap day 1835395200 verbatim, got %v", futureLeapCookies[0].Expires)
+	}
+
 	// Verify CDP wire payload transmits expires: 1 for historical past Expires and omits expires for session cookies.
 	var wireMu sync.Mutex
 	var wireBatch []map[string]any

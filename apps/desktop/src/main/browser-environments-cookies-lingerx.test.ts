@@ -468,6 +468,45 @@ describe("browser-environments-cookies-lingerx (#2683 hardening)", () => {
       nowSec + 3500,
     );
 
+    // [R4 P2-1] Non-existent calendar dates must NOT silently roll over in JS Date.parse;
+    // they are rejected identically to Go time.Parse and imported as session cookies.
+    for (const invalidDatePayload of [
+      "Set-Cookie: sid=leapfail; Expires=Sat, 29 Feb 2025 00:00:00 GMT; Path=/",
+      "Set-Cookie: sid=feb31; Expires=Mon, 31 Feb 2031 00:00:00 GMT; Path=/",
+      "Set-Cookie: sid=apr31; Expires=Thu, 31 Apr 2030 00:00:00 GMT; Path=/",
+      "Set-Cookie: sid=badhour; Expires=Wed, 21 Oct 2030 25:00:00 GMT; Path=/",
+    ]) {
+      const invalidParsed = parseManualCookiesForDomain(
+        "github.com",
+        invalidDatePayload,
+      );
+      expect(invalidParsed.ok).toBe(true);
+      expect(invalidParsed.cookies[0]?.expirationDate).toBeUndefined();
+
+      const { ses: invSes, setMock: invSetMock } = createStatefulMockSession();
+      await importManualCookiesToSession(
+        invSes,
+        "github.com",
+        invalidDatePayload,
+      );
+      expect(invSetMock.mock.calls[0]?.[0]?.expirationDate).toBeUndefined();
+    }
+
+    // Valid leap-day past -> deletion sentinel 1; valid leap-day future -> exact timestamp.
+    const validPastLeap = parseManualCookiesForDomain(
+      "github.com",
+      "Set-Cookie: sid=leap2024; Expires=Thu, 29 Feb 2024 00:00:00 GMT; Path=/",
+    );
+    expect(validPastLeap.ok).toBe(true);
+    expect(validPastLeap.cookies[0]?.expirationDate).toBe(1);
+
+    const validFutureLeap = parseManualCookiesForDomain(
+      "github.com",
+      "Set-Cookie: sid=leap2028; Expires=Tue, 29 Feb 2028 00:00:00 GMT; Path=/",
+    );
+    expect(validFutureLeap.ok).toBe(true);
+    expect(validFutureLeap.cookies[0]?.expirationDate).toBe(1835395200);
+
     // Omitted Max-Age and Expires remains a session cookie (expirationDate omitted).
     const sessionCookie = parseManualCookiesForDomain(
       "github.com",

@@ -286,12 +286,103 @@ function parseSetCookieBoolAttr(hasEq: boolean, rawVal: string): boolean {
   return true;
 }
 
+const HTTP_MONTH_INDEX = new Map<string, number>([
+  ["jan", 0],
+  ["feb", 1],
+  ["mar", 2],
+  ["apr", 3],
+  ["may", 4],
+  ["jun", 5],
+  ["jul", 6],
+  ["aug", 7],
+  ["sep", 8],
+  ["oct", 9],
+  ["nov", 10],
+  ["dec", 11],
+]);
+
+const HTTP_DATE_RFC_PATTERN =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s*)?(\d{2})([ -])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\2(\d{2}|\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC|[+-]\d{4})$/i;
+
+const HTTP_DATE_ANSIC_PATTERN =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$/i;
+
 function parseSetCookieDate(raw: string, nowUnix: number): number | undefined {
   const val = raw.trim();
   if (!val) return undefined;
-  const ms = Date.parse(val);
-  if (!Number.isFinite(ms)) return undefined;
-  const secs = Math.floor(ms / 1000);
+
+  let day: number;
+  let monthIdx: number | undefined;
+  let year: number;
+  let hour: number;
+  let minute: number;
+  let second: number;
+  let tzOffsetSec = 0;
+
+  const rfcMatch = HTTP_DATE_RFC_PATTERN.exec(val);
+  if (rfcMatch) {
+    day = Number(rfcMatch[1]);
+    monthIdx = HTTP_MONTH_INDEX.get((rfcMatch[3] ?? "").toLowerCase());
+    const rawYear = rfcMatch[4] ?? "";
+    year = Number(rawYear);
+    if (rawYear.length === 2) {
+      year = year >= 69 ? 1900 + year : 2000 + year;
+    }
+    hour = Number(rfcMatch[5]);
+    minute = Number(rfcMatch[6]);
+    second = Number(rfcMatch[7]);
+    const tz = (rfcMatch[8] ?? "").toUpperCase();
+    if (tz !== "GMT" && tz !== "UTC") {
+      const sign = tz.startsWith("-") ? -1 : 1;
+      const tzH = Number(tz.slice(1, 3));
+      const tzM = Number(tz.slice(3, 5));
+      if (tzH > 23 || tzM > 59) return undefined;
+      tzOffsetSec = sign * (tzH * 3600 + tzM * 60);
+    }
+  } else {
+    const ansicMatch = HTTP_DATE_ANSIC_PATTERN.exec(val);
+    if (!ansicMatch) return undefined;
+    monthIdx = HTTP_MONTH_INDEX.get((ansicMatch[1] ?? "").toLowerCase());
+    day = Number(ansicMatch[2]);
+    hour = Number(ansicMatch[3]);
+    minute = Number(ansicMatch[4]);
+    second = Number(ansicMatch[5]);
+    year = Number(ansicMatch[6]);
+  }
+
+  if (
+    monthIdx === undefined ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return undefined;
+  }
+
+  // Strictly validate real calendar dates via UTC round-trip so JS Date
+  // rollover (e.g., 29 Feb 2025 -> 1 Mar 2025, 31 Feb 2031 -> 3 Mar 2031) is
+  // rejected identically to Go time.Parse / RFC 6265 section 5.1.1.
+  const check = new Date(0);
+  check.setUTCFullYear(year, monthIdx, day);
+  check.setUTCHours(hour, minute, second, 0);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== monthIdx ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return undefined;
+  }
+
+  const secs = Math.floor(check.getTime() / 1000) - tzOffsetSec;
+  if (!Number.isFinite(secs)) return undefined;
   return secs > nowUnix ? secs : EXPIRED_COOKIE_UNIX_TIMESTAMP;
 }
 
