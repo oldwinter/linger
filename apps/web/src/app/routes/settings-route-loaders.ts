@@ -67,8 +67,9 @@ export async function loadSettingsRoute(
       };
     case "team-bots":
       return {
-        Component: (await import("@/features/team-bots/team-bots-page"))
-          .TeamBotsSettingsPage,
+        Component: (
+          await import("@/features/settings/models-hub-lingerx/settings-redirects")
+        ).TeamBotsEnterpriseRedirect,
       };
     case "my-rules-review":
       return {
@@ -120,19 +121,21 @@ export async function loadSettingsRoute(
       };
     case "models":
       return {
-        Component: (await import("@/features/local-models/local-models-page"))
-          .ModelsPage,
+        Component: (
+          await import("@/features/settings/models-hub-lingerx/models-hub-page")
+        ).ModelsHubPage,
       };
     case "gateway":
       return {
         Component: (
-          await import("@/features/unified-gateway/unified-gateway-page")
-        ).UnifiedGatewayPage,
+          await import("@/features/settings/models-hub-lingerx/settings-redirects")
+        ).GatewayHubRedirect,
       };
     case "system-models":
       return {
-        Component: (await import("@/features/settings/system-models-page"))
-          .SystemModelsPage,
+        Component: (
+          await import("@/features/settings/models-hub-lingerx/settings-redirects")
+        ).SystemModelsHubRedirect,
       };
     case "phones":
       return {

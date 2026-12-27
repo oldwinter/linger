@@ -23,6 +23,11 @@ import type {
   AgentPackageImportedAgent,
   AgentPackageImportResponse,
 } from "./agent-package-api";
+import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
 import { agentPackageMessages as m } from "./agent-package.messages";
 import {
   PACKAGE_ANOTHER_ME_BADGE_CLASS,
@@ -45,8 +50,9 @@ function checklistActionLink(
     | "models";
 } {
   const base = `/t/${encodeURIComponent(tenantId)}`;
-  const agentRoomId = item.agent_actor_id
-    ? directRoomByActorId.get(item.agent_actor_id)
+  const agentActorId = safeString(item.agent_actor_id);
+  const agentRoomId = agentActorId
+    ? directRoomByActorId.get(agentActorId)
     : undefined;
 
   switch (item.category) {
@@ -104,25 +110,32 @@ export function AgentPackageImportCompleteView({
   const importedItems: AgentPackageImportedAgent[] = [];
   if (Array.isArray(completed.agents) && completed.agents.length > 0) {
     for (const item of completed.agents) {
-      if (item.imported_agent) importedItems.push(item.imported_agent);
+      if (isPlainRecord(item) && isPlainRecord(item.imported_agent)) {
+        importedItems.push(item.imported_agent);
+      }
     }
-  } else if (completed.imported_agent) {
+  } else if (isPlainRecord(completed.imported_agent)) {
     importedItems.push(completed.imported_agent);
   }
 
   const directRoomByActorId = new Map<string, string>();
   for (const imported of importedItems) {
-    if (imported.actor_id && imported.direct_room_id) {
-      directRoomByActorId.set(imported.actor_id, imported.direct_room_id);
+    const actorId = safeString(imported.actor_id);
+    const directRoomId = safeString(imported.direct_room_id);
+    if (actorId && directRoomId) {
+      directRoomByActorId.set(actorId, directRoomId);
     }
   }
 
   const firstStartable = importedItems.find(
-    (item) => item.direct_room_id && item.action !== "skipped",
+    (item) => safeString(item.direct_room_id) && item.action !== "skipped",
   );
+  const firstDirectRoomId = safeString(firstStartable?.direct_room_id);
 
   const checklist = Array.isArray(completed.post_import_checklist)
-    ? completed.post_import_checklist
+    ? completed.post_import_checklist.filter(
+        (item): item is AgentPackageChecklistItem => isPlainRecord(item),
+      )
     : [];
   const groupedChecklist: readonly (readonly [
     AgentPackageChecklistSeverity,
@@ -180,12 +193,12 @@ export function AgentPackageImportCompleteView({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {firstStartable?.direct_room_id ? (
+            {firstDirectRoomId ? (
               <Button
                 data-testid="agent-package-start-chatting-primary"
                 onClick={() =>
                   void navigate(
-                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(firstStartable.direct_room_id!)}/chat`,
+                    `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(firstDirectRoomId)}/chat`,
                   )
                 }
                 size="compact"
@@ -209,7 +222,11 @@ export function AgentPackageImportCompleteView({
 
         {importedItems.length > 0 ? (
           <div className="divide-y divide-border/60 rounded-xl border border-border/70 bg-card">
-            {importedItems.map((agent) => {
+            {importedItems.map((agent, idx) => {
+              const actorId = safeString(agent.actor_id);
+              const agentName = safeString(agent.name);
+              const avatarKey = safeString(agent.avatar_key) || undefined;
+              const directRoomId = safeString(agent.direct_room_id);
               const actionLabel =
                 agent.action === "merged"
                   ? t(m.actionMerged)
@@ -221,22 +238,22 @@ export function AgentPackageImportCompleteView({
               return (
                 <div
                   className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                  data-testid={`imported-agent-row-${agent.actor_id}`}
-                  key={`${agent.actor_id}-${agent.name}`}
+                  data-testid={`imported-agent-row-${actorId}`}
+                  key={`${actorId}-${agentName}-${idx}`}
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-3">
                     <ActorAvatar
-                      actorId={agent.actor_id}
-                      avatarKey={agent.avatar_key}
+                      actorId={actorId}
+                      avatarKey={avatarKey}
                       kind="agent"
-                      name={agent.name}
+                      name={agentName}
                       showTitle={false}
                       size="sm"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">
-                          {agent.name}
+                          {agentName}
                         </span>
                         <span className="rounded-md border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                           {actionLabel}
@@ -249,18 +266,30 @@ export function AgentPackageImportCompleteView({
                       </div>
                       <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
                         {t(m.importedAgentStats, {
-                          skills: agent.skills_imported,
-                          reused: agent.skills_reused ?? 0,
-                          schedules: agent.schedules_imported,
-                          mcps: agent.mcp_servers_imported,
+                          skills:
+                            typeof agent.skills_imported === "number"
+                              ? agent.skills_imported
+                              : 0,
+                          reused:
+                            typeof agent.skills_reused === "number"
+                              ? agent.skills_reused
+                              : 0,
+                          schedules:
+                            typeof agent.schedules_imported === "number"
+                              ? agent.schedules_imported
+                              : 0,
+                          mcps:
+                            typeof agent.mcp_servers_imported === "number"
+                              ? agent.mcp_servers_imported
+                              : 0,
                         })}
                       </p>
                     </div>
                   </div>
-                  {agent.direct_room_id && agent.action !== "skipped" ? (
+                  {directRoomId && agent.action !== "skipped" ? (
                     <Link
                       className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(agent.direct_room_id)}/chat`}
+                      to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(directRoomId)}/chat`}
                     >
                       <Icon icon={BubbleChatIcon} size={13} />
                       <span>{t(m.startChattingAction)}</span>
@@ -322,10 +351,16 @@ export function AgentPackageImportCompleteView({
                               : action.labelKey === "models"
                                 ? t(m.checklistOpenModels)
                                 : t(m.checklistOpenAgent);
+                    const itemCategory = safeString(item.category);
+                    const itemSlug = safeString(item.agent_slug) || "ws";
+                    const itemTargetName = safeString(item.target_name);
+                    const itemTitle = safeString(item.title);
+                    const itemDetail = safeString(item.detail);
+                    const itemAgentName = trimmedString(item.agent_name);
                     return (
                       <div
                         className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                        key={`${item.category}-${item.agent_slug ?? "ws"}-${item.target_name ?? idx}-${idx}`}
+                        key={`${itemCategory}-${itemSlug}-${itemTargetName || idx}-${idx}`}
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -335,17 +370,19 @@ export function AgentPackageImportCompleteView({
                               size={13}
                             />
                             <span className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">
-                              {item.title}
+                              {itemTitle}
                             </span>
-                            {item.agent_name ? (
+                            {itemAgentName ? (
                               <span className={PACKAGE_TAG_PILL_CLASS}>
-                                {item.agent_name}
+                                {itemAgentName}
                               </span>
                             ) : null}
                           </div>
-                          <p className="mt-1 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                            {item.detail}
-                          </p>
+                          {itemDetail ? (
+                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                              {itemDetail}
+                            </p>
+                          ) : null}
                         </div>
                         <Link
                           className="inline-flex h-8 shrink-0 items-center gap-1 self-start rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:self-center"

@@ -486,12 +486,13 @@ func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID str
 
 // IsHandoffPausedByZone reports whether a handoff wire owned by accountID with
 // (source, target) touches any active paused Project Context Zone owned by the
-// same accountID. Empty accountID never matches any zone.
-func (e *projectZoneEngine) IsHandoffPausedByZone(tenantID, accountID string, source, target HandoffEndpoint) (bool, string) {
+// same accountID. Empty accountID never matches any zone. Store or lock errors
+// are returned so callers fail closed instead of bypassing a paused zone.
+func (e *projectZoneEngine) IsHandoffPausedByZone(tenantID, accountID string, source, target HandoffEndpoint) (bool, string, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	accountID = strings.TrimSpace(accountID)
 	if e == nil || e.store == nil || tenantID == "" || accountID == "" {
-		return false, ""
+		return false, "", nil
 	}
 	var (
 		paused bool
@@ -520,8 +521,9 @@ func (e *projectZoneEngine) IsHandoffPausedByZone(tenantID, accountID string, so
 			"check", "handoff",
 			"error", err,
 		)
+		return false, "", fmt.Errorf("%w: verify project zone pause state: %w", ErrUnavailable, err)
 	}
-	return paused, zoneID
+	return paused, zoneID, nil
 }
 
 // IsRoutinePausedByZone reports whether a scheduled or event-driven Room Routine
@@ -564,6 +566,8 @@ func (e *projectZoneEngine) IsRoutinePausedByZone(ctx context.Context, tenantID,
 			"check", "routine",
 			"error", err,
 		)
+		// Fail closed on read/lock errors so routines cannot bypass a paused zone.
+		return true, "paused (project context zone state check failed closed)"
 	}
 	return paused, reason
 }

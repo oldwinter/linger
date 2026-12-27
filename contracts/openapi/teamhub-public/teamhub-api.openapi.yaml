@@ -9483,6 +9483,16 @@ paths:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireApprove'
   /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/reject:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireReject'
+  /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasHandoffWireSendBack'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/export:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowExport'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/validate:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowValidate'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/import:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowImport'
+  /v0/tenants/{tenantId}/ops-canvas/workflow/diff:
+    $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasWorkflowDiff'
   /v0/tenants/{tenantId}/ops-canvas/zones:
     $ref: '../paths/teamhub-public-ops-canvas-lingerx.yaml#/tenantOpsCanvasZones'
   /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}:

@@ -110,6 +110,22 @@ data class DocReaderUiState(
 }
 
 /**
+ * Hoisted per-document reader & editor session preserved across foldable posture / width
+ * re-parenting transitions (P1-7) and wiped cleanly on workspace switch or sign-out.
+ */
+data class DocEditorSessionState(
+    val isEditing: Boolean = false,
+    val editDraft: String = "",
+    val editBaseline: String = "",
+    val editorTab: String = "write",
+    val readerScrollPx: Int = 0,
+    val editorScrollPx: Int = 0,
+    val previewScrollPx: Int = 0,
+) {
+    val isDirty: Boolean get() = isEditing && editDraft != editBaseline
+}
+
+/**
  * Feature controller for Library Docs trees (My Docs, Shared, Room Docs) and
  * Document Reader (Markdown, code, image, HTML, versions/history, comments,
  * rename, delete, upload, and FileProvider export/share).
@@ -132,17 +148,39 @@ class DocsController(
     private val _readerState = MutableStateFlow(DocReaderUiState())
     val readerState: StateFlow<DocReaderUiState> = _readerState.asStateFlow()
 
+    private val _editorSessions = MutableStateFlow<Map<String, DocEditorSessionState>>(emptyMap())
+    val editorSessions: StateFlow<Map<String, DocEditorSessionState>> = _editorSessions.asStateFlow()
+
     private var previewSeq = 100
     private val previewDocContents = mutableMapOf<String, String>()
     private val previewDocVersions = mutableMapOf<String, List<DocVersionDto>>()
 
     private fun gateway(): DocsGateway = gatewayProvider()
 
+    fun updateEditorSession(
+        docId: String,
+        transform: (DocEditorSessionState) -> DocEditorSessionState,
+    ) {
+        val cleanId = docId.trim()
+        if (cleanId.isEmpty()) return
+        _editorSessions.update { map ->
+            val current = map[cleanId] ?: DocEditorSessionState()
+            map + (cleanId to transform(current))
+        }
+    }
+
+    fun clearEditorSession(docId: String) {
+        val cleanId = docId.trim()
+        if (cleanId.isEmpty()) return
+        _editorSessions.update { it - cleanId }
+    }
+
     fun clearCaches() {
         previewDocContents.clear()
         previewDocVersions.clear()
         _treeState.value = DocsTreeUiState()
         _readerState.value = DocReaderUiState()
+        _editorSessions.value = emptyMap()
     }
 
     // --- Tree navigation & loading ---

@@ -50,46 +50,56 @@ func (q *Queries) CreateRoomHistoryShare(ctx context.Context, arg CreateRoomHist
 	return created_at, err
 }
 
-const createRoomHistoryShareAsset = `-- name: CreateRoomHistoryShareAsset :exec
+const createRoomHistoryShareAssets = `-- name: CreateRoomHistoryShareAssets :exec
 INSERT INTO room_history_share_assets(share_id, id, media_type, content)
-VALUES ($1::text, $2::text, $3::text, $4::bytea)
+SELECT $1::text, u.id, u.media_type, u.content
+FROM (
+    SELECT unnest($2::text[]) AS id,
+           unnest($3::text[]) AS media_type,
+           unnest($4::bytea[]) AS content
+) u
 `
 
-type CreateRoomHistoryShareAssetParams struct {
-	ShareID   string `json:"share_id"`
-	ID        string `json:"id"`
-	MediaType string `json:"media_type"`
-	Content   []byte `json:"content"`
+type CreateRoomHistoryShareAssetsParams struct {
+	ShareID    string   `json:"share_id"`
+	Ids        []string `json:"ids"`
+	MediaTypes []string `json:"media_types"`
+	Contents   [][]byte `json:"contents"`
 }
 
-func (q *Queries) CreateRoomHistoryShareAsset(ctx context.Context, arg CreateRoomHistoryShareAssetParams) error {
-	_, err := q.db.Exec(ctx, createRoomHistoryShareAsset,
+func (q *Queries) CreateRoomHistoryShareAssets(ctx context.Context, arg CreateRoomHistoryShareAssetsParams) error {
+	_, err := q.db.Exec(ctx, createRoomHistoryShareAssets,
 		arg.ShareID,
-		arg.ID,
-		arg.MediaType,
-		arg.Content,
+		arg.Ids,
+		arg.MediaTypes,
+		arg.Contents,
 	)
 	return err
 }
 
-const createRoomHistoryShareMessage = `-- name: CreateRoomHistoryShareMessage :exec
+const createRoomHistoryShareMessages = `-- name: CreateRoomHistoryShareMessages :exec
 INSERT INTO room_history_share_messages(share_id, position, message_id, presentation)
-VALUES ($1::text, $2::bigint, $3::text, $4::jsonb)
+SELECT $1::text, u.position, u.message_id, u.presentation::jsonb
+FROM (
+    SELECT unnest($2::bigint[]) AS position,
+           unnest($3::text[]) AS message_id,
+           unnest($4::text[]) AS presentation
+) u
 `
 
-type CreateRoomHistoryShareMessageParams struct {
-	ShareID      string `json:"share_id"`
-	Position     int64  `json:"position"`
-	MessageID    string `json:"message_id"`
-	Presentation []byte `json:"presentation"`
+type CreateRoomHistoryShareMessagesParams struct {
+	ShareID       string   `json:"share_id"`
+	Positions     []int64  `json:"positions"`
+	MessageIds    []string `json:"message_ids"`
+	Presentations []string `json:"presentations"`
 }
 
-func (q *Queries) CreateRoomHistoryShareMessage(ctx context.Context, arg CreateRoomHistoryShareMessageParams) error {
-	_, err := q.db.Exec(ctx, createRoomHistoryShareMessage,
+func (q *Queries) CreateRoomHistoryShareMessages(ctx context.Context, arg CreateRoomHistoryShareMessagesParams) error {
+	_, err := q.db.Exec(ctx, createRoomHistoryShareMessages,
 		arg.ShareID,
-		arg.Position,
-		arg.MessageID,
-		arg.Presentation,
+		arg.Positions,
+		arg.MessageIds,
+		arg.Presentations,
 	)
 	return err
 }
@@ -124,17 +134,6 @@ func (q *Queries) GetAuthorizedRoomHistoryShare(ctx context.Context, tokenHash [
 		&i.SnapshotRoomSeq,
 	)
 	return i, err
-}
-
-const getDocumentVersionContentObjectID = `-- name: GetDocumentVersionContentObjectID :one
-SELECT content_object_id FROM document_versions WHERE id=$1::text
-`
-
-func (q *Queries) GetDocumentVersionContentObjectID(ctx context.Context, id string) (string, error) {
-	row := q.db.QueryRow(ctx, getDocumentVersionContentObjectID, id)
-	var content_object_id string
-	err := row.Scan(&content_object_id)
-	return content_object_id, err
 }
 
 const getHumanActorAvatarImage = `-- name: GetHumanActorAvatarImage :one
@@ -203,6 +202,44 @@ func (q *Queries) GetRoomHistoryShareAsset(ctx context.Context, arg GetRoomHisto
 	var i GetRoomHistoryShareAssetRow
 	err := row.Scan(&i.MediaType, &i.Content)
 	return i, err
+}
+
+const listDocumentVersionContentObjectIDsByTenant = `-- name: ListDocumentVersionContentObjectIDsByTenant :many
+SELECT id, content_object_id
+FROM document_versions
+WHERE tenant_id=$1::text
+  AND id=ANY($2::text[])
+ORDER BY array_position($2::text[], id)
+`
+
+type ListDocumentVersionContentObjectIDsByTenantParams struct {
+	TenantID string   `json:"tenant_id"`
+	Ids      []string `json:"ids"`
+}
+
+type ListDocumentVersionContentObjectIDsByTenantRow struct {
+	ID              string `json:"id"`
+	ContentObjectID string `json:"content_object_id"`
+}
+
+func (q *Queries) ListDocumentVersionContentObjectIDsByTenant(ctx context.Context, arg ListDocumentVersionContentObjectIDsByTenantParams) ([]ListDocumentVersionContentObjectIDsByTenantRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentVersionContentObjectIDsByTenant, arg.TenantID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDocumentVersionContentObjectIDsByTenantRow{}
+	for rows.Next() {
+		var i ListDocumentVersionContentObjectIDsByTenantRow
+		if err := rows.Scan(&i.ID, &i.ContentObjectID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listRoomHistoryShareMessages = `-- name: ListRoomHistoryShareMessages :many

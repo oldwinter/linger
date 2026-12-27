@@ -116,7 +116,7 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := state.NewAppStore(state.Options{ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()), DataDir: t.TempDir()})
-	defer client.Disconnect()
+	defer client.Close()
 	profile, err := client.PairWithURI(ctx, uri, false)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +124,15 @@ func TestCompanionRelayMobileNoiseOverWSS(t *testing.T) {
 	if profile.PushServiceURL != "" {
 		t.Fatal("relay URL was repurposed for push tokens")
 	}
-	waitCondition(t, 5*time.Second, func() bool { s := client.Snapshot(); return s.Phase == state.PhaseConnected && s.RelayEncrypted }, "encrypted phone session")
+	waitCondition(t, 5*time.Second, func() bool {
+		s := client.Snapshot()
+		return s.Phase == state.PhaseConnected &&
+			s.RelayEncrypted &&
+			s.RelayPendingCode == "" &&
+			s.WorkspaceVerified &&
+			client.Client() != nil &&
+			client.Cache() != nil
+	}, "encrypted phone session and workspace hydration")
 	const payload = "synthetic companion payload"
 	var echo struct {
 		Text string `json:"text"`

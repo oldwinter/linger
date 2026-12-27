@@ -14,6 +14,17 @@ export const EXIT_CODE_PENDING_CONFIRMATION = 6 as const;
 
 export const PENDING_CONFIRMATION_STATUS = "pending_confirmation" as const;
 
+/**
+ * Authoritative syntax for confirmation request IDs accepted by
+ * `teamhub wait approval <request-id>` and bridged by MCP `invoke_capability`.
+ */
+export const CONFIRMATION_REQUEST_ID_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
+export function isValidConfirmationRequestId(value: unknown): value is string {
+  return typeof value === "string" && CONFIRMATION_REQUEST_ID_RE.test(value);
+}
+
 /** Legacy pre-Wave-0 confirmation/approval status literals (do not use for new commands). */
 export const LEGACY_CONFIRM_STATUSES = [
   "confirmation_pending",

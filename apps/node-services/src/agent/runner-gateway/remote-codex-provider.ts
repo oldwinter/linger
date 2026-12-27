@@ -794,6 +794,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                           : {}),
                       }
                     : { action: "allow" },
+                  signal ?? this.#closed.signal,
                 ),
               )
               .catch((error: unknown) => {
@@ -814,13 +815,20 @@ export class RemoteRuntimeProvider implements AgentProvider {
       onPermissionReview:
         reviewPermission && executionRunRef
           ? (request) => {
+              if (signal.aborted || run.signal.aborted) {
+                return;
+              }
               const requestId = displayText(request.request_id);
               const approvalToken = humanInteractionApprovalToken(
                 operation.operationId,
                 requestId,
                 "permission_review",
               );
-              run.pauseHumanApproval(approvalToken);
+              if (!run.pauseHumanApproval(approvalToken) || signal.aborted) {
+                run.resumeHumanApproval(approvalToken);
+                return;
+              }
+              const reviewSignal = AbortSignal.any([signal, run.signal]);
               // A failed review answers unavailable: the Daemon then refuses
               // the call instead of waiting out its own deadline.
               void reviewPermission(
@@ -829,7 +837,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                   executionRunRef,
                   operationId: operation.operationId,
                 },
-                signal ?? this.#closed.signal,
+                reviewSignal,
               )
                 .catch(
                   (): OpaqueObject => ({
@@ -838,9 +846,17 @@ export class RemoteRuntimeProvider implements AgentProvider {
                     policy_version: "",
                   }),
                 )
-                .then((result) =>
-                  run.respond(operation.operationId, requestId, result),
-                )
+                .then((result) => {
+                  if (reviewSignal.aborted) {
+                    return;
+                  }
+                  return run.respond(
+                    operation.operationId,
+                    requestId,
+                    result,
+                    reviewSignal,
+                  );
+                })
                 .catch((error: unknown) => {
                   this.#logger?.log(
                     "warn",
@@ -865,13 +881,20 @@ export class RemoteRuntimeProvider implements AgentProvider {
       onHumanInteraction:
         this.#onHumanInteraction && spec.runContext?.executionRunRef
           ? async (request) => {
+              if (signal.aborted || run.signal.aborted) {
+                return;
+              }
               const requestId = displayText(request.request_id);
               const approvalToken = humanInteractionApprovalToken(
                 operation.operationId,
                 requestId,
                 "human_interaction",
               );
-              run.pauseHumanApproval(approvalToken);
+              if (!run.pauseHumanApproval(approvalToken) || signal.aborted) {
+                run.resumeHumanApproval(approvalToken);
+                return;
+              }
+              const interactionSignal = AbortSignal.any([signal, run.signal]);
               try {
                 await this.#onHumanInteraction!(
                   {
@@ -879,10 +902,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
                     executionRunRef: spec.runContext!.executionRunRef,
                     operationId: operation.operationId,
                   },
-                  signal ?? this.#closed.signal,
+                  interactionSignal,
                 );
               } catch (error) {
                 run.resumeHumanApproval(approvalToken);
+                if (run.signal.aborted) {
+                  return;
+                }
                 throw error;
               } finally {
                 // If there is no request_id to correlate a later respond() call,
@@ -1372,6 +1398,7 @@ class RemoteAgentRun implements AgentRun {
         options.onPermissionReview,
         options.onStopHook,
         () => this.releaseAllHumanApprovals(),
+        () => this.#streamAbortController.signal.aborted,
       ),
       this.#streamAbortController,
       this.steerTarget,
@@ -1379,10 +1406,24 @@ class RemoteAgentRun implements AgentRun {
     this.events = this.#stream.events;
   }
 
-  pauseHumanApproval(token: string): void {
-    if (!token || this.#activeHumanApprovalTokens.has(token)) return;
+  get signal(): AbortSignal {
+    return this.#streamAbortController.signal;
+  }
+
+  pauseHumanApproval(token: string): boolean {
+    if (this.#streamAbortController.signal.aborted) {
+      return false;
+    }
+    if (!token || this.#activeHumanApprovalTokens.has(token)) {
+      return !this.#streamAbortController.signal.aborted;
+    }
     this.#activeHumanApprovalTokens.add(token);
     this.#onHumanApprovalWaitChange?.({ token, waiting: true });
+    if (this.#streamAbortController.signal.aborted) {
+      this.resumeHumanApproval(token);
+      return false;
+    }
+    return true;
   }
 
   resumeHumanApproval(token: string): void {
@@ -1405,31 +1446,44 @@ class RemoteAgentRun implements AgentRun {
   }
 
   cancel(reason?: "user_stop" | "waiting_background_timeout"): void {
-    this.releaseAllHumanApprovals();
     this.#streamAbortController.abort(reason ?? "cancelled");
+    this.releaseAllHumanApprovals();
   }
 
   async respond(
     operationId: string,
     requestId: string,
     payload: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (operationId !== this.#operation.operationId) return;
+    const respondSignal = signal
+      ? AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    if (respondSignal.aborted) {
+      return;
+    }
     const approvalToken = humanInteractionApprovalToken(
       operationId,
       requestId,
       "human_interaction",
     );
     try {
-      await this.input({
-        type: "text",
-        text: "",
-        runtime_response: {
-          request_id: requestId,
-          payload: payload as OpaqueObject,
+      await this.input(
+        {
+          type: "text",
+          text: "",
+          runtime_response: {
+            request_id: requestId,
+            payload: payload as OpaqueObject,
+          },
         },
-      });
+        respondSignal,
+      );
     } catch (error) {
+      if (respondSignal.aborted) {
+        return;
+      }
       if (
         error instanceof RunnerOperationInputError &&
         error.effect === "definitely_not_applied" &&
@@ -1446,23 +1500,44 @@ class RemoteAgentRun implements AgentRun {
     input: RunnerOperationInput["input"],
     signal?: AbortSignal,
   ): Promise<ProviderSteerAck> {
-    const deliver = () => this.#input(input, signal);
-    return this.#withContextView
-      ? this.#withContextView(deliver, signal)
-      : deliver();
-  }
-
-  async #input(
-    input: RunnerOperationInput["input"],
-    signal?: AbortSignal,
-  ): Promise<ProviderSteerAck> {
-    signal?.throwIfAborted();
-    const contextViewRef = this.#inputContextViewRef();
-    return this.#operation.input({
-      expectedTurnId: this.steerTarget.turnId,
-      input,
-      contextViewRef,
-    });
+    let dispatched = false;
+    const inputSignal = signal
+      ? signal === this.#streamAbortController.signal
+        ? signal
+        : AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    const deliver = () => {
+      if (this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      signal?.throwIfAborted();
+      const contextViewRef = this.#inputContextViewRef();
+      dispatched = true;
+      return this.#operation.input({
+        expectedTurnId: this.steerTarget.turnId,
+        input,
+        contextViewRef,
+      });
+    };
+    if (!this.#withContextView) {
+      return deliver();
+    }
+    try {
+      return await this.#withContextView(deliver, inputSignal);
+    } catch (error) {
+      if (!dispatched && this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      throw error;
+    }
   }
 
   async #wait(): Promise<RunResult> {
@@ -1507,12 +1582,16 @@ const mapRunEvents = async function* (
   onPermissionReview?: (request: OpaqueObject) => void,
   onStopHook?: (request: OpaqueObject) => void,
   onStreamFinished?: () => void,
+  isAborted?: () => boolean,
 ): AsyncIterable<RunEvent> {
   try {
     yield { type: "run.started" };
     for (;;) {
+      if (isAborted?.()) {
+        return;
+      }
       const next = await iterator.next();
-      if (next.done) {
+      if (next.done || isAborted?.()) {
         return;
       }
       if (
@@ -1533,12 +1612,18 @@ const mapRunEvents = async function* (
           throw new Error("Permission review is unavailable in this Context");
         // The judge takes seconds; later Runtime events keep flowing meanwhile.
         onPermissionReview(next.value.request);
+        if (isAborted?.()) {
+          return;
+        }
         continue;
       }
       if (next.value.type === "human_interaction.requested") {
         if (!onHumanInteraction)
           throw new Error("Runtime interaction is unavailable in this Context");
         await onHumanInteraction(next.value.request);
+        if (isAborted?.()) {
+          return;
+        }
         continue;
       }
       const event = toRunEvent(next.value);

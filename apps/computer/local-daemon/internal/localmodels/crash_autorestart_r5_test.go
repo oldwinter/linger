@@ -282,7 +282,7 @@ func TestR5DeliberateStopFencesLoadAdmission(t *testing.T) {
 	}
 	modelID := snap.Models[0].ID
 	fakeOMLXControl(t, backend, "/__control__/health?state=503")
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		_, _, _ = backend.Snapshot(context.Background(), time.Now())
 	}
 

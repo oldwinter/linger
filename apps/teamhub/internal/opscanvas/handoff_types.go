@@ -38,6 +38,10 @@ const (
 	HandoffRunStatusQueued HandoffRunStatus = "queued"
 	// HandoffRunStatusAwaitingApproval means execution is suspended pending explicit owner approval (Needs You).
 	HandoffRunStatusAwaitingApproval HandoffRunStatus = "awaiting_approval"
+	// HandoffRunStatusAwaitingReview means a you_review step completed and paused pending owner approve or send-back.
+	HandoffRunStatusAwaitingReview HandoffRunStatus = "awaiting_review"
+	// HandoffRunStatusNeedsYouEscalated means send-back hit send_back_limit and tripped the circuit breaker into a terminal needs_you pause state.
+	HandoffRunStatusNeedsYouEscalated HandoffRunStatus = "needs_you_escalated"
 	// HandoffRunStatusDispatched means the downstream handoff message was delivered exactly once.
 	HandoffRunStatusDispatched HandoffRunStatus = "dispatched"
 	// HandoffRunStatusCancelled means the run was cancelled by Cut-to-Cancel or owner rejection.
@@ -55,11 +59,17 @@ const (
 	MinHandoffHops                 = 1
 	MaxHandoffHops                 = 5
 	DefaultHandoffHops             = 5
+	MinSendBackLimit               = 1
+	MaxSendBackLimit               = 5
+	DefaultSendBackLimit           = 3
+	MaxSendBackFeedbackRunes       = 2000
 	MaxHandoffPromptRunes          = 2000
 	MaxHandoffWiresPerTenant       = 500
 	MaxTerminalHandoffRunsRetained = 200
 	MaxDeletedWireTombstones       = 200
 	MaxDispatchedHandoffMessages   = 1000
+	MaxActiveLineagePerNode        = 32
+	MaxActiveLineageEntries        = 1000
 	MaxHandoffEndpointIDLength     = 128
 	MaxHandoffReasonRunes          = 240
 	DefaultHandoffLineageTTL       = 24 * time.Hour
@@ -75,10 +85,40 @@ var (
 	ErrWireCut                     = errors.New("handoff wire was cut or cancelled")
 	ErrHandoffRunNotFound          = errors.New("handoff run not found")
 	ErrHandoffRunNotAwaitingReview = errors.New("handoff run is not awaiting owner approval")
+	ErrHandoffRunNotReviewGate     = errors.New("handoff run is not paused at a you_review gate")
 	ErrHandoffRunAlreadyDispatched = errors.New("handoff run has already dispatched")
 	ErrHandoffRunInFlight          = errors.New("handoff run delivery is currently in flight")
 	ErrMaxHopsExceeded             = errors.New("handoff execution exceeded maximum allowed hop count")
+	ErrSendBackLimitReached        = errors.New("handoff send-back limit reached; circuit breaker tripped to needs_you")
 )
+
+// SendBackCircuitBreakerError carries structured circuit-breaker telemetry when
+// a review gate hits send_back_limit and transitions into needs_you_escalated.
+type SendBackCircuitBreakerError struct {
+	WireID        string
+	OperationID   string
+	SendBackCount int
+	SendBackLimit int
+	Status        HandoffRunStatus
+}
+
+// Error formats the circuit-breaker escalation message for diagnostics and API responses.
+func (e *SendBackCircuitBreakerError) Error() string {
+	if e == nil {
+		return ErrSendBackLimitReached.Error()
+	}
+	return fmt.Sprintf(
+		"send-back limit reached (%d/%d) on run %s; circuit breaker tripped and escalated to needs_you",
+		e.SendBackCount,
+		e.SendBackLimit,
+		e.OperationID,
+	)
+}
+
+// Unwrap allows callers to match SendBackCircuitBreakerError against ErrSendBackLimitReached.
+func (e *SendBackCircuitBreakerError) Unwrap() error {
+	return ErrSendBackLimitReached
+}
 
 // WireCycleError carries the directed cycle path rejected when creating or enabling a wire.
 type WireCycleError struct {
@@ -168,16 +208,32 @@ func validEndpointRawID(id string) bool {
 	return true
 }
 
+// HandoffSendBackRecord captures one durable owner send-back revision request
+// recorded against a you_review handoff run.
+type HandoffSendBackRecord struct {
+	SendBackOperationID string    `json:"sendBackOperationId,omitempty"`
+	Attempt             int       `json:"attempt"`
+	Feedback            string    `json:"feedback"`
+	Reason              string    `json:"reason,omitempty"`
+	SentAt              time.Time `json:"sentAt"`
+}
+
 // HandoffRunReceipt summarizes the latest or pending execution state of a wire run.
 type HandoffRunReceipt struct {
-	OperationID       string           `json:"operationId"`
-	Status            HandoffRunStatus `json:"status"`
-	HopCount          int              `json:"hopCount"`
-	ChainID           string           `json:"chainId,omitempty"`
-	ReasonCode        string           `json:"reasonCode,omitempty"`
-	Message           string           `json:"message,omitempty"`
-	UpdatedAt         time.Time        `json:"updatedAt"`
-	ApprovalRequestID string           `json:"approvalRequestId,omitempty"`
+	OperationID           string                  `json:"operationId"`
+	Status                HandoffRunStatus        `json:"status"`
+	HopCount              int                     `json:"hopCount"`
+	ChainID               string                  `json:"chainId,omitempty"`
+	ReasonCode            string                  `json:"reasonCode,omitempty"`
+	Message               string                  `json:"message,omitempty"`
+	UpdatedAt             time.Time               `json:"updatedAt"`
+	ApprovalRequestID     string                  `json:"approvalRequestId,omitempty"`
+	SendBackCount         int                     `json:"sendBackCount,omitempty"`
+	SendBackLimit         int                     `json:"sendBackLimit,omitempty"`
+	CircuitBreakerTripped bool                    `json:"circuitBreakerTripped,omitempty"`
+	LastSendBackFeedback  string                  `json:"lastSendBackFeedback,omitempty"`
+	LastSendBackReason    string                  `json:"lastSendBackReason,omitempty"`
+	SendBackHistory       []HandoffSendBackRecord `json:"sendBackHistory,omitempty"`
 }
 
 // HandoffLineage carries immutable multi-hop execution metadata across hops.
@@ -199,6 +255,12 @@ type HandoffWire struct {
 	Trigger               HandoffTrigger      `json:"trigger"`
 	HandoffPromptTemplate string              `json:"handoffPromptTemplate"`
 	RequireOwnerApproval  bool                `json:"requireOwnerApproval"`
+	YouReview             bool                `json:"youReview"`
+	SendBackLimit         int                 `json:"sendBackLimit"`
+	WorkflowTemplateID    string              `json:"workflowTemplateId,omitempty"`
+	SourceStepID          string              `json:"sourceStepId,omitempty"`
+	TargetStepID          string              `json:"targetStepId,omitempty"`
+	HandIn                string              `json:"handIn,omitempty"`
 	Enabled               bool                `json:"enabled"`
 	MaxHops               int                 `json:"maxHops"`
 	LastRunReceipt        *HandoffRunReceipt  `json:"lastRunReceipt"`
@@ -215,6 +277,12 @@ type CreateHandoffWireInput struct {
 	Trigger               HandoffTrigger
 	HandoffPromptTemplate string
 	RequireOwnerApproval  *bool
+	YouReview             *bool
+	SendBackLimit         *int
+	WorkflowTemplateID    string
+	SourceStepID          string
+	TargetStepID          string
+	HandIn                string
 	Enabled               *bool
 	MaxHops               *int
 }
@@ -232,6 +300,8 @@ type UpdateHandoffWireInput struct {
 	Trigger               *HandoffTrigger
 	HandoffPromptTemplate *string
 	RequireOwnerApproval  *bool
+	YouReview             *bool
+	SendBackLimit         *int
 	Enabled               *bool
 	MaxHops               *int
 }
@@ -259,6 +329,25 @@ type HandoffWireDecisionResult struct {
 	IdempotentReplay bool
 }
 
+// SendBackHandoffInput carries owner revision feedback for a you_review gate.
+type SendBackHandoffInput struct {
+	OperationID         string
+	SendBackOperationID string
+	Feedback            string
+	Reason              string
+}
+
+// HandoffSendBackResult reports the durable send-back outcome and remaining budget.
+type HandoffSendBackResult struct {
+	Wire                  HandoffWire
+	Receipt               HandoffRunReceipt
+	SendBackCount         int
+	SendBackLimit         int
+	RemainingSendBacks    int
+	CircuitBreakerTripped bool
+	IdempotentReplay      bool
+}
+
 // HandoffTriggerEvent represents a source lifecycle completion or approval event.
 type HandoffTriggerEvent struct {
 	TenantID             string
@@ -278,27 +367,33 @@ type HandoffTriggerEvent struct {
 // lineage propagation uses trusted structural messageId bindings rather than
 // parsing untrusted message prose.
 type HandoffDispatchReceipt struct {
-	MessageID     string
-	TargetRoomID  string
-	TargetAgentID string
+	MessageID         string
+	TargetRoomID      string
+	TargetAgentID     string
+	AlreadyDispatched bool
+	DispatchedAt      time.Time
 }
 
 // HandoffDispatchEvent carries an authorized handoff payload ready for downstream delivery.
 type HandoffDispatchEvent struct {
-	TenantID       string
-	AccountID      string
-	HumanActorID   string
-	WireID         string
-	OperationID    string
-	Source         HandoffEndpoint
-	Target         HandoffEndpoint
-	Trigger        HandoffTrigger
-	Prompt         string
-	ChainID        string
-	HopCount       int
-	MaxHops        int
-	VisitedNodeIDs []string
-	TriggeredAt    time.Time
+	TenantID        string
+	AccountID       string
+	HumanActorID    string
+	WireID          string
+	OperationID     string
+	Source          HandoffEndpoint
+	Target          HandoffEndpoint
+	Trigger         HandoffTrigger
+	Prompt          string
+	ChainID         string
+	HopCount        int
+	MaxHops         int
+	VisitedNodeIDs  []string
+	IsSendBack      bool
+	SendBackAttempt int
+	SendBackLimit   int
+	SendBackReason  string
+	TriggeredAt     time.Time
 }
 
 // HandoffDispatchCallback delivers an authorized handoff message to its target room or agent
@@ -361,4 +456,12 @@ type RunCompletionInspector interface {
 // so Cut-to-Cancel can refresh live downstream counts after acquiring the wire lock.
 type LiveTargetRunCounter interface {
 	CountLiveRunningOnTarget(ctx context.Context, tenantID string, target HandoffEndpoint) (int, error)
+}
+
+// EndpointAuthorizer is an optional Reader extension that verifies live tenant,
+// account, and actor authorization for specific handoff endpoints by ID directly
+// against the authoritative store without display-window recency cutoffs or
+// snapshot LIMIT truncation.
+type EndpointAuthorizer interface {
+	AuthorizeHandoffEndpoints(ctx context.Context, scope Scope, endpoints []HandoffEndpoint) (map[string]bool, error)
 }

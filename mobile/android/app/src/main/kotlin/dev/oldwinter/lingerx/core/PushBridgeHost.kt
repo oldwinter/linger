@@ -680,6 +680,16 @@ object PushBridgeHost {
     }
 
     /**
+     * Gates [BriefingPlaybackService] notifications through `PushBridgeHost`'s fail-closed
+     * pending-cleanup barrier and durable shade-dirty lock.
+     */
+    internal fun commitBriefingPlaybackNotification(
+        context: Context?,
+        notificationId: Int,
+        onPublish: () -> Boolean,
+    ): Boolean = commitNonSensitiveSystemNotification(context, notificationId, onPublish)
+
+    /**
      * P2-6 + R9 Fix #4: Exact active-post-proof cancellation matching the slot's recorded
      * `(expectedPostId, expectedAuthGeneration)`. Supports outgoing workspace generation cleanup
      * (`G_A` after rotation to `G_B`) without ever touching a replacement `(P7, G_B)`!

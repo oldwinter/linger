@@ -11,6 +11,11 @@ import type {
   AgentPackageTargetComputer,
 } from "./agent-package-api";
 import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
+import {
   effortDisplayLabel,
   formatRuntimeSummary,
   InlineRuntimeSelector,
@@ -37,6 +42,7 @@ export interface PerAgentImportDraft {
 export function AgentPackageImportAgentCard({
   availableComputers,
   draft,
+  draftKey,
   globalRuntimeOverride,
   isMultiAgentBundle,
   item,
@@ -45,17 +51,38 @@ export function AgentPackageImportAgentCard({
 }: {
   availableComputers: readonly AgentPackageTargetComputer[];
   draft: PerAgentImportDraft;
+  draftKey?: string;
   globalRuntimeOverride: TargetRuntimeDraft;
   isMultiAgentBundle: boolean;
   item: AgentPackageImportAgentItem;
   onUpdateDraft: (
-    slug: string,
+    draftKey: string,
     updater: (current: PerAgentImportDraft) => PerAgentImportDraft,
   ) => void;
   useGlobalRuntimeOverride: boolean;
 }) {
   const t = useT();
-  const resolution = item.runtime_resolution ?? undefined;
+  const cardKey =
+    trimmedString(draftKey) || trimmedString(item.slug) || "agent";
+  const manifest = isPlainRecord(item.manifest) ? item.manifest : undefined;
+  const displayName =
+    trimmedString(manifest?.name) || trimmedString(item.slug) || "Agent";
+  const subtitle =
+    trimmedString(manifest?.tagline) || trimmedString(manifest?.description);
+  const avatarKey = safeString(manifest?.avatar_key) || undefined;
+  const schedulesCount =
+    typeof manifest?.schedules_count === "number"
+      ? manifest.schedules_count
+      : 0;
+  const mcpServersCount =
+    typeof manifest?.mcp_servers_count === "number"
+      ? manifest.mcp_servers_count
+      : 0;
+  const resolution = isPlainRecord(item.runtime_resolution)
+    ? item.runtime_resolution
+    : undefined;
+  const resolutionReason = trimmedString(resolution?.reason);
+  const existingAgentName = trimmedString(item.existing_agent_name);
   const activeRuntimeSummary = draft.useCustomRuntime
     ? formatRuntimeSummary({
         computerName: availableComputers.find(
@@ -80,7 +107,7 @@ export function AgentPackageImportAgentCard({
           model: resolution?.model,
           effort: effortDisplayLabel(resolution?.reasoning_effort, t),
         });
-  const suggestedSummary = resolution?.suggested
+  const suggestedSummary = isPlainRecord(resolution?.suggested)
     ? formatRuntimeSummary({
         runtimeType: resolution.suggested.runtime_type,
         model: resolution.suggested.model,
@@ -107,12 +134,10 @@ export function AgentPackageImportAgentCard({
           ["skip", m.conflictPolicySkip],
         ];
 
-  const journalMonths = Array.isArray(item.manifest?.journal_months)
-    ? item.manifest.journal_months
+  const journalMonths = Array.isArray(manifest?.journal_months)
+    ? manifest.journal_months
     : [];
-  const itemSkills = Array.isArray(item.manifest?.skills)
-    ? item.manifest.skills
-    : [];
+  const itemSkills = Array.isArray(manifest?.skills) ? manifest.skills : [];
 
   return (
     <div
@@ -120,17 +145,17 @@ export function AgentPackageImportAgentCard({
         "space-y-3 rounded-2xl bg-card p-4 shadow-outline transition-opacity",
         !draft.include && "opacity-60",
       )}
-      data-testid={`import-agent-card-${item.slug}`}
+      data-testid={`import-agent-card-${cardKey}`}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-1 items-start gap-3">
           {isMultiAgentBundle ? (
             <input
-              aria-label={item.manifest.name}
+              aria-label={displayName}
               checked={draft.include}
               className="mt-1 size-4 shrink-0 cursor-pointer rounded border-border accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   include: event.target.checked,
                 }))
@@ -139,17 +164,17 @@ export function AgentPackageImportAgentCard({
             />
           ) : null}
           <ActorAvatar
-            actorId={`import:${item.slug}`}
-            avatarKey={item.manifest.avatar_key}
+            actorId={`import:${cardKey}`}
+            avatarKey={avatarKey}
             kind="agent"
-            name={item.manifest.name}
+            name={displayName}
             showTitle={false}
             size="sm"
           />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <p className="truncate text-sm font-semibold text-foreground">
-                {item.manifest.name}
+                {displayName}
               </p>
               {item.agent_type === "anotherme" ? (
                 <span className={PACKAGE_ANOTHER_ME_BADGE_CLASS}>
@@ -159,24 +184,24 @@ export function AgentPackageImportAgentCard({
               {item.conflict_detected ? (
                 <span
                   className="rounded-md border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
-                  data-testid={`import-conflict-badge-${item.slug}`}
+                  data-testid={`import-conflict-badge-${cardKey}`}
                 >
                   {t(m.conflictDetectedBadge)}
                 </span>
               ) : null}
             </div>
-            {item.manifest.tagline || item.manifest.description ? (
+            {subtitle ? (
               <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                {item.manifest.tagline || item.manifest.description}
+                {subtitle}
               </p>
             ) : null}
             <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-              {item.manifest.has_avatar_image ? (
+              {manifest?.has_avatar_image ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {t(m.agentSummaryAvatar)}
                 </span>
               ) : null}
-              {item.manifest.has_memory ? (
+              {manifest?.has_memory ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {journalMonths.length > 0
                     ? t(m.agentSummaryMemoryJournal, {
@@ -192,22 +217,22 @@ export function AgentPackageImportAgentCard({
                   })}
                 </span>
               ) : null}
-              {item.manifest.schedules_count > 0 ? (
+              {schedulesCount > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.routinesCountBadge, {
-                    count: item.manifest.schedules_count,
+                    count: schedulesCount,
                   })}
                 </span>
               ) : null}
-              {item.manifest.has_look_around ? (
+              {manifest?.has_look_around ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5">
                   {t(m.agentSummaryLookAround)}
                 </span>
               ) : null}
-              {item.manifest.mcp_servers_count > 0 ? (
+              {mcpServersCount > 0 ? (
                 <span className="rounded-md bg-muted/65 px-1.5 py-0.5 tabular-nums">
                   {t(m.agentSummaryMcps, {
-                    count: item.manifest.mcp_servers_count,
+                    count: mcpServersCount,
                   })}
                 </span>
               ) : null}
@@ -235,9 +260,9 @@ export function AgentPackageImportAgentCard({
         ) : null}
         {!draft.useCustomRuntime &&
         !useGlobalRuntimeOverride &&
-        resolution?.reason ? (
+        resolutionReason ? (
           <p className="text-muted-foreground [overflow-wrap:anywhere]">
-            {resolution.reason}
+            {resolutionReason}
           </p>
         ) : null}
       </div>
@@ -248,21 +273,21 @@ export function AgentPackageImportAgentCard({
           <div className="space-y-1 text-xs">
             <span className="block font-medium text-foreground">
               {t(m.conflictPolicyLabel)}
-              {item.existing_agent_name ? (
+              {existingAgentName ? (
                 <span className="ml-1.5 font-normal text-muted-foreground">
                   (
                   {t(m.conflictExistingHint, {
-                    name: item.existing_agent_name,
+                    name: existingAgentName,
                   })}
                   )
                 </span>
               ) : null}
             </span>
             <Select
-              aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
+              aria-label={`${displayName} ${t(m.conflictPolicyLabel)}`}
               className={PACKAGE_SELECT_FIELD_CLASS}
               onValueChange={(value) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   conflictPolicy: value as AgentPackageConflictPolicy,
                 }))
@@ -288,7 +313,7 @@ export function AgentPackageImportAgentCard({
                 className={PACKAGE_FIELD_INPUT_CLASS}
                 maxLength={120}
                 onChange={(event) =>
-                  onUpdateDraft(item.slug, (current) => ({
+                  onUpdateDraft(cardKey, (current) => ({
                     ...current,
                     name: event.target.value,
                   }))
@@ -313,7 +338,7 @@ export function AgentPackageImportAgentCard({
               className="size-3.5 cursor-pointer rounded border-border accent-primary"
               onChange={(event) => {
                 const checked = event.target.checked;
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   useCustomRuntime: checked,
                   runtime: checked
@@ -348,12 +373,12 @@ export function AgentPackageImportAgentCard({
             <InlineRuntimeSelector
               computers={availableComputers}
               onChange={(nextRuntime) =>
-                onUpdateDraft(item.slug, (current) => ({
+                onUpdateDraft(cardKey, (current) => ({
                   ...current,
                   runtime: nextRuntime,
                 }))
               }
-              prefix={item.slug}
+              prefix={cardKey}
               value={draft.runtime}
             />
           ) : null}

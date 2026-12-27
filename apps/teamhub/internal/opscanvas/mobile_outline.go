@@ -143,7 +143,9 @@ func BuildMobileOutline(snap Snapshot, zones []ProjectZone) MobileOutline {
 	handoffMetaByApprovalID := make(map[string]handoffApprovalMeta)
 	for _, w := range snap.HandoffWires {
 		for _, r := range w.PendingRuns {
-			if r.Status != HandoffRunStatusAwaitingApproval || r.ApprovalRequestID == "" {
+			if (r.Status != HandoffRunStatusAwaitingApproval &&
+				r.Status != HandoffRunStatusAwaitingReview &&
+				r.Status != HandoffRunStatusNeedsYouEscalated) || r.ApprovalRequestID == "" {
 				continue
 			}
 			meta := handoffApprovalMeta{

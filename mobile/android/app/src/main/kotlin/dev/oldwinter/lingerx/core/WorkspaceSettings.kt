@@ -5,6 +5,7 @@ import dev.oldwinter.lingerx.R
 internal enum class PreferenceItem(val label: Int, val icon: Int) {
     MODE(R.string.mode_title, R.drawable.ic_graphite_monitor),
     APPEARANCE(R.string.connect_theme_label, R.drawable.ic_graphite_sun),
+    OLED_TRUE_BLACK(R.string.ux_pref_oled_true_black_label, R.drawable.ic_town_eye),
     LANGUAGE(R.string.connect_language_label, R.drawable.ic_town_globe),
     HAPTICS(R.string.more_haptics_label, R.drawable.ic_town_waveform),
     RICH_HAPTICS(R.string.ux_pref_rich_haptics_label, R.drawable.ic_town_sparkles),

@@ -3831,7 +3831,7 @@ function createHumanApprovalWaitRelay(): HumanApprovalWaitRelay {
     },
     attach: (watchdog) => {
       attached = watchdog;
-      for (const token of activeTokens) {
+      for (const token of [...activeTokens]) {
         watchdog.pauseForHumanApproval(token);
       }
       return () => {

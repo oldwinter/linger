@@ -11,6 +11,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -383,6 +384,7 @@ export function buildTroubleshootingSummary(params: {
  */
 export function AboutSettingsPage() {
   const { language, t } = useTranslation();
+  const { tenantId } = useParams();
   const interfaceMode = useInterfaceMode();
   const isEveryday = Boolean(interfaceMode?.simple);
   const locale = formatLocale(language);
@@ -1940,7 +1942,7 @@ export function AboutSettingsPage() {
 
       {/* Directories & Data */}
       {isEveryday ? (
-        pathRows.length > 0 ? (
+        pathRows.length > 0 || Boolean(tenantId) ? (
           <details
             className="rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
             data-testid="about-everyday-directories-disclosure"

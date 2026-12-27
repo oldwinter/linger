@@ -643,6 +643,20 @@ fun MoreScreen(
                                             ),
                                             core.prefs.theme.ifBlank { "system" }, onSelectTheme,
                                         )
+                                        PreferenceItem.OLED_TRUE_BLACK -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.oledTrueBlackEnabled,
+                                                { enabled ->
+                                                    uxStore?.setOledTrueBlackEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_oled_true_black_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.LANGUAGE -> PreferenceChoice(
                                             item.icon, label,
                                             listOf(

@@ -7,6 +7,8 @@ import {
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import { trimmedString } from "./agent-package-guards";
+
 export type AgentPackageExportOptions =
   components["schemas"]["AgentPackageExportRequest"];
 export type AgentPackageBundleExportOptions =
@@ -321,16 +323,18 @@ export async function importAgentPackage(
   const form = new FormData();
   form.set("package", input.file, input.file.name || "agent.linger-agent.zip");
   if (input.passphrase) form.set("passphrase", input.passphrase);
-  if (input.name?.trim()) form.set("name", input.name.trim());
-  if (input.computerId?.trim())
-    form.set("computer_id", input.computerId.trim());
-  if (input.workspaceGrantId?.trim())
-    form.set("workspace_grant_id", input.workspaceGrantId.trim());
-  if (input.runtimeType?.trim())
-    form.set("runtime_type", input.runtimeType.trim());
-  if (input.model?.trim()) form.set("model", input.model.trim());
-  if (input.reasoningEffort?.trim())
-    form.set("reasoning_effort", input.reasoningEffort.trim());
+  const name = trimmedString(input.name);
+  if (name) form.set("name", name);
+  const computerId = trimmedString(input.computerId);
+  if (computerId) form.set("computer_id", computerId);
+  const workspaceGrantId = trimmedString(input.workspaceGrantId);
+  if (workspaceGrantId) form.set("workspace_grant_id", workspaceGrantId);
+  const runtimeType = trimmedString(input.runtimeType);
+  if (runtimeType) form.set("runtime_type", runtimeType);
+  const model = trimmedString(input.model);
+  if (model) form.set("model", model);
+  const reasoningEffort = trimmedString(input.reasoningEffort);
+  if (reasoningEffort) form.set("reasoning_effort", reasoningEffort);
   if (input.visibilityScope)
     form.set("visibility_scope", input.visibilityScope);
   if (input.conflictPolicy) form.set("conflict_policy", input.conflictPolicy);

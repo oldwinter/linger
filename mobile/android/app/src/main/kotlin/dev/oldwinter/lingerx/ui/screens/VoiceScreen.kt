@@ -98,6 +98,8 @@ import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownVerticalHairline
+import dev.oldwinter.lingerx.ui.theme.DisplayPostureState
+import dev.oldwinter.lingerx.ui.theme.LocalDisplayPosture
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
@@ -135,6 +137,7 @@ fun VoiceScreen(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
+    val posture = LocalDisplayPosture.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val liveState by mediaController.state.collectAsState()
@@ -672,13 +675,16 @@ fun VoiceScreen(
         }
     }
 
-    val tabletopTop = adaptive.tabletopTopHeight
+    val tabletopPosture = posture as? DisplayPostureState.TabletopPosture
+    val bookPosture = posture as? DisplayPostureState.BookPosture
     when {
         // Tabletop (horizontal half-opened): angled top screen shows portrait + live captions; flat lower deck holds the call dock
-        adaptive.isTabletop && tabletopTop != null -> {
+        tabletopPosture != null -> {
+            val tabletopTop = tabletopPosture.hingeBoundsDp.topDp.dp
+            val tabletopGap = tabletopPosture.hingeBoundsDp.heightDp.dp
             TownTabletopLayout(
                 topHalfHeight = tabletopTop,
-                hingeGap = adaptive.tabletopHingeGap,
+                hingeGap = tabletopGap,
                 seamColor = colors.canvas,
                 modifier = modifier
                     .fillMaxSize()
@@ -753,9 +759,10 @@ fun VoiceScreen(
             )
         }
 
-        // Unfolded book / medium / expanded: 2-column Voice Atelier (aligned across vertical hinge if book posture)
-        adaptive.isMediumOrExpanded || adaptive.isBookPosture -> {
-            val splitStart = adaptive.fullWindowSplitStart
+        // Unfolded book / expanded dual-pane: 2-column Voice Atelier (aligned across vertical hinge if book posture)
+        bookPosture != null || posture is DisplayPostureState.ExpandedDualPane || adaptive.isMediumOrExpanded -> {
+            val splitStart = bookPosture?.hingeBoundsDp?.leftDp?.dp ?: adaptive.fullWindowSplitStart
+            val splitGap = bookPosture?.hingeBoundsDp?.widthDp?.dp ?: adaptive.fullWindowHingeGap
             Column(
                 modifier = modifier
                     .fillMaxSize()
@@ -794,8 +801,8 @@ fun VoiceScreen(
                         }
                     }
 
-                    if (splitStart != null && adaptive.fullWindowHingeGap > 1.dp) {
-                        Spacer(Modifier.width(adaptive.fullWindowHingeGap))
+                    if (splitStart != null && splitGap > 1.dp) {
+                        Spacer(Modifier.width(splitGap))
                     } else {
                         TownVerticalHairline(
                             color = colors.dividerInset,

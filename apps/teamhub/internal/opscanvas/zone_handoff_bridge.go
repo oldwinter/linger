@@ -560,7 +560,7 @@ func (s *Service) resumeZoneWithHandoffSweep(ctx context.Context, scope Scope, z
 	if err != nil {
 		return ProjectZoneResumeResult{}, err
 	}
-	resumedWires, err := s.handoff.CountWiresForZone(scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
+	resumedWires, err := s.handoff.CountWiresForZone(ctx, scope, zone.MemberRoomIDs, zone.MemberAgentIDs)
 	if err != nil {
 		return ProjectZoneResumeResult{}, err
 	}

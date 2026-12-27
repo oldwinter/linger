@@ -22,6 +22,7 @@ export function reasoningEffortLabel(
   value: TeamHubAgentReasoningEffort,
   t: Translate = translate,
 ): string {
+  if (typeof value !== "string") return "";
   const message = Object.hasOwn(reasoningEffortMessages, value)
     ? reasoningEffortMessages[value]
     : undefined;
