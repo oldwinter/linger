@@ -15,6 +15,7 @@ import milestonesZh from "@/i18n/locales/lingerx/atlas-milestones.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
+import { resolveAtlasReleaseVideo } from "./evolution-release-videos";
 import { setSkipEvolutionStrataCanvasForTest } from "./evolution-strata-canvas";
 import { EvolutionGenesisStrip } from "./evolution-genesis-strip";
 import {
@@ -164,7 +165,7 @@ describe("EvolutionAtlasPage", () => {
     ).toBe("collapsed");
   });
 
-  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0–v0.15.0", () => {
+  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0–v0.16.0", () => {
     renderAtlas();
 
     const desktopCraft = screen.getByTestId("epoch-section-desktop-craft");
@@ -279,6 +280,18 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.15.0"));
     expect(opsCanvas.scrollIntoView).toHaveBeenCalled();
     expect(opsCanvas).toHaveAttribute("data-selected", "true");
+
+    const artifactDiff = screen.getByTestId(
+      "atlas-node-artifact-diff-offline-export-v016",
+    );
+    artifactDiff.scrollIntoView = vi.fn();
+    Object.defineProperty(artifactDiff, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.16.0"));
+    expect(artifactDiff.scrollIntoView).toHaveBeenCalled();
+    expect(artifactDiff).toHaveAttribute("data-selected", "true");
   });
 
   it("tracks dynamic running desktop and app-bundle versions on the genesis ruler and focuses the latest Era IV node for unmapped future versions (#1676)", async () => {
@@ -290,19 +303,19 @@ describe("EvolutionAtlasPage", () => {
     };
     const previous = win.lingerDesktop;
     win.lingerDesktop = {
-      version: "0.14.0",
+      version: "0.15.0",
       update: {
-        getInfo: vi.fn(async () => ({ appVersion: "0.16.0" })),
+        getInfo: vi.fn(async () => ({ appVersion: "0.17.0" })),
       },
     };
     try {
       renderAtlas();
       expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-        "v0.14.0 · NOW",
+        "v0.15.0 · NOW",
       );
       await vi.waitFor(() => {
         expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-          "v0.16.0 · NOW",
+          "v0.17.0 · NOW",
         );
       });
       expect(
@@ -324,10 +337,13 @@ describe("EvolutionAtlasPage", () => {
       expect(
         screen.getByTestId("evolution-spine-tick-v0.15.0"),
       ).toBeInTheDocument();
-      // Unmapped future ticks fall back to the last Era IV milestone.
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.16.0"));
       expect(
-        screen.getByTestId("atlas-node-horizon-story-atlas-film-v015"),
+        screen.getByTestId("evolution-spine-tick-v0.16.0"),
+      ).toBeInTheDocument();
+      // Unmapped future ticks fall back to the last Era IV milestone.
+      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.17.0"));
+      expect(
+        screen.getByTestId("atlas-node-live-studio-pocket-ensemble-v016"),
       ).toHaveAttribute("data-selected", "true");
       expect(
         screen.getByTestId("atlas-node-network-activity-telemetry"),
@@ -419,11 +435,13 @@ describe("EvolutionAtlasPage", () => {
   it("converges empty-search reset buttons and keeps card accessible names free of duplicated version text", () => {
     renderAtlas();
 
-    // Recent delta card accessible name does not duplicate version (e.g. "v0.15.0 v0.15.0")
-    const v15Card = screen.getByTestId("atlas-node-agent-ops-canvas-v015");
-    expect(v15Card.textContent).not.toMatch(/v0\.15\.0\s+v0\.15\.0/u);
+    // Recent delta card accessible name does not duplicate version (e.g. "v0.16.0 v0.16.0")
+    const v16Card = screen.getByTestId(
+      "atlas-node-artifact-diff-offline-export-v016",
+    );
+    expect(v16Card.textContent).not.toMatch(/v0\.16\.0\s+v0\.16\.0/u);
     expect(
-      screen.getByTestId("atlas-delta-dot-agent-ops-canvas-v015"),
+      screen.getByTestId("atlas-delta-dot-artifact-diff-offline-export-v016"),
     ).toHaveAttribute("aria-hidden", "true");
 
     // Search with no matches shows a single reset CTA in the empty state + dedicated Clear search icon
@@ -466,11 +484,14 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByTestId("evolution-filter-delta"));
     expect(
-      screen.getByTestId("atlas-node-model-storage-v014"),
-    ).toBeInTheDocument();
-    expect(
       screen.getByTestId("atlas-node-agent-ops-canvas-v015"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("atlas-node-artifact-diff-offline-export-v016"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("atlas-node-model-storage-v014"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("atlas-node-multimodal-hub-hardware-fit-v013"),
     ).not.toBeInTheDocument();
@@ -611,12 +632,12 @@ describe("EvolutionAtlasPage", () => {
     }
   });
 
-  it("opens the localized v0.15.0 milestone with its own v0.15.0 release film instead of borrowing from an earlier release", async () => {
+  it("opens the localized v0.16.0 milestone and matches its own release film status without borrowing from earlier releases", async () => {
     setSkipEvolutionStrataCanvasForTest(true);
     await setLanguage("zh-CN");
     window.localStorage.setItem(
       EVOLUTION_ATLAS_SEEN_VERSION_KEY,
-      "0.14.0.20261226",
+      "0.15.0.20261227",
     );
     expect(hasUnseenEvolutionPulse()).toBe(true);
     renderAtlas();
@@ -624,23 +645,57 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
     const inspector = screen.getByTestId("evolution-specimen-inspector");
     const copy = milestonesZh.atlasMilestones;
-    expect(inspector).toHaveTextContent(copy.node_agent_ops_canvas_v015_title);
     expect(inspector).toHaveTextContent(
-      copy.node_agent_ops_canvas_v015_summary,
+      copy.node_artifact_diff_offline_export_v016_title,
     );
-    expect(inspector).toHaveTextContent(copy.node_agent_ops_canvas_v015_after);
-    expect(getActiveSpineTickLabels()).toEqual(["v0.15.0"]);
-    const v15FilmCard = within(inspector).getByTestId(
-      "evolution-inspector-release-film",
+    expect(inspector).toHaveTextContent(
+      copy.node_artifact_diff_offline_export_v016_summary,
     );
-    expect(v15FilmCard).toHaveAttribute("data-version", "v0.15.0");
-    expect(v15FilmCard).toHaveAttribute("data-availability", "ready");
+    expect(inspector).toHaveTextContent(
+      copy.node_artifact_diff_offline_export_v016_after,
+    );
+    expect(getActiveSpineTickLabels()).toEqual(["v0.16.0"]);
+
+    const v16ReleaseVideo = resolveAtlasReleaseVideo("v0.16.0");
+    if (v16ReleaseVideo?.status === "ready") {
+      const v16FilmCard = within(inspector).getByTestId(
+        "evolution-inspector-release-film",
+      );
+      expect(v16FilmCard).toHaveAttribute("data-version", "v0.16.0");
+      expect(v16FilmCard).toHaveAttribute("data-availability", "ready");
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.16.0"),
+      ).toBeInTheDocument();
+    } else if (v16ReleaseVideo) {
+      const v16FilmCard = within(inspector).getByTestId(
+        "evolution-inspector-release-film",
+      );
+      expect(v16FilmCard).toHaveAttribute("data-version", "v0.16.0");
+      expect(v16FilmCard).toHaveAttribute("data-availability", "upcoming");
+      expect(
+        screen.queryByTestId("evolution-spine-video-badge-v0.16.0"),
+      ).not.toBeInTheDocument();
+    } else {
+      expect(
+        within(inspector).queryByTestId("evolution-inspector-release-film"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("evolution-spine-video-badge-v0.16.0"),
+      ).not.toBeInTheDocument();
+    }
+
     expect(
       screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
     ).toBeInTheDocument();
     expect(
       screen.getByTestId("evolution-spine-video-badge-v0.14.0"),
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.15.0"));
+    const v15FilmCard = within(inspector).getByTestId(
+      "evolution-inspector-release-film",
+    );
+    expect(v15FilmCard).toHaveAttribute("data-version", "v0.15.0");
+    expect(v15FilmCard).toHaveAttribute("data-availability", "ready");
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.14.0"));
     const v14FilmCard = within(inspector).getByTestId(
       "evolution-inspector-release-film",
@@ -652,11 +707,11 @@ describe("EvolutionAtlasPage", () => {
       within(inspector).getByTestId("evolution-inspector-release-film"),
     ).toHaveAttribute("data-version", "v0.13.0");
     fireEvent.change(screen.getByTestId("evolution-atlas-search"), {
-      target: { value: copy.node_horizon_story_atlas_film_v015_title },
+      target: { value: copy.node_live_studio_pocket_ensemble_v016_title },
     });
-    expect(getActiveSpineTickLabels()).toEqual(["v0.15.0"]);
+    expect(getActiveSpineTickLabels()).toEqual(["v0.16.0"]);
     expect(inspector).toHaveTextContent(
-      copy.node_horizon_story_atlas_film_v015_after,
+      copy.node_live_studio_pocket_ensemble_v016_after,
     );
   });
 
@@ -679,7 +734,7 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.15.0 · ${nowLabel}`,
+      `v0.16.0 · ${nowLabel}`,
     );
 
     // 2) Repro 1: search "1392" (v0.10.0) -> ONLY v0.10.0 active, never v0.1.0
@@ -734,7 +789,7 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.15.0 · ${nowLabel}`,
+      `v0.16.0 · ${nowLabel}`,
     );
 
     // 4) Clicking each spine tick sequentially keeps a unique selection
@@ -747,6 +802,7 @@ describe("EvolutionAtlasPage", () => {
       "v0.13.0",
       "v0.14.0",
       "v0.15.0",
+      "v0.16.0",
     ]) {
       fireEvent.click(screen.getByTestId(`evolution-spine-tick-${tickLabel}`));
       expect(getActiveSpineTickLabels()).toEqual([tickLabel]);
@@ -755,7 +811,7 @@ describe("EvolutionAtlasPage", () => {
       screen.getByTestId("evolution-spine-tick-v0.1.0"),
     ).not.toHaveAttribute("data-active");
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      `v0.15.0 · ${nowLabel}`,
+      `v0.16.0 · ${nowLabel}`,
     );
   });
 
@@ -799,6 +855,8 @@ describe("EvolutionAtlasPage", () => {
       ["v0.14.1", ["v0.14.0"]],
       ["v0.15.0", ["v0.15.0"]],
       ["v0.15.1", ["v0.15.0"]],
+      ["v0.16.0", ["v0.16.0"]],
+      ["v0.16.1", ["v0.16.0"]],
       ["v0.100.0", []],
       ["v1.10.0", []],
     ];

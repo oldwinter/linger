@@ -72,7 +72,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "agent-ops-canvas-v015";
+const DEFAULT_SELECTED_NODE_ID = "artifact-diff-offline-export-v016";
 
 interface DesktopVersionHost {
   readonly version?: string;

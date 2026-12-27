@@ -1220,6 +1220,102 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Wrapped offered only one storytelling style, a few labels remained untranslated in Chinese, and touch users had to hover to find Live Center actions.",
   node_horizon_story_atlas_film_v015_after:
     "Switch between 5-Act Theater and Horizon Story in Wrapped, watch the v0.14.0 Atlas film, tap Live Center quick actions directly on touch screens, and enjoy leaner web startup CSS.",
+  node_artifact_diff_offline_export_v016_title:
+    "Artifact version diff, lossless restore, and local export",
+  node_artifact_diff_offline_export_v016_summary:
+    "Compare Before/After revisions of text, Markdown, and HTML artifacts, restore earlier versions without losing history, and export offline to Markdown, Word, PDF, or PNG.",
+  node_artifact_diff_offline_export_v016_before:
+    "Reviewing edits to long artifacts meant scanning text by hand, and sharing polished files outside LingerX required external converters.",
+  node_artifact_diff_offline_export_v016_after:
+    "Switch between Unified and Side-by-Side diffs with a since-last-viewed banner, restore losslessly by appending a new latest version, and export locally with one-click file reveal on Desktop.",
+  node_personal_voice_vocab_wiki_v016_title:
+    "Personal voice vocabulary and decoupled summary language",
+  node_personal_voice_vocab_wiki_v016_summary:
+    "Improve speech recognition with a personal vocabulary, read-only Personal Wiki term suggestions, decoupled spoken and summary languages, and hardened meeting and media guards.",
+  node_personal_voice_vocab_wiki_v016_before:
+    "Domain jargon and names were easily misheard during voice capture, and transcript summaries were tied to the spoken language.",
+  node_personal_voice_vocab_wiki_v016_after:
+    "Review read-only Wiki term suggestions into your personal voice vocabulary, choose summary languages independently from spoken audio, and rely on guarded meeting writes and media OCR timestamps.",
+  node_calm_composer_activity_summary_v016_title:
+    "3-control calm composer and one-line activity summaries",
+  node_calm_composer_activity_summary_v016_summary:
+    "Streamline the idle chat composer to three core controls, relocate the assistant background card into Details, and turn settled activity groups into one-line human summaries.",
+  node_calm_composer_activity_summary_v016_before:
+    "Idle chat composers carried secondary controls and inline background cards, while collapsed tool activity showed raw counts instead of outcomes.",
+  node_calm_composer_activity_summary_v016_after:
+    "Keep attach, model picker, and send front and center, scan one-line summaries for finished steps, preserve the document sidebar returning from World Radio, and read adaptive localized cross-day timestamps.",
+  node_offline_dictation_capsule_v016_title:
+    "Desktop offline dictation capsule with four safety guards",
+  node_offline_dictation_capsule_v016_summary:
+    "Add a non-activating cross-app desktop dictation capsule backed by local-first ASR and four fail-closed guards, alongside hardened voice status and gateway console dialogs.",
+  node_offline_dictation_capsule_v016_before:
+    "Dictating into desktop apps risked pasting into password fields, clobbering clipboard contents, or colliding with active meeting recordings and reserved OS shortcuts.",
+  node_offline_dictation_capsule_v016_after:
+    "Dictate through a floating capsule that blocks secure fields atomically, keeps fallback text in a zeroizable RAM buffer, enforces a reserved-shortcut denylist and 5-minute breaker, and yields to active meetings.",
+  node_ops_canvas_context_zones_v016_title:
+    "Ops Canvas Project Context Zones and account isolation",
+  node_ops_canvas_context_zones_v016_summary:
+    "Drop Rooms or assistants into Project Context Zones on the Live Studio Ops Canvas to mount shared read-only Personal Wiki references with strict per-account isolation and indexed loading.",
+  node_ops_canvas_context_zones_v016_before:
+    "Sharing a set of Personal Wiki pages across several collaborating assistants meant linking context manually in each conversation and risked broad canvas queries.",
+  node_ops_canvas_context_zones_v016_after:
+    "Drag cards into a zone to mount read-only Wiki pages and revoke access immediately on drag-out or archive, isolate pauses and pending handoff cancellations per account, and load canvases without full table scans.",
+  node_automations_quota_approval_guard_v016_title:
+    "Automation quota guard and 24h approval-pause grace",
+  node_automations_quota_approval_guard_v016_summary:
+    "Defer or skip scheduled automations when online Antigravity quota nears its limit, pause timeout clocks for up to 24 hours while awaiting approval, and explain ineligible target conversations.",
+  node_automations_quota_approval_guard_v016_before:
+    "Scheduled automations could burn through near-empty quota, time out prematurely while waiting on human approval, or disable target chats without explaining why.",
+  node_automations_quota_approval_guard_v016_after:
+    "Guard live Antigravity quota at a 90% default ceiling, grant up to 24 hours of bounded approval-wait grace while skipping duplicate triggers, and show clear reasons on unavailable conversation targets.",
+  node_cua_blocked_apps_privacy_v016_title:
+    "Computer Use Blocked Apps privacy list and preview stop",
+  node_cua_blocked_apps_privacy_v016_summary:
+    "Block sensitive desktop apps from Computer Use per machine across macOS, Windows, and Linux with instant cache purge, floating-preview auto-stop, and fail-closed file safety.",
+  node_cua_blocked_apps_privacy_v016_before:
+    "Preventing Computer Use from seeing password managers or private messaging apps relied on revoking individual grants without a high-priority deny list.",
+  node_cua_blocked_apps_privacy_v016_after:
+    "Configure up to 200 blocked apps per computer via presets, title-free running-app selection, or Privacy Shield import; changes purge cached frames, stop macOS live previews immediately, and pause access if the list file is unreadable.",
+  node_omlx_prefill_abort_keychain_v016_title:
+    "Managed oMLX prefill progress, abort, and Keychain projection",
+  node_omlx_prefill_abort_keychain_v016_summary:
+    "Extend managed oMLX presets and health rules on Apple Silicon Macs, stream live prefill progress with single-request abort, harden Antigravity catalog recovery, and project Keychain OAuth under Seatbelt.",
+  node_omlx_prefill_abort_keychain_v016_before:
+    "Long local oMLX prompts lacked real-time prefill telemetry or single-request cancellation without unloading weights, and macOS Seatbelt could block single-account Keychain OAuth reads.",
+  node_omlx_prefill_abort_keychain_v016_after:
+    "Track live oMLX reading progress in chat, abort one in-flight request while keeping weights hot, gate hardware-specific acceleration cleanly, remove stale loopback proxies, and project single-account Keychain tokens under Seatbelt.",
+  node_cli_brief_catchup_preflight_v016_title:
+    "CLI daily brief, room catchup, skills preflight, and MCP receipts",
+  node_cli_brief_catchup_preflight_v016_summary:
+    "Add composite teamhub brief today and room catchup commands, offline skills preflight, linger://brief/today MCP resource with secret-free action receipts, and hardened event streams.",
+  node_cli_brief_catchup_preflight_v016_before:
+    "Scripts and assistants had to stitch together multiple API calls for daily status or Room recaps, lacked offline skill dependency checks, and risked clipped key IDs or event gaps under stream timeouts.",
+  node_cli_brief_catchup_preflight_v016_after:
+    "Run brief today, room catchup, and offline skills preflight directly, expose secret-free MCP receipts, preserve key IDs in output budgets, backfill short single-room event gaps cleanly, and serialize SleepPane checks.",
+  node_airgap_security_perf_tlc_v016_title:
+    "Air-Gap, multi-layer security, performance, and TLC trace replay",
+  node_airgap_security_perf_tlc_v016_summary:
+    "Enforce fail-closed Air-Gap across WeChat and Undici, harden security across daemon, TeamHub, Desktop, and Cloud, reclaim 19.15 kB Room Chat JS and PG17 query hot paths, and replay real-code TLC formal traces.",
+  node_airgap_security_perf_tlc_v016_before:
+    "Offline boundaries, local file operations, sidebar and gallery database queries, and formal-model-to-code equivalence still carried edge gaps under heavy load.",
+  node_airgap_security_perf_tlc_v016_after:
+    "Close Air-Gap and multi-package security boundaries, cut 19.15 kB Brotli from Room Chat while eliminating O(S*M) sidebar and O(N^2) gallery scans, and cross-check live runtime traces directly against TLA+ models.",
+  node_android_hexagon_voice_continuity_v016_title:
+    "Android Hexagon HTP pack and Mobile App voice continuity",
+  node_android_hexagon_voice_continuity_v016_summary:
+    "Add Qualcomm Snapdragon Hexagon HTP acceleration, one-tap safe-mode recovery, and IQ4_NL Engram status on Android, paired with proximity earpiece, flip-to-mute, and lock-screen voice call continuity across Mobile App.",
+  node_android_hexagon_voice_continuity_v016_before:
+    "Snapdragon devices lacked dedicated Hexagon NPU acceleration and safe-mode fallback UI, while locking the phone or switching apps could interrupt live voice calls.",
+  node_android_hexagon_voice_continuity_v016_after:
+    "Install Hexagon HTP packs with automatic safe-mode recovery and v0.3.0 upgrade guidance, switch to earpiece or flip to mute during calls, preserve calls across lock-screen within the same workspace, and disconnect cleanly on workspace switches.",
+  node_live_studio_pocket_ensemble_v016_title:
+    "Live Studio Tower Pocket Ensemble",
+  node_live_studio_pocket_ensemble_v016_summary:
+    "Bring 81 on-demand Music Minis onto teammates' desks in Live Studio Tower alongside an interactive first-floor cafe album, hand-cranked music box, seasonal scenes, and original soundtrack.",
+  node_live_studio_pocket_ensemble_v016_before:
+    "Live Studio Tower displayed operational room activity without the tactile Music Minis collection or ambient cafe space.",
+  node_live_studio_pocket_ensemble_v016_after:
+    "Explore 81 Music Minis and the cafe music box loaded strictly on demand, jump cleanly back to any Room or task with manual approval safety, and honor reduced motion with an offline film fallback.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {
