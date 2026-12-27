@@ -71,11 +71,14 @@ fun OnDeviceLiveHudCapsule(
     parkingInProgress: Boolean = false,
     lastParkResult: ExpertMemoryParkResult? = null,
     onParkExpertMemory: (() -> Unit)? = null,
+    htpResetState: OnDeviceUiProjections.HtpSafeModeRecoveryState = OnDeviceUiProjections.HtpSafeModeRecoveryState(),
+    onResetHtpSafeMode: (() -> Unit)? = null,
 ) {
     if (state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) return
 
     val colors = TownTheme.colors
     val telemetry = TownTheme.telemetry
+    val htpSafeBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(state, htpResetState)
     var expanded by rememberSaveable { mutableStateOf(false) }
 
     if (state.enginePhase == EngineRuntimePhase.LOADING) {
@@ -93,10 +96,28 @@ fun OnDeviceLiveHudCapsule(
     }
 
     if (interfaceMode == InterfaceMode.SIMPLE) {
+        if (htpSafeBanner.visible && onResetHtpSafeMode != null) {
+            Box(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .background(colors.canvas)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                HtpSafeModeRecoveryBanner(
+                    banner = htpSafeBanner,
+                    interfaceMode = InterfaceMode.SIMPLE,
+                    onResetHtpSafeMode = onResetHtpSafeMode,
+                    compact = true,
+                )
+            }
+            return
+        }
         val status = OnDeviceUiProjections.projectLiveHudSimple(state)
         val (labelRes, dotColor) = when (status) {
             OnDeviceUiProjections.LiveHudSimpleStatus.OFFLINE_READY ->
                 R.string.ondevice_hud_simple_offline to colors.successDot
+            OnDeviceUiProjections.LiveHudSimpleStatus.HTP_SAFE_MODE_FALLBACK ->
+                R.string.ondevice_htp_safe_simple_body to colors.warn
             OnDeviceUiProjections.LiveHudSimpleStatus.MEMORY_SELF_PROTECTED ->
                 R.string.ondevice_hud_simple_memory_protected to colors.warn
             OnDeviceUiProjections.LiveHudSimpleStatus.THERMAL_PACING ->
@@ -143,18 +164,18 @@ fun OnDeviceLiveHudCapsule(
             .background(colors.canvas)
             .clickable(role = Role.Button) { expanded = !expanded }
             .semantics { contentDescription = toggleA11y }
-            .padding(horizontal = 14.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Active backend pill (bounded width so long GPU names never squeeze right-side tok/s)
+            // Active backend pill (bounded width so long GPU/SoC names never squeeze right-side tok/s)
             Box(
                 modifier = Modifier
-                    .widthIn(max = 112.dp)
+                    .widthIn(max = 126.dp)
                     .clip(RoundedCornerShape(5.dp))
                     .background(colors.muted)
                     .border(0.5.dp, colors.borderHairline, RoundedCornerShape(5.dp))
@@ -163,13 +184,13 @@ fun OnDeviceLiveHudCapsule(
                 Text(
                     text = expert.backendPill,
                     style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
+                    color = if (expert.htpActiveBadge != null) colors.successText else colors.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            // Tabular TTFT + Prefill / Decode tok/s (or ready summary when no turns yet)
+            // Tabular TTFT + Prefill / Decode tok/s (never truncates tok/s on narrow or large-font screens)
             val mainMetricsText = if (expert.hasTelemetrySample) {
                 stringResource(
                     R.string.ondevice_hud_expert_line_fmt,
@@ -186,9 +207,9 @@ fun OnDeviceLiveHudCapsule(
             }
             Text(
                 text = mainMetricsText,
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.Normal),
                 color = colors.inkSecondary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -204,6 +225,15 @@ fun OnDeviceLiveHudCapsule(
                 contentDescription = null,
                 size = 13.dp,
                 tint = colors.inkMuted,
+            )
+        }
+
+        if (htpSafeBanner.visible && onResetHtpSafeMode != null) {
+            HtpSafeModeRecoveryBanner(
+                banner = htpSafeBanner,
+                interfaceMode = InterfaceMode.EXPERT,
+                onResetHtpSafeMode = onResetHtpSafeMode,
+                compact = true,
             )
         }
 
@@ -246,6 +276,51 @@ fun OnDeviceLiveHudCapsule(
                             style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
                             color = telemetry.compute,
                         )
+                    }
+                }
+
+                // Honest ABI v3 native IQ4_NL Engram UFS offload indicator:
+                // Strictly rendered ONLY for eligible models (Qwen4-35B-A3B); NEVER for MiniCPM5 or dense models.
+                if (expert.engramOffload.isApplicable) {
+                    val engramInfo: Pair<String, androidx.compose.ui.graphics.Color>? = when (expert.engramOffload.status) {
+                        OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3 ->
+                            stringResource(
+                                R.string.ondevice_engram_hud_active_expert_fmt,
+                                expert.engramOffload.installedEngineVersion,
+                            ) to telemetry.ok
+                        OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL ->
+                            stringResource(
+                                R.string.ondevice_engram_hud_upgrade_expert_fmt,
+                                expert.engramOffload.installedEngineVersion,
+                                expert.engramOffload.targetEngineVersion,
+                            ) to telemetry.warn
+                        else -> null
+                    }
+                    if (engramInfo != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.canvas)
+                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(engramInfo.second),
+                            )
+                            Text(
+                                text = engramInfo.first,
+                                style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.Medium),
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
@@ -473,7 +548,7 @@ private fun MiniRamKvBar(
 
     Row(
         modifier = Modifier
-            .width(38.dp)
+            .width(30.dp)
             .height(5.dp)
             .clip(RoundedCornerShape(3.dp))
             .background(telemetry.ringTrack),

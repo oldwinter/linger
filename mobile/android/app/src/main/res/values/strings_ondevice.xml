@@ -363,7 +363,7 @@
     <string name="ondevice_status_notice_storage_simple">This phone\'s storage reads more slowly for very large models; compact picks will feel smoother.</string>
     <string name="ondevice_chat_source_switch_stopped">Stopped the current reply before switching mode.</string>
 
-    <!-- Phase 2 Track A: Flagship MoE Activation, Q3_K Opt-In, Launch Preflight, Elastic HUD & v0.2.0 Pack Upgrade -->
+    <!-- Phase 2/3 Track A: Flagship MoE Activation, Q3_K Opt-In, Launch Preflight, Elastic HUD & v0.3.0 Pack Upgrade -->
     <string name="ondevice_catalog_sub_simple">Downloaded on demand · Storage used: %1$s</string>
     <string name="ondevice_fidelity_daily_flagship_simple">Daily flagship pick</string>
     <string name="ondevice_fidelity_daily_flagship_expert">Q4 Daily Flagship</string>
@@ -422,7 +422,7 @@
     <string name="ondevice_ufs_tier_untested">Not measured yet</string>
     <string name="ondevice_launch_preflight_title">Before loading · %1$s</string>
     <string name="ondevice_launch_preflight_subtitle_simple">Check phone memory and storage speed so the phone stays smooth.</string>
-    <string name="ondevice_launch_preflight_subtitle_expert">Launch preflight checks RAM headroom, UFS read tier, and v0.2.0 engine pack.</string>
+    <string name="ondevice_launch_preflight_subtitle_expert">Launch preflight checks RAM headroom, UFS read tier, and v%1$s engine pack.</string>
     <string name="ondevice_launch_preflight_ram_title">Available memory</string>
     <string name="ondevice_launch_preflight_ram_ok_simple">Enough free memory to start smoothly</string>
     <string name="ondevice_launch_preflight_ram_tight_simple">Phone memory is currently tight; loading may feel slow or close other apps.</string>
@@ -437,7 +437,7 @@
     <string name="ondevice_launch_preflight_lighter_simple">Pick a lighter model</string>
     <string name="ondevice_launch_preflight_lighter_expert">Switch to %1$s</string>
 
-    <!-- Engine Pack v0.1.0 -> v0.2.0 Upgrade Guidance -->
+    <!-- Engine Pack Upgrade Guidance (v0.1.0 / v0.2.0 -> v0.3.0) -->
     <string name="ondevice_pack_upgrade_simple_title">Update offline acceleration component</string>
     <string name="ondevice_pack_upgrade_simple_body">Update offline acceleration component to enable larger models.</string>
     <string name="ondevice_pack_upgrade_simple_btn">Update component</string>
@@ -467,4 +467,65 @@
     <string name="ondevice_hud_expert_park_done_fmt">Released %1$d MB in %2$d ms (%3$d MB resident)</string>
     <string name="ondevice_hud_expert_park_noop_fmt">Already within budget (%1$d ms · %2$d MB resident)</string>
     <string name="ondevice_hud_expert_park_error_fmt">Release failed: %1$s</string>
+
+    <!-- Phase 3 Track A: Qualcomm Hexagon HTP Pack, Safe Mode Recovery & Native IQ4_NL Engram UFS Offload -->
+    <string name="ondevice_hw_unload_simple_btn">Unload model</string>
+    <string name="ondevice_hw_pack_bundled_note">Bundled in app</string>
+    <string name="ondevice_hw_dimensity_accel_simple">On-device graphics &amp; chip parallel acceleration active</string>
+    <string name="ondevice_hw_dimensity_accel_expert_fmt">Active acceleration: %1$s · LiteRT-LM ready</string>
+
+    <string name="ondevice_hex_pack_simple_title">Qualcomm chip accelerator</string>
+    <string name="ondevice_hex_pack_simple_desc">Optional accelerator built for Snapdragon phones for smoother offline replies.</string>
+    <string name="ondevice_hex_pack_simple_install_btn">Install chip accelerator</string>
+    <string name="ondevice_hex_pack_simple_busy_fmt">Installing chip accelerator… %1$d%%</string>
+    <string name="ondevice_hex_pack_simple_busy">Preparing chip accelerator…</string>
+    <string name="ondevice_hex_pack_simple_installed">Installed</string>
+    <string name="ondevice_hex_pack_simple_bundled">Built into app</string>
+    <string name="ondevice_hex_pack_simple_remove_btn">Uninstall</string>
+    <string name="ondevice_hex_pack_simple_retry_btn">Retry install</string>
+    <string name="ondevice_hex_pack_simple_err_network">Network error while downloading. Check your connection and try again.</string>
+    <string name="ondevice_hex_pack_simple_err_unsupported">This chip accelerator is only available on Qualcomm Snapdragon phones.</string>
+    <string name="ondevice_hex_pack_simple_err_generic">Could not finish installing the chip accelerator. Tap retry to try again.</string>
+
+    <string name="ondevice_hex_pack_expert_title">Hexagon HTP Accelerator</string>
+    <string name="ondevice_hex_pack_expert_arch_fmt">Detected arch %1$s</string>
+    <string name="ondevice_hex_pack_expert_ready_arch_fmt">v%1$s · %2$s</string>
+    <string name="ondevice_hex_pack_expert_ready_ver_fmt">v%1$s</string>
+    <string name="ondevice_hex_pack_expert_active_hint">Active backend: %1$s</string>
+    <string name="ondevice_hex_pack_expert_fallback_hint">Currently running on %1$s. Install the Snapdragon Hexagon pack to enable HTP acceleration.</string>
+    <string name="ondevice_hex_pack_expert_installed_standby_hint">Installed · Current active backend: %1$s</string>
+    <string name="ondevice_hex_pack_expert_install_btn">Install Hexagon HTP</string>
+    <string name="ondevice_hex_pack_expert_bundled">Bundled in app</string>
+    <string name="ondevice_hex_pack_expert_err_unsupported_soc">Unsupported SoC (UNSUPPORTED_SOC): Hexagon HTP pack requires Qualcomm Snapdragon.</string>
+    <string name="ondevice_hex_pack_expert_err_unsupported_api">Android 10+ (API 29) is required for Hexagon HTP.</string>
+    <string name="ondevice_hex_pack_expert_err_network">Network error while fetching Hexagon pack. Retry or check connection.</string>
+    <string name="ondevice_hex_pack_expert_err_sig">Package signature or SHA-256 verification failed. Retry download.</string>
+    <string name="ondevice_hex_pack_expert_err_declined">Split APK installation was declined.</string>
+    <string name="ondevice_hex_pack_expert_err_remove">Failed to remove Hexagon Split APK. Try again.</string>
+    <string name="ondevice_hex_pack_expert_err_generic">Hexagon pack error. Tap retry to try again.</string>
+
+    <string name="ondevice_htp_safe_simple_body">Automatically switched to stable mode — offline chat continues normally.</string>
+    <string name="ondevice_htp_safe_simple_btn">Retry chip acceleration</string>
+    <string name="ondevice_htp_safe_simple_busy">Checking chip acceleration…</string>
+    <string name="ondevice_htp_safe_simple_recovered">Chip acceleration is back on.</string>
+    <string name="ondevice_htp_safe_simple_still_tripped">Could not re-enable chip acceleration yet; continuing in stable mode.</string>
+    <string name="ondevice_htp_safe_simple_failed">Reset did not complete. Please try again later.</string>
+
+    <string name="ondevice_htp_safe_expert_title_fmt">Safe Mode · Fallback to %1$s</string>
+    <string name="ondevice_htp_safe_expert_body_fmt">FastRPC circuit breaker tripped to prevent crashes; running safely on %1$s.</string>
+    <string name="ondevice_htp_safe_expert_btn">Reset HTP safe mode &amp; re-probe</string>
+    <string name="ondevice_htp_safe_expert_busy">Resetting safe mode &amp; re-probing…</string>
+    <string name="ondevice_htp_safe_expert_recovered">HTP safe mode cleared · Hardware probe refreshed.</string>
+    <string name="ondevice_htp_safe_expert_still_tripped_fmt">Safe mode remains tripped after re-probe; staying on %1$s.</string>
+    <string name="ondevice_htp_safe_expert_failed">Failed to reset HTP safe mode. Try again later.</string>
+
+    <string name="ondevice_engram_preflight_title_simple">Low-memory flash acceleration</string>
+    <string name="ondevice_engram_active_simple">Low-memory flash acceleration active</string>
+    <string name="ondevice_engram_upgrade_simple">Update acceleration component to save more memory</string>
+    <string name="ondevice_engram_preflight_title_expert">IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_active_expert_fmt">Native IQ4_NL Engram UFS offload active (ABI v3 · v%1$s)</string>
+    <string name="ondevice_engram_upgrade_expert_fmt">Engine pack v%1$s (ABI v2) · Upgrade to v%2$s for native IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_missing_expert_fmt">Install v%1$s engine pack (ABI v3) to enable native IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_hud_active_expert_fmt">IQ4_NL Engram UFS · Active (ABI v3 · v%1$s)</string>
+    <string name="ondevice_engram_hud_upgrade_expert_fmt">ABI v2 (v%1$s) · Upgrade to v%2$s for IQ4_NL UFS offload</string>
 </resources>

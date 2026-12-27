@@ -102,6 +102,8 @@ fun OnDeviceSettingsScreen(
     var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
     var upgradeFlowActive by rememberSaveable { mutableStateOf(false) }
     var freeingMemoryInProgress by remember { mutableStateOf(false) }
+    var hexagonActionInProgress by remember { mutableStateOf(false) }
+    var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
     var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
@@ -132,6 +134,29 @@ fun OnDeviceSettingsScreen(
         pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
         upgradeFlowActive = false
         controller.cancelInferPackBaseDownload()
+    }
+
+    fun triggerHexagonPackAction(action: () -> Unit) {
+        if (hexagonActionInProgress) return
+        scope.launch {
+            OnDeviceUiProjections.executePackActionGuarded(
+                isBusy = { hexagonActionInProgress },
+                setBusy = { hexagonActionInProgress = it },
+                action = { action() },
+            )
+        }
+    }
+
+    fun triggerResetHtpSafeMode() {
+        if (htpResetState.inProgress) return
+        scope.launch {
+            OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = htpResetState,
+                onStateChange = { htpResetState = it },
+                performReset = { controller.resetHtpSafeModeSync() },
+                isStillTrippedAfterReset = { controller.state.value.htpSafeModeTripped },
+            )
+        }
     }
 
     fun triggerFreeMemoryForPreflight(elasticLoaded: Boolean) {
@@ -286,6 +311,13 @@ fun OnDeviceSettingsScreen(
             onRunUfsBenchmark = { controller.runUfsReadBenchmark(forceRefresh = true) },
             onOpenLocalChat = onOpenLocalChat,
             onUnloadModel = { controller.unloadModel() },
+            onInstallHexagonPack = { triggerHexagonPackAction { controller.installHexagonPack() } },
+            onInstallStagedHexagonPack = { triggerHexagonPackAction { controller.installStagedHexagonPack() } },
+            onCancelHexagonPack = { controller.cancelHexagonPackDownload() },
+            onRemoveHexagonPack = { triggerHexagonPackAction { controller.removeHexagonPack() } },
+            hexagonActionInProgress = hexagonActionInProgress,
+            htpResetState = htpResetState,
+            onResetHtpSafeMode = { triggerResetHtpSafeMode() },
         )
 
         // 2. Android On-Device Model Center
@@ -869,7 +901,7 @@ fun OnDeviceSettingsScreen(
         )
     }
 
-    // Pre-Launch Preflight Sheet (UFS read speed / tight RAM / 8 GB block / v0.2.0 pack check)
+    // Pre-Launch Preflight Sheet (UFS read speed / tight RAM / 8 GB block / v0.3.0 pack check)
     launchPreflightTarget?.let { target ->
         val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
         val elasticLoaded = OnDeviceUiProjections.isElasticMoeActive(state)
