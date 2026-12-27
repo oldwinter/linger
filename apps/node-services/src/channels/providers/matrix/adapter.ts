@@ -48,6 +48,9 @@ import {
   matrixWhoAmI,
 } from "./rest.js";
 
+const MATRIX_MAX_COMPLETED_EVENTS = 2_000;
+const MATRIX_MAX_RETRY_ATTEMPTS = 2_000;
+
 export interface MatrixAdapterOptions {
   readonly bindingId: string;
   readonly homeserverUrl: string;
@@ -199,6 +202,7 @@ export class MatrixAdapter implements ChannelAdapter {
               consecutiveFailures = 0;
               this.#syncSince = first.next_batch;
               if (this.#syncSince) {
+                this.#retryAttempts.clear();
                 await ctx.onStatus({
                   runtimeStatus: "connected",
                   errorCode: null,
@@ -269,6 +273,7 @@ export class MatrixAdapter implements ChannelAdapter {
               consecutiveFailures = 0;
               if (response.next_batch) {
                 this.#syncSince = response.next_batch;
+                this.#retryAttempts.clear();
                 await ctx.onStatus({
                   runtimeStatus: "connected",
                   errorCode: null,
@@ -422,9 +427,13 @@ export class MatrixAdapter implements ChannelAdapter {
   }
 
   #markEventCompleted(externalId: string): void {
+    this.#retryAttempts.delete(externalId);
+    this.#completed.delete(externalId);
     this.#completed.add(externalId);
-    while (this.#completed.size > 2_000) {
-      this.#completed.delete(this.#completed.values().next().value!);
+    while (this.#completed.size > MATRIX_MAX_COMPLETED_EVENTS) {
+      const oldest = this.#completed.values().next().value;
+      if (oldest === undefined) break;
+      this.#completed.delete(oldest);
     }
   }
 
@@ -435,7 +444,13 @@ export class MatrixAdapter implements ChannelAdapter {
       if (markCompleted) this.#markEventCompleted(externalId);
       return true;
     }
+    this.#retryAttempts.delete(externalId);
     this.#retryAttempts.set(externalId, attempts);
+    while (this.#retryAttempts.size > MATRIX_MAX_RETRY_ATTEMPTS) {
+      const oldest = this.#retryAttempts.keys().next().value;
+      if (oldest === undefined) break;
+      this.#retryAttempts.delete(oldest);
+    }
     return false;
   }
 
@@ -506,7 +521,7 @@ export class MatrixAdapter implements ChannelAdapter {
       const code = extractMatrixPairingCode(body);
       if (!this.#remoteUserId) {
         if (!code || !ctx.onClaimPairing) {
-          this.#completed.add(externalId);
+          this.#markEventCompleted(externalId);
           return true;
         }
         const claimed = await ctx.onClaimPairing({
@@ -536,11 +551,11 @@ export class MatrixAdapter implements ChannelAdapter {
             });
           }
         }
-        this.#completed.add(externalId);
+        this.#markEventCompleted(externalId);
         return true;
       }
       if (!body && !content.url) {
-        this.#completed.add(externalId);
+        this.#markEventCompleted(externalId);
         return true;
       }
       const reply = content["m.relates_to"];
@@ -613,7 +628,6 @@ export class MatrixAdapter implements ChannelAdapter {
         return false;
       }
       this.#roomId = item.roomId;
-      this.#retryAttempts.delete(externalId);
       this.#markEventCompleted(externalId);
       return true;
     } catch (error) {
