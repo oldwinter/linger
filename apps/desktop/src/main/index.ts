@@ -149,6 +149,7 @@ import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { wireTeachTask } from "./teach-task/wire.js";
 import { wireGlobalDictation } from "./global-dictation-lingerx/wire.js";
+import { wireMeetingCallDetector } from "./meeting-call-detector-lingerx/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import {
@@ -1475,10 +1476,23 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     fetchImpl: outboundFetch,
     log,
   });
+  const meetingCallDetector = wireMeetingCallDetector({
+    config,
+    daemonDirectory,
+    sessionCookie: webSessionCookie,
+    isMeetingRecordingActive: () => windows.hasActiveMeetingRecording(),
+    isGlobalDictationActive: () => {
+      const state = globalDictation.getState().state;
+      return state === "listening" || state === "transcribing";
+    },
+    fetchImpl: outboundFetch,
+    log,
+  });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
     haptics.disposeSync();
     globalDictation.zeroizeAndDispose();
+    void meetingCallDetector.dispose();
   });
   const modules: Module[] = [
     {
@@ -1529,6 +1543,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     }),
     wireTeachTask({ here }),
     globalDictation,
+    meetingCallDetector,
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
@@ -1719,6 +1734,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       dockVisibility.prepareQuit();
       haptics.prepareQuit();
       globalDictation.zeroizeAndDispose();
+      void meetingCallDetector.dispose();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1807,6 +1823,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   app.on("will-quit", () => {
     globalDictation.zeroizeAndDispose();
+    void meetingCallDetector.dispose();
   });
   try {
     await host.start();

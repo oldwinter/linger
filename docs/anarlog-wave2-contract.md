@@ -1,6 +1,6 @@
 # Anarlog Wave 2 Backend & Desktop Contract
 
-- **Status**: Section B2 frozen for Wave 2 Track A (`PR-W2-A2` Global Dictation UI); Sections B1 and B3 reserved for parallel Wave 2 PRs (`PR-W2-B1`, `PR-W2-B3`).
+- **Status**: Sections B2 and B3 frozen for Wave 2 Track A (`PR-W2-A2` Global Dictation UI, `PR-W2-A3` OS Call Auto-Detection & Countdown Banner); Section B1 reserved for parallel Wave 2 PR (`PR-W2-B1`).
 - **Scope**: 100% clean-room LingerX implementation on Electron (`apps/desktop`), TeamHub (`apps/teamhub`), Node Services (`apps/node-services`), and Voice Runtime (`apps/voice-runtime`). Zero code, assets, or patterns from non-MIT proprietary trees.
 
 ---
@@ -276,6 +276,126 @@ fallback_memory_only
 
 ---
 
-## Section B3: OS Call Auto-Detection & 5-Second Countdown Banner (`PR-W2-B3` — Reserved)
+## Section B3: OS Call Auto-Detection, 5-Second Countdown Banner & Floating Voice Window Focus Protection (`PR-W2-B3` — Frozen)
 
-> Placeholder reserved for `PR-W2-B3` (AN5: metadata-only OS microphone occupancy detection without capturing audio, configurable delay & excluded apps, DND respect, 5-second countdown event with `transcription_destination: "local" | "cloud"`, opt-in call-end auto-stop, and non-focus-stealing floating recording bar polish).
+- **Status**: Frozen for Wave 2 Track A (`Settings > Voice` Call Auto-Detection settings + unrecorded meeting note 5-second countdown banner)
+- **Source-of-Truth Files**:
+  - Shared API & IPC contract: [meeting-call-detector-api.ts](../apps/desktop/src/shared/meeting-call-detector-api.ts)
+  - Desktop preload bridge: [index.ts](../apps/desktop/src/preload/index.ts)
+  - Recognized meeting apps catalog & exclusion matching: [catalog.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/catalog.ts)
+  - Metadata-only OS probes & bounded subprocess hygiene: [platform-probes.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/platform-probes.ts)
+  - Pure state-machine & fail-closed attribution rules: [state-machine.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/state-machine.ts)
+  - Main-process controller & lifecycle module: [controller.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/controller.ts)
+  - Origin-checked IPC handlers: [ipc.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/ipc.ts)
+  - Electron host wiring: [wire.ts](../apps/desktop/src/main/meeting-call-detector-lingerx/wire.ts)
+  - Floating voice window focus protection & workArea rebound: [voice-window.ts](../apps/desktop/src/main/voice-window.ts)
+
+### B3.1 Privacy Guarantee & Platform Capability Declaration
+
+- **Strict Metadata-Only Privacy Guarantee**: OS call detection probes ONLY microphone-occupancy and running-process / Do-Not-Disturb metadata. The detector **NEVER** opens an audio input stream, **NEVER** records, buffers, or inspects audio samples, and **NEVER** invokes audio-capture utilities (`rec`, `sox`, `ffmpeg`, `arecord`, `parec`, `pw-record`).
+- **Process Hygiene**: Every OS probe child process rejects pre-aborted `AbortSignal`s prior to spawn, passes explicit `windowsHide: true`, caps stdout/stderr buffers, enforces a bounded timeout, escalates `SIGTERM -> SIGKILL` across its process group on timeout/abort, and awaits clean teardown on `dispose()`.
+- **Honest Platform Capability Declaration** (`platformCapability`):
+  - `darwin`: `{ supported: true, platform: "darwin", mode: "native_coreaudio_probe" }` — inspects `ioreg -r -w0 -c IOAudioEngine` (`IOAudioStreamDirection = 1` + `IOAudioEngineState = 1`) and `pmset -g assertions` (input-only assertions, never music/output playback), resolves running meeting apps via read-only `NSWorkspace.sharedWorkspace.runningApplications`, and reads Focus/DND state from `~/Library/DoNotDisturb/DB/Assertions.json`.
+  - `win32`: `{ supported: true, platform: "win32", mode: "windows_audio_session_probe" }` — hidden PowerShell (`windowsHide: true`) read-only query of `HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (`LastUsedTimeStop == 0`) cross-checked with live `Get-Process` entries + optional browser `MainWindowTitle` call hints + Quiet Hours / Notification settings registry check.
+  - `linux`: `{ supported: true, platform: "linux", mode: "linux_pipewire_pulse_probe" }` when `pactl` (PulseAudio / PipeWire-Pulse `pactl list source-outputs`, skipping `Corked: yes` and meter monitors) or `wpctl` (`wpctl status`) is available; otherwise degrades honestly to `{ supported: false, platform: "linux", mode: "unsupported", reason: "..." }` and never polls blindly.
+  - Other platforms: `{ supported: false, platform, mode: "unsupported", reason: "..." }`.
+
+### B3.2 Preload Surface (`window.lingerDesktop.meetingCallDetector`)
+
+Exposed exclusively to the authenticated main-frame LingerX SPA through `contextBridge.exposeInMainWorld("lingerDesktop", ...)`. All calls pass through `DesktopIpcModule`'s origin + `mainFrame` check, `rejectForbiddenKeys(...)`, and strict Zod `.strict()` schemas.
+
+```ts
+export interface DesktopMeetingCallDetectorApi {
+  getSettings(): Promise<MeetingCallDetectorSettings>;
+  updateSettings(
+    patch: MeetingCallDetectorSettingsPatch,
+  ): Promise<MeetingCallDetectorSettings>;
+  getState(): Promise<MeetingCallDetectorStateSnapshot>;
+  getCapability(): Promise<MeetingCallDetectorPlatformCapability>;
+  reportMeetingNoteContext(
+    context: MeetingNoteContextInput,
+  ): Promise<MeetingCallDetectorStateSnapshot>;
+  startNow(countdownId: string): Promise<MeetingCallDetectorActionResult>;
+  skipCurrentCall(
+    countdownId: string,
+  ): Promise<MeetingCallDetectorActionResult>;
+  subscribeState(
+    listener: (state: MeetingCallDetectorStateSnapshot) => void,
+  ): () => void;
+  subscribeEvents(
+    listener: (event: MeetingCallDetectorEvent) => void,
+  ): () => void;
+}
+```
+
+### B3.3 Electron IPC Channels (`MEETING_CALL_DETECTOR_IPC`)
+
+| Preload Method                                          | IPC Channel                               | Direction          | Input Validation                                      |
+| ------------------------------------------------------- | ----------------------------------------- | ------------------ | ----------------------------------------------------- |
+| `meetingCallDetector.getSettings()`                     | `meeting-call-detector.get-settings`      | `invoke`           | None                                                  |
+| `meetingCallDetector.updateSettings(patch)`             | `meeting-call-detector.update-settings`   | `invoke`           | Strict Zod `.strict()` + `rejectForbiddenKeys`        |
+| `meetingCallDetector.getState()`                        | `meeting-call-detector.get-state`         | `invoke`           | None                                                  |
+| `meetingCallDetector.getCapability()`                   | `meeting-call-detector.get-capability`    | `invoke`           | None                                                  |
+| `meetingCallDetector.reportMeetingNoteContext(context)` | `meeting-call-detector.report-context`    | `invoke`           | Strict Zod `.strict()` + `rejectForbiddenKeys`        |
+| `meetingCallDetector.startNow(countdownId)`             | `meeting-call-detector.start-now`         | `invoke`           | Non-empty control-char-free string (`<= 128` chars)   |
+| `meetingCallDetector.skipCurrentCall(countdownId)`      | `meeting-call-detector.skip-current-call` | `invoke`           | Non-empty control-char-free string (`<= 128` chars)   |
+| `meetingCallDetector.subscribeState(listener)`          | `meeting-call-detector.state.event`       | `main -> renderer` | Pushed only to verified main-frame `serverUrl` origin |
+| `meetingCallDetector.subscribeEvents(listener)`         | `meeting-call-detector.event`             | `main -> renderer` | Pushed only to verified main-frame `serverUrl` origin |
+
+### B3.4 Settings Schema & Defaults
+
+Persisted in `<userData>/config.json` under optional `meetingCallDetector`:
+
+| Field                  | Type       | Default | Validation Rules                                                                                                        |
+| ---------------------- | ---------- | ------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | `boolean`  | `false` | Opt-in default disabled so upgrades never surprise users with popups.                                                   |
+| `detectDelaySeconds`   | `number`   | `15`    | Integer `5`..`120`. Target non-excluded meeting app must hold active mic continuously for this duration before trigger. |
+| `excludedApps`         | `string[]` | `[]`    | Up to `100` entries (`<= 128` chars each, no control chars); normalized & deduplicated case-insensitively.              |
+| `autoStopOnCallEnd`    | `boolean`  | `false` | Opt-in automatic recording stop when a monitored meeting app releases the mic past the debounce grace period.           |
+| `autoStopGraceSeconds` | `number`   | `10`    | Integer `5`..`60` (default `10`). Sustained mic-release debounce protecting against Bluetooth/headset switch drops.     |
+| `respectDoNotDisturb`  | `boolean`  | `true`  | Suppresses countdown triggers while OS Focus / Do-Not-Disturb / Quiet Hours is active.                                  |
+
+Unknown fields and forbidden keys (`__proto__`, `constructor`, `prototype`) are rejected fail-closed.
+
+### B3.5 Event Payloads & Honest Cloud Attribution
+
+```ts
+export interface DetectedMeetingApp {
+  readonly id: string;
+  readonly name: string;
+  readonly bundleId?: string;
+  readonly executable?: string;
+}
+
+export interface MeetingCallCountdownPayload {
+  readonly countdownId: string;
+  readonly sessionId: string;
+  readonly meetingId: string;
+  readonly countdown_seconds: number; // 5 -> 0
+  readonly total_countdown_seconds: 5;
+  readonly detected_app: DetectedMeetingApp;
+  readonly transcription_destination: "local" | "cloud";
+  readonly providerLabel: string;
+  readonly reason: MeetingCallDetectorReason;
+  readonly startedAtMs: number;
+  readonly expiresAtMs: number;
+}
+```
+
+- **Countdown Events** (`meeting-call-detector.event`):
+  - `countdown_started` (`countdown.countdown_seconds = 5`, `detected_app`, `transcription_destination: "local" | "cloud"`)
+  - `countdown_tick` (`countdown.countdown_seconds = 4..0`)
+  - `countdown_cancelled` (`reason`: `"note_switched" | "screen_locked" | "call_ended" | "user_skipped" | "dnd_active" | "app_excluded" | "already_recording" | "dictation_active" | "disabled" | "disposed"`)
+  - `auto_capture_triggered` (`reason`: `"countdown_completed" | "user_started_now"`, carries `detected_app`, `transcription_destination`, `sessionId`, `meetingId`, `countdownId`)
+- **Auto-Stop Events** (`meeting-call-detector.event`, only when `autoStopOnCallEnd === true` and an active recording was paired with a detected OS call):
+  - `auto_stop_pending` (`graceSecondsRemaining`, `totalGraceSeconds`, `detected_app`, `reason: "call_ended"`)
+  - `auto_stop_cancelled` (`reason`: `"active_call_detected"` on Bluetooth/headset reconnect, `"recording_stopped"`, `"disabled"`, `"disposed"`)
+  - `auto_stop_triggered` (`autoStopTriggered: true`, `sessionId`, `meetingId`, `detected_app`, `reason: "call_ended"` — emitted strictly once per ended call session)
+- **Fail-Closed `transcription_destination` Rule**: Resolved from the active local-first ASR route (`DefaultGlobalDictationAsrClient.resolveRoute`) and renderer note context. If either source indicates `"cloud"`, or if local ASR readiness cannot be confirmed, `transcription_destination` fails closed to `"cloud"` so Track A renders a high-contrast disclosure that audio uploads to the selected cloud provider.
+- **Session Suppression & Re-Arming**: `skipCurrentCall(countdownId)` suppresses countdowns for the remainder of the current call `sessionId`; once the call ends (microphone released), the detector re-arms cleanly for the next call.
+- **Instant Cancellation Triggers**: Switching away from the unrecorded meeting note (`note_switched`), system screen lock/suspend (`screen_locked`), call hangup (`call_ended`), manual recording start (`already_recording`), DND activation (`dnd_active`), app exclusion (`app_excluded`), or Global Dictation activation (`dictation_active`) immediately cancel any running countdown.
+
+### B3.6 Floating Recording Window Focus Protection (`voice-window.ts`)
+
+- **Non-Focus-Stealing Creation & Reveal (`showInactive`)**: On macOS (`darwin`) and Windows (`win32`), `voiceWindowOptions(...)` creates floating recording and Voice Mode island windows with `show: false`, positions them within the target display's `workArea`, and reveals/restores/nudges them strictly via `showVoiceWindowInactive(...)` (`child.showInactive()` + `setAlwaysOnTop(true, level)`), ensuring the floating recording bar never steals keyboard focus from Zoom, Microsoft Teams, Feishu/Lark, Tencent Meeting, or the main LingerX window.
+- **Multi-Display `workArea` Clamping & Rebound**: `clampVoiceWindowBounds(...)` and `reboundVoiceWindowBounds(...)` clamp the floating window strictly inside `screen.getDisplayMatching(bounds).workArea` (including negative multi-monitor coordinates, macOS menubar/Dock insets, and Windows taskbar insets) on creation, post-drag `moved` events, `show`/`restore`, and `screen` hotplug/resolution changes (`display-added`, `display-removed`, `display-metrics-changed`).

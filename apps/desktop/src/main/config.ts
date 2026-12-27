@@ -38,6 +38,17 @@ import {
   GLOBAL_DICTATION_MODES,
 } from "../shared/global-dictation-api.js";
 import {
+  MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS,
+  MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS,
+  MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS,
+  MEETING_CALL_DETECTOR_MAX_EXCLUDED_APP_CHARS,
+  MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS,
+  MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS,
+  normalizeExcludedApps,
+} from "../shared/meeting-call-detector-api.js";
+import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
   POINT_CHAT_AUTO_CLOSE_MODES,
@@ -798,6 +809,77 @@ const globalDictationConfigTolerant = z.object({
 });
 export type GlobalDictationConfig = z.infer<typeof globalDictationConfigStrict>;
 
+const meetingCallDetectorConfigStrict = z.object({
+  enabled: z.boolean().default(false),
+  detectDelaySeconds: z
+    .number()
+    .int()
+    .min(MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS)
+    .max(MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS)
+    .default(MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS),
+  excludedApps: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(MEETING_CALL_DETECTOR_MAX_EXCLUDED_APP_CHARS),
+    )
+    .max(MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS)
+    .default([]),
+  autoStopOnCallEnd: z.boolean().default(false),
+  autoStopGraceSeconds: z
+    .number()
+    .int()
+    .min(MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS)
+    .max(MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS)
+    .default(MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS),
+  respectDoNotDisturb: z.boolean().default(true),
+});
+
+const meetingCallDetectorConfigTolerant = z.object({
+  enabled: z.boolean().default(false).catch(false),
+  detectDelaySeconds: z
+    .number()
+    .int()
+    .min(MEETING_CALL_DETECTOR_MIN_DELAY_SECONDS)
+    .max(MEETING_CALL_DETECTOR_MAX_DELAY_SECONDS)
+    .default(MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS)
+    .catch(MEETING_CALL_DETECTOR_DEFAULT_DELAY_SECONDS),
+  excludedApps: z
+    .preprocess(
+      (raw) =>
+        Array.isArray(raw)
+          ? normalizeExcludedApps(
+              raw.filter((item): item is string => typeof item === "string"),
+            )
+          : [],
+      z
+        .array(
+          z
+            .string()
+            .trim()
+            .min(1)
+            .max(MEETING_CALL_DETECTOR_MAX_EXCLUDED_APP_CHARS),
+        )
+        .max(MEETING_CALL_DETECTOR_MAX_EXCLUDED_APPS),
+    )
+    .default([])
+    .catch([]),
+  autoStopOnCallEnd: z.boolean().default(false).catch(false),
+  autoStopGraceSeconds: z
+    .number()
+    .int()
+    .min(MEETING_CALL_DETECTOR_MIN_AUTO_STOP_GRACE_SECONDS)
+    .max(MEETING_CALL_DETECTOR_MAX_AUTO_STOP_GRACE_SECONDS)
+    .default(MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS)
+    .catch(MEETING_CALL_DETECTOR_DEFAULT_AUTO_STOP_GRACE_SECONDS),
+  respectDoNotDisturb: z.boolean().default(true).catch(true),
+});
+export type MeetingCallDetectorConfig = z.infer<
+  typeof meetingCallDetectorConfigStrict
+>;
+
 const desktopConfigSharedStrictFields = {
   serverUrl: z.string().url().optional(),
   // Whether serverUrl points to a local server installed by this app, used to
@@ -869,6 +951,7 @@ export const strictDesktopConfig = z.object({
   watchPip: watchPipConfigStrict.optional(),
   pointChat: pointChatConfigStrict.optional(),
   globalDictation: globalDictationConfigStrict.optional(),
+  meetingCallDetector: meetingCallDetectorConfigStrict.optional(),
   shortcuts: desktopShortcutsStrictField,
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
@@ -975,6 +1058,11 @@ export const desktopConfig = z.object({
   // System-wide offline global dictation preferences (default disabled; never
   // stores dictated text or custom vocabulary on disk).
   globalDictation: globalDictationConfigTolerant.optional().catch(undefined),
+  // OS meeting call auto-detector preferences (opt-in default disabled; probes
+  // microphone-occupancy metadata only and never captures audio).
+  meetingCallDetector: meetingCallDetectorConfigTolerant
+    .optional()
+    .catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: desktopShortcutsTolerantField,

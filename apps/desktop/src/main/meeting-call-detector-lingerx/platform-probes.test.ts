@@ -1,0 +1,553 @@
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { isMeetingAppExcluded, matchMeetingApp } from "./catalog.js";
+import {
+  CallProbeAbortedError,
+  CallProbeTimeoutError,
+  createBoundedCommandRunner,
+  createDefaultMeetingCallProbe,
+  parseMacDndAssertions,
+  parseMacMicOccupancy,
+  parseMacRunningApps,
+  parsePactlSourceOutputs,
+  parseWindowsCallProbeOutput,
+  parseWpctlStatus,
+  type BoundedCommandRunner,
+  type ProbeSpawnFn,
+} from "./platform-probes.js";
+
+// Forbidden audio-capture binaries or native audio capture APIs.
+// Privacy invariant: the detector MUST NEVER open an audio stream or record.
+const FORBIDDEN_AUDIO_CAPTURE_PATTERN =
+  /\b(?:rec|sox|ffmpeg|arecord|parec|pw-record|AVAudioEngine|AudioQueueNewInput|waveInOpen|IAudioCaptureClient)\b/i;
+
+function createFakeChild(pid = 4242): {
+  readonly child: ChildProcess;
+  readonly stdout: EventEmitter;
+  readonly stderr: EventEmitter;
+  readonly killCalls: NodeJS.Signals[];
+  emitClose: (code: number | null) => void;
+  emitStdout: (text: string) => void;
+} {
+  const stdout = new EventEmitter();
+  const stderr = new EventEmitter();
+  const killCalls: NodeJS.Signals[] = [];
+  const child = Object.assign(new EventEmitter(), {
+    pid,
+    stdout,
+    stderr,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill: vi.fn((signal?: NodeJS.Signals) => {
+      if (signal) killCalls.push(signal);
+      return true;
+    }),
+  });
+  return {
+    child: child as unknown as ChildProcess,
+    stdout,
+    stderr,
+    killCalls,
+    emitClose: (code: number | null) => {
+      child.exitCode = code;
+      child.emit("close", code);
+    },
+    emitStdout: (text: string) => {
+      stdout.emit("data", Buffer.from(text, "utf8"));
+    },
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("meeting app catalog and exclusion matching", () => {
+  it("recognizes all default meeting apps across bundleIds, executables, and localized names", () => {
+    expect(
+      matchMeetingApp({ bundleId: "us.zoom.xos", name: "zoom.us" }),
+    ).toMatchObject({ id: "zoom", name: "Zoom" });
+
+    expect(
+      matchMeetingApp({
+        name: "\u817e\u8baf\u4f1a\u8bae",
+        executable: "WeMeetApp.exe",
+      }),
+    ).toMatchObject({ id: "tencent-meeting", name: "Tencent Meeting" });
+
+    expect(
+      matchMeetingApp({
+        bundleId: "com.electron.lark",
+        name: "\u98de\u4e66",
+      }),
+    ).toMatchObject({ id: "feishu-lark", name: "Feishu / Lark" });
+
+    expect(
+      matchMeetingApp({
+        bundleId: "MSTeams_8wekyb3d8bbwe",
+        executable: "ms-teams.exe",
+      }),
+    ).toMatchObject({ id: "microsoft-teams", name: "Microsoft Teams" });
+
+    expect(
+      matchMeetingApp({
+        bundleId: "com.tencent.xinWeChat",
+        name: "\u5fae\u4fe1",
+      }),
+    ).toMatchObject({ id: "wechat", name: "WeChat" });
+
+    expect(matchMeetingApp({ name: "Slack" })).toMatchObject({
+      id: "slack",
+      name: "Slack",
+    });
+
+    expect(matchMeetingApp({ name: "Discord" })).toMatchObject({
+      id: "discord",
+      name: "Discord",
+    });
+
+    expect(
+      matchMeetingApp({ bundleId: "com.apple.FaceTime", name: "FaceTime" }),
+    ).toMatchObject({ id: "facetime", name: "FaceTime" });
+
+    expect(
+      matchMeetingApp({ executable: "CiscoCollabHost.exe" }),
+    ).toMatchObject({ id: "webex", name: "Webex" });
+  });
+
+  it("classifies browser calls with Google Meet / web-call hints and self-excludes LingerX & recorders", () => {
+    expect(
+      matchMeetingApp({
+        bundleId: "com.google.Chrome",
+        name: "Google Chrome",
+        windowTitle: "Meet - abc-defg-hij - Google Chrome",
+      }),
+    ).toMatchObject({ id: "google-meet", name: "Google Meet" });
+
+    expect(
+      matchMeetingApp({
+        bundleId: "com.google.Chrome",
+        name: "Google Chrome",
+      }),
+    ).toMatchObject({ id: "browser-call", name: "Google Chrome Call" });
+
+    // Self-exclusion: LingerX and audio capture tools are never treated as calls.
+    expect(
+      matchMeetingApp({
+        bundleId: "dev.oldwinter.lingerx.desktop",
+        name: "LingerX",
+      }),
+    ).toBeNull();
+    expect(
+      matchMeetingApp({ name: "Linger", executable: "linger" }),
+    ).toBeNull();
+    expect(matchMeetingApp({ executable: "ffmpeg" })).toBeNull();
+    expect(matchMeetingApp({ executable: "sox" })).toBeNull();
+  });
+
+  it("matches excludedApps case-insensitively by id, name, bundleId, executable, and catalog alias", () => {
+    const zoom = {
+      id: "zoom",
+      name: "Zoom",
+      bundleId: "us.zoom.xos",
+      executable: "C:\\Zoom\\Zoom.exe",
+    };
+    expect(isMeetingAppExcluded(zoom, ["ZOOM"])).toBe(true);
+    expect(isMeetingAppExcluded(zoom, ["us.zoom.xos"])).toBe(true);
+    expect(isMeetingAppExcluded(zoom, ["zoom.exe"])).toBe(true);
+    expect(isMeetingAppExcluded(zoom, ["Discord"])).toBe(false);
+
+    const tencent = {
+      id: "tencent-meeting",
+      name: "Tencent Meeting",
+      bundleId: "com.tencent.meeting",
+    };
+    expect(isMeetingAppExcluded(tencent, ["WeMeet"])).toBe(true);
+    expect(isMeetingAppExcluded(tencent, ["\u817e\u8baf\u4f1a\u8bae"])).toBe(
+      true,
+    );
+
+    const browserCall = {
+      id: "browser-call",
+      name: "Google Chrome Call",
+      bundleId: "com.google.Chrome",
+    };
+    expect(isMeetingAppExcluded(browserCall, ["Google Chrome"])).toBe(true);
+    expect(isMeetingAppExcluded(browserCall, ["chrome"])).toBe(true);
+  });
+});
+
+describe("pure OS metadata parsers", () => {
+  it("distinguishes macOS microphone input occupancy from output-only audio playback", () => {
+    const outputOnlyIoreg = `
+      +-o AppleHDAEngineOutput <class AppleHDAEngineOutput, id 0x100>
+        "IOAudioEngineState" = 1
+        +-o IOAudioStream <class IOAudioStream, id 0x101>
+          "IOAudioStreamDirection" = 0
+      +-o AppleHDAEngineInput <class AppleHDAEngineInput, id 0x102>
+        "IOAudioEngineState" = 0
+        +-o IOAudioStream <class IOAudioStream, id 0x103>
+          "IOAudioStreamDirection" = 1
+    `;
+    expect(parseMacMicOccupancy(outputOnlyIoreg, "")).toEqual({
+      micActive: false,
+      assertionPids: [],
+    });
+
+    const micActiveIoreg = `
+      +-o AppleHDAEngineInput:1F,3 <class AppleHDAEngineInput, id 0x200>
+        "IOAudioEngineState" = 1
+        +-o IOAudioStream <class IOAudioStream, id 0x201>
+          "IOAudioStreamDirection" = 1
+    `;
+    const pmsetWithZoom = `
+      Listed by owning process:
+        pid 412(coreaudiod): [0x001] PreventUserIdleSystemSleep named: "com.apple.audio.BuiltInMicrophoneDevice.audio-in"
+        pid 9001(zoom.us): [0x002] PreventUserIdleDisplaySleep named: "Zoom meeting active"
+    `;
+    const occupancy = parseMacMicOccupancy(micActiveIoreg, pmsetWithZoom);
+    expect(occupancy.micActive).toBe(true);
+    expect(occupancy.assertionPids).toContain(9001);
+
+    // Prioritizes apps holding active pmset assertions when multiple apps are open.
+    const apps = parseMacRunningApps(
+      JSON.stringify([
+        { pid: 1001, bundleId: "com.tinyspeck.slackmacgap", name: "Slack" },
+        { pid: 9001, bundleId: "us.zoom.xos", name: "zoom.us" },
+      ]),
+      occupancy.assertionPids,
+    );
+    expect(apps.map((app) => app.id)).toEqual(["zoom", "slack"]);
+  });
+
+  it("parses macOS Focus/Do-Not-Disturb Assertions.json safely", () => {
+    expect(
+      parseMacDndAssertions(
+        JSON.stringify({
+          data: [{ storeAssertionRecords: [{ assertionUUID: "abc" }] }],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      parseMacDndAssertions(
+        JSON.stringify({ data: [{ storeAssertionRecords: [] }] }),
+      ),
+    ).toBe(false);
+    expect(parseMacDndAssertions("not-json")).toBe(false);
+  });
+
+  it("parses Windows CapabilityAccessManager JSON output and Focus Assist state", () => {
+    const parsed = parseWindowsCallProbeOutput(
+      JSON.stringify({
+        micActive: true,
+        dndActive: true,
+        apps: [
+          {
+            name: "Zoom",
+            bundleId: "",
+            executable:
+              "C:\\Users\\alice\\AppData\\Roaming\\Zoom\\bin\\Zoom.exe",
+            windowTitle: "Zoom Meeting",
+          },
+          {
+            name: "chrome",
+            bundleId: "",
+            executable:
+              "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            windowTitle: "Meet - team-sync - Google Chrome",
+          },
+        ],
+      }),
+    );
+    expect(parsed.micActive).toBe(true);
+    expect(parsed.dndActive).toBe(true);
+    expect(parsed.activeApps.map((a) => a.id)).toEqual(["zoom", "google-meet"]);
+
+    // PowerShell 5.1 ConvertTo-Json single-object unwrap resilience.
+    const singleObjParsed = parseWindowsCallProbeOutput(
+      JSON.stringify({
+        micActive: true,
+        dndActive: false,
+        apps: {
+          name: "WeMeetApp",
+          bundleId: "",
+          executable: "C:\\Program Files\\WeMeet\\WeMeetApp.exe",
+          windowTitle: "Tencent Meeting",
+        },
+      }),
+    );
+    expect(singleObjParsed.micActive).toBe(true);
+    expect(singleObjParsed.activeApps.map((a) => a.id)).toEqual([
+      "tencent-meeting",
+    ]);
+
+    expect(parseWindowsCallProbeOutput("{bad")).toEqual({
+      micActive: false,
+      activeApps: [],
+      dndActive: false,
+      rawClientCount: 0,
+    });
+  });
+
+  it("parses Linux pactl source-outputs (skipping corked/meter streams) and wpctl status", () => {
+    const pactlStdout = `
+Source Output #11
+\tDriver: protocol-native.c
+\tCorked: yes
+\tProperties:
+\t\tapplication.name = "Zoom"
+\t\tapplication.process.binary = "zoom"
+
+Source Output #12
+\tDriver: protocol-native.c
+\tCorked: no
+\tProperties:
+\t\tapplication.id = "org.PulseAudio.pavucontrol"
+\t\tmedia.name = "Peak detect"
+
+Source Output #13
+\tDriver: protocol-native.c
+\tCorked: no
+\tProperties:
+\t\tmedia.name = "WEBRTC VoiceEngine"
+\t\tapplication.name = "Feishu"
+\t\tapplication.process.binary = "feishu"
+\t\tapplication.process.id = "5521"
+`;
+    const pactlClients = parsePactlSourceOutputs(pactlStdout);
+    expect(pactlClients).toHaveLength(1);
+    expect(pactlClients[0]).toMatchObject({
+      name: "Feishu",
+      executable: "feishu",
+      pid: 5521,
+    });
+
+    const wpctlStdout = `
+PipeWire 'pipewire-0' [1.0.3]
+Audio
+ ├─ Devices:
+ │      42. Built-in Audio
+ └─ Streams:
+        81. Spotify
+             82. output_FL       > Built-in Audio:playback_FL [active]
+        95. Discord
+             96. input_FL        < Built-in Audio:capture_FL [active]
+Video
+ └─ Streams:
+`;
+    const wpctlClients = parseWpctlStatus(wpctlStdout);
+    expect(wpctlClients).toEqual([{ name: "Discord", executable: "Discord" }]);
+  });
+});
+
+describe("bounded command runner hygiene and zero-audio-capture privacy", () => {
+  it("passes windowsHide: true on every spawn and rejects pre-aborted signals without spawning", async () => {
+    const spawnSpy = vi.fn<ProbeSpawnFn>(() => {
+      const fake = createFakeChild(101);
+      queueMicrotask(() => {
+        fake.emitStdout("ok");
+        fake.emitClose(0);
+      });
+      return fake.child;
+    });
+
+    const runner = createBoundedCommandRunner({
+      platform: "win32",
+      spawnImpl: spawnSpy,
+    });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      runner.run("powershell.exe", ["-Command", "1"], {
+        signal: aborted.signal,
+      }),
+    ).rejects.toBeInstanceOf(CallProbeAbortedError);
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    const res = await runner.run("powershell.exe", ["-Command", "1"]);
+    expect(res.stdout).toBe("ok");
+    expect(spawnSpy).toHaveBeenCalledOnce();
+    expect(spawnSpy.mock.calls[0]![2]).toMatchObject({
+      windowsHide: true,
+      detached: false,
+    });
+  });
+
+  it("escalates SIGTERM -> SIGKILL across process group when a probe hangs past timeout", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeChild(7777);
+    const groupKills: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+
+    const runner = createBoundedCommandRunner({
+      platform: "darwin",
+      timeoutMs: 100,
+      sigkillGraceMs: 50,
+      exitWaitMs: 50,
+      spawnImpl: () => fake.child,
+      killProcessGroup: (pid, signal) => {
+        groupKills.push({ pid, signal });
+        if (signal === "SIGKILL") {
+          fake.emitClose(null);
+        }
+      },
+    });
+
+    const pending = runner.run("ioreg", ["-r", "-c", "IOAudioEngine"]);
+    const rejection = expect(pending).rejects.toBeInstanceOf(
+      CallProbeTimeoutError,
+    );
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(groupKills).toEqual([{ pid: 7777, signal: "SIGTERM" }]);
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(groupKills).toEqual([
+      { pid: 7777, signal: "SIGTERM" },
+      { pid: 7777, signal: "SIGKILL" },
+    ]);
+
+    await rejection;
+  });
+
+  it("terminates active child processes on dispose() and refuses subsequent spawns", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeChild(8888);
+    const groupKills: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+
+    const runner = createBoundedCommandRunner({
+      platform: "linux",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 40,
+      exitWaitMs: 40,
+      spawnImpl: () => fake.child,
+      killProcessGroup: (pid, signal) => {
+        groupKills.push({ pid, signal });
+        if (signal === "SIGTERM") fake.emitClose(null);
+      },
+    });
+
+    const inFlight = runner.run("pactl", ["list", "source-outputs"]);
+    // Absorb expected abort/close settlement once disposed.
+    inFlight.catch(() => undefined);
+
+    const disposePromise = runner.dispose();
+    await vi.advanceTimersByTimeAsync(10);
+    await disposePromise;
+
+    expect(groupKills).toEqual([{ pid: 8888, signal: "SIGTERM" }]);
+    await expect(runner.run("pactl", ["info"])).rejects.toBeInstanceOf(
+      CallProbeAbortedError,
+    );
+  });
+
+  it("never invokes audio recording binaries or audio capture APIs across macOS, Windows, and Linux probes", async () => {
+    const recordedCommands: Array<{
+      readonly file: string;
+      readonly args: readonly string[];
+    }> = [];
+
+    const mockRunner: BoundedCommandRunner = {
+      run: async (file, args) => {
+        recordedCommands.push({ file, args });
+        if (file === "ioreg") {
+          return {
+            stdout:
+              '+-o Mic <class IOAudioEngine>\n"IOAudioEngineState" = 1\n"IOAudioStreamDirection" = 1',
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (file === "pmset") {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (file === "osascript") {
+          return {
+            stdout: JSON.stringify([
+              { pid: 10, bundleId: "us.zoom.xos", name: "zoom.us" },
+            ]),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (file === "powershell.exe") {
+          return {
+            stdout: JSON.stringify({
+              micActive: true,
+              dndActive: false,
+              apps: [{ name: "Zoom", executable: "Zoom.exe" }],
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (file === "pactl" && args[0] === "info") {
+          return { stdout: "Server Name: PulseAudio", stderr: "", exitCode: 0 };
+        }
+        if (file === "pactl" && args[0] === "list") {
+          return {
+            stdout: 'Source Output #1\nCorked: no\napplication.name = "Zoom"\n',
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", stderr: "", exitCode: 1 };
+      },
+      dispose: async () => undefined,
+    };
+
+    for (const platform of ["darwin", "win32", "linux"] as const) {
+      const probe = createDefaultMeetingCallProbe({
+        platform,
+        runner: mockRunner,
+        readDndFile: () => JSON.stringify({ data: [] }),
+      });
+      const cap = await probe.getCapability();
+      expect(cap.supported).toBe(true);
+      const res = await probe.probe();
+      expect(res.micActive).toBe(true);
+      expect(res.activeApps[0]?.id).toBe("zoom");
+    }
+
+    expect(recordedCommands.length).toBeGreaterThanOrEqual(6);
+    for (const cmd of recordedCommands) {
+      const combined = `${cmd.file} ${cmd.args.join(" ")}`;
+      expect(
+        FORBIDDEN_AUDIO_CAPTURE_PATTERN.test(combined),
+        `Probe must never invoke audio capture command/API: ${combined}`,
+      ).toBe(false);
+    }
+  });
+
+  it("degrades honestly to unsupported on Linux without pactl/wpctl and on unknown platforms", async () => {
+    const failingRunner: BoundedCommandRunner = {
+      run: async () => ({ stdout: "", stderr: "not found", exitCode: 127 }),
+      dispose: async () => undefined,
+    };
+
+    const linuxProbe = createDefaultMeetingCallProbe({
+      platform: "linux",
+      runner: failingRunner,
+    });
+    expect(await linuxProbe.getCapability()).toEqual({
+      supported: false,
+      platform: "linux",
+      mode: "unsupported",
+      reason: expect.stringContaining("pactl"),
+    });
+
+    const freebsdProbe = createDefaultMeetingCallProbe({
+      platform: "freebsd",
+      runner: failingRunner,
+    });
+    expect(await freebsdProbe.getCapability()).toEqual({
+      supported: false,
+      platform: "freebsd",
+      mode: "unsupported",
+      reason: expect.stringContaining("freebsd"),
+    });
+  });
+});
