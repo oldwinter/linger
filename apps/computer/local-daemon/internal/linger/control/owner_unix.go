@@ -22,7 +22,7 @@ func OwnerStopped(ctx context.Context, stateDirectory string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return ownerStoppedWith(ctx, owner, readProcessTable, probeProcess, groupExists)
+	return ownerStoppedWith(ctx, owner, readProcessTable, probeProcess, probeProcessGroup)
 }
 
 func ownerStoppedWith(
@@ -30,24 +30,39 @@ func ownerStoppedWith(
 	owner Owner,
 	readTable func(context.Context) (processTable, error),
 	probePID func(int) error,
-	probeGroup func(int) bool,
+	probeGroup func(int) error,
 ) (bool, error) {
 	table, err := readTable(ctx)
 	if err != nil {
 		return false, err
 	}
-	if err := checkIndeterminatePID(table, owner.PID, probePID); err != nil {
-		return false, err
-	}
-	if err := checkIndeterminatePID(table, owner.ProcessGroupID, probePID); err != nil {
-		return false, err
-	}
-	for _, record := range table.processes {
-		if record.PID == owner.PID && !record.terminal() {
+	if root, found := find(table, owner.PID); found {
+		if !root.terminal() {
 			return false, nil
 		}
+	} else {
+		pidErr := probePID(owner.PID)
+		if pidErr == nil || errors.Is(pidErr, syscall.EPERM) {
+			return false, nil
+		}
+		if !errors.Is(pidErr, syscall.ESRCH) {
+			return false, errors.New("unable to inspect Computer processes")
+		}
+		if table.denied(owner.PID) {
+			return false, errors.New("unable to inspect Computer processes")
+		}
 	}
-	return !probeGroup(owner.ProcessGroupID), nil
+	groupErr := probeGroup(owner.ProcessGroupID)
+	if groupErr == nil || errors.Is(groupErr, syscall.EPERM) {
+		return false, nil
+	}
+	if !errors.Is(groupErr, syscall.ESRCH) {
+		return false, errors.New("unable to inspect Computer processes")
+	}
+	if table.denied(owner.ProcessGroupID) {
+		return false, errors.New("unable to inspect Computer processes")
+	}
+	return true, nil
 }
 
 // StopOwner terminates the recorded Daemon generation, its descendants and its
@@ -71,14 +86,16 @@ func probeProcess(pid int) error {
 	return syscall.Kill(pid, 0)
 }
 
-func groupExists(group int) bool {
-	err := syscall.Kill(-group, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+func probeProcessGroup(group int) error {
+	if group <= 0 {
+		return syscall.ESRCH
+	}
+	return syscall.Kill(-group, 0)
 }
 
 // checkIndeterminatePID fails closed when pid could not be inspected due to a
-// /proc permission denial or when pid is omitted from the snapshot yet probing
-// it returns EPERM (for example, a hidden foreign PID under hidepid=2).
+// /proc permission denial or when pid is omitted from the snapshot and probing
+// it does not affirmatively confirm absence with ESRCH.
 func checkIndeterminatePID(table processTable, pid int, probePID func(int) error) error {
 	if pid <= 0 {
 		return nil
@@ -86,24 +103,75 @@ func checkIndeterminatePID(table processTable, pid int, probePID func(int) error
 	if table.denied(pid) {
 		return errors.New("unable to inspect Computer processes")
 	}
-	if _, found := find(table, pid); !found && errors.Is(probePID(pid), syscall.EPERM) {
+	if _, found := find(table, pid); found {
+		return nil
+	}
+	if err := probePID(pid); !errors.Is(err, syscall.ESRCH) {
 		return errors.New("unable to inspect Computer processes")
 	}
 	return nil
 }
 
+type groupAbsenceStatus int
+
+const (
+	groupVerifiedGone groupAbsenceStatus = iota
+	groupAliveUnverified
+	groupProbeError
+)
+
+// verifyRecordedGroupAbsence confirms that no unidentified live process keeps
+// expected.ProcessGroupID alive before terminateProcessGroup reports success.
+// A visible different-generation leader means expected no longer owns the
+// numeric PGID, and a visible terminal-only member explains a nil group probe.
+func verifyRecordedGroupAbsence(
+	table processTable,
+	expected processRecord,
+	probeGroup func(int) error,
+) groupAbsenceStatus {
+	if expected.ProcessGroupID <= 0 {
+		return groupVerifiedGone
+	}
+	if leader, found := find(table, expected.ProcessGroupID); found &&
+		leader.ProcessGroupID == expected.ProcessGroupID &&
+		!leader.same(expected) {
+		return groupVerifiedGone
+	}
+	err := probeGroup(expected.ProcessGroupID)
+	if errors.Is(err, syscall.ESRCH) {
+		return groupVerifiedGone
+	}
+	if err == nil {
+		if hasTerminalGroupMember(table, expected.ProcessGroupID) {
+			return groupVerifiedGone
+		}
+		return groupAliveUnverified
+	}
+	return groupProbeError
+}
+
+func hasTerminalGroupMember(table processTable, group int) bool {
+	for _, record := range table.processes {
+		if record.ProcessGroupID == group && record.terminal() {
+			return true
+		}
+	}
+	return false
+}
+
 type trackedGroup struct {
-	expected  processRecord
-	processes map[int]processRecord
-	readTable func(context.Context) (processTable, error)
-	probePID  func(int) error
-	signalFn  func(int, syscall.Signal)
+	expected   processRecord
+	processes  map[int]processRecord
+	readTable  func(context.Context) (processTable, error)
+	probePID   func(int) error
+	probeGroup func(int) error
+	signalFn   func(int, syscall.Signal)
 }
 
 // terminateProcessGroup never signals a reused PID or a process group whose
 // live leader is a different generation.
 func terminateProcessGroup(ctx context.Context, expected processRecord, grace, force time.Duration) error {
-	return terminateProcessGroupWith(ctx, expected, grace, force, readProcessTable, probeProcess, sendSignal)
+	return terminateProcessGroupWith(ctx, expected, grace, force, readProcessTable, probeProcess, probeProcessGroup, sendSignal)
 }
 
 func terminateProcessGroupWith(
@@ -112,6 +180,7 @@ func terminateProcessGroupWith(
 	grace, force time.Duration,
 	readTable func(context.Context) (processTable, error),
 	probePID func(int) error,
+	probeGroup func(int) error,
 	signalFn func(int, syscall.Signal),
 ) error {
 	table, err := readTable(ctx)
@@ -136,14 +205,18 @@ func terminateProcessGroupWith(
 		return err
 	}
 	if !rootFound && len(group) == 0 {
+		if verifyRecordedGroupAbsence(table, expected, probeGroup) != groupVerifiedGone {
+			return errors.New("unable to inspect Computer processes")
+		}
 		return nil
 	}
 	tracked := trackedGroup{
-		expected:  expected,
-		processes: map[int]processRecord{},
-		readTable: readTable,
-		probePID:  probePID,
-		signalFn:  signalFn,
+		expected:   expected,
+		processes:  map[int]processRecord{},
+		readTable:  readTable,
+		probePID:   probePID,
+		probeGroup: probeGroup,
+		signalFn:   signalFn,
 	}
 	tracked.add(table, group)
 	if stopped, err := tracked.stopWithin(ctx, syscall.SIGTERM, grace); stopped || err != nil {
@@ -165,9 +238,6 @@ func (t *trackedGroup) checkIndeterminate(table processTable) error {
 	}
 	for _, proc := range t.processes {
 		if err := checkIndeterminatePID(table, proc.PID, t.probePID); err != nil {
-			return err
-		}
-		if err := checkIndeterminatePID(table, proc.ProcessGroupID, t.probePID); err != nil {
 			return err
 		}
 	}
@@ -211,9 +281,6 @@ func (t *trackedGroup) stopWithin(ctx context.Context, signal syscall.Signal, bu
 			return false, err
 		}
 		t.add(table, group)
-		if err := t.checkIndeterminate(table); err != nil {
-			return false, err
-		}
 		live := make([]processRecord, 0, len(t.processes))
 		for _, tracked := range t.processes {
 			if current, ok := find(table, tracked.PID); ok && current.same(tracked) && !current.terminal() {
@@ -221,7 +288,22 @@ func (t *trackedGroup) stopWithin(ctx context.Context, signal syscall.Signal, bu
 			}
 		}
 		if len(group) == 0 && len(live) == 0 {
-			return true, nil
+			switch verifyRecordedGroupAbsence(table, t.expected, t.probeGroup) {
+			case groupVerifiedGone:
+				return true, nil
+			case groupProbeError:
+				return false, errors.New("unable to inspect Computer processes")
+			case groupAliveUnverified:
+				if !time.Now().Before(deadline) {
+					return false, errors.New("unable to inspect Computer processes")
+				}
+				select {
+				case <-ctx.Done():
+					return false, ctx.Err()
+				case <-time.After(min(25*time.Millisecond, time.Until(deadline))):
+				}
+				continue
+			}
 		}
 		signalled := map[int]bool{}
 		for _, member := range group {
@@ -262,7 +344,7 @@ func ownedGroup(table processTable, expected processRecord, probePID func(int) e
 		return nil, errors.New("unable to inspect Computer processes")
 	}
 	leader, leaderFound := find(table, expected.ProcessGroupID)
-	if leaderFound && !leader.same(expected) {
+	if leaderFound && leader.ProcessGroupID == expected.ProcessGroupID && !leader.same(expected) {
 		return nil, nil
 	}
 	var members []processRecord
