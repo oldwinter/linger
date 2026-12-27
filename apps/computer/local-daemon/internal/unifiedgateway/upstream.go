@@ -1493,9 +1493,32 @@ func (c *cancelClosingReadCloser) Close() error {
 	return c.closeUnderlying()
 }
 
+// isValidOMLXRequestID enforces the same strict unmodified request-ID grammar
+// as localmodels.AbortOMLXRequest: non-empty, <= 256 bytes, unchanged by
+// strings.TrimSpace (rejecting ASCII and non-ASCII whitespace such as U+00A0,
+// U+0085, U+2000, and U+3000), no dot-segment traversal, and ASCII allowlist
+// [A-Za-z0-9._:-].
+func isValidOMLXRequestID(requestID string) bool {
+	trimmed := strings.TrimSpace(requestID)
+	if trimmed == "" || len(trimmed) > 256 || trimmed == "." || trimmed == ".." || trimmed != requestID {
+		return false
+	}
+	if strings.Contains(trimmed, "..") {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // newOMLXAbortLauncher returns a sync.Once-guarded async launcher that posts a
 // single-request /abort to a local oMLX server when the response belongs to
-// oMLX and carries a non-empty X-oMLX-Request-ID header.
+// oMLX and carries a valid, unmodified X-oMLX-Request-ID header.
 func newOMLXAbortLauncher(
 	ctx context.Context,
 	client *http.Client,
@@ -1508,8 +1531,8 @@ func newOMLXAbortLauncher(
 	if !strings.EqualFold(strings.TrimSpace(model.Engine), localmodels.EngineOMLX) {
 		return nil
 	}
-	reqID := strings.TrimSpace(resp.Header.Get(localmodels.OMLXRequestIDHeader))
-	if reqID == "" {
+	reqID := resp.Header.Get(localmodels.OMLXRequestIDHeader)
+	if !isValidOMLXRequestID(reqID) {
 		return nil
 	}
 	var abortOnce sync.Once

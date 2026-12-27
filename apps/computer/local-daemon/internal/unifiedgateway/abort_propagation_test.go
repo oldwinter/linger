@@ -1573,3 +1573,350 @@ func TestUnifiedGatewayOMLXSlowFinalDownstreamFlushNoSpuriousAbort(t *testing.T)
 		})
 	}
 }
+
+func TestUnifiedGatewayOMLXWhitespaceRequestIDRejected(t *testing.T) {
+	t.Run("direct_launcher_rejects_whitespace_and_malformed_ids", func(t *testing.T) {
+		model := ModelInfo{
+			ID:          "qwen35-local",
+			ServedModel: "qwen35-local",
+			Engine:      localmodels.EngineOMLX,
+			BaseURL:     "http://127.0.0.1:18080/v1",
+			APIKey:      "omlx-test-key",
+		}
+
+		validResp := &http.Response{Header: http.Header{}}
+		validResp.Header.Set(localmodels.OMLXRequestIDHeader, "req-valid_1:2.3")
+		if launcher := newOMLXAbortLauncher(t.Context(), http.DefaultClient, model, validResp); launcher == nil {
+			t.Fatal("expected non-nil abort launcher for valid unmodified X-oMLX-Request-ID")
+		}
+
+		invalidIDs := []string{
+			"",
+			"\u00a0req-123",
+			"req-123\u00a0",
+			"\u00a0req-123\u00a0",
+			"\u0085req-123",
+			"\u2000req-123",
+			"\u3000req-123",
+			" req-123",
+			"req-123 ",
+			"\treq-123",
+			"req\u00a0123",
+			"req 123",
+			".",
+			"..",
+			"../unload",
+			"req/1",
+			"req%2f1",
+			strings.Repeat("a", 257),
+		}
+		var unexpectedHTTP atomic.Int32
+		noHTTPClient := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				unexpectedHTTP.Add(1)
+				return nil, errors.New("unexpected outbound HTTP request for invalid request ID")
+			}),
+		}
+		for _, badID := range invalidIDs {
+			resp := &http.Response{Header: http.Header{}}
+			resp.Header.Set(localmodels.OMLXRequestIDHeader, badID)
+			if launcher := newOMLXAbortLauncher(t.Context(), noHTTPClient, model, resp); launcher != nil {
+				t.Fatalf("newOMLXAbortLauncher accepted invalid X-oMLX-Request-ID %q, want nil", badID)
+			}
+			if err := localmodels.AbortOMLXRequest(t.Context(), noHTTPClient, model.BaseURL, model.APIKey, model.ServedModel, badID); err == nil {
+				t.Fatalf("localmodels.AbortOMLXRequest accepted invalid X-oMLX-Request-ID %q, want error", badID)
+			}
+		}
+		if got := unexpectedHTTP.Load(); got != 0 {
+			t.Fatalf("invalid X-oMLX-Request-ID validation made %d outbound HTTP calls, want 0", got)
+		}
+	})
+
+	endpoints := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "openai_chat",
+			path: "/v1/chat/completions",
+			body: `{"model":"qwen35-local","stream":true,"messages":[{"role":"user","content":"nbsp-check"}]}`,
+		},
+		{
+			name: "anthropic_messages",
+			path: "/v1/messages",
+			body: `{"model":"qwen35-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"nbsp-check"}]}`,
+		},
+		{
+			name: "openai_responses",
+			path: "/v1/responses",
+			body: `{"model":"qwen35-local","stream":true,"input":"nbsp-check"}`,
+		},
+	}
+
+	nbspVariants := []struct {
+		name  string
+		build func(base string) string
+	}{
+		{
+			name:  "leading_nbsp",
+			build: func(base string) string { return "\u00a0" + base },
+		},
+		{
+			name:  "trailing_nbsp",
+			build: func(base string) string { return base + "\u00a0" },
+		},
+		{
+			name:  "surrounding_nbsp",
+			build: func(base string) string { return "\u00a0" + base + "\u00a0" },
+		},
+	}
+
+	for _, ep := range endpoints {
+		for _, variant := range nbspVariants {
+			t.Run("late_header_504/"+ep.name+"/"+variant.name, func(t *testing.T) {
+				badReqID := variant.build("req-late-" + ep.name)
+				var abortHits atomic.Int32
+				var observedHeader atomic.Value
+
+				upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/requests/") && strings.HasSuffix(r.URL.Path, "/abort") {
+						abortHits.Add(1)
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set(localmodels.OMLXRequestIDHeader, badReqID)
+					w.WriteHeader(http.StatusOK)
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					<-r.Context().Done()
+				}))
+				defer upSrv.Close()
+
+				baseTransport := upSrv.Client().Transport
+				raceClient := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(req.URL.Path, "/chat/completions") {
+							detached := req.Clone(context.Background())
+							realResp, err := baseTransport.RoundTrip(detached)
+							if err != nil {
+								return nil, err
+							}
+							observedHeader.Store(realResp.Header.Get(localmodels.OMLXRequestIDHeader))
+							<-req.Context().Done()
+							return realResp, nil
+						}
+						return baseTransport.RoundTrip(req)
+					}),
+				}
+
+				cat := &fakeCatalog{
+					models: []ModelInfo{{
+						ID:             "qwen35-local",
+						Name:           "Qwen3.5 Local",
+						Kind:           ModelKindLLM,
+						Capabilities:   []string{CapabilityChat},
+						PiModel:        "localmodels-lib-omlx/qwen35-local",
+						State:          "loaded",
+						Engine:         localmodels.EngineOMLX,
+						BaseURL:        upSrv.URL + "/v1",
+						ServedModel:    "qwen35-local",
+						APIKey:         "omlx-nbsp-key",
+						Installed:      true,
+						MaxConcurrency: 1,
+					}},
+				}
+				port := freeLoopbackPort(t)
+				svc, err := NewService(Options{
+					StateDirectory:      t.TempDir(),
+					Catalog:             cat,
+					HTTPClient:          raceClient,
+					UpstreamIdleTimeout: 30 * time.Millisecond,
+					AirgapEnabled:       func() bool { return false },
+					DiscoverLANIPs:      func() []string { return nil },
+					LANRefreshInterval:  -1,
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				defer svc.Close(context.Background())
+
+				if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+					t.Fatalf("UpdateConfig: %v", err)
+				}
+				if _, err := svc.Start(); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				apiKey, _ := svc.SecretAPIKey()
+				req, err := http.NewRequestWithContext(
+					t.Context(),
+					http.MethodPost,
+					fmt.Sprintf("http://127.0.0.1:%d%s", port, ep.path),
+					strings.NewReader(ep.body),
+				)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+				req.Header.Set("Content-Type", "application/json")
+
+				client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("POST %s: %v", ep.path, err)
+				}
+				raw, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					t.Fatalf("read response body: %v", readErr)
+				}
+				if resp.StatusCode != http.StatusGatewayTimeout {
+					t.Fatalf("status=%d body=%q, want 504 Gateway Timeout", resp.StatusCode, string(raw))
+				}
+				if got, _ := observedHeader.Load().(string); got != badReqID {
+					t.Fatalf("wire header %s = %q, want %q", localmodels.OMLXRequestIDHeader, got, badReqID)
+				}
+
+				time.Sleep(40 * time.Millisecond)
+				if got := abortHits.Load(); got != 0 {
+					t.Fatalf("late-header 504 with %s X-oMLX-Request-ID %q fired %d /abort POSTs, want 0", variant.name, badReqID, got)
+				}
+
+				waitUntilZero(t, time.Second, func() bool {
+					return svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+				}, "late header NBSP drain")
+			})
+
+			t.Run("stream_cancel/"+ep.name+"/"+variant.name, func(t *testing.T) {
+				badReqID := variant.build("req-stream-" + ep.name)
+				var abortHits atomic.Int32
+				var observedHeader atomic.Value
+				cancelledCh := make(chan struct{}, 1)
+
+				upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/requests/") && strings.HasSuffix(r.URL.Path, "/abort") {
+						abortHits.Add(1)
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set(localmodels.OMLXRequestIDHeader, badReqID)
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-nbsp\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen35-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"chunk-1\"},\"finish_reason\":null}]}\n\n")
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					<-r.Context().Done()
+					select {
+					case cancelledCh <- struct{}{}:
+					default:
+					}
+				}))
+				defer upSrv.Close()
+
+				baseTransport := upSrv.Client().Transport
+				observingClient := &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						resp, err := baseTransport.RoundTrip(req)
+						if err == nil && resp != nil && strings.HasSuffix(req.URL.Path, "/chat/completions") {
+							observedHeader.Store(resp.Header.Get(localmodels.OMLXRequestIDHeader))
+						}
+						return resp, err
+					}),
+				}
+
+				cat := &fakeCatalog{
+					models: []ModelInfo{{
+						ID:             "qwen35-local",
+						Name:           "Qwen3.5 Local",
+						Kind:           ModelKindLLM,
+						Capabilities:   []string{CapabilityChat},
+						PiModel:        "localmodels-lib-omlx/qwen35-local",
+						State:          "loaded",
+						Engine:         localmodels.EngineOMLX,
+						BaseURL:        upSrv.URL + "/v1",
+						ServedModel:    "qwen35-local",
+						APIKey:         "omlx-nbsp-key",
+						Installed:      true,
+						MaxConcurrency: 1,
+					}},
+				}
+				port := freeLoopbackPort(t)
+				svc, err := NewService(Options{
+					StateDirectory:     t.TempDir(),
+					Catalog:            cat,
+					HTTPClient:         observingClient,
+					AirgapEnabled:      func() bool { return false },
+					DiscoverLANIPs:     func() []string { return nil },
+					LANRefreshInterval: -1,
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				defer svc.Close(context.Background())
+
+				if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+					t.Fatalf("UpdateConfig: %v", err)
+				}
+				if _, err := svc.Start(); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				apiKey, _ := svc.SecretAPIKey()
+				ctx, cancel := context.WithCancel(t.Context())
+				req, err := http.NewRequestWithContext(
+					ctx,
+					http.MethodPost,
+					fmt.Sprintf("http://127.0.0.1:%d%s", port, ep.path),
+					strings.NewReader(ep.body),
+				)
+				if err != nil {
+					cancel()
+					t.Fatalf("new request: %v", err)
+				}
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+				req.Header.Set("Content-Type", "application/json")
+
+				client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+				resp, err := client.Do(req)
+				if err != nil {
+					cancel()
+					t.Fatalf("POST %s: %v", ep.path, err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					cancel()
+					t.Fatalf("status=%d body=%q, want 200 OK", resp.StatusCode, string(raw))
+				}
+
+				_ = readFirstGatewaySSEChunk(t, resp.Body)
+				cancel()
+				_ = resp.Body.Close()
+
+				select {
+				case <-cancelledCh:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("upstream did not observe stream cancellation for %s/%s", ep.name, variant.name)
+				}
+
+				if got, _ := observedHeader.Load().(string); got != badReqID {
+					t.Fatalf("wire header %s = %q, want %q", localmodels.OMLXRequestIDHeader, got, badReqID)
+				}
+
+				waitUntilZero(t, time.Second, func() bool {
+					return svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+				}, "stream cancel NBSP drain")
+
+				time.Sleep(40 * time.Millisecond)
+				if got := abortHits.Load(); got != 0 {
+					t.Fatalf("stream cancel with %s X-oMLX-Request-ID %q fired %d /abort POSTs, want 0", variant.name, badReqID, got)
+				}
+			})
+		}
+	}
+}
