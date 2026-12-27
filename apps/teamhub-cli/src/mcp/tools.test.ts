@@ -676,4 +676,243 @@ describe("MCP progressive discovery and governed invocation", () => {
       expect(serialized).not.toContain("stack trace");
     }
   });
+
+  it("blocks skills preflight --manifest under --read-only with zero FS reads while allowing inline --commands/--mcp-tools", async () => {
+    const { cwd, callTool, fetcher } = createConfiguredServer(
+      async () => {
+        throw new Error(
+          "Offline/blocked skills preflight must never call fetch",
+        );
+      },
+      { readOnly: true },
+    );
+
+    const secretManifest = path.join(cwd, "secret-skill.json");
+    writeFileSync(
+      secretManifest,
+      JSON.stringify({
+        ai_native_requirements: { cli_commands: ["brief today"] },
+      }),
+    );
+
+    // Both argv and object forms of --manifest MUST be blocked fail-closed under --read-only.
+    for (const blockedArgs of [
+      ["--manifest", secretManifest, "--offline"],
+      [`--manifest=${secretManifest}`, "--offline"],
+      { manifest: secretManifest, offline: true },
+    ]) {
+      const blocked = await callTool("invoke_capability", {
+        command: "skills preflight",
+        args: blockedArgs,
+      });
+      expect(blocked.isError, JSON.stringify(blockedArgs)).toBe(true);
+      expect(blocked.parsed.code).toBe("operation_forbidden");
+      const receipt = (
+        blocked.raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt;
+      expect(receipt).toMatchObject({
+        receipt_version: "v1",
+        command: "skills preflight",
+        tier: "A",
+        read_only_enforced: true,
+        outcome: "denied",
+        exit_code: 4,
+      });
+      expect(JSON.stringify(receipt)).not.toContain(secretManifest);
+    }
+
+    // Pure inline preflight works cleanly under --read-only MCP.
+    const allowed = await callTool("invoke_capability", {
+      command: "skills preflight",
+      args: [
+        "--commands",
+        "pulse goals,brief today",
+        "--mcp-tools",
+        "invoke_capability,linger://brief/today",
+        "--offline",
+      ],
+    });
+    expect(allowed.isError).toBe(false);
+    expect(allowed.parsed.preflight_status).toBe("ready");
+    expect(allowed.parsed.required_max_tier).toBe("A");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("attaches standardized sanitized action_receipt across succeeded, approval_required, denied, and failed outcomes on stdio and http without secret/arg leakage", async () => {
+    const runReceiptCheck = async (transport: "mcp_stdio" | "mcp_http") => {
+      const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-receipt-cwd-"));
+      const cfgDir = mkdtempSync(
+        path.join(tmpdir(), "teamhub-mcp-receipt-cfg-"),
+      );
+      roots.push(cwd, cfgDir);
+      const secretToken = "th_agent_receipt_secret_token_987654";
+      const env = writeCliConfig(cfgDir, {
+        url: "https://teamhub.test",
+        token: secretToken,
+        scope: { kind: "room", id: "room_one" },
+      });
+
+      const server = createMcpServer({
+        cwd,
+        env,
+        fetch: async (url) => {
+          const urlText = requestUrlText(url);
+          if (urlText.includes("/api/agent/v1/brief/today")) {
+            return Response.json({
+              generated_at: "2026-12-27T08:00:00Z",
+              window_hours: 24,
+              pending_confirmations: [],
+              active_work_items: [],
+              recent_failed_runs: [],
+              active_goals: [],
+              summary_counts: {
+                pending_confirmations: 0,
+                active_work_items: 0,
+                recent_failed_runs: 0,
+                active_goals: 0,
+                truncated: false,
+              },
+            });
+          }
+          if (urlText.includes("/api/agent/v1/rooms/delete")) {
+            return Response.json({
+              status: "pending_confirmation",
+              approval_request_id: "dec_receipt_0123",
+              room_id: "room_one",
+              message_id: "msg_receipt_1",
+              expires_at: "2026-12-27T08:10:00Z",
+              action_code: "room.delete",
+              action_summary: "Delete room_one",
+            });
+          }
+          if (urlText.includes("/api/agent/v1/rooms/update")) {
+            return Response.json(
+              {
+                error: {
+                  code: "invalid_input",
+                  message: "Invalid room update request",
+                },
+              },
+              { status: 400 },
+            );
+          }
+          throw new Error(`Unexpected URL: ${urlText}`);
+        },
+        readOnly: false,
+        transport,
+      });
+
+      const invoke = async (toolArgs: Record<string, unknown>) => {
+        const res = (await server.handleRawJson(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "invoke_capability", arguments: toolArgs },
+          }),
+        )) as {
+          result: {
+            content: Array<{ text: string }>;
+            isError?: boolean;
+            action_receipt?: Record<string, unknown>;
+            _meta?: { action_receipt?: Record<string, unknown> };
+          };
+        };
+        expect(res.result.action_receipt).toBeDefined();
+        expect(res.result._meta?.action_receipt).toEqual(
+          res.result.action_receipt,
+        );
+        const receipt = res.result.action_receipt!;
+        expect(receipt.receipt_version).toBe("v1");
+        expect(receipt.transport).toBe(transport);
+        expect(typeof receipt.duration_ms).toBe("number");
+        expect((receipt.duration_ms as number) >= 0).toBe(true);
+        expect(Number.isNaN(Date.parse(String(receipt.recorded_at)))).toBe(
+          false,
+        );
+        // Zero secret / raw arg / local path leakage inside action_receipt!
+        const serializedReceipt = JSON.stringify(receipt);
+        expect(serializedReceipt).not.toContain(secretToken);
+        expect(serializedReceipt).not.toContain("super-secret-rationale");
+        expect(serializedReceipt).not.toContain("/Users/");
+        expect(serializedReceipt).not.toContain("cookie");
+        return { isError: res.result.isError === true, receipt };
+      };
+
+      // 1. Succeeded
+      const ok = await invoke({
+        command: "brief today",
+        args: { window_hours: 24 },
+      });
+      expect(ok.isError).toBe(false);
+      expect(ok.receipt).toMatchObject({
+        command: "brief today",
+        tier: "A",
+        read_only_enforced: false,
+        dry_run: false,
+        outcome: "succeeded",
+        exit_code: 0,
+      });
+
+      // 2. Approval required (Tier C exit 6)
+      const approval = await invoke({
+        command: "room delete",
+        args: {
+          room_id: "room_one",
+          rationale: "super-secret-rationale Bearer cookie=123",
+        },
+      });
+      expect(approval.isError).toBe(false);
+      expect(approval.receipt).toMatchObject({
+        command: "room delete",
+        tier: "C",
+        read_only_enforced: false,
+        dry_run: false,
+        outcome: "approval_required",
+        exit_code: 6,
+      });
+
+      // 3. Denied (recursive mcp command)
+      const denied = await invoke({ command: "mcp serve" });
+      expect(denied.isError).toBe(true);
+      expect(denied.receipt).toMatchObject({
+        command: "mcp serve",
+        tier: "B",
+        outcome: "denied",
+        exit_code: 4,
+      });
+
+      // 4. Failed (unregistered command -> command: "unknown", tier: "unknown")
+      const unknown = await invoke({
+        command: "secret_super-secret-rationale_cmd",
+      });
+      expect(unknown.isError).toBe(true);
+      expect(unknown.receipt).toMatchObject({
+        command: "unknown",
+        tier: "unknown",
+        outcome: "failed",
+        exit_code: 2,
+      });
+
+      // 5. Failed upstream 400 with dry_run: true
+      const failedUpstream = await invoke({
+        command: "room update",
+        args: { room_id: "room_one", name: "super-secret-rationale" },
+        dry_run: true,
+      });
+      expect(failedUpstream.isError).toBe(true);
+      expect(failedUpstream.receipt).toMatchObject({
+        command: "room update",
+        tier: "B",
+        dry_run: true,
+        outcome: "failed",
+        exit_code: 2,
+      });
+    };
+
+    await runReceiptCheck("mcp_stdio");
+    await runReceiptCheck("mcp_http");
+  });
 });

@@ -31,9 +31,34 @@ export interface McpToolDefinition {
   readonly inputSchema: Record<string, unknown>;
 }
 
+export type McpActionReceiptTransport = "mcp_stdio" | "mcp_http";
+export type McpActionReceiptTier = "A" | "B" | "C" | "unknown";
+export type McpActionReceiptOutcome =
+  | "succeeded"
+  | "approval_required"
+  | "denied"
+  | "failed";
+
+export interface McpActionReceipt {
+  readonly receipt_version: "v1";
+  readonly transport: McpActionReceiptTransport;
+  readonly command: string;
+  readonly tier: McpActionReceiptTier;
+  readonly read_only_enforced: boolean;
+  readonly dry_run: boolean;
+  readonly outcome: McpActionReceiptOutcome;
+  readonly exit_code: number;
+  readonly duration_ms: number;
+  readonly recorded_at: string;
+}
+
 export interface McpToolCallResult {
   readonly content: readonly [{ readonly type: "text"; readonly text: string }];
   readonly isError?: true;
+  readonly action_receipt?: McpActionReceipt;
+  readonly _meta?: {
+    readonly action_receipt: McpActionReceipt;
+  };
 }
 
 export interface McpExecutionEnvironment {
@@ -41,6 +66,7 @@ export interface McpExecutionEnvironment {
   readonly env: NodeJS.ProcessEnv;
   readonly fetch: typeof fetch;
   readonly readOnly: boolean;
+  readonly transport?: McpActionReceiptTransport;
   readonly timing?: CliDependencies["timing"];
   readonly lookupHost?: CliDependencies["lookupHost"];
   readonly sleep?: CliDependencies["sleep"];
@@ -197,6 +223,29 @@ function toolError(payload: Record<string, unknown>): McpToolCallResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     isError: true,
+  };
+}
+
+function toolSuccessWithReceipt(
+  payload: unknown,
+  receipt: McpActionReceipt,
+): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    action_receipt: receipt,
+    _meta: { action_receipt: receipt },
+  };
+}
+
+function toolErrorWithReceipt(
+  payload: Record<string, unknown>,
+  receipt: McpActionReceipt,
+): McpToolCallResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    isError: true,
+    action_receipt: receipt,
+    _meta: { action_receipt: receipt },
   };
 }
 
@@ -669,7 +718,10 @@ function hasStdinFileReference(argv: readonly string[]): boolean {
       const name = token.slice(0, eqIdx).toLowerCase();
       const val = token.slice(eqIdx + 1);
       if (
-        (name === "--file" || name.endsWith("-file")) &&
+        (name === "--file" ||
+          name.endsWith("-file") ||
+          name === "--manifest" ||
+          name.endsWith("-manifest")) &&
         isDisallowedStdinPath(val)
       ) {
         return true;
@@ -677,7 +729,12 @@ function hasStdinFileReference(argv: readonly string[]): boolean {
       continue;
     }
     const lower = token.toLowerCase();
-    if (lower === "--file" || lower.endsWith("-file")) {
+    if (
+      lower === "--file" ||
+      lower.endsWith("-file") ||
+      lower === "--manifest" ||
+      lower.endsWith("-manifest")
+    ) {
       const next = argv[i + 1];
       if (next !== undefined && isDisallowedStdinPath(next)) {
         return true;
@@ -702,6 +759,8 @@ function findDisallowedReadOnlyLocalFlag(
       lower.endsWith("-output") ||
       lower === "--file" ||
       lower.endsWith("-file") ||
+      lower === "--manifest" ||
+      lower.endsWith("-manifest") ||
       lower === "--path" ||
       lower === "--input"
     ) {
@@ -908,6 +967,30 @@ async function handleInvokeCapability(
   args: Record<string, unknown>,
   runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
+  const startedAtMs = Date.now();
+  const transport: McpActionReceiptTransport =
+    runtime.transport === "mcp_http" ? "mcp_http" : "mcp_stdio";
+  const readOnlyEnforced = runtime.readOnly === true;
+  let dryRun = args.dry_run === true;
+  let resolvedCommand = "unknown";
+  let resolvedTier: McpActionReceiptTier = "unknown";
+
+  const makeReceipt = (
+    outcome: McpActionReceiptOutcome,
+    exitCode: number,
+  ): McpActionReceipt => ({
+    receipt_version: "v1",
+    transport,
+    command: resolvedCommand,
+    tier: resolvedTier,
+    read_only_enforced: readOnlyEnforced,
+    dry_run: dryRun,
+    outcome,
+    exit_code: exitCode,
+    duration_ms: Math.max(0, Math.round(Date.now() - startedAtMs)),
+    recorded_at: new Date().toISOString(),
+  });
+
   assertAllowedKeys(
     args,
     new Set([
@@ -933,25 +1016,35 @@ async function handleInvokeCapability(
   const tokens = normalizeCommandPath(rawCommand);
   const def = tokens ? findExactCommand(tokens) : undefined;
   if (!def) {
-    return toolError({
-      code: "usage",
-      message: `Unregistered CLI capability "${sanitizeSingleLineText(rawCommand, 128)}". Use discover_capabilities first.`,
-      next_action: "fix_arguments",
-      retryable: false,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "usage",
+        message: `Unregistered CLI capability "${sanitizeSingleLineText(rawCommand, 128)}". Use discover_capabilities first.`,
+        next_action: "fix_arguments",
+        retryable: false,
+      },
+      makeReceipt("failed", 2),
+    );
   }
 
   const commandName = def.command.join(" ");
+  const approval = resolveCommandApproval(def);
+  const tier = resolveCommandTier(def, approval);
+  resolvedCommand = commandName;
+  resolvedTier = tier;
 
   // 1. Recursion guard: block all `mcp *` commands to prevent recursive server spawns or self-loops.
   if (def.command[0] === "mcp") {
-    return toolError({
-      code: "operation_forbidden",
-      message: `Command "${commandName}" cannot be invoked recursively through the MCP server.`,
-      command: commandName,
-      next_action: "check_capabilities",
-      retryable: false,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "operation_forbidden",
+        message: `Command "${commandName}" cannot be invoked recursively through the MCP server.`,
+        command: commandName,
+        next_action: "check_capabilities",
+        retryable: false,
+      },
+      makeReceipt("denied", 4),
+    );
   }
 
   // 2. Validate and build CLI arguments.
@@ -969,16 +1062,23 @@ async function handleInvokeCapability(
     }
   }
 
+  if (cliArgs.includes("--dry-run")) {
+    dryRun = true;
+  }
+
   // Block stdin file reading inside MCP (stdin belongs to MCP transport or is unavailable).
   if (hasStdinFileReference(cliArgs)) {
-    return toolError({
-      code: "invalid_input",
-      message:
-        "Reading stdin ('-') through file flags is not supported inside MCP invoke_capability; pass inline content instead.",
-      command: commandName,
-      next_action: "fix_arguments",
-      retryable: false,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "invalid_input",
+        message:
+          "Reading stdin ('-') through file flags is not supported inside MCP invoke_capability; pass inline content instead.",
+        command: commandName,
+        next_action: "fix_arguments",
+        retryable: false,
+      },
+      makeReceipt("failed", 2),
+    );
   }
 
   // 3. Apply Wave 2 output budget options.
@@ -1038,17 +1138,21 @@ async function handleInvokeCapability(
     }
     if (args.dry_run) {
       if (!Object.hasOwn(def.options, "--dry-run")) {
-        return toolError({
-          code: "invalid_input",
-          message: `Command "${commandName}" does not support --dry-run.`,
-          command: commandName,
-          next_action: "fix_arguments",
-          retryable: false,
-        });
+        return toolErrorWithReceipt(
+          {
+            code: "invalid_input",
+            message: `Command "${commandName}" does not support --dry-run.`,
+            command: commandName,
+            next_action: "fix_arguments",
+            retryable: false,
+          },
+          makeReceipt("failed", 2),
+        );
       }
       if (!cliArgs.includes("--dry-run")) {
         cliArgs.push("--dry-run");
       }
+      dryRun = true;
     }
   }
   if (args.expected_version !== undefined) {
@@ -1062,13 +1166,16 @@ async function handleInvokeCapability(
       );
     }
     if (!Object.hasOwn(def.options, "--expected-version")) {
-      return toolError({
-        code: "invalid_input",
-        message: `Command "${commandName}" does not support --expected-version.`,
-        command: commandName,
-        next_action: "fix_arguments",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "invalid_input",
+          message: `Command "${commandName}" does not support --expected-version.`,
+          command: commandName,
+          next_action: "fix_arguments",
+          retryable: false,
+        },
+        makeReceipt("failed", 2),
+      );
     }
     cliArgs.push("--expected-version", args.expected_version);
   }
@@ -1078,74 +1185,90 @@ async function handleInvokeCapability(
     if (commandName === "events tail") {
       const boundError = validateBoundedEventsTail(cliArgs);
       if (boundError) {
-        return toolError({
-          code: "invalid_input",
-          message: boundError,
-          command: commandName,
-          next_action: "fix_arguments",
-          retryable: false,
-        });
+        return toolErrorWithReceipt(
+          {
+            code: "invalid_input",
+            message: boundError,
+            command: commandName,
+            next_action: "fix_arguments",
+            retryable: false,
+          },
+          makeReceipt("failed", 2),
+        );
       }
     } else {
-      return toolError({
-        code: "operation_forbidden",
-        message: `Streaming command "${commandName}" cannot be invoked through invoke_capability.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `Streaming command "${commandName}" cannot be invoked through invoke_capability.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
   }
 
   // 6. Local `--read-only` fail-closed enforcement (before ANY filesystem I/O or network call).
   if (runtime.readOnly) {
-    const approval = resolveCommandApproval(def);
-    const tier = resolveCommandTier(def, approval);
     const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
     if (
       READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
       (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
     ) {
-      return toolError({
-        code: "operation_forbidden",
-        message:
-          commandName === "docs get"
-            ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
-            : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message:
+            commandName === "docs get"
+              ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
+              : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
     const disallowedLocalFlag = findDisallowedReadOnlyLocalFlag(cliArgs);
     if (disallowedLocalFlag !== undefined) {
-      return toolError({
-        code: "operation_forbidden",
-        message: `MCP server is running in --read-only mode; local filesystem flag "${sanitizeSingleLineText(disallowedLocalFlag, 64)}" on "${commandName}" is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `MCP server is running in --read-only mode; local filesystem flag "${sanitizeSingleLineText(disallowedLocalFlag, 64)}" on "${commandName}" is blocked locally.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
     if (!def.readOnly || tier !== "A" || effectiveApproval !== "allow") {
-      return toolError({
-        code: "operation_forbidden",
-        message: `MCP server is running in --read-only mode; command "${commandName}" (Tier ${tier}) is blocked locally.`,
-        command: commandName,
-        next_action: "check_capabilities",
-        retryable: false,
-      });
+      return toolErrorWithReceipt(
+        {
+          code: "operation_forbidden",
+          message: `MCP server is running in --read-only mode; command "${commandName}" (Tier ${tier}) is blocked locally.`,
+          command: commandName,
+          next_action: "check_capabilities",
+          retryable: false,
+        },
+        makeReceipt("denied", 4),
+      );
     }
   }
 
   if (runtime.signal?.aborted) {
-    return toolError({
-      code: "connection_failed",
-      message: `Command "${commandName}" was cancelled before execution.`,
-      command: commandName,
-      next_action: "retry_later",
-      retryable: true,
-    });
+    return toolErrorWithReceipt(
+      {
+        code: "connection_failed",
+        message: `Command "${commandName}" was cancelled before execution.`,
+        command: commandName,
+        next_action: "retry_later",
+        retryable: true,
+      },
+      makeReceipt("failed", 1),
+    );
   }
 
   // 7. Execute in-process via runCli (NEVER spawns a shell or child process).
@@ -1176,14 +1299,26 @@ async function handleInvokeCapability(
   const rawStderr = stderrChunks.join("");
 
   if (exitCode === EXIT_CODE_PENDING_CONFIRMATION) {
-    return toolSuccess(buildApprovalRequiredPayload(rawStdout, commandName));
+    return toolSuccessWithReceipt(
+      buildApprovalRequiredPayload(rawStdout, commandName),
+      makeReceipt("approval_required", exitCode),
+    );
   }
 
   if (exitCode === 0) {
-    return toolSuccess(parseCapturedStdout(rawStdout, def.streaming));
+    return toolSuccessWithReceipt(
+      parseCapturedStdout(rawStdout, def.streaming),
+      makeReceipt("succeeded", 0),
+    );
   }
 
-  return toolError(parseCapturedError(rawStderr, exitCode, commandName));
+  const parsedError = parseCapturedError(rawStderr, exitCode, commandName);
+  const errorOutcome: McpActionReceiptOutcome =
+    parsedError.code === "forbidden" ||
+    parsedError.code === "operation_forbidden"
+      ? "denied"
+      : "failed";
+  return toolErrorWithReceipt(parsedError, makeReceipt(errorOutcome, exitCode));
 }
 
 export async function dispatchMcpToolCall(

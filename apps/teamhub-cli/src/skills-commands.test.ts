@@ -1,0 +1,444 @@
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Ajv } from "ajv";
+import addFormats from "ajv-formats";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { runCli } from "./cli.js";
+import { commandSchema, findCommand } from "./domain-commands.js";
+import { writeCliConfig } from "./test-support/cli-config.js";
+import { requestUrlText } from "./test-support/fetch-text.js";
+
+const roots: string[] = [];
+
+afterEach(() => {
+  roots
+    .splice(0)
+    .forEach((root) => rmSync(root, { recursive: true, force: true }));
+});
+
+function createOfflineFixture(extraEnv?: NodeJS.ProcessEnv) {
+  const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-skills-cwd-"));
+  roots.push(cwd);
+  const fetcher = vi.fn<typeof fetch>(async () => {
+    throw new Error("offline skills preflight must not call fetch");
+  });
+  const run = async (args: readonly string[]) => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(args, {
+      cwd,
+      env: {
+        HOME: path.join(cwd, "nonexistent-home"),
+        ...extraEnv,
+      },
+      fetch: fetcher,
+      stdout: (chunk) => {
+        stdout.push(chunk);
+      },
+      stderr: (chunk) => {
+        stderr.push(chunk);
+      },
+    });
+    return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+  };
+  return { cwd, fetcher, run };
+}
+
+function createOnlineFixture(
+  whoamiPayload: Record<string, unknown>,
+  extraEnv?: NodeJS.ProcessEnv,
+) {
+  const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-skills-online-cwd-"));
+  const cfgDir = mkdtempSync(path.join(tmpdir(), "teamhub-skills-online-cfg-"));
+  roots.push(cwd, cfgDir);
+  const baseEnv = writeCliConfig(cfgDir, {
+    url: "https://teamhub.test",
+    token: "th_agent_skills_secret_token_123456",
+    scope: { kind: "room", id: "room_one" },
+  });
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    expect(requestUrlText(url)).toBe(
+      "https://teamhub.test/api/agent/v1/whoami/capabilities",
+    );
+    return Response.json(whoamiPayload, {
+      headers: { "cache-control": "no-store" },
+    });
+  });
+  const run = async (args: readonly string[]) => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(args, {
+      cwd,
+      env: { ...baseEnv, ...extraEnv },
+      fetch: fetcher,
+      stdout: (chunk) => {
+        stdout.push(chunk);
+      },
+      stderr: (chunk) => {
+        stderr.push(chunk);
+      },
+    });
+    return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+  };
+  return { cwd, fetcher, run };
+}
+
+describe("teamhub skills preflight governance command", () => {
+  it("validates offline commands, MCP tools/resources, and read-only PATH shared-CLI executables against output schema", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    expect(def.offline).toBe(true);
+    expect(def.readOnly).toBe(true);
+    expect(def.tier).toBe("A");
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    const fakeBinDir = mkdtempSync(path.join(tmpdir(), "teamhub-fake-bin-"));
+    roots.push(fakeBinDir);
+    const fakeToolPath = path.join(fakeBinDir, "my-cli-tool");
+    writeFileSync(fakeToolPath, "#!/bin/sh\necho SHOULD_NEVER_RUN\n");
+    chmodSync(fakeToolPath, 0o755);
+    const nonExecPath = path.join(fakeBinDir, "non-exec-tool");
+    writeFileSync(nonExecPath, "not executable");
+    chmodSync(nonExecPath, 0o644);
+    mkdirSync(path.join(fakeBinDir, "dir-named-tool"));
+
+    const { run, fetcher } = createOfflineFixture({ PATH: fakeBinDir });
+
+    // Ready case: valid commands + MCP tools + static & templated & concrete linger:// resources + executable on PATH.
+    const readyRes = await run([
+      "skills",
+      "preflight",
+      "--commands",
+      "pulse goals,brief today,room catchup,room delete",
+      "--mcp-tools",
+      "discover_capabilities,invoke_capability,linger://brief/today,linger://rooms/{roomId}/recent,linger://rooms/room_alpha/recent",
+      "--shared-cli",
+      "my-cli-tool",
+      "--offline",
+      "--json",
+    ]);
+    expect(readyRes.code).toBe(0);
+    expect(readyRes.stderr).toBe("");
+    const readyPayload = JSON.parse(readyRes.stdout) as {
+      preflight_status: string;
+      offline: boolean;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+      sandbox_passport_enforced: boolean | null;
+      checks: Array<{ category: string; target: string; status: string }>;
+    };
+    expect(validate(readyPayload), ajv.errorsText(validate.errors)).toBe(true);
+    expect(readyPayload.preflight_status).toBe("ready");
+    expect(readyPayload.offline).toBe(true);
+    expect(readyPayload.required_max_tier).toBe("C");
+    expect(readyPayload.missing_capabilities).toEqual([]);
+    expect(readyPayload.sandbox_passport_enforced).toBeNull();
+    // Never leaks host directory paths from PATH.
+    expect(readyRes.stdout).not.toContain(fakeBinDir);
+
+    // Blocked case: unknown command, unknown MCP tool/resource, missing/non-exec/directory shared-CLI.
+    const blockedRes = await run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room nonexistent",
+      "--mcp-tools",
+      "unknown_tool,linger://unknown/resource",
+      "--shared-cli",
+      "missing-bin,non-exec-tool,dir-named-tool",
+      "--offline",
+      "--json",
+    ]);
+    expect(blockedRes.code).toBe(0);
+    const blocked = JSON.parse(blockedRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(validate(blocked), ajv.errorsText(validate.errors)).toBe(true);
+    expect(blocked.preflight_status).toBe("blocked");
+    expect(blocked.required_max_tier).toBe("A");
+    expect(blocked.missing_capabilities).toEqual([
+      "cli:room nonexistent",
+      "mcp_tool:unknown_tool",
+      "mcp_resource:linger://unknown/resource",
+      "shared_cli:missing-bin",
+      "shared_cli:non-exec-tool",
+      "shared_cli:dir-named-tool",
+    ]);
+
+    // Offline + --requires-sandbox-enforced fails closed to blocked.
+    const offlineSandbox = await run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today",
+      "--requires-sandbox-enforced",
+      "--offline",
+      "--json",
+    ]);
+    expect(offlineSandbox.code).toBe(0);
+    const offlineSandboxBody = JSON.parse(offlineSandbox.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(offlineSandboxBody.preflight_status).toBe("blocked");
+    expect(offlineSandboxBody.missing_capabilities).toContain(
+      "sandbox_passport_enforced",
+    );
+
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("rejects traversal binary names, leading-hyphen values, oversized manifests (>256 KiB), and stdin manifests with exit 2", async () => {
+    const { cwd, run, fetcher } = createOfflineFixture();
+
+    const oversizedPath = path.join(cwd, "oversized.json");
+    writeFileSync(oversizedPath, " ".repeat(256 * 1024 + 16));
+
+    const badCases: ReadonlyArray<readonly string[]> = [
+      ["skills", "preflight", "--shared-cli", "../sh", "--offline", "--json"],
+      ["skills", "preflight", "--shared-cli", "/bin/sh", "--offline", "--json"],
+      ["skills", "preflight", "--shared-cli", "a/b", "--offline", "--json"],
+      ["skills", "preflight", "--shared-cli", "..", "--offline", "--json"],
+      ["skills", "preflight", "--shared-cli", "--offline", "--json"],
+      ["skills", "preflight", "--commands", "--offline", "--json"],
+      ["skills", "preflight", "--manifest", "-", "--offline", "--json"],
+      [
+        "skills",
+        "preflight",
+        "--manifest",
+        "/dev/stdin",
+        "--offline",
+        "--json",
+      ],
+      [
+        "skills",
+        "preflight",
+        "--manifest",
+        oversizedPath,
+        "--offline",
+        "--json",
+      ],
+    ];
+
+    for (const argv of badCases) {
+      const res = await run(argv);
+      expect(res.code, argv.join(" ")).toBe(2);
+      const err = JSON.parse(res.stderr) as { error: { next_action: string } };
+      expect(err.error.next_action, argv.join(" ")).toBe("fix_arguments");
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("parses JSON, YAML, and SKILL.md frontmatter manifests cleanly", async () => {
+    const fakeBinDir = mkdtempSync(
+      path.join(tmpdir(), "teamhub-manifest-bin-"),
+    );
+    roots.push(fakeBinDir);
+    const jqPath = path.join(fakeBinDir, "jq");
+    writeFileSync(jqPath, "#!/bin/sh\n");
+    chmodSync(jqPath, 0o755);
+
+    const { cwd, run } = createOfflineFixture({ PATH: fakeBinDir });
+
+    const jsonManifest = path.join(cwd, "skill.json");
+    writeFileSync(
+      jsonManifest,
+      JSON.stringify({
+        ai_native_requirements: {
+          cli_commands: ["brief today", "room catchup"],
+          mcp_tools: ["invoke_capability", "linger://brief/today"],
+          shared_cli_tools: ["jq"],
+          min_tier: "B",
+        },
+      }),
+    );
+
+    const jsonRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      jsonManifest,
+      "--offline",
+      "--json",
+    ]);
+    expect(jsonRes.code).toBe(0);
+    const jsonBody = JSON.parse(jsonRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string;
+    };
+    expect(jsonBody.preflight_status).toBe("ready");
+    expect(jsonBody.required_max_tier).toBe("B");
+
+    const skillMd = path.join(cwd, "SKILL.md");
+    writeFileSync(
+      skillMd,
+      [
+        "---",
+        "name: daily-ops",
+        "requirements:",
+        "  cli_commands:",
+        "    - pulse goals",
+        "    - room delete",
+        "  mcp_tools:",
+        "    - discover_capabilities",
+        "    - linger://brief/today",
+        "  shared_cli_tools:",
+        "    - jq",
+        "  requires_sandbox_enforced: true",
+        "---",
+        "",
+        "# Daily Ops Skill",
+      ].join("\n"),
+    );
+
+    const mdRes = await run([
+      "skills",
+      "preflight",
+      "--manifest",
+      skillMd,
+      "--offline",
+      "--json",
+    ]);
+    expect(mdRes.code).toBe(0);
+    const mdBody = JSON.parse(mdRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string;
+      missing_capabilities: string[];
+    };
+    // Offline cannot verify requires_sandbox_enforced from SKILL.md -> blocked fail-closed!
+    expect(mdBody.preflight_status).toBe("blocked");
+    expect(mdBody.required_max_tier).toBe("C");
+    expect(mdBody.missing_capabilities).toContain("sandbox_passport_enforced");
+  });
+
+  it("enforces live /whoami/capabilities policy (read_only_sweep, general agent, task context) and SandboxPassport gating", async () => {
+    // 1. read_only_sweep blocks Tier B/C commands while allowing Tier A.
+    const sweepFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_1",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "read_only_sweep",
+        read_only_sweep: true,
+        external_taint: false,
+        allowed_tiers: ["tier_a"],
+        allowed_action_count: 42,
+        restricted_reasons: ["read_only_sweep"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: true,
+        network_mode: "loopback_only",
+        writable_scope_labels: [],
+        denied_categories: ["ssh_keys"],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const sweepBlocked = await sweepFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room update,room delete",
+      "--requires-sandbox-enforced",
+      "--json",
+    ]);
+    expect(sweepBlocked.code).toBe(0);
+    const sweepBlockedBody = JSON.parse(sweepBlocked.stdout) as {
+      preflight_status: string;
+      sandbox_passport_enforced: boolean;
+      missing_capabilities: string[];
+    };
+    expect(sweepBlockedBody.preflight_status).toBe("blocked");
+    expect(sweepBlockedBody.sandbox_passport_enforced).toBe(true);
+    expect(sweepBlockedBody.missing_capabilities).toEqual([
+      "policy:room update",
+      "policy:room delete",
+    ]);
+    expect(sweepBlocked.stdout).not.toContain("th_agent_skills_secret_token");
+
+    const sweepAllowed = await sweepFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room catchup",
+      "--requires-sandbox-enforced",
+      "--json",
+    ]);
+    expect(sweepAllowed.code).toBe(0);
+    const sweepAllowedBody = JSON.parse(sweepAllowed.stdout) as {
+      preflight_status: string;
+      sandbox_passport_enforced: boolean;
+    };
+    expect(sweepAllowedBody.preflight_status).toBe("ready");
+    expect(sweepAllowedBody.sandbox_passport_enforced).toBe(true);
+
+    // 2. Degraded SandboxPassport with --requires-sandbox-enforced -> blocked.
+    const degradedFixture = createOnlineFixture({
+      actor: {
+        kind: "general",
+        agent_id: "agent_gen",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "tier_b"],
+        allowed_action_count: 60,
+        restricted_reasons: ["general_agent"],
+      },
+      sandbox_passport: {
+        backend: "none",
+        enforced: false,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+        degraded_reason: "sandbox_unavailable",
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const degradedRes = await degradedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "pulse goals,brief today",
+      "--requires-sandbox-enforced",
+      "--json",
+    ]);
+    expect(degradedRes.code).toBe(0);
+    const degradedBody = JSON.parse(degradedRes.stdout) as {
+      preflight_status: string;
+      sandbox_passport_enforced: boolean;
+      missing_capabilities: string[];
+    };
+    expect(degradedBody.preflight_status).toBe("blocked");
+    expect(degradedBody.sandbox_passport_enforced).toBe(false);
+    expect(degradedBody.missing_capabilities).toEqual([
+      "policy:pulse goals",
+      "sandbox_passport_enforced",
+    ]);
+  });
+});

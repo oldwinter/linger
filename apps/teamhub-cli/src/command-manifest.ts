@@ -138,6 +138,7 @@ export const explicitCommandJudgeFlags: Readonly<
   "briefing generate": ["-o", "--output"],
   "briefing audio": ["-o", "--output"],
   "briefing dj speak": ["-o", "--output"],
+  "skills preflight": ["--manifest"],
 };
 
 export function resolveCommandApproval(
