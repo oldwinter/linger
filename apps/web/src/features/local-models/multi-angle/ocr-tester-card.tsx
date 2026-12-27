@@ -44,6 +44,74 @@ import {
 const ONNX_ENGINE_ID = "onnx-runtime";
 const PP_OCRV6_MODEL_ID = "pp-ocrv6-medium";
 
+function selectOcrModel(
+  models: readonly LocalMultimodalModelView[],
+  designatedModelId: string | undefined,
+): LocalMultimodalModelView | undefined {
+  const normalizedDesignatedId =
+    typeof designatedModelId === "string" && designatedModelId.trim().length > 0
+      ? designatedModelId.trim()
+      : undefined;
+  let best: LocalMultimodalModelView | undefined;
+  let bestScore = -1;
+
+  for (const model of models) {
+    const isDesignated =
+      normalizedDesignatedId !== undefined &&
+      model.id === normalizedDesignatedId;
+    const isCanonical = model.id === PP_OCRV6_MODEL_ID;
+    const isOcrModality = model.modality === "ocr";
+    if (!isDesignated && !isCanonical && !isOcrModality) {
+      continue;
+    }
+
+    const isOnnxEngine = model.engine === ONNX_ENGINE_ID;
+    const hasEngine =
+      typeof model.engine === "string" && model.engine.trim().length > 0;
+    const isInstalledReady =
+      model.installed === true && model.state === "installed";
+    const isDownloading = model.state === "downloading";
+
+    let score = 0;
+    if (isInstalledReady && hasEngine) {
+      score += 1_000;
+    } else if (isInstalledReady) {
+      score += 800;
+    } else if (isDownloading && hasEngine) {
+      score += 500;
+    }
+
+    if (isDesignated) {
+      score += 300;
+    } else if (isCanonical) {
+      score += 200;
+    }
+
+    if (isOnnxEngine) {
+      score += 100;
+    } else if (hasEngine) {
+      score += 50;
+    }
+
+    if (isOcrModality) {
+      score += 25;
+    }
+    if (model.supported === true) {
+      score += 20;
+    }
+    if (model.can_download === true) {
+      score += 10;
+    }
+
+    if (score > bestScore) {
+      best = model;
+      bestScore = score;
+    }
+  }
+
+  return best;
+}
+
 function isNonNullObject<T extends object>(
   value: T | null | undefined,
 ): value is T {
@@ -207,13 +275,14 @@ export function OcrTesterCard({
         : undefined,
     [liveStatus],
   );
+  const liveOcr = normalizedLiveStatus?.ocr;
   const onnxEngine: LocalMultimodalEngineView | undefined = (
     normalizedLiveStatus?.engines ?? []
   ).find((eng) => eng.id === ONNX_ENGINE_ID);
-  const ocrModel: LocalMultimodalModelView | undefined = (
-    normalizedLiveStatus?.models ?? []
-  ).find((mdl) => mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr");
-  const liveOcr = normalizedLiveStatus?.ocr;
+  const ocrModel: LocalMultimodalModelView | undefined = selectOcrModel(
+    normalizedLiveStatus?.models ?? [],
+    liveOcr?.model,
+  );
 
   const engineInstalled =
     liveOcr?.engine_ready !== undefined

@@ -48,6 +48,19 @@ import { formatOcrProviderLabel } from "./ocr-queries";
 import { OcrTesterCard } from "./ocr-tester-card";
 import { VadStatusCard } from "./vad-status-card";
 
+const BUSY_MULTIMODAL_STATES = new Set<string>([
+  "downloading",
+  "installing",
+  "removing",
+  "uninstalling",
+  "loading",
+]);
+const VALID_DESTRUCTIVE_ENGINE_STATES = new Set<string>([
+  "installed",
+  "failed",
+]);
+const VALID_DESTRUCTIVE_MODEL_STATES = new Set<string>(["installed", "failed"]);
+
 function isNonNullObject<T extends object>(
   value: T | null | undefined,
 ): value is T {
@@ -533,8 +546,20 @@ function CrossPlatformEngineRow({
   const isOnnx = engineId === "onnx-runtime";
   const key = `engine:${engineId}`;
   const pending = pendingTargetKey === key;
-  const busy =
-    pending || engine.state === "installing" || engine.state === "uninstalling";
+  const engineState: string | undefined =
+    typeof engine.state === "string" ? engine.state : undefined;
+  const engineJobRunning =
+    isNonNullObject(engine.job) && engine.job.status === "running";
+  const engineStateBusy =
+    engineJobRunning ||
+    (engineState !== undefined && BUSY_MULTIMODAL_STATES.has(engineState));
+  const busy = pending || engineStateBusy;
+  const canSafelyUninstall =
+    installed &&
+    canUninstall &&
+    !engineStateBusy &&
+    engineState !== undefined &&
+    VALID_DESTRUCTIVE_ENGINE_STATES.has(engineState);
 
   return (
     <div
@@ -644,7 +669,7 @@ function CrossPlatformEngineRow({
                 </Button>
               )
             ) : null}
-            {installed && canUninstall ? (
+            {canSafelyUninstall ? (
               <Button
                 aria-label={t(a11y.uninstallEngineTarget, {
                   name: engineName,
@@ -652,13 +677,14 @@ function CrossPlatformEngineRow({
                 data-voice-risk="confirm"
                 disabled={busy}
                 loading={pending}
-                onClick={() =>
+                onClick={() => {
+                  if (!canSafelyUninstall || busy) return;
                   onManageAction({
                     action: "uninstall",
                     target_id: engineId,
                     target_type: "engine",
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="danger"
               >
@@ -721,8 +747,20 @@ function CrossPlatformModelRow({
   const isOnnx = model.engine === "onnx-runtime";
   const key = `model:${modelId}`;
   const pending = pendingTargetKey === key;
-  const busy =
-    pending || model.state === "downloading" || model.state === "removing";
+  const modelState: string | undefined =
+    typeof model.state === "string" ? model.state : undefined;
+  const modelJobRunning =
+    isNonNullObject(model.job) && model.job.status === "running";
+  const modelStateBusy =
+    modelJobRunning ||
+    (modelState !== undefined && BUSY_MULTIMODAL_STATES.has(modelState));
+  const busy = pending || modelStateBusy;
+  const canSafelyRemove =
+    installed &&
+    canRemove &&
+    !modelStateBusy &&
+    modelState !== undefined &&
+    VALID_DESTRUCTIVE_MODEL_STATES.has(modelState);
   const diskBytes =
     typeof model.disk_bytes === "number" && Number.isFinite(model.disk_bytes)
       ? model.disk_bytes
@@ -890,19 +928,20 @@ function CrossPlatformModelRow({
                 {t(lm.multimodalActionDownloadModel)}
               </Button>
             ) : null}
-            {installed && canRemove ? (
+            {canSafelyRemove ? (
               <Button
                 aria-label={t(a11y.removeModelTarget, { name: modelName })}
                 data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
-                onClick={() =>
+                onClick={() => {
+                  if (!canSafelyRemove || busy) return;
                   onManageAction({
                     action: "remove",
                     target_id: modelId,
                     target_type: "model",
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="danger"
               >
@@ -1071,7 +1110,7 @@ export function MultiAngleMultimodalPanel({
               {models.map((model) => (
                 <CrossPlatformModelRow
                   canMutate={canMutate}
-                  key={model.id}
+                  key={`${typeof model.engine === "string" ? model.engine : ""}:${model.id}`}
                   model={model}
                   onManageAction={onManageAction}
                   pendingTargetKey={pendingTargetKey}

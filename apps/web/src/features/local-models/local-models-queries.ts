@@ -533,12 +533,48 @@ function normalizeMultimodalArbiterStatus(
 }
 
 interface RankedMultimodalEntry<T> {
-  readonly id: string;
+  readonly key: string;
   readonly rank: number;
+  readonly statePriority: number;
   readonly value: T;
 }
 
 const COMPLETE_MULTIMODAL_ROW_RANK = 100;
+
+const ACTIVE_MULTIMODAL_STATES = new Set([
+  "downloading",
+  "installing",
+  "removing",
+  "uninstalling",
+  "loading",
+  "starting",
+  "running",
+]);
+
+const INERT_MULTIMODAL_STATES = new Set(["absent", "idle"]);
+
+function multimodalStatePriority(
+  rawState: unknown,
+  normalizedState: string,
+  job: LocalMultimodalJobStatus | undefined,
+): number {
+  const rawToken =
+    typeof rawState === "string" ? rawState.trim().toLowerCase() : "";
+  if (
+    ACTIVE_MULTIMODAL_STATES.has(normalizedState) ||
+    ACTIVE_MULTIMODAL_STATES.has(rawToken) ||
+    job?.status === "running"
+  ) {
+    return 2;
+  }
+  if (
+    INERT_MULTIMODAL_STATES.has(normalizedState) ||
+    INERT_MULTIMODAL_STATES.has(rawToken)
+  ) {
+    return 0;
+  }
+  return 1;
+}
 
 function normalizeRankedEntries<T>(
   rawList: unknown,
@@ -546,20 +582,29 @@ function normalizeRankedEntries<T>(
 ): T[] {
   if (!Array.isArray(rawList)) return [];
   const entries: T[] = [];
-  const bestById = new Map<string, { index: number; rank: number }>();
+  const bestByKey = new Map<
+    string,
+    { index: number; rank: number; statePriority: number }
+  >();
   for (const rawItem of rawList) {
     const candidate = normalize(rawItem);
     if (!candidate) continue;
-    const existing = bestById.get(candidate.id);
+    const existing = bestByKey.get(candidate.key);
     if (!existing) {
-      bestById.set(candidate.id, {
+      bestByKey.set(candidate.key, {
         index: entries.length,
         rank: candidate.rank,
+        statePriority: candidate.statePriority,
       });
       entries.push(candidate.value);
-    } else if (candidate.rank > existing.rank) {
+    } else if (
+      candidate.rank > existing.rank ||
+      (candidate.rank === existing.rank &&
+        candidate.statePriority > existing.statePriority)
+    ) {
       entries[existing.index] = candidate.value;
       existing.rank = candidate.rank;
+      existing.statePriority = candidate.statePriority;
     }
   }
   return entries;
@@ -603,15 +648,27 @@ function normalizeMultimodalEngineEntry(
   const description = asString(raw.description);
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
+  const normalizedState = state ?? "absent";
+  const engineBusy =
+    state === "installing" ||
+    state === "uninstalling" ||
+    job?.status === "running";
+  const canUninstall =
+    hasValidState &&
+    !engineBusy &&
+    state !== "absent" &&
+    raw.installed === true &&
+    raw.can_uninstall === true;
 
   return {
-    id,
+    key: id,
     rank,
+    statePriority: multimodalStatePriority(raw.state, normalizedState, job),
     value: {
       id: id as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
       modality: isEngineModality(raw.modality) ? raw.modality : "audio",
-      state: state ?? "absent",
+      state: normalizedState,
       origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
       installed: raw.installed === true,
       running: raw.running === true,
@@ -623,7 +680,7 @@ function normalizeMultimodalEngineEntry(
         ? { supported_platforms: supportedPlatforms }
         : {}),
       can_install: isComplete && raw.can_install === true,
-      can_uninstall: raw.can_uninstall === true,
+      can_uninstall: canUninstall,
       supports_service_control: raw.supports_service_control === true,
       ...(version !== undefined ? { version } : {}),
       ...(installHint !== undefined ? { install_hint: installHint } : {}),
@@ -677,10 +734,22 @@ function normalizeMultimodalModelEntry(
   const description = asString(raw.description);
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
+  const normalizedState = state ?? "absent";
+  const modelBusy =
+    state === "downloading" ||
+    state === "removing" ||
+    job?.status === "running";
+  const canRemove =
+    hasValidState &&
+    !modelBusy &&
+    state !== "absent" &&
+    raw.installed === true &&
+    raw.can_remove === true;
 
   return {
-    id,
+    key: `${engine ?? ""}\0${id}`,
     rank,
+    statePriority: multimodalStatePriority(raw.state, normalizedState, job),
     value: {
       id,
       name: asString(raw.name) ?? "",
@@ -709,11 +778,11 @@ function normalizeMultimodalModelEntry(
       estimated_disk_bytes: asFiniteNumber(raw.estimated_disk_bytes) ?? 0,
       estimated_peak_bytes: asFiniteNumber(raw.estimated_peak_bytes) ?? 0,
       disk_bytes: asFiniteNumber(raw.disk_bytes) ?? 0,
-      state: state ?? "absent",
+      state: normalizedState,
       origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
       installed: raw.installed === true,
       can_download: isComplete && raw.can_download === true,
-      can_remove: raw.can_remove === true,
+      can_remove: canRemove,
       resident: raw.resident === true,
       supports_edit: raw.supports_edit === true,
       requires_exclusive_lease: raw.requires_exclusive_lease === true,
@@ -736,6 +805,16 @@ function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
   const createdAt = asString(raw.created_at);
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
+  const state = isCustomState(raw.state) ? raw.state : undefined;
+  const customBusy =
+    state === "downloading" ||
+    state === "removing" ||
+    job?.status === "running";
+  const canRemove =
+    state !== undefined &&
+    !customBusy &&
+    state !== "absent" &&
+    raw.can_remove === true;
 
   return {
     id,
@@ -753,9 +832,9 @@ function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
       ? { estimated_peak_bytes: estimatedPeakBytes }
       : {}),
     ...(fileCount !== undefined ? { file_count: fileCount } : {}),
-    state: isCustomState(raw.state) ? raw.state : "absent",
+    state: state ?? "absent",
     installed: raw.installed === true,
-    can_remove: raw.can_remove === true,
+    can_remove: canRemove,
     ...(raw.deletes_files_on_remove !== undefined
       ? { deletes_files_on_remove: raw.deletes_files_on_remove === true }
       : {}),
