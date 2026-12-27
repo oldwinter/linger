@@ -144,7 +144,16 @@ func NewHTTPPeerRelayClient(
 	ledger *networkactivity.Ledger,
 	allow func(context.Context, networkactivity.Event) bool,
 ) *HTTPPeerRelayClient {
-	hardened := hardenPeerRelayTransport(base)
+	return newHTTPPeerRelayClientWithPolicy(base, ledger, allow, netaddr.PolicyPublicOnly)
+}
+
+func newHTTPPeerRelayClientWithPolicy(
+	base http.RoundTripper,
+	ledger *networkactivity.Ledger,
+	allow func(context.Context, networkactivity.Event) bool,
+	policy netaddr.DialPolicy,
+) *HTTPPeerRelayClient {
+	hardened := hardenPeerRelayTransport(base, policy)
 	airgapped := airgap.WrapTransport(hardened, ledger, networkactivity.SourceTrustA2A, "peer_relay")
 	return &HTTPPeerRelayClient{
 		client: &http.Client{
@@ -157,23 +166,23 @@ func NewHTTPPeerRelayClient(
 	}
 }
 
-func hardenPeerRelayTransport(base http.RoundTripper) http.RoundTripper {
+func hardenPeerRelayTransport(base http.RoundTripper, policy netaddr.DialPolicy) http.RoundTripper {
 	if base == nil {
 		if def, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := def.Clone()
 			cloned.Proxy = nil
-			cloned.DialContext = netaddr.DialContext(netaddr.PolicyPublicOnly, defaultPeerDialTimeout)
+			cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
 			return cloned
 		}
 		return &http.Transport{
 			Proxy:       nil,
-			DialContext: netaddr.DialContext(netaddr.PolicyPublicOnly, defaultPeerDialTimeout),
+			DialContext: netaddr.DialContext(policy, defaultPeerDialTimeout),
 		}
 	}
 	if tr, ok := base.(*http.Transport); ok {
 		cloned := tr.Clone()
 		cloned.Proxy = nil
-		cloned.DialContext = netaddr.DialContext(netaddr.PolicyPublicOnly, defaultPeerDialTimeout)
+		cloned.DialContext = netaddr.DialContext(policy, defaultPeerDialTimeout)
 		return cloned
 	}
 	return base

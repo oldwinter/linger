@@ -17,6 +17,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -39,6 +40,11 @@ type Options struct {
 	Ledger        *networkactivity.Ledger
 	Logger        *slog.Logger
 	Clock         func() time.Time
+	// AllowPrivateEndpointsForTest relaxes peer relay dialing from
+	// netaddr.PolicyPublicOnly to netaddr.PolicyAllowPrivate for local test
+	// harnesses (such as httptest.NewServer on 127.0.0.1). Production callers
+	// must leave this false.
+	AllowPrivateEndpointsForTest bool
 }
 
 // Service implements LingerX's C-side E2EE Trusted Person A2A Network.
@@ -94,10 +100,14 @@ func NewService(repo Repository, box *secretbox.Box, opts Options) *Service {
 	if opts.CloudClient != nil {
 		svc.cloud = opts.CloudClient
 	} else {
-		svc.cloud = NewHTTPPeerRelayClient(http.DefaultTransport, opts.Ledger, func(ctx context.Context, _ networkactivity.Event) bool {
+		dialPolicy := netaddr.PolicyPublicOnly
+		if opts.AllowPrivateEndpointsForTest {
+			dialPolicy = netaddr.PolicyAllowPrivate
+		}
+		svc.cloud = newHTTPPeerRelayClientWithPolicy(http.DefaultTransport, opts.Ledger, func(ctx context.Context, _ networkactivity.Event) bool {
 			tenantID, accountID := cloudCallScopeFromContext(ctx)
 			return !svc.isAirGapped(ctx, tenantID, accountID)
-		})
+		}, dialPolicy)
 	}
 	return svc
 }

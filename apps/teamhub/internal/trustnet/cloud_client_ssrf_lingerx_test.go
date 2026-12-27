@@ -1,13 +1,17 @@
 package trustnet_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/trustnet"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -146,5 +150,98 @@ func TestTrustServicePassesTenantAndAccountContextToAirgapGuard(t *testing.T) {
 		if c.tenantID != "ten_scoped" || c.accountID != "acc_scoped" {
 			t.Fatalf("CompanionLink call[%d] = %+v, want tenantID=ten_scoped accountID=acc_scoped", i, c)
 		}
+	}
+}
+
+func TestTrustServiceAllowPrivateEndpointsForTestStillBlocksRedirects(t *testing.T) {
+	t.Parallel()
+
+	var victimHits atomic.Int32
+	victim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		victimHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"envelopes":[]}`))
+	}))
+	defer victim.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, victim.URL+"/v1/peers/envelopes", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	var directHits atomic.Int32
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/peers/hosts/challenge" {
+			kp, err := trustnet.GenerateStaticKeypair()
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"challenge_id":      "pch_test_direct",
+				"nonce":             base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)),
+				"server_public_key": trustnet.EncodePublicKey(kp.Public),
+				"expires_at":        time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339Nano),
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"envelopes":[]}`))
+	}))
+	defer directSrv.Close()
+
+	ctx := context.Background()
+
+	// Default production policy blocks loopback even on direct endpoints.
+	defaultSvc := trustnet.NewService(trustnet.NewMemoryRepository(), testBox(t), trustnet.Options{
+		CompanionLink: func(_ context.Context, _, _ string) trustnet.CompanionLink {
+			return trustnet.CompanionLink{
+				EndpointURL: directSrv.URL,
+				RelayURL:    "ws://127.0.0.1/v1/connect",
+				AuthToken:   "tok_default",
+			}
+		},
+	})
+	if _, err := defaultSvc.SyncWithCloud(ctx, "ten_1", "acc_1"); !errors.Is(err, trustnet.ErrCloudUpstream) {
+		t.Fatalf("default SyncWithCloud against loopback err = %v, want ErrCloudUpstream", err)
+	}
+	if directHits.Load() != 0 {
+		t.Fatalf("default SyncWithCloud dialed loopback server %d times, want 0", directHits.Load())
+	}
+
+	// Test harness option permits direct loopback while unconditionally rejecting 3xx redirects.
+	redirectSvc := trustnet.NewService(trustnet.NewMemoryRepository(), testBox(t), trustnet.Options{
+		AllowPrivateEndpointsForTest: true,
+		CompanionLink: func(_ context.Context, _, _ string) trustnet.CompanionLink {
+			return trustnet.CompanionLink{
+				EndpointURL: redirectSrv.URL,
+				RelayURL:    "ws://127.0.0.1/v1/connect",
+				AuthToken:   "tok_redirect",
+			}
+		},
+	})
+	if _, err := redirectSvc.SyncWithCloud(ctx, "ten_1", "acc_1"); !errors.Is(err, trustnet.ErrCloudUpstream) {
+		t.Fatalf("redirect SyncWithCloud err = %v, want ErrCloudUpstream", err)
+	}
+	if victimHits.Load() != 0 {
+		t.Fatalf("victim server hit %d times via redirect under AllowPrivateEndpointsForTest, want 0", victimHits.Load())
+	}
+
+	directSvc := trustnet.NewService(trustnet.NewMemoryRepository(), testBox(t), trustnet.Options{
+		AllowPrivateEndpointsForTest: true,
+		CompanionLink: func(_ context.Context, _, _ string) trustnet.CompanionLink {
+			return trustnet.CompanionLink{
+				EndpointURL: directSrv.URL,
+				RelayURL:    "ws://127.0.0.1/v1/connect",
+				AuthToken:   "tok_direct",
+			}
+		},
+	})
+	if _, err := directSvc.SyncWithCloud(ctx, "ten_1", "acc_1"); err != nil {
+		t.Fatalf("direct SyncWithCloud under AllowPrivateEndpointsForTest err = %v, want nil", err)
+	}
+	if directHits.Load() == 0 {
+		t.Fatal("direct SyncWithCloud under AllowPrivateEndpointsForTest did not reach loopback server")
 	}
 }
