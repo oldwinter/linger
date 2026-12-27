@@ -141,10 +141,19 @@ export class AgentTowerStageController {
     private events: Events,
   ) {
     try {
-      const renderer = (this.renderer = new T.WebGLRenderer({
+      const surface = host.ownerDocument.createElement("canvas");
+      const attributes = {
         antialias: true,
-        alpha: false,
         powerPreference: "high-performance",
+      } as const;
+      // Three requests an alpha channel even for an opaque scene. Reusing
+      // this canvas lets it retrieve the same context and keep clear alpha 1.
+      if (!surface.getContext("webgl2", { ...attributes, alpha: true }))
+        throw new Error("WebGL 2 is unavailable");
+      const renderer = (this.renderer = new T.WebGLRenderer({
+        ...attributes,
+        canvas: surface,
+        alpha: false,
       }));
       renderer.toneMapping = T.ACESFilmicToneMapping;
       renderer.shadowMap.enabled = true;
