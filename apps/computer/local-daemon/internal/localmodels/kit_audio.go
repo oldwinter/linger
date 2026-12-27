@@ -374,12 +374,12 @@ func isRetryableSidecarDialError(ctx context.Context, err error, requestDispatch
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	if requestDispatched {
+		return false
+	}
 	var op *net.OpError
 	if errors.As(err, &op) && op.Op == "dial" {
 		return true
-	}
-	if requestDispatched {
-		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		// Caller context is still active and no connection or request write

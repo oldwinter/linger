@@ -481,7 +481,10 @@ func TestCancelClosingRoundTripperClosesBlockedBodyOnCancel(t *testing.T) {
 func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
 	activeCtx := t.Context()
 	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	dialDeadlineErr := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	urlTimeoutErr := &url.Error{Op: "Post", URL: "http://127.0.0.1:8000", Err: context.DeadlineExceeded}
+	urlDialErr := &url.Error{Op: "Post", URL: "http://127.0.0.1:8000", Err: dialErr}
+	urlDialDeadlineErr := &url.Error{Op: "Post", URL: "http://127.0.0.1:8000", Err: dialDeadlineErr}
 
 	// (a) Caller context canceled -> never retry even on transient dial/timeout errors.
 	canceledCtx, cancel := context.WithCancel(t.Context())
@@ -519,13 +522,35 @@ func TestSidecarRetrySkipsCancelledContext(t *testing.T) {
 	if !isRetryableSidecarDialError(activeCtx, dialErr, false) {
 		t.Fatal("active caller ctx + transient dial error should remain retryable")
 	}
+	if !isRetryableSidecarDialError(activeCtx, dialDeadlineErr, false) {
+		t.Fatal("active caller ctx + pre-send dial deadline error should remain retryable")
+	}
+	if !isRetryableSidecarDialError(activeCtx, urlDialErr, false) {
+		t.Fatal("active caller ctx + pre-send url.Error wrapping dial error should remain retryable")
+	}
+	if !isRetryableSidecarDialError(activeCtx, urlDialDeadlineErr, false) {
+		t.Fatal("active caller ctx + pre-send url.Error wrapping dial deadline error should remain retryable")
+	}
 
-	// (d) Once request headers/body have been written/sent, header timeouts must NEVER replay.
+	// (d) Once request headers/body have been written/sent, no transport error may replay
+	// (including header timeouts, expired net.Dialer deadlines, and ECONNREFUSED dials).
 	if isRetryableSidecarDialError(activeCtx, context.DeadlineExceeded, true) {
 		t.Fatal("post-send context.DeadlineExceeded must not replay")
 	}
 	if isRetryableSidecarDialError(activeCtx, urlTimeoutErr, true) {
 		t.Fatal("post-send url.Error wrapping DeadlineExceeded must not replay")
+	}
+	if isRetryableSidecarDialError(activeCtx, dialErr, true) {
+		t.Fatal("post-send net.OpError dial error must not replay")
+	}
+	if isRetryableSidecarDialError(activeCtx, dialDeadlineErr, true) {
+		t.Fatal("post-send net.OpError dial deadline error must not replay")
+	}
+	if isRetryableSidecarDialError(activeCtx, urlDialErr, true) {
+		t.Fatal("post-send url.Error wrapping dial error must not replay")
+	}
+	if isRetryableSidecarDialError(activeCtx, urlDialDeadlineErr, true) {
+		t.Fatal("post-send url.Error wrapping dial deadline error must not replay")
 	}
 
 	// Explicit cancellation errors remain non-retryable.
@@ -1197,6 +1222,45 @@ func TestKitAudioDialRefusedRetriesLiveAndAbortsCanceled(t *testing.T) {
 		}
 		if res.Text != "recovered" || sidecar.restarts.Load() != 1 || posts.Load() != 1 {
 			t.Fatalf("result=%+v restarts=%d posts=%d, want recovered/1/1", res, sidecar.restarts.Load(), posts.Load())
+		}
+	})
+
+	t.Run("live_ctx_pre_write_expired_dialer_deadline_retries_once", func(t *testing.T) {
+		var posts atomic.Int32
+		liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			posts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"text":"recovered-dialer","model":"whisper","requested_device":"cpu"}`)
+		}))
+		defer liveSrv.Close()
+
+		var dialAttempts atomic.Int32
+		baseDialer := &net.Dialer{Timeout: time.Second}
+		transport := &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				if dialAttempts.Add(1) == 1 {
+					expiredDialer := &net.Dialer{Deadline: time.Now().Add(-time.Second)}
+					return expiredDialer.DialContext(dctx, network, addr)
+				}
+				return baseDialer.DialContext(dctx, network, addr)
+			},
+		}
+		client := &http.Client{Timeout: 2 * time.Second, Transport: transport}
+		sidecar := &switchableAudioSidecar{initialURL: liveSrv.URL, restartURL: liveSrv.URL, keyFile: keyFile}
+		tr := newAudioTransport(nil, nil, nil, client, transcriptionFailure)
+		speech := &SpeechLibrary{}
+
+		res, err := runAudio(t.Context(), tr, nil, sidecar, func(c *KitClient) (SpeechTranscribeResult, error) {
+			return speech.postKitTranscription(t.Context(), c, []byte("RIFF"), SpeechTranscribeRequest{ModelID: "whisper"})
+		})
+		if err != nil {
+			t.Fatalf("expected pre-write expired net.Dialer deadline to retry cleanly, got: %v", err)
+		}
+		if res.Text != "recovered-dialer" || sidecar.restarts.Load() != 1 || posts.Load() != 1 {
+			t.Fatalf("result=%+v restarts=%d posts=%d, want recovered-dialer/1/1", res, sidecar.restarts.Load(), posts.Load())
 		}
 	})
 }
@@ -2196,184 +2260,233 @@ func TestKitAudioReusedConnWroteRequestConfirmedNeverReplaysASRAndTTS(t *testing
 		},
 	}
 
-	for _, mode := range audioModes {
-		t.Run(mode.name+"_reused_wrote_request_ok_retrying_transport_client_timeout_no_replay_3x", func(t *testing.T) {
-			for round := range 3 {
-				var primaryPosts atomic.Int32
-				var replayPosts atomic.Int32
+	retryDialModes := []struct {
+		name          string
+		clientTimeout time.Duration
+		dialSecond    func(baseDialer *net.Dialer, dctx context.Context, network, addr, closedAddr string) (net.Conn, error)
+		validateErr   func(t *testing.T, round int, err error)
+	}{
+		{
+			name:          "client_timeout",
+			clientTimeout: 120 * time.Millisecond,
+			dialSecond: func(_ *net.Dialer, dctx context.Context, _, _, _ string) (net.Conn, error) {
+				<-dctx.Done()
+				return nil, dctx.Err()
+			},
+			validateErr: func(_ *testing.T, _ int, _ error) {},
+		},
+		{
+			name:          "expired_dialer_deadline",
+			clientTimeout: 2 * time.Second,
+			dialSecond: func(_ *net.Dialer, dctx context.Context, network, addr, _ string) (net.Conn, error) {
+				expiredDialer := &net.Dialer{Deadline: time.Now().Add(-time.Second)}
+				return expiredDialer.DialContext(dctx, network, addr)
+			},
+			validateErr: func(t *testing.T, round int, err error) {
+				t.Helper()
+				var op *net.OpError
+				if !errors.As(err, &op) || op.Op != "dial" || !op.Timeout() {
+					t.Fatalf("round %d expected net.OpError dial timeout, got %T (%v)", round, err, err)
+				}
+			},
+		},
+		{
+			name:          "closed_listener_econnrefused",
+			clientTimeout: 2 * time.Second,
+			dialSecond: func(baseDialer *net.Dialer, dctx context.Context, network, _, closedAddr string) (net.Conn, error) {
+				return baseDialer.DialContext(dctx, network, closedAddr)
+			},
+			validateErr: func(t *testing.T, round int, err error) {
+				t.Helper()
+				var op *net.OpError
+				if !errors.As(err, &op) || op.Op != "dial" || op.Timeout() {
+					t.Fatalf("round %d expected non-timeout net.OpError dial (ECONNREFUSED), got %T (%v)", round, err, err)
+				}
+			},
+		},
+	}
 
-				primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					_, _ = io.ReadAll(r.Body)
-					if r.URL.Path != mode.path {
-						http.NotFound(w, r)
-						return
-					}
-					if primaryPosts.Add(1) == 1 {
+	for _, mode := range audioModes {
+		for _, dialMode := range retryDialModes {
+			t.Run(mode.name+"_reused_wrote_request_ok_retrying_transport_"+dialMode.name+"_no_replay_3x", func(t *testing.T) {
+				for round := range 3 {
+					var primaryPosts atomic.Int32
+					var replayPosts atomic.Int32
+					closedAddr := strings.TrimPrefix(closedLoopbackURL(t), "http://")
+
+					primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.ReadAll(r.Body)
+						if r.URL.Path != mode.path {
+							http.NotFound(w, r)
+							return
+						}
+						if primaryPosts.Add(1) == 1 {
+							if mode.path == kitASR {
+								w.Header().Set("Content-Type", "application/json")
+								_, _ = io.WriteString(w, `{"text":"warmup","model":"whisper","requested_device":"cpu"}`)
+								return
+							}
+							w.Header().Set("Content-Type", "audio/wav")
+							_, _ = w.Write(validWAV)
+							return
+						}
+						// Request #2 arrived on the reused connection and finished writing
+						// its full body. Drop the socket before any response byte so
+						// WroteRequest(Err == nil) fired while GotFirstResponseByte never does.
+						if hj, ok := w.(http.Hijacker); ok {
+							if conn, _, err := hj.Hijack(); err == nil {
+								_ = conn.Close()
+								return
+							}
+						}
+						w.WriteHeader(http.StatusInternalServerError)
+					}))
+
+					replaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.ReadAll(r.Body)
+						if r.URL.Path != mode.path {
+							http.NotFound(w, r)
+							return
+						}
+						replayPosts.Add(1)
 						if mode.path == kitASR {
 							w.Header().Set("Content-Type", "application/json")
-							_, _ = io.WriteString(w, `{"text":"warmup","model":"whisper","requested_device":"cpu"}`)
+							_, _ = io.WriteString(w, `{"text":"duplicate-replay","model":"whisper","requested_device":"cpu"}`)
 							return
 						}
 						w.Header().Set("Content-Type", "audio/wav")
 						_, _ = w.Write(validWAV)
-						return
-					}
-					// Request #2 arrived on the reused connection and finished writing
-					// its full body. Drop the socket before any response byte so
-					// WroteRequest(Err == nil) fired while GotFirstResponseByte never does.
-					if hj, ok := w.(http.Hijacker); ok {
-						if conn, _, err := hj.Hijack(); err == nil {
-							_ = conn.Close()
-							return
-						}
-					}
-					w.WriteHeader(http.StatusInternalServerError)
-				}))
+					}))
 
-				replaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					_, _ = io.ReadAll(r.Body)
-					if r.URL.Path != mode.path {
-						http.NotFound(w, r)
-						return
-					}
-					replayPosts.Add(1)
-					if mode.path == kitASR {
-						w.Header().Set("Content-Type", "application/json")
-						_, _ = io.WriteString(w, `{"text":"duplicate-replay","model":"whisper","requested_device":"cpu"}`)
-						return
-					}
-					w.Header().Set("Content-Type", "audio/wav")
-					_, _ = w.Write(validWAV)
-				}))
+					primaryAddr := primarySrv.Listener.Addr().String()
+					var primaryDialCount atomic.Int32
+					var retryDials atomic.Int32
+					baseDialer := &net.Dialer{Timeout: time.Second}
 
-				primaryAddr := primarySrv.Listener.Addr().String()
-				var primaryDialCount atomic.Int32
-				var retryDials atomic.Int32
-				baseDialer := &net.Dialer{Timeout: time.Second}
-
-				baseTransport := &http.Transport{
-					Proxy:             nil,
-					DisableKeepAlives: false,
-					DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-						if addr == primaryAddr {
-							if primaryDialCount.Add(1) == 1 {
-								return baseDialer.DialContext(dctx, network, addr)
+					baseTransport := &http.Transport{
+						Proxy:             nil,
+						DisableKeepAlives: false,
+						DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+							if addr == primaryAddr {
+								if primaryDialCount.Add(1) == 1 {
+									return baseDialer.DialContext(dctx, network, addr)
+								}
+								retryDials.Add(1)
+								return dialMode.dialSecond(baseDialer, dctx, network, addr, closedAddr)
 							}
-							retryDials.Add(1)
-							<-dctx.Done()
-							return nil, dctx.Err()
-						}
-						return baseDialer.DialContext(dctx, network, addr)
-					},
-				}
+							return baseDialer.DialContext(dctx, network, addr)
+						},
+					}
 
-				// Warm up an idle keep-alive connection to primarySrv.
-				idleReady := make(chan struct{}, 1)
-				warmupCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
-					PutIdleConn: func(err error) {
-						if err == nil {
-							select {
-							case idleReady <- struct{}{}:
-							default:
+					// Warm up an idle keep-alive connection to primarySrv.
+					idleReady := make(chan struct{}, 1)
+					warmupCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+						PutIdleConn: func(err error) {
+							if err == nil {
+								select {
+								case idleReady <- struct{}{}:
+								default:
+								}
 							}
+						},
+					})
+					warmupClient := &http.Client{Timeout: 2 * time.Second, Transport: baseTransport}
+					warmupSidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
+					warmupTr := newAudioTransport(nil, nil, nil, warmupClient, mode.failure)
+					if _, err := runAudio(warmupCtx, warmupTr, nil, warmupSidecar, func(c *KitClient) (string, error) {
+						return mode.send(warmupCtx, c)
+					}); err != nil {
+						baseTransport.CloseIdleConnections()
+						primarySrv.Close()
+						replaySrv.Close()
+						t.Fatalf("round %d warmup failed: %v", round, err)
+					}
+					select {
+					case <-idleReady:
+					case <-time.After(2 * time.Second):
+						baseTransport.CloseIdleConnections()
+						primarySrv.Close()
+						replaySrv.Close()
+						t.Fatalf("round %d timed out waiting for idle keep-alive connection", round)
+					}
+
+					var retryTriggered atomic.Bool
+					retryingTransport := abortRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						resp, err := baseTransport.RoundTrip(req)
+						if err == nil || !retryTriggered.CompareAndSwap(false, true) {
+							return resp, err
 						}
-					},
-				})
-				warmupClient := &http.Client{Timeout: 2 * time.Second, Transport: baseTransport}
-				warmupSidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
-				warmupTr := newAudioTransport(nil, nil, nil, warmupClient, mode.failure)
-				if _, err := runAudio(warmupCtx, warmupTr, nil, warmupSidecar, func(c *KitClient) (string, error) {
-					return mode.send(warmupCtx, c)
-				}); err != nil {
+						if req.GetBody != nil {
+							rewound, getErr := req.GetBody()
+							if getErr != nil {
+								return nil, getErr
+							}
+							req = req.Clone(req.Context())
+							req.Body = rewound
+						}
+						return baseTransport.RoundTrip(req)
+					})
+
+					var getConnCalls atomic.Int32
+					var reusedGotConn atomic.Int32
+					var wroteReqOK atomic.Int32
+					var gotFirstRespByte atomic.Int32
+					reqCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+						GetConn: func(string) {
+							getConnCalls.Add(1)
+						},
+						GotConn: func(info httptrace.GotConnInfo) {
+							if info.Reused {
+								reusedGotConn.Add(1)
+							}
+						},
+						WroteRequest: func(info httptrace.WroteRequestInfo) {
+							if info.Err == nil {
+								wroteReqOK.Add(1)
+							}
+						},
+						GotFirstResponseByte: func() {
+							gotFirstRespByte.Add(1)
+						},
+					})
+
+					client := &http.Client{Timeout: dialMode.clientTimeout, Transport: retryingTransport}
+					sidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
+					tr := newAudioTransport(nil, nil, nil, client, mode.failure)
+					_, err := runAudio(reqCtx, tr, nil, sidecar, func(c *KitClient) (string, error) {
+						return mode.send(reqCtx, c)
+					})
+
 					baseTransport.CloseIdleConnections()
 					primarySrv.Close()
 					replaySrv.Close()
-					t.Fatalf("round %d warmup failed: %v", round, err)
-				}
-				select {
-				case <-idleReady:
-				case <-time.After(2 * time.Second):
-					baseTransport.CloseIdleConnections()
-					primarySrv.Close()
-					replaySrv.Close()
-					t.Fatalf("round %d timed out waiting for idle keep-alive connection", round)
-				}
 
-				var retryTriggered atomic.Bool
-				retryingTransport := abortRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-					resp, err := baseTransport.RoundTrip(req)
-					if err == nil || !retryTriggered.CompareAndSwap(false, true) {
-						return resp, err
+					if err == nil {
+						t.Fatalf("round %d expected %s error without sidecar restart/replay, got nil (restarts=%d primaryPosts=%d replayPosts=%d)",
+							round, dialMode.name, sidecar.restarts.Load(), primaryPosts.Load(), replayPosts.Load())
 					}
-					if req.GetBody != nil {
-						rewound, getErr := req.GetBody()
-						if getErr != nil {
-							return nil, getErr
-						}
-						req = req.Clone(req.Context())
-						req.Body = rewound
+					dialMode.validateErr(t, round, err)
+					if reusedGotConn.Load() == 0 || wroteReqOK.Load() == 0 {
+						t.Fatalf("round %d did not exercise reused WroteRequest(Err==nil) path: reusedGotConn=%d wroteReqOK=%d",
+							round, reusedGotConn.Load(), wroteReqOK.Load())
 					}
-					return baseTransport.RoundTrip(req)
-				})
-
-				var getConnCalls atomic.Int32
-				var reusedGotConn atomic.Int32
-				var wroteReqOK atomic.Int32
-				var gotFirstRespByte atomic.Int32
-				reqCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
-					GetConn: func(string) {
-						getConnCalls.Add(1)
-					},
-					GotConn: func(info httptrace.GotConnInfo) {
-						if info.Reused {
-							reusedGotConn.Add(1)
-						}
-					},
-					WroteRequest: func(info httptrace.WroteRequestInfo) {
-						if info.Err == nil {
-							wroteReqOK.Add(1)
-						}
-					},
-					GotFirstResponseByte: func() {
-						gotFirstRespByte.Add(1)
-					},
-				})
-
-				client := &http.Client{Timeout: 120 * time.Millisecond, Transport: retryingTransport}
-				sidecar := &switchableAudioSidecar{initialURL: primarySrv.URL, restartURL: replaySrv.URL, keyFile: keyFile}
-				tr := newAudioTransport(nil, nil, nil, client, mode.failure)
-				_, err := runAudio(reqCtx, tr, nil, sidecar, func(c *KitClient) (string, error) {
-					return mode.send(reqCtx, c)
-				})
-
-				baseTransport.CloseIdleConnections()
-				primarySrv.Close()
-				replaySrv.Close()
-
-				if err == nil {
-					t.Fatalf("round %d expected Client.Timeout error without sidecar restart/replay, got nil (restarts=%d primaryPosts=%d replayPosts=%d)",
-						round, sidecar.restarts.Load(), primaryPosts.Load(), replayPosts.Load())
+					if gotFirstRespByte.Load() != 0 {
+						t.Fatalf("round %d expected 0 GotFirstResponseByte callbacks, got %d", round, gotFirstRespByte.Load())
+					}
+					if getConnCalls.Load() < 2 || retryDials.Load() != 1 {
+						t.Fatalf("round %d expected injected retrying RoundTripper to invoke GetConn again before %s: getConnCalls=%d retryDials=%d",
+							round, dialMode.name, getConnCalls.Load(), retryDials.Load())
+					}
+					if primaryPosts.Load() != 2 {
+						t.Fatalf("round %d primaryPosts=%d, want 2 (1 warmup + 1 real POST)", round, primaryPosts.Load())
+					}
+					if replayPosts.Load() != 0 || sidecar.restarts.Load() != 0 {
+						t.Fatalf("round %d duplicate replay detected after WroteRequest.Err==nil (%s): restarts=%d replayPosts=%d, want 0 and 0",
+							round, dialMode.name, sidecar.restarts.Load(), replayPosts.Load())
+					}
 				}
-				if reusedGotConn.Load() == 0 || wroteReqOK.Load() == 0 {
-					t.Fatalf("round %d did not exercise reused WroteRequest(Err==nil) path: reusedGotConn=%d wroteReqOK=%d",
-						round, reusedGotConn.Load(), wroteReqOK.Load())
-				}
-				if gotFirstRespByte.Load() != 0 {
-					t.Fatalf("round %d expected 0 GotFirstResponseByte callbacks, got %d", round, gotFirstRespByte.Load())
-				}
-				if getConnCalls.Load() < 2 || retryDials.Load() != 1 {
-					t.Fatalf("round %d expected injected retrying RoundTripper to invoke GetConn again before timeout: getConnCalls=%d retryDials=%d",
-						round, getConnCalls.Load(), retryDials.Load())
-				}
-				if primaryPosts.Load() != 2 {
-					t.Fatalf("round %d primaryPosts=%d, want 2 (1 warmup + 1 real POST)", round, primaryPosts.Load())
-				}
-				if replayPosts.Load() != 0 || sidecar.restarts.Load() != 0 {
-					t.Fatalf("round %d duplicate replay detected after WroteRequest.Err==nil: restarts=%d replayPosts=%d, want 0 and 0",
-						round, sidecar.restarts.Load(), replayPosts.Load())
-				}
-			}
-		})
+			})
+		}
 
 		t.Run(mode.name+"_synthetic_retrying_roundtripper_wrote_request_err_nil_vs_epipe", func(t *testing.T) {
 			t.Run("wrote_request_nil_err_then_getconn_timeout_never_replays", func(t *testing.T) {
