@@ -483,11 +483,68 @@ func containsASCIIFoldSubstring(s, lowerNeedle string) bool {
 	return false
 }
 
+func stripMatchingQuotes(s string) string {
+	for {
+		trimmed := strings.TrimSpace(s)
+		if len(trimmed) >= 2 && ((trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"') ||
+			(trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'')) {
+			s = trimmed[1 : len(trimmed)-1]
+			continue
+		}
+		return trimmed
+	}
+}
+
+func normalizeSensitiveAppBaseName(raw string) string {
+	cleaned := raw
+	if containsControlChars(cleaned) {
+		cleaned = stripControlChars(cleaned)
+	}
+	s := stripMatchingQuotes(strings.ToLower(cleaned))
+	if s == "" {
+		return ""
+	}
+	// Normalize both Windows and POSIX path separators and extract the final
+	// executable or bundle segment so full paths cannot evade exact matching.
+	slashed := strings.TrimRight(strings.ReplaceAll(s, `\`, "/"), "/")
+	base := slashed
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = stripMatchingQuotes(base)
+	// Strip Windows drive-relative prefixes (for example "c:authenticator.exe").
+	if len(base) >= 2 && base[0] >= 'a' && base[0] <= 'z' && base[1] == ':' {
+		base = base[2:]
+	}
+	// Strip NTFS alternate data streams (for example "wallet.exe::$data").
+	if idx := strings.IndexByte(base, ':'); idx >= 0 {
+		base = base[:idx]
+	}
+	// Iteratively strip Win32 trailing dots/spaces and executable/bundle suffixes
+	// (for example "authenticator.exe." or "passwords.app. ").
+	for {
+		prev := base
+		base = strings.TrimRight(strings.TrimSpace(base), ". \t")
+		switch {
+		case strings.HasSuffix(base, ".exe"):
+			base = strings.TrimSuffix(base, ".exe")
+		case strings.HasSuffix(base, ".app"):
+			base = strings.TrimSuffix(base, ".app")
+		}
+		base = strings.TrimRight(strings.TrimSpace(base), ". \t")
+		if base == prev {
+			break
+		}
+	}
+	return base
+}
+
 func isSensitiveAppIdentity(bundleID, appName string) bool {
 	rawBundle := strings.ToLower(strings.TrimSpace(bundleID))
 	rawName := strings.ToLower(strings.TrimSpace(appName))
-	baseName := strings.TrimSuffix(strings.TrimSuffix(rawName, ".app"), ".exe")
-	candidates := []string{rawBundle, rawName, baseName}
+	normBundle := normalizeSensitiveAppBaseName(bundleID)
+	normName := normalizeSensitiveAppBaseName(appName)
+	candidates := []string{rawBundle, normBundle, rawName, normName}
 	for _, c := range candidates {
 		if c == "" {
 			continue

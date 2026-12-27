@@ -79,9 +79,9 @@ func TestHistorySnapshotBudget(t *testing.T) {
 		t.Fatalf("snapshot count %d", share.MessageCount)
 	}
 	pages, attachments := calls["ListMessagesForRoomAccount"], calls["ListMessageAttachments"]
-	avatars, inserts := calls["GetHumanActorAvatarImage"], calls["CreateRoomHistoryShareMessage"]
+	avatars, inserts := calls["GetHumanActorAvatarImage"], calls["CreateRoomHistoryShareMessages"]
 	t.Logf("pages=%d attachments=%d avatars=%d inserts=%d copy SQL=%d", pages, attachments, avatars, inserts, pages+attachments+avatars+inserts)
-	if pages != 51 || attachments != 50 || avatars != 1 || inserts != 10000 {
+	if pages != 51 || attachments != 20 || avatars != 1 || inserts != 20 {
 		t.Errorf("unexpected copy budget: %v", calls)
 	}
 	if n := countRows(t, env, `SELECT count(*) FROM room_history_share_messages
@@ -143,10 +143,10 @@ func TestHistorySnapshotVisibilityAndRollback(t *testing.T) {
 	}
 	var share httpapi.RoomHistoryShare
 	decode(t, body, &share)
-	if share.MessageCount != 204 || calls["ListMessageAttachments"] != 2 || calls["GetHumanActorAvatarImage"] != 2 {
+	if share.MessageCount != 204 || calls["ListMessageAttachments"] != 1 || calls["GetHumanActorAvatarImage"] != 2 || calls["CreateRoomHistoryShareAssets"] != 1 || calls["CreateRoomHistoryShareMessages"] != 1 {
 		t.Errorf("multi-page copy count=%d SQL=%v", share.MessageCount, calls)
 	}
-	t.Logf("messages=%d attachments=%d avatars=%d assets=%d", share.MessageCount, calls["ListMessageAttachments"], calls["GetHumanActorAvatarImage"], calls["CreateRoomHistoryShareAsset"])
+	t.Logf("messages=%d attachments=%d avatars=%d assets=%d msgBatches=%d", share.MessageCount, calls["ListMessageAttachments"], calls["GetHumanActorAvatarImage"], calls["CreateRoomHistoryShareAssets"], calls["CreateRoomHistoryShareMessages"])
 	var rows []httpapi.RoomHistoryMessage
 	var pages int
 	for after := int64(0); ; {
@@ -197,8 +197,8 @@ func TestHistorySnapshotVisibilityAndRollback(t *testing.T) {
 	trace.reset()
 	status, _, _ = env.request(alice, http.MethodPost, create, map[string]any{}, "")
 	calls = trace.reset()
-	t.Logf("oversize status=%d attempted assets=%d rows=%d", status, calls["CreateRoomHistoryShareAsset"], calls["CreateRoomHistoryShareMessage"])
-	if status != http.StatusRequestEntityTooLarge || calls["CreateRoomHistoryShareAsset"] != 1 || calls["CreateRoomHistoryShareMessage"] < 1 {
+	t.Logf("oversize status=%d attempted assetBatches=%d messageBatches=%d", status, calls["CreateRoomHistoryShareAssets"], calls["CreateRoomHistoryShareMessages"])
+	if status != http.StatusRequestEntityTooLarge || calls["CreateRoomHistoryShareAssets"] != 1 || calls["CreateRoomHistoryShareMessages"] < 1 {
 		t.Fatal("expected a late size rejection")
 	}
 	if countRows(t, env, "SELECT count(*) FROM room_history_shares WHERE room_id=$1", room) != 1 ||

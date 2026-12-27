@@ -282,7 +282,7 @@ export function resolveSettingsSectionPath(
     case "mcp":
       return `${base}/mcp`;
     case "tools":
-      return `${base}/tools/computer-use`;
+      return `${base}/tools`;
     default:
       return `${base}/${section}`;
   }

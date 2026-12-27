@@ -1114,4 +1114,611 @@ describe("WaitingBackgroundWatchdog human-approval pause-aware timeouts", () => 
       state.close();
     }
   });
+
+  it("accumulates human-approval pause duration across pause/resume cycles and fires at cumulative 24h", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 30_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      const HOUR = 60 * 60_000;
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      // Round 1: 20h pause, then 1s active.
+      watchdog.pauseForHumanApproval("approval-round-1");
+      advance(20 * HOUR);
+      expect(timeouts).toHaveLength(0);
+      watchdog.resumeFromHumanApproval("approval-round-1");
+      advance(1_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Round 2: only 4h of cumulative 24h cap remain; must fire at +4h (not +24h).
+      watchdog.pauseForHumanApproval("approval-round-2");
+      advance(3 * HOUR + 59 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+      expect(timeouts[0]!.idleDurationMs).toBe(24 * HOUR);
+
+      // Round 3 after terminal timeout must be a safe no-op.
+      watchdog.resumeFromHumanApproval("approval-round-2");
+      advance(1_000);
+      watchdog.pauseForHumanApproval("approval-round-3");
+      advance(20 * HOUR);
+      expect(timeouts).toHaveLength(1);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains cumulative pause accounting across leaving and re-entering waiting_background", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 35_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      const HOUR = 60 * 60_000;
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      watchdog.pauseForHumanApproval("cycle-1");
+      advance(16 * HOUR);
+      watchdog.resumeFromHumanApproval("cycle-1");
+      expect(timeouts).toHaveLength(0);
+
+      // Briefly leave and re-enter waiting_background; prior 16h pause must still count.
+      watchdog.observe({ type: "status.changed", status: "working" });
+      advance(5_000);
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      watchdog.pauseForHumanApproval("cycle-2");
+      advance(7 * HOUR + 59 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refill remaining active idle budget when heartbeats or activity arrive while paused", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 40_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "act-bg-1",
+        kind: "command",
+        title: "run_command",
+      });
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      // Consume 10m of the 15m active budget, leaving 5m.
+      advance(10 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      watchdog.pauseForHumanApproval("approval-keep-budget");
+
+      // Substantive progress / heartbeat events during pause MUST NOT refill active budget
+      // or arm an active idle timer.
+      advance(5 * 60_000);
+      watchdog.observe({
+        type: "activity.updated",
+        activityId: "act-bg-1",
+        detail: "background heartbeat",
+      });
+      advance(5 * 60_000);
+      watchdog.observe({
+        type: "tool.called",
+        callId: "call-heartbeat-1",
+        toolName: "heartbeat_poll",
+        input: {},
+      });
+      watchdog.observe({
+        type: "message.delta",
+        messageId: "m-paused",
+        delta: "still waiting",
+      });
+      advance(10 * 60_000);
+      expect(timeouts).toHaveLength(0);
+
+      // Resuming must preserve only the remaining 5m active budget (not 15m).
+      watchdog.resumeFromHumanApproval("approval-keep-budget");
+      advance(4 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(15 * 60_000);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still refreshes active idle budget on genuine activity after resuming from pause", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 45_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "act-bg-2",
+        kind: "command",
+        title: "run_command",
+      });
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      advance(10 * 60_000);
+
+      watchdog.pauseForHumanApproval("approval-post-resume");
+      advance(10 * 60_000);
+      watchdog.observe({
+        type: "activity.updated",
+        activityId: "act-bg-2",
+        detail: "ignored heartbeat while paused",
+      });
+      watchdog.resumeFromHumanApproval("approval-post-resume");
+
+      // 3m into the remaining 5m budget, genuine post-resume activity refreshes to full 15m.
+      advance(3 * 60_000);
+      expect(timeouts).toHaveLength(0);
+      watchdog.observe({
+        type: "activity.updated",
+        activityId: "act-bg-2",
+        detail: "real progress after resume",
+      });
+
+      advance(14 * 60_000 + 59_000);
+      expect(timeouts).toHaveLength(0);
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fires immediately when pausing after cumulative pause cap is already exhausted and handles re-entrant resume safely", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 50_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        humanApprovalWallClockCapMs: 60_000,
+        onTimeout: (snapshot) => {
+          timeouts.push(snapshot);
+          // Simulate provider cancel() synchronously releasing active approval tokens.
+          watchdog.resumeFromHumanApproval("tok-exhausted");
+        },
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      // Exhaust the entire 60s pause cap while outside waiting_background.
+      watchdog.pauseForHumanApproval("tok-pre-wait");
+      advance(60_000);
+      watchdog.resumeFromHumanApproval("tok-pre-wait");
+      expect(timeouts).toHaveLength(0);
+
+      // Entering waiting_background and pausing with 0ms pause budget left fires immediately.
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      watchdog.pauseForHumanApproval("tok-exhausted");
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(60_000);
+      expect(timeouts[0]!.idleDurationMs).toBe(60_000);
+
+      advance(120_000);
+      expect(timeouts).toHaveLength(1);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves pause idempotency, clamps backward clock jumps, and disposes cleanly while paused", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 60_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        humanApprovalWallClockCapMs: 100_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      // Unknown or redundant resumes while unpaused are safe no-ops.
+      watchdog.resumeFromHumanApproval("nonexistent");
+      watchdog.resumeFromHumanApproval("   ");
+
+      // Repeated pause calls with the same token do not reset the wall-cap timer or double-count.
+      watchdog.pauseForHumanApproval("tok-1");
+      advance(40_000);
+      watchdog.pauseForHumanApproval("tok-1");
+      watchdog.pauseForHumanApproval("  tok-1  ");
+      watchdog.resumeFromHumanApproval("tok-1");
+      watchdog.resumeFromHumanApproval("tok-1");
+
+      // Backward clock jump during a pause clamps elapsed delta to 0 (never subtracts from accumulated 40s).
+      watchdog.pauseForHumanApproval("tok-backward");
+      nowMs -= 30_000;
+      watchdog.resumeFromHumanApproval("tok-backward");
+
+      // Remaining pause cap is still exactly 60s (100s - 40s).
+      watchdog.pauseForHumanApproval("tok-2");
+      advance(59_000);
+      expect(timeouts).toHaveLength(0);
+      advance(1_000);
+      expect(timeouts).toHaveLength(1);
+      watchdog.dispose();
+
+      // Disposing during an active pause cancels both active and wall-cap timers cleanly.
+      const disposedTimeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      let disposedNow = 70_000_000;
+      const disposedWatchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        humanApprovalWallClockCapMs: 60_000,
+        onTimeout: (snapshot) => disposedTimeouts.push(snapshot),
+        now: () => disposedNow,
+      });
+      disposedWatchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      disposedWatchdog.pauseForHumanApproval("tok-dispose");
+      disposedNow += 10_000;
+      vi.advanceTimersByTime(10_000);
+      disposedWatchdog.dispose();
+      disposedNow += 200_000;
+      vi.advanceTimersByTime(200_000);
+      expect(disposedTimeouts).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("triggers pause-cap timeout on final resumeFromHumanApproval at exact 24h before wall timer dispatches without leaking timers", () => {
+    const HOUR = 60 * 60_000;
+    let nowMs = 80_000_000;
+    const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const liveTimers = new Map<
+      number,
+      { readonly id: number; readonly delayMs: number; readonly cb: () => void }
+    >();
+    const allTimers: Array<{
+      readonly id: number;
+      readonly delayMs: number;
+      readonly cb: () => void;
+    }> = [];
+    let nextTimerId = 0;
+
+    const watchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => timeouts.push(snapshot),
+      now: () => nowMs,
+      setTimer: (cb, delayMs) => {
+        const entry = { id: ++nextTimerId, delayMs, cb };
+        liveTimers.set(entry.id, entry);
+        allTimers.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        liveTimers.delete((timer as unknown as { id: number }).id);
+      },
+    });
+
+    watchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    expect(liveTimers.size).toBe(1);
+
+    // Round 1: pause 20h, then resume.
+    watchdog.pauseForHumanApproval("r1");
+    expect(liveTimers.size).toBe(1);
+    nowMs += 20 * HOUR;
+    watchdog.resumeFromHumanApproval("r1");
+    expect(timeouts).toHaveLength(0);
+    expect(liveTimers.size).toBe(1);
+
+    // 1s active, then Round 2 pause for exact remaining 4h.
+    nowMs += 1_000;
+    watchdog.pauseForHumanApproval("r2");
+    expect(liveTimers.size).toBe(1);
+    const dueWallTimer = allTimers[allTimers.length - 1]!;
+    expect(dueWallTimer.delayMs).toBe(4 * HOUR);
+
+    // Same-tick race: clock reaches exact 24h cumulative pause and resume runs BEFORE wall timer callback dispatches.
+    nowMs += 4 * HOUR;
+    watchdog.resumeFromHumanApproval("r2");
+
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+    expect(timeouts[0]!.idleDurationMs).toBe(24 * HOUR);
+    expect(watchdog.waiting).toBe(false);
+    expect(liveTimers.size).toBe(0);
+
+    // Late dispatch of the invalidated wall-cap callback must be a no-op.
+    dueWallTimer.cb();
+    expect(timeouts).toHaveLength(1);
+    watchdog.dispose();
+  });
+
+  it("resumes normally at 24h minus 1ms and leaves exact 1ms pause budget for a subsequent pause", () => {
+    vi.useFakeTimers();
+    try {
+      const HOUR = 60 * 60_000;
+      let nowMs = 85_000_000;
+      const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 15 * 60_000,
+        onTimeout: (snapshot) => timeouts.push(snapshot),
+        now: () => nowMs,
+      });
+
+      const advance = (ms: number) => {
+        nowMs += ms;
+        vi.advanceTimersByTime(ms);
+      };
+
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      watchdog.pauseForHumanApproval("b1");
+      advance(20 * HOUR);
+      watchdog.resumeFromHumanApproval("b1");
+      advance(1_000);
+
+      // Pause 3h59m59.999s -> cumulative 24h - 1ms -> resumes cleanly with 1ms pause budget left.
+      watchdog.pauseForHumanApproval("b2");
+      advance(4 * HOUR - 1);
+      watchdog.resumeFromHumanApproval("b2");
+      expect(timeouts).toHaveLength(0);
+      expect(watchdog.waiting).toBe(true);
+
+      // A third pause gets exact 1ms before triggering the 24h wall-clock cap.
+      watchdog.pauseForHumanApproval("b3");
+      expect(timeouts).toHaveLength(0);
+      advance(1);
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces remaining pause budget and leaks zero timers when a token is held across working and waiting_background transitions", () => {
+    const HOUR = 60 * 60_000;
+    let nowMs = 90_000_000;
+    const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const liveTimers = new Map<number, { readonly delayMs: number }>();
+    let nextTimerId = 0;
+
+    const watchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => timeouts.push(snapshot),
+      now: () => nowMs,
+      setTimer: (_cb, delayMs) => {
+        const handle = { id: ++nextTimerId, delayMs };
+        liveTimers.set(handle.id, handle);
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        liveTimers.delete((timer as unknown as { id: number }).id);
+      },
+    });
+
+    watchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    watchdog.pauseForHumanApproval("tok-held");
+    expect(liveTimers.size).toBe(1);
+    nowMs += 10 * HOUR;
+
+    // Leaving waiting_background while token is still held clears timers without resetting pause origin.
+    watchdog.observe({ type: "status.changed", status: "working" });
+    expect(liveTimers.size).toBe(0);
+    nowMs += 8 * HOUR;
+
+    // Re-entering waiting_background arms only the remaining 6h wall-cap budget.
+    watchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    expect(liveTimers.size).toBe(1);
+    expect([...liveTimers.values()][0]!.delayMs).toBe(6 * HOUR);
+
+    // Resuming at exact 24h cumulative pause fires immediately and clears all timers.
+    nowMs += 6 * HOUR;
+    watchdog.resumeFromHumanApproval("tok-held");
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+    expect(liveTimers.size).toBe(0);
+    watchdog.dispose();
+  });
+
+  it("fires pause-cap timeout on nonterminal status exit to working at exact 24h before wall timer dispatches", () => {
+    const HOUR = 60 * 60_000;
+    let nowMs = 95_000_000;
+    const timeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const liveTimers = new Map<
+      number,
+      { readonly id: number; readonly delayMs: number; readonly cb: () => void }
+    >();
+    const allTimers: Array<{
+      readonly id: number;
+      readonly delayMs: number;
+      readonly cb: () => void;
+    }> = [];
+    let nextTimerId = 0;
+
+    const watchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => timeouts.push(snapshot),
+      now: () => nowMs,
+      setTimer: (cb, delayMs) => {
+        const handle = { id: ++nextTimerId, delayMs, cb };
+        liveTimers.set(handle.id, handle);
+        allTimers.push(handle);
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        liveTimers.delete((timer as unknown as { id: number }).id);
+      },
+    });
+
+    watchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+
+    // Round 1: pause 20h, resume, 1s active.
+    watchdog.pauseForHumanApproval("exit-r1");
+    nowMs += 20 * HOUR;
+    watchdog.resumeFromHumanApproval("exit-r1");
+    nowMs += 1_000;
+
+    // Round 2: pause 4h (cumulative reaches exact 24h), and nonterminal status.changed
+    // ("working") arrives BEFORE the due wall-cap timer callback dispatches.
+    watchdog.pauseForHumanApproval("exit-r2");
+    const dueWallTimer = allTimers[allTimers.length - 1]!;
+    expect(dueWallTimer.delayMs).toBe(4 * HOUR);
+
+    nowMs += 4 * HOUR;
+    watchdog.observe({ type: "status.changed", status: "working" });
+
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]!.idleTimeoutMs).toBe(24 * HOUR);
+    expect(timeouts[0]!.idleDurationMs).toBe(24 * HOUR);
+    expect(watchdog.waiting).toBe(false);
+    expect(liveTimers.size).toBe(0);
+
+    // Subsequent token release and late wall timer dispatch must not double-fire.
+    watchdog.resumeFromHumanApproval("exit-r2");
+    dueWallTimer.cb();
+    expect(timeouts).toHaveLength(1);
+    watchdog.dispose();
+
+    // Verify normal nonterminal exit strictly before cap (24h - 1ms) does NOT time out,
+    // and terminal run.completed at 24h disarms without firing a spurious timeout.
+    const beforeCapTimeouts: WaitingBackgroundTimeoutSnapshot[] = [];
+    const beforeLiveTimers = new Set<number>();
+    let beforeNow = 100_000_000;
+    let beforeId = 0;
+    const beforeCapWatchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 15 * 60_000,
+      onTimeout: (snapshot) => beforeCapTimeouts.push(snapshot),
+      now: () => beforeNow,
+      setTimer: () => {
+        const id = ++beforeId;
+        beforeLiveTimers.add(id);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        beforeLiveTimers.delete(timer as unknown as number);
+      },
+    });
+    beforeCapWatchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    beforeCapWatchdog.pauseForHumanApproval("before-cap");
+    beforeNow += 24 * HOUR - 1;
+    beforeCapWatchdog.observe({ type: "status.changed", status: "working" });
+    expect(beforeCapTimeouts).toHaveLength(0);
+    expect(beforeLiveTimers.size).toBe(0);
+
+    // Re-enter waiting_background at 24h - 1ms, reach 24h, then observe terminal run.completed.
+    beforeCapWatchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    beforeNow += 1;
+    beforeCapWatchdog.observe({ type: "run.completed" });
+    expect(beforeCapTimeouts).toHaveLength(0);
+    expect(beforeLiveTimers.size).toBe(0);
+    beforeCapWatchdog.dispose();
+  });
 });

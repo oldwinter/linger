@@ -234,7 +234,7 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 	if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
 		t.Fatalf("backend.Start: %v", err)
 	}
-	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
 	waitFor(t, "fake managed omlx healthy", func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

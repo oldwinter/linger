@@ -114,14 +114,8 @@ func extractAPIKey(r *http.Request) string {
 	return ""
 }
 
-// authenticate enforces constant-time key verification. LAN requests and any
-// configuration with LANEnabled==true ALWAYS require a valid non-empty key
-// (fail-closed). Loopback-only unauthenticated access is permitted solely when
-// LANEnabled==false AND AllowUnauthenticatedLocalhost==true.
-func authenticate(r *http.Request, boundary string, cfg Config, expectedKey string) bool {
-	if boundary == "local" && !cfg.EffectiveAuthRequired() {
-		return true
-	}
+// hasValidAPIKey verifies the request API key against expectedKey in constant time.
+func hasValidAPIKey(r *http.Request, expectedKey string) bool {
 	expected := strings.TrimSpace(expectedKey)
 	if expected == "" {
 		return false
@@ -131,4 +125,20 @@ func authenticate(r *http.Request, boundary string, cfg Config, expectedKey stri
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+// authenticate enforces constant-time key verification and reports both whether
+// the request is permitted and whether it presented a valid gateway API key.
+// LAN requests and any configuration with LANEnabled==true ALWAYS require a
+// valid non-empty key (fail-closed). Loopback-only unauthenticated access is
+// permitted solely when LANEnabled==false AND AllowUnauthenticatedLocalhost==true.
+func authenticate(r *http.Request, boundary string, cfg Config, expectedKey string) (allowed bool, authenticated bool) {
+	authenticated = hasValidAPIKey(r, expectedKey)
+	if authenticated {
+		return true, true
+	}
+	if boundary == listenerBoundaryLocal && !cfg.EffectiveAuthRequired() {
+		return true, false
+	}
+	return false, false
 }

@@ -322,8 +322,8 @@ func (s *Service) saveProviderCanvasDraftWithAuth(
 		guardSettled = true
 	}
 	if err != nil {
-		providerError = err.Error()
-		return composio.GmailDraft{}, uncertainExecutionError(err)
+		providerError = sanitizedErrorClass(err)
+		return composio.GmailDraft{}, attachSearchDiagnostics(uncertainExecutionError(err), "save_mail_canvas_draft", 1, 1)
 	}
 	return draft, nil
 }
