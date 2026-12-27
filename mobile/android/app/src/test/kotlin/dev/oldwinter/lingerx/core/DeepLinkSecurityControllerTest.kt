@@ -717,13 +717,16 @@ class DeepLinkSecurityControllerTest {
     @Test
     fun `rooms deep links defer while locked and deliver exactly once after unlock`() {
         val deferredRoomsUris = listOf(
-            "lingerx://rooms",
-            "lingerx://rooms?host_id=host_existing",
-            "lingerx://rooms?host_id=host_existing&",
-            "lingerx://rooms?&host_id=host_existing",
-            "lingerx://rooms?&",
+            "lingerx://rooms" to "lingerx://rooms",
+            "lingerx://rooms?host_id=host_existing" to "lingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&" to "lingerx://rooms?host_id=host_existing&",
+            "lingerx://rooms?&host_id=host_existing" to "lingerx://rooms?&host_id=host_existing",
+            "lingerx://rooms?&" to "lingerx://rooms?&",
+            "\u0085lingerx://rooms?host_id=host_existing\u0085" to "lingerx://rooms?host_id=host_existing",
+            "\u00A0lingerx://rooms?host_id=host_existing\u00A0" to "lingerx://rooms?host_id=host_existing",
+            "\u3000lingerx://rooms?host_id=host_existing\u3000" to "lingerx://rooms?host_id=host_existing",
         )
-        for (roomsUri in deferredRoomsUris) {
+        for ((roomsUri, expectedUri) in deferredRoomsUris) {
             assertTrue(PairUriPreviewParser.isAcceptableDeepLink(roomsUri))
             val h = Harness(
                 LingerUiState(
@@ -736,13 +739,13 @@ class DeepLinkSecurityControllerTest {
             )
 
             h.controller.handleDeepLink(roomsUri)
-            assertEquals(roomsUri, h.controller.pendingDeepLink)
+            assertEquals(expectedUri, h.controller.pendingDeepLink)
             assertTrue(h.routedLinks.isEmpty())
             assertTrue(h.dispatched.isEmpty())
 
             // Flushing while still locked must keep the rooms deep link queued.
             h.controller.flushPendingIfReady()
-            assertEquals(roomsUri, h.controller.pendingDeepLink)
+            assertEquals(expectedUri, h.controller.pendingDeepLink)
             assertTrue(h.routedLinks.isEmpty())
             assertTrue(h.dispatched.isEmpty())
 
@@ -751,7 +754,7 @@ class DeepLinkSecurityControllerTest {
             repeat(2) { h.controller.flushPendingIfReady() }
 
             assertNull(h.controller.pendingDeepLink)
-            assertEquals(listOf(roomsUri), h.routedLinks)
+            assertEquals(listOf(expectedUri), h.routedLinks)
             assertEquals(1, h.dispatched.count { it.first == "lifecycle.openUrl" })
             assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingDeepLink" })
             assertNull(h.state.pendingPairConfirmation)
@@ -778,6 +781,10 @@ class DeepLinkSecurityControllerTest {
             "lingerx://rooms?host_id=%C2%A0host_1%C2%A0",
             "lingerx://rooms?host_id=%E2%80%AFhost_1%E2%80%AF",
             "lingerx://rooms?%68ost_id=host_existing",
+            "\u0085lingerx://rooms?host_id=host_existing\u0085",
+            "\u00A0lingerx://rooms?host_id=host_existing\u00A0",
+            "\u2028lingerx://rooms?host_id=host_existing\u2028",
+            "\t\nlingerx://rooms?host_id=host_existing\r\n",
         )
         for (valid in validRoomsUris) {
             assertTrue("Expected valid rooms URI to be accepted: $valid", PairUriPreviewParser.isAcceptableDeepLink(valid))
@@ -816,6 +823,12 @@ class DeepLinkSecurityControllerTest {
             "lingerx://rooms?host_id=${"a".repeat(129)}",
             "lingerx://rooms?host_id=" + "+".repeat(2046) + "%E3%80%80a",
             "lingerx://rooms?host_id=" + "\u3000".repeat(682) + "a" + "&".repeat(2026),
+            "lingerx://rooms?host_id=host_existing&\u001C",
+            "\u001Clingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&\u0000",
+            "lingerx://rooms?host_id=host_existing\u0085&",
+            "\u001C",
+            "\u0085",
         )
         for (bad in malformedRoomsUris) {
             assertFalse("Expected malformed rooms URI to be rejected: $bad", PairUriPreviewParser.isAcceptableDeepLink(bad))

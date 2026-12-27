@@ -81,7 +81,7 @@ object PairUriPreviewParser {
     )
 
     fun parse(rawUri: String): PendingPairConfirmation? {
-        val trimmed = rawUri.trim()
+        val trimmed = trimGoSpace(rawUri)
         if (!hasValidBasicShape(trimmed)) return null
 
         val schemeSep = trimmed.indexOf("://")
@@ -115,7 +115,7 @@ object PairUriPreviewParser {
      * the app is booting or locked behind biometric authentication.
      */
     fun isAcceptableDeepLink(rawUri: String): Boolean {
-        val trimmed = rawUri.trim()
+        val trimmed = trimGoSpace(rawUri)
         if (!hasValidBasicShape(trimmed)) return false
         val schemeSep = trimmed.indexOf("://")
         if (schemeSep <= 0) return false
@@ -165,7 +165,7 @@ object PairUriPreviewParser {
             if (key != "host_id") return false
             val (value, valueByteLen) = decodeStrictQueryComponent(segment.substring(eqIdx + 1)) ?: return false
             if (valueByteLen > MAX_QUERY_VALUE_LENGTH || containsUnsafeChars(value)) return false
-            if (!ID_SEGMENT_RE.matches(value.trim(::isGoSpace))) return false
+            if (!ID_SEGMENT_RE.matches(trimGoSpace(value))) return false
             seenHostId = true
         }
         return true
@@ -222,6 +222,8 @@ object PairUriPreviewParser {
         in 'A'..'F' -> ch - 'A' + 10
         else -> -1
     }
+
+    internal fun trimGoSpace(raw: String): String = raw.trim(::isGoSpace)
 
     private fun isGoSpace(ch: Char): Boolean =
         ch == ' ' || ch in '\t'..'\r' || ch == '\u0085' || Character.isSpaceChar(ch)
@@ -654,7 +656,7 @@ class DeepLinkSecurityController(
         state.core.biometricLocked
 
     fun handleDeepLink(rawUri: String) {
-        val link = rawUri.trim()
+        val link = PairUriPreviewParser.trimGoSpace(rawUri)
         if (link.isEmpty()) return
         val state = currentState()
         if (!ready(state, link)) {
@@ -704,7 +706,7 @@ class DeepLinkSecurityController(
      * Stages an external pairing URI into explicit confirmation state without executing pairing.
      */
     fun requestPairConfirmation(rawUri: String): Boolean {
-        val link = rawUri.trim()
+        val link = PairUriPreviewParser.trimGoSpace(rawUri)
         if (link.isEmpty()) return false
         val state = currentState()
         if (state.restricted) return false
