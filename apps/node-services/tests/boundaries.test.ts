@@ -118,8 +118,9 @@ function findCrossRoleRuntimeImports(
   role: RoleName,
   filePath: string,
   sourceText: string,
+  parsed?: ts.SourceFile,
 ): string[] {
-  const sourceFile = parseSourceFile(filePath, sourceText);
+  const sourceFile = parsed ?? parseSourceFile(filePath, sourceText);
   const violations: string[] = [];
   for (const imp of collectImports(sourceFile)) {
     if (imp.isTypeOnly || !imp.specifier.startsWith(".")) continue;
@@ -141,8 +142,9 @@ function findCrossRoleRuntimeImports(
 function findForbiddenProcessCalls(
   filePath: string,
   sourceText: string,
+  parsed?: ts.SourceFile,
 ): string[] {
-  const sourceFile = parseSourceFile(filePath, sourceText);
+  const sourceFile = parsed ?? parseSourceFile(filePath, sourceText);
   const violations: string[] = [];
   const visit = (node: ts.Node): void => {
     if (
@@ -175,8 +177,12 @@ function findForbiddenProcessCalls(
   return violations;
 }
 
-function hasGlobalFetchUsage(filePath: string, sourceText: string): boolean {
-  const sourceFile = parseSourceFile(filePath, sourceText);
+function hasGlobalFetchUsage(
+  filePath: string,
+  sourceText: string,
+  parsed?: ts.SourceFile,
+): boolean {
+  const sourceFile = parsed ?? parseSourceFile(filePath, sourceText);
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
@@ -206,17 +212,48 @@ function matchesAny(specifier: string, patterns: readonly RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(specifier));
 }
 
+const sourceFileCache = new Map<
+  string,
+  { text: string; ast?: ts.SourceFile }
+>();
+const fileListCache = new Map<string, Promise<string[]>>();
+
+async function readCachedSource(
+  filePath: string,
+): Promise<{ text: string; ast?: ts.SourceFile }> {
+  let entry = sourceFileCache.get(filePath);
+  if (!entry) {
+    entry = { text: await fs.readFile(filePath, "utf8") };
+    sourceFileCache.set(filePath, entry);
+  }
+  return entry;
+}
+
+function getCachedAst(
+  filePath: string,
+  entry: { text: string; ast?: ts.SourceFile },
+): ts.SourceFile {
+  entry.ast ??= parseSourceFile(filePath, entry.text);
+  return entry.ast;
+}
+
 async function listSourceFiles(directory: string): Promise<string[]> {
-  const entries = await fs.readdir(directory, {
-    recursive: true,
-    withFileTypes: true,
-  });
-  return entries
-    .filter(
-      (entry) => entry.isFile() && /\.(?:ts|mts|js|mjs)$/u.test(entry.name),
-    )
-    .map((entry) => path.join(entry.parentPath, entry.name))
-    .sort();
+  let pending = fileListCache.get(directory);
+  if (!pending) {
+    pending = fs
+      .readdir(directory, { recursive: true, withFileTypes: true })
+      .then((entries) =>
+        entries
+          .filter(
+            (entry) =>
+              entry.isFile() && /\.(?:ts|mts|js|mjs)$/u.test(entry.name),
+          )
+          .map((entry) => path.join(entry.parentPath, entry.name))
+          .sort(),
+      );
+    fileListCache.set(directory, pending);
+  }
+  return pending;
 }
 
 describe("node-services architectural boundaries", () => {
@@ -224,8 +261,16 @@ describe("node-services architectural boundaries", () => {
     const violations: string[] = [];
     for (const role of ROLES) {
       for (const file of await listSourceFiles(path.join(srcRoot, role))) {
-        const sourceText = await fs.readFile(file, "utf8");
-        violations.push(...findCrossRoleRuntimeImports(role, file, sourceText));
+        const entry = await readCachedSource(file);
+        if (!entry.text.includes("..")) continue;
+        violations.push(
+          ...findCrossRoleRuntimeImports(
+            role,
+            file,
+            entry.text,
+            getCachedAst(file, entry),
+          ),
+        );
       }
     }
     expect(violations).toEqual([]);
@@ -235,8 +280,15 @@ describe("node-services architectural boundaries", () => {
     const violations: string[] = [];
     for (const role of ROLES) {
       for (const file of await listSourceFiles(path.join(srcRoot, role))) {
-        const sourceText = await fs.readFile(file, "utf8");
-        violations.push(...findForbiddenProcessCalls(file, sourceText));
+        const entry = await readCachedSource(file);
+        if (!entry.text.includes("process.")) continue;
+        violations.push(
+          ...findForbiddenProcessCalls(
+            file,
+            entry.text,
+            getCachedAst(file, entry),
+          ),
+        );
       }
     }
     expect(violations).toEqual([]);
@@ -246,8 +298,9 @@ describe("node-services architectural boundaries", () => {
     const outsideDocument: string[] = [];
     const insideDocument: string[] = [];
     for (const file of await listSourceFiles(srcRoot)) {
-      const sourceText = await fs.readFile(file, "utf8");
-      const sourceFile = parseSourceFile(file, sourceText);
+      const entry = await readCachedSource(file);
+      if (!entry.text.includes("jsdom")) continue;
+      const sourceFile = getCachedAst(file, entry);
       const importsJsdom = collectImports(sourceFile).some(
         (imp) =>
           imp.specifier === "jsdom" || imp.specifier.startsWith("jsdom/"),
@@ -268,14 +321,17 @@ describe("node-services architectural boundaries", () => {
     const violations: string[] = [];
     for (const file of await listSourceFiles(path.join(srcRoot, "document"))) {
       const relative = path.relative(srcRoot, file).split(path.sep).join("/");
-      const sourceText = await fs.readFile(file, "utf8");
-      const sourceFile = parseSourceFile(file, sourceText);
+      const entry = await readCachedSource(file);
+      const sourceFile = getCachedAst(file, entry);
       for (const imp of collectImports(sourceFile)) {
         if (matchesAny(imp.specifier, DOCUMENT_FORBIDDEN_MODULES)) {
           violations.push(`${relative}: import ${imp.specifier}`);
         }
       }
-      if (hasGlobalFetchUsage(file, sourceText)) {
+      if (
+        entry.text.includes("fetch") &&
+        hasGlobalFetchUsage(file, entry.text, sourceFile)
+      ) {
         violations.push(`${relative}: global fetch usage`);
       }
     }
@@ -286,14 +342,17 @@ describe("node-services architectural boundaries", () => {
     const violations: string[] = [];
     for (const file of await listSourceFiles(path.join(srcRoot, "llm-wiki"))) {
       const relative = path.relative(srcRoot, file).split(path.sep).join("/");
-      const sourceText = await fs.readFile(file, "utf8");
-      const sourceFile = parseSourceFile(file, sourceText);
+      const entry = await readCachedSource(file);
+      const sourceFile = getCachedAst(file, entry);
       for (const imp of collectImports(sourceFile)) {
         if (matchesAny(imp.specifier, LLM_WIKI_FORBIDDEN_MODULES)) {
           violations.push(`${relative}: import ${imp.specifier}`);
         }
       }
-      if (hasGlobalFetchUsage(file, sourceText)) {
+      if (
+        entry.text.includes("fetch") &&
+        hasGlobalFetchUsage(file, entry.text, sourceFile)
+      ) {
         violations.push(`${relative}: global fetch usage`);
       }
     }

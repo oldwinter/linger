@@ -18,6 +18,7 @@ import (
 // already published for modelA must survive: the read cannot include the
 // job's last state.
 func TestLibraryStatusReadLandedAfterJobEndKeepsPublishedProgress(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const modelA = "qwen3-4b:Q4_K_M"
 	const modelB = "gemma3-4b:Q4_K_M"
@@ -154,6 +155,7 @@ func TestLibraryStatusReadLandedAfterJobEndKeepsPublishedProgress(t *testing.T) 
 // job still applies. A later round then starts from its own bytes instead of
 // inheriting the earlier high-water.
 func TestLibraryLateStatusReadKeepsNewRoundAndOtherModelRows(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	const modelA = "qwen3-4b:Q4_K_M"
 	const modelC = "llama3-8b:Q4_K_M"

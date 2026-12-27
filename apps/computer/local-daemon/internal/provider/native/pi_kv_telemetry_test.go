@@ -62,6 +62,7 @@ func piDecodeEventFrame(t *testing.T, payload map[string]any) piEventFrame {
 }
 
 func TestPiClassifyEngine(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name            string
 		provider        string
@@ -262,6 +263,7 @@ func TestPiClassifyEngine(t *testing.T) {
 }
 
 func TestPiWireUsageBoundsAndSaturatingPromptTokens(t *testing.T) {
+	t.Parallel()
 	got := (piWireUsage{
 		Input:      math.NaN(),
 		Output:     math.Inf(1),
@@ -753,6 +755,7 @@ func parsePiKVCacheDegradedLogs(t *testing.T, raw string) []piKVCacheDegradedLog
 }
 
 func TestPiLoadProviderEndpointsBoundaryGuards(t *testing.T) {
+	t.Parallel()
 	t.Run("valid_regular_file", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte(`{
@@ -811,6 +814,7 @@ func TestPiLoadProviderEndpointsBoundaryGuards(t *testing.T) {
 }
 
 func TestPiTurnKVCacheOMLXCumulativeAndDegradationDiagnostics(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
 	agentDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(`{
@@ -1009,6 +1013,7 @@ func TestPiTurnKVCacheOMLXCumulativeAndDegradationDiagnostics(t *testing.T) {
 }
 
 func TestPiClassifyEngineDoesNotMisclassifyExternalGatewayOrProxyAsLlamaCpp(t *testing.T) {
+	t.Parallel()
 	capToken := strings.Repeat("a1", 32)
 	for _, tc := range []struct {
 		name     string
@@ -1056,6 +1061,7 @@ func TestPiClassifyEngineDoesNotMisclassifyExternalGatewayOrProxyAsLlamaCpp(t *t
 }
 
 func TestPiTurnKVCachePropagatesToModelResponse(t *testing.T) {
+	t.Parallel()
 	promptMs := 340.5
 	decodeMs := 2450.25
 	tps := 86.4
@@ -1104,6 +1110,7 @@ func TestPiTurnKVCachePropagatesToModelResponse(t *testing.T) {
 }
 
 func TestPiTurnObserveKVCacheExtractsNativeTimings(t *testing.T) {
+	t.Parallel()
 	turn := &piTurn{operationID: "op-timings", localEngine: "polystrata"}
 	turn.observeKVCache(`{"turnIndex":0,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":180,"cacheReadTokens":820,"cacheWriteTokens":0,"outputTokens":284,"promptMs":380.25,"decodeMs":3287.04,"tokensPerSecond":86.4}`)
 	msg := piWireMessage{
@@ -1144,6 +1151,7 @@ func TestPiTurnObserveKVCacheExtractsNativeTimings(t *testing.T) {
 }
 
 func TestPiMessageEndReconcilesKVCacheUsageAndTimingsIntoModelResponse(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 

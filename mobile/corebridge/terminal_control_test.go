@@ -16,6 +16,7 @@ import (
 )
 
 func TestTerminalOutputBufferTruncationPreservesUTF8(t *testing.T) {
+	t.Parallel()
 	// 90,000 three-byte CJK runes (270,000 bytes) + 4-byte emoji exceeds 256 KiB.
 	for _, sample := range []struct {
 		name string
@@ -48,6 +49,7 @@ func TestTerminalOutputBufferTruncationPreservesUTF8(t *testing.T) {
 }
 
 func TestTerminalsConcurrentAttachStartDoesNotLeakOrphan(t *testing.T) {
+	t.Parallel()
 	harness := newFakeHerdrHarness()
 	harness.disableWS = true
 
@@ -73,7 +75,10 @@ func TestTerminalsConcurrentAttachStartDoesNotLeakOrphan(t *testing.T) {
 
 	host := newFakeHostBridge()
 	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
-	rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	rt, err := StartWithOptions(cfg, host, StartOptions{
+		CoalesceWindow:       5 * time.Millisecond,
+		TerminalPollInterval: 50 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatalf("StartWithOptions: %v", err)
 	}
@@ -117,8 +122,8 @@ func TestTerminalsConcurrentAttachStartDoesNotLeakOrphan(t *testing.T) {
 	harness.readCount = 0
 	harness.mu.Unlock()
 
-	// Wait longer than defaultTerminalPollInterval (1.5s) to prove zero orphan pollers remain.
-	time.Sleep(1700 * time.Millisecond)
+	// Wait longer than 3x TerminalPollInterval (50ms) to prove zero orphan pollers remain.
+	time.Sleep(180 * time.Millisecond)
 	harness.mu.Lock()
 	leakedPolls := harness.readCount
 	harness.mu.Unlock()
@@ -128,6 +133,7 @@ func TestTerminalsConcurrentAttachStartDoesNotLeakOrphan(t *testing.T) {
 }
 
 func TestTerminalsPollingFallbackAllowsControlToggleAndRestActions(t *testing.T) {
+	t.Parallel()
 	harness := newFakeHerdrHarness()
 	harness.disableWS = true
 	rt, _ := startConnectedTerminalsRuntime(t, harness)
@@ -207,6 +213,7 @@ func TestTerminalsPollingFallbackAllowsControlToggleAndRestActions(t *testing.T)
 }
 
 func TestTerminalsCompanionModeAllowsEmptyComputerIDControl(t *testing.T) {
+	t.Parallel()
 	harness := newFakeHerdrHarness()
 	fakeTeamHub, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -225,7 +232,10 @@ func TestTerminalsCompanionModeAllowsEmptyComputerIDControl(t *testing.T) {
 
 	host := newFakeHostBridge()
 	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
-	rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	rt, err := StartWithOptions(cfg, host, StartOptions{
+		CoalesceWindow:       5 * time.Millisecond,
+		TerminalPollInterval: 50 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatalf("StartWithOptions: %v", err)
 	}

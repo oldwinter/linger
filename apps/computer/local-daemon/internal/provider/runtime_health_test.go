@@ -8,6 +8,7 @@ import (
 )
 
 func TestRuntimeHealthRunsFiveOfflineProbes(t *testing.T) {
+	t.Parallel()
 	d := RuntimeDiagnostic{Type: "codex", Status: "ready", Models: []RuntimeModel{{ID: "model"}}}
 	h := OfflineRuntimeHealth(t.Context(), d)
 	if h.Model.State != HealthStateHealthy || h.Model.Evidence != "catalog_available" {
@@ -28,6 +29,7 @@ func TestRuntimeHealthRunsFiveOfflineProbes(t *testing.T) {
 }
 
 func TestRuntimeHealthUnavailableAndCanceled(t *testing.T) {
+	t.Parallel()
 	d := RuntimeDiagnostic{Type: "codex", Status: "not_installed"}
 	if got := OfflineRuntimeHealth(t.Context(), d); got.Model.State != HealthStateFailed || got.Model.FailureReason != "runtime_unavailable" {
 		t.Fatalf("missing installation: %#v", got.Model)
@@ -40,6 +42,7 @@ func TestRuntimeHealthUnavailableAndCanceled(t *testing.T) {
 }
 
 func TestAuthorizedExecutionDistinguishesNullAndZero(t *testing.T) {
+	t.Parallel()
 	pid := 42
 	marker := true
 	zero := 0
@@ -68,6 +71,7 @@ func TestAuthorizedExecutionDistinguishesNullAndZero(t *testing.T) {
 }
 
 func TestAuthorizedExecutionIsolatesOutOfOrderAndTurnEvents(t *testing.T) {
+	t.Parallel()
 	pid := 7
 	zero := 0
 	marker := true
@@ -91,6 +95,7 @@ func TestAuthorizedExecutionIsolatesOutOfOrderAndTurnEvents(t *testing.T) {
 }
 
 func TestAuthorizedExecutionReviewReadNeverReportsDefaultHealthy(t *testing.T) {
+	t.Parallel()
 	pid := 42
 	zero := 0
 	marker := true
@@ -104,6 +109,7 @@ func TestAuthorizedExecutionReviewReadNeverReportsDefaultHealthy(t *testing.T) {
 }
 
 func TestAuthorizedExecutionRejectsContradictoryTerminalEvidence(t *testing.T) {
+	t.Parallel()
 	pid := 42
 	zero := 0
 	marker := true
@@ -123,6 +129,7 @@ func TestAuthorizedExecutionRejectsContradictoryTerminalEvidence(t *testing.T) {
 }
 
 func TestAuthorizedExecutionRejectsNonDefaultCapabilityBeforeBatchAmbiguity(t *testing.T) {
+	t.Parallel()
 	got := EvaluateAuthorizedExecution("review_read", []SyntheticOperationEvent{
 		{OperationID: "one", Scope: "operation", Kind: "completed", Official: true},
 		{OperationID: "two", Scope: "operation", Kind: "completed", Official: true},
@@ -133,6 +140,7 @@ func TestAuthorizedExecutionRejectsNonDefaultCapabilityBeforeBatchAmbiguity(t *t
 }
 
 func TestAuthorizedExecutionRequiresTerminalTupleForCompletedKind(t *testing.T) {
+	t.Parallel()
 	got := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{{
 		OperationID: "same", Scope: "operation", Kind: "completed", Official: true,
 		CompletionStatus: "succeeded",
@@ -143,6 +151,7 @@ func TestAuthorizedExecutionRequiresTerminalTupleForCompletedKind(t *testing.T) 
 }
 
 func TestRuntimeHealthPersistenceIsSanitized(t *testing.T) {
+	t.Parallel()
 	h := RuntimeHealth{
 		Overall: HealthStateFailed, Trigger: HealthTriggerManual,
 		Execution: HealthObservation{State: HealthStateFailed, Evidence: "terminal_evidence", FailureReason: "permission_denied", Next: "inspect_runtime_setup_and_retry"},

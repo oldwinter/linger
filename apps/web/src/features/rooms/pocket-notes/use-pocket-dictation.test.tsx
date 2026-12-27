@@ -7,13 +7,11 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import type { VoiceModeEvent } from "../chat/voice-mode/voice-mode-controller";
+import { setOpenVoiceModeForTest } from "../chat/voice-mode/voice-mode-transport";
+import { setLivekitClientForTest } from "../voice-control/livekit-loader";
 import { usePocketDictation } from "./use-pocket-dictation";
 
-const transport = vi.hoisted(() => ({ open: vi.fn() }));
-vi.mock("../chat/voice-mode/voice-mode-transport", () => ({
-  openVoiceMode: transport.open,
-}));
-vi.mock("livekit-client", () => ({}));
+const transport = { open: vi.fn() };
 
 describe("Pocket Note dictation session lifecycle", () => {
   const connections: {
@@ -33,6 +31,8 @@ describe("Pocket Note dictation session lifecycle", () => {
   );
 
   beforeEach(() => {
+    setOpenVoiceModeForTest(transport.open);
+    setLivekitClientForTest({});
     connections.length = 0;
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },

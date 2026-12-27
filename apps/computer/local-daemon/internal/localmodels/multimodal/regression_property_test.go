@@ -226,6 +226,7 @@ func TestPropertyMultimodalFf9acb78fCLIEnvAndPathSanitization(t *testing.T) {
 
 // Regression property test for commit ff9acb78f (bug class: multimodal-bounded-output-and-diagnostic-sanitizer).
 func TestPropertyMultimodalFf9acb78fBoundedOutputAndDiagnostics(t *testing.T) {
+	t.Parallel()
 	ansiCSIPattern := regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
 	t.Run("BoundedOutputBufferInvariants", func(t *testing.T) {
@@ -348,6 +349,7 @@ func TestPropertyMultimodalFf9acb78fBoundedOutputAndDiagnostics(t *testing.T) {
 
 // Regression property test for commit ff9acb78f (bug class: mflux-cli-arg-guardrails-and-preset-resolution).
 func TestPropertyMFluxFf9acb78fCLIArgGuardrailsAndPresetResolution(t *testing.T) {
+	t.Parallel()
 	t.Run("BuildMFluxCLIArgsGuardrails", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			preset := rapid.SampledFrom(BuiltinImagePresets()).Draw(t, "preset")
@@ -461,6 +463,7 @@ func TestPropertyMFluxFf9acb78fCLIArgGuardrailsAndPresetResolution(t *testing.T)
 
 // Regression property test for commit ff9acb78f (bug class: wan-video-frame-cadence-and-model-dir-validation).
 func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
+	t.Parallel()
 	t.Run("NormalizeVideoRequestFrameCadence4nPlus1", func(t *testing.T) {
 		maxFrames := MaxVideoDurationSeconds*MaxVideoFPS + 1
 		rapid.Check(t, func(t *rapid.T) {
@@ -599,6 +602,7 @@ func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
 
 // Regression property test for commit 3f68fbe16 (bug class: multimodal-sidecar-arg-and-env-isolation).
 func TestPropertyMultimodal3f68fbe16SidecarArgAndEnvIsolation(t *testing.T) {
+	t.Parallel()
 	shellChars := []string{"\x00", "\r", "\n", ";", "|", "&", "$", "`", "<", ">"}
 	forbiddenKeys := make([]string, 0, len(forbiddenSidecarEnvKeys))
 	for k := range forbiddenSidecarEnvKeys {
@@ -710,6 +714,7 @@ func TestPropertyMultimodal3f68fbe16SidecarArgAndEnvIsolation(t *testing.T) {
 
 // Regression property test for commit 3f68fbe16 (bug class: multimodal-image-validation-and-loopback-client).
 func TestPropertyMultimodal3f68fbe16ImageValidationAndLoopbackClient(t *testing.T) {
+	t.Parallel()
 	t.Run("NormalizeImageRequestRejectsBadUTF8NULAndBadGuidance", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
 			invalidUTF8 := string([]byte{0xff, 0xfe, 'a'})
@@ -782,6 +787,7 @@ func TestPropertyMultimodal3f68fbe16ImageValidationAndLoopbackClient(t *testing.
 
 // Regression property test for commit 3f68fbe16 (bug class: multimodal-wan-video-request-validation).
 func TestPropertyWan3f68fbe16VideoRequestValidation(t *testing.T) {
+	t.Parallel()
 	forbiddenEnvKeys := make([]string, 0, len(forbiddenSidecarEnvKeys))
 	for k := range forbiddenSidecarEnvKeys {
 		forbiddenEnvKeys = append(forbiddenEnvKeys, k)

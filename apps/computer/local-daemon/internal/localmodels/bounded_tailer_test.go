@@ -12,6 +12,7 @@ import (
 )
 
 func TestBoundedLineTailerDropsOversizedLinesWithoutSuffixCorruption(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "events.log")
 	writer, err := os.Create(path)
 	if err != nil {
@@ -72,6 +73,7 @@ func TestBoundedLineTailerDropsOversizedLinesWithoutSuffixCorruption(t *testing.
 }
 
 func TestTailJobExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "job.log")
 	var buf bytes.Buffer
 	// Write more valid events than channel capacity (1) plus a 3 MiB newline-free burst.
@@ -122,6 +124,7 @@ func TestTailJobExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
 }
 
 func TestTailUpgradeExitsPromptlyOnContextCancelWithFullChannel(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "upgrade.log")
 	var buf bytes.Buffer
 	for i := 0; i < 5; i++ {

@@ -135,6 +135,7 @@ describe("V2 (2+1) signed test upgrade packs & portable feed server", () => {
       outDir: kitDir,
       baseVersion: "0.1.11-v2test.0",
       baseUrl: "relative",
+      targets: ["darwin-arm64"],
       ephemeralTestKey: true,
       macosSigned: true,
       windowsSigned: true,

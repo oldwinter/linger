@@ -1606,4 +1606,20 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
+
+	// Wave 4: Event-driven confirmation status & NDJSON event stream.
+	"confirmation_status_get": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"events_stream": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 }

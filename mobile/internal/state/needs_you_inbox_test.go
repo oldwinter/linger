@@ -48,6 +48,7 @@ func newPairedStoreForTest(t *testing.T, srv *testutil.FakeServer) *state.AppSto
 }
 
 func TestNeedsYouInboxRetiresLegacyRoomScanAndSupportsFlexTurnAndSnooze(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -336,6 +337,7 @@ func TestNeedsYouInboxRetiresLegacyRoomScanAndSupportsFlexTurnAndSnooze(t *testi
 }
 
 func TestNeedsYouInboxGracefulFallbackOnOlderHost(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -358,6 +360,7 @@ func TestNeedsYouInboxGracefulFallbackOnOlderHost(t *testing.T) {
 }
 
 func TestRefreshActiveHostFetchesRoutinesAcrossAllRooms(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

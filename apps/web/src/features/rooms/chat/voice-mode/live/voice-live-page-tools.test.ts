@@ -289,7 +289,7 @@ describe("model page tools", () => {
     const loading = document.createElement("p");
     loading.setAttribute("aria-busy", "true");
     document.body.append(loading);
-    setTimeout(() => loading.remove(), 200);
+    setTimeout(() => loading.remove(), 15);
     await expect(
       runPageAction({ action: "click", target: "e1" }, context),
     ).resolves.toMatchObject({ status: "done" });
@@ -693,12 +693,12 @@ describe("model page tools", () => {
   });
 
   it("waits briefly for a click target a previous step is still rendering", async () => {
-    pageSettle.waitMs = 600;
-    pageSettle.stepMs = 20;
+    pageSettle.waitMs = 200;
+    pageSettle.stepMs = 5;
     page.elements = [];
     setTimeout(() => {
       page.elements = [element("el-9", "New note")];
-    }, 60);
+    }, 15);
     await expect(
       runPageAction({ action: "click", target: "New note" }, context),
     ).resolves.toMatchObject({ status: "done" });

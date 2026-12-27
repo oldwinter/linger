@@ -100,6 +100,7 @@ func assertContextWindows(t *testing.T, models []RuntimeModel, want map[string]i
 }
 
 func TestCodexContextWindowsComeFromTheCustomProviderGateway(t *testing.T) {
+	t.Parallel()
 	server, _ := gatewayServer(t, "/v1/models", "Bearer env-secret")
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, "config.toml"), `
@@ -124,6 +125,7 @@ wire_api = "responses"
 }
 
 func TestCodexProfileProviderAndBearerTokenChooseTheGateway(t *testing.T) {
+	t.Parallel()
 	server, _ := gatewayServer(t, "/models", "Bearer inline-token")
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, "config.toml"), `
@@ -142,6 +144,7 @@ experimental_bearer_token = "inline-token"
 }
 
 func TestCodexSubscriptionLinkReadsOnlyItsOwnCatalog(t *testing.T) {
+	t.Parallel()
 	_, hits := gatewayServer(t, "/models", "")
 	home, user := t.TempDir(), t.TempDir()
 	writeGatewayFile(t, filepath.Join(user, "catalog.json"),
@@ -160,6 +163,7 @@ model_catalog_json = "~/catalog.json"
 }
 
 func TestCodexSubscriptionWindowsComeFromTheModelsCacheItWrote(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, "catalog.json"), `{"models":[{"slug":"gpt-5.5","context_window":400000}]}`)
 	writeGatewayFile(t, filepath.Join(home, "config.toml"), `model_catalog_json = "catalog.json"`)
@@ -175,6 +179,7 @@ func TestCodexSubscriptionWindowsComeFromTheModelsCacheItWrote(t *testing.T) {
 }
 
 func TestCodexAPILinkFallsBackToItsCatalogWhenTheGatewayIsSilent(t *testing.T) {
+	t.Parallel()
 	server, _ := gatewayServer(t, "/v1/models", "")
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, "assets", "catalog.json"),
@@ -190,6 +195,7 @@ base_url = "`+server.URL+`/v1"
 }
 
 func TestPiByokKeepsManagedContextWindow(t *testing.T) {
+	t.Parallel()
 	server, hits := gatewayServer(t, "/v1/models", "Bearer sample")
 	dir := t.TempDir()
 	writeGatewayFile(t, filepath.Join(dir, "models.json"), `{"providers":{
@@ -206,6 +212,7 @@ func TestPiByokKeepsManagedContextWindow(t *testing.T) {
 }
 
 func TestPiContextWindowsComeFromEachModelsProviderGateway(t *testing.T) {
+	t.Parallel()
 	signed, signedHits := gatewayServer(t, "/v1/models", "Bearer pi-secret")
 	unsigned, unsignedHits := gatewayServer(t, "/models", "")
 	agentDir := t.TempDir()
@@ -238,6 +245,7 @@ func TestPiContextWindowsComeFromEachModelsProviderGateway(t *testing.T) {
 }
 
 func TestClaudeContextWindowsComeFromItsGateway(t *testing.T) {
+	t.Parallel()
 	server, hits := gatewayServer(t, "/anthropic/v1/models", "Bearer claude-secret")
 	config := t.TempDir()
 	writeGatewayFile(t, filepath.Join(config, "settings.json"),
@@ -254,6 +262,7 @@ func TestClaudeContextWindowsComeFromItsGateway(t *testing.T) {
 }
 
 func TestClaudeAPIKeyIsSentAsClaudeSendsIt(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" || r.Header.Get("X-Api-Key") != "env-key" ||
 			r.Header.Get("Anthropic-Version") == "" || r.Header.Get("Authorization") != "" {
@@ -272,6 +281,7 @@ func TestClaudeAPIKeyIsSentAsClaudeSendsIt(t *testing.T) {
 }
 
 func TestClaudeWithoutAGatewayLeavesItsWindowsToClaude(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, ".claude", "settings.json"), `{"env":{"ANTHROPIC_API_KEY":"vendor-key"}}`)
 	models := resolveContextLengths(t, "claude", map[string]string{"HOME": home}, runtimeModels("claude-opus-5-5"))
@@ -293,6 +303,7 @@ const bifrostModelList = `{"data":[
 ]}`
 
 func TestGatewayModelsListedUnderTheirProviderMatchTheBareID(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(bifrostModelList))
@@ -323,6 +334,7 @@ base_url = "`+server.URL+`/v1"
 }
 
 func TestUnavailableGatewayLeavesContextWindowsUnknown(t *testing.T) {
+	t.Parallel()
 	server, _ := gatewayServer(t, "/v1/models", "Bearer right")
 	home := t.TempDir()
 	writeGatewayFile(t, filepath.Join(home, "config.toml"), `
@@ -336,6 +348,7 @@ experimental_bearer_token = "wrong"
 }
 
 func TestClaudeGatewayLinkNeedsABaseURLAndAKeyForIt(t *testing.T) {
+	t.Parallel()
 	settings := func(env string) map[string]string {
 		configDir := t.TempDir()
 		writeGatewayFile(t, filepath.Join(configDir, "settings.json"), `{"env":`+env+`}`)
@@ -374,6 +387,7 @@ func TestClaudeGatewayLinkNeedsABaseURLAndAKeyForIt(t *testing.T) {
 }
 
 func TestPiConfigValueExpandsLikePi(t *testing.T) {
+	t.Parallel()
 	environment := map[string]string{"KEY": "secret", "PREFIX": "sk"}
 	for value, want := range map[string]string{
 		"literal-key":    "literal-key",
@@ -396,6 +410,7 @@ func TestPiConfigValueExpandsLikePi(t *testing.T) {
 }
 
 func TestAntigravityContextWindowsPreserveBoundedDeclaredValues(t *testing.T) {
+	t.Parallel()
 	declared := runtimeModels("gemini-pro", "gemini-flash", "unknown", "negative", "overflow")
 	declared[0].ContextWindow = 1_048_576
 	declared[1].ContextWindow = 200_000
@@ -421,6 +436,7 @@ func TestAntigravityContextWindowsPreserveBoundedDeclaredValues(t *testing.T) {
 }
 
 func TestGatewayContextWindowsBlocksRedirectsAndDisallowedEndpoints(t *testing.T) {
+	t.Parallel()
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHits.Add(1)

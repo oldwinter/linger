@@ -15,6 +15,7 @@ import (
 )
 
 func TestAntigravityModelBucketClassification(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		model string
 		want  string
@@ -61,6 +62,7 @@ func TestAntigravityModelBucketClassification(t *testing.T) {
 }
 
 func TestExecutorAntigravityDualDimensionQuotaCooldown(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	root := t.TempDir()
@@ -167,6 +169,7 @@ func TestExecutorAntigravityDualDimensionQuotaCooldown(t *testing.T) {
 }
 
 func TestRejectedModelsCustomAntigravityFingerprintAndMonitorCredentialDetection(t *testing.T) {
+	t.Parallel()
 	// 1. RejectedModels uses custom fingerprint for Antigravity.
 	var fp atomic.Value
 	fp.Store("keychain-rev-1")
@@ -254,6 +257,7 @@ func TestRejectedModelsCustomAntigravityFingerprintAndMonitorCredentialDetection
 }
 
 func TestAntigravityQuotaCooldownSurvivesRoutineOAuthTokenRefresh(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 9, 10, 44, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	root := t.TempDir()
@@ -417,6 +421,7 @@ func TestAntigravityQuotaCooldownSurvivesRoutineOAuthTokenRefresh(t *testing.T) 
 }
 
 func TestExecutorIgnoresStaleAntigravityCompletionCooldownAcrossAccountSwitch(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 

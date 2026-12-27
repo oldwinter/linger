@@ -44,6 +44,7 @@ func (s *lockedTestStream) snapshot() []protocol.Event {
 }
 
 func TestHandleAntigravityVaultCommandReadOnlyAuthAndOrcaStatus(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	orcaOutput := []byte(`{
 		"ok": true,
@@ -197,6 +198,7 @@ func TestHandleAntigravityVaultCommandReadOnlyAuthAndOrcaStatus(t *testing.T) {
 }
 
 func TestHandleAntigravityVaultCommandNudgesRefreshWhenAccountChanged(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
 	orcaOutput := []byte(`{
 		"ok": true,
@@ -297,6 +299,7 @@ func TestHandleAntigravityVaultCommandNudgesRefreshWhenAccountChanged(t *testing
 }
 
 func TestHandleAntigravityVaultListSameSourceAndInFlightCoalescing(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	orcaBob := []byte(`{
 		"ok": true,
@@ -456,6 +459,7 @@ func TestAntigravityVaultUsesDiscoveredLogin(t *testing.T) {
 }
 
 func TestReconcileAntigravityDiscoverySkipsInconclusiveEmptyIdentity(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
 	tracker.Record("antigravity:auth:abc:acct:def:bucket:gemini", provider.QuotaLimitEvent{
@@ -496,6 +500,7 @@ func TestReconcileAntigravityDiscoverySkipsInconclusiveEmptyIdentity(t *testing.
 }
 
 func TestAntigravityVaultMatchedFileSourceDoesNotFallbackToOrcaSnapshotAndSettlesByGeneration(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
 	home := t.TempDir()
 	env := map[string]string{
@@ -686,6 +691,7 @@ func (i *credentialScopedInvoker) CloseAntigravitySessionsForCredential(previous
 func (i *credentialScopedInvoker) CloseAntigravitySessions() { i.closed = "all" }
 
 func TestAntigravityCredentialSwitchRetiresOnlyPreviousFingerprint(t *testing.T) {
+	t.Parallel()
 	invoker := &credentialScopedInvoker{fakeModelInvoker: newFakeModelInvoker()}
 	d := &Daemon{modelInvoker: invoker, providerPrepares: map[string]*providerPrepare{}, sessionCompacts: map[string]*sessionCompact{}}
 	for _, fp := range []string{"a", "b"} {
@@ -710,6 +716,7 @@ func TestAntigravityCredentialSwitchRetiresOnlyPreviousFingerprint(t *testing.T)
 }
 
 func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T) {
+	t.Parallel()
 	snapshot := wireAntigravityStatusSnapshot(provider.AntigravityStatusSnapshot{
 		Source: provider.AntigravityAccountSourceNativeSingle, OrcaInstalled: true, IdentityInconclusive: true, StorageMode: localworkspace.AntigravityStorageFileStore,
 		CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "a@example.com"},
@@ -720,6 +727,7 @@ func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T)
 }
 
 func TestAntigravityStoreAcrossTransientFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                      string
 		switchStore, inconclusive bool
@@ -759,6 +767,7 @@ func TestAntigravityStoreAcrossTransientFailure(t *testing.T) {
 }
 
 func TestAntigravityStoreRecovery(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"ready", "authentication_required"} {
 		t.Run(status, func(t *testing.T) {
 			calls := 0

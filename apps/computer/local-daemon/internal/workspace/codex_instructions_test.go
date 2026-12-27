@@ -10,6 +10,7 @@ import (
 )
 
 func TestCodexPersonalInstructionsStayOutOfAgentHomes(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared, home := filepath.Join(root, ".codex"), filepath.Join(root, "runtime")
 	if err := os.MkdirAll(filepath.Join(shared, "rules"), 0700); err != nil {

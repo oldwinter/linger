@@ -10,6 +10,7 @@ import (
 )
 
 func TestCollectIMChannelWakeRooms(t *testing.T) {
+	t.Parallel()
 	rooms, reconcile := collectIMChannelWakeRooms([]realtime.Event{
 		{Topic: "room:room_a", Kind: "room.event", ResourceID: "ev_1", Sequence: 1},
 		{Topic: "room:room_a", Kind: "room.event", ResourceID: "ev_2", Sequence: 2},
@@ -34,6 +35,7 @@ func TestCollectIMChannelWakeRooms(t *testing.T) {
 }
 
 func TestDriveIMChannelWakesFollowsBrokerRoomEventsAndReconcile(t *testing.T) {
+	t.Parallel()
 	broker := realtime.NewBroker(8)
 	sub := broker.Subscribe(realtime.HumanEventsTopic)
 	defer sub.Close()
