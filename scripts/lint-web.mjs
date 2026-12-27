@@ -1050,13 +1050,15 @@ export function writeShardMarker(
   };
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   try {
-    writeFileSync(tmpPath, serialized, "utf8");
+    writeFileSync(tmpPath, serialized, { encoding: "utf8", flag: "wx" });
     renameSync(tmpPath, markerPath);
   } catch (error) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Best-effort cleanup of temp marker on failure.
+    if (error?.code !== "EEXIST") {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup of temp marker on failure.
+      }
     }
     throw error;
   }

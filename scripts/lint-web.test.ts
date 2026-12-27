@@ -676,6 +676,38 @@ describe("prepareShardCacheDir (fail-closed directory & strict marker safety)", 
     expect(fs.readFileSync(path.join(dir, SHARD_CACHE_MARKER), "utf8")).toBe(
       originalRaw,
     );
+
+    // 4. Uses exclusive flag "wx" and on EEXIST (e.g. pre-planted symlink at tmpPath)
+    //    throws without following, overwriting, or deleting the pre-existing path.
+    const victimDir = makeTempDir("lint-web-atomic-victim-");
+    const victimFile = path.join(victimDir, "victim.txt");
+    const victimPayload = "untouched-victim-payload\n";
+    fs.writeFileSync(victimFile, victimPayload, "utf8");
+
+    let capturedWriteOptions: unknown;
+    let plantedTmpPath = "";
+    let rmCalledOnEexist = false;
+    expect(() =>
+      writeShardMarker(dir, ["shard-00.eslintcache"], {
+        writeFileSync(targetPath, data, options) {
+          capturedWriteOptions = options;
+          plantedTmpPath = String(targetPath);
+          fs.symlinkSync(victimFile, plantedTmpPath);
+          fs.writeFileSync(targetPath, data, options);
+        },
+        rmSync(targetPath, options) {
+          rmCalledOnEexist = true;
+          fs.rmSync(targetPath, options);
+        },
+      }),
+    ).toThrow(/EEXIST/);
+    expect(capturedWriteOptions).toEqual({ encoding: "utf8", flag: "wx" });
+    expect(rmCalledOnEexist).toBe(false);
+    expect(fs.lstatSync(plantedTmpPath).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(victimFile, "utf8")).toBe(victimPayload);
+    expect(fs.readFileSync(path.join(dir, SHARD_CACHE_MARKER), "utf8")).toBe(
+      originalRaw,
+    );
   });
 
   it("refuses unmanaged dirs, forged markers, duplicate/non-canonical/path-traversal shards, and unowned files without mutating disk", () => {
