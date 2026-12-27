@@ -311,9 +311,19 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 	updatedAt := c.routeUpdatedAt
 	tlsPinned := strings.TrimSpace(c.tlsFingerprint) != ""
 	seq := c.routeSeq
+	var (
+		relayDiag relaytransport.RouteDiagnostics
+		trSeq     uint64
+	)
+	if relayTr != nil {
+		relayDiag, trSeq = relayTr.DiagnosticsWithSeq()
+		if trSeq > seq {
+			seq = trSeq
+		}
+	}
 
 	if useRelay && relayTr != nil {
-		diag, trSeq := relayTr.DiagnosticsWithSeq()
+		diag := relayDiag
 		if diag.RTTMs <= 0 && lastRTT > 0 {
 			diag.RTTMs = lastRTT.Milliseconds()
 		}
@@ -336,9 +346,6 @@ func (c *Client) RouteStateSnapshot() ClientRouteSnapshot {
 		}
 		if activeEp == "" {
 			activeEp = base
-		}
-		if trSeq > seq {
-			seq = trSeq
 		}
 		return ClientRouteSnapshot{
 			Via:            via,

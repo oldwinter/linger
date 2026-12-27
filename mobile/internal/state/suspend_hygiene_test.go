@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1403,5 +1404,336 @@ func TestR7SnapshotSameTierEndpointCoherence(t *testing.T) {
 	if snapSusp.ActiveEndpoint != snapSusp.RouteDiagnostics.ActiveEndpoint || snapSusp.ActiveEndpoint != vpnASrv.URL {
 		t.Fatalf("expected coherent committed VPN A (%q) while suspended, got public=%q diag=%q",
 			vpnASrv.URL, snapSusp.ActiveEndpoint, snapSusp.RouteDiagnostics.ActiveEndpoint)
+	}
+}
+
+func startTestNoiseRelayHTTPServer(t *testing.T, hostKey relaytransport.KeyPair, httpHandler http.Handler) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		wire := relaytransport.NewWSWire(conn)
+		defer wire.Close(relaytransport.CloseNormal, "")
+
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: relaytransport.CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    relaytransport.Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), second); err != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, recvCipher, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_mixed_update",
+			Name:    "Companion Studio",
+		})
+		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), welcomeCT); err != nil {
+			return
+		}
+		var sendMu sync.Mutex
+		sendFrame := func(kind relaytransport.FrameType, stream uint32, payload []byte) error {
+			encoded, err := relaytransport.EncodeFrame(kind, stream, payload)
+			if err != nil {
+				return err
+			}
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			ct, err := sendCipher.Encrypt(nil, nil, encoded)
+			if err != nil {
+				return err
+			}
+			return wire.Write(r.Context(), ct)
+		}
+		for {
+			ct, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			pt, err := recvCipher.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			frame, err := relaytransport.DecodeFrame(pt)
+			if err != nil {
+				return
+			}
+			if frame.Stream == relaytransport.ControlStream {
+				var cm relaytransport.ControlMessage
+				_ = json.Unmarshal(frame.Payload, &cm)
+				if cm.Type == "ping" {
+					pong, _ := json.Marshal(relaytransport.ControlMessage{Type: "pong"})
+					_ = sendFrame(relaytransport.FrameControl, relaytransport.ControlStream, pong)
+				}
+				continue
+			}
+			if frame.Kind == relaytransport.FrameRequest {
+				var head relaytransport.RequestHead
+				if err := json.Unmarshal(frame.Payload, &head); err != nil {
+					return
+				}
+				streamID := frame.Stream
+				go func() {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(head.Method, "http://mobile.invalid"+head.Path, nil).WithContext(r.Context())
+					for k, vals := range head.Headers {
+						for _, v := range vals {
+							req.Header.Add(k, v)
+						}
+					}
+					httpHandler.ServeHTTP(rec, req)
+					res := rec.Result()
+					body, _ := io.ReadAll(res.Body)
+					_ = res.Body.Close()
+					respHead, _ := json.Marshal(relaytransport.ResponseHead{
+						Status:  res.StatusCode,
+						Headers: res.Header,
+					})
+					_ = sendFrame(relaytransport.FrameResponse, streamID, respHead)
+					if len(body) > 0 {
+						_ = sendFrame(relaytransport.FrameData, streamID, body)
+					}
+					_ = sendFrame(relaytransport.FrameEnd, streamID, nil)
+				}()
+			}
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestR8UpdateSavedHostRelayWhileOnLANPreservesDirectRouteAndMonotonicSeq(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failLAN atomic.Bool
+	failLAN.Store(true)
+
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("/companion/v1/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"host_id":"host_lan_relay_upd","host_name":"Studio","protocol_version":1}`))
+	})
+	apiMux.HandleFunc("/v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"account":{"id":"acct_1","email":"a@example.com","display_name":"Alice"},"actors":[{"id":"actor_1","tenant_id":"ten_1","kind":"human","display_name":"Alice"}]}`))
+	})
+	apiMux.HandleFunc("/v0/tenants", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"ten_1","name":"Studio"}]}`))
+	})
+	apiMux.HandleFunc("/v0/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		<-r.Context().Done()
+	})
+	apiMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failLAN.Load() {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		apiMux.ServeHTTP(w, r)
+	}))
+	defer lanSrv.Close()
+
+	relaySrv := startTestNoiseRelayHTTPServer(t, hostKey, apiMux)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_lan_relay_upd",
+		Name:           "Studio",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     lanSrv.URL,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_mixed"); err != nil {
+		t.Fatalf("SaveSecret: %v", err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatalf("SaveNoisePrivateKey: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	// 1. ConnectHost connects over Relay while LAN is down.
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+	if got := client.RouteStateSnapshot().Tier; got != relaytransport.RouteRelay {
+		t.Fatalf("expected initial ConnectHost route=relay, got %q", got)
+	}
+
+	// 2. Bring LAN online and upgrade to direct LAN via TryLANUpgrade.
+	failLAN.Store(false)
+	if upgraded := store.TryLANUpgrade(context.Background()); !upgraded {
+		t.Fatal("expected TryLANUpgrade == true when LAN came online")
+	}
+	if got := client.RouteStateSnapshot().Tier; got != relaytransport.RouteLAN {
+		t.Fatalf("expected post-upgrade tier=lan, got %q", got)
+	}
+
+	// 3. Withdraw the cached Relay URL while direct LAN is active via UpdateSavedHostRelay.
+	newRelayURL := "wss://relay-replacement.example.invalid/ws"
+	if err := store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{
+		RelayURL: &newRelayURL,
+	}); err != nil {
+		t.Fatalf("UpdateSavedHostRelay: %v", err)
+	}
+
+	// Verify old Relay session was withdrawn while direct LAN route and monotonic seq stay intact!
+	if sess := client.RelayTransport().Session(); sess != nil {
+		t.Fatal("expected cached RelayTransport session to be withdrawn (nil)")
+	}
+	_, trSeq := client.RelayTransport().DiagnosticsWithSeq()
+	x := client.RouteStateSnapshot()
+	if x.Seq < trSeq {
+		t.Fatalf("direct RouteStateSnapshot().Seq (%d) regressed below transport trSeq (%d)", x.Seq, trSeq)
+	}
+	if x.Tier != relaytransport.RouteLAN {
+		t.Fatalf("expected live client tier=lan, got %q", x.Tier)
+	}
+
+	p := store.Snapshot()
+	if p.ActiveRouteTier != relaytransport.RouteLAN {
+		t.Fatalf("expected public ActiveRouteTier=lan after UpdateSavedHostRelay, got %q", p.ActiveRouteTier)
+	}
+	if p.ActiveEndpoint != x.Endpoint {
+		t.Fatalf("expected public ActiveEndpoint=%q, got %q", x.Endpoint, p.ActiveEndpoint)
+	}
+	if p.ActiveRouteTier != p.RouteDiagnostics.ActiveTier {
+		t.Fatalf("expected public tier (%q) == diag tier (%q)", p.ActiveRouteTier, p.RouteDiagnostics.ActiveTier)
+	}
+	if p.ActiveEndpoint != p.RouteDiagnostics.ActiveEndpoint {
+		t.Fatalf("expected public endpoint (%q) == diag endpoint (%q)", p.ActiveEndpoint, p.RouteDiagnostics.ActiveEndpoint)
+	}
+	if p.RelayEncrypted != x.RelayEncrypted {
+		t.Fatalf("expected public RelayEncrypted (%v) == live (%v)", p.RelayEncrypted, x.RelayEncrypted)
+	}
+	if p.ActiveVia != x.Via {
+		t.Fatalf("expected public ActiveVia (%q) == live (%q)", p.ActiveVia, x.Via)
+	}
+}
+
+func TestR8SnapshotEqualSeqNeverMixesLiveDiagOntoCommittedFields(t *testing.T) {
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+
+	// Simulate cleared/stale committed route fields at seq=7 alongside a liveRoute
+	// carrying equal seq=7 and non-empty Diag ("lan"). Equal seq MUST NOT overlay
+	// RouteDiagnostics alone onto blank/stale committed public fields!
+	store.mu.Lock()
+	store.activeVia = ""
+	store.activeRouteTier = ""
+	store.activeEndpoint = ""
+	store.relayEncrypted = false
+	store.routeDiag = relaytransport.RouteDiagnostics{}
+	store.lastCommittedRouteSeq = 7
+
+	liveEqual := &api.ClientRouteSnapshot{
+		Via:            "primary",
+		Tier:           relaytransport.RouteLAN,
+		Endpoint:       "http://192.168.1.50:8787",
+		RelayEncrypted: false,
+		Seq:            7,
+		Diag: relaytransport.RouteDiagnostics{
+			ActiveTier:     relaytransport.RouteLAN,
+			ActiveEndpoint: "http://192.168.1.50:8787",
+		},
+	}
+	rfEq, _, _ := store.snapshotRouteAndCompanionLocked(liveEqual)
+	store.mu.Unlock()
+
+	if rfEq.activeRouteTier != "" || rfEq.activeEndpoint != "" || rfEq.routeDiag.ActiveTier != "" || rfEq.routeDiag.ActiveEndpoint != "" {
+		t.Fatalf("equal-seq snapshot mixed liveDiag onto cleared committed fields: rf=%+v", rfEq)
+	}
+
+	// Strictly newer liveRoute (seq=8 > 7) projects ALL FIVE fields together coherently!
+	store.mu.Lock()
+	liveNewer := *liveEqual
+	liveNewer.Seq = 8
+	rfNew, _, _ := store.snapshotRouteAndCompanionLocked(&liveNewer)
+	store.mu.Unlock()
+
+	if rfNew.activeVia != "primary" ||
+		rfNew.activeRouteTier != relaytransport.RouteLAN ||
+		rfNew.activeEndpoint != "http://192.168.1.50:8787" ||
+		rfNew.relayEncrypted != false ||
+		rfNew.routeDiag.ActiveTier != relaytransport.RouteLAN ||
+		rfNew.routeDiag.ActiveEndpoint != "http://192.168.1.50:8787" {
+		t.Fatalf("newer-seq snapshot must project all five fields together from liveRoute: rf=%+v", rfNew)
 	}
 }

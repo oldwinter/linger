@@ -764,13 +764,22 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 			client.SetPreferredRoute(h.EffectivePreferredRoute())
 		}
 		if update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs()) {
-			// Closing a Noise session can pause the workspace synchronously.
-			// Only a replacement connection or route supersedes this reset.
+			// Closing a cached Noise session only clears route state when Relay was the
+			// active route; if a direct route (LAN/Tailscale/VPN) is still active, preserve
+			// and monotonically sync that direct route instead of blanking committed fields.
 			s.mu.Lock()
 			if s.connGen == gen && s.client == client && client.RelayTransport().Session() == nil {
-				s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
-				s.relayEncrypted = false
-				s.routeDiag = relaytransport.RouteDiagnostics{}
+				snap := client.RouteStateSnapshot()
+				if !snap.RelayEncrypted && snap.Tier != "" && snap.Tier != relaytransport.RouteRelay {
+					s.applyClientRouteSnapshotLocked(snap)
+				} else {
+					s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
+					s.relayEncrypted = false
+					s.routeDiag = relaytransport.RouteDiagnostics{}
+					if snap.Seq > s.lastCommittedRouteSeq {
+						s.lastCommittedRouteSeq = snap.Seq
+					}
+				}
 			}
 			s.mu.Unlock()
 		}
@@ -1367,22 +1376,19 @@ func (s *AppStore) snapshotRouteAndCompanionLocked(liveRoute *api.ClientRouteSna
 		relayEncrypted:  s.relayEncrypted,
 		routeDiag:       cloneRouteDiagnostics(s.routeDiag),
 	}
+	// Project ALL FIVE route fields strictly from ONE source:
+	// - Strictly newer liveRoute (liveRoute.Seq > s.lastCommittedRouteSeq) when unlocked,
+	//   unsuspended, and not awaiting relay approval: project all 5 fields from liveRoute.
+	// - Equal or older liveRoute (liveRoute.Seq <= s.lastCommittedRouteSeq): keep all 5
+	//   committed AppStore fields together (never overlay RouteDiagnostics alone).
 	if !s.suspended && !s.biometricLocked && s.relayPendingCode == "" &&
 		liveRoute != nil && liveRoute.Diag.ActiveTier != "" &&
-		liveRoute.Seq >= s.lastCommittedRouteSeq {
-		if liveRoute.Seq > s.lastCommittedRouteSeq {
-			// Project ALL route fields and diagnostics together from the exact
-			// same newer liveRoute snapshot so public fields and RouteDiagnostics
-			// can never mix endpoints or tiers (e.g. VPN A -> VPN B).
-			rf.activeVia = liveRoute.Via
-			rf.activeRouteTier = liveRoute.Tier
-			rf.activeEndpoint = liveRoute.Endpoint
-			rf.relayEncrypted = liveRoute.RelayEncrypted
-			rf.routeDiag = cloneRouteDiagnostics(liveRoute.Diag)
-		} else if (s.activeRouteTier == "" || liveRoute.Tier == s.activeRouteTier) &&
-			(s.activeEndpoint == "" || liveRoute.Endpoint == s.activeEndpoint) {
-			rf.routeDiag = cloneRouteDiagnostics(liveRoute.Diag)
-		}
+		liveRoute.Seq > s.lastCommittedRouteSeq {
+		rf.activeVia = liveRoute.Via
+		rf.activeRouteTier = liveRoute.Tier
+		rf.activeEndpoint = liveRoute.Endpoint
+		rf.relayEncrypted = liveRoute.RelayEncrypted
+		rf.routeDiag = cloneRouteDiagnostics(liveRoute.Diag)
 	}
 	var cloudStatusCopy *companion.ReadOnlySummary
 	if s.companionCloudStatus != nil {
