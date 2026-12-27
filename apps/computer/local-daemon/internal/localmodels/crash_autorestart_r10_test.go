@@ -47,6 +47,7 @@ func TestR10StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewOMLXBackend: %v", err)
 			}
+			defer backend.Close(context.Background())
 			backend.loadPollInterval = 20 * time.Millisecond
 			record := &recorder{}
 			lib := New(Options{

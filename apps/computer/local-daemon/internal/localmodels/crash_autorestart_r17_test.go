@@ -16,7 +16,7 @@ func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "250", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
 	b.mu.Lock()
-	b.readyTimeout = 250 * time.Millisecond
+	b.cfg.ReadyTimeout = 250 * time.Millisecond
 	b.readyPollInterval = 15 * time.Millisecond
 	b.mu.Unlock()
 	ctx, done := context.WithTimeout(context.Background(), 180*time.Second)
@@ -78,7 +78,6 @@ func TestR17ManualLoadDuringAutoRecoveryStop(t *testing.T) {
 	t.Parallel()
 	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "400", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
 	b.mu.Lock()
-	b.readyTimeout = 250 * time.Millisecond
 	b.readyPollInterval = 15 * time.Millisecond
 	b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
