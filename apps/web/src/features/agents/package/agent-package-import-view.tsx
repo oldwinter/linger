@@ -8,7 +8,14 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -72,7 +79,17 @@ interface NormalizedPreviewAgent {
   readonly item: AgentPackageImportAgentItem;
 }
 
-interface NormalizedWorkspacePreview {
+interface NormalizedPreviewAgentsResult {
+  readonly agents: NormalizedPreviewAgent[];
+  readonly hasInvalidAgentEntry: boolean;
+}
+
+interface AgentDraftEntry {
+  readonly draft: PerAgentImportDraft;
+  readonly uniqueSubmissionSlug?: string;
+}
+
+export interface NormalizedWorkspacePreview {
   readonly hasPersonalProfile: boolean;
   readonly hasUserMemory: boolean;
   readonly hasMyRules: boolean;
@@ -87,6 +104,65 @@ interface NormalizedWorkspacePreview {
   readonly hasMyRulesSection: boolean;
   readonly hasAccountSettingsSection: boolean;
   readonly hasAnyContent: boolean;
+}
+
+const activeTenantImportLocks = new Set<string>();
+const tenantImportLockListeners = new Map<string, Set<() => void>>();
+
+function notifyTenantImportLockListeners(tenantId: string): void {
+  const listeners = tenantImportLockListeners.get(tenantId);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function isTenantImportLocked(tenantId: string): boolean {
+  return activeTenantImportLocks.has(tenantId);
+}
+
+function acquireTenantImportLock(tenantId: string): boolean {
+  if (activeTenantImportLocks.has(tenantId)) {
+    return false;
+  }
+  activeTenantImportLocks.add(tenantId);
+  notifyTenantImportLockListeners(tenantId);
+  return true;
+}
+
+function releaseTenantImportLock(tenantId: string): void {
+  if (!activeTenantImportLocks.delete(tenantId)) {
+    return;
+  }
+  notifyTenantImportLockListeners(tenantId);
+}
+
+function subscribeTenantImportLock(
+  tenantId: string,
+  listener: () => void,
+): () => void {
+  let listeners = tenantImportLockListeners.get(tenantId);
+  if (!listeners) {
+    listeners = new Set();
+    tenantImportLockListeners.set(tenantId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = tenantImportLockListeners.get(tenantId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      tenantImportLockListeners.delete(tenantId);
+    }
+  };
+}
+
+export function resetAgentPackageImportLocksForTest(): void {
+  const lockedTenants = Array.from(activeTenantImportLocks);
+  activeTenantImportLocks.clear();
+  for (const tenantId of lockedTenants) {
+    notifyTenantImportLockListeners(tenantId);
+  }
 }
 
 function strictBool(value: unknown): boolean {
@@ -112,10 +188,7 @@ function allocateUniqueUiKey(
   const base = realSlug ? `${realSlug}-${index + 1}` : `agent-${index + 1}`;
   let candidate = base;
   let suffix = 2;
-  while (
-    usedKeys.has(candidate) ||
-    (!realSlug && reservedRealSlugs.has(candidate))
-  ) {
+  while (usedKeys.has(candidate) || reservedRealSlugs.has(candidate)) {
     candidate = `${base}-${suffix}`;
     suffix += 1;
   }
@@ -123,92 +196,139 @@ function allocateUniqueUiKey(
   return candidate;
 }
 
+function normalizeRawAgentArray(
+  entries: readonly unknown[],
+): NormalizedPreviewAgentsResult {
+  let hasInvalidAgentEntry = false;
+  const rawAgents: AgentPackageImportAgentItem[] = [];
+  for (const entry of entries) {
+    if (isPlainRecord(entry)) {
+      rawAgents.push(entry as AgentPackageImportAgentItem);
+    } else {
+      hasInvalidAgentEntry = true;
+    }
+  }
+  const reservedRealSlugs = new Set<string>();
+  for (const item of rawAgents) {
+    const slug = trimmedString(item.slug);
+    if (slug) {
+      reservedRealSlugs.add(slug);
+    }
+  }
+  const usedKeys = new Set<string>();
+  const validAgents: NormalizedPreviewAgent[] = rawAgents.map((item, idx) => {
+    const itemManifest = isPlainRecord(item.manifest)
+      ? item.manifest
+      : undefined;
+    const submissionSlug = trimmedString(item.slug) || undefined;
+    const uiKey = allocateUniqueUiKey(
+      submissionSlug,
+      idx,
+      usedKeys,
+      reservedRealSlugs,
+    );
+    const agentType = item.agent_type ?? itemManifest?.agent_type ?? "general";
+    return {
+      uiKey,
+      submissionSlug,
+      hasValidIdentity: Boolean(submissionSlug),
+      item: {
+        ...item,
+        slug: submissionSlug ?? "",
+        agent_type: agentType,
+        effective_conflict_policy:
+          item.effective_conflict_policy ??
+          (agentType === "anotherme" ? "merge_into_another_me" : "rename"),
+      },
+    };
+  });
+  return {
+    agents: validAgents,
+    hasInvalidAgentEntry,
+  };
+}
+
 function normalizePreviewAgents(
   response: AgentPackageImportResponse | null | undefined,
-): NormalizedPreviewAgent[] {
+): NormalizedPreviewAgentsResult {
   if (!isPlainRecord(response)) {
-    return [];
+    return { agents: [], hasInvalidAgentEntry: false };
+  }
+  if (response.package_kind === "linger-agent-bundle") {
+    if (response.agents === undefined || response.agents === null) {
+      return { agents: [], hasInvalidAgentEntry: false };
+    }
+    if (!Array.isArray(response.agents)) {
+      return { agents: [], hasInvalidAgentEntry: true };
+    }
+    return normalizeRawAgentArray(response.agents);
   }
   if (Array.isArray(response.agents)) {
-    const rawAgents = response.agents.filter(
-      (item): item is AgentPackageImportAgentItem => isPlainRecord(item),
-    );
-    const reservedRealSlugs = new Set<string>();
-    for (const item of rawAgents) {
-      const slug = trimmedString(item.slug);
-      if (slug) {
-        reservedRealSlugs.add(slug);
-      }
+    const normalized = normalizeRawAgentArray(response.agents);
+    if (normalized.agents.length > 0 || normalized.hasInvalidAgentEntry) {
+      return normalized;
     }
-    const usedKeys = new Set<string>();
-    const validAgents: NormalizedPreviewAgent[] = rawAgents.map((item, idx) => {
-      const itemManifest = isPlainRecord(item.manifest)
-        ? item.manifest
-        : undefined;
-      const submissionSlug = trimmedString(item.slug) || undefined;
-      const uiKey = allocateUniqueUiKey(
-        submissionSlug,
-        idx,
-        usedKeys,
-        reservedRealSlugs,
-      );
-      const agentType =
-        item.agent_type ?? itemManifest?.agent_type ?? "general";
-      return {
-        uiKey,
-        submissionSlug,
-        hasValidIdentity: Boolean(submissionSlug),
-        item: {
-          ...item,
-          slug: submissionSlug ?? "",
-          agent_type: agentType,
-          effective_conflict_policy:
-            item.effective_conflict_policy ??
-            (agentType === "anotherme" ? "merge_into_another_me" : "rename"),
-        },
-      };
-    });
-    if (
-      validAgents.length > 0 ||
-      response.package_kind === "linger-agent-bundle"
-    ) {
-      return validAgents;
-    }
+  } else if (response.agents !== undefined && response.agents !== null) {
+    return { agents: [], hasInvalidAgentEntry: true };
   }
   if (!isPlainRecord(response.manifest)) {
-    return [];
+    return { agents: [], hasInvalidAgentEntry: false };
   }
   const manifestName = trimmedString(response.manifest.name);
   if (!manifestName) {
-    return [];
+    return { agents: [], hasInvalidAgentEntry: false };
   }
-  return [
-    {
-      uiKey: "agent-1",
-      submissionSlug: undefined,
-      hasValidIdentity: true,
-      item: {
-        slug: "",
-        agent_type: response.manifest.agent_type ?? "general",
-        conflict_detected: false,
-        effective_conflict_policy:
-          response.manifest.agent_type === "anotherme"
-            ? "merge_into_another_me"
-            : "rename",
-        runtime_resolution: {
-          status: "needs_setup",
-          match_kind: "needs_setup",
-          suggested: response.manifest.suggested_runtime,
+  return {
+    agents: [
+      {
+        uiKey: "agent-1",
+        submissionSlug: undefined,
+        hasValidIdentity: true,
+        item: {
+          slug: "",
+          agent_type: response.manifest.agent_type ?? "general",
+          conflict_detected: false,
+          effective_conflict_policy:
+            response.manifest.agent_type === "anotherme"
+              ? "merge_into_another_me"
+              : "rename",
+          runtime_resolution: {
+            status: "needs_setup",
+            match_kind: "needs_setup",
+            suggested: response.manifest.suggested_runtime,
+          },
+          manifest: response.manifest,
+          plan: response.plan,
+          imported_agent: response.imported_agent,
         },
-        manifest: response.manifest,
-        plan: response.plan,
-        imported_agent: response.imported_agent,
       },
-    },
-  ];
+    ],
+    hasInvalidAgentEntry: false,
+  };
 }
 
-function normalizeWorkspacePreview(
+function uniqueSubmissionSlugsOf(
+  agents: readonly NormalizedPreviewAgent[],
+): Set<string> {
+  const counts = new Map<string, number>();
+  for (const entry of agents) {
+    if (entry.submissionSlug) {
+      counts.set(
+        entry.submissionSlug,
+        (counts.get(entry.submissionSlug) ?? 0) + 1,
+      );
+    }
+  }
+  const unique = new Set<string>();
+  for (const [slug, count] of counts) {
+    if (count === 1) {
+      unique.add(slug);
+    }
+  }
+  return unique;
+}
+
+export function normalizeWorkspacePreview(
   preview: AgentPackageWorkspacePreview | null | undefined,
 ): NormalizedWorkspacePreview | null {
   if (!isPlainRecord(preview)) {
@@ -268,7 +388,7 @@ function resolveDefaultGlobalRuntime(
       return resolvedCurrent;
     }
   }
-  const agents = response ? normalizePreviewAgents(response) : [];
+  const agents = response ? normalizePreviewAgents(response).agents : [];
   const firstResolved = agents.find(
     (entry) => entry.item.runtime_resolution?.status === "resolved",
   )?.item.runtime_resolution;
@@ -294,16 +414,25 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const requestEpochRef = useRef(0);
-  const importInFlightRef = useRef(false);
-  const importInFlightEpochRef = useRef<number | null>(null);
+
+  // Import write locks stay held at the tenant scope until the originating request
+  // finishes, so switching tabs and remounting cannot start a concurrent write.
+  const subscribeImportLock = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeTenantImportLock(tenantId, onStoreChange),
+    [tenantId],
+  );
+  const importInFlight = useSyncExternalStore(
+    subscribeImportLock,
+    () => isTenantImportLocked(tenantId),
+    () => false,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestEpochRef.current += 1;
-      importInFlightRef.current = false;
-      importInFlightEpochRef.current = null;
     };
   }, []);
 
@@ -315,7 +444,6 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   >(null);
 
   const [previewBusy, setPreviewBusy] = useState(false);
-  const [importInFlight, setImportInFlight] = useState(false);
   const [preview, setPreview] = useState<AgentPackageImportResponse | null>(
     null,
   );
@@ -348,7 +476,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const [useGlobalRuntimeOverride, setUseGlobalRuntimeOverride] =
     useState(false);
   const [agentDrafts, setAgentDrafts] = useState<
-    Record<string, PerAgentImportDraft>
+    Record<string, AgentDraftEntry>
   >({});
 
   // Sandbox 3-turn trial modal state (single plaintext packages only)
@@ -369,10 +497,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     [preview?.available_computers],
   );
 
-  const previewAgents = useMemo(
-    () => (preview ? normalizePreviewAgents(preview) : []),
+  const previewAgentsResult = useMemo(
+    () => normalizePreviewAgents(preview),
     [preview],
   );
+  const previewAgents = previewAgentsResult.agents;
 
   const previewManifest = isPlainRecord(preview?.manifest)
     ? preview.manifest
@@ -386,6 +515,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     preview?.package_kind === "linger-agent-bundle" || previewAgents.length > 1;
   const hasWorkspaceModule = Boolean(normalizedWorkspace?.hasAnyContent);
   const hasInvalidAgentSlugs = useMemo(() => {
+    if (previewAgentsResult.hasInvalidAgentEntry) {
+      return true;
+    }
     const seenSlugs = new Set<string>();
     for (const entry of previewAgents) {
       if (!entry.hasValidIdentity) {
@@ -399,7 +531,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       }
     }
     return false;
-  }, [previewAgents]);
+  }, [previewAgents, previewAgentsResult.hasInvalidAgentEntry]);
   const previewSchemaVersion =
     trimmedString(preview?.schema_version) ||
     trimmedString(previewManifest?.schema_version);
@@ -420,25 +552,32 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     : [];
 
   function seedDraftsFromPreview(response: AgentPackageImportResponse) {
-    const agents = normalizePreviewAgents(response);
+    const { agents } = normalizePreviewAgents(response);
+    const uniqueSlugs = uniqueSubmissionSlugsOf(agents);
     const computers = Array.isArray(response.available_computers)
       ? response.available_computers
       : [];
-    const nextDrafts: Record<string, PerAgentImportDraft> = {};
+    const nextDrafts: Record<string, AgentDraftEntry> = {};
     for (const entry of agents) {
       const resolution = entry.item.runtime_resolution;
       nextDrafts[entry.uiKey] = {
-        include: true,
-        name: "",
-        conflictPolicy: entry.item.effective_conflict_policy,
-        useCustomRuntime: false,
-        runtime: resolveDraftForComputer(computers, {
-          computerId: resolution?.computer_id,
-          workspaceGrantId: resolution?.workspace_grant_id,
-          runtimeType: resolution?.runtime_type,
-          model: resolution?.model,
-          reasoningEffort: resolution?.reasoning_effort,
-        }),
+        uniqueSubmissionSlug:
+          entry.submissionSlug && uniqueSlugs.has(entry.submissionSlug)
+            ? entry.submissionSlug
+            : undefined,
+        draft: {
+          include: true,
+          name: "",
+          conflictPolicy: entry.item.effective_conflict_policy,
+          useCustomRuntime: false,
+          runtime: resolveDraftForComputer(computers, {
+            computerId: resolution?.computer_id,
+            workspaceGrantId: resolution?.workspace_grant_id,
+            runtimeType: resolution?.runtime_type,
+            model: resolution?.model,
+            reasoningEffort: resolution?.reasoning_effort,
+          }),
+        },
       };
     }
     setAgentDrafts(nextDrafts);
@@ -447,14 +586,29 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   }
 
   function hydrateDraftsFromPreview(response: AgentPackageImportResponse) {
-    const agents = normalizePreviewAgents(response);
+    const { agents } = normalizePreviewAgents(response);
+    const nextUniqueSlugs = uniqueSubmissionSlugsOf(agents);
     const computers = Array.isArray(response.available_computers)
       ? response.available_computers
       : [];
     setAgentDrafts((prev) => {
-      const nextDrafts: Record<string, PerAgentImportDraft> = {};
+      // Only carry drafts across refreshes when both previews identify the agent
+      // by the same unique real slug, preventing synthetic uiKeys from colliding.
+      const prevByUniqueSlug = new Map<string, PerAgentImportDraft>();
+      for (const prevEntry of Object.values(prev)) {
+        if (prevEntry.uniqueSubmissionSlug) {
+          prevByUniqueSlug.set(prevEntry.uniqueSubmissionSlug, prevEntry.draft);
+        }
+      }
+      const nextDrafts: Record<string, AgentDraftEntry> = {};
       for (const entry of agents) {
-        const existing = prev[entry.uiKey];
+        const nextUniqueSlug =
+          entry.submissionSlug && nextUniqueSlugs.has(entry.submissionSlug)
+            ? entry.submissionSlug
+            : undefined;
+        const existing = nextUniqueSlug
+          ? prevByUniqueSlug.get(nextUniqueSlug)
+          : undefined;
         const resolution = entry.item.runtime_resolution;
         const resolutionSeed: TargetRuntimeDraft = {
           computerId: resolution?.computer_id,
@@ -465,11 +619,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         };
         if (!existing) {
           nextDrafts[entry.uiKey] = {
-            include: true,
-            name: "",
-            conflictPolicy: entry.item.effective_conflict_policy,
-            useCustomRuntime: false,
-            runtime: resolveDraftForComputer(computers, resolutionSeed),
+            uniqueSubmissionSlug: nextUniqueSlug,
+            draft: {
+              include: true,
+              name: "",
+              conflictPolicy: entry.item.effective_conflict_policy,
+              useCustomRuntime: false,
+              runtime: resolveDraftForComputer(computers, resolutionSeed),
+            },
           };
           continue;
         }
@@ -489,8 +646,11 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                 resolutionSeed.reasoningEffort,
             });
         nextDrafts[entry.uiKey] = {
-          ...existing,
-          runtime: nextRuntime,
+          uniqueSubmissionSlug: nextUniqueSlug,
+          draft: {
+            ...existing,
+            runtime: nextRuntime,
+          },
         };
       }
       return nextDrafts;
@@ -590,17 +750,23 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     setAgentDrafts((prev) => {
       const existing = prev[draftKey];
       if (!existing) return prev;
-      return { ...prev, [draftKey]: updater(existing) };
+      return {
+        ...prev,
+        [draftKey]: {
+          ...existing,
+          draft: updater(existing.draft),
+        },
+      };
     });
   }
 
   const includedAgents = previewAgents.filter(
-    (entry) => agentDrafts[entry.uiKey]?.include ?? true,
+    (entry) => agentDrafts[entry.uiKey]?.draft.include ?? true,
   );
 
   const hasAnyNeedsSetupAgent = includedAgents.some((entry) => {
     const { item } = entry;
-    const draft = agentDrafts[entry.uiKey];
+    const draft = agentDrafts[entry.uiKey]?.draft;
     const effectivePolicy =
       draft?.conflictPolicy ?? item.effective_conflict_policy;
     if (effectivePolicy === "skip") return false;
@@ -633,18 +799,25 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     return resolution?.status !== "resolved";
   });
 
+  const effectiveImportPersonalProfile = Boolean(
+    normalizedWorkspace?.hasPersonalSection && importPersonalProfile,
+  );
+  const effectiveImportMyRules = Boolean(
+    normalizedWorkspace?.hasMyRulesSection && importMyRules,
+  );
+  const effectiveImportAccountSettings = Boolean(
+    normalizedWorkspace?.hasAccountSettingsSection && importAccountSettings,
+  );
+
   const anyWorkspaceSelected =
-    Boolean(normalizedWorkspace?.hasAnyContent) &&
-    Boolean(
-      (normalizedWorkspace?.hasPersonalSection && importPersonalProfile) ||
-      (normalizedWorkspace?.hasMyRulesSection && importMyRules) ||
-      (normalizedWorkspace?.hasAccountSettingsSection && importAccountSettings),
-    );
+    effectiveImportPersonalProfile ||
+    effectiveImportMyRules ||
+    effectiveImportAccountSettings;
 
   const hasAnythingToImport =
     includedAgents.some(
       (entry) =>
-        (agentDrafts[entry.uiKey]?.conflictPolicy ??
+        (agentDrafts[entry.uiKey]?.draft.conflictPolicy ??
           entry.item.effective_conflict_policy) !== "skip",
     ) || anyWorkspaceSelected;
 
@@ -670,19 +843,17 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
   async function handleConfirmImport() {
     if (
-      importInFlightRef.current ||
       !file ||
       !preview ||
       !canConfirmImport ||
-      hasInvalidAgentSlugs
+      hasInvalidAgentSlugs ||
+      !acquireTenantImportLock(tenantId)
     ) {
       return;
     }
+    const lockedTenantId = tenantId;
     const epoch = requestEpochRef.current + 1;
     requestEpochRef.current = epoch;
-    importInFlightRef.current = true;
-    importInFlightEpochRef.current = epoch;
-    setImportInFlight(true);
     setBlocked(null);
     setErrorMessage(null);
 
@@ -692,7 +863,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           if (!entry.submissionSlug) {
             return [];
           }
-          const draft = agentDrafts[entry.uiKey];
+          const draft = agentDrafts[entry.uiKey]?.draft;
           const override: AgentPackageAgentOverride = {
             slug: entry.submissionSlug,
             include: draft?.include ?? true,
@@ -719,7 +890,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
 
       const singleAgent = !isMultiAgentBundle ? previewAgents[0] : undefined;
       const singleDraft = singleAgent
-        ? agentDrafts[singleAgent.uiKey]
+        ? agentDrafts[singleAgent.uiKey]?.draft
         : undefined;
       const effectiveGlobalRuntime = singleDraft?.useCustomRuntime
         ? singleDraft.runtime
@@ -727,7 +898,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           ? globalRuntimeOverride
           : undefined;
 
-      const outcome = await importAgentPackage(client, tenantId, {
+      const outcome = await importAgentPackage(client, lockedTenantId, {
         file,
         dryRun: false,
         passphrase: passphrase || undefined,
@@ -748,9 +919,9 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         importSchedules,
         importLookAround,
         importMcpServers: importMcp,
-        importPersonalProfile,
-        importMyRules,
-        importAccountSettings,
+        importPersonalProfile: effectiveImportPersonalProfile,
+        importMyRules: effectiveImportMyRules,
+        importAccountSettings: effectiveImportAccountSettings,
         agentOverrides: isMultiAgentBundle ? overrides : undefined,
       });
 
@@ -779,7 +950,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
       );
       if (requestEpochRef.current !== epoch) return;
 
-      await invalidatePostImportCaches(queryClient, tenantId);
+      await invalidatePostImportCaches(queryClient, lockedTenantId);
       if (requestEpochRef.current !== epoch) return;
 
       setAppliedPrefs(restoredPrefs);
@@ -792,13 +963,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           : t(m.genericError),
       );
     } finally {
-      if (importInFlightEpochRef.current === epoch) {
-        importInFlightRef.current = false;
-        importInFlightEpochRef.current = null;
-        if (mountedRef.current) {
-          setImportInFlight(false);
-        }
-      }
+      releaseTenantImportLock(lockedTenantId);
     }
   }
 
@@ -1204,9 +1369,8 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
             <SettingsSection title={t(m.agentsPreviewHeading)}>
               <div className="space-y-3">
                 {previewAgents.map((entry) => {
-                  const draft: PerAgentImportDraft = agentDrafts[
-                    entry.uiKey
-                  ] ?? {
+                  const draft: PerAgentImportDraft = agentDrafts[entry.uiKey]
+                    ?.draft ?? {
                     include: true,
                     name: "",
                     conflictPolicy: entry.item.effective_conflict_policy,
@@ -1254,7 +1418,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                       !file ||
                       previewBusy ||
                       importInFlight ||
-                      importInFlightRef.current
+                      isTenantImportLocked(tenantId)
                     ) {
                       return;
                     }
@@ -1291,7 +1455,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                           !file ||
                           previewBusy ||
                           importInFlight ||
-                          importInFlightRef.current
+                          isTenantImportLocked(tenantId)
                         ) {
                           return;
                         }

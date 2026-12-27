@@ -99,6 +99,22 @@ function validRuntimeModels(models: unknown): string[] {
   return result;
 }
 
+function pickValidModel(
+  models: readonly string[],
+  preferredModel?: string,
+  defaultModel?: string,
+): string | undefined {
+  const normalizedPreferred = trimmedString(preferredModel);
+  if (normalizedPreferred && models.includes(normalizedPreferred)) {
+    return normalizedPreferred;
+  }
+  const normalizedDefault = trimmedString(defaultModel);
+  if (normalizedDefault && models.includes(normalizedDefault)) {
+    return normalizedDefault;
+  }
+  return models[0];
+}
+
 function validComputers(
   computers: readonly AgentPackageTargetComputer[] | null | undefined,
 ): AgentPackageTargetComputer[] {
@@ -184,9 +200,7 @@ export function resolveDraftForComputer(
     runtimes.find((r) => validRuntimeModels(r.models).length > 0) ??
     runtimes[0];
   const models = validRuntimeModels(runtime?.models);
-  const defaultModel = trimmedString(runtime?.default_model) || undefined;
-  const model =
-    models.find((item) => item === draftModel) ?? defaultModel ?? models[0];
+  const model = pickValidModel(models, draftModel, runtime?.default_model);
   return {
     computerId: trimmedString(computer.computer_id) || undefined,
     workspaceGrantId: trimmedString(grant?.grant_id) || undefined,
@@ -346,8 +360,11 @@ export function InlineRuntimeSelector({
               (r) => trimmedString(r.type) === normalizedRuntimeType,
             );
             const nextModels = validRuntimeModels(nextRuntime?.models);
-            const nextModel =
-              trimmedString(nextRuntime?.default_model) || nextModels[0];
+            const nextModel = pickValidModel(
+              nextModels,
+              undefined,
+              nextRuntime?.default_model,
+            );
             onChange({
               ...resolved,
               runtimeType: normalizedRuntimeType,
@@ -384,7 +401,12 @@ export function InlineRuntimeSelector({
           aria-label={t(m.runtimeTargetModel)}
           className={PACKAGE_SELECT_FIELD_CLASS}
           disabled={models.length === 0}
-          onValueChange={(model) => onChange({ ...resolved, model })}
+          onValueChange={(model) =>
+            onChange({
+              ...resolved,
+              model: pickValidModel(models, model),
+            })
+          }
           value={resolved.model ?? ""}
           variant="field"
         >

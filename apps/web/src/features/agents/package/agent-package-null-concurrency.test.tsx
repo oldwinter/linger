@@ -22,6 +22,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import { resetAgentPackageImportLocksForTest } from "./agent-package-import-view";
 import {
   InlineRuntimeSelector,
   resolveDraftForComputer,
@@ -239,6 +240,7 @@ afterEach(async () => {
     window.localStorage.clear();
   }
   resetThemeForTest();
+  resetAgentPackageImportLocksForTest();
   await setLanguage("en");
   resetLanguageForTest();
   vi.restoreAllMocks();
@@ -1008,6 +1010,122 @@ describe("AgentPackage concurrency locks, epoch isolation & zh-CN localization (
     expect(screen.getByTestId("agent-package-import-plan")).toHaveTextContent(
       "File B Agent",
     );
+
+    await waitFor(() => {
+      expect(confirmBtn).toBeEnabled();
+    });
+    fireEvent.click(confirmBtn);
+
+    expect(
+      await screen.findByTestId("agent-package-import-complete"),
+    ).toBeVisible();
+    expect(commitCalls).toBe(2);
+
+    queryClient.clear();
+  });
+
+  it("keeps the tenant import write lock held across Import/Export tab switch unmount and remount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let dryRunCount = 0;
+    let commitCalls = 0;
+    const importAGate = createDeferred<Response>();
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/import-package",
+      async ({ query }) => {
+        const dryRun = query.get("dry_run") === "true";
+        if (dryRun) {
+          dryRunCount += 1;
+          return new Response(
+            JSON.stringify(
+              makeReadyImportPayload(true, {
+                agentName: dryRunCount === 1 ? "Tab File A" : "Tab File B",
+              }),
+            ),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        commitCalls += 1;
+        if (commitCalls === 1) {
+          return importAGate.promise;
+        }
+        return new Response(
+          JSON.stringify(
+            makeReadyImportPayload(false, { agentName: "Tab File B" }),
+          ),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const { queryClient } = renderDataMigrationPage(
+      runtime,
+      "/t/tenant-northstar/settings/data?tab=import",
+    );
+
+    const fileA = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "tab-file-a.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [fileA] },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-import-plan"),
+    ).toHaveTextContent("Tab File A");
+    fireEvent.click(screen.getByTestId("agent-package-confirm-import-button"));
+    await waitFor(() => {
+      expect(commitCalls).toBe(1);
+    });
+
+    // Switch to Export tab (unmounting AgentPackageImportView), then switch back to Import tab.
+    fireEvent.click(screen.getByTestId("data-migration-tab-export"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("agent-package-import-view")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId("data-migration-tab-import"));
+    expect(
+      await screen.findByTestId("agent-package-import-view"),
+    ).toBeVisible();
+
+    // Select a valid second file B in the freshly remounted Import view.
+    const fileB = new File(
+      [new Uint8Array([80, 75, 3, 4])],
+      "tab-file-b.linger-agent.zip",
+      { type: "application/zip" },
+    );
+    fireEvent.change(screen.getByTestId("agent-package-file-input"), {
+      target: { files: [fileB] },
+    });
+
+    expect(
+      await screen.findByTestId("agent-package-import-plan"),
+    ).toHaveTextContent("Tab File B");
+
+    // Confirm Import must remain blocked while import A is still writing.
+    const confirmBtn = screen.getByTestId(
+      "agent-package-confirm-import-button",
+    );
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.click(confirmBtn);
+    expect(commitCalls).toBe(1);
+
+    // Once import A settles, the tenant lock releases and File B can be imported cleanly.
+    await act(async () => {
+      importAGate.resolve(
+        new Response(
+          JSON.stringify(
+            makeReadyImportPayload(false, { agentName: "Tab File A" }),
+          ),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
     await waitFor(() => {
       expect(confirmBtn).toBeEnabled();
