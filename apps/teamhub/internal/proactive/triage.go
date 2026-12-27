@@ -190,11 +190,15 @@ func renderEventTriageInput(req EventTriageRequest) string {
 }
 
 func formatTriageSummaryFence(summary string) string {
-	cleaned := sanitizeTriageText(summary, maxTriageSummaryRunes)
+	trimmed := strings.TrimSpace(strings.ReplaceAll(summary, "\x00", ""))
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := strings.TrimSpace(neutralizeAndTruncate(trimmed, maxTriageSummaryRunes, neutralizePlanDelimiterTags))
 	if cleaned == "" {
 		return ""
 	}
-	return "<triage_summary>\n" + neutralizePlanDelimiterTags(cleaned) + "\n</triage_summary>"
+	return "<triage_summary>\n" + cleaned + "\n</triage_summary>"
 }
 
 func sanitizeTriageText(raw string, maxRunes int) string {

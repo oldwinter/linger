@@ -288,3 +288,67 @@ func TestPropertySanitizePlanLineFixedPointAndBoundarySafety(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatTriageSummaryFenceBoundsAndBoundaryNeutralization(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		summary string
+	}{
+		{
+			name:    "tag_expansion_respects_max_triage_summary_runes",
+			summary: strings.Repeat("a", 993) + "<items>",
+		},
+		{
+			name:    "closing_triage_summary_split_at_boundary",
+			summary: strings.Repeat("a", 995) + "</triage_summary>",
+		},
+		{
+			name:    "spaced_closing_items_split_at_boundary",
+			summary: strings.Repeat("a", 997) + "< / items>",
+		},
+		{
+			name:    "system_reminder_split_at_boundary",
+			summary: strings.Repeat("a", 994) + "<system-reminder>",
+		},
+		{
+			name:    "truncation_exposes_items_tag_by_chopping_word_suffix",
+			summary: strings.Repeat("a", 994) + "<itemsX",
+		},
+		{
+			name:    "multibyte_cjk_runes_near_cap_with_tag",
+			summary: strings.Repeat("\u4e2d", 993) + "<items>",
+		},
+		{
+			name:    "multibyte_cjk_runes_with_boundary_triage_summary",
+			summary: strings.Repeat("\u4e2d", 995) + "</triage_summary>",
+		},
+	}
+
+	const openPrefix = "<triage_summary>\n"
+	const closeSuffix = "\n</triage_summary>"
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := formatTriageSummaryFence(tc.summary)
+			if !strings.HasPrefix(got, openPrefix) || !strings.HasSuffix(got, closeSuffix) {
+				t.Fatalf("missing outer <triage_summary> fence in %q", got)
+			}
+			inner := got[len(openPrefix) : len(got)-len(closeSuffix)]
+			if !utf8.ValidString(inner) {
+				t.Fatalf("inner body is invalid UTF-8: %q", inner)
+			}
+			if n := utf8.RuneCountInString(inner); n > maxTriageSummaryRunes {
+				t.Fatalf("body rune count %d exceeded maxTriageSummaryRunes %d", n, maxTriageSummaryRunes)
+			}
+			if planDelimiterTagPattern.MatchString(inner) || propertyReservedFenceTagPattern.MatchString(inner) {
+				t.Fatalf("unneutralized delimiter tag remained inside triage summary fence: %q", inner)
+			}
+			if strings.Count(got, "<triage_summary>") != 1 || strings.Count(got, "</triage_summary>") != 1 {
+				t.Fatalf("unbalanced <triage_summary> fence in %q", got)
+			}
+		})
+	}
+}
