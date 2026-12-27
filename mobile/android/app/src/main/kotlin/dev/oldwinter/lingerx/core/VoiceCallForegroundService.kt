@@ -41,6 +41,7 @@ interface VoiceCallControlCallbacks {
     fun onEndCallFromService(token: Long, sessionId: String)
     fun onServiceForegroundFailed(token: Long) {}
     fun onServiceNotificationUpdateFailed(token: Long) {}
+    fun onServiceNotificationPosted(token: Long, lockScreenPrivate: Boolean) {}
 }
 
 /**
@@ -104,6 +105,14 @@ object VoiceCallControlBridge {
         invokeOnMain(dispatcher) { it.onServiceNotificationUpdateFailed(token) }
     }
 
+    internal fun dispatchNotificationPosted(
+        token: Long,
+        lockScreenPrivate: Boolean,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onServiceNotificationPosted(token, lockScreenPrivate) }
+    }
+
     private fun invokeOnMain(
         dispatcher: ((() -> Unit) -> Unit)?,
         action: (VoiceCallControlCallbacks) -> Unit,
@@ -144,6 +153,7 @@ class VoiceCallForegroundService : Service() {
     private var stopRequested: Boolean = false
     private var currentServiceToken: Long = 0L
     private var currentSessionId: String = ""
+    private var lastPostedPrivate: Boolean = false
     private var lastState: VoiceCallNotificationState = VoiceCallNotificationState(active = false)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -180,22 +190,31 @@ class VoiceCallForegroundService : Service() {
                     fallbackCallerName = fallbackCaller,
                 )
                 currentSessionId = incoming.sessionId
-                lastState = incoming
                 ensureNotificationChannel(this)
                 val notification = buildCallNotification(incoming, currentServiceToken)
                 val wasAlreadyForeground = inForeground
+                val previousPostedPrivate = lastPostedPrivate
                 if (!enterOrUpdateForeground(notification)) {
                     val failedToken = currentServiceToken
-                    if (wasAlreadyForeground) {
-                        // FGS is still running; report update failure so coordinator clears
-                        // lastCommittedState for retry while keeping serviceRunning=true.
-                        VoiceCallControlBridge.dispatchNotificationUpdateFailed(failedToken)
-                    } else {
+                    // R12 Fix #1: Whenever initial foreground start OR ANY private/redacted update
+                    // fails inside notify(), immediately fail-closed STOP the service and cancel
+                    // NOTIFICATION_ID so a previous PUBLIC caller/actions notification NEVER lingers!
+                    if (VoiceCallServicePolicy.shouldFailClosedStopOnNotifyFailure(
+                            wasAlreadyForeground = wasAlreadyForeground,
+                            previousPostedPrivate = previousPostedPrivate,
+                            incomingLockScreenPrivate = incoming.lockScreenPrivate,
+                        )
+                    ) {
                         VoiceCallControlBridge.dispatchForegroundFailed(failedToken)
                         stopCallService(startId)
+                    } else {
+                        VoiceCallControlBridge.dispatchNotificationUpdateFailed(failedToken)
                     }
                     return START_NOT_STICKY
                 }
+                lastState = incoming
+                lastPostedPrivate = incoming.lockScreenPrivate
+                VoiceCallControlBridge.dispatchNotificationPosted(currentServiceToken, incoming.lockScreenPrivate)
                 ensureMediaSession()
                 return START_NOT_STICKY
             }
@@ -278,6 +297,7 @@ class VoiceCallForegroundService : Service() {
         stopRequested = false
         currentServiceToken = 0L
         currentSessionId = ""
+        lastPostedPrivate = false
         lastState = VoiceCallNotificationState(active = false)
         if (unexpectedTeardown) {
             VoiceCallControlBridge.dispatchForegroundFailed(destroyedToken)
@@ -326,6 +346,7 @@ class VoiceCallForegroundService : Service() {
         }
         currentServiceToken = 0L
         currentSessionId = ""
+        lastPostedPrivate = false
         runCatching {
             (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NOTIFICATION_ID)
         }

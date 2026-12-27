@@ -409,6 +409,33 @@ object PushBridgeHost {
 
     internal fun currentActiveNativeSessionForTests(): ActiveNativeProgressSession? = activeNativeSession
 
+    internal fun trackedProgressSlotCountForTests(): Int = cancelAllLock.read { progressSlotsByHost.size }
+
+    internal fun hasActiveSessionOrTrackedSlots(): Boolean = cancelAllLock.read {
+        activeNativeSession != null ||
+            progressSlotsByHost.isNotEmpty() ||
+            slotPostTracker.size() > 0
+    }
+
+    /**
+     * R12 Fix #3: Synchronously cancels ALL tracked sensitive and ongoing progress notifications
+     * (including slot `4213`) atomically with clearing outgoing session & auth state under the
+     * fail-closed `cancelAllLock -> slotLock` + `durableDirtyConfirmed` barrier, so a delayed Go
+     * async `Clear` IPC never leaves an old progress slot stuck in the shade.
+     */
+    fun cancelAllSensitiveNotificationsOnSessionDrop(context: Context?): Boolean {
+        val app = context?.applicationContext
+        val needsCancel = hasActiveSessionOrTrackedSlots() ||
+            NotificationActionBridge.currentAuthGeneration(app).isNotBlank() ||
+            NotificationActionBridge.isDurableAuthInvalidationPending(app)
+        if (!needsCancel) {
+            syncAtomicSession(null, null, null, null)
+            NotificationActionBridge.clearAuthSession(app)
+            return false
+        }
+        return tightenPrivacyAndCancelAll(app, clearAuth = true).isSuccess
+    }
+
     /** Canonical host check for Relay 32-char IDs vs `relay_<12>` profile IDs (P2-2). */
     internal fun matchesActiveNativeHost(
         candidateHostId: String,

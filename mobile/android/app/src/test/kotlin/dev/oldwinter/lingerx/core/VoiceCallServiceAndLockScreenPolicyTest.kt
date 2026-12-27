@@ -3092,4 +3092,144 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         assertFalse("rejected private START while public FGS is running MUST stop fail-closed", coordPrivateStartReject.serviceRunning)
         assertNull(coordPrivateStartReject.lastCommittedState)
     }
+
+    @Test
+    fun `R12 Fix 1a queued private UPDATE does not mark privacy applied before notify succeeds and stops fail-closed on async notify failure`() {
+        val publicCall = VoiceCallNotificationState(
+            active = true,
+            sessionId = "sess_pub_1",
+            callerName = "Design Room",
+            connected = true,
+            lockScreenPrivate = false,
+        )
+        val privateCall = publicCall.copy(lockScreenPrivate = true)
+
+        // 1. Service-side policy: failed private/redacted notify() while already foreground MUST stop fail-closed!
+        assertTrue(
+            "PUBLIC -> PRIVATE notify() failure MUST stop FGS fail-closed",
+            VoiceCallServicePolicy.shouldFailClosedStopOnNotifyFailure(
+                wasAlreadyForeground = true,
+                previousPostedPrivate = false,
+                incomingLockScreenPrivate = true,
+            ),
+        )
+        assertTrue(
+            "PRIVATE -> PRIVATE notify() failure MUST stop FGS fail-closed",
+            VoiceCallServicePolicy.shouldFailClosedStopOnNotifyFailure(
+                wasAlreadyForeground = true,
+                previousPostedPrivate = true,
+                incomingLockScreenPrivate = true,
+            ),
+        )
+        assertFalse(
+            "PUBLIC -> PUBLIC cosmetic notify() failure keeps FGS running for retry",
+            VoiceCallServicePolicy.shouldFailClosedStopOnNotifyFailure(
+                wasAlreadyForeground = true,
+                previousPostedPrivate = false,
+                incomingLockScreenPrivate = false,
+            ),
+        )
+
+        // 2. Coordinator-side async notify() failure schedule:
+        // Active PUBLIC FGS -> private UPDATE queued (onUpdate returns true) -> notify() NOT confirmed yet ->
+        // async notify() fails -> MUST immediately stop fail-closed (serviceRunning == false, stops == 1)!
+        val coordinator = VoiceCallNotificationCoordinator()
+        var stops = 0
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = publicCall,
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { stops += 1 },
+            ),
+        )
+        val token = coordinator.activeServiceToken
+        assertTrue(coordinator.serviceRunning)
+        assertFalse(coordinator.isRunningNotificationPrivateForTests)
+
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordinator.reconcile(
+                next = privateCall,
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertFalse(
+            "Queueing async private UPDATE MUST NOT mark runningNotificationPrivate=true before notify() confirms",
+            coordinator.isRunningNotificationPrivateForTests,
+        )
+
+        // Async notify() fails -> coordinator immediately invokes fail-closed stop!
+        val stoppedFailClosed = coordinator.onServiceNotificationUpdateFailed(token) { stops += 1 }
+        assertTrue("async private notify() failure MUST trigger fail-closed stop", stoppedFailClosed)
+        assertFalse("serviceRunning MUST be false after fail-closed stop", coordinator.serviceRunning)
+        assertEquals("stops MUST be >= 1", 1, stops)
+        assertNull(coordinator.lastCommittedState)
+    }
+
+    @Test
+    fun `R12 Fix 1b queued private UPDATE whose retry START is refused after async notify failure stops fail-closed`() {
+        val publicCall = VoiceCallNotificationState(
+            active = true,
+            sessionId = "sess_pub_2",
+            callerName = "Release Ops",
+            connected = true,
+            lockScreenPrivate = false,
+        )
+        val privateCall = publicCall.copy(lockScreenPrivate = true)
+
+        val coordinator = VoiceCallNotificationCoordinator()
+        var stops = 0
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = publicCall,
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { stops += 1 },
+            ),
+        )
+        val token = coordinator.activeServiceToken
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordinator.reconcile(
+                next = privateCall,
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertFalse(coordinator.isRunningNotificationPrivateForTests)
+
+        // 1-arg update failure (no immediate onStop) clears lastCommittedState while keeping privacy unconfirmed!
+        assertFalse(coordinator.onServiceNotificationUpdateFailed(token))
+        assertNull(coordinator.lastCommittedState)
+        assertFalse(coordinator.isRunningNotificationPrivateForTests)
+
+        // Next retry START is refused (e.g. mic permission revoked / FGS start refused) -> MUST STOP fail-closed!
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordinator.reconcile(
+                next = privateCall,
+                onStart = { _, _ -> false },
+                onUpdate = { _, _ -> false },
+                onStop = { stops += 1 },
+            ),
+        )
+        assertFalse("refused private retry MUST stop fail-closed", coordinator.serviceRunning)
+        assertEquals(1, stops)
+        assertNull(coordinator.lastCommittedState)
+
+        // Also confirm happy path: onServiceNotificationPosted promotes runningNotificationPrivate once notify() succeeds
+        val coordOk = VoiceCallNotificationCoordinator()
+        coordOk.reconcile(publicCall, onStart = { _, _ -> true }, onUpdate = { _, _ -> true }, onStop = {})
+        val okTok = coordOk.activeServiceToken
+        coordOk.reconcile(privateCall, onStart = { _, _ -> true }, onUpdate = { _, _ -> true }, onStop = {})
+        assertFalse(coordOk.isRunningNotificationPrivateForTests)
+        coordOk.onServiceNotificationPosted(okTok, lockScreenPrivate = true)
+        assertTrue(coordOk.isRunningNotificationPrivateForTests)
+    }
 }

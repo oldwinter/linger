@@ -4,7 +4,9 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -3508,5 +3510,204 @@ class LockScreenPrivacyAndNotificationActionTest {
             ),
         )
         assertEquals(ActionLedgerState.IN_FLIGHT, ledger.stateOf(okId))
+    }
+
+    @Test
+    fun `R12 Fix 2 cold start with saved host disconnected under biometricLocked preserves G1 auth and queued taps until unlock`() {
+        val savedHost = HostProfileDto(
+            id = "host_saved_bio",
+            name = "Saved Host",
+            tenantId = "ten_1",
+            accountId = "acc_1",
+        )
+        // Exact store.go:402-405 cold-start state when biometric lock is enabled with a saved host:
+        val lockedColdStart = LingerUiState(
+            nativeCoreActive = true,
+            route = AppRoute.Main(RootTab.FEED),
+            core = CoreScopeDto(
+                phase = "disconnected",
+                activeHost = null,
+                biometricLocked = true,
+            ),
+            settingsScope = SettingsScopeDto(
+                activeHost = savedHost,
+                hosts = listOf(savedHost),
+            ),
+        )
+        assertTrue(lockedColdStart.core.pairingEnded)
+        assertTrue(
+            "Cold start with saved host + disconnected + biometricLocked=true MUST keep startupReconnectPending=true",
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedColdStart,
+                startupHostCandidate = savedHost,
+                reconnectInFlight = false,
+            ),
+        )
+        assertFalse(
+            "Cold start with saved host + disconnected + biometricLocked=true MUST NOT treat session as signed out before unlock",
+            LingerAppViewModel.isSignedOutForNotificationRecovery(
+                state = lockedColdStart,
+                startupHostCandidate = savedHost,
+                reconnectInFlight = false,
+            ),
+        )
+        // Also when startupHostCandidate has not been set yet (settingsScope still holds savedHost):
+        assertTrue(
+            LingerAppViewModel.isStartupReconnectPending(
+                state = lockedColdStart,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+            ),
+        )
+        assertFalse(
+            LingerAppViewModel.isSignedOutForNotificationRecovery(
+                state = lockedColdStart,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+            ),
+        )
+
+        // Valid G1 notification tap while locked cold-start MUST be QUEUED (never DROPPED, never executed while locked!)
+        val nav = PendingNotificationNavigation(
+            deepLinkUri = "lingerx://approval/dec_bio_1",
+            authGeneration = "gen_1",
+            hostKey = savedHost.id,
+            workspaceKey = "ws:scope_A:ten_1:acc_1",
+            roomId = "room_1",
+            decisionId = "dec_bio_1",
+        )
+        assertEquals(
+            NotificationTapRouteDecision.QUEUE_UNTIL_UNLOCKED_READY,
+            NotificationNavigationGate.evaluateTap(
+                nav = nav,
+                nativeCoreActive = lockedColdStart.nativeCoreActive,
+                biometricLocked = lockedColdStart.core.biometricLocked,
+                suspended = lockedColdStart.core.suspended,
+                busy = lockedColdStart.busy,
+                restricted = false,
+                pendingPairConfirmation = false,
+                holdsStartup = false,
+                workspaceReady = false,
+                signedOut = LingerAppViewModel.isSignedOutForNotificationRecovery(lockedColdStart, savedHost, false),
+                authGenerationValid = true,
+            ),
+        )
+
+        // Real PhaseExpired MUST STILL fail closed immediately even while biometricLocked=true!
+        val lockedExpired = lockedColdStart.copy(
+            core = lockedColdStart.core.copy(phase = "expired"),
+        )
+        assertFalse(
+            "Real phase=expired MUST flip startupReconnectPending=false even while locked",
+            LingerAppViewModel.isStartupReconnectPending(lockedExpired, savedHost, false),
+        )
+        assertTrue(
+            "Real phase=expired MUST treat session as signed out immediately even while locked",
+            LingerAppViewModel.isSignedOutForNotificationRecovery(lockedExpired, savedHost, false),
+        )
+
+        // Disconnected with NO saved host & NO verifyingHost MUST STILL fail closed immediately even while locked!
+        val lockedUnpaired = lockedColdStart.copy(
+            verifyingHost = null,
+            settingsScope = SettingsScopeDto(activeHost = null, hosts = emptyList()),
+        )
+        assertFalse(
+            "Disconnected with NO saved host and NO verifyingHost MUST flip startupReconnectPending=false",
+            LingerAppViewModel.isStartupReconnectPending(lockedUnpaired, null, false),
+        )
+        assertTrue(
+            "Disconnected with NO saved host and NO verifyingHost MUST treat session as signed out immediately",
+            LingerAppViewModel.isSignedOutForNotificationRecovery(lockedUnpaired, null, false),
+        )
+
+        // Once user unlocks biometrics and session settles into real expired or unpaired -> clears immediately!
+        val unlockedUnpaired = lockedUnpaired.copy(
+            core = lockedUnpaired.core.copy(biometricLocked = false),
+        )
+        assertFalse(LingerAppViewModel.isStartupReconnectPending(unlockedUnpaired, null, false))
+        assertTrue(LingerAppViewModel.isSignedOutForNotificationRecovery(unlockedUnpaired, null, false))
+    }
+
+    @Test
+    fun `R12 Fix 3 session expiry synchronously cancels active progress slot 4213 before late Go async clear arrives`() {
+        var cancelAllCalls = 0
+        PushBridgeHost.installTestHooksForTests(
+            onCancelAll = { cancelAllCalls += 1 },
+        )
+        val host = HostProfileDto(
+            id = "relay_abcdef123456",
+            name = "Work Mac",
+            relayHostId = "0123456789abcdef0123456789abcdef",
+            tenantId = "ten_1",
+            accountId = "acc_1",
+        )
+        val workspaceKey = "ws:scope_A:ten_1:acc_1"
+        val g1 = NotificationActionBridge.activateAuthSession(null, host.id, "acc_1", workspaceKey)
+        assertTrue(g1.isNotBlank())
+        assertTrue(
+            PushBridgeHost.syncActiveNativeSession(
+                host = host,
+                workspaceScope = "scope_A",
+                workspaceGeneration = 7uL,
+                context = null,
+            ),
+        )
+        val currentPrivacyEpoch = PushBridgeHost.currentPrivacyEpoch()
+
+        // 1. Upsert active Android progress notification (slot 4213) via Go IPC path:
+        var postedSlot: NotificationSlotKey? = null
+        val upsertArgs = buildJsonObject {
+            put("action", "upsert")
+            put("session_epoch", 7L)
+            put("workspace_scope", "scope_A")
+            put("host_profile_id", host.id)
+            put("privacy_epoch", currentPrivacyEpoch)
+            put(
+                "notification",
+                buildJsonObject {
+                    put(
+                        "payload",
+                        buildJsonObject {
+                            put("host_id", host.relayHostId!!)
+                            put("task_title", "Syncing workspace")
+                        },
+                    )
+                },
+            )
+        }
+        assertTrue(
+            PushBridgeHost.commitAndroidProgressFromIpc(null, upsertArgs) { slot, _, _, _ ->
+                postedSlot = slot
+                true
+            },
+        )
+        assertNotNull(postedSlot)
+        assertTrue(PushBridgeHost.trackedProgressSlotCountForTests() >= 1)
+        assertTrue(PushBridgeHost.hasActiveSessionOrTrackedSlots())
+
+        // 2. Session expires / auth drops in LingerAppViewModel -> synchronously cancels ALL slots
+        //    (including active progress slot 4213) atomically with dropping outgoing session & auth!
+        assertTrue(PushBridgeHost.cancelAllSensitiveNotificationsOnSessionDrop(null))
+        assertEquals("session drop MUST synchronously invoke cancelAll", 1, cancelAllCalls)
+        assertEquals("0 retained progress slots after expiry drop", 0, PushBridgeHost.trackedProgressSlotCountForTests())
+        assertEquals("0 retained tracker slots after expiry drop", 0, PushBridgeHost.slotPostTracker.size())
+        assertNull(PushBridgeHost.currentActiveNativeSessionForTests())
+        assertEquals("", NotificationActionBridge.currentAuthGeneration(null))
+
+        // 3. Delayed Go live_activity.go async Clear IPC arrives after session drop -> safely rejected & idempotent!
+        val lateClearArgs = buildJsonObject {
+            put("action", "cancel")
+            put("host_id", host.relayHostId!!)
+            put("host_profile_id", host.id)
+            put("session_epoch", 7L)
+            put("workspace_scope", "scope_A")
+            put("privacy_epoch", currentPrivacyEpoch)
+        }
+        assertFalse(
+            "late Go async clear after session drop remains safely rejected/idempotent",
+            PushBridgeHost.commitAndroidProgressCancelFromIpc(null, lateClearArgs),
+        )
+        assertEquals(0, PushBridgeHost.trackedProgressSlotCountForTests())
+        assertEquals(0, PushBridgeHost.slotPostTracker.size())
     }
 }

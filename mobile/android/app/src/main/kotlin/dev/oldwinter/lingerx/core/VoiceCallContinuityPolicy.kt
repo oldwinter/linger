@@ -915,6 +915,10 @@ class VoiceCallNotificationCoordinator {
         private set
 
     private var runningNotificationPrivate: Boolean = false
+    private var pendingPrivacyTighten: Boolean = false
+
+    internal val isRunningNotificationPrivateForTests: Boolean
+        get() = runningNotificationPrivate
 
     fun reconcile(
         next: VoiceCallNotificationState,
@@ -930,6 +934,7 @@ class VoiceCallNotificationCoordinator {
                 lastCommittedState = null
                 serviceRunning = false
                 runningNotificationPrivate = false
+                pendingPrivacyTighten = false
                 activeServiceToken += 1L
                 onStop()
                 VoiceCallServiceTransition.STOP
@@ -948,13 +953,14 @@ class VoiceCallNotificationCoordinator {
             baseTransition
         }
         val requiresPrivacyFailClosed = normalized.lockScreenPrivate &&
-            (!runningNotificationPrivate || forceReconcile)
+            (!runningNotificationPrivate || pendingPrivacyTighten || forceReconcile)
         when (transition) {
             VoiceCallServiceTransition.START -> {
                 // Preserve the active call's service token across same-call retry STARTs
                 // while the foreground service is already running, so a retry notify() failure
                 // never invalidates Mute/Speaker/End buttons on the still-visible notification.
-                val candidateToken = if (serviceRunning && activeServiceToken > 0L) {
+                val wasRunning = serviceRunning
+                val candidateToken = if (wasRunning && activeServiceToken > 0L) {
                     activeServiceToken
                 } else {
                     activeServiceToken + 1L
@@ -962,15 +968,28 @@ class VoiceCallNotificationCoordinator {
                 if (onStart(normalized, candidateToken)) {
                     activeServiceToken = candidateToken
                     serviceRunning = true
-                    runningNotificationPrivate = normalized.lockScreenPrivate
+                    if (!wasRunning) {
+                        // Fresh FGS start (no prior PUBLIC card exists): if startForeground fails
+                        // asynchronously, VoiceCallForegroundService stops itself immediately.
+                        runningNotificationPrivate = normalized.lockScreenPrivate
+                        pendingPrivacyTighten = false
+                    } else if (!normalized.lockScreenPrivate) {
+                        runningNotificationPrivate = false
+                        pendingPrivacyTighten = false
+                    } else if (!runningNotificationPrivate || forceReconcile) {
+                        // R12 Fix #1: Do NOT mark privacy as applied while an unredacted PUBLIC FGS
+                        // is already running until notify() confirms via onServiceNotificationPosted!
+                        pendingPrivacyTighten = true
+                    }
                     lastCommittedState = normalized
-                } else if (serviceRunning && requiresPrivacyFailClosed) {
-                    // P2-4: A non-private (or post-cleanup forced-private) foreground notification
-                    // is still running and private START retry was rejected -> fail closed with STOP
-                    // immediately so a stale public foreground card NEVER persists (running=false, stops=1).
+                } else if (wasRunning && requiresPrivacyFailClosed) {
+                    // P2-4 + R12 Fix #1: A non-private (or post-cleanup forced-private) foreground
+                    // notification is still running and private START retry was rejected -> fail
+                    // closed with STOP immediately so a stale public foreground card NEVER persists.
                     lastCommittedState = null
                     serviceRunning = false
                     runningNotificationPrivate = false
+                    pendingPrivacyTighten = false
                     activeServiceToken += 1L
                     onStop()
                     return VoiceCallServiceTransition.STOP
@@ -978,14 +997,22 @@ class VoiceCallNotificationCoordinator {
             }
             VoiceCallServiceTransition.UPDATE -> {
                 if (onUpdate(normalized, activeServiceToken)) {
-                    runningNotificationPrivate = normalized.lockScreenPrivate
+                    if (!normalized.lockScreenPrivate) {
+                        runningNotificationPrivate = false
+                        pendingPrivacyTighten = false
+                    } else if (!runningNotificationPrivate || forceReconcile) {
+                        // R12 Fix #1: Queueing an async private UPDATE MUST NOT mark
+                        // runningNotificationPrivate = true until notify() actually succeeds!
+                        pendingPrivacyTighten = true
+                    }
                     lastCommittedState = normalized
                 } else if (requiresPrivacyFailClosed) {
-                    // P2-4: Fail closed on rejected privacy-tightening / forced-private UPDATE —
-                    // immediately stop/remove the foreground service so a stale PUBLIC card never lingers.
+                    // P2-4 + R12 Fix #1: Fail closed on rejected privacy-tightening / forced-private
+                    // UPDATE — immediately stop/remove the foreground service so a stale PUBLIC card never lingers.
                     lastCommittedState = null
                     serviceRunning = false
                     runningNotificationPrivate = false
+                    pendingPrivacyTighten = false
                     activeServiceToken += 1L
                     onStop()
                     return VoiceCallServiceTransition.STOP
@@ -999,6 +1026,7 @@ class VoiceCallNotificationCoordinator {
                 lastCommittedState = null
                 serviceRunning = false
                 runningNotificationPrivate = false
+                pendingPrivacyTighten = false
                 activeServiceToken += 1L
                 onStop()
             }
@@ -1007,28 +1035,59 @@ class VoiceCallNotificationCoordinator {
         return transition
     }
 
+    /**
+     * R12 Fix #1: Confirms that [VoiceCallForegroundService] actually succeeded inside
+     * `startForeground()` / `NotificationManager.notify()` for [token] with [lockScreenPrivate].
+     */
+    fun onServiceNotificationPosted(token: Long, lockScreenPrivate: Boolean) {
+        if (token != activeServiceToken || !serviceRunning) return
+        runningNotificationPrivate = lockScreenPrivate
+        if (lockScreenPrivate) {
+            pendingPrivacyTighten = false
+        }
+    }
+
     fun onServiceForegroundFailed(token: Long) {
         if (token != activeServiceToken) return
         lastCommittedState = null
         serviceRunning = false
         runningNotificationPrivate = false
+        pendingPrivacyTighten = false
     }
 
     /**
      * Called when an already-running foreground service fails to refresh its notification
-     * (e.g. `NotificationManager.notify()` unavailable or threw). Clears [lastCommittedState]
-     * so the next edge retries, while preserving [serviceRunning] = `true` so ending the call
-     * still invokes `onStop()`.
+     * (e.g. `NotificationManager.notify()` unavailable or threw).
+     * - For non-privacy updates on an already-confirmed notification, clears [lastCommittedState]
+     *   so the next edge retries while keeping [serviceRunning] = `true`.
+     * - R12 Fix #1: When a privacy-tightening / forced-private UPDATE fails while an unredacted
+     *   PUBLIC notification may still be visible, keeps [runningNotificationPrivate] = `false` and
+     *   immediately fails closed with [onStop] (returning `true`) when [onStop] is supplied.
      */
-    fun onServiceNotificationUpdateFailed(token: Long) {
-        if (token != activeServiceToken) return
+    fun onServiceNotificationUpdateFailed(
+        token: Long,
+        onStop: (() -> Unit)? = null,
+    ): Boolean {
+        if (token != activeServiceToken) return false
         lastCommittedState = null
+        if (pendingPrivacyTighten) {
+            runningNotificationPrivate = false
+            if (onStop != null) {
+                serviceRunning = false
+                pendingPrivacyTighten = false
+                activeServiceToken += 1L
+                onStop()
+                return true
+            }
+        }
+        return false
     }
 
     fun reset() {
         lastCommittedState = null
         serviceRunning = false
         runningNotificationPrivate = false
+        pendingPrivacyTighten = false
         activeServiceToken += 1L
     }
 }
@@ -1055,6 +1114,17 @@ object VoiceCallServicePolicy {
         VoiceCallForegroundService.ACTION_END_CALL,
         VoiceCallForegroundService.ACTION_STOP,
     )
+
+    /**
+     * R12 Fix #1: Returns `true` when a failed foreground `startForeground()` / `notify()` MUST
+     * stop the foreground service fail-closed immediately so a previous PUBLIC notification with
+     * caller name and actions NEVER lingers on the lock screen.
+     */
+    fun shouldFailClosedStopOnNotifyFailure(
+        wasAlreadyForeground: Boolean,
+        previousPostedPrivate: Boolean,
+        incomingLockScreenPrivate: Boolean,
+    ): Boolean = !wasAlreadyForeground || incomingLockScreenPrivate || !previousPostedPrivate && incomingLockScreenPrivate
 
     /**
      * Reports whether a live voice call is active for audio/sensor/FGS/suspension continuity.

@@ -276,7 +276,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         override fun onServiceNotificationUpdateFailed(token: Long) {
-            voiceNotifCoordinator.onServiceNotificationUpdateFailed(token)
+            voiceNotifCoordinator.onServiceNotificationUpdateFailed(token) {
+                VoiceCallForegroundService.stop(getApplication())
+            }
+        }
+
+        override fun onServiceNotificationPosted(token: Long, lockScreenPrivate: Boolean) {
+            voiceNotifCoordinator.onServiceNotificationPosted(token, lockScreenPrivate)
         }
     }
 
@@ -4194,26 +4200,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             reconnectTargetHost = startupReconnectHost.get(),
         )
 
-    internal fun isSignedOutForNotificationRecovery(state: LingerUiState): Boolean {
-        if (state.core.demoMode || state.workspaceBlocked) {
-            return true
-        }
-        // P1-1 + R9 Fix #1 + R10 Fix #1: Never treat cold-start default `disconnected` OR
-        // the saved-host async startup reconnect / verifyingHost window as signed out!
-        if (isStartupReconnectPending(state)) {
-            return false
-        }
-        if (state.restricted && !state.core.biometricLocked) {
-            return true
-        }
-        if (state.core.pairingEnded) {
-            return true
-        }
-        return state.core.activeHost == null &&
-            state.verifyingHost == null &&
-            !state.core.biometricLocked &&
-            !state.busy
-    }
+    internal fun isSignedOutForNotificationRecovery(state: LingerUiState): Boolean =
+        isSignedOutForNotificationRecovery(
+            state = state,
+            startupHostCandidate = startupHost.get(),
+            reconnectInFlight = startupReconnectInFlight.get(),
+            reconnectTargetHost = startupReconnectHost.get(),
+        )
 
     private fun syncAuthGenerationFromState(state: LingerUiState) {
         val app = getApplication<Application>()
@@ -4222,15 +4215,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (state.nativeCoreActive && lastSyncedGoPrivacyEpoch.get() < currentPrivacyEpoch) {
             syncNotificationPrivacyEpochToNative(currentPrivacyEpoch)
         }
-        // P1-1 + R9 Fix #1 + R10 Fix #1: Never clear or rotate persisted AuthGenerationStore while
-        // cold-start hydration or saved-host async startup reconnect / verifyingHost is still pending!
+        // P1-1 + R9 Fix #1 + R10 Fix #1 + R12 Fix #2: Never clear or rotate persisted
+        // AuthGenerationStore while cold-start hydration, locked saved-host cold start, or
+        // saved-host async startup reconnect / verifyingHost is still pending!
         if (isStartupReconnectPending(state)) {
             PushBridgeHost.syncAtomicSession(null, null, null, null)
             return
         }
         if (isSignedOutForNotificationRecovery(state)) {
-            PushBridgeHost.syncAtomicSession(null, null, null, null)
-            NotificationActionBridge.clearAuthSession(app)
+            // R12 Fix #3: Synchronously cancel ALL sensitive & progress notification slots
+            // (including ongoing progress slot 4213) atomically with dropping the outgoing
+            // session & auth state so a delayed Go async Clear IPC never strands old progress cards!
+            PushBridgeHost.cancelAllSensitiveNotificationsOnSessionDrop(app)
             pendingReplyTap = null
             pendingNotificationNavigation = null
             if (state.pendingDirectReplyConfirmation != null) {
@@ -5114,10 +5110,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         /**
          * Pure helper identifying the transient cold-start / saved-host async reconnect window
-         * (`disconnected` with `canStartHost == true`, OR `connecting`/`reconnecting`/`verifyingHost`
-         * with `reconnectInFlight == true` for the SAME saved host) where `AuthGenerationStore`
-         * MUST NOT be cleared and valid `G1` taps MUST be held pending rather than dropped or
-         * prematurely executed (R9 Fix #1 + R10 Fix #1).
+         * (`disconnected` with `canStartHost == true`, locked cold start with saved/verifying host,
+         * OR `connecting`/`reconnecting`/`verifyingHost` with `reconnectInFlight == true` for the
+         * SAME saved host) where `AuthGenerationStore` MUST NOT be cleared and valid `G1` taps MUST
+         * be held pending rather than dropped or prematurely executed (R9 Fix #1 + R10 Fix #1 + R12 Fix #2).
          */
         internal fun isStartupReconnectPending(
             state: LingerUiState,
@@ -5126,7 +5122,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             reconnectTargetHost: HostProfileDto? = startupHostCandidate,
         ): Boolean {
             if (state.core.demoMode || state.workspaceBlocked ||
-                state.core.biometricLocked || state.awaitingRelayApproval ||
+                state.awaitingRelayApproval ||
                 state.pendingPairConfirmation != null
             ) {
                 return false
@@ -5134,15 +5130,32 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (!state.nativeCoreActive) return true
             if (state.core.phase == "expired") return false
             if (state.core.activeHost != null && state.core.hasWorkspaceOwner()) return false
+            val targetHost = reconnectTargetHost ?: startupHostCandidate
+            if (state.core.biometricLocked) {
+                // R12 Fix #2: Go store.go:402-405 cold-starts into `disconnected + biometricLocked=true`
+                // when biometric lock is enabled with a saved host. Preserve G1 auth generation & queued
+                // taps until biometric unlock whenever a valid non-expired saved/verifying host exists,
+                // while still failing closed on real `expired` or `disconnected` with NO saved host!
+                val phaseAllowed = state.core.phase in setOf("disconnected", "connecting", "reconnecting", "connected")
+                if (!phaseAllowed) return false
+                val hasSavedHost = if (targetHost != null) {
+                    (state.verifyingHost != null && state.settingsScope.hosts.isEmpty()) ||
+                        state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                            ?.hydratesTo(targetHost) == true
+                } else {
+                    state.settingsScope.hosts.any { it.id.isNotBlank() }
+                }
+                val hasVerifyingHost = state.verifyingHost != null &&
+                    (targetHost == null || state.verifyingHost.hydratesTo(targetHost))
+                return hasSavedHost || hasVerifyingHost
+            }
             if (state.core.activeHost == null && state.core.phase == "disconnected" && state.verifyingHost == null) {
                 if (reconnectInFlight) {
-                    val target = reconnectTargetHost ?: startupHostCandidate
-                    return target == null || state.settingsScope.hosts.singleOrNull { it.id == target.id }
-                        ?.hydratesTo(target) == true
+                    return targetHost == null || state.settingsScope.hosts.singleOrNull { it.id == targetHost.id }
+                        ?.hydratesTo(targetHost) == true
                 }
                 return startupHostCandidate != null && state.canStartHost(startupHostCandidate)
             }
-            val targetHost = reconnectTargetHost ?: startupHostCandidate
             if (reconnectInFlight && targetHost != null) {
                 // WorkspaceSnapshot strips settingsScope.hosts while restricted (verifyingHost != null)
                 // and Go store.go:599-604 strips AccountID while session.Scope == ""! Match with hydratesTo()
@@ -5159,6 +5172,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 return hostStillValid && verifyingSame && activeSame && phaseAllowed
             }
             return false
+        }
+
+        /**
+         * Pure signed-out classifier for notification recovery & auth generation invalidation
+         * (R12 Fix #2): returns `false` while cold-start reconnect (including locked cold start with
+         * a saved/verifying host) is still pending, and immediately returns `true` on real `expired`,
+         * `workspaceBlocked`, `demoMode`, or `disconnected` with NO saved/verifying host.
+         */
+        internal fun isSignedOutForNotificationRecovery(
+            state: LingerUiState,
+            startupHostCandidate: HostProfileDto?,
+            reconnectInFlight: Boolean,
+            reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+        ): Boolean {
+            if (state.core.demoMode || state.workspaceBlocked || state.core.phase == "expired") {
+                return true
+            }
+            if (isStartupReconnectPending(state, startupHostCandidate, reconnectInFlight, reconnectTargetHost)) {
+                return false
+            }
+            if (state.restricted && !state.core.biometricLocked) {
+                return true
+            }
+            if (state.core.pairingEnded) {
+                return true
+            }
+            return state.core.activeHost == null &&
+                state.verifyingHost == null &&
+                !state.core.biometricLocked &&
+                !state.busy
         }
 
         /**
