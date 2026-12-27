@@ -1,5 +1,926 @@
 /* Lazy-loaded room navigation, chat card, parallel reply, and artifact preview header styles. */
 
+/* Every modal is one surface, one position and one entrance. ModalDialog
+   applies this; a caller only picks a size and supplies content. The dialog
+   fades in without a transform so its fixed menus use viewport coordinates. */
+.app-dialog {
+  border: 0;
+  border-radius: var(--app-modal-radius);
+  background: hsl(var(--town-popover));
+  color: hsl(var(--town-foreground));
+  text-align: start;
+  box-shadow: var(--town-shadow-lg);
+  animation: app-dialog-enter 0.1s ease both;
+}
+
+/* Dialogs that opt into the shared sizes/chrome sit in the middle of the
+   screen, at least 16px from every edge; a taller body scrolls inside. Full-
+   screen and custom-frame dialogs keep their own layout. */
+.app-dialog[data-size],
+.app-dialog.app-dialog-standard {
+  margin: auto;
+  max-height: calc(100dvh - 32px);
+}
+
+/* Four widths cover every ordinary dialog; full-screen viewers keep their own
+   frame and do not set a size. */
+.app-dialog[data-size="sm"] {
+  width: min(400px, calc(100vw - 32px));
+}
+
+.app-dialog[data-size="md"] {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.app-dialog[data-size="lg"] {
+  width: min(720px, calc(100vw - 32px));
+}
+
+.app-dialog[data-size="xl"] {
+  width: min(960px, calc(100vw - 32px));
+}
+
+.app-dialog::backdrop {
+  background: var(--app-overlay);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  animation: app-dialog-backdrop 0.1s ease both;
+}
+
+/* Luminous porcelain confirmation dialog (v12 surface + pale warm veil). */
+.app-dialog.porcelain-confirm-dialog {
+  border-radius: 18px;
+  background: linear-gradient(
+    180deg,
+    rgb(255 255 255 / 97%) 0%,
+    rgb(248 248 245 / 95%) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 100%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 88%),
+    0 0 0 0.5px rgb(22 22 20 / 9.5%),
+    0 24px 48px -12px rgb(22 22 20 / 14%),
+    0 8px 18px -6px rgb(22 22 20 / 6%);
+}
+
+.app-dialog.porcelain-confirm-dialog::backdrop {
+  background: light-dark(rgb(250 250 247 / 74%), var(--app-overlay));
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  backdrop-filter: blur(16px) saturate(1.25);
+}
+
+.app-dialog.porcelain-confirm-dialog .app-dialog-header {
+  padding: 20px 18px 8px 22px;
+}
+
+.app-dialog.porcelain-confirm-dialog .app-dialog-title {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.app-dialog.porcelain-confirm-dialog .app-dialog-description {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.58;
+}
+
+.app-dialog.porcelain-confirm-dialog .app-dialog-footer {
+  padding: 14px 22px 18px;
+}
+
+@keyframes app-dialog-enter {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes app-dialog-backdrop {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The layer behind an open menu catches outside presses below the menu (z 90
+   under the menu's 100). Town dropdowns leave the page undimmed, so it stays
+   clear. */
+.app-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: transparent;
+}
+
+/* Standard chrome: a titled header with an optional subtitle and a close
+   button, a scrolling body, and a right-aligned footer. Scoped to dialogs that
+   opt in, so a caller that still supplies its own layout is untouched. */
+.app-dialog-standard {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.app-dialog-header {
+  padding: 16px 20px 12px;
+}
+
+/* The close button's icon sits 6px inside its box; pulling the box out by
+   that much lines the icon up with the footer buttons' right edge. */
+.app-dialog-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.app-dialog-title-row > :last-child {
+  margin-right: -6px;
+}
+
+.app-dialog-title {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 580;
+  letter-spacing: 0.0175em;
+  color: hsl(var(--town-foreground));
+}
+
+.app-dialog-close {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: hsl(var(--town-muted-foreground));
+  transition:
+    background-color var(--app-micro-duration) var(--app-emphasized-curve),
+    color var(--app-micro-duration) var(--app-emphasized-curve);
+}
+
+.app-dialog-close:hover {
+  background: hsl(var(--town-accent));
+  color: hsl(var(--town-accent-foreground));
+}
+
+.app-dialog-close:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--app-ring);
+}
+
+.app-dialog-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.app-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-dialog,
+  .app-dialog::backdrop {
+    animation: none;
+  }
+}
+
+/* Lazy Town motion keyframes and utilities (deferred out of initial globals.css). */
+@keyframes town-dropdown-in {
+  from {
+    opacity: 0;
+    transform: translate(
+        var(--town-dropdown-from-x, 0),
+        var(--town-dropdown-from-y, -0.5rem)
+      )
+      scale(0.95);
+  }
+}
+
+@keyframes town-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--town-tooltip-from-y, 0.5rem)) scale(0.95);
+  }
+}
+
+@keyframes town-toast-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes town-countdown-ring {
+  to {
+    stroke-dashoffset: 100;
+  }
+}
+
+@keyframes town-dot-wave {
+  0%,
+  60%,
+  to {
+    opacity: 0.55;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+@keyframes town-shimmer-text {
+  0% {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes town-caret-blink {
+  0%,
+  to {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes town-selection-pulse {
+  0% {
+    background-color: #3c83f666;
+  }
+  to {
+    background-color: #3c83f626;
+  }
+}
+
+@keyframes town-drop-hop {
+  0% {
+    transform: translateY(6px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+/* Looping motion stays within the 2px / >=1.5s limit. */
+@keyframes town-drop-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+
+/* Dropdown entrance; set data-side="top" when the surface opens upward. */
+.town-dropdown-enter {
+  animation: town-dropdown-in var(--app-floating-duration) ease both;
+}
+
+.town-dropdown-enter[data-side="top"] {
+  --town-dropdown-from-y: 0.5rem;
+}
+
+.town-dropdown-enter[data-side="right"] {
+  --town-dropdown-from-x: -0.5rem;
+  --town-dropdown-from-y: 0;
+}
+
+.town-tooltip-enter {
+  animation: town-tooltip-in var(--app-floating-duration) ease both;
+}
+
+.town-toast-enter {
+  animation: town-toast-in 0.3s ease forwards;
+}
+
+/* An SVG circle with pathLength="100" that empties over its animation. */
+.town-countdown-ring {
+  stroke-dasharray: 100;
+  animation: town-countdown-ring 5s linear forwards;
+}
+
+.town-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    hsl(var(--town-muted-foreground)) 0%,
+    hsl(var(--town-muted-foreground)) 40%,
+    hsl(var(--town-foreground)) 50%,
+    hsl(var(--town-muted-foreground)) 60%,
+    hsl(var(--town-muted-foreground)) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: town-shimmer-text 3s linear infinite;
+}
+
+.town-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  margin-left: 2px;
+  vertical-align: -0.2em;
+  background: currentColor;
+  animation: town-caret-blink 1.1s ease-in-out infinite;
+}
+
+.town-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.town-dots > * {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: town-dot-wave 1.2s ease-in-out infinite;
+}
+
+.town-dots > :nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.town-dots > :nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+.town-selection-pulse {
+  animation: town-selection-pulse 0.6s ease-out forwards;
+}
+
+.town-drop-card {
+  --town-dropdown-from-y: 0;
+  animation: town-dropdown-in 150ms var(--ease-town-out) both;
+}
+
+.town-drop-icon {
+  animation:
+    town-drop-hop 0.45s var(--ease-town-out),
+    town-drop-float 1.6s ease-in-out 0.45s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .town-dropdown-enter,
+  .town-tooltip-enter,
+  .town-toast-enter,
+  .town-countdown-ring,
+  .town-caret,
+  .town-dots > *,
+  .town-selection-pulse,
+  .town-drop-card,
+  .town-drop-icon {
+    animation: none;
+  }
+
+  .town-shimmer-text {
+    animation: none;
+    background: none;
+    color: var(--app-activity-muted);
+  }
+}
+
+/* The shared floating card for menus and popovers: the Town dropdown surface,
+   a 6px popover card on the medium shadow. */
+.app-popover-card {
+  border-radius: 6px;
+  background: hsl(var(--town-popover));
+  color: hsl(var(--town-foreground));
+  box-shadow: var(--town-shadow-md);
+}
+
+/* Floating surfaces arrive as Town dropdowns do: 150ms, fading in from 95%.
+   Menus open both above and below their trigger, so there is no slide. */
+@keyframes app-floating-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+.app-floating-enter {
+  animation: app-floating-enter var(--app-floating-duration) ease both;
+}
+
+.room-members-trigger {
+  height: 22px;
+  min-height: 22px;
+  gap: 0;
+  border-radius: 999px;
+  background: hsl(var(--town-foreground) / 0.05);
+  padding: 2px;
+}
+
+.room-members-trigger:hover {
+  background: hsl(var(--town-foreground) / 0.1);
+}
+
+.room-member-avatar[data-actor-kind="agent"] > [role="img"] {
+  border-radius: 20%;
+}
+
+.room-readable {
+  width: 100%;
+  max-width: var(--room-readable-width);
+  margin-right: auto;
+  margin-left: auto;
+}
+
+/* The "Agent card": the Another Me card is soft paper that tilts toward
+   the pointer under a glow of the Agent's own colour. The open card fills
+   with that colour and its avatar grows to the card's full height. */
+.another-me-card {
+  --am-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  position: relative;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background-color: var(--app-surface);
+  box-shadow: var(--town-shadow-outline);
+  transform: perspective(700px) rotateX(var(--am-tilt-x, 0deg))
+    rotateY(var(--am-tilt-y, 0deg));
+  transition:
+    background-color 0.45s var(--am-ease),
+    border-color 0.45s var(--am-ease),
+    box-shadow 0.45s var(--am-ease),
+    transform 0.25s cubic-bezier(0.2, 0.65, 0.2, 1);
+}
+
+.another-me-card::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    150px circle at var(--am-glow-x, -200px) var(--am-glow-y, -200px),
+    color-mix(in srgb, var(--am-brand) 7.5%, transparent) 0%,
+    color-mix(in srgb, var(--am-brand) 2.5%, transparent) 45%,
+    transparent 70%
+  );
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.35s ease;
+}
+
+.another-me-card:hover::before {
+  opacity: 1;
+}
+
+.another-me-card[data-active="true"] {
+  border-color: transparent;
+  background-color: var(--am-brand);
+  box-shadow: none;
+}
+
+:root[data-theme="dark"] .another-me-card[data-active="true"] {
+  --am-text: var(--app-ink);
+  --am-sub-opacity: 0.78;
+  border-color: color-mix(in srgb, var(--am-brand) 32%, var(--app-border));
+  background-color: color-mix(
+    in srgb,
+    var(--am-brand) 12%,
+    var(--app-selected)
+  );
+}
+
+.another-me-card[data-active="true"]::before {
+  opacity: 0;
+}
+
+.app-secondary-navigation .another-me-card-link {
+  position: relative;
+  min-height: 68px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px;
+  border-radius: inherit;
+  transition:
+    padding 0.45s var(--am-ease),
+    gap 0.45s var(--am-ease);
+}
+
+.another-me-card-link:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: -3px;
+}
+
+.app-secondary-navigation
+  .another-me-card[data-active="true"]
+  .another-me-card-link {
+  gap: 14px;
+  padding: 0 12px 0 0;
+}
+
+.another-me-card-avatar [role="img"] {
+  transition:
+    width 0.45s var(--am-ease),
+    height 0.45s var(--am-ease),
+    border-radius 0.45s var(--am-ease);
+}
+
+.another-me-card[data-active="true"] .another-me-card-avatar [role="img"],
+.another-me-card[data-active="true"]
+  .another-me-card-avatar
+  .agent-avatar-tile {
+  width: 68px;
+  height: 68px;
+  border-radius: 0;
+}
+
+.another-me-card-title,
+.another-me-card-sub {
+  transition: color 0.45s var(--am-ease);
+}
+
+.another-me-card[data-active="true"] .another-me-card-title {
+  color: var(--am-text);
+}
+
+.another-me-card[data-active="true"] .another-me-card-sub,
+.another-me-card[data-active="true"] .another-me-card-shadow-line,
+.another-me-card[data-active="true"] .row-reveal-hide .text-app-muted {
+  color: var(--am-text);
+  opacity: var(--am-sub-opacity);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .another-me-card {
+    transform: none;
+  }
+
+  .another-me-card,
+  .another-me-card::before,
+  .app-secondary-navigation .another-me-card-link,
+  .another-me-card-avatar [role="img"],
+  .another-me-card-title,
+  .another-me-card-sub {
+    transition: none;
+  }
+}
+
+/* An Agent is a rounded square: a music character drawn edge to edge on its
+   background color, or an uploaded image inset so that color still frames
+   it. The corner follows the source art (46 of 238px). */
+.agent-avatar-tile {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 20%;
+}
+
+.agent-avatar-tile > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  user-select: none;
+  transform-origin: 50% 86%;
+}
+
+.agent-avatar-tile[data-motion] > img {
+  will-change: transform;
+}
+.agent-avatar-tile[data-motion="bob"] > img {
+  animation: agent-avatar-bob 2.8s ease-in-out infinite;
+}
+.agent-avatar-tile[data-motion="sway"] > img {
+  animation: agent-avatar-sway 3.4s ease-in-out infinite;
+}
+.agent-avatar-tile[data-motion="pulse"] > img {
+  animation: agent-avatar-pulse 2.8s ease-in-out infinite;
+}
+
+@keyframes agent-avatar-bob {
+  0%,
+  100% {
+    transform: translateY(0%) rotate(0.3deg);
+  }
+  50% {
+    transform: translateY(-0.6%) rotate(-0.35deg);
+  }
+}
+@keyframes agent-avatar-sway {
+  0%,
+  100% {
+    transform: rotate(-1.1deg);
+  }
+  50% {
+    transform: translateY(-0.2%) rotate(1.1deg);
+  }
+}
+@keyframes agent-avatar-pulse {
+  0%,
+  100% {
+    transform: scale(1) rotate(-0.35deg);
+  }
+  50% {
+    transform: scale(1.014) rotate(0.4deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-avatar-tile[data-motion] > img {
+    animation: none;
+  }
+}
+
+.agent-avatar-tile[data-kind="image"] > img {
+  position: absolute;
+  inset: 12%;
+  width: 76%;
+  height: 76%;
+  border-radius: 14%;
+}
+
+.agent-avatar-tile[data-presentation="hero"] {
+  box-shadow: var(--town-shadow-md);
+}
+
+/* Figma 8713:10526: the one option list every Select opens, drawn as the Town
+   dropdown: a 6px popover card with a 4px inset, 33px rows on 4px corners. */
+.dropdown-options {
+  padding: 4px;
+  border-radius: 6px;
+  background: hsl(var(--town-popover));
+  box-shadow: var(--town-shadow-md);
+  animation: town-dropdown-in var(--app-floating-duration) ease both;
+}
+
+.dropdown-options[data-side="top"] {
+  --town-dropdown-from-y: 0.5rem;
+}
+
+.dropdown-options-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(18rem, calc(100dvh - 20px));
+  overflow: hidden auto;
+  border-radius: 4px;
+}
+
+.dropdown-option {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  width: 100%;
+  min-width: 128px;
+  min-height: 33px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  color: hsl(var(--town-foreground));
+  font-size: 0.875rem;
+  line-height: 1.5;
+  text-align: left;
+  cursor: default;
+  user-select: none;
+  outline: none;
+  transition: background-color var(--app-micro-duration)
+    var(--app-emphasized-curve);
+}
+
+.dropdown-option:hover,
+.dropdown-option:focus-visible,
+.dropdown-option:focus,
+.dropdown-option[aria-selected="true"] {
+  background: hsl(var(--town-accent));
+  color: hsl(var(--town-accent-foreground));
+}
+
+.dropdown-option:disabled {
+  pointer-events: none;
+  opacity: 0.5;
+}
+
+.dropdown-option-label {
+  min-width: 0;
+  max-width: min(28rem, 70vw);
+}
+
+/* Sidebar rows share one hover grammar: at rest a row shows only its title.
+   Hovering or focusing it tints the row, fades its actions in over the row's
+   end, and fades the title out beneath them instead of cutting it with an
+   ellipsis. An open row menu holds the row in that state. Only keyboard focus
+   reveals them: a clicked action keeps focus, and a pinned row that moves out
+   from under the pointer must not keep showing its buttons. The main Workspace
+   file grid keeps its own always-visible columns. */
+.group:not(.workspace-file-row):has(> .row-reveal-action) {
+  position: relative;
+  transition: background-color var(--app-micro-duration) ease;
+}
+
+.group:not(.workspace-file-row) > .row-reveal-action {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  opacity: 0;
+  translate: 0 -50%;
+  scale: 0.92;
+  transition:
+    opacity var(--app-micro-duration) ease,
+    scale var(--app-floating-duration) var(--app-out-quint);
+}
+
+.group:not(.workspace-file-row):is(
+    :hover,
+    :has(:focus-visible),
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
+  )
+  > .row-reveal-action {
+  opacity: 1;
+  scale: 1;
+}
+
+.group:not(.workspace-file-row):has(> .row-reveal-action):is(
+    :hover,
+    :has(:focus-visible),
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
+  )
+  > :first-child {
+  mask-image: linear-gradient(
+    to left,
+    transparent var(--row-reveal-fade, 32px),
+    #000 calc(var(--row-reveal-fade, 32px) + 20px)
+  );
+}
+
+.group:not(.workspace-file-row):has(> .row-reveal-action):is(
+    :hover,
+    :has(:focus-visible),
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
+  )
+  > :first-child
+  .truncate {
+  text-overflow: clip;
+}
+
+/* Status that the revealed actions cover, such as unread counts. */
+.row-reveal-hide {
+  transition: opacity var(--app-micro-duration) ease;
+}
+
+.group:has(> .row-reveal-action):is(
+    :hover,
+    :has(:focus-visible),
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
+  )
+  .row-reveal-hide {
+  opacity: 0;
+}
+
+/* A route that resolves quickly never flashes its skeleton, and a slow one
+   fades in instead of cutting. */
+@keyframes app-route-loading-enter {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The Wiki route stays mounted across the open and preview requests, so
+   the delay runs once even when the placeholder changes parents. */
+.route-loading-surface,
+.wiki-document-route:has(.document-body-skeleton) {
+  animation: app-route-loading-enter 0.2s ease-out 0.12s both;
+}
+
+/* A Workspace page settles in beside the sidebar that stayed put. Only the
+   start is filled, so no transform outlives the entry and becomes the
+   containing block of a fixed dialog inside the page. */
+@keyframes workspace-route-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.workspace-route-enter {
+  animation: workspace-route-enter var(--app-floating-duration)
+    var(--app-out-quint) backwards;
+}
+
+/* Town badge: muted fill; status shows only as the 6px dot. */
+.town-badge,
+.work-item-status {
+  --town-badge-dot: hsl(var(--town-muted-foreground));
+  display: inline-flex;
+  height: 22px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: hsl(var(--town-muted));
+  padding: 0 8px;
+  color: hsl(var(--town-muted-foreground));
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.town-badge::before,
+.work-item-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--town-badge-dot);
+}
+
+.town-badge-info {
+  --town-badge-dot: hsl(var(--town-info));
+}
+
+.town-badge-success {
+  --town-badge-dot: hsl(var(--town-success));
+}
+
+.town-badge-warning {
+  --town-badge-dot: hsl(var(--town-warning));
+}
+
+.town-badge-danger {
+  --town-badge-dot: hsl(var(--town-destructive));
+}
+
+.town-badge-neutral {
+  --town-badge-dot: hsl(var(--town-muted-foreground));
+}
+
+.town-badge:has(> .town-dots)::before {
+  display: none;
+}
+
+.work-item-status[data-status="in-progress"] {
+  --town-badge-dot: hsl(var(--town-info));
+}
+
+.work-item-status[data-status="done"] {
+  --town-badge-dot: hsl(var(--town-success));
+}
+
+.work-item-status[data-compact="true"] {
+  height: auto;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+}
+
+.agent-status-popover > div:first-child {
+  padding: 4px;
+}
+.agent-status-popover [role="menuitem"] {
+  font-size: 12px;
+}
+.agent-info-content {
+  min-height: calc(100% - 16px);
+}
+.agent-info-content [role="tab"] {
+  font-size: 12px;
+  font-weight: 470;
+  line-height: 18px;
+}
+
+.voice-window-title {
+  background-color: var(--app-canvas);
+  color: var(--app-ink);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--town-shadow-outline);
+  clip-path: inset(-1px -1px 0 -1px);
+}
+
+/* Voice windows can be dragged up under the macOS window drag strip; they
+   keep their own drag and controls there instead of moving the app window. */
+:root[data-desktop-chrome="inset"]
+  :is(.voice-mode-window, .recording-window-frame) {
+  -webkit-app-region: no-drag;
+}
+
 /* Town icon rail: 56px card column padded 12px top and bottom, the brand and
    32px circular targets 8px apart, utilities pinned to the bottom. */
 .app-primary-navigation {

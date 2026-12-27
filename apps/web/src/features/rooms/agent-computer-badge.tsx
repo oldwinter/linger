@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
