@@ -444,9 +444,10 @@ export function transport(
     // Preserve the interruption, then redraw at the final visibility without
     // restarting playback or accepting a pending wake from the previous run.
     visible = entries.at(-1)?.isIntersecting ?? visible;
-    const active = canPlay();
-    if (!active || entries.some((entry) => !entry.isIntersecting)) lose();
-    if (active) paint();
+    if (!canPlay() || entries.some((entry) => !entry.isIntersecting)) lose();
+    // A hidden resize clears the canvas. Restore its still frame even if
+    // the host has become visible before regaining focus.
+    paint();
   }
   const visibility = () => syncVisibility();
   const intersection =

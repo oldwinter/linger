@@ -54,6 +54,7 @@ async function mount() {
 
   const targets = new Set<Element>();
   const sizes = new Set<Element>();
+  let resize!: () => void;
   let deliver!: (entries: { isIntersecting: boolean }[]) => void;
   class Observer {
     target?: Element;
@@ -69,8 +70,9 @@ async function mount() {
   vi.stubGlobal(
     "ResizeObserver",
     class extends Observer {
-      constructor() {
+      constructor(callback: typeof resize) {
         super(sizes);
+        resize = callback;
       }
     },
   );
@@ -117,6 +119,7 @@ async function mount() {
     player,
     targets,
     sizes,
+    resize,
     listeners,
     batch: (...changes: boolean[]) =>
       deliver(changes.map((isIntersecting) => ({ isIntersecting }))),
@@ -218,6 +221,56 @@ it("blocks playback when a batch ends offscreen", async () => {
   player.act("toggle");
   expect(sound.run).toHaveBeenCalledTimes(2);
 });
+
+it.each(["visibilitychange", "intersection"])(
+  "restores one silent frame without focus when %s returns the stage to view",
+  async (last) => {
+    const { player, batch, resize, publish, film, close } = await mount();
+    expect(stage.draw).toHaveBeenCalledOnce();
+    player.act("toggle");
+    expect(sound.run).toHaveBeenCalledOnce();
+    stage.draw.mockClear();
+
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(sound.close).toHaveBeenCalledOnce();
+    resize();
+    player.configure({ muted: false, reduced: false, season: "winter" });
+    expect(stage.draw).not.toHaveBeenCalled();
+
+    if (last === "intersection") batch(false);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    if (last === "intersection") {
+      expect(stage.draw).not.toHaveBeenCalled();
+      batch(true);
+    }
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(publish).toHaveBeenLastCalledWith(
+      expect.objectContaining({ playing: false, started: true }),
+    );
+    expect
+      .soft(stage.draw)
+      .toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ time: 2.5, season: "winter", greeting: 0 }),
+      );
+    player.act("toggle");
+    expect(sound.wake).toHaveBeenCalledOnce();
+    expect(sound.run).toHaveBeenCalledOnce();
+    expect(film.play).not.toHaveBeenCalled();
+
+    stage.draw.mockClear();
+    batch(false);
+    resize();
+    close();
+    batch(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(stage.draw).not.toHaveBeenCalled();
+  },
+);
 
 it("ignores a late audio wake after leaving, even after playback has been requested again", async () => {
   const { player, batch } = await mount();
