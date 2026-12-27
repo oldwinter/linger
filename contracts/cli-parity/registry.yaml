@@ -6303,3 +6303,80 @@ operations:
     exemption_reason: human_decider_only
     hard_deny: true
     notes: Human-owner-only rejection gate for suspended Ops Canvas live handoff wire dispatches.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/zones
+    operation_id: listOpsCanvasZones
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas Project Context Zone list view.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones
+    operation_id: createOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone creation with validated shared Wiki refs.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}
+    operation_id: updateOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone metadata, refs, and membership update.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}
+    operation_id: deleteOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven Agent Operations Canvas Project Context Zone deletion with immediate context revocation.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members
+    operation_id: addOpsCanvasZoneMember
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas drag-in member addition dynamically mounting read-only zone Wiki context.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}
+    operation_id: removeOpsCanvasZoneMember
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven canvas drag-out member removal immediately revoking mounted zone Wiki context.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause
+    operation_id: pauseOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven zone-level pause halting pending handoff wires and scheduled routines inside the zone.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume
+    operation_id: resumeOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven zone-level resume re-enabling paused handoff wires and scheduled routines inside the zone.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive
+    operation_id: archiveOpsCanvasZone
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven non-destructive zone archival revoking shared context while preserving room and message history.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/context
+    operation_id: getOpsCanvasMountedContext
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Read-only inspection of live Project Context Zone slots mounted on a visible Room or Agent.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/mobile-outline
+    operation_id: getOpsCanvasMobileOutline
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight read-only priority-ordered Ops Canvas grouped outline for mobile client cards.
