@@ -244,6 +244,9 @@ func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
 // even if another account was added to the user's primary group (e.g. a shared
 // dev host running Go t.TempDir() whose outer mkdtemp dir is 0700).
 func hasOwnerOnlyAncestor(parent string, currentUID uint32) bool {
+	if parent == "" {
+		return false
+	}
 	absParent, err := filepath.Abs(parent)
 	if err != nil {
 		return false
@@ -294,20 +297,38 @@ func isCurrentUserHomeDir(parent string, dirInfo os.FileInfo) bool {
 }
 
 func canTightenUPGParentDir(parent string, mode fs.FileMode, dirUID, dirGID, currentUID, currentGID uint32) bool {
-	if isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, IsUserPrivateGroup) {
+	return canTightenUPGParentDirWith(
+		parent,
+		mode,
+		dirUID,
+		dirGID,
+		currentUID,
+		currentGID,
+		IsUserPrivateGroup,
+		hasOwnerOnlyAncestor,
+	)
+}
+
+func canTightenUPGParentDirWith(
+	parent string,
+	mode fs.FileMode,
+	dirUID, dirGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+	hasPrivateAncestor func(path string, currentUID uint32) bool,
+) bool {
+	if isUPG != nil && isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, isUPG) {
 		return true
 	}
-	// If the directory uses the user's own named primary group but another user
-	// belongs to that group in /etc/group, still allow tightening ONLY when a
-	// symlink-free self-owned 0700 ancestor makes the directory unreachable to
-	// every other non-root user.
-	if !isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, func(uid, gid uint32) bool {
-		_, ok := isPrimaryGroupNamedForUser(uid, gid)
-		return ok
+	// When the directory uses the current user's primary group (including
+	// non-UPG primary groups such as macOS staff or multi-member Linux groups),
+	// allow tightening only when a symlink-free self-owned 0700 ancestor makes
+	// the directory unreachable to every other non-root local user.
+	if !isTightenableUPGDir(mode, dirUID, dirGID, currentUID, currentGID, func(uint32, uint32) bool {
+		return true
 	}) {
 		return false
 	}
-	return hasOwnerOnlyAncestor(parent, currentUID)
+	return hasPrivateAncestor != nil && hasPrivateAncestor(parent, currentUID)
 }
 
 // HasTrustedUnixWritePermissions reports whether info (obtained from os.Lstat

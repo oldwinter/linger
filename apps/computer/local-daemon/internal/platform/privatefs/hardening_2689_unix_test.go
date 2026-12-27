@@ -692,3 +692,230 @@ func TestEnsureDirLegitimateCreationAndUPGTightening(t *testing.T) {
 		})
 	}
 }
+
+func TestCanTightenUPGParentDirWithPolicyMatrix(t *testing.T) {
+	t.Parallel()
+
+	upgYes := func(uint32, uint32) bool { return true }
+	upgNo := func(uint32, uint32) bool { return false }
+	ancYes := func(string, uint32) bool { return true }
+	ancNo := func(string, uint32) bool { return false }
+
+	cases := []struct {
+		name               string
+		mode               fs.FileMode
+		dirUID             uint32
+		dirGID             uint32
+		currentUID         uint32
+		currentGID         uint32
+		isUPG              func(uint32, uint32) bool
+		hasPrivateAncestor func(string, uint32) bool
+		want               bool
+	}{
+		{"strict_upg_0775_exposed_allowed", fs.ModeDir | 0o775, 1001, 1001, 1001, 1001, upgYes, ancNo, true},
+		{"strict_upg_0770_exposed_allowed", fs.ModeDir | 0o770, 1001, 1001, 1001, 1001, upgYes, ancNo, true},
+		{"macos_staff_0775_exposed_rejected", fs.ModeDir | 0o775, 501, 20, 501, 20, upgNo, ancNo, false},
+		{"macos_staff_0770_exposed_rejected", fs.ModeDir | 0o770, 501, 20, 501, 20, upgNo, ancNo, false},
+		{"macos_staff_0775_enclosed_allowed", fs.ModeDir | 0o775, 501, 20, 501, 20, upgNo, ancYes, true},
+		{"macos_staff_0770_enclosed_allowed", fs.ModeDir | 0o770, 501, 20, 501, 20, upgNo, ancYes, true},
+		{"linux_users_0775_exposed_rejected", fs.ModeDir | 0o775, 1000, 100, 1000, 100, upgNo, ancNo, false},
+		{"linux_users_0770_exposed_rejected", fs.ModeDir | 0o770, 1000, 100, 1000, 100, upgNo, ancNo, false},
+		{"linux_users_0775_enclosed_allowed", fs.ModeDir | 0o775, 1000, 100, 1000, 100, upgNo, ancYes, true},
+		{"linux_users_0770_enclosed_allowed", fs.ModeDir | 0o770, 1000, 100, 1000, 100, upgNo, ancYes, true},
+		{"world_writable_0777_enclosed_rejected", fs.ModeDir | 0o777, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"world_writable_0757_enclosed_rejected", fs.ModeDir | 0o757, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"world_writable_0702_enclosed_rejected", fs.ModeDir | 0o702, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"setgid_2775_enclosed_rejected", fs.ModeDir | os.ModeSetgid | 0o775, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"setgid_2700_enclosed_rejected", fs.ModeDir | os.ModeSetgid | 0o700, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"setuid_4775_enclosed_rejected", fs.ModeDir | os.ModeSetuid | 0o775, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"setuid_4700_enclosed_rejected", fs.ModeDir | os.ModeSetuid | 0o700, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"sticky_1775_enclosed_rejected", fs.ModeDir | os.ModeSticky | 0o775, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"sticky_1777_enclosed_rejected", fs.ModeDir | os.ModeSticky | 0o777, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"foreign_uid_0775_enclosed_rejected", fs.ModeDir | 0o775, 502, 20, 501, 20, upgYes, ancYes, false},
+		{"supplementary_gid_0775_enclosed_rejected", fs.ModeDir | 0o775, 501, 80, 501, 20, upgYes, ancYes, false},
+		{"supplementary_gid_0770_enclosed_rejected", fs.ModeDir | 0o770, 501, 80, 501, 20, upgYes, ancYes, false},
+		{"regular_file_0664_enclosed_rejected", 0o664, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"already_safe_0755_enclosed_not_repaired", fs.ModeDir | 0o755, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"already_safe_0700_enclosed_not_repaired", fs.ModeDir | 0o700, 501, 20, 501, 20, upgYes, ancYes, false},
+		{"nil_ancestor_callback_rejected", fs.ModeDir | 0o775, 501, 20, 501, 20, upgNo, nil, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := canTightenUPGParentDirWith(
+				"/var/folders/ab/cdef/T/TestPrivate/001",
+				tc.mode,
+				tc.dirUID,
+				tc.dirGID,
+				tc.currentUID,
+				tc.currentGID,
+				tc.isUPG,
+				tc.hasPrivateAncestor,
+			)
+			if got != tc.want {
+				t.Fatalf("canTightenUPGParentDirWith(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) {
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+
+	// 1. Enclosed primary-group 0775 and 0770 directories inside a symlink-free
+	// self-owned 0700 ancestor tighten cleanly to 0700 on both Linux and macOS,
+	// including under umask 0002.
+	t.Run("enclosed_primary_group_tightens_under_umask_0002", func(t *testing.T) {
+		prev := syscall.Umask(0o002)
+		defer syscall.Umask(prev)
+
+		privRoot := t.TempDir()
+		if err := os.Chmod(privRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, perm := range []os.FileMode{0o775, 0o770} {
+			dirForEnsure := filepath.Join(privRoot, fmt.Sprintf("ensure-%04o", perm))
+			if err := os.Mkdir(dirForEnsure, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dirForEnsure, perm); err != nil {
+				t.Fatal(err)
+			}
+			if !hasOwnerOnlyAncestor(dirForEnsure, uid) {
+				t.Fatalf("hasOwnerOnlyAncestor(%s) = false, want true", dirForEnsure)
+			}
+			if err := EnsureDir(dirForEnsure); err != nil {
+				t.Fatalf("EnsureDir(enclosed %04o): %v", perm, err)
+			}
+			if err := CheckPath(dirForEnsure, "directory", true); err != nil {
+				t.Fatalf("CheckPath after EnsureDir(enclosed %04o): %v", perm, err)
+			}
+
+			dirForWrite := filepath.Join(privRoot, fmt.Sprintf("write-%04o", perm))
+			if err := os.Mkdir(dirForWrite, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dirForWrite, perm); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(dirForWrite, "state.json")
+			if err := WriteFile(target, []byte(`{"ok":true}`), false); err != nil {
+				t.Fatalf("WriteFile in enclosed %04o dir: %v", perm, err)
+			}
+			if err := CheckPath(dirForWrite, "directory", true); err != nil {
+				t.Fatalf("CheckPath after WriteFile(enclosed %04o): %v", perm, err)
+			}
+		}
+	})
+
+	// 2. Exposed primary-group 0775 dir directly under /tmp (and under a 0755 dir
+	// under /tmp) has no owner-only ancestor; when the primary group is not a
+	// strict single-user UPG, both EnsureDir and WriteFile must fail closed
+	// without mutating permissions.
+	t.Run("exposed_primary_group_under_tmp_fails_closed", func(t *testing.T) {
+		if hasOwnerOnlyAncestor("", uid) {
+			t.Fatal("hasOwnerOnlyAncestor(\"\") = true, want false")
+		}
+		exposedDir, err := os.MkdirTemp("/tmp", "linger-pfs-exposed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(exposedDir) })
+		if err := os.Chmod(exposedDir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if hasOwnerOnlyAncestor(exposedDir, uid) {
+			t.Fatalf("hasOwnerOnlyAncestor(%s) = true, want false", exposedDir)
+		}
+
+		exposedParent0755, err := os.MkdirTemp("/tmp", "linger-pfs-exposed-0755-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(exposedParent0755) })
+		if err := os.Chmod(exposedParent0755, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exposedChild := filepath.Join(exposedParent0755, "sub-0775")
+		if err := os.Mkdir(exposedChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(exposedChild, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if hasOwnerOnlyAncestor(exposedChild, uid) {
+			t.Fatalf("hasOwnerOnlyAncestor(%s) = true, want false", exposedChild)
+		}
+
+		if !IsUserPrivateGroup(uid, gid) {
+			for _, dir := range []string{exposedDir, exposedChild} {
+				if err := EnsureDir(dir); !errors.Is(err, errUnsafePathPermissions) {
+					t.Fatalf("EnsureDir(%s) = %v, want errUnsafePathPermissions", dir, err)
+				}
+				if info, statErr := os.Stat(dir); statErr != nil || info.Mode().Perm() != 0o775 {
+					t.Fatalf("EnsureDir mutated exposed dir %s: got %04o (err=%v)", dir, info.Mode().Perm(), statErr)
+				}
+				if err := WriteFile(filepath.Join(dir, "secret.json"), []byte("x"), false); !errors.Is(err, errUnsafePathPermissions) {
+					t.Fatalf("WriteFile(%s) = %v, want errUnsafePathPermissions", dir, err)
+				}
+				if info, statErr := os.Stat(dir); statErr != nil || info.Mode().Perm() != 0o775 {
+					t.Fatalf("WriteFile mutated exposed dir %s: got %04o (err=%v)", dir, info.Mode().Perm(), statErr)
+				}
+			}
+		}
+	})
+
+	// 3. A primary-group 0775 dir reached through an intermediate symlink inside
+	// a 0700 ancestor must fail hasOwnerOnlyAncestor and fail closed on EnsureDir.
+	t.Run("intermediate_symlink_inside_0700_ancestor_fails_closed", func(t *testing.T) {
+		exposedBase, err := os.MkdirTemp("/tmp", "linger-pfs-sym-base-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(exposedBase) })
+		if err := os.Chmod(exposedBase, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		targetChild := filepath.Join(exposedBase, "child-0775")
+		if err := os.Mkdir(targetChild, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(targetChild, 0o775); err != nil {
+			t.Fatal(err)
+		}
+
+		privRoot := t.TempDir()
+		if err := os.Chmod(privRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(privRoot, "escape-link")
+		if err := os.Symlink(exposedBase, sym); err != nil {
+			t.Fatal(err)
+		}
+		viaSym := filepath.Join(sym, "child-0775")
+
+		if hasOwnerOnlyAncestor(viaSym, uid) {
+			t.Fatalf("hasOwnerOnlyAncestor(%s) = true across intermediate symlink, want false", viaSym)
+		}
+		if canTightenUPGParentDirWith(
+			viaSym,
+			fs.ModeDir|0o775,
+			uid,
+			gid,
+			uid,
+			gid,
+			func(uint32, uint32) bool { return false },
+			hasOwnerOnlyAncestor,
+		) {
+			t.Fatalf("canTightenUPGParentDirWith(%s) = true across intermediate symlink, want false", viaSym)
+		}
+		if !IsUserPrivateGroup(uid, gid) {
+			if err := EnsureDir(viaSym); !errors.Is(err, errUnsafePathPermissions) {
+				t.Fatalf("EnsureDir(%s) = %v, want errUnsafePathPermissions", viaSym, err)
+			}
+			if info, statErr := os.Stat(targetChild); statErr != nil || info.Mode().Perm() != 0o775 {
+				t.Fatalf("EnsureDir mutated symlink-reached targetChild: got %04o (err=%v)", info.Mode().Perm(), statErr)
+			}
+		}
+	})
+}
