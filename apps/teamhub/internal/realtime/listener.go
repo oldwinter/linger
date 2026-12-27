@@ -49,10 +49,11 @@ type Listener struct {
 	closeTimeout     time.Duration
 	shutdownTimeout  time.Duration
 
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
-	started bool
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	done          chan struct{}
+	started       bool
+	reconnectGate func(context.Context)
 
 	connected            atomic.Bool
 	reconnects           atomic.Uint64
@@ -183,6 +184,15 @@ func (listener *Listener) run(ctx context.Context, connection listenerConnection
 				return
 			case <-timer.C:
 			}
+			listener.mu.Lock()
+			gate := listener.reconnectGate
+			listener.mu.Unlock()
+			if gate != nil {
+				gate(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+			}
 			connectCtx, connectCancel := context.WithTimeout(ctx, listener.reconnectConnectTimeout())
 			current, reconnectErr = listener.connect(connectCtx)
 			connectCancel()
@@ -210,6 +220,15 @@ func (listener *Listener) Status() ListenerStatus {
 		Connected: listener.connected.Load(), Reconnects: listener.reconnects.Load(),
 		Notifications: listener.notifications.Load(), InvalidNotifications: listener.invalidNotifications.Load(),
 	}
+}
+
+// SetReconnectGate installs an optional callback invoked before each reconnect
+// attempt after a LISTEN disconnect (nil clears it) so tests can hold reconnect
+// deterministically until post-disconnect database writes commit.
+func (listener *Listener) SetReconnectGate(gate func(context.Context)) {
+	listener.mu.Lock()
+	listener.reconnectGate = gate
+	listener.mu.Unlock()
 }
 
 func (listener *Listener) Close() {

@@ -22,9 +22,9 @@ type AgentRoomEventScope struct {
 }
 
 // AgentRoomEventBaseline captures the committed room_seq watermark, the
-// exclusive lower-bound sequence before the caller's current membership epoch,
-// and the active membership epoch identifier for one Room actively authorized
-// to an Agent.
+// exclusive lower-bound sequence snapshotted when the caller's current
+// membership epoch started, and the active membership epoch identifier for one
+// Room actively authorized to an Agent.
 type AgentRoomEventBaseline struct {
 	Watermark          int64
 	MembershipFloorSeq int64
@@ -140,35 +140,12 @@ func agentRoomEventBaselines(ctx context.Context, q agentEventQuerier, tenantID,
 
 	rows, err := q.Query(ctx, `SELECT r.id,
        coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
-       CASE
-         WHEN parent.id = r.id THEN
-           greatest(coalesce(
-             (
-               SELECT max(me.room_seq) - 1
-                 FROM room_events me
-                WHERE me.room_id = r.id
-                  AND me.tenant_id = r.tenant_id
-                  AND me.event_type = 'room.member.added'
-                  AND me.resource_id = $2
-             ),
-             (
-               SELECT max(te.room_seq)
-                 FROM room_events te
-                WHERE te.room_id = r.id
-                  AND te.tenant_id = r.tenant_id
-                  AND te.occurred_at < membership.joined_at
-             ),
-             0
-           ), 0)
-         ELSE
-           coalesce((
-             SELECT max(te.room_seq)
-               FROM room_events te
-              WHERE te.room_id = r.id
-                AND te.tenant_id = r.tenant_id
-                AND te.occurred_at < membership.joined_at
-           ), 0)
-       END::bigint AS membership_floor_seq,
+       coalesce((
+         SELECT f.floor_room_seq
+           FROM room_membership_event_floors f
+          WHERE f.membership_epoch_id = membership.membership_epoch_id
+            AND f.room_id = r.id
+       ), 0)::bigint AS membership_floor_seq,
        membership.membership_epoch_id
   FROM rooms r
   JOIN rooms parent
@@ -228,9 +205,7 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
 	rows, err := q.Query(ctx, `WITH authorized_rooms AS (
   SELECT r.id,
          r.tenant_id,
-         true AS is_direct,
-         membership.membership_epoch_id,
-         membership.joined_at
+         membership.membership_epoch_id
     FROM active_room_members membership
     JOIN rooms r
       ON r.id = membership.room_id
@@ -252,9 +227,7 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
   UNION
   SELECT child.id,
          child.tenant_id,
-         false AS is_direct,
-         membership.membership_epoch_id,
-         membership.joined_at
+         membership.membership_epoch_id
     FROM active_room_members membership
     JOIN rooms parent
       ON parent.id = membership.room_id
@@ -272,35 +245,12 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
 )
 SELECT r.id,
        coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
-       CASE
-         WHEN r.is_direct THEN
-           greatest(coalesce(
-             (
-               SELECT max(me.room_seq) - 1
-                 FROM room_events me
-                WHERE me.room_id = r.id
-                  AND me.tenant_id = r.tenant_id
-                  AND me.event_type = 'room.member.added'
-                  AND me.resource_id = $2
-             ),
-             (
-               SELECT max(te.room_seq)
-                 FROM room_events te
-                WHERE te.room_id = r.id
-                  AND te.tenant_id = r.tenant_id
-                  AND te.occurred_at < r.joined_at
-             ),
-             0
-           ), 0)
-         ELSE
-           coalesce((
-             SELECT max(te.room_seq)
-               FROM room_events te
-              WHERE te.room_id = r.id
-                AND te.tenant_id = r.tenant_id
-                AND te.occurred_at < r.joined_at
-           ), 0)
-       END::bigint AS membership_floor_seq,
+       coalesce((
+         SELECT f.floor_room_seq
+           FROM room_membership_event_floors f
+          WHERE f.membership_epoch_id = r.membership_epoch_id
+            AND f.room_id = r.id
+       ), 0)::bigint AS membership_floor_seq,
        r.membership_epoch_id
   FROM authorized_rooms r
  ORDER BY r.id`, tenantID, agentActorID)
@@ -327,10 +277,10 @@ SELECT r.id,
 }
 
 // ReadAgentRoomEventsThrough reads committed Room Events strictly within
-// (afterSeq, throughSeq] and strictly above the caller's current membership
-// epoch floor for a live Room the Agent is actively authorized to read in
-// scope.TenantID, joining strictly scoped decision-card and Work Item metadata
-// without exposing raw request parameters or cross-actor cards.
+// (afterSeq, throughSeq] and strictly above the caller's lock-serialized
+// membership epoch floor for a live Room the Agent is actively authorized to
+// read in scope.TenantID, joining strictly scoped decision-card and Work Item
+// metadata without exposing raw request parameters or cross-actor cards.
 func (s *Service) ReadAgentRoomEventsThrough(
 	ctx context.Context,
 	scope AgentRoomEventScope,
@@ -418,37 +368,12 @@ func readAgentRoomEventsThrough(
    AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
    AND e.room_seq > $4
    AND e.room_seq <= $5
-   AND e.room_seq > (
-     CASE
-       WHEN parent.id = r.id THEN
-         greatest(coalesce(
-           (
-             SELECT max(me.room_seq) - 1
-               FROM room_events me
-              WHERE me.room_id = r.id
-                AND me.tenant_id = r.tenant_id
-                AND me.event_type = 'room.member.added'
-                AND me.resource_id = $2
-           ),
-           (
-             SELECT max(te.room_seq)
-               FROM room_events te
-              WHERE te.room_id = r.id
-                AND te.tenant_id = r.tenant_id
-                AND te.occurred_at < membership.joined_at
-           ),
-           0
-         ), 0)
-       ELSE
-         coalesce((
-           SELECT max(te.room_seq)
-             FROM room_events te
-            WHERE te.room_id = r.id
-              AND te.tenant_id = r.tenant_id
-              AND te.occurred_at < membership.joined_at
-         ), 0)
-     END
-   )
+   AND e.room_seq > coalesce((
+     SELECT f.floor_room_seq
+       FROM room_membership_event_floors f
+      WHERE f.membership_epoch_id = membership.membership_epoch_id
+        AND f.room_id = r.id
+   ), 0)
  ORDER BY e.room_seq
  LIMIT $6`, tenantID, agentActorID, roomID, afterSeq, throughSeq, limit, sponsorActorID, alterEgoTaskID)
 	if err != nil {

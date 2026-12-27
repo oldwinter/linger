@@ -202,13 +202,15 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 		"r.id = ANY($3::text[])",
 		"active_room_members membership",
 		"membership.membership_epoch_id",
-		"membership.joined_at",
-		"e.event_type = 'room.member.added'",
+		"room_membership_event_floors f",
 		"AS membership_floor_seq",
 	} {
 		if !strings.Contains(q.lastSQL, requiredClause) {
 			t.Fatalf("room baselines SQL missing %q:\n%s", requiredClause, q.lastSQL)
 		}
+	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("room baselines SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
 	}
 
 	now := time.Date(2026, 12, 27, 6, 10, 0, 0, time.UTC)
@@ -281,12 +283,15 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 		"LEFT JOIN work_items wi",
 		"wi.id = e.resource_id",
 		"wi.tenant_id = e.tenant_id",
-		"me.event_type = 'room.member.added'",
-		"te.occurred_at < membership.joined_at",
+		"room_membership_event_floors f",
+		"f.membership_epoch_id = membership.membership_epoch_id",
 	} {
 		if !strings.Contains(q.lastSQL, requiredClause) {
 			t.Fatalf("read SQL missing %q:\n%s", requiredClause, q.lastSQL)
 		}
+	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("read SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
 	}
 	for _, forbiddenFragment := range []string{"request->'params'", "request->>'params'", "d.answer", "d.screenshot"} {
 		if strings.Contains(q.lastSQL, forbiddenFragment) {
@@ -322,13 +327,15 @@ func TestAgentEventRoomAuthorizationAndReadGuards(t *testing.T) {
 		"r.deleted_at IS NULL",
 		"r.deletion_started_at IS NULL",
 		"child.side_chat_kind <> 'btw'",
-		"me.event_type = 'room.member.added'",
-		"me.resource_id = $2",
-		"te.occurred_at < r.joined_at",
+		"room_membership_event_floors f",
+		"f.membership_epoch_id = r.membership_epoch_id",
 		"r.membership_epoch_id",
 	} {
 		if !strings.Contains(q.lastSQL, requiredClause) {
 			t.Fatalf("batch watermarks SQL missing %q:\n%s", requiredClause, q.lastSQL)
 		}
+	}
+	if strings.Contains(q.lastSQL, "joined_at") {
+		t.Fatalf("batch watermarks SQL must not depend on TX-start joined_at clock:\n%s", q.lastSQL)
 	}
 }
