@@ -15,9 +15,8 @@ import (
 )
 
 const (
-	defaultSSEWriteTimeout       = 10 * time.Second
-	sseShutdownFlushTimeout      = 500 * time.Millisecond
-	sseMinHardDeadlineWriteGrace = 50 * time.Millisecond
+	defaultSSEWriteTimeout  = 10 * time.Second
+	sseShutdownFlushTimeout = 500 * time.Millisecond
 )
 
 // sseWriter bounds every Server-Sent Events write and flush with a per-write
@@ -111,12 +110,8 @@ func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 			// stream's normal deadline so Close can flush a clean HTTP EOF.
 			return false
 		}
-		effectiveHard := hardDeadline
-		if minDeadline := now.Add(min(w.writeTimeout, sseMinHardDeadlineWriteGrace)); effectiveHard.Before(minDeadline) {
-			effectiveHard = minDeadline
-		}
-		if effectiveHard.Before(deadline) {
-			deadline = effectiveHard
+		if hardDeadline.Before(deadline) {
+			deadline = hardDeadline
 		}
 	}
 	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
