@@ -185,10 +185,17 @@ internal fun handleBriefingScreenTogglePlayPause(
     if (!primaryControl.enabled) return
     if (primaryControl.action == BriefingPrimaryControlAction.PAUSE) {
         // P2-5 + G: Tapping Pause during loading/prepare clears autoPlayRequested & bumps playRequestGen
-        // immediately and pauses service (never re-triggering chapter fetch or starting stale audio).
+        // immediately; when a live service is attached, dispatches ACTION_PAUSE, and when cancelling a
+        // cold initial load (no service attached), exposes explicit PAUSED with serviceAttached=false & isActive=false!
         controller.setBriefingPlaying(false)
-        if (playbackRuntime.snapshot.isActive) {
+        if (playbackRuntime.isServiceActive) {
             sendControlAction(BriefingPlaybackPolicy.ACTION_PAUSE)
+        } else {
+            BriefingPlaybackBridge.markColdLoadPaused(
+                briefingId = state.manifest?.id.orEmpty(),
+                chapterIndex = state.chapterIndex,
+                totalChapters = state.chapters.size,
+            )
         }
         return
     }
@@ -358,7 +365,7 @@ fun BriefingScreen(
                     )
                 }
             }
-            if (playbackRuntime.snapshot.isActive) {
+            if (playbackRuntime.isServiceActive) {
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_stop,
                     contentDescription = stringResource(R.string.briefing_notif_action_stop),

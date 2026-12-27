@@ -157,6 +157,11 @@ class DraftEditorTouchRegistry(
         var invalidated: Boolean = false,
     )
 
+    private data class ActiveMergePin(
+        var revision: Long,
+        var refCount: Int,
+    )
+
     private class KeyedEditorWeakRef(
         val key: String,
         referent: MutableState<String>,
@@ -170,11 +175,15 @@ class DraftEditorTouchRegistry(
     private val latestVersionByKey = LinkedHashMap<String, Long>(16, 0.75f, true)
     // B: Independent, non-evictable in-flight send guards so editing 512+ other keys never evicts a pending send.
     private val inFlightSends = HashMap<Long, InFlightSendGuard>()
+    // P1-2: Independent, non-evictable ref-counted active-merge revision pins so edits/evictions
+    // during cold share disk IO are ALWAYS detected regardless of LRU evictions or onPersisted retirement.
+    private val activeMergePins = HashMap<String, ActiveMergePin>()
     private val maxVersionEntries: Int = maxOf(maxEntries * 4, 512)
     private val refSweepThreshold: Int = maxOf(maxEntries, 128)
     private var totalChars: Long = 0L
     private var nextVersion: Long = 0L
     private var nextSendToken: Long = 0L
+    private var nextMergeRevision: Long = 0L
 
     private fun clampDraft(text: String): String =
         SystemShareIntentPolicy.clampComposerDraft(text, maxDraftChars)
@@ -204,6 +213,12 @@ class DraftEditorTouchRegistry(
         }
     }
 
+    private fun bumpActiveMergePinLocked(key: String) {
+        activeMergePins[key]?.let { pin ->
+            pin.revision = ++nextMergeRevision
+        }
+    }
+
     private fun putEntryLocked(key: String, text: String): Long {
         val bounded = clampDraft(text)
         latestKnownDrafts.remove(key)?.let { old ->
@@ -212,6 +227,7 @@ class DraftEditorTouchRegistry(
         val ver = ++nextVersion
         latestKnownDrafts[key] = TrackedDraft(text = bounded, version = ver)
         latestVersionByKey[key] = ver
+        bumpActiveMergePinLocked(key)
         totalChars += bounded.length
         enforceCapLocked()
         return ver
@@ -317,7 +333,58 @@ class DraftEditorTouchRegistry(
     fun cancelSend(sendToken: Long) {
         if (sendToken <= 0L) return
         synchronized(lock) {
-            inFlightSends.remove(sendToken)
+            inFlightSends.remove(sendToken)?.let { guard ->
+                bumpActiveMergePinLocked(guard.key)
+            }
+        }
+    }
+
+    /**
+     * Returns `true` iff [key] has an active, non-invalidated in-flight send guard (P1-3).
+     * Independent of bounded LRU eviction on `latestKnownDrafts` / `latestVersionByKey`, so
+     * confirming a share while a send is in flight treats the base draft as authoritative `""`
+     * instead of reloading stale `"sent"` text from disk!
+     */
+    fun hasAuthoritativePendingSendEmpty(key: String): Boolean {
+        if (key.isBlank()) return false
+        synchronized(lock) {
+            return inFlightSends.values.any { it.key == key && !it.invalidated }
+        }
+    }
+
+    /**
+     * Pins a non-evictable per-key edit revision counter while cold share disk hydration is in
+     * flight (P1-2). Must be paired with [endMergeRevisionWatch] in a `finally` block.
+     */
+    fun beginMergeRevisionWatch(key: String): Long {
+        if (key.isBlank()) return 0L
+        synchronized(lock) {
+            val existing = activeMergePins[key]
+            if (existing != null) {
+                existing.refCount += 1
+                return existing.revision
+            }
+            val initialRev = ++nextMergeRevision
+            activeMergePins[key] = ActiveMergePin(revision = initialRev, refCount = 1)
+            return initialRev
+        }
+    }
+
+    fun currentMergeRevision(key: String): Long {
+        if (key.isBlank()) return 0L
+        synchronized(lock) {
+            return activeMergePins[key]?.revision ?: 0L
+        }
+    }
+
+    fun endMergeRevisionWatch(key: String) {
+        if (key.isBlank()) return
+        synchronized(lock) {
+            val pin = activeMergePins[key] ?: return
+            pin.refCount -= 1
+            if (pin.refCount <= 0) {
+                activeMergePins.remove(key)
+            }
         }
     }
 
@@ -410,6 +477,11 @@ class DraftEditorTouchRegistry(
             refs.keys.removeAll { it.startsWith(prefix) }
             latestVersionByKey.keys.removeAll { it.startsWith(prefix) }
             inFlightSends.values.removeAll { it.key.startsWith(prefix) }
+            for ((pinKey, pin) in activeMergePins) {
+                if (pinKey.startsWith(prefix)) {
+                    pin.revision = ++nextMergeRevision
+                }
+            }
             val iter = latestKnownDrafts.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
@@ -430,6 +502,9 @@ class DraftEditorTouchRegistry(
             latestKnownDrafts.clear()
             latestVersionByKey.clear()
             inFlightSends.clear()
+            for (pin in activeMergePins.values) {
+                pin.revision = ++nextMergeRevision
+            }
             totalChars = 0L
         }
     }
@@ -441,6 +516,7 @@ class DraftEditorTouchRegistry(
         refs.size
     }
     internal fun inFlightSendCountForTest(): Int = synchronized(lock) { inFlightSends.size }
+    internal fun activeMergePinCountForTest(): Int = synchronized(lock) { activeMergePins.size }
 
     companion object {
         const val MAX_DRAFT_CHARS: Int = ScopedDrafts.DEFAULT_MAX_DRAFT_CHARS
@@ -886,14 +962,18 @@ object SystemShareIntentPolicy {
     }
 
     /**
-     * Hydrates the target room's persisted draft before merging a system share (D1 + P1-1 + C):
+     * Hydrates the target room's persisted draft before merging a system share (D1 + P1-1 + P1-2 + P1-3 + C):
      * - Priority 1: If the current live editor was explicitly touched by the user, return its value.
-     * - Priority 2: Otherwise, if [touchRegistry] holds an authoritative in-process `latestKnownDraft`
-     *   (INCLUDING empty string `""` after send completion!), return it — never letting an untouched
-     *   stale hydrated editor override `""` or letting disk reads overtake a queued LRU flush.
-     * - Priority 3: Otherwise use non-empty untouched `liveEditorValue`, or fall back to cold IO read
-     *   (serialized on the same IO dispatcher as [ScopedDrafts] writes) with post-IO re-verification
-     *   against live editor touches, authoritative writes, and replacement editors.
+     * - Priority 2A (P1-3): If [touchRegistry] holds an active non-invalidated in-flight send guard for
+     *   [draftKey], return `""` immediately — independent of bounded LRU eviction, never reloading stale
+     *   `"sent"` text from disk or room-detail cache!
+     * - Priority 2B: If [touchRegistry] holds an authoritative in-process `latestKnownDraft` (including `""`),
+     *   return it.
+     * - Priority 3 (P1-2): Otherwise fall back to cold IO read (serialized on `draftIoDispatcher`), pinned
+     *   by a non-evictable per-key edit revision (`beginMergeRevisionWatch`). If the key's edit revision
+     *   changes while IO is in flight (e.g. concurrent edit -> 64-editor eviction -> `onPersisted` retire
+     *   before Main resumes), DO NOT commit the stale read — retry hydration up to 4 attempts until a
+     *   stable post-edit disk/live snapshot is observed!
      * - Every returned base value (live, registry, disk, or fallback) is surrogate-safe clamped to `<= 32,768` chars (C).
      */
     suspend fun resolveHydratedShareDraft(
@@ -904,48 +984,77 @@ object SystemShareIntentPolicy {
         readPersisted: suspend (String) -> String?,
     ): String {
         val boundedFallback = clampComposerDraft(cachedFallback)
-        val initialEditor = openCurrentEditor()
-        val beforeIoValue = clampComposerDraft(initialEditor?.value.orEmpty())
-        val touchedBeforeIo = draftKey != null && initialEditor != null && touchRegistry.isTouched(draftKey, initialEditor)
-        if (touchedBeforeIo) {
-            return beforeIoValue
-        }
-        if (draftKey != null) {
-            val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
-            if (knownBeforeIo != null) {
-                return clampComposerDraft(knownBeforeIo)
-            }
-        }
-        if (beforeIoValue.isNotEmpty()) {
-            return beforeIoValue
-        }
         if (draftKey == null) {
-            return boundedFallback
+            val initialEditor = openCurrentEditor()
+            val beforeIoValue = clampComposerDraft(initialEditor?.value.orEmpty())
+            return beforeIoValue.ifEmpty { boundedFallback }
         }
 
-        val persisted = clampComposerDraft(runCatching { readPersisted(draftKey) }.getOrNull().orEmpty())
-
-        // Post-IO recheck: touched live editor -> authoritative in-process write -> concurrent typing.
-        val currentEditor = openCurrentEditor()
-        if (currentEditor != null && touchRegistry.isTouched(draftKey, currentEditor)) {
-            return clampComposerDraft(currentEditor.value)
-        }
-        val knownAfterIo = touchRegistry.latestKnownDraft(draftKey)
-        if (knownAfterIo != null) {
-            return clampComposerDraft(knownAfterIo)
-        }
-        if (currentEditor != null) {
-            val afterIoValue = clampComposerDraft(currentEditor.value)
-            if (currentEditor !== initialEditor) {
-                if (afterIoValue.isNotEmpty()) {
-                    return afterIoValue
+        touchRegistry.beginMergeRevisionWatch(draftKey)
+        try {
+            var lastPersisted = ""
+            var sawRevisionChange = false
+            repeat(MAX_SHARE_HYDRATION_ATTEMPTS) {
+                val initialEditor = openCurrentEditor()
+                val beforeIoValue = clampComposerDraft(initialEditor?.value.orEmpty())
+                val touchedBeforeIo = initialEditor != null && touchRegistry.isTouched(draftKey, initialEditor)
+                if (touchedBeforeIo) {
+                    return beforeIoValue
                 }
-            } else if (afterIoValue != beforeIoValue && afterIoValue.isNotEmpty()) {
-                return afterIoValue
+                if (touchRegistry.hasAuthoritativePendingSendEmpty(draftKey)) {
+                    return ""
+                }
+                val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
+                if (knownBeforeIo != null) {
+                    return clampComposerDraft(knownBeforeIo)
+                }
+                if (beforeIoValue.isNotEmpty()) {
+                    return beforeIoValue
+                }
+
+                val preReadRevision = touchRegistry.currentMergeRevision(draftKey)
+                val persisted = clampComposerDraft(runCatching { readPersisted(draftKey) }.getOrNull().orEmpty())
+                lastPersisted = persisted
+
+                // Post-IO recheck: touched live editor -> active pending send -> authoritative write.
+                val currentEditor = openCurrentEditor()
+                if (currentEditor != null && touchRegistry.isTouched(draftKey, currentEditor)) {
+                    return clampComposerDraft(currentEditor.value)
+                }
+                if (touchRegistry.hasAuthoritativePendingSendEmpty(draftKey)) {
+                    return ""
+                }
+                val knownAfterIo = touchRegistry.latestKnownDraft(draftKey)
+                if (knownAfterIo != null) {
+                    return clampComposerDraft(knownAfterIo)
+                }
+                if (currentEditor != null) {
+                    val afterIoValue = clampComposerDraft(currentEditor.value)
+                    if (currentEditor !== initialEditor) {
+                        if (afterIoValue.isNotEmpty()) {
+                            return afterIoValue
+                        }
+                    } else if (afterIoValue != beforeIoValue && afterIoValue.isNotEmpty()) {
+                        return afterIoValue
+                    }
+                }
+
+                // P1-2: If the key's non-evictable edit revision changed while readPersisted was in flight
+                // (e.g. concurrent edit -> 64-editor eviction -> onPersisted retirement before Main resumed),
+                // drop this stale read and loop to re-read the post-edit state from draftIoDispatcher!
+                val postReadRevision = touchRegistry.currentMergeRevision(draftKey)
+                if (postReadRevision == preReadRevision) {
+                    return if (sawRevisionChange) persisted else persisted.ifEmpty { boundedFallback }
+                }
+                sawRevisionChange = true
             }
+            return if (sawRevisionChange) lastPersisted else lastPersisted.ifEmpty { boundedFallback }
+        } finally {
+            touchRegistry.endMergeRevisionWatch(draftKey)
         }
-        return persisted.ifEmpty { boundedFallback }
     }
+
+    private const val MAX_SHARE_HYDRATION_ATTEMPTS: Int = 4
 
     /**
      * Merges confirmed shared text into a room's existing unsent draft without clobbering

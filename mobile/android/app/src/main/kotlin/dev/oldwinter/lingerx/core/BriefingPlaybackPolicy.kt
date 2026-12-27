@@ -49,10 +49,16 @@ data class BriefingPlaybackSnapshot(
     val sessionEpoch: Long = 0L,
     val sessionToken: String = "",
 ) {
+    /**
+     * True ONLY when an active playback session with minted `(sessionEpoch, sessionToken)` exists
+     * (never treating a detached cold-load PAUSED state as a live foreground service, P2-5).
+     */
     val isActive: Boolean
-        get() = phase == BriefingPlaybackPhase.LOADING ||
-            phase == BriefingPlaybackPhase.PLAYING ||
-            phase == BriefingPlaybackPhase.PAUSED
+        get() = sessionEpoch > 0L &&
+            sessionToken.isNotBlank() &&
+            (phase == BriefingPlaybackPhase.LOADING ||
+                phase == BriefingPlaybackPhase.PLAYING ||
+                phase == BriefingPlaybackPhase.PAUSED)
 }
 
 data class BriefingPlaybackTransition(
@@ -232,6 +238,7 @@ object BriefingPlaybackPolicy {
     const val EXTRA_SESSION_EPOCH: String = "dev.oldwinter.lingerx.briefing.EXTRA_SESSION_EPOCH"
     const val EXTRA_SESSION_TOKEN: String = "dev.oldwinter.lingerx.briefing.EXTRA_SESSION_TOKEN"
     const val EXTRA_AUTH_GENERATION: String = "dev.oldwinter.lingerx.briefing.EXTRA_AUTH_GENERATION"
+    const val EXTRA_TRACK_REQUEST_GEN: String = "dev.oldwinter.lingerx.briefing.EXTRA_TRACK_REQUEST_GEN"
     const val EXTRA_OPEN_BRIEFING: String = "dev.oldwinter.lingerx.briefing.EXTRA_OPEN_BRIEFING"
     const val EXTRA_OPEN_BRIEFING_NONCE: String = "dev.oldwinter.lingerx.briefing.EXTRA_OPEN_BRIEFING_NONCE"
 
@@ -403,6 +410,27 @@ object BriefingPlaybackPolicy {
         currentPhase == BriefingPlaybackPhase.PLAYING
 
     /**
+     * Dispatch-time track-request generation and target-chapter validator (P2-4):
+     * rejects delayed/stale start Intents from an earlier chapter (e.g. a queued PREVIOUS >3s
+     * restart Intent or a cached NEXT Intent delivered after a later NEXT) BEFORE creating a
+     * `MediaPlayer` or mutating service runtime state!
+     */
+    fun isValidTrackStartRequest(
+        intentTrackRequestGen: Long,
+        currentTrackRequestGen: Long,
+        intentChapterIndex: Int,
+        activeChapterIndex: Int?,
+    ): Boolean {
+        if (intentTrackRequestGen >= 0L && intentTrackRequestGen != currentTrackRequestGen) {
+            return false
+        }
+        if (activeChapterIndex != null && intentChapterIndex != activeChapterIndex) {
+            return false
+        }
+        return true
+    }
+
+    /**
      * Guards auto-starting playback inside `onPrepared` (G): allows start ONLY when the caller
      * requested `autoPlay`, runtime is not paused/stopped, controller still has
      * `autoPlayRequested == true`, and no subsequent Pause/Stop/FocusLoss bumped `playRequestGen`.
@@ -413,11 +441,14 @@ object BriefingPlaybackPolicy {
         controllerAutoPlayRequested: Boolean,
         capturedPlayRequestGen: Long,
         currentPlayRequestGen: Long,
+        sourceTrackRequestGen: Long = -1L,
+        currentTrackRequestGen: Long = sourceTrackRequestGen,
     ): Boolean = requestedAutoPlay &&
         currentPhase != BriefingPlaybackPhase.PAUSED &&
         currentPhase != BriefingPlaybackPhase.STOPPED &&
         controllerAutoPlayRequested &&
-        currentPlayRequestGen == capturedPlayRequestGen
+        currentPlayRequestGen == capturedPlayRequestGen &&
+        (sourceTrackRequestGen < 0L || sourceTrackRequestGen == currentTrackRequestGen)
 
     /**
      * Returns `true` when the playback notification should expose a `PAUSE` action (playing OR

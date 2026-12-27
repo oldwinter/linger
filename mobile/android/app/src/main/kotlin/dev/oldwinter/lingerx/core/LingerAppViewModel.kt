@@ -964,6 +964,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         override fun isBriefingAutoPlayRequested(): Boolean = companion.briefing.value.autoPlayRequested
 
+        override fun activeBriefingChapterIndex(): Int? =
+            companion.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+
         override fun currentBriefingPlayRequestGen(): Long = companion.currentPlayRequestGen()
 
         override fun onBriefingExplicitPlayRequestedFromService(): Long = companion.requestExplicitPlay()
@@ -3192,6 +3195,33 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             updateRoomDetailDraftCopies(roomId, "")
             handler
         }
+        // P1-1: Guarantee every in-flight sendToken settles EXACTLY ONCE on Main unconditionally
+        // (including during plain background suspension with biometric lock OFF!) while checking
+        // owner/workspace validity so revoked/switched scopes retire guards without writing.
+        val sendSettled = AtomicBoolean(false)
+        val settleSendDraft: (ActionResponseDto) -> Unit = { result ->
+            if (sendSettled.compareAndSet(false, true)) {
+                val key = draftKeyForRoom
+                val activeToken = sendToken
+                if (key != null && activeToken != null) {
+                    settleInFlightSendDraft(
+                        draftKeyForRoom = key,
+                        roomId = roomId,
+                        sendToken = activeToken,
+                        result = result,
+                        origin = origin,
+                        current = _uiState.value,
+                        drafts = drafts,
+                        editorAtSend = editorAtSend,
+                        onResult = onResult,
+                        draftTouchRegistry = draftTouchRegistry,
+                        updateRoomDetailDraftCopies = ::updateRoomDetailDraftCopies,
+                    )
+                } else {
+                    onResult?.invoke(result)
+                }
+            }
+        }
         val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
         dispatchAsync("rooms.sendMessage", buildJsonObject {
             if (observe != null || observeAlways != null) put("observe_delivery", true)
@@ -3205,46 +3235,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
-            if (draftKeyForRoom != null) {
-                val activeToken = sendToken
-                if (activeToken != null) {
-                    val stillUnmodified = draftTouchRegistry.completeSend(
-                        sendToken = activeToken,
-                        succeeded = result.ok,
-                    )
-                    if (stillUnmodified) {
-                        if (result.ok) {
-                            onResult?.invoke(result)
-                            // B: Clear BOTH room-detail draft copies on send success so a second
-                            // editor eviction never resurfaces stale "sent" text via cache fallback.
-                            updateRoomDetailDraftCopies(roomId, "")
-                            val liveEditor = drafts.open(draftKeyForRoom)
-                            if (liveEditor !== editorAtSend) {
-                                // Evicted editor was reopened before send finished; bump revision so
-                                // any pending stale disk hydration cannot overwrite it back to "sent".
-                                drafts.edit(draftKeyForRoom, "")
-                                draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
-                            }
-                        } else {
-                            onResult?.invoke(result)
-                            val liveEditor = drafts.open(draftKeyForRoom)
-                            if (liveEditor !== editorAtSend && editorAtSend != null) {
-                                drafts.edit(draftKeyForRoom, editorAtSend.value)
-                            }
-                            val restoredEditor = drafts.open(draftKeyForRoom)
-                            val restoredBounded = SystemShareIntentPolicy.clampComposerDraft(restoredEditor.value)
-                            draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredBounded)
-                            updateRoomDetailDraftCopies(roomId, restoredBounded)
-                        }
-                    }
-                }
-            } else {
-                onResult?.invoke(result)
-            }
+            settleSendDraft(result)
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
             observeAlways?.invoke(result, dispatchedToCore)
-        })
+        }, settleOnMain = settleSendDraft)
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -4671,7 +4666,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 audioError = bState.audioError,
                 playbackRate = bState.playbackRate,
                 bargeInSubmitting = bState.bargeInSubmitting,
-                serviceActive = runtime.snapshot.isActive,
+                serviceActive = runtime.isServiceActive,
                 serviceAudioPath = runtime.audioPath,
                 controllerEpoch = bState.controllerEpoch,
             ),
@@ -4682,6 +4677,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             BriefingTrackSyncCommand.START_OR_UPDATE_TRACK -> {
                 val manifest = bState.manifest ?: return
                 val path = bState.audioPath?.takeIf { it.isNotBlank() } ?: return
+                val dispatchTrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
                 val started = BriefingPlaybackService.startOrUpdate(
                     context = app,
                     audioPath = path,
@@ -4693,6 +4689,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     playbackRate = bState.playbackRate,
                     autoPlay = bState.autoPlayRequested,
                     restartIfSame = decision.restartIfSame,
+                    trackRequestGen = dispatchTrackGen,
                 )
                 if (!started) {
                     briefingTrackSyncCoordinator.onServiceStopped()
@@ -4867,8 +4864,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             // session & auth state so a delayed Go async Clear IPC never strands old progress cards!
             PushBridgeHost.cancelAllSensitiveNotificationsOnSessionDrop(app)
             BriefingPlaybackBridge.syncAuthGeneration(null)
-            if (BriefingPlaybackBridge.runtime.value.snapshot.isActive) {
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
                 BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
             }
             pendingReplyTap = null
             pendingNotificationNavigation = null
@@ -4914,8 +4913,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
                 _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
             }
-            if (BriefingPlaybackBridge.runtime.value.snapshot.isActive) {
+            if (BriefingPlaybackBridge.runtime.value.isServiceActive) {
                 BriefingPlaybackService.stop(app)
+            } else {
+                BriefingPlaybackBridge.invalidateSession()
             }
             PushBridgeHost.cancelAllSlotsForAuthGeneration(app, previousGen)
             pendingReplyTap = null
@@ -5673,10 +5674,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         allowed: (LingerUiState) -> Boolean = { true },
         observe: ((ActionResponseDto) -> Unit)? = null,
         observeAlways: ((ActionResponseDto, Boolean) -> Unit)? = null,
+        settleOnMain: ((ActionResponseDto) -> Unit)? = null,
     ) {
         val origin = _uiState.value
         if (!origin.nativeCoreActive) {
-            observeAlways?.invoke(ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED"), false)
+            val notConnected = ActionResponseDto(ok = false, code = "SEND_NOT_CONNECTED")
+            if (settleOnMain != null) runCatching { settleOnMain(notConnected) }
+            observeAlways?.invoke(notConnected, false)
             return
         }
         val content = workspaceAction(type)
@@ -5685,6 +5689,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             var settledResp: ActionResponseDto? = null
             var dispatchedToCore = false
             var alwaysInvoked = false
+            var mainSettled = false
             try {
                 val resp = if (allowed(_uiState.value)) {
                     dispatchedToCore = true
@@ -5693,6 +5698,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     ActionResponseDto(ok = false, code = "STALE_SCOPE")
                 }
                 settledResp = resp
+                if (settleOnMain != null) {
+                    mainSettled = true
+                    withContext(Dispatchers.Main.immediate + NonCancellable) {
+                        runCatching { settleOnMain(resp) }
+                    }
+                }
                 if (observeAlways != null) {
                     alwaysInvoked = true
                     runCatching { observeAlways(resp, dispatchedToCore) }
@@ -5710,6 +5721,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     refreshScopes(scopes)
                 }
             } finally {
+                // P1-1: Unconditionally settle non-UI draft state/guards on Main even on cancellation
+                // or plain background suspension where canAccessContent(type) returns false.
+                if (settleOnMain != null && !mainSettled) {
+                    withContext(Dispatchers.Main.immediate + NonCancellable) {
+                        runCatching { settleOnMain(settledResp ?: ActionResponseDto(ok = false)) }
+                    }
+                }
                 // P2-I & #5: Guarantee background notification completion/ledger cleanup fires with exact
                 // pre-dispatch vs post-dispatch distinction even on cancellation/workspace change.
                 if (observeAlways != null && !alwaysInvoked) {
@@ -5785,6 +5803,76 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         // A replacement Activity can start before asynchronous teardown finishes.
         // Only Main reads or publishes this handoff for the process-wide Go core.
         private var pendingStop: Job? = null
+
+        /**
+         * Returns `true` iff [current] STILL owns the exact same live workspace as [origin] for
+         * non-UI draft persistence settlement — intentionally permitting plain background suspension
+         * (`core.suspended == true` with biometric lock OFF) while strictly failing closed on host/
+         * account/tenant/workspace change, sign-out, expiry, unpair, biometric lock, or restriction (P1-1).
+         */
+        internal fun isSameOwnerForDraftSettlement(
+            origin: LingerUiState,
+            current: LingerUiState,
+            roomId: String,
+        ): Boolean {
+            if (!origin.nativeCoreActive || !current.nativeCoreActive) return false
+            if (current.workspaceBlocked || current.restricted || current.core.biometricLocked) return false
+            if (current.core.pairingEnded || current.core.phase == "expired") return false
+            if (current.identityKey() != origin.identityKey()) return false
+            if (!current.core.demoMode && !current.core.hasWorkspaceOwner()) return false
+            return current.roomsScope.rooms.isEmpty() ||
+                current.roomsScope.rooms.any { it.id == roomId && !it.isLeft && !it.isArchived }
+        }
+
+        /**
+         * Unconditional one-shot draft settlement executed on Main for every `sendMessage` outcome (P1-1):
+         * - Retires [sendToken] without touching drafts when the workspace owner was revoked/changed;
+         * - Settles disk, live/reopened editor, registry, and both room-detail caches cleanly even
+         *   while [current] is plainly background-suspended (`suspendForBackground(true)`).
+         */
+        internal fun settleInFlightSendDraft(
+            draftKeyForRoom: String,
+            roomId: String,
+            sendToken: Long,
+            result: ActionResponseDto,
+            origin: LingerUiState,
+            current: LingerUiState,
+            drafts: ScopedDrafts,
+            editorAtSend: androidx.compose.runtime.MutableState<String>?,
+            onResult: ((ActionResponseDto) -> Unit)?,
+            draftTouchRegistry: DraftEditorTouchRegistry,
+            updateRoomDetailDraftCopies: (roomId: String, text: String) -> Unit,
+        ): Boolean {
+            if (!isSameOwnerForDraftSettlement(origin, current, roomId)) {
+                draftTouchRegistry.cancelSend(sendToken)
+                return false
+            }
+            val stillUnmodified = draftTouchRegistry.completeSend(
+                sendToken = sendToken,
+                succeeded = result.ok,
+            )
+            if (!stillUnmodified) return false
+            if (result.ok) {
+                onResult?.invoke(result)
+                updateRoomDetailDraftCopies(roomId, "")
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend) {
+                    drafts.edit(draftKeyForRoom, "")
+                    draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                }
+            } else {
+                onResult?.invoke(result)
+                val liveEditor = drafts.open(draftKeyForRoom)
+                if (liveEditor !== editorAtSend && editorAtSend != null) {
+                    drafts.edit(draftKeyForRoom, editorAtSend.value)
+                }
+                val restoredEditor = drafts.open(draftKeyForRoom)
+                val restoredBounded = SystemShareIntentPolicy.clampComposerDraft(restoredEditor.value)
+                draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredBounded)
+                updateRoomDetailDraftCopies(roomId, restoredBounded)
+            }
+            return true
+        }
 
         /**
          * Pure helper identifying the transient cold-start / saved-host async reconnect window

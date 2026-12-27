@@ -1698,4 +1698,445 @@ class SystemShareIntentPolicyTest {
         assertEquals(64, liveEditors.size)
         assertTrue(registry.isTouched("draft.h.host1.gc_1023", liveEditors.last()))
     }
+
+    @Test
+    fun p1_1_r7_unconditionalSendSettlementDuringPlainBackgroundSuspensionRestoresFailedDraftAndLeaksZeroGuards(): Unit = runBlocking {
+        // Exact Codex R6 schedule [P1-1]:
+        // (a) Block draft IO -> edit A -> send immediately -> suspendForBackground(true) with biometric
+        //     lock OFF & same owner (canAccessContent == false!) -> fail -> settle -> resume ->
+        //     draft restored on editor, disk, and both room-detail copies with 0 leaked send guards!
+        // (b) 3 successive sends completing with ok=true during plain background suspension ->
+        //     0 leaked send guards, disk deleted, reopening after 64-room eviction stays ""!
+        // (c) Host/scope switch or biometric lock retires send guard with 0 leaks without writing!
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val room = RoomListItemDto(id = "room_a", name = "Room A", tenantId = "ten_1")
+        val origin = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                activeHost = host,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "scope_1",
+                workspaceGeneration = 1uL,
+            ),
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+        )
+        assertFalse(origin.core.prefs.biometricLock)
+        val suspendedSameOwner = origin.suspendForBackground(true)
+        assertFalse("Plain background suspension blocks UI canAccessContent", suspendedSameOwner.canAccessContent("rooms.sendMessage"))
+        assertTrue(
+            "Plain background suspension with same owner MUST allow non-UI draft settlement",
+            LingerAppViewModel.isSameOwnerForDraftSettlement(origin, suspendedSameOwner, "room_a"),
+        )
+
+        val disk = ConcurrentHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        val serialExec = Executors.newSingleThreadExecutor()
+        val serialDispatcher = serialExec.asCoroutineDispatcher()
+        val registry = DraftEditorTouchRegistry()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var roomDetailsCacheDraft = ""
+        var activeRoomDetailDraft = ""
+
+        try {
+            val drafts = ScopedDrafts(
+                scope = scope,
+                read = { key -> disk[key] },
+                write = { key, text ->
+                    if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                    registry.onPersisted(key, text)
+                },
+                io = serialDispatcher,
+                debounceMs = 60_000L,
+                maxEditors = 64,
+            )
+
+            // (a) Block draft IO -> edit A to "unsent" -> send -> suspend -> fail -> drain IO
+            val gateEntered = CountDownLatch(1)
+            val releaseGate = CountDownLatch(1)
+            scope.launch(serialDispatcher) {
+                gateEntered.countDown()
+                releaseGate.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(gateEntered.await(5, TimeUnit.SECONDS))
+
+            drafts.edit(keyA, "unsent")
+            val editorAtSend = drafts.open(keyA)
+            registry.recordWrite(keyA, editorAtSend, "unsent")
+            roomDetailsCacheDraft = "unsent"
+            activeRoomDetailDraft = "unsent"
+
+            val onResultFail = drafts.sending(keyA)
+            val failToken = registry.beginSend(keyA, editorAtSend)
+            roomDetailsCacheDraft = ""
+            activeRoomDetailDraft = ""
+            assertEquals(1, registry.inFlightSendCountForTest())
+
+            // Return failure while plainly suspended in background
+            val settledFail = LingerAppViewModel.settleInFlightSendDraft(
+                draftKeyForRoom = keyA,
+                roomId = "room_a",
+                sendToken = failToken,
+                result = ActionResponseDto(ok = false, code = "NETWORK_ERR"),
+                origin = origin,
+                current = suspendedSameOwner,
+                drafts = drafts,
+                editorAtSend = editorAtSend,
+                onResult = onResultFail,
+                draftTouchRegistry = registry,
+                updateRoomDetailDraftCopies = { _, txt ->
+                    roomDetailsCacheDraft = txt
+                    activeRoomDetailDraft = txt
+                },
+            )
+            assertTrue(settledFail)
+            releaseGate.countDown()
+            withContext(serialDispatcher) { /* drain serial IO */ }
+
+            assertEquals("0 leaked guards after suspended failed send", 0, registry.inFlightSendCountForTest())
+            assertEquals("unsent", drafts.open(keyA).value)
+            assertEquals("unsent", disk[keyA])
+            assertEquals("unsent", roomDetailsCacheDraft)
+            assertEquals("unsent", activeRoomDetailDraft)
+
+            // (b) 3 successive sends completing with ok=true during plain background suspension
+            repeat(3) { idx ->
+                val text = "sent_$idx"
+                drafts.edit(keyA, text)
+                val ed = drafts.open(keyA)
+                registry.recordWrite(keyA, ed, text)
+                roomDetailsCacheDraft = text
+                activeRoomDetailDraft = text
+                drafts.flush()
+                withContext(serialDispatcher) { /* ensure disk has "sent_idx" */ }
+                assertEquals(text, disk[keyA])
+
+                val onOk = drafts.sending(keyA)
+                val tok = registry.beginSend(keyA, ed)
+                roomDetailsCacheDraft = ""
+                activeRoomDetailDraft = ""
+
+                // Evict & reopen untouched editor before send succeeds during suspension
+                for (i in 1..64) drafts.open("draft.h.host1.susp_evict_${idx}_$i")
+                val reopened = drafts.open(keyA)
+                withContext(serialDispatcher) { /* hydrate stale text */ }
+                assertTrue(reopened !== ed)
+
+                val settledOk = LingerAppViewModel.settleInFlightSendDraft(
+                    draftKeyForRoom = keyA,
+                    roomId = "room_a",
+                    sendToken = tok,
+                    result = ActionResponseDto(ok = true),
+                    origin = origin,
+                    current = suspendedSameOwner,
+                    drafts = drafts,
+                    editorAtSend = ed,
+                    onResult = onOk,
+                    draftTouchRegistry = registry,
+                    updateRoomDetailDraftCopies = { _, txt ->
+                        roomDetailsCacheDraft = txt
+                        activeRoomDetailDraft = txt
+                    },
+                )
+                assertTrue(settledOk)
+                drafts.flush()
+                withContext(serialDispatcher) { /* drain disk delete */ }
+                assertEquals("0 leaked guards after suspended send #$idx", 0, registry.inFlightSendCountForTest())
+                assertNull("Disk MUST be deleted after suspended send #$idx", disk[keyA])
+                assertEquals("", roomDetailsCacheDraft)
+                assertEquals("", activeRoomDetailDraft)
+
+                // Reopen after another 64-room eviction -> stays empty ""
+                for (i in 1..64) drafts.open("draft.h.host1.susp_reopen_${idx}_$i")
+                val afterReopen = drafts.open(keyA)
+                withContext(serialDispatcher) { /* drain restore */ }
+                assertEquals("", afterReopen.value)
+            }
+
+            // (c) Scope change / biometric lock / sign-out retires send guard cleanly without writing
+            val switchedScope = origin.copy(core = origin.core.copy(workspaceScope = "scope_2"))
+            val lockedState = origin.withBiometricWorkspaceLock()
+            val expiredState = origin.copy(core = origin.core.copy(phase = "expired"))
+            assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, switchedScope, "room_a"))
+            assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, lockedState, "room_a"))
+            assertFalse(LingerAppViewModel.isSameOwnerForDraftSettlement(origin, expiredState, "room_a"))
+
+            drafts.edit(keyA, "do_not_restore")
+            val edRevoked = drafts.open(keyA)
+            val onRevoked = drafts.sending(keyA)
+            val tokRevoked = registry.beginSend(keyA, edRevoked)
+            var cacheTouched = false
+            assertFalse(
+                LingerAppViewModel.settleInFlightSendDraft(
+                    draftKeyForRoom = keyA,
+                    roomId = "room_a",
+                    sendToken = tokRevoked,
+                    result = ActionResponseDto(ok = false),
+                    origin = origin,
+                    current = switchedScope,
+                    drafts = drafts,
+                    editorAtSend = edRevoked,
+                    onResult = onRevoked,
+                    draftTouchRegistry = registry,
+                    updateRoomDetailDraftCopies = { _, _ -> cacheTouched = true },
+                ),
+            )
+            assertEquals("Revoked scope MUST retire send guard with 0 leaks", 0, registry.inFlightSendCountForTest())
+            assertFalse("Revoked scope MUST NOT write to new scope caches", cacheTouched)
+        } finally {
+            serialDispatcher.close()
+            serialExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun p1_2_r7_activeMergeRevisionPinRetriesStaleColdReadAfterConcurrentEditAndEvictionIn3Trials(): Unit = runBlocking {
+        // Exact Codex R6 schedule [P1-2] across 3/3 deterministic trials:
+        // Persist "old" -> evict A -> hold serial IO -> start share confirmation (queued read returns "old") ->
+        // edit A to "fresh" -> open 64 other editors (evicting A again, queueing "fresh" write to serial IO) ->
+        // release & drain serial IO BEFORE Main resumes the earlier "old" read (disk holds "fresh",
+        // onPersisted retired "fresh", replacement editor is empty unhydrated) -> Main resumes, detects
+        // non-evictable merge revision pin changed, retries read on serial IO, gets "fresh", and merges
+        // "fresh\n\nshare" (NEVER "old\n\nshare")!
+        repeat(3) { trial ->
+            val disk = ConcurrentHashMap<String, String>()
+            val keyA = "draft.h.host1.trial_$trial.roomA"
+            disk[keyA] = "old"
+
+            val serialExec = Executors.newSingleThreadExecutor()
+            val serialDispatcher = serialExec.asCoroutineDispatcher()
+            val registry = DraftEditorTouchRegistry()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            val firstReadStarted = CountDownLatch(1)
+            val allowFirstReadReturnToMain = CompletableDeferred<Unit>()
+            val ioBlocked = CountDownLatch(1)
+            val releaseIo = CountDownLatch(1)
+            var readCount = 0
+
+            try {
+                val drafts = ScopedDrafts(
+                    scope = scope,
+                    read = { null }, // simulates replacement editor still unhydrated empty when Main resumes
+                    write = { key, text ->
+                        if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                        registry.onPersisted(key, text)
+                    },
+                    io = serialDispatcher,
+                    debounceMs = 60_000L,
+                    maxEditors = 64,
+                )
+
+                // Hold serial IO
+                scope.launch(serialDispatcher) {
+                    ioBlocked.countDown()
+                    releaseIo.await(5, TimeUnit.SECONDS)
+                }
+                assertTrue(ioBlocked.await(5, TimeUnit.SECONDS))
+
+                // Start share confirmation: queues read #1 onto serialDispatcher (will read "old"),
+                // then holds returning to Main until AFTER "fresh" flush has drained and retired!
+                val hydratedDeferred = async(Dispatchers.Default) {
+                    SystemShareIntentPolicy.resolveHydratedShareDraft(
+                        draftKey = keyA,
+                        openCurrentEditor = { drafts.open(keyA) },
+                        touchRegistry = registry,
+                        cachedFallback = "old",
+                        readPersisted = { key ->
+                            val attempt = ++readCount
+                            val value = withContext(serialDispatcher) {
+                                if (attempt == 1) firstReadStarted.countDown()
+                                disk[key]
+                            }
+                            if (attempt == 1) {
+                                allowFirstReadReturnToMain.await()
+                            }
+                            value
+                        },
+                    )
+                }
+
+                // Wait until merge revision pin is active (share confirmation has entered resolveHydratedShareDraft)
+                var waitPin = 0
+                while (registry.activeMergePinCountForTest() == 0 && waitPin++ < 200) Thread.sleep(5)
+                assertEquals(1, registry.activeMergePinCountForTest())
+
+                // Concurrently edit A to "fresh" and evict A with 64 other editors (queueing "fresh" flush)
+                drafts.edit(keyA, "fresh")
+                registry.recordWrite(keyA, drafts.open(keyA), "fresh")
+                for (i in 1..64) {
+                    drafts.open("draft.h.host1.trial_${trial}_evict_$i")
+                }
+
+                // Unblock serial IO and drain BOTH read #1 ("old") AND queued "fresh" write BEFORE Main resumes!
+                releaseIo.countDown()
+                assertTrue(firstReadStarted.await(5, TimeUnit.SECONDS))
+                withContext(serialDispatcher) { /* drain queued "fresh" write */ }
+
+                // Verify exact R6 precondition: disk holds "fresh", onPersisted retired "fresh", replacement editor empty!
+                assertEquals("fresh", disk[keyA])
+                assertNull("onPersisted retired 'fresh' from latestKnownDrafts", registry.latestKnownDraft(keyA))
+                val replacementEditor = drafts.open(keyA)
+                assertEquals("", replacementEditor.value)
+                assertFalse(registry.isTouched(keyA, replacementEditor))
+
+                // Now allow read #1 ("old") to resume on Main -> MUST detect revision bump & retry read #2 ("fresh")!
+                allowFirstReadReturnToMain.complete(Unit)
+                val resolvedBase = hydratedDeferred.await()
+
+                assertEquals("Trial $trial MUST resolve 'fresh', never stale 'old'", "fresh", resolvedBase)
+                assertEquals("Trial $trial MUST merge 'fresh\\n\\nshare'", "fresh\n\nshare", SystemShareIntentPolicy.mergeSharedTextIntoDraft(resolvedBase, "share"))
+                assertTrue("Expected retry read #2 after revision change", readCount >= 2)
+                assertEquals("Merge pin MUST be cleaned up in finally", 0, registry.activeMergePinCountForTest())
+            } finally {
+                releaseIo.countDown()
+                allowFirstReadReturnToMain.complete(Unit)
+                serialDispatcher.close()
+                serialExec.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun p1_3_r7_activeValidInFlightSendGuardProvidesAuthoritativeEmptyBaseAfter512OtherEdits(): Unit = runBlocking {
+        // Exact Codex R6 schedule [P1-3]:
+        // Persist "sent" -> start send (response held) -> block draft IO & edit 512 other keys ->
+        // release & drain IO (guard survives, bounded LRU evicts A's "" entry!) -> confirm "share"
+        // for A BEFORE send response arrives -> base MUST be "" (yielding "share", invalidating
+        // send guard) -> release send response (ok=true) -> final disk & caches hold "share"!
+        val disk = ConcurrentHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        disk[keyA] = "sent"
+        var roomDetailsCacheDraft = "sent"
+        var activeRoomDetailDraft = "sent"
+
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_1", tenantId = "ten_1", kind = "human")),
+            account = AccountRefDto(id = "acc_1"),
+        )
+        val room = RoomListItemDto(id = "room_a", name = "Room A", tenantId = "ten_1")
+        val state = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                activeHost = host,
+                tenantId = "ten_1",
+                identity = identity,
+                workspaceVerified = true,
+                workspaceScope = "scope_1",
+                workspaceGeneration = 1uL,
+            ),
+            roomsScope = RoomsScopeDto(rooms = listOf(room)),
+        )
+
+        val serialExec = Executors.newSingleThreadExecutor()
+        val serialDispatcher = serialExec.asCoroutineDispatcher()
+        val registry = DraftEditorTouchRegistry()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
+        try {
+            val drafts = ScopedDrafts(
+                scope = scope,
+                read = { key -> disk[key] },
+                write = { key, text ->
+                    if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                    registry.onPersisted(key, text)
+                },
+                io = serialDispatcher,
+                debounceMs = 0L,
+                maxEditors = 64,
+            )
+
+            // Start send on A (disk still holds "sent" until send ack!)
+            val editorAtSend = drafts.open(keyA)
+            withContext(serialDispatcher) { /* hydrate "sent" */ }
+            assertEquals("sent", editorAtSend.value)
+            val onSendResult = drafts.sending(keyA)
+            val sendToken = registry.beginSend(keyA, editorAtSend)
+            roomDetailsCacheDraft = ""
+            activeRoomDetailDraft = ""
+
+            // Block draft IO, edit 512 other keys, then release & drain IO
+            val ioBlocked = CountDownLatch(1)
+            val releaseIo = CountDownLatch(1)
+            scope.launch(serialDispatcher) {
+                ioBlocked.countDown()
+                releaseIo.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(ioBlocked.await(5, TimeUnit.SECONDS))
+
+            for (i in 1..512) {
+                val otherKey = "draft.h.host1.other_$i"
+                drafts.edit(otherKey, "other_$i")
+                registry.recordWrite(otherKey, drafts.open(otherKey), "other_$i")
+            }
+            releaseIo.countDown()
+            drafts.flush()
+            withContext(serialDispatcher) { /* drain all 512 writes */ }
+
+            // Confirm exact R6 precondition: A's "" entry evicted from bounded LRU, disk still has "sent",
+            // but non-evictable inFlightSend guard SURVIVED!
+            assertNull(registry.latestKnownDraft(keyA))
+            assertEquals("sent", disk[keyA])
+            assertTrue(registry.hasAuthoritativePendingSendEmpty(keyA))
+            assertEquals(1, registry.inFlightSendCountForTest())
+
+            // Confirm "share" for A BEFORE send response arrives -> authoritative pending-send base MUST be ""!
+            val baseDuringSend = SystemShareIntentPolicy.resolveHydratedShareDraft(
+                draftKey = keyA,
+                openCurrentEditor = { drafts.open(keyA) },
+                touchRegistry = registry,
+                cachedFallback = roomDetailsCacheDraft.ifEmpty { activeRoomDetailDraft },
+                readPersisted = { key -> withContext(serialDispatcher) { disk[key] } },
+            )
+            assertEquals("", baseDuringSend)
+            val merged = SystemShareIntentPolicy.mergeSharedTextIntoDraft(baseDuringSend, "share")
+            assertEquals("share", merged)
+
+            // Apply share to room draft (invalidates pending send guard!)
+            drafts.edit(keyA, merged)
+            registry.recordWrite(keyA, drafts.open(keyA), merged)
+            roomDetailsCacheDraft = merged
+            activeRoomDetailDraft = merged
+            drafts.flush()
+            withContext(serialDispatcher) { /* persist "share" */ }
+            assertFalse(registry.hasAuthoritativePendingSendEmpty(keyA))
+
+            // Now held send response arrives (ok=true) -> invalidated guard MUST NOT delete "share"!
+            assertFalse(
+                LingerAppViewModel.settleInFlightSendDraft(
+                    draftKeyForRoom = keyA,
+                    roomId = "room_a",
+                    sendToken = sendToken,
+                    result = ActionResponseDto(ok = true),
+                    origin = state,
+                    current = state,
+                    drafts = drafts,
+                    editorAtSend = editorAtSend,
+                    onResult = onSendResult,
+                    draftTouchRegistry = registry,
+                    updateRoomDetailDraftCopies = { _, txt ->
+                        roomDetailsCacheDraft = txt
+                        activeRoomDetailDraft = txt
+                    },
+                ),
+            )
+            withContext(serialDispatcher) { /* drain any queued IO */ }
+
+            assertEquals(0, registry.inFlightSendCountForTest())
+            assertEquals("share", disk[keyA])
+            assertEquals("share", drafts.open(keyA).value)
+            assertEquals("share", roomDetailsCacheDraft)
+            assertEquals("share", activeRoomDetailDraft)
+        } finally {
+            serialDispatcher.close()
+            serialExec.shutdownNow()
+        }
+    }
 }

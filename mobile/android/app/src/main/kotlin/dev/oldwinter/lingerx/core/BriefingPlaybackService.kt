@@ -37,7 +37,13 @@ data class BriefingPlaybackRuntimeState(
     val positionMs: Int = 0,
     val durationMs: Int = 0,
     val errorMessage: String? = null,
-)
+    val serviceAttached: Boolean = false,
+    val coldLoadPaused: Boolean = false,
+) {
+    /** True ONLY when a live foreground playback service/engine session is attached and active (P2-5). */
+    val isServiceActive: Boolean
+        get() = serviceAttached && snapshot.isActive
+}
 
 /** Weakly-referenced control callbacks implemented by [LingerAppViewModel] for chapter navigation. */
 interface BriefingPlaybackBridgeCallbacks {
@@ -47,6 +53,7 @@ interface BriefingPlaybackBridgeCallbacks {
     fun isBriefingBiometricLockEnabled(): Boolean
     fun isBriefingForcePrivate(): Boolean = false
     fun isBriefingAutoPlayRequested(): Boolean = false
+    fun activeBriefingChapterIndex(): Int? = null
     fun currentBriefingPlayRequestGen(): Long = 0L
     fun onBriefingExplicitPlayRequestedFromService(): Long = 0L
     fun onBriefingReloadCurrentChapterForPlayFromService() {}
@@ -154,13 +161,28 @@ internal class BriefingPlaybackEngine(
         restartIfSame: Boolean,
         epoch: Long,
         token: String,
+        trackRequestGen: Long = BriefingPlaybackBridge.currentTrackRequestGen(),
         startId: Int? = null,
-    ) {
+    ): Boolean {
+        // P2-4: Validate dispatch-time trackRequestGen and target chapter AT THE VERY TOP
+        // BEFORE mutating snapshot/runtime or creating a MediaPlayer!
+        val currentTrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+        val activeChapterIdx = BriefingPlaybackBridge.currentCallbacks()?.activeBriefingChapterIndex()
+        if (!BriefingPlaybackPolicy.isValidTrackStartRequest(
+                intentTrackRequestGen = trackRequestGen,
+                currentTrackRequestGen = currentTrackGen,
+                intentChapterIndex = chapterIndex,
+                activeChapterIndex = activeChapterIdx,
+            )
+        ) {
+            return false
+        }
         if (audioPath.isEmpty() || briefingId.isEmpty() || epoch <= 0L || token.isBlank()) {
             stopService(startId, true)
-            return
+            return false
         }
 
+        val resolvedTrackGen = if (trackRequestGen >= 0L) trackRequestGen else currentTrackGen
         val sameSource = currentAudioPath == audioPath && mediaPlayer != null
         currentSnapshot = BriefingPlaybackSnapshot(
             phase = if (autoPlay) BriefingPlaybackPhase.LOADING else BriefingPlaybackPhase.PAUSED,
@@ -176,7 +198,15 @@ internal class BriefingPlaybackEngine(
 
         if (!publishNotification()) {
             stopService(startId, true)
-            return
+            return false
+        }
+
+        BriefingPlaybackBridge.updateRuntime {
+            it.copy(
+                snapshot = currentSnapshot,
+                serviceAttached = true,
+                coldLoadPaused = false,
+            )
         }
 
         if (sameSource && prepared) {
@@ -194,13 +224,18 @@ internal class BriefingPlaybackEngine(
                     pauseMediaPlayer(abandonFocus = true)
                 }
             }
-            return
+            return true
         }
 
-        prepareNewAudioSource(audioPath, autoPlay)
+        prepareNewAudioSource(audioPath, autoPlay, sourceTrackGen = resolvedTrackGen)
+        return true
     }
 
-    fun prepareNewAudioSource(path: String, autoPlay: Boolean) {
+    fun prepareNewAudioSource(
+        path: String,
+        autoPlay: Boolean,
+        sourceTrackGen: Long = BriefingPlaybackBridge.currentTrackRequestGen(),
+    ) {
         onStopPositionPolling()
         releaseMediaPlayer()
         hasAudioFocus = false
@@ -214,6 +249,8 @@ internal class BriefingPlaybackEngine(
                 positionMs = 0,
                 durationMs = 0,
                 errorMessage = null,
+                serviceAttached = true,
+                coldLoadPaused = false,
             )
         }
 
@@ -228,7 +265,12 @@ internal class BriefingPlaybackEngine(
             }
             mp.setDataSource(path)
             mp.setOnPreparedListener { ready ->
-                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnPreparedListener
+                if (mediaPlayer !== ready ||
+                    sourceEpoch != playbackEpoch ||
+                    (sourceTrackGen >= 0L && sourceTrackGen != BriefingPlaybackBridge.currentTrackRequestGen())
+                ) {
+                    return@setOnPreparedListener
+                }
                 prepared = true
                 val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
                 // P1-4: NEVER invoke ready.setPlaybackSpeed before verifying shouldPlay && audio focus!
@@ -248,6 +290,8 @@ internal class BriefingPlaybackEngine(
                     controllerAutoPlayRequested = cb?.isBriefingAutoPlayRequested() ?: true,
                     capturedPlayRequestGen = capturedPlayGen,
                     currentPlayRequestGen = latestPlayGen,
+                    sourceTrackRequestGen = sourceTrackGen,
+                    currentTrackRequestGen = BriefingPlaybackBridge.currentTrackRequestGen(),
                 )
                 if (stillAutoPlay) {
                     startMediaPlayerWithFocus(ready)
@@ -263,6 +307,7 @@ internal class BriefingPlaybackEngine(
             }
             mp.setOnCompletionListener { ready ->
                 if (mediaPlayer !== ready ||
+                    (sourceTrackGen >= 0L && sourceTrackGen != BriefingPlaybackBridge.currentTrackRequestGen()) ||
                     !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
                         callbackEpoch = sourceEpoch,
                         activeEpoch = playbackEpoch,
@@ -435,7 +480,11 @@ internal class BriefingPlaybackEngine(
         }
     }
 
-    fun applyCommand(command: BriefingPlaybackCommand, startId: Int? = null) {
+    fun applyCommand(
+        command: BriefingPlaybackCommand,
+        startId: Int? = null,
+        expectedTrackRequestGen: Long = -1L,
+    ) {
         val transition = BriefingPlaybackPolicy.reduce(currentSnapshot, command)
         when (transition.effect) {
             BriefingTransitionEffect.NONE -> {
@@ -450,6 +499,11 @@ internal class BriefingPlaybackEngine(
             }
 
             BriefingTransitionEffect.START_OR_RESUME_AUDIO -> {
+                // P2-4: Reject delayed UI/coordinator PLAY intent from an older trackRequestGen.
+                val currentTrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+                if (expectedTrackRequestGen >= 0L && expectedTrackRequestGen != currentTrackGen) {
+                    return
+                }
                 // G: Arm autoPlayRequested=true & bump playRequestGen synchronously BEFORE starting/re-preparing.
                 BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
                     runCatching { cb.onBriefingExplicitPlayRequestedFromService() }
@@ -467,7 +521,7 @@ internal class BriefingPlaybackEngine(
                             stopService(startId, true)
                             return
                         }
-                        prepareNewAudioSource(replayPath, autoPlay = true)
+                        prepareNewAudioSource(replayPath, autoPlay = true, sourceTrackGen = currentTrackGen)
                     } else {
                         BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
                             runCatching { cb.onBriefingReloadCurrentChapterForPlayFromService() }
@@ -591,6 +645,7 @@ internal class BriefingPlaybackEngine(
     }
 
     fun detachOutgoingPlayerForChapterSwitch() {
+        BriefingPlaybackBridge.advanceTrackRequestGen()
         onStopPositionPolling()
         currentAudioPath = null
         releaseMediaPlayer()
@@ -630,6 +685,7 @@ internal class BriefingPlaybackEngine(
 object BriefingPlaybackBridge {
     private val callbacksRef = AtomicReference<WeakReference<BriefingPlaybackBridgeCallbacks>?>(null)
     private val epochCounter = AtomicLong(0L)
+    private val trackRequestGenCounter = AtomicLong(0L)
     private val activeServiceRef = AtomicReference<WeakReference<BriefingPlaybackService>?>(null)
     private val activeEngineRef = AtomicReference<WeakReference<BriefingPlaybackEngine>?>(null)
 
@@ -638,6 +694,41 @@ object BriefingPlaybackBridge {
 
     @Volatile var activeAuthGeneration: String? = null
         private set
+
+    fun currentTrackRequestGen(): Long = trackRequestGenCounter.get()
+
+    fun advanceTrackRequestGen(): Long = trackRequestGenCounter.incrementAndGet()
+
+    /**
+     * Publishes explicit `PAUSED` phase when cancelling a cold initial load while no playback
+     * service is attached (`serviceAttached = false`, `isActive = false`, `coldLoadPaused = true`,
+     * `prepared = false`, P2-5).
+     */
+    fun markColdLoadPaused(
+        briefingId: String = "",
+        chapterIndex: Int = 0,
+        totalChapters: Int = 0,
+    ) {
+        _runtime.update { cur ->
+            if (cur.isServiceActive) return@update cur
+            cur.copy(
+                snapshot = cur.snapshot.copy(
+                    phase = BriefingPlaybackPhase.PAUSED,
+                    briefingId = briefingId,
+                    chapterIndex = chapterIndex,
+                    totalChapters = totalChapters,
+                    sessionEpoch = 0L,
+                    sessionToken = "",
+                ),
+                audioPath = null,
+                prepared = false,
+                positionMs = 0,
+                durationMs = 0,
+                serviceAttached = false,
+                coldLoadPaused = true,
+            )
+        }
+    }
 
     fun register(callbacks: BriefingPlaybackBridgeCallbacks) {
         callbacksRef.set(WeakReference(callbacks))
@@ -666,6 +757,7 @@ object BriefingPlaybackBridge {
         if (curEngine?.get() === service.engine) {
             activeEngineRef.compareAndSet(curEngine, null)
         }
+        _runtime.update { it.copy(serviceAttached = false) }
     }
 
     internal fun attachEngineForTests(engine: BriefingPlaybackEngine?) {
@@ -690,6 +782,7 @@ object BriefingPlaybackBridge {
     }
 
     fun invalidateSession() {
+        advanceTrackRequestGen()
         val nextEpoch = epochCounter.incrementAndGet()
         _runtime.value = BriefingPlaybackRuntimeState(
             snapshot = BriefingPlaybackSnapshot(
@@ -697,6 +790,8 @@ object BriefingPlaybackBridge {
                 sessionEpoch = nextEpoch,
                 sessionToken = "",
             ),
+            serviceAttached = false,
+            coldLoadPaused = false,
         )
     }
 
@@ -726,6 +821,7 @@ object BriefingPlaybackBridge {
         targetChapterIndex: Int? = null,
         autoPlay: Boolean = false,
     ) {
+        advanceTrackRequestGen()
         val engine = activeServiceRef.get()?.get()?.engine ?: activeEngineRef.get()?.get()
         engine?.detachForChapterChangeFromUi(
             targetChapterIndex = targetChapterIndex,
@@ -763,6 +859,7 @@ object BriefingPlaybackBridge {
         activeServiceRef.set(null)
         activeEngineRef.set(null)
         activeAuthGeneration = null
+        trackRequestGenCounter.set(0L)
         _runtime.value = BriefingPlaybackRuntimeState()
     }
 }
@@ -885,7 +982,8 @@ class BriefingPlaybackService : Service() {
             BriefingPlaybackPolicy.ACTION_STOP -> BriefingPlaybackCommand.STOP
             else -> return START_NOT_STICKY
         }
-        engine.applyCommand(command, startId)
+        val expectedTrackGen = safeIntent.getLongExtra(BriefingPlaybackPolicy.EXTRA_TRACK_REQUEST_GEN, -1L)
+        engine.applyCommand(command, startId, expectedTrackRequestGen = expectedTrackGen)
         return START_NOT_STICKY
     }
 
@@ -935,8 +1033,9 @@ class BriefingPlaybackService : Service() {
         val restartIfSame = intent.getBooleanExtra(EXTRA_RESTART_IF_SAME, false)
         val epoch = intent.getLongExtra(BriefingPlaybackPolicy.EXTRA_SESSION_EPOCH, 0L)
         val token = intent.getStringExtra(BriefingPlaybackPolicy.EXTRA_SESSION_TOKEN).orEmpty()
+        val trackRequestGen = intent.getLongExtra(BriefingPlaybackPolicy.EXTRA_TRACK_REQUEST_GEN, -1L)
 
-        engine.handleStartOrUpdate(
+        val accepted = engine.handleStartOrUpdate(
             audioPath = audioPath,
             briefingId = briefingId,
             briefingTitle = briefingTitle,
@@ -948,8 +1047,12 @@ class BriefingPlaybackService : Service() {
             restartIfSame = restartIfSame,
             epoch = epoch,
             token = token,
+            trackRequestGen = trackRequestGen,
             startId = startId,
         )
+        if (!accepted && !inForeground) {
+            stopSelf(startId)
+        }
     }
 
     private fun publishOrUpdateForegroundNotification(): Boolean {
@@ -1206,6 +1309,7 @@ class BriefingPlaybackService : Service() {
             playbackRate: Float,
             autoPlay: Boolean,
             restartIfSame: Boolean = false,
+            trackRequestGen: Long = BriefingPlaybackBridge.currentTrackRequestGen(),
         ): Boolean {
             val app = context.applicationContext
             // Fail closed if signed out or unresolved pending notification cleanup blocks posting.
@@ -1228,6 +1332,7 @@ class BriefingPlaybackService : Service() {
                 putExtra(EXTRA_RESTART_IF_SAME, restartIfSame)
                 putExtra(BriefingPlaybackPolicy.EXTRA_SESSION_EPOCH, epoch)
                 putExtra(BriefingPlaybackPolicy.EXTRA_SESSION_TOKEN, token)
+                putExtra(BriefingPlaybackPolicy.EXTRA_TRACK_REQUEST_GEN, trackRequestGen)
             }
             return runCatching {
                 if (BriefingPlaybackBridge.isServiceAttached()) {
@@ -1239,7 +1344,11 @@ class BriefingPlaybackService : Service() {
             }.getOrDefault(false)
         }
 
-        fun sendControlAction(context: Context, action: String): Boolean {
+        fun sendControlAction(
+            context: Context,
+            action: String,
+            trackRequestGen: Long = BriefingPlaybackBridge.currentTrackRequestGen(),
+        ): Boolean {
             if (!BriefingPlaybackPolicy.isControlAction(action)) return false
             val snap = BriefingPlaybackBridge.runtime.value.snapshot
             if (snap.sessionEpoch <= 0L || snap.sessionToken.isBlank()) return false
@@ -1249,6 +1358,7 @@ class BriefingPlaybackService : Service() {
                 setPackage(app.packageName)
                 putExtra(BriefingPlaybackPolicy.EXTRA_SESSION_EPOCH, snap.sessionEpoch)
                 putExtra(BriefingPlaybackPolicy.EXTRA_SESSION_TOKEN, snap.sessionToken)
+                putExtra(BriefingPlaybackPolicy.EXTRA_TRACK_REQUEST_GEN, trackRequestGen)
                 BriefingPlaybackBridge.activeAuthGeneration?.let { authGen ->
                     putExtra(BriefingPlaybackPolicy.EXTRA_AUTH_GENERATION, authGen)
                 }

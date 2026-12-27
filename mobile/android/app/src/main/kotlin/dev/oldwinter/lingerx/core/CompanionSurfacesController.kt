@@ -263,6 +263,7 @@ class CompanionSurfacesController(
         val nextEpoch = hostEpoch.incrementAndGet()
         clearPrefetchedAudioCache()
         playRequestGen.incrementAndGet()
+        BriefingPlaybackBridge.advanceTrackRequestGen()
         pinnedLoad?.cancel()
         pinnedLoad = null
         briefingGen.incrementAndGet()
@@ -331,9 +332,11 @@ class CompanionSurfacesController(
                     (session?.playback?.playbackRate ?: _briefing.value.playbackRate.toDouble()).toFloat(),
                 )
                 if (!sameManifest) {
-                    // P1-2: Different manifest invalidates any in-flight old-manifest chapter audio request!
+                    // P1-2 + P2-4: Different manifest invalidates any in-flight old-manifest chapter audio
+                    // request and any queued start Intent from the previous manifest!
                     audioGen.incrementAndGet()
                     clearPrefetchedAudioCache()
+                    BriefingPlaybackBridge.advanceTrackRequestGen()
                 }
                 _briefing.update { cur ->
                     if (sameManifest) {
@@ -379,6 +382,7 @@ class CompanionSurfacesController(
         val epoch = hostEpoch.get()
         val gen = briefingGen.incrementAndGet()
         audioGen.incrementAndGet()
+        BriefingPlaybackBridge.advanceTrackRequestGen()
 
         if (!isNativeCoreActive()) {
             val session = previewBriefingSession(style = normStyle, idSuffix = localPreviewSeq.incrementAndGet())
@@ -460,6 +464,9 @@ class CompanionSurfacesController(
         if (manifest.chapters.isEmpty()) return
         val clamped = index.coerceIn(0, manifest.chapters.lastIndex)
         val sameChapter = clamped == state.chapterIndex
+        // P2-4: Synchronously advance trackRequestGen on EVERY chapter selection/rewind so any
+        // previously queued start Intent from an older chapter/request is rejected fail-closed!
+        BriefingPlaybackBridge.advanceTrackRequestGen()
 
         if (sameChapter && !state.audioPath.isNullOrBlank()) {
             _briefing.update {

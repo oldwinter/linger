@@ -1954,4 +1954,396 @@ class BriefingPlaybackPolicyTest {
         assertEquals(BriefingPlaybackPhase.PAUSED, engine.currentSnapshot.phase)
         assertEquals("Subsequent Pause during prepare MUST suppress auto-start (starts==0)", 0, secondPlayer.startCount)
     }
+
+    @Test
+    fun p2_4_r7_dispatchTimeTrackRequestGenRejectsDelayedPreviousAndCachedNextIntentsBeforeCreatingPlayer(): Unit = runBlocking {
+        // Exact Codex R6 schedules [P2-4]:
+        // (a) Play 0 of 3 -> press PREVIOUS at 9s (queues same-chapter 0 restart Intent with dispatchTrackGen) ->
+        //     press NEXT once while ch1 fetch is held -> deliver delayed ch0 Intent -> MUST be rejected BEFORE
+        //     creating a MediaPlayer so controller stays strictly at index 1 (NEVER skips to 2)!
+        // (b) NEXT to cached 1 (queues ch1 start Intent) -> NEXT to held 2 -> deliver delayed ch1 Intent ->
+        //     MUST be rejected BEFORE creating a MediaPlayer so controller stays strictly at index 2 (NEVER 3)!
+        val manifest = BriefingManifestDto(
+            id = "brief_delayed_intent",
+            title = "Delayed Intent Brief",
+            style = "duo",
+            audioFormat = "audio/wav",
+            chapters = listOf(
+                BriefingChapterDto(index = 0, title = "Ch 0"),
+                BriefingChapterDto(index = 1, title = "Ch 1"),
+                BriefingChapterDto(index = 2, title = "Ch 2"),
+            ),
+        )
+        val ch1Started = CompletableDeferred<Unit>()
+        val releaseCh1 = CompletableDeferred<Unit>()
+        val ch2Started = CompletableDeferred<Unit>()
+        val releaseCh2 = CompletableDeferred<Unit>()
+        var blockCh1 = true
+
+        val controller = CompanionSurfacesController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            isNativeCoreActive = { true },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "briefing.latest" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            BriefingLatestResponseDto(session = BriefingSessionDto(manifest = manifest)),
+                        ),
+                    )
+                    "briefing.chapterAudio" -> {
+                        val idx = (payload as? JsonObject)?.get("chapter_index")?.jsonPrimitive?.content?.toInt() ?: 0
+                        if (idx == 1 && blockCh1) {
+                            ch1Started.complete(Unit)
+                            runBlocking { releaseCh1.await() }
+                        } else if (idx == 2) {
+                            ch2Started.complete(Unit)
+                            runBlocking { releaseCh2.await() }
+                        }
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                BriefingChapterAudioDto(path = "/cache/delay_$idx.wav", mime = "audio/wav"),
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val players = mutableListOf<FakeBriefingMediaPlayerHandle>()
+        val engine = BriefingPlaybackEngine(
+            playerFactory = { FakeBriefingMediaPlayerHandle().also { players += it } },
+            requestAudioFocus = { true },
+            abandonAudioFocus = {},
+            publishNotification = { true },
+            stopService = { _, _ -> },
+        )
+        BriefingPlaybackBridge.attachEngineForTests(engine)
+        BriefingPlaybackBridge.register(
+            object : BriefingPlaybackBridgeCallbacks {
+                override fun isBriefingSessionSignedIn(): Boolean = true
+                override fun isBriefingLockScreenPrivate(): Boolean = false
+                override fun isBriefingBiometricLocked(): Boolean = false
+                override fun isBriefingBiometricLockEnabled(): Boolean = false
+                override fun isBriefingAutoPlayRequested(): Boolean = controller.briefing.value.autoPlayRequested
+                override fun activeBriefingChapterIndex(): Int? =
+                    controller.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+                override fun currentBriefingPlayRequestGen(): Long = controller.currentPlayRequestGen()
+                override fun onBriefingExplicitPlayRequestedFromService(): Long = controller.requestExplicitPlay()
+                override fun onBriefingPlayingChangedFromService(playing: Boolean) = controller.setBriefingPlaying(playing)
+                override fun onBriefingNextChapterFromService(): Boolean = controller.nextBriefingChapter(autoPlay = true)
+                override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) =
+                    controller.previousBriefingChapter(currentPositionMs, autoPlay = true)
+                override fun onBriefingStoppedFromService() = controller.stopBriefingPlayback()
+            },
+        )
+
+        // Load manifest and start ch0 on player0
+        controller.loadBriefingLatest()
+        var attempts = 0
+        while (controller.briefing.value.manifest == null && attempts++ < 100) Thread.sleep(10)
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        attempts = 0
+        while (controller.briefing.value.audioPath != "/cache/delay_0.wav" && attempts++ < 100) Thread.sleep(10)
+
+        val (ep, tok) = BriefingPlaybackBridge.ensureSessionToken()
+        assertTrue(
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/delay_0.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 0",
+                chapterIndex = 0,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = false,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = BriefingPlaybackBridge.currentTrackRequestGen(),
+            ),
+        )
+        val player0 = players.last()
+        player0.firePrepared()
+        assertEquals(BriefingPlaybackPhase.PLAYING, engine.currentSnapshot.phase)
+
+        // Schedule (a): Press PREVIOUS at 9s (>3s -> same-chapter 0 restart queues Intent capturing dispatchGen)
+        handleBriefingScreenPreviousChapter(controller = controller, positionMs = 9_000L, autoPlay = true)
+        val delayedCh0TrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+        assertEquals(0, controller.briefing.value.chapterIndex)
+
+        // Press NEXT once while ch1 fetch is held -> detaches player0, advances trackRequestGen, moves controller to 1
+        assertTrue(handleBriefingScreenNextChapter(controller = controller, autoPlay = true))
+        ch1Started.await()
+        assertEquals(1, controller.briefing.value.chapterIndex)
+        assertNull(engine.mediaPlayer)
+        val playersBeforeStaleCh0 = players.size
+
+        // Deliver delayed ch0 restart Intent -> MUST be rejected BEFORE creating a MediaPlayer!
+        val staleCh0Accepted = engine.handleStartOrUpdate(
+            audioPath = "/cache/delay_0.wav",
+            briefingId = manifest.id,
+            briefingTitle = manifest.title,
+            chapterTitle = "Ch 0",
+            chapterIndex = 0,
+            totalChapters = 3,
+            playbackRate = 1.0f,
+            autoPlay = true,
+            restartIfSame = true,
+            epoch = ep,
+            token = tok,
+            trackRequestGen = delayedCh0TrackGen,
+        )
+        assertFalse("Delayed ch0 Intent from PREVIOUS at 9s MUST be rejected", staleCh0Accepted)
+        assertEquals("Rejected stale ch0 Intent MUST NOT create any MediaPlayer", playersBeforeStaleCh0, players.size)
+        assertNull(engine.mediaPlayer)
+        assertEquals("Controller MUST stay at index 1 (NEVER skip to 2)", 1, controller.briefing.value.chapterIndex)
+
+        // Release ch1 so ch1 caches cleanly, then move back to ch0 to set up Schedule (b) (cached ch1 -> held ch2)
+        blockCh1 = false
+        releaseCh1.complete(Unit)
+        attempts = 0
+        while (controller.briefing.value.audioPath != "/cache/delay_1.wav" && attempts++ < 100) Thread.sleep(10)
+        // Return to ch0 (cached) and start playing ch0
+        handleBriefingScreenPreviousChapter(controller = controller, positionMs = 500L, autoPlay = true)
+        assertEquals(0, controller.briefing.value.chapterIndex)
+        assertTrue(
+            engine.handleStartOrUpdate(
+                audioPath = "/cache/delay_0.wav",
+                briefingId = manifest.id,
+                briefingTitle = manifest.title,
+                chapterTitle = "Ch 0",
+                chapterIndex = 0,
+                totalChapters = 3,
+                playbackRate = 1.0f,
+                autoPlay = true,
+                restartIfSame = false,
+                epoch = ep,
+                token = tok,
+                trackRequestGen = BriefingPlaybackBridge.currentTrackRequestGen(),
+            ),
+        )
+        players.last().firePrepared()
+        assertEquals(BriefingPlaybackPhase.PLAYING, engine.currentSnapshot.phase)
+
+        // Schedule (b): NEXT to cached ch1 (queues start Intent capturing ch1TrackGen, NOT yet delivered)
+        assertTrue(handleBriefingScreenNextChapter(controller = controller, autoPlay = true))
+        assertEquals(1, controller.briefing.value.chapterIndex)
+        assertEquals("/cache/delay_1.wav", controller.briefing.value.audioPath)
+        val delayedCh1TrackGen = BriefingPlaybackBridge.currentTrackRequestGen()
+
+        // Immediately NEXT again to held ch2!
+        assertTrue(handleBriefingScreenNextChapter(controller = controller, autoPlay = true))
+        ch2Started.await()
+        assertEquals(2, controller.briefing.value.chapterIndex)
+        val playersBeforeStaleCh1 = players.size
+
+        // Deliver delayed cached ch1 start Intent -> MUST be rejected BEFORE creating a MediaPlayer!
+        val staleCh1Accepted = engine.handleStartOrUpdate(
+            audioPath = "/cache/delay_1.wav",
+            briefingId = manifest.id,
+            briefingTitle = manifest.title,
+            chapterTitle = "Ch 1",
+            chapterIndex = 1,
+            totalChapters = 3,
+            playbackRate = 1.0f,
+            autoPlay = true,
+            restartIfSame = false,
+            epoch = ep,
+            token = tok,
+            trackRequestGen = delayedCh1TrackGen,
+        )
+        assertFalse("Delayed cached ch1 Intent after NEXT to ch2 MUST be rejected", staleCh1Accepted)
+        assertEquals("Rejected stale ch1 Intent MUST NOT create any MediaPlayer", playersBeforeStaleCh1, players.size)
+        assertNull(engine.mediaPlayer)
+        assertEquals("Controller MUST stay at index 2 (NEVER advance to 3)", 2, controller.briefing.value.chapterIndex)
+
+        releaseCh2.complete(Unit)
+    }
+
+    @Test
+    fun p2_5_r7_coldLoadCancelExposesExplicitPausedWithoutImplyingLiveServiceThenPlaysOnOneTap(): Unit = runBlocking {
+        // Exact Codex R6 schedule [P2-5] through compiled BriefingTrackSyncCoordinator:
+        // No service active -> cold fetch -> Screen Pause during fetch -> audio arrives ->
+        // coordinator runs -> runtime.phase == PAUSED, serviceAttached == false, coldLoadPaused == true,
+        // isActive == false, isServiceActive == false, starts == 0, autoPlayRequested == false!
+        // One subsequent Screen Play -> PLAYING, starts == 1; Pause during prepare -> PAUSED, starts == 0!
+        val manifest = BriefingManifestDto(
+            id = "brief_cold_paused",
+            title = "Cold Pause Brief",
+            style = "duo",
+            audioFormat = "audio/wav",
+            chapters = listOf(BriefingChapterDto(index = 0, title = "Ch 0")),
+        )
+        val fetchStarted = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+
+        val controller = CompanionSurfacesController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            isNativeCoreActive = { true },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "briefing.latest" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            BriefingLatestResponseDto(session = BriefingSessionDto(manifest = manifest)),
+                        ),
+                    )
+                    "briefing.chapterAudio" -> {
+                        fetchStarted.complete(Unit)
+                        runBlocking { releaseFetch.await() }
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.encodeToJsonElement(
+                                BriefingChapterAudioDto(path = "/cache/cold_paused_0.wav", mime = "audio/wav"),
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            },
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val players = mutableListOf<FakeBriefingMediaPlayerHandle>()
+        val engine = BriefingPlaybackEngine(
+            playerFactory = { FakeBriefingMediaPlayerHandle().also { players += it } },
+            requestAudioFocus = { true },
+            abandonAudioFocus = {},
+            publishNotification = { true },
+            stopService = { _, _ -> },
+        )
+        BriefingPlaybackBridge.attachEngineForTests(engine)
+        BriefingPlaybackBridge.register(
+            object : BriefingPlaybackBridgeCallbacks {
+                override fun isBriefingSessionSignedIn(): Boolean = true
+                override fun isBriefingLockScreenPrivate(): Boolean = false
+                override fun isBriefingBiometricLocked(): Boolean = false
+                override fun isBriefingBiometricLockEnabled(): Boolean = false
+                override fun isBriefingAutoPlayRequested(): Boolean = controller.briefing.value.autoPlayRequested
+                override fun activeBriefingChapterIndex(): Int? =
+                    controller.briefing.value.takeIf { it.manifest != null }?.chapterIndex
+                override fun currentBriefingPlayRequestGen(): Long = controller.currentPlayRequestGen()
+                override fun onBriefingExplicitPlayRequestedFromService(): Long = controller.requestExplicitPlay()
+                override fun onBriefingPlayingChangedFromService(playing: Boolean) = controller.setBriefingPlaying(playing)
+                override fun onBriefingNextChapterFromService(): Boolean = controller.nextBriefingChapter(autoPlay = true)
+                override fun onBriefingPreviousChapterFromService(currentPositionMs: Long) =
+                    controller.previousBriefingChapter(currentPositionMs, autoPlay = true)
+                override fun onBriefingStoppedFromService() = controller.stopBriefingPlayback()
+            },
+        )
+        val coordinator = BriefingTrackSyncCoordinator()
+
+        fun pressScreenToggle() {
+            val st = controller.briefing.value
+            val rt = BriefingPlaybackBridge.runtime.value
+            val sameSource = !st.audioPath.isNullOrBlank() && rt.audioPath == st.audioPath
+            val effectivePlaying = (sameSource && rt.snapshot.phase == BriefingPlaybackPhase.PLAYING) || st.isPlaying
+            val effectiveLoading = st.audioLoading || (sameSource && rt.snapshot.phase == BriefingPlaybackPhase.LOADING)
+            handleBriefingScreenTogglePlayPause(
+                state = st,
+                playbackRuntime = rt,
+                effectiveIsPlaying = effectivePlaying,
+                effectiveAudioLoading = effectiveLoading,
+                sameSourceActive = sameSource,
+                prepared = sameSource && rt.prepared,
+                controller = controller,
+                sendControlAction = { action ->
+                    val cmd = if (action == BriefingPlaybackPolicy.ACTION_PAUSE) BriefingPlaybackCommand.PAUSE else BriefingPlaybackCommand.PLAY
+                    engine.applyCommand(cmd)
+                },
+                startOrUpdate = { audioPath, briefingId, briefingTitle, chapterTitle, chapterIndex, totalChapters, playbackRate, autoPlay, restartIfSame ->
+                    val (e, t) = BriefingPlaybackBridge.ensureSessionToken()
+                    engine.handleStartOrUpdate(
+                        audioPath = audioPath,
+                        briefingId = briefingId,
+                        briefingTitle = briefingTitle,
+                        chapterTitle = chapterTitle,
+                        chapterIndex = chapterIndex,
+                        totalChapters = totalChapters,
+                        playbackRate = playbackRate,
+                        autoPlay = autoPlay,
+                        restartIfSame = restartIfSame,
+                        epoch = e,
+                        token = t,
+                    )
+                },
+                onStartFailed = {},
+            )
+        }
+
+        // 1. Cold load (no service active) -> tap Screen Pause during fetch -> audio arrives -> coordinator runs
+        controller.loadBriefingLatest()
+        var attempts = 0
+        while (controller.briefing.value.manifest == null && attempts++ < 100) Thread.sleep(10)
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        fetchStarted.await()
+
+        pressScreenToggle() // Pause during cold fetch
+
+        releaseFetch.complete(Unit)
+        attempts = 0
+        while (controller.briefing.value.audioLoading && attempts++ < 100) Thread.sleep(10)
+
+        val bState = controller.briefing.value
+        val runtimeAfterColdCancel = BriefingPlaybackBridge.runtime.value
+        val decision = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = bState.manifest?.id,
+                chapterIndex = bState.chapterIndex,
+                audioPath = bState.audioPath,
+                audioReloadToken = bState.audioReloadToken,
+                autoPlayRequested = bState.autoPlayRequested,
+                audioLoading = bState.audioLoading,
+                audioError = bState.audioError,
+                playbackRate = bState.playbackRate,
+                bargeInSubmitting = bState.bargeInSubmitting,
+                serviceActive = runtimeAfterColdCancel.isServiceActive,
+                serviceAudioPath = runtimeAfterColdCancel.audioPath,
+                controllerEpoch = bState.controllerEpoch,
+            ),
+        )
+
+        assertEquals(BriefingTrackSyncCommand.NO_OP, decision.command)
+        assertEquals("Cold load cancel MUST expose explicit PAUSED (not IDLE!)", BriefingPlaybackPhase.PAUSED, runtimeAfterColdCancel.snapshot.phase)
+        assertFalse("Cold paused MUST have serviceAttached == false", runtimeAfterColdCancel.serviceAttached)
+        assertTrue("Cold paused MUST set coldLoadPaused == true", runtimeAfterColdCancel.coldLoadPaused)
+        assertFalse("Detached cold PAUSED MUST have snapshot.isActive == false", runtimeAfterColdCancel.snapshot.isActive)
+        assertFalse("Detached cold PAUSED MUST have isServiceActive == false", runtimeAfterColdCancel.isServiceActive)
+        assertFalse(runtimeAfterColdCancel.prepared)
+        assertEquals(0, players.sumOf { it.startCount })
+        assertFalse(bState.autoPlayRequested)
+
+        // 2. One subsequent Screen Play -> PLAYING, serviceAttached == true, starts == 1!
+        pressScreenToggle()
+        val play1 = players.last()
+        play1.firePrepared()
+        val rtPlaying = BriefingPlaybackBridge.runtime.value
+        assertEquals(BriefingPlaybackPhase.PLAYING, rtPlaying.snapshot.phase)
+        assertTrue(rtPlaying.serviceAttached)
+        assertTrue(rtPlaying.isServiceActive)
+        assertFalse(rtPlaying.coldLoadPaused)
+        assertEquals(1, play1.startCount)
+
+        // 3. Subsequent Pause during prepare -> PAUSED, starts == 0!
+        engine.resetOnStop()
+        controller.setBriefingPlaying(false)
+        pressScreenToggle() // starts prepareAsync on play2
+        val play2 = players.last()
+        assertEquals(BriefingPlaybackPhase.LOADING, BriefingPlaybackBridge.runtime.value.snapshot.phase)
+        pressScreenToggle() // Pause during prepare
+        play2.firePrepared()
+        assertEquals(BriefingPlaybackPhase.PAUSED, BriefingPlaybackBridge.runtime.value.snapshot.phase)
+        assertEquals(0, play2.startCount)
+        assertFalse(controller.briefing.value.autoPlayRequested)
+    }
 }
