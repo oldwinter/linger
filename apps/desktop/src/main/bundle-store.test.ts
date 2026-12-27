@@ -14,12 +14,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LocalReleaseDescriptor } from "@linger/local-installation/release-descriptor";
 import { packDeterministicTarZst } from "../../scripts/build-app-bundles.mjs";
 import {
   BundleStoreModule,
+  ManualRecoveryPendingError,
   ReleaseDescriptorInUseError,
 } from "./bundle-store.js";
 import { ConfigStore } from "./config.js";
@@ -753,6 +754,178 @@ describe("BundleStoreModule", () => {
       expect((await store.readRelease("2.0.0"))?.modules.backend.sha256).toBe(
         descB.modules.backend.sha256,
       );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("refuses to overwrite unresolved manual-recovery pending.json in beginPending while allowing same-version shutdown annotation", async () => {
+    const home = await makeTempDir("linger-store-manual-recovery-guard-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      await store.enableUpgradeWriteFence("2.0.0");
+      await store.beginPending({
+        appVersion: "2.0.0",
+        releaseFile: "releases/2.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+        dbBackupFile: "backups/pre-2.0.0.dump",
+      });
+      const pendingPath = path.join(home, "state", "pending.json");
+      const rawBefore = await readFile(pendingPath, "utf8");
+
+      expect(await store.hasUnresolvedPendingRecovery()).toBe(true);
+
+      // Candidate v3 must fail closed and preserve v2's pending.json + dbBackupFile byte-for-byte.
+      await expect(
+        store.beginPending({
+          appVersion: "3.0.0",
+          releaseFile: "releases/3.0.0/release.json",
+          updatedAt: new Date().toISOString(),
+        }),
+      ).rejects.toBeInstanceOf(ManualRecoveryPendingError);
+      expect(await readFile(pendingPath, "utf8")).toBe(rawBefore);
+
+      // Same-version graceful shutdown annotation preserving dbBackupFile remains allowed.
+      await store.beginPending({
+        appVersion: "2.0.0",
+        releaseFile: "releases/2.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+        dbBackupFile: "backups/pre-2.0.0.dump",
+        abortedByShutdown: true,
+      });
+      expect(await store.readPending()).toMatchObject({
+        appVersion: "2.0.0",
+        dbBackupFile: "backups/pre-2.0.0.dump",
+        abortedByShutdown: true,
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("serializes writeReleaseDescriptor and acquireApplyingVersion per version to eliminate check-then-write TOCTOU", async () => {
+    const home = await makeTempDir("linger-store-version-lock-toctou-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      const descA = makeDescriptor("2.0.0", "aaaaaaaaaaaa");
+      const descB = makeDescriptor("2.0.0", "bbbbbbbbbbbb");
+      await store.writeReleaseDescriptor(descA);
+      const releasePath = path.join(home, "releases", "2.0.0", "release.json");
+      const rawA = await readFile(releasePath, "utf8");
+
+      // Case 1: acquireApplyingVersion enters first and pauses inside readRelease;
+      // concurrent writeReleaseDescriptor(B) waits on the per-version lock, observes
+      // isVersionInUse === true, and fails closed without overwriting A.
+      let enteredRead!: () => void;
+      const waitReadEntered = new Promise<void>((resolve) => {
+        enteredRead = resolve;
+      });
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      const origReadRelease = store.readRelease.bind(store);
+      const readSpy = vi
+        .spyOn(store, "readRelease")
+        .mockImplementationOnce(async (ver) => {
+          enteredRead();
+          await readGate;
+          return origReadRelease(ver);
+        });
+
+      const acquirePromise = store.acquireApplyingVersion("2.0.0");
+      await waitReadEntered;
+
+      const writerBPromise = store.writeReleaseDescriptor(descB);
+      let writerSettled = false;
+      void writerBPromise.then(
+        () => {
+          writerSettled = true;
+        },
+        () => {
+          writerSettled = true;
+        },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(writerSettled).toBe(false);
+
+      releaseRead();
+      const acquired = await acquirePromise;
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(acquired.release?.modules.backend.sha256).toBe(
+        descA.modules.backend.sha256,
+      );
+      await expect(writerBPromise).rejects.toBeInstanceOf(
+        ReleaseDescriptorInUseError,
+      );
+      expect(await readFile(releasePath, "utf8")).toBe(rawA);
+      acquired.releaseApplying();
+
+      // Case 2: Writer B enters first and pauses inside isVersionInUse;
+      // concurrent acquireApplyingVersion waits for Writer B to finish writing B
+      // so the acquired descriptor matches B on disk (never reading A then overwritten by B).
+      let enteredInUse!: () => void;
+      const waitInUseEntered = new Promise<void>((resolve) => {
+        enteredInUse = resolve;
+      });
+      let releaseInUse!: () => void;
+      const inUseGate = new Promise<void>((resolve) => {
+        releaseInUse = resolve;
+      });
+      const origIsVersionInUse = store.isVersionInUse.bind(store);
+      vi.spyOn(store, "isVersionInUse").mockImplementationOnce(async (ver) => {
+        const result = await origIsVersionInUse(ver);
+        enteredInUse();
+        await inUseGate;
+        return result;
+      });
+
+      const writerBFirst = store.writeReleaseDescriptor(descB);
+      await waitInUseEntered;
+      const acquireAfterB = store.acquireApplyingVersion("2.0.0");
+      releaseInUse();
+
+      await writerBFirst;
+      const acquiredB = await acquireAfterB;
+      expect(acquiredB.release?.modules.backend.sha256).toBe(
+        descB.modules.backend.sha256,
+      );
+      acquiredB.releaseApplying();
     } finally {
       await host.stop("quit");
     }

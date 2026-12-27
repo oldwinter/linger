@@ -1283,11 +1283,39 @@ export class DesktopIpcModule implements Module {
       },
     );
 
+    const hasEffectiveUpdateInstall = (localMode: boolean): boolean => {
+      const shellKind = updater.state().kind;
+      if (
+        shellKind === "available" ||
+        shellKind === "ready" ||
+        shellKind === "waiting"
+      ) {
+        return true;
+      }
+      if (localMode) {
+        const orchKind = orchestrator?.state().kind;
+        if (orchKind === "ready" || orchKind === "waiting") {
+          return true;
+        }
+        if (
+          shellKind !== "checking" &&
+          shellKind !== "downloading" &&
+          shellKind !== "failed" &&
+          bundleUpdater?.state().kind === "shell-required"
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
-      updateCheckSeq += 1;
-      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
+      if (hasEffectiveUpdateInstall(localMode)) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await installDesktopUpdate({
         updater,
         ...(localMode ? { orchestrator, bundleUpdater } : {}),
@@ -1295,9 +1323,11 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateInstallNow, async () => {
-      updateCheckSeq += 1;
-      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
+      if (hasEffectiveUpdateInstall(localMode)) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await installDesktopUpdate({
         updater,
         ...(localMode ? { orchestrator, bundleUpdater } : {}),
@@ -1309,8 +1339,14 @@ export class DesktopIpcModule implements Module {
       cancelWaitingDesktopUpdate({ updater, orchestrator });
     });
     handle(IPC.updateCancelDownload, async () => {
-      updateCheckSeq += 1;
-      sourceRecheckFailure = undefined;
+      const shellKind = updater.state().kind;
+      if (
+        (shellKind === "downloading" || shellKind === "checking") &&
+        typeof updater.cancelDownload === "function"
+      ) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await cancelDownloadingDesktopUpdate({ updater });
     });
     handle(IPC.updateOpenDownloadPage, async () => {

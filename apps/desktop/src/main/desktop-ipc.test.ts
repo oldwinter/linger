@@ -3042,6 +3042,77 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
 
     await f.host.stop("quit");
   });
+
+  it("does not invalidate an active background source recheck on idle no-op install or cancel-download clicks, but does on effective actions", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectRecheck!: (error: Error) => void;
+    f.bundleUpdater.check.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRecheck = reject;
+        }),
+    );
+
+    // 1. Background source recheck is in flight while all updaters are idle.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(rejectRecheck).toBeDefined());
+
+    // Idle no-op clicks must NOT bump updateCheckSeq or suppress the pending recheck failure.
+    await f.invoke(IPC.updateInstall, SERVER);
+    await f.invoke(IPC.updateInstallNow, SERVER);
+    await f.invoke(IPC.updateCancelDownload, SERVER);
+
+    f.send.mockClear();
+    rejectRecheck(new Error("Background recheck failed after idle clicks"));
+    await vi.waitFor(() =>
+      expect(f.send).toHaveBeenCalledWith(
+        IPC.updateStateEvent,
+        expect.objectContaining({
+          kind: "failed",
+          phase: "check",
+          error: "Background recheck failed after idle clicks",
+        }),
+      ),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toMatchObject({
+      kind: "failed",
+      phase: "check",
+      error: "Background recheck failed after idle clicks",
+    });
+
+    // 2. An effective cancel-download while downloading DOES bump updateCheckSeq and suppresses stale recheck failure.
+    let rejectSecondRecheck!: (error: Error) => void;
+    f.bundleUpdater.check.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSecondRecheck = reject;
+        }),
+    );
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "stable" });
+    await vi.waitFor(() => expect(rejectSecondRecheck).toBeDefined());
+
+    f.setUpdate({ kind: "downloading", version: "0.5.0" });
+    await f.invoke(IPC.updateCancelDownload, SERVER);
+    expect(f.updater.cancelDownload).toHaveBeenCalledOnce();
+    f.setUpdate({ kind: "idle" });
+
+    f.send.mockClear();
+    rejectSecondRecheck(new Error("Stale recheck after effective cancel"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    await f.host.stop("quit");
+  });
 });
 
 describe("DesktopIpcModule iMessage", () => {

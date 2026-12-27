@@ -85,6 +85,25 @@ export class ReleaseDescriptorInUseError extends Error {
 }
 
 /**
+ * Thrown when a caller attempts to overwrite an unresolved pending recovery
+ * pointer (`state/pending.json` paired with a database backup or
+ * `state/upgrade-write-fence`).
+ */
+export class ManualRecoveryPendingError extends Error {
+  readonly appVersion: string;
+  readonly dbBackupFile?: string;
+
+  constructor(appVersion: string, dbBackupFile?: string) {
+    super(
+      `Refusing to overwrite unresolved pending recovery state for ${appVersion}`,
+    );
+    this.name = "ManualRecoveryPendingError";
+    this.appVersion = appVersion;
+    this.dbBackupFile = dbBackupFile;
+  }
+}
+
+/**
  * Evaluates whether a candidate release version is eligible to be staged or
  * applied against the local store's denylist and currently active version.
  */
@@ -343,6 +362,7 @@ export class BundleStoreModule implements Module {
   #ctx: ModuleContext | undefined;
   #deferredSeedVersion: string | undefined;
   readonly #applyingVersions = new Map<string, number>();
+  readonly #versionLocks = new Map<string, Promise<void>>();
 
   constructor(options: BundleStoreOptions) {
     this.#options = options;
@@ -947,6 +967,33 @@ export class BundleStoreModule implements Module {
   }
 
   /**
+   * Serializes asynchronous operations targeting the same release version key
+   * so descriptor/manifest writes cannot race with apply acquisition.
+   */
+  async withVersionLock<T>(
+    appVersion: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = appVersion.trim();
+    const prev = this.#versionLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    this.#versionLocks.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#versionLocks.get(key) === tail) {
+        this.#versionLocks.delete(key);
+      }
+    }
+  }
+
+  /**
    * Marks a release version as actively applying in memory until the returned
    * release callback runs, protecting its `release.json` from in-place writes.
    */
@@ -967,6 +1014,32 @@ export class BundleStoreModule implements Module {
   }
 
   /**
+   * Atomically acquires the in-memory applying lease for `appVersion` and reads
+   * its `release.json` while holding the per-version lock so concurrent writes
+   * either complete before the read or observe `isVersionInUse === true`.
+   */
+  async acquireApplyingVersion(appVersion: string): Promise<{
+    readonly release: LocalReleaseDescriptor | undefined;
+    readonly releaseApplying: () => void;
+  }> {
+    const safeVersion = assertSafePathSegment(appVersion, "appVersion");
+    return this.withVersionLock(safeVersion, async () => {
+      const releaseApplying = this.beginApplyingVersion(safeVersion);
+      try {
+        const release = await this.readRelease(safeVersion);
+        if (!release) {
+          releaseApplying();
+          return { release: undefined, releaseApplying: () => {} };
+        }
+        return { release, releaseApplying };
+      } catch (error) {
+        releaseApplying();
+        throw error;
+      }
+    });
+  }
+
+  /**
    * Returns true when `appVersion` is currently active (`current.json`),
    * pending commit (`pending.json`), or actively applying in memory.
    */
@@ -982,6 +1055,19 @@ export class BundleStoreModule implements Module {
     );
   }
 
+  /**
+   * Returns true when `state/pending.json` remains on disk paired with either
+   * `state/upgrade-write-fence` or a preserved `dbBackupFile` pointer,
+   * indicating an unresolved recovery state that must not be overwritten.
+   */
+  async hasUnresolvedPendingRecovery(): Promise<boolean> {
+    const existing = await this.readPending().catch(() => undefined);
+    if (!existing) return false;
+    return (
+      existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile)
+    );
+  }
+
   async writeReleaseDescriptor(
     descriptor: LocalReleaseDescriptor,
     options?: { readonly allowOverwriteActive?: boolean },
@@ -989,13 +1075,15 @@ export class BundleStoreModule implements Module {
     const validated = parseLocalReleaseDescriptor(descriptor);
     const relFile = `releases/${validated.appVersion}/release.json`;
     const absFile = resolveSafeHomePath(this.home, relFile);
-    if (!options?.allowOverwriteActive) {
-      if (await this.isVersionInUse(validated.appVersion)) {
-        throw new ReleaseDescriptorInUseError(validated.appVersion);
+    return this.withVersionLock(validated.appVersion, async () => {
+      if (!options?.allowOverwriteActive) {
+        if (await this.isVersionInUse(validated.appVersion)) {
+          throw new ReleaseDescriptorInUseError(validated.appVersion);
+        }
       }
-    }
-    await writeJsonAtomic(absFile, validated);
-    return relFile;
+      await writeJsonAtomic(absFile, validated);
+      return relFile;
+    });
   }
 
   async writeSignedManifestSnapshot(
@@ -1003,15 +1091,18 @@ export class BundleStoreModule implements Module {
     rawBytes: Buffer,
     signature: string,
   ): Promise<void> {
-    if (await this.isVersionInUse(appVersion)) {
-      throw new ReleaseDescriptorInUseError(appVersion);
-    }
-    return writeSignedManifestSnapshotFile(
-      this.home,
-      appVersion,
-      rawBytes,
-      signature,
-    );
+    const safeVersion = assertSafePathSegment(appVersion, "appVersion");
+    return this.withVersionLock(safeVersion, async () => {
+      if (await this.isVersionInUse(safeVersion)) {
+        throw new ReleaseDescriptorInUseError(safeVersion);
+      }
+      await writeSignedManifestSnapshotFile(
+        this.home,
+        safeVersion,
+        rawBytes,
+        signature,
+      );
+    });
   }
 
   readSignedManifestSnapshot(
@@ -1099,6 +1190,23 @@ export class BundleStoreModule implements Module {
 
   async beginPending(pointer: ReleasePointer): Promise<void> {
     const validated = parseReleasePointer(pointer);
+    const existing = await this.readPending().catch(() => undefined);
+    if (
+      existing &&
+      (existsSync(this.upgradeWriteFencePath) || Boolean(existing.dbBackupFile))
+    ) {
+      const isSameVersionShutdownAnnotation =
+        validated.abortedByShutdown === true &&
+        validated.appVersion === existing.appVersion &&
+        (!existing.dbBackupFile ||
+          validated.dbBackupFile === existing.dbBackupFile);
+      if (!isSameVersionShutdownAnnotation) {
+        throw new ManualRecoveryPendingError(
+          existing.appVersion,
+          existing.dbBackupFile,
+        );
+      }
+    }
     await writeJsonAtomic(this.#pointerPath("pending"), validated);
   }
 
