@@ -103,12 +103,28 @@ func newWithBackend(
 	return svc
 }
 
-// Close drains debounced sync timers without leaking goroutines.
-func (s *Service) Close() {
+// BeginClose stops pending sync timers and cancels any in-flight flushes
+// without waiting for them to exit.
+func (s *Service) BeginClose() {
 	if s == nil || s.coordinator == nil {
 		return
 	}
-	s.coordinator.Close()
+	s.coordinator.BeginClose()
+}
+
+// CloseContext cancels pending timers and in-flight debounced sync flushes,
+// then waits until every flush goroutine exits or ctx expires.
+func (s *Service) CloseContext(ctx context.Context) error {
+	if s == nil || s.coordinator == nil {
+		return nil
+	}
+	return s.coordinator.CloseContext(ctx)
+}
+
+// Close cancels pending timers and in-flight debounced sync flushes and waits
+// until every flush goroutine exits without leaking goroutines.
+func (s *Service) Close() {
+	_ = s.CloseContext(context.Background())
 }
 
 // MirrorDirForOwner returns the isolated on-disk mirror root for one (tenant, owner).
@@ -127,9 +143,8 @@ func (s *Service) GetStatus(ctx context.Context, accountID, tenantID string) (Mi
 	if err != nil {
 		return MirrorStatus{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	return s.statusLocked(ctx, owner, nil, nil)
 }
 
@@ -139,9 +154,8 @@ func (s *Service) UpdateSettings(ctx context.Context, accountID, tenantID string
 	if err != nil {
 		return MirrorStatus{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 	policy, err := LoadPolicy(recoveryDir)
@@ -177,9 +191,8 @@ func (s *Service) SyncNow(ctx context.Context, accountID, tenantID string) (Sync
 	if err != nil {
 		return SyncResult{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	return s.syncLocked(ctx, owner, nil)
 }
 
@@ -189,9 +202,8 @@ func (s *Service) GetTree(ctx context.Context, accountID, tenantID, agentActorID
 	if err != nil {
 		return MirrorStatus{}, nil, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
@@ -234,9 +246,8 @@ func (s *Service) GetFileDetail(ctx context.Context, accountID, tenantID, relati
 	if err != nil {
 		return FileDetail{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
@@ -302,9 +313,8 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
@@ -588,9 +598,8 @@ func (s *Service) DiscardLocalEdits(ctx context.Context, accountID, tenantID str
 	if err != nil {
 		return DiscardResult{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
@@ -768,22 +777,26 @@ func (s *Service) scheduleSyncForOwner(owner OwnerIdentity) {
 }
 
 func (s *Service) flushScheduledSync(ctx context.Context, tenantID, ownerActorID string) {
+	if ctx.Err() != nil {
+		return
+	}
 	owner, err := s.backend.ResolveOwnerByActorID(ctx, tenantID, ownerActorID)
 	if err != nil {
 		return
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
-	if _, err := s.syncLocked(ctx, owner, nil); err != nil && s.logger != nil {
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := s.syncLocked(ctx, owner, nil); err != nil && !errors.Is(err, context.Canceled) && s.logger != nil {
 		s.logger.Warn("vaultmirror.scheduled_sync_failed", "tenant_id", tenantID, "owner_actor_id", ownerActorID, "error", err)
 	}
 }
 
 func (s *Service) capturePreMutationForOwner(ctx context.Context, owner OwnerIdentity, trigger SnapshotTrigger, targetAgentActorID, note string) {
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {

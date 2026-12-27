@@ -233,3 +233,65 @@ func TestCloseContextClosesVoiceAndDocumentServices(t *testing.T) {
 	voiceSvc.Close()
 	docSvc.Close()
 }
+
+type blockingVaultMirrorStub struct {
+	stubVaultMirrorService
+	beginCalls atomic.Int32
+	closeCalls atomic.Int32
+	canceled   chan struct{}
+	release    chan struct{}
+	once       sync.Once
+}
+
+func (s *blockingVaultMirrorStub) BeginClose() {
+	s.beginCalls.Add(1)
+	s.once.Do(func() {
+		close(s.canceled)
+	})
+}
+
+func (s *blockingVaultMirrorStub) Close() {
+	s.BeginClose()
+	s.closeCalls.Add(1)
+	<-s.release
+}
+
+func TestCloseContextCancelsAndDrainsVaultMirrorBeforePoolClose(t *testing.T) {
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+	vmStub := &blockingVaultMirrorStub{
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	application := &App{
+		workerContext: workerCtx,
+		stopWorkers:   stopWorkers,
+		stopStreams:   func() {},
+		vaultMirror:   vmStub,
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer shortCancel()
+	if err := application.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CloseContext(shortCtx) = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-vmStub.canceled:
+	default:
+		t.Fatal("expected App.CloseContext to invoke vaultMirror BeginClose immediately")
+	}
+	select {
+	case <-application.closeDone:
+		t.Fatal("App.CloseContext closed closeDone (and would close pool) before vaultMirror finished draining")
+	default:
+	}
+
+	close(vmStub.release)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer drainCancel()
+	if err := application.CloseContext(drainCtx); err != nil {
+		t.Fatalf("CloseContext(drainCtx) = %v, want nil", err)
+	}
+	if vmStub.closeCalls.Load() != 1 {
+		t.Fatalf("vaultMirror Close calls = %d, want 1", vmStub.closeCalls.Load())
+	}
+}

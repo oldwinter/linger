@@ -2,11 +2,13 @@ package vaultmirror
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,6 +28,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+const vaultMirrorBatchChunkSize = 500
 
 var safeSkillDirPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
@@ -94,6 +98,8 @@ type authorityBackend interface {
 
 type pgAuthorityBackend struct {
 	pool              *pgxpool.Pool
+	db                store.DBTX
+	batchChunkSize    int
 	artifacts         artifact.ObjectStore
 	agentRegistry     *agentregistry.Service
 	agentRuntimeState *agentruntimestate.Service
@@ -103,6 +109,26 @@ type pgAuthorityBackend struct {
 	lookAround        *lookaround.Service
 	reminders         *reminder.Service
 	logger            *slog.Logger
+}
+
+func (b *pgAuthorityBackend) queryDB() store.DBTX {
+	if b == nil {
+		return nil
+	}
+	if b.db != nil {
+		return b.db
+	}
+	if b.pool != nil {
+		return b.pool
+	}
+	return nil
+}
+
+func (b *pgAuthorityBackend) chunkSize() int {
+	if b != nil && b.batchChunkSize > 0 {
+		return b.batchChunkSize
+	}
+	return vaultMirrorBatchChunkSize
 }
 
 func (b *pgAuthorityBackend) ResolveOwner(ctx context.Context, accountID, tenantID string) (OwnerIdentity, error) {
@@ -222,8 +248,12 @@ func (b *pgAuthorityBackend) ResolveRoutineTarget(ctx context.Context, accountID
 }
 
 func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerIdentity) (WorkspaceSnapshotData, error) {
-	if b == nil || b.pool == nil {
+	db := b.queryDB()
+	if db == nil {
 		return WorkspaceSnapshotData{}, ErrUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkspaceSnapshotData{}, err
 	}
 	out := WorkspaceSnapshotData{Owner: owner}
 
@@ -256,284 +286,650 @@ func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerId
 	}
 
 	// 3. Sponsor-owned Agents (active + archived, Another Me first).
-	agents, err := b.loadOwnerAgents(ctx, owner.TenantID, owner.OwnerActorID)
+	queries := store.New(db)
+	agents, err := b.loadOwnerAgents(ctx, queries, owner.TenantID, owner.OwnerActorID)
 	if err != nil {
 		return WorkspaceSnapshotData{}, err
 	}
-	queries := store.New(b.pool)
 	out.Agents = make([]AgentWorkspaceData, 0, len(agents))
+	if len(agents) == 0 {
+		return out, nil
+	}
+
+	allActorIDs := make([]string, 0, len(agents))
+	memoryMgmtIDs := make([]string, 0, len(agents))
+	activeEligibleActorIDs := make([]string, 0, len(agents))
+	for _, agent := range agents {
+		allActorIDs = append(allActorIDs, agent.ActorID)
+		if agent.AgentManagementID != "" {
+			memoryMgmtIDs = append(memoryMgmtIDs, agent.AgentManagementID)
+		}
+		if isActiveReadableAgentType(agent) {
+			activeEligibleActorIDs = append(activeEligibleActorIDs, agent.ActorID)
+		}
+	}
+
+	var memoriesByMgmtID map[string]httpapi.AgentMemoryState
+	if b.agentRuntimeState != nil && owner.AccountID != "" && len(memoryMgmtIDs) > 0 {
+		loaded, memErr := b.loadAgentMemoriesBatch(ctx, queries, owner.TenantID, memoryMgmtIDs)
+		if memErr != nil {
+			if ctx.Err() != nil {
+				return WorkspaceSnapshotData{}, ctx.Err()
+			}
+			if b.logger != nil {
+				b.logger.Warn("vaultmirror.load_agent_memory_failed", "tenant_id", owner.TenantID, "error", memErr)
+			}
+		} else {
+			memoriesByMgmtID = loaded
+		}
+	}
+
+	var lookAroundByActor map[string]LookAroundMirrorDoc
+	if b.lookAround != nil && owner.AccountID != "" && len(activeEligibleActorIDs) > 0 {
+		loaded, laErr := b.loadLookAroundConfigsBatch(ctx, queries, owner.TenantID, activeEligibleActorIDs)
+		if laErr != nil {
+			if ctx.Err() != nil {
+				return WorkspaceSnapshotData{}, ctx.Err()
+			}
+			if b.logger != nil {
+				b.logger.Warn("vaultmirror.load_look_around_failed", "tenant_id", owner.TenantID, "error", laErr)
+			}
+		} else {
+			lookAroundByActor = loaded
+		}
+	}
+
+	routinesByActor, rErr := b.loadAgentRoutinesBatch(ctx, queries, owner.TenantID, owner.OwnerActorID, allActorIDs)
+	if rErr != nil {
+		if ctx.Err() != nil {
+			return WorkspaceSnapshotData{}, ctx.Err()
+		}
+		if b.logger != nil {
+			b.logger.Warn("vaultmirror.load_routines_failed", "tenant_id", owner.TenantID, "error", rErr)
+		}
+	}
+
+	var ownedMCPsByActor map[string][]httpapi.AgentMcpServer
+	var sharedMCPs []httpapi.AgentMcpServer
+	mcpLoaded := false
+	if b.mcpServers != nil && owner.AccountID != "" && validMCPIdentifier(owner.AccountID) && validMCPIdentifier(owner.TenantID) && len(activeEligibleActorIDs) > 0 {
+		validActorIDs := make([]string, 0, len(activeEligibleActorIDs))
+		for _, id := range activeEligibleActorIDs {
+			if validMCPIdentifier(id) {
+				validActorIDs = append(validActorIDs, id)
+			}
+		}
+		if len(validActorIDs) > 0 {
+			owned, shared, mcpErr := b.loadMCPServersBatch(ctx, queries, owner.TenantID, validActorIDs)
+			if mcpErr != nil {
+				if ctx.Err() != nil {
+					return WorkspaceSnapshotData{}, ctx.Err()
+				}
+				if b.logger != nil {
+					b.logger.Warn("vaultmirror.load_mcps_failed", "tenant_id", owner.TenantID, "error", mcpErr)
+				}
+			} else {
+				ownedMCPsByActor = owned
+				sharedMCPs = shared
+				mcpLoaded = true
+			}
+		}
+	}
+
+	connectorsByActor, cErr := b.loadAgentConnectorKeysBatch(ctx, queries, owner.TenantID, allActorIDs)
+	if cErr != nil && ctx.Err() != nil {
+		return WorkspaceSnapshotData{}, ctx.Err()
+	}
+
+	webhooksByActor, hErr := b.loadAgentWebhookNamesBatch(ctx, queries, owner.TenantID, allActorIDs)
+	if hErr != nil && ctx.Err() != nil {
+		return WorkspaceSnapshotData{}, ctx.Err()
+	}
+
+	var skillsByActor map[string][]SkillMirrorPackage
+	if b.artifacts != nil {
+		loaded, sErr := b.loadBoundSkillsBatch(ctx, queries, owner.TenantID, allActorIDs)
+		if sErr != nil {
+			if ctx.Err() != nil {
+				return WorkspaceSnapshotData{}, ctx.Err()
+			}
+			if b.logger != nil {
+				b.logger.Warn("vaultmirror.load_skills_failed", "tenant_id", owner.TenantID, "error", sErr)
+			}
+		} else {
+			skillsByActor = loaded
+		}
+	}
+
 	for _, agent := range agents {
 		item := AgentWorkspaceData{
 			Agent:             agent,
 			InheritSharedMCPs: agent.InheritSharedMCPs,
 		}
-		if b.agentRuntimeState != nil && owner.AccountID != "" {
-			memState, memErr := b.agentRuntimeState.GetTenantAgentMemory(ctx, owner.AccountID, owner.TenantID, agent.ActorID)
-			if memErr == nil {
+		if memoriesByMgmtID != nil && agent.AgentManagementID != "" {
+			if memState, ok := memoriesByMgmtID[agent.AgentManagementID]; ok {
+				memState.AgentActorId = agent.ActorID
 				item.HasMemory = true
 				item.Memory = memState
-			} else if !errors.Is(memErr, agentruntimestate.ErrNotFound) && b.logger != nil {
-				b.logger.Warn("vaultmirror.load_agent_memory_failed", "agent_actor_id", agent.ActorID, "error", memErr)
 			}
 		}
-		if b.lookAround != nil && owner.AccountID != "" {
-			laCfg, laErr := b.lookAround.GetConfig(ctx, owner.AccountID, owner.TenantID, agent.ActorID)
-			if laErr == nil {
+		if lookAroundByActor != nil && isActiveReadableAgentType(agent) {
+			if doc, ok := lookAroundByActor[agent.ActorID]; ok {
 				item.HasLookAround = true
-				item.LookAround = LookAroundMirrorDoc{
-					Enabled:                  laCfg.Enabled,
-					CadencePreset:            string(laCfg.CadencePreset),
-					IntervalHours:            laCfg.IntervalHours,
-					WeekdaysOnly:             laCfg.WeekdaysOnly,
-					ActiveHoursStart:         laCfg.ActiveHoursStart,
-					ActiveHoursEnd:           laCfg.ActiveHoursEnd,
-					Timezone:                 laCfg.Timezone,
-					MaxDurationSec:           laCfg.MaxDurationSec,
-					MaxActiveSuggestions:     laCfg.MaxActiveSuggestions,
-					FeaturedSuggestionsLimit: laCfg.FeaturedSuggestionsLimit,
-					ScopeRepos:               laCfg.ScopeRepos,
-					ScopeChannels:            laCfg.ScopeChannels,
-				}
-			} else if !errors.Is(laErr, lookaround.ErrNotFound) && b.logger != nil {
-				b.logger.Warn("vaultmirror.load_look_around_failed", "agent_actor_id", agent.ActorID, "error", laErr)
+				item.LookAround = doc
+			} else {
+				item.HasLookAround = true
+				item.LookAround = defaultLookAroundMirrorDoc()
 			}
 		}
-		if routines, rErr := b.loadAgentRoutines(ctx, owner.TenantID, owner.OwnerActorID, agent.ActorID); rErr == nil {
-			item.Routines = routines
-		} else if b.logger != nil {
-			b.logger.Warn("vaultmirror.load_routines_failed", "agent_actor_id", agent.ActorID, "error", rErr)
-		}
-		if b.mcpServers != nil && owner.AccountID != "" {
-			mcpList, mcpErr := b.mcpServers.ListAgentServers(ctx, owner.AccountID, owner.TenantID, agent.ActorID)
-			if mcpErr == nil {
-				item.InheritSharedMCPs = mcpList.InheritSharedMcps
-				item.MCPServers = mcpList.Servers
-				item.SharedMCPServers = mcpList.SharedServers
-			} else if !errors.Is(mcpErr, mcpserver.ErrNotFound) && b.logger != nil {
-				b.logger.Warn("vaultmirror.load_mcps_failed", "agent_actor_id", agent.ActorID, "error", mcpErr)
+		if routinesByActor != nil {
+			if routines, ok := routinesByActor[agent.ActorID]; ok {
+				item.Routines = routines
+			} else {
+				item.Routines = []RoutineMirrorItem{}
 			}
 		}
-		if conns, cErr := b.loadAgentConnectorKeys(ctx, owner.TenantID, agent.ActorID); cErr == nil {
-			item.ConnectedApps = conns
+		if mcpLoaded && isActiveReadableAgentType(agent) && validMCPIdentifier(agent.ActorID) {
+			if owned, ok := ownedMCPsByActor[agent.ActorID]; ok {
+				item.MCPServers = owned
+			} else {
+				item.MCPServers = []httpapi.AgentMcpServer{}
+			}
+			item.SharedMCPServers = slices.Clone(sharedMCPs)
 		}
-		if hooks, hErr := b.loadAgentWebhookNames(ctx, owner.TenantID, agent.ActorID); hErr == nil {
-			item.Webhooks = hooks
+		if connectorsByActor != nil {
+			if conns, ok := connectorsByActor[agent.ActorID]; ok {
+				item.ConnectedApps = conns
+			} else {
+				item.ConnectedApps = []string{}
+			}
 		}
-		if skills, sErr := b.loadBoundSkills(ctx, queries, owner.TenantID, agent.ActorID); sErr == nil {
-			item.Skills = skills
-		} else if b.logger != nil {
-			b.logger.Warn("vaultmirror.load_skills_failed", "agent_actor_id", agent.ActorID, "error", sErr)
+		if webhooksByActor != nil {
+			if hooks, ok := webhooksByActor[agent.ActorID]; ok {
+				item.Webhooks = hooks
+			} else {
+				item.Webhooks = []string{}
+			}
+		}
+		if skillsByActor != nil {
+			if skills, ok := skillsByActor[agent.ActorID]; ok {
+				item.Skills = skills
+			} else {
+				item.Skills = []SkillMirrorPackage{}
+			}
 		}
 		out.Agents = append(out.Agents, item)
 	}
 	return out, nil
 }
 
-func (b *pgAuthorityBackend) loadOwnerAgents(ctx context.Context, tenantID, ownerActorID string) ([]AgentMirrorInput, error) {
-	rows, err := b.pool.Query(ctx, `
-		SELECT ar.actor_id,
-		       COALESCE(ar.agent_management_id, ''),
-		       a.display_name,
-		       ar.description,
-		       ar.instructions,
-		       ar.agent_type,
-		       ar.status,
-		       COALESCE(ar.helper_purpose, ''),
-		       ar.helper_rule,
-		       COALESCE(ar.avatar_key, ''),
-		       ar.configuration_revision,
-		       ar.inherit_shared_mcps,
-		       ar.updated_at
-		FROM agent_registrations ar
-		JOIN actors a ON a.id = ar.actor_id AND a.tenant_id = ar.tenant_id
-		WHERE ar.tenant_id = $1
-		  AND (ar.created_by_actor_id = $2 OR (ar.agent_type = 'anotherme' AND ar.represented_human_actor_id = $2))
-		  AND ar.status IN ('active', 'archived')
-		ORDER BY CASE WHEN ar.agent_type = 'anotherme' THEN 0 ELSE 1 END,
-		         a.created_at ASC,
-		         ar.actor_id ASC
-	`, tenantID, ownerActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]AgentMirrorInput, 0)
-	for rows.Next() {
-		var item AgentMirrorInput
-		var updatedAt pgtype.Timestamptz
-		if scanErr := rows.Scan(
-			&item.ActorID,
-			&item.AgentManagementID,
-			&item.DisplayName,
-			&item.Description,
-			&item.Instructions,
-			&item.AgentType,
-			&item.Status,
-			&item.HelperPurpose,
-			&item.HelperRule,
-			&item.AvatarKey,
-			&item.ConfigurationRevision,
-			&item.InheritSharedMCPs,
-			&updatedAt,
-		); scanErr != nil {
-			return nil, scanErr
-		}
-		if updatedAt.Valid {
-			item.UpdatedAt = updatedAt.Time.UTC()
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
+func isActiveReadableAgentType(agent AgentMirrorInput) bool {
+	return agent.Status == "active" && (agent.AgentType == "general" || agent.AgentType == "anotherme")
 }
 
-func (b *pgAuthorityBackend) loadAgentRoutines(ctx context.Context, tenantID, ownerActorID, agentActorID string) ([]RoutineMirrorItem, error) {
-	rows, err := b.pool.Query(ctx, `
-		SELECT rr.id, rr.room_id, rr.name, COALESCE(rr.cadence_kind, ''), rr.timezone, COALESCE(rr.cron_expression, ''),
-		       rr.hour, rr.minute, rr.weekdays, rr.interval_minutes, rr.instruction,
-		       COALESCE(rr.model_override, ''), rr.enabled,
-		       (rr.precheck_command IS NOT NULL AND rr.precheck_command <> '') AS has_precheck
-		FROM room_reminders rr
-		JOIN rooms rm ON rm.id = rr.room_id AND rm.tenant_id = rr.tenant_id AND rm.deleted_at IS NULL
-		JOIN active_room_members arm ON arm.room_id = rr.room_id AND arm.tenant_id = rr.tenant_id AND arm.actor_id = $3
-		WHERE rr.tenant_id = $1
-		  AND (rr.mention_actor_id = $2 OR rr.template_agent_actor_id = $2)
-		  AND rr.cadence_kind IN ('daily', 'weekly', 'every_n_minutes', 'cron')
-		ORDER BY rr.created_at ASC, rr.id ASC
-	`, tenantID, agentActorID, ownerActorID)
-	if err != nil {
-		return nil, err
+func validMCPIdentifier(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
 	}
-	defer rows.Close()
-
-	out := make([]RoutineMirrorItem, 0)
-	for rows.Next() {
-		var item RoutineMirrorItem
-		var hour, minute, intervalMinutes pgtype.Int4
-		if scanErr := rows.Scan(
-			&item.ID,
-			&item.RoomID,
-			&item.Name,
-			&item.CadenceKind,
-			&item.Timezone,
-			&item.CronExpression,
-			&hour,
-			&minute,
-			&item.Weekdays,
-			&intervalMinutes,
-			&item.Instruction,
-			&item.ModelOverride,
-			&item.Enabled,
-			&item.HasPrecheck,
-		); scanErr != nil {
-			return nil, scanErr
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return false
 		}
-		if hour.Valid {
-			v := hour.Int32
-			item.Hour = &v
-		}
-		if minute.Valid {
-			v := minute.Int32
-			item.Minute = &v
-		}
-		if intervalMinutes.Valid {
-			v := intervalMinutes.Int32
-			item.IntervalMinutes = &v
-		}
-		out = append(out, item)
 	}
-	return out, rows.Err()
+	return true
 }
 
-func (b *pgAuthorityBackend) loadAgentWebhookNames(ctx context.Context, tenantID, agentActorID string) ([]string, error) {
-	rows, err := b.pool.Query(ctx, `
-		SELECT name FROM webhook_endpoints
-		WHERE tenant_id = $1 AND target_agent_id = $2
-		ORDER BY name ASC
-	`, tenantID, agentActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	names := make([]string, 0)
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	return names, rows.Err()
-}
-
-func (b *pgAuthorityBackend) loadAgentConnectorKeys(ctx context.Context, tenantID, agentActorID string) ([]string, error) {
-	rows, err := b.pool.Query(ctx, `
-		SELECT DISTINCT COALESCE(NULLIF(conn.toolkit_slug, ''), conn.provider)
-		FROM external_connection_agent_grants g
-		JOIN external_connections conn ON conn.id = g.connection_id
-		WHERE g.tenant_id = $1
-		  AND g.agent_actor_id = $2
-		  AND g.status = 'active'
-		  AND conn.status = 'active'
-		ORDER BY 1 ASC
-	`, tenantID, agentActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	keys := make([]string, 0)
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		if trimmed := strings.TrimSpace(key); trimmed != "" {
-			keys = append(keys, trimmed)
-		}
-	}
-	return keys, rows.Err()
-}
-
-func (b *pgAuthorityBackend) loadBoundSkills(ctx context.Context, queries *store.Queries, tenantID, agentActorID string) ([]SkillMirrorPackage, error) {
-	if b.artifacts == nil {
-		return nil, nil
-	}
-	skillBindingQuery := store.ListAgentSkillBindingsParams{
-		AgentActorID: agentActorID,
+func (b *pgAuthorityBackend) loadOwnerAgents(ctx context.Context, queries *store.Queries, tenantID, ownerActorID string) ([]AgentMirrorInput, error) {
+	rows, err := queries.ListVaultMirrorOwnerAgents(ctx, store.ListVaultMirrorOwnerAgentsParams{
 		TenantID:     tenantID,
-	}
-	bindings, err := queries.ListAgentSkillBindings(ctx, skillBindingQuery)
+		OwnerActorID: ownerActorID,
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]SkillMirrorPackage, 0, len(bindings))
-	for _, binding := range bindings {
-		if !binding.Enabled {
-			continue
+
+	out := make([]AgentMirrorInput, 0, len(rows))
+	for _, row := range rows {
+		item := AgentMirrorInput{
+			ActorID:               row.ActorID,
+			AgentManagementID:     row.AgentManagementID,
+			DisplayName:           row.DisplayName,
+			Description:           row.Description,
+			Instructions:          row.Instructions,
+			AgentType:             row.AgentType,
+			Status:                row.Status,
+			HelperPurpose:         row.HelperPurpose,
+			HelperRule:            row.HelperRule,
+			AvatarKey:             row.AvatarKey,
+			ConfigurationRevision: row.ConfigurationRevision,
+			InheritSharedMCPs:     row.InheritSharedMcps,
 		}
-		var manifestID, skillName string
-		err := b.pool.QueryRow(ctx, `
-			SELECT m.manifest_id, sk.name
-			FROM skill_manifests m
-			JOIN skills sk ON sk.skill_id = m.skill_id
-			WHERE m.skill_id = $1
-			  AND m.manifest_version = $2
-			  AND m.package_state = 'sealed'
-			  AND m.state = 'active'
-			LIMIT 1
-		`, binding.SkillID, binding.ManifestVersion).Scan(&manifestID, &skillName)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
+		if row.UpdatedAt.Valid {
+			item.UpdatedAt = row.UpdatedAt.Time.UTC()
 		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+type vaultMirrorMemoryFields struct {
+	Summary string `json:"summary"`
+	Memory  string `json:"memory"`
+}
+
+func (b *pgAuthorityBackend) loadAgentMemoriesBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentManagementIDs []string,
+) (map[string]httpapi.AgentMemoryState, error) {
+	if len(agentManagementIDs) == 0 {
+		return map[string]httpapi.AgentMemoryState{}, nil
+	}
+	chunkSize := b.chunkSize()
+	memRowsByID := make(map[string]store.AgentMemory, len(agentManagementIDs))
+	journalsByID := make(map[string][]store.AgentMemoryJournalEntry, len(agentManagementIDs))
+	updatedAtByID := make(map[string]time.Time, len(agentManagementIDs))
+
+	for start := 0; start < len(agentManagementIDs); start += chunkSize {
+		chunk := agentManagementIDs[start:min(start+chunkSize, len(agentManagementIDs))]
+		memRows, err := queries.ListVaultMirrorAgentMemories(ctx, store.ListVaultMirrorAgentMemoriesParams{
+			TenantID:           tenantID,
+			AgentManagementIds: chunk,
+		})
 		if err != nil {
 			return nil, err
 		}
-		if !safeSkillDirPattern.MatchString(skillName) {
-			continue
+		for _, row := range memRows {
+			memRowsByID[row.AgentID] = row
 		}
-		fileRows, err := queries.ListAgentSkillPackageFiles(ctx, manifestID)
+
+		journalRows, err := queries.ListVaultMirrorAgentMemoryJournalEntries(ctx, store.ListVaultMirrorAgentMemoryJournalEntriesParams{
+			TenantID:           tenantID,
+			AgentManagementIds: chunk,
+		})
 		if err != nil {
 			return nil, err
+		}
+		for _, entry := range journalRows {
+			journalsByID[entry.AgentID] = append(journalsByID[entry.AgentID], entry)
+		}
+
+		revRows, err := queries.ListVaultMirrorAgentMemoryLatestRevisionTimes(ctx, store.ListVaultMirrorAgentMemoryLatestRevisionTimesParams{
+			TenantID:           tenantID,
+			AgentManagementIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, rev := range revRows {
+			if rev.CreatedAt.Valid {
+				updatedAtByID[rev.AgentID] = rev.CreatedAt.Time.UTC()
+			}
+		}
+	}
+
+	out := make(map[string]httpapi.AgentMemoryState, len(agentManagementIDs))
+	for _, mgmtID := range agentManagementIDs {
+		var revision int
+		var fields vaultMirrorMemoryFields
+		if row, ok := memRowsByID[mgmtID]; ok {
+			revision = int(row.Revision)
+			if len(row.Document) > 0 {
+				_ = json.Unmarshal(row.Document, &fields)
+			}
+		}
+		months, _ := agentruntimestate.RenderMonthlyJournals(journalsByID[mgmtID])
+		state := httpapi.AgentMemoryState{
+			Revision:      revision,
+			Summary:       fields.Summary,
+			Memory:        fields.Memory,
+			JournalMonths: months,
+		}
+		if ts, ok := updatedAtByID[mgmtID]; ok {
+			tsCopy := ts
+			state.UpdatedAt = &tsCopy
+		}
+		out[mgmtID] = state
+	}
+	return out, nil
+}
+
+func defaultLookAroundMirrorDoc() LookAroundMirrorDoc {
+	return LookAroundMirrorDoc{
+		Enabled:                  false,
+		CadencePreset:            lookaround.DefaultCadencePreset,
+		IntervalHours:            lookaround.DefaultIntervalHours,
+		WeekdaysOnly:             true,
+		ActiveHoursStart:         lookaround.DefaultActiveHoursStart,
+		ActiveHoursEnd:           lookaround.DefaultActiveHoursEnd,
+		Timezone:                 lookaround.DefaultTimezone,
+		MaxDurationSec:           lookaround.DefaultMaxDurationSec,
+		MaxActiveSuggestions:     lookaround.DefaultMaxActiveSuggestions,
+		FeaturedSuggestionsLimit: lookaround.DefaultFeaturedSuggestionsLimit,
+		ScopeRepos:               []string{},
+		ScopeChannels:            []string{},
+	}
+}
+
+func (b *pgAuthorityBackend) loadLookAroundConfigsBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+) (map[string]LookAroundMirrorDoc, error) {
+	if len(agentActorIDs) == 0 {
+		return map[string]LookAroundMirrorDoc{}, nil
+	}
+	chunkSize := b.chunkSize()
+	out := make(map[string]LookAroundMirrorDoc, len(agentActorIDs))
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		rows, err := queries.ListVaultMirrorAgentLookAroundConfigs(ctx, store.ListVaultMirrorAgentLookAroundConfigsParams{
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.AgentActorID] = LookAroundMirrorDoc{
+				Enabled:                  row.Enabled,
+				CadencePreset:            row.CadencePreset,
+				IntervalHours:            int(row.IntervalHours),
+				WeekdaysOnly:             row.WeekdaysOnly,
+				ActiveHoursStart:         int(row.ActiveHoursStart),
+				ActiveHoursEnd:           int(row.ActiveHoursEnd),
+				Timezone:                 row.Timezone,
+				MaxDurationSec:           int(row.MaxDurationSec),
+				MaxActiveSuggestions:     int(row.MaxActiveSuggestions),
+				FeaturedSuggestionsLimit: int(row.FeaturedSuggestionsLimit),
+				ScopeRepos:               decodeJSONStringSlice(row.ScopeReposJson),
+				ScopeChannels:            decodeJSONStringSlice(row.ScopeChannelsJson),
+			}
+		}
+	}
+	return out, nil
+}
+
+func (b *pgAuthorityBackend) loadAgentRoutinesBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, ownerActorID string,
+	agentActorIDs []string,
+) (map[string][]RoutineMirrorItem, error) {
+	if len(agentActorIDs) == 0 {
+		return map[string][]RoutineMirrorItem{}, nil
+	}
+	chunkSize := b.chunkSize()
+	out := make(map[string][]RoutineMirrorItem, len(agentActorIDs))
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		chunkSet := make(map[string]struct{}, len(chunk))
+		for _, id := range chunk {
+			chunkSet[id] = struct{}{}
+		}
+		rows, err := queries.ListVaultMirrorAgentRoutines(ctx, store.ListVaultMirrorAgentRoutinesParams{
+			OwnerActorID:  ownerActorID,
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			item := RoutineMirrorItem{
+				ID:             row.ID,
+				RoomID:         row.RoomID,
+				Name:           row.Name,
+				CadenceKind:    row.CadenceKind,
+				Timezone:       row.Timezone,
+				CronExpression: row.CronExpression,
+				Weekdays:       row.Weekdays,
+				Instruction:    row.Instruction,
+				ModelOverride:  row.ModelOverride,
+				Enabled:        row.Enabled,
+				HasPrecheck:    row.HasPrecheck,
+			}
+			if row.Hour.Valid {
+				v := row.Hour.Int32
+				item.Hour = &v
+			}
+			if row.Minute.Valid {
+				v := row.Minute.Int32
+				item.Minute = &v
+			}
+			if row.IntervalMinutes.Valid {
+				v := row.IntervalMinutes.Int32
+				item.IntervalMinutes = &v
+			}
+			if _, ok := chunkSet[row.MentionActorID]; ok {
+				out[row.MentionActorID] = append(out[row.MentionActorID], item)
+			}
+			if row.TemplateAgentActorID != "" && row.TemplateAgentActorID != row.MentionActorID {
+				if _, ok := chunkSet[row.TemplateAgentActorID]; ok {
+					out[row.TemplateAgentActorID] = append(out[row.TemplateAgentActorID], item)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (b *pgAuthorityBackend) loadMCPServersBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+) (map[string][]httpapi.AgentMcpServer, []httpapi.AgentMcpServer, error) {
+	if len(agentActorIDs) == 0 {
+		return map[string][]httpapi.AgentMcpServer{}, []httpapi.AgentMcpServer{}, nil
+	}
+	sharedRows, err := queries.ListTenantSharedMCPServers(ctx, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	shared := projectVaultMirrorMCPServers(sharedRows)
+
+	chunkSize := b.chunkSize()
+	ownedByActor := make(map[string][]httpapi.AgentMcpServer, len(agentActorIDs))
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		rows, err := queries.ListVaultMirrorAgentOwnedMCPServers(ctx, store.ListVaultMirrorAgentOwnedMCPServersParams{
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, row := range rows {
+			if !row.AgentActorID.Valid {
+				continue
+			}
+			actorID := row.AgentActorID.String
+			ownedByActor[actorID] = append(ownedByActor[actorID], projectVaultMirrorMCPServer(row))
+		}
+	}
+	return ownedByActor, shared, nil
+}
+
+func projectVaultMirrorMCPServers(rows []store.AgentMcpServer) []httpapi.AgentMcpServer {
+	out := make([]httpapi.AgentMcpServer, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, projectVaultMirrorMCPServer(row))
+	}
+	return out
+}
+
+func projectVaultMirrorMCPServer(row store.AgentMcpServer) httpapi.AgentMcpServer {
+	var previews []mcpserver.SecretMetadata
+	if len(row.SecretMetadataJson) > 0 {
+		_ = json.Unmarshal(row.SecretMetadataJson, &previews)
+	}
+	publicPreviews := make([]httpapi.AgentMcpSecretPreview, 0, len(previews))
+	for _, p := range previews {
+		publicPreviews = append(publicPreviews, httpapi.AgentMcpSecretPreview{
+			Key:           p.Key,
+			Kind:          httpapi.AgentMcpSecretPreviewKind(p.Kind),
+			MaskedPreview: p.MaskedPreview,
+		})
+	}
+	item := httpapi.AgentMcpServer{
+		McpServerId:    row.McpServerID,
+		Scope:          httpapi.AgentMcpServerScope(row.Scope),
+		Name:           row.Name,
+		Transport:      httpapi.AgentMcpTransport(row.Transport),
+		Args:           decodeJSONStringSlice(row.ArgsJson),
+		AllowedTools:   decodeJSONStringSlice(row.AllowedToolsJson),
+		AuthConfigured: len(row.HeadersCiphertext) > 0 || len(row.EnvCiphertext) > 0,
+		SecretPreviews: publicPreviews,
+		Enabled:        row.Enabled,
+		CreatedAt:      row.CreatedAt.Time,
+		UpdatedAt:      row.UpdatedAt.Time,
+	}
+	if row.AgentActorID.Valid {
+		id := row.AgentActorID.String
+		item.AgentActorId = &id
+	}
+	if row.Url.Valid {
+		u := row.Url.String
+		item.Url = &u
+	}
+	if row.Command.Valid {
+		c := row.Command.String
+		item.Command = &c
+	}
+	return item
+}
+
+func decodeJSONStringSlice(raw []byte) []string {
+	var out []string
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func (b *pgAuthorityBackend) loadAgentWebhookNamesBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+) (map[string][]string, error) {
+	if len(agentActorIDs) == 0 {
+		return map[string][]string{}, nil
+	}
+	chunkSize := b.chunkSize()
+	out := make(map[string][]string, len(agentActorIDs))
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		rows, err := queries.ListVaultMirrorAgentWebhookNames(ctx, store.ListVaultMirrorAgentWebhookNamesParams{
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.AgentActorID] = append(out[row.AgentActorID], row.Name)
+		}
+	}
+	return out, nil
+}
+
+func (b *pgAuthorityBackend) loadAgentConnectorKeysBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+) (map[string][]string, error) {
+	if len(agentActorIDs) == 0 {
+		return map[string][]string{}, nil
+	}
+	chunkSize := b.chunkSize()
+	out := make(map[string][]string, len(agentActorIDs))
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		rows, err := queries.ListVaultMirrorAgentConnectorKeys(ctx, store.ListVaultMirrorAgentConnectorKeysParams{
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if trimmed := strings.TrimSpace(row.ConnectorKey); trimmed != "" {
+				out[row.AgentActorID] = append(out[row.AgentActorID], trimmed)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (b *pgAuthorityBackend) loadBoundSkillsBatch(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+) (map[string][]SkillMirrorPackage, error) {
+	if b.artifacts == nil || len(agentActorIDs) == 0 {
+		return map[string][]SkillMirrorPackage{}, nil
+	}
+	chunkSize := b.chunkSize()
+	bindings := make([]store.ListVaultMirrorAgentBoundSkillsRow, 0)
+	manifestIDSet := make(map[string]struct{})
+	manifestIDs := make([]string, 0)
+
+	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
+		rows, err := queries.ListVaultMirrorAgentBoundSkills(ctx, store.ListVaultMirrorAgentBoundSkillsParams{
+			TenantID:      tenantID,
+			AgentActorIds: chunk,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if !row.Enabled || !safeSkillDirPattern.MatchString(row.SkillName) {
+				continue
+			}
+			bindings = append(bindings, row)
+			if _, seen := manifestIDSet[row.ManifestID]; !seen {
+				manifestIDSet[row.ManifestID] = struct{}{}
+				manifestIDs = append(manifestIDs, row.ManifestID)
+			}
+		}
+	}
+	if len(manifestIDs) == 0 {
+		return map[string][]SkillMirrorPackage{}, nil
+	}
+
+	fileRowsByManifest := make(map[string][]store.ListVaultMirrorSkillPackageFilesByManifestIDsRow, len(manifestIDs))
+	for start := 0; start < len(manifestIDs); start += chunkSize {
+		chunk := manifestIDs[start:min(start+chunkSize, len(manifestIDs))]
+		fileRows, err := queries.ListVaultMirrorSkillPackageFilesByManifestIDs(ctx, store.ListVaultMirrorSkillPackageFilesByManifestIDsParams{
+			ManifestIds: chunk,
+			TenantID:    tenantID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range fileRows {
+			fileRowsByManifest[row.ManifestID] = append(fileRowsByManifest[row.ManifestID], row)
+		}
+	}
+
+	filesByManifest := make(map[string]map[string][]byte, len(manifestIDs))
+	for _, manifestID := range manifestIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fileRows := fileRowsByManifest[manifestID]
+		if len(fileRows) == 0 {
+			continue
 		}
 		files := make(map[string][]byte, len(fileRows))
 		for _, row := range fileRows {
@@ -559,14 +955,27 @@ func (b *pgAuthorityBackend) loadBoundSkills(ctx context.Context, queries *store
 			files[cleanRel] = data
 		}
 		if len(files) > 0 {
-			out = append(out, SkillMirrorPackage{
-				SkillID:         binding.SkillID,
-				Name:            skillName,
-				ManifestVersion: binding.ManifestVersion,
-				Enabled:         binding.Enabled,
-				Files:           files,
-			})
+			filesByManifest[manifestID] = files
 		}
+	}
+
+	out := make(map[string][]SkillMirrorPackage, len(agentActorIDs))
+	for _, binding := range bindings {
+		files := filesByManifest[binding.ManifestID]
+		if len(files) == 0 {
+			continue
+		}
+		clonedFiles := make(map[string][]byte, len(files))
+		for pathKey, content := range files {
+			clonedFiles[pathKey] = slices.Clone(content)
+		}
+		out[binding.AgentActorID] = append(out[binding.AgentActorID], SkillMirrorPackage{
+			SkillID:         binding.SkillID,
+			Name:            binding.SkillName,
+			ManifestVersion: binding.ManifestVersion,
+			Enabled:         binding.Enabled,
+			Files:           clonedFiles,
+		})
 	}
 	return out, nil
 }

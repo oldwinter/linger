@@ -400,6 +400,51 @@ func (q *Queries) ListMessageCards(ctx context.Context, messageIds []string) ([]
 	return items, nil
 }
 
+const listMessageCardsByTenant = `-- name: ListMessageCardsByTenant :many
+SELECT message_id,tenant_id,room_id,work_item_id,
+       decision_owner_actor_id,card_type,intent,version,created_at,updated_at
+FROM message_cards
+WHERE tenant_id=$1::text
+  AND message_id=ANY($2::text[])
+ORDER BY array_position($2::text[],message_id)
+`
+
+type ListMessageCardsByTenantParams struct {
+	TenantID   string   `json:"tenant_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+func (q *Queries) ListMessageCardsByTenant(ctx context.Context, arg ListMessageCardsByTenantParams) ([]MessageCard, error) {
+	rows, err := q.db.Query(ctx, listMessageCardsByTenant, arg.TenantID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MessageCard{}
+	for rows.Next() {
+		var i MessageCard
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.WorkItemID,
+			&i.DecisionOwnerActorID,
+			&i.CardType,
+			&i.Intent,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const resolveCreationApprovalAgentSource = `-- name: ResolveCreationApprovalAgentSource :one
 SELECT room.tenant_id,agent.id AS agent_actor_id,agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,agent.account_id AS agent_account_id,

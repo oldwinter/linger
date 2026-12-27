@@ -108,11 +108,12 @@ func (tx *hardeningFakeTx) Exec(_ context.Context, sql string, args ...any) (pgc
 		docs := args[0].([]string)
 		tx.record("lock_docs:" + strings.Join(docs, ","))
 		return pgconn.NewCommandTag("SELECT 1"), nil
-	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessage "):
+	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessages "):
+		presentations := args[3].([]string)
 		tx.mu.Lock()
-		tx.storedHistMsgs = append(tx.storedHistMsgs, string(args[3].([]byte)))
+		tx.storedHistMsgs = append(tx.storedHistMsgs, presentations...)
 		tx.mu.Unlock()
-		return pgconn.NewCommandTag("INSERT 0 1"), nil
+		return pgconn.NewCommandTag(fmt.Sprintf("INSERT 0 %d", len(presentations))), nil
 	default:
 		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec SQL: %s", sql)
 	}

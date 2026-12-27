@@ -69,9 +69,8 @@ func (s *Service) GetStyleProfile(ctx context.Context, accountID, tenantID strin
 	if err != nil {
 		return StyleProfileRecord{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	body, updatedAt, ok, err := s.loadStyleProfileLocked(owner)
 	if err != nil {
@@ -109,9 +108,8 @@ func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawM
 	if err != nil {
 		return StyleProfileRecord{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	// Capture a reversible Time Machine snapshot before mutating style-profile.md.
 	if ws, wsErr := s.backend.CollectWorkspace(ctx, owner); wsErr == nil {

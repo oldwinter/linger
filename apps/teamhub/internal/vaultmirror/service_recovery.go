@@ -14,9 +14,8 @@ func (s *Service) ListSnapshots(ctx context.Context, accountID, tenantID string,
 	if err != nil {
 		return SnapshotListPage{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	return ListSnapshots(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), filter)
 }
 
@@ -26,9 +25,8 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
@@ -86,9 +84,8 @@ func (s *Service) GetSnapshotDetail(ctx context.Context, accountID, tenantID, sn
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	m, err := GetSnapshot(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID)
 	if err != nil {
 		return SnapshotDetail{}, err
@@ -102,9 +99,8 @@ func (s *Service) UpdateSnapshot(ctx context.Context, accountID, tenantID, snaps
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	m, err := UpdateSnapshotMeta(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID, note, pinned)
 	if err != nil {
 		return SnapshotDetail{}, err
@@ -118,9 +114,8 @@ func (s *Service) DeleteSnapshot(ctx context.Context, accountID, tenantID, snaps
 	if err != nil {
 		return err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 	return DeleteSnapshot(s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID), snapshotID)
 }
 
@@ -131,9 +126,8 @@ func (s *Service) DiffSnapshot(ctx context.Context, accountID, tenantID, snapsho
 	if err != nil {
 		return SnapshotDiffResult{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 	snap, err := GetSnapshot(recoveryDir, snapshotID)
@@ -286,9 +280,8 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	mu := s.coordinator.lockForOwner(owner.TenantID, owner.OwnerActorID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
+	defer unlock()
 
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 	snap, err := GetSnapshot(recoveryDir, snapshotID)
