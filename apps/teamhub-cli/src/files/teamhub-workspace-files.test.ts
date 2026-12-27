@@ -49,17 +49,20 @@ afterEach(async () => {
     .mockImplementation(actualHostFS.replaceHostFile);
   vi.mocked(fs.open).mockReset().mockImplementation(actualFS.open);
   vi.mocked(fs.rename).mockReset().mockImplementation(actualFS.rename);
-  await lockRegistry.releaseAll({ force: true });
-  await Promise.all(
-    roots.splice(0).map((root) =>
-      rm(root, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 50,
-      }),
-    ),
-  );
+  try {
+    await lockRegistry.releaseAll({ force: true });
+  } finally {
+    await Promise.all(
+      roots.splice(0).map((root) =>
+        rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 50,
+        }),
+      ),
+    );
+  }
 });
 async function fixture(runtimeWorkspacePath?: string) {
   const root = await realpath(

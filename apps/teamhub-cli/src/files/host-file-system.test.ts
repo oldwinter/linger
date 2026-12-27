@@ -24,7 +24,11 @@ import {
   type WindowsHelperExecResult,
 } from "./host-file-system.js";
 import { TeamHubFileError } from "./teamhub-working-copies.js";
-import { createWindowsFileLockRegistry } from "./windows-file-lock.test-helper.js";
+import {
+  createWindowsFileLockRegistry,
+  defaultForceKillChild,
+  type WindowsFileLockRegistry,
+} from "./windows-file-lock.test-helper.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -38,6 +42,13 @@ const link = vi.mocked(fs.link);
 const platform = process.platform;
 const roots: string[] = [];
 const lockRegistry = createWindowsFileLockRegistry();
+const trackedRegistries = new Set<WindowsFileLockRegistry>();
+
+function trackLockRegistry(): WindowsFileLockRegistry {
+  const registry = createWindowsFileLockRegistry();
+  trackedRegistries.add(registry);
+  return registry;
+}
 
 function stubPlatform(value: NodeJS.Platform) {
   Object.defineProperty(process, "platform", { value, configurable: true });
@@ -58,17 +69,34 @@ afterEach(async () => {
   vi.useRealTimers();
   rename.mockReset().mockImplementation(actual.rename);
   link.mockReset().mockImplementation(actual.link);
-  await lockRegistry.releaseAll({ force: true });
-  await Promise.all(
-    roots.splice(0).map((value) =>
-      rm(value, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 50,
-      }),
-    ),
-  );
+  const registries = [lockRegistry, ...trackedRegistries];
+  trackedRegistries.clear();
+  try {
+    const settled = await Promise.allSettled(
+      registries.map((registry) => registry.releaseAll({ force: true })),
+    );
+    const failures = settled.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(
+        failures,
+        `Failed to clean up ${String(failures.length)} lock registries`,
+      );
+    }
+  } finally {
+    await Promise.all(
+      roots.splice(0).map((value) =>
+        rm(value, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 50,
+        }),
+      ),
+    );
+  }
 });
 
 describe("replaceHostFile", () => {
@@ -361,118 +389,208 @@ describe("createHostFileExclusive", () => {
 
 describe("Windows file lock test helper lifecycle", () => {
   it("tracks a lock until exit and shares one idempotent release promise on graceful exit", async () => {
-    const registry = createWindowsFileLockRegistry();
-    try {
-      const lock = await registry.acquireLockProcess({
-        command: process.execPath,
-        args: [
-          "-e",
-          "process.stdin.once('data', () => process.exit(0)); process.stdin.once('end', () => process.exit(0)); process.stdout.write('held\\n');",
-        ],
-        label: "graceful-exit-fixture",
-      });
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess({
+      command: process.execPath,
+      args: [
+        "-e",
+        "process.stdin.once('data', () => process.exit(0)); process.stdin.once('end', () => process.exit(0)); process.stdout.write('held\\n');",
+      ],
+      label: "graceful-exit-fixture",
+    });
 
-      const pid = lock.pid!;
-      expect(pid).toBeTypeOf("number");
-      expect(registry.size).toBe(1);
-      expect(registry.has(lock)).toBe(true);
+    const pid = lock.pid!;
+    expect(pid).toBeTypeOf("number");
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
 
-      const first = lock.release();
-      const second = lock.release();
-      expect(second).toBe(first);
-      expect(await first).toBe(0);
-      expect(registry.size).toBe(0);
-      expect(registry.has(lock)).toBe(false);
-      expect(() => process.kill(pid, 0)).toThrow();
-    } finally {
-      await registry.releaseAll({ force: true });
-    }
+    const first = lock.release();
+    const second = lock.release();
+    expect(second).toBe(first);
+    expect(await first).toBe(0);
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("keeps a stuck child registered until exit and escalates release to force-kill after grace timeout", async () => {
-    const registry = createWindowsFileLockRegistry();
-    try {
-      const lock = await registry.acquireLockProcess(
-        {
-          command: process.execPath,
-          args: [
-            "-e",
-            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
-          ],
-          label: "stuck-eof-fixture",
-        },
-        { gracefulExitMs: 120, forceKillMs: 2_000 },
-      );
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "stuck-eof-fixture",
+      },
+      { gracefulExitMs: 120, forceKillMs: 2_000 },
+    );
 
-      const pid = lock.pid!;
-      expect(pid).toBeTypeOf("number");
-      expect(registry.size).toBe(1);
-      expect(registry.has(lock)).toBe(true);
+    const pid = lock.pid!;
+    expect(pid).toBeTypeOf("number");
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
 
-      const releasing = lock.release();
-      const concurrent = lock.release();
-      expect(concurrent).toBe(releasing);
-      // Must stay tracked after stdin EOF until the child actually terminates.
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(registry.size).toBe(1);
-      expect(registry.has(lock)).toBe(true);
+    const releasing = lock.release();
+    const concurrent = lock.release();
+    expect(concurrent).toBe(releasing);
+    // Must stay tracked after stdin EOF until the child actually terminates.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
 
-      await releasing;
+    await releasing;
 
-      expect(registry.size).toBe(0);
-      expect(registry.has(lock)).toBe(false);
-      expect(() => process.kill(pid, 0)).toThrow();
-    } finally {
-      await registry.releaseAll({ force: true });
-    }
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("force-kills a lock still in graceful release when teardown runs after an interruption", async () => {
-    const registry = createWindowsFileLockRegistry();
-    try {
-      const lock = await registry.acquireLockProcess(
-        {
-          command: process.execPath,
-          args: [
-            "-e",
-            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
-          ],
-          label: "interrupted-release-fixture",
-        },
-        { gracefulExitMs: 30_000, forceKillMs: 2_000 },
-      );
+    const registry = trackLockRegistry();
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "interrupted-release-fixture",
+      },
+      { gracefulExitMs: 30_000, forceKillMs: 2_000 },
+    );
 
-      const pid = lock.pid!;
-      const graceful = lock.release();
-      await new Promise((resolve) => setTimeout(resolve, 25));
+    const pid = lock.pid!;
+    const graceful = lock.release();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(registry.size).toBe(1);
+    expect(registry.has(lock)).toBe(true);
+
+    await registry.releaseAll({ force: true });
+    await graceful;
+
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("retries failed force-kill attempts after transient EPERM or false returns", async () => {
+    const registry = trackLockRegistry();
+    let killAttempts = 0;
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "transient-kill-error-fixture",
+      },
+      {
+        gracefulExitMs: 50,
+        killRetryIntervalMs: 30,
+        forceKillMs: 2_000,
+        killChild: (child) => {
+          killAttempts += 1;
+          if (killAttempts === 1) throw errno("EPERM");
+          if (killAttempts === 2) return false;
+          return defaultForceKillChild(child);
+        },
+      },
+    );
+
+    const pid = lock.pid!;
+    await lock.release();
+
+    expect(killAttempts).toBe(3);
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("rejects with the surviving PID when force-kill keeps failing and still retries on a later sweep", async () => {
+    const registry = trackLockRegistry();
+    let allowRealKill = false;
+    let killAttempts = 0;
+    const lock = await registry.acquireLockProcess(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+        ],
+        label: "surviving-pid-fixture",
+      },
+      {
+        gracefulExitMs: 20,
+        killRetryIntervalMs: 30,
+        forceKillMs: 120,
+        killChild: (child) => {
+          killAttempts += 1;
+          if (!allowRealKill) throw errno("EPERM");
+          return defaultForceKillChild(child);
+        },
+      },
+    );
+
+    const pid = lock.pid!;
+    try {
+      await expect(lock.release({ force: true })).rejects.toThrow(
+        new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+      );
+      expect(killAttempts).toBeGreaterThanOrEqual(2);
       expect(registry.size).toBe(1);
       expect(registry.has(lock)).toBe(true);
+      expect(() => process.kill(pid, 0)).not.toThrow();
 
-      await registry.releaseAll({ force: true });
-      await graceful;
-
-      expect(registry.size).toBe(0);
-      expect(registry.has(lock)).toBe(false);
-      expect(() => process.kill(pid, 0)).toThrow();
+      await expect(registry.releaseAll({ force: true })).rejects.toThrow(
+        new RegExp(`pid=${String(pid)}.*survived force-kill`, "u"),
+      );
+      expect(registry.size).toBe(1);
     } finally {
+      allowRealKill = true;
       await registry.releaseAll({ force: true });
     }
+
+    expect(registry.size).toBe(0);
+    expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("tracks a child stalled before emitting held and reaps it via releaseAll", async () => {
+    const registry = trackLockRegistry();
+    const acquiring = registry.acquireLockProcess({
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 60000);"],
+      label: "stalled-before-held-fixture",
+    });
+    const acquisitionOutcome = expect(acquiring).rejects.toThrow(
+      /before locking stalled-before-held-fixture/u,
+    );
+
+    expect(registry.size).toBe(1);
+    const [stalled] = [...registry];
+    expect(stalled).toBeDefined();
+    const pid = stalled!.pid!;
+    expect(pid).toBeTypeOf("number");
+
+    await registry.releaseAll({ force: true });
+    await acquisitionOutcome;
+    expect(registry.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("unregisters and rejects with stderr when the child exits before emitting held", async () => {
-    const registry = createWindowsFileLockRegistry();
-    try {
-      await expect(
-        registry.acquireLockProcess({
-          command: process.execPath,
-          args: ["-e", "process.stderr.write('boom'); process.exit(7);"],
-          label: "early-exit-fixture",
-        }),
-      ).rejects.toThrow(/code 7.*boom/u);
-      expect(registry.size).toBe(0);
-    } finally {
-      await registry.releaseAll({ force: true });
-    }
+    const registry = trackLockRegistry();
+    await expect(
+      registry.acquireLockProcess({
+        command: process.execPath,
+        args: ["-e", "process.stderr.write('boom'); process.exit(7);"],
+        label: "early-exit-fixture",
+      }),
+    ).rejects.toThrow(/code 7.*boom/u);
+    expect(registry.size).toBe(0);
   });
 });
 

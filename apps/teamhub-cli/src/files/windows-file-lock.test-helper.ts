@@ -8,14 +8,24 @@ import {
 
 const DEFAULT_GRACEFUL_EXIT_MS = 2_000;
 const DEFAULT_FORCE_KILL_MS = 2_000;
+const DEFAULT_KILL_RETRY_INTERVAL_MS = 50;
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
+const realSetInterval = globalThis.setInterval;
+const realClearInterval = globalThis.clearInterval;
 
-type PipedChildProcess = ChildProcessByStdio<Writable, Readable, Readable>;
+export type PipedChildProcess = ChildProcessByStdio<
+  Writable,
+  Readable,
+  Readable
+>;
 
 export interface WindowsFileLockTimingOptions {
   readonly gracefulExitMs?: number;
   readonly forceKillMs?: number;
+  readonly killRetryIntervalMs?: number;
+  readonly killChild?: (child: PipedChildProcess) => boolean;
+  readonly isPidAlive?: (pid: number) => boolean;
 }
 
 export interface LockProcessSpec {
@@ -30,7 +40,7 @@ export interface WindowsFileLock {
   release(options?: { readonly force?: boolean }): Promise<number | null>;
 }
 
-export interface WindowsFileLockRegistry {
+export interface WindowsFileLockRegistry extends Iterable<WindowsFileLock> {
   readonly size: number;
   has(lock: WindowsFileLock): boolean;
   holdWindowsFile(
@@ -50,15 +60,23 @@ function clampPositiveMs(value: number | undefined, fallback: number): number {
     : fallback;
 }
 
-function forceKillChild(child: PipedChildProcess): void {
+function isErrnoCode(error: unknown, code: string): boolean {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
+export function defaultForceKillChild(child: PipedChildProcess): boolean {
+  return process.platform === "win32" ? child.kill() : child.kill("SIGKILL");
+}
+
+function defaultIsPidAlive(pid: number): boolean {
   try {
-    if (process.platform === "win32") {
-      child.kill();
-    } else {
-      child.kill("SIGKILL");
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (isErrnoCode(error, "ESRCH")) {
+      return false;
     }
-  } catch {
-    // Ignore errors if the child already terminated.
+    return true;
   }
 }
 
@@ -77,6 +95,12 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
       options?.forceKillMs,
       DEFAULT_FORCE_KILL_MS,
     );
+    const killRetryIntervalMs = clampPositiveMs(
+      options?.killRetryIntervalMs,
+      DEFAULT_KILL_RETRY_INTERVAL_MS,
+    );
+    const killChild = options?.killChild ?? defaultForceKillChild;
+    const isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
 
     const child = spawn(spec.command, [...spec.args], {
       ...(spec.env ? { env: spec.env } : {}),
@@ -94,20 +118,83 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
     });
 
     let closedSettled = false;
-    let releasePromise: Promise<number | null> | undefined;
+    let inFlightRelease: Promise<number | null> | undefined;
     let resolveRelease: ((code: number | null) => void) | undefined;
+    let rejectRelease: ((error: Error) => void) | undefined;
     let graceTimer: ReturnType<typeof realSetTimeout> | undefined;
+    let killRetryTimer: ReturnType<typeof realSetInterval> | undefined;
     let forceTimer: ReturnType<typeof realSetTimeout> | undefined;
-    let forceKillIssued = false;
+    let lastKillError: unknown;
+    let stdioDestroyed = false;
 
     const clearTimers = () => {
       if (graceTimer !== undefined) {
         realClearTimeout(graceTimer);
         graceTimer = undefined;
       }
+      if (killRetryTimer !== undefined) {
+        realClearInterval(killRetryTimer);
+        killRetryTimer = undefined;
+      }
       if (forceTimer !== undefined) {
         realClearTimeout(forceTimer);
         forceTimer = undefined;
+      }
+    };
+
+    const destroyStdio = () => {
+      if (stdioDestroyed) return;
+      stdioDestroyed = true;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+
+    let resolveClosed!: (code: number | null) => void;
+    const closed = new Promise<number | null>((resolve) => {
+      resolveClosed = resolve;
+    });
+
+    const settleTermination = (code: number | null) => {
+      if (closedSettled) return;
+      closedSettled = true;
+      clearTimers();
+      activeLocks.delete(lock);
+      const resolvePending = resolveRelease;
+      resolveRelease = undefined;
+      rejectRelease = undefined;
+      resolvePending?.(code);
+      resolveClosed(code);
+    };
+
+    const attemptForceKill = (): boolean => {
+      if (closedSettled) return true;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        destroyStdio();
+        return true;
+      }
+      let killed = false;
+      try {
+        killed = killChild(child);
+        if (killed) {
+          lastKillError = undefined;
+        }
+      } catch (error) {
+        lastKillError = error;
+        if (isErrnoCode(error, "ESRCH")) {
+          killed = true;
+        }
+      }
+      if (killed) {
+        destroyStdio();
+      }
+      return killed;
+    };
+
+    const clearKillRetryTimer = () => {
+      if (killRetryTimer !== undefined) {
+        realClearInterval(killRetryTimer);
+        killRetryTimer = undefined;
       }
     };
 
@@ -117,26 +204,55 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
         realClearTimeout(graceTimer);
         graceTimer = undefined;
       }
-      if (!forceKillIssued) {
-        forceKillIssued = true;
-        forceKillChild(child);
-        child.stdin.destroy();
-        child.stdout.destroy();
-        child.stderr.destroy();
+      const killed = attemptForceKill();
+      if (closedSettled) return;
+      if (killed) {
+        clearKillRetryTimer();
+      } else if (killRetryTimer === undefined) {
+        killRetryTimer = realSetInterval(() => {
+          if (closedSettled) {
+            clearTimers();
+            return;
+          }
+          if (attemptForceKill()) {
+            clearKillRetryTimer();
+          }
+        }, killRetryIntervalMs);
+        killRetryTimer.unref();
       }
       if (forceTimer === undefined) {
         forceTimer = realSetTimeout(() => {
-          forceTimer = undefined;
-          resolveRelease?.(child.exitCode);
+          clearTimers();
+          if (closedSettled) return;
+          const pid = child.pid;
+          const stillAlive =
+            child.exitCode === null &&
+            child.signalCode === null &&
+            pid !== undefined &&
+            isPidAlive(pid);
+          if (!stillAlive) {
+            destroyStdio();
+            settleTermination(child.exitCode);
+            return;
+          }
+          const rejectPending = rejectRelease;
+          inFlightRelease = undefined;
+          resolveRelease = undefined;
+          rejectRelease = undefined;
+          const detail =
+            lastKillError instanceof Error ? `: ${lastKillError.message}` : "";
+          rejectPending?.(
+            new Error(
+              `Lock helper process for ${spec.label} (pid=${String(pid)}) survived force-kill after ${String(forceKillMs)}ms${detail}`,
+              lastKillError !== undefined
+                ? { cause: lastKillError }
+                : undefined,
+            ),
+          );
         }, forceKillMs);
         forceTimer.unref();
       }
     };
-
-    let resolveClosed!: (code: number | null) => void;
-    const closed = new Promise<number | null>((resolve) => {
-      resolveClosed = resolve;
-    });
 
     const lock: WindowsFileLock = {
       get pid() {
@@ -144,18 +260,18 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
       },
       release(releaseOptions?: { readonly force?: boolean }) {
         const force = releaseOptions?.force === true;
-        if (releasePromise) {
-          if (force && !closedSettled) {
+        if (closedSettled) {
+          return closed;
+        }
+        if (inFlightRelease) {
+          if (force) {
             escalateForceKill();
           }
-          return releasePromise;
+          return inFlightRelease;
         }
-        if (closedSettled) {
-          releasePromise = closed;
-          return releasePromise;
-        }
-        releasePromise = new Promise<number | null>((resolve) => {
+        inFlightRelease = new Promise<number | null>((resolve, reject) => {
           resolveRelease = resolve;
+          rejectRelease = reject;
         });
         if (!child.stdin.destroyed && !child.stdin.writableEnded) {
           child.stdin.end("\n");
@@ -169,17 +285,8 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
           }, gracefulExitMs);
           graceTimer.unref();
         }
-        return releasePromise;
+        return inFlightRelease;
       },
-    };
-
-    const settleTermination = (code: number | null) => {
-      if (closedSettled) return;
-      closedSettled = true;
-      clearTimers();
-      activeLocks.delete(lock);
-      resolveRelease?.(code);
-      resolveClosed(code);
     };
 
     // Keep the lock registered from spawn until actual child termination.
@@ -235,7 +342,7 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
         child.once("close", onClose);
       });
     } catch (error) {
-      await lock.release({ force: true }).catch(() => null);
+      await lock.release({ force: true }).catch(() => undefined);
       throw error;
     }
 
@@ -272,9 +379,21 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
     readonly force?: boolean;
   }): Promise<void> => {
     const force = options?.force ?? true;
-    await Promise.all(
-      [...activeLocks].map((lock) => lock.release({ force }).catch(() => null)),
+    const settled = await Promise.allSettled(
+      [...activeLocks].map((lock) => lock.release({ force })),
     );
+    const failures = settled.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length === 1) {
+      throw failures[0];
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(
+        failures,
+        `Failed to terminate ${String(failures.length)} lock helper processes`,
+      );
+    }
   };
 
   return {
@@ -283,6 +402,9 @@ export function createWindowsFileLockRegistry(): WindowsFileLockRegistry {
     },
     has(lock) {
       return activeLocks.has(lock);
+    },
+    [Symbol.iterator]() {
+      return activeLocks.values();
     },
     holdWindowsFile,
     acquireLockProcess,
