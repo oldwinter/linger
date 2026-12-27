@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { planChecks, readWorkspace } from "../check-plan.mjs";
+import { DEFAULT_TARGETS as WEB_LINT_DEFAULT_TARGETS } from "../lint-web.mjs";
 
 const gate = join(process.cwd(), "scripts/ci/check-repository-gate.sh");
 const checkPlanCli = join(process.cwd(), "scripts/check-plan.mjs");
@@ -507,9 +508,16 @@ describe("app-linted paths", () => {
         ),
       ) as { scripts?: { lint?: string } };
       const lint = (manifest.scripts?.lint ?? "").split(/\s+/);
-      expect(lint[0]).toBe("eslint");
-      expect(lint).toContain("--max-warnings=0");
-      expect(lint.includes(relative) || lint.includes(".")).toBe(true);
+      if (packageDirectory === "apps/web") {
+        expect(lint[0]).toBe("node");
+        expect(lint[1]).toBe("../../scripts/lint-web.mjs");
+        expect(lint).toContain("--max-warnings=0");
+        expect(WEB_LINT_DEFAULT_TARGETS).toContain(relative);
+      } else {
+        expect(lint[0]).toBe("eslint");
+        expect(lint).toContain("--max-warnings=0");
+        expect(lint.includes(relative) || lint.includes(".")).toBe(true);
+      }
     },
   );
 });
