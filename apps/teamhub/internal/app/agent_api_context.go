@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -105,6 +106,11 @@ func (a *App) agentAPITarget(c *gin.Context) {
 		c.Request = c.Request.WithContext(agentcredential.WithExpectedIdentity(c.Request.Context(), tenants[0], agents[0]))
 	}
 
+	routeSweepAllowed := !isAgentAPI || readOnlySweepAllowedRoute(c.Request.Method, c.FullPath(), c.Request.URL.Path)
+	if !routeSweepAllowed {
+		c.Request = c.Request.WithContext(agentauth.WithReadOnlySweepRouteDenied(c.Request.Context()))
+	}
+
 	if isAgentAPI && strings.HasPrefix(token, agentcredential.RunTokenPrefix) {
 		signingKey := a.signingKey
 		if len(signingKey) == 0 {
@@ -119,9 +125,8 @@ func (a *App) agentAPITarget(c *gin.Context) {
 		ctx := messagecreation.WithRunClaim(c.Request.Context(), claims.RunID)
 		ctx = agentauth.WithTarget(ctx, claims.ContextKind, claims.ContextID)
 		c.Request = c.Request.WithContext(ctx)
-		if claims.PolicyMode == agentcredential.PolicyModeReadOnlySweep &&
-			!readOnlySweepAllowedRoute(c.Request.Method, c.FullPath(), c.Request.URL.Path) {
-			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Operation is forbidden under read_only_sweep policy")
+		if claims.PolicyMode == agentcredential.PolicyModeReadOnlySweep && !routeSweepAllowed {
+			a.writeReadOnlySweepForbidden(c)
 			c.Abort()
 			return
 		}
@@ -141,23 +146,61 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	}
 
 	kinds, ids := c.Request.Header.Values("X-TeamHub-Context-Kind"), c.Request.Header.Values("X-TeamHub-Context-Id")
-	if len(kinds) == 0 && len(ids) == 0 {
-		c.Next()
+	if len(kinds) != 0 || len(ids) != 0 {
+		if len(kinds) != 1 || len(ids) != 1 || ids[0] == "" || len(ids[0]) > 256 || strings.ContainsAny(ids[0], " ,\t\r\n") {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one business context kind and identifier")
+			c.Abort()
+			return
+		}
+		switch kinds[0] {
+		case "room", "task", "document", "thread":
+			c.Request = c.Request.WithContext(agentauth.WithTarget(c.Request.Context(), kinds[0], ids[0]))
+		default:
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Unsupported business context kind")
+			c.Abort()
+			return
+		}
+	}
+
+	if !routeSweepAllowed && !a.enforceLegacyReadOnlySweepRoute(c, token) {
 		return
 	}
-	if len(kinds) != 1 || len(ids) != 1 || ids[0] == "" || len(ids[0]) > 256 || strings.ContainsAny(ids[0], " ,\t\r\n") {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one business context kind and identifier")
-		c.Abort()
-		return
+	c.Next()
+}
+
+type legacyReadOnlySweepChecker interface {
+	IsLegacyReadOnlySweep(ctx context.Context, token string) (bool, error)
+}
+
+var _ legacyReadOnlySweepChecker = (*agentauth.Service)(nil)
+
+func (a *App) writeReadOnlySweepForbidden(c *gin.Context) {
+	a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Operation is forbidden under read_only_sweep policy")
+}
+
+// enforceLegacyReadOnlySweepRoute applies the same route-level read_only_sweep
+// policy gate to legacy th_agent_* tokens that agentAPITarget enforces on
+// signed th_run_* Run Tokens.
+func (a *App) enforceLegacyReadOnlySweepRoute(c *gin.Context, token string) bool {
+	if !strings.HasPrefix(token, "th_agent_") || a.agentAuth == nil {
+		return true
 	}
-	switch kinds[0] {
-	case "room", "task", "document", "thread":
-		c.Request = c.Request.WithContext(agentauth.WithTarget(c.Request.Context(), kinds[0], ids[0]))
-		c.Next()
-	default:
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Unsupported business context kind")
-		c.Abort()
+	checker, ok := a.agentAuth.(legacyReadOnlySweepChecker)
+	if !ok {
+		return true
 	}
+	inSweep, err := checker.IsLegacyReadOnlySweep(c.Request.Context(), token)
+	if err != nil {
+		a.writeAgentAuthError(c, "enforce legacy read_only_sweep route policy", err)
+		c.Abort()
+		return false
+	}
+	if inSweep {
+		a.writeReadOnlySweepForbidden(c)
+		c.Abort()
+		return false
+	}
+	return true
 }
 
 func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
