@@ -133,7 +133,7 @@ func computeWebhookGraceUntil(status string, periodEnd *time.Time, gracePeriod t
 	}
 	boundedGrace := config.EffectiveGracePeriod(gracePeriod)
 	switch status {
-	case "active", "past_due":
+	case "active":
 		g := periodEnd.Add(boundedGrace)
 		return &g
 	case "canceled":

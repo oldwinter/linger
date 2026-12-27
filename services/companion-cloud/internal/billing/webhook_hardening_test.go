@@ -428,7 +428,7 @@ func TestUnmatchedOrderRefundDoesNotRevokeWrongSubscription(t *testing.T) {
 
 	oneOffRefund := []byte(fmt.Sprintf(`{
 		"meta":{"event_name":"order_refunded","webhook_id":"wh_ml_oneoff","custom_data":{"user_id":%q}},
-		"data":{"type":"orders","id":"9999","attributes":{"status":"refunded","refunded":true,"updated_at":%q}}
+		"data":{"type":"orders","id":"9999","attributes":{"customer_id":8001,"status":"refunded","refunded":true,"updated_at":%q}}
 	}`, uid, now.Add(time.Minute).Format(time.RFC3339)))
 	if res, err := billSvc.HandleWebhook(ctx, "lemon_squeezy", lemonHeaders(oneOffRefund), oneOffRefund); !errors.Is(err, ErrUnresolvedWebhookTarget) || res != nil {
 		t.Fatalf("unrelated one-off order_refunded expected ErrUnresolvedWebhookTarget, got res=%+v err=%v", res, err)
@@ -601,15 +601,20 @@ func TestPostgresForUpdateOwnershipGuardAndConcurrency(t *testing.T) {
 	billSvc, authSvc, entSvc, _, now := setupBillingSecurityTestEnv(t)
 	futureEnd := now.Add(30 * 24 * time.Hour).Unix()
 
-	// 1. Verify PostgreSQL SQL shape uses FOR UPDATE and user_id ownership guard.
+	// 1. Verify PostgreSQL SQL shape uses FOR UPDATE, non-terminal SQL filter,
+	// and ownership/disputed/monotonic guards.
 	pgSelect := storage.RebindQuery(storage.DriverPostgres, selectSubscriptionByColumnSQL("latest_charge_id", " FOR UPDATE"))
-	if !strings.Contains(pgSelect, "FOR UPDATE") || !strings.Contains(pgSelect, "$1") || !strings.Contains(pgSelect, "$2") {
+	if !strings.Contains(pgSelect, "FOR UPDATE") ||
+		!strings.Contains(pgSelect, "status NOT IN ('refunded', 'expired')") ||
+		!strings.Contains(pgSelect, "$1") || !strings.Contains(pgSelect, "$2") {
 		t.Fatalf("unexpected postgres select query: %s", pgSelect)
 	}
 	pgUpsert := storage.RebindQuery(storage.DriverPostgres, upsertSubscriptionSQL())
 	if !strings.Contains(pgUpsert, "WHERE subscriptions.user_id = excluded.user_id") ||
-		!strings.Contains(pgUpsert, "subscriptions.status NOT IN ('refunded', 'expired')") {
-		t.Fatalf("upsert missing ownership/terminal guard: %s", pgUpsert)
+		!strings.Contains(pgUpsert, "subscriptions.status NOT IN ('refunded', 'expired', 'disputed')") ||
+		!strings.Contains(pgUpsert, "excluded.last_event_at >= subscriptions.last_event_at") ||
+		!strings.Contains(pgUpsert, "excluded.current_period_end >= subscriptions.current_period_end") {
+		t.Fatalf("upsert missing ownership/terminal/disputed/monotonic guard: %s", pgUpsert)
 	}
 
 	// 2. Cross-user hijack attempt referencing another user's external_id fails with ErrSubscriptionOwnershipMismatch.

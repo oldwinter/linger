@@ -12,7 +12,13 @@ import (
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 )
 
+const fixedWidthUTCTimestampLayout = "2006-01-02T15:04:05.000000000Z"
+
 var errTerminalSubscriptionConflict = errors.New("subscription is already in a terminal state")
+
+func formatSQLTimestamp(t time.Time) string {
+	return t.UTC().Format(fixedWidthUTCTimestampLayout)
+}
 
 type subscriptionUpsert struct {
 	ID                    string
@@ -58,6 +64,76 @@ type revocationTombstone struct {
 	EventAt    time.Time
 }
 
+func insertSubscriptionIfAbsentSQL() string {
+	return `INSERT INTO subscriptions (
+			id, user_id, provider, external_id, plan, status,
+			current_period_end, grace_until, metadata_json,
+			last_event_at, provider_customer_id, latest_invoice_id,
+			latest_charge_id, latest_payment_intent_id, latest_order_id,
+			created_at, updated_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(provider, external_id) DO NOTHING`
+}
+
+func insertSubscriptionIfAbsentTx(ctx context.Context, tx *storage.Tx, rec subscriptionUpsert) (bool, error) {
+	res, err := tx.Exec(ctx, insertSubscriptionIfAbsentSQL(),
+		rec.ID, rec.UserID, rec.Provider, rec.ExternalID, rec.Plan, rec.Status,
+		rec.CurrentPeriodEnd, rec.GraceUntil, rec.MetadataJSON,
+		rec.LastEventAt, nullIfEmpty(rec.ProviderCustomerID), nullIfEmpty(rec.LatestInvoiceID),
+		nullIfEmpty(rec.LatestChargeID), nullIfEmpty(rec.LatestPaymentIntentID), nullIfEmpty(rec.LatestOrderID),
+		rec.Now, rec.Now,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+func updateActiveSubscriptionTx(ctx context.Context, tx *storage.Tx, existingID string, rec subscriptionUpsert, allowDisputed bool) error {
+	statusGuard := `status NOT IN ('refunded', 'expired', 'disputed')`
+	if allowDisputed {
+		statusGuard = `status NOT IN ('refunded', 'expired')`
+	}
+	res, err := tx.Exec(ctx,
+		`UPDATE subscriptions
+		 SET plan = ?,
+		     status = ?,
+		     current_period_end = COALESCE(?, current_period_end),
+		     grace_until = COALESCE(?, grace_until),
+		     metadata_json = ?,
+		     last_event_at = COALESCE(?, last_event_at),
+		     provider_customer_id = COALESCE(NULLIF(?, ''), provider_customer_id),
+		     latest_invoice_id = COALESCE(NULLIF(?, ''), latest_invoice_id),
+		     latest_charge_id = COALESCE(NULLIF(?, ''), latest_charge_id),
+		     latest_payment_intent_id = COALESCE(NULLIF(?, ''), latest_payment_intent_id),
+		     latest_order_id = COALESCE(NULLIF(?, ''), latest_order_id),
+		     updated_at = ?
+		 WHERE id = ? AND user_id = ? AND `+statusGuard,
+		rec.Plan, rec.Status,
+		rec.CurrentPeriodEnd, rec.GraceUntil,
+		rec.MetadataJSON, rec.LastEventAt,
+		rec.ProviderCustomerID, rec.LatestInvoiceID,
+		rec.LatestChargeID, rec.LatestPaymentIntentID, rec.LatestOrderID,
+		rec.Now, existingID, rec.UserID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return errTerminalSubscriptionConflict
+	}
+	return nil
+}
+
 func upsertSubscriptionSQL() string {
 	return `INSERT INTO subscriptions (
 			id, user_id, provider, external_id, plan, status,
@@ -81,7 +157,9 @@ func upsertSubscriptionSQL() string {
 		  latest_order_id = COALESCE(NULLIF(excluded.latest_order_id, ''), subscriptions.latest_order_id),
 		  updated_at = excluded.updated_at
 		WHERE subscriptions.user_id = excluded.user_id
-		  AND subscriptions.status NOT IN ('refunded', 'expired')`
+		  AND subscriptions.status NOT IN ('refunded', 'expired', 'disputed')
+		  AND (subscriptions.last_event_at IS NULL OR (excluded.last_event_at IS NOT NULL AND excluded.last_event_at >= subscriptions.last_event_at))
+		  AND (subscriptions.current_period_end IS NULL OR (excluded.current_period_end IS NOT NULL AND excluded.current_period_end >= subscriptions.current_period_end))`
 }
 
 func upsertSubscriptionTx(ctx context.Context, tx *storage.Tx, rec subscriptionUpsert) error {
@@ -108,9 +186,7 @@ func upsertSubscriptionTx(ctx context.Context, tx *storage.Tx, rec subscriptionU
 			if existing.UserID != rec.UserID {
 				return ErrSubscriptionOwnershipMismatch
 			}
-			if isTerminalSubscriptionStatus(existing.Status) {
-				return errTerminalSubscriptionConflict
-			}
+			return errTerminalSubscriptionConflict
 		}
 		return ErrSubscriptionOwnershipMismatch
 	}
@@ -126,6 +202,24 @@ func selectSubscriptionByColumnSQL(column, forUpdateSuffix string) string {
 		        COALESCE(latest_order_id, '')
 		 FROM subscriptions
 		 WHERE provider = ? AND %s = ?
+		   AND status NOT IN ('refunded', 'expired')
+		 ORDER BY updated_at DESC
+		 LIMIT 2%s`,
+		column,
+		forUpdateSuffix,
+	)
+}
+
+func selectTerminalSubscriptionByColumnSQL(column, forUpdateSuffix string) string {
+	return fmt.Sprintf(
+		`SELECT id, user_id, external_id, plan, status, current_period_end, grace_until,
+		        last_event_at, updated_at,
+		        COALESCE(provider_customer_id, ''), COALESCE(latest_invoice_id, ''),
+		        COALESCE(latest_charge_id, ''), COALESCE(latest_payment_intent_id, ''),
+		        COALESCE(latest_order_id, '')
+		 FROM subscriptions
+		 WHERE provider = ? AND %s = ?
+		   AND status IN ('refunded', 'expired')
 		 ORDER BY updated_at DESC
 		 LIMIT 2%s`,
 		column,
@@ -178,14 +272,10 @@ func loadSubscriptionByExternalTx(ctx context.Context, tx *storage.Tx, provider,
 	return rec, true, nil
 }
 
-func loadUniqueSubscriptionByColumnTx(ctx context.Context, tx *storage.Tx, provider, column, value string) (*existingSubscription, bool, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return nil, false, nil
-	}
-	rows, err := tx.Query(ctx, selectSubscriptionByColumnSQL(column, tx.ForUpdateSuffix()), provider, trimmed)
+func querySubscriptionsByQueryTx(ctx context.Context, tx *storage.Tx, query, provider, value string) ([]*existingSubscription, error) {
+	rows, err := tx.Query(ctx, query, provider, value)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -193,33 +283,93 @@ func loadUniqueSubscriptionByColumnTx(ctx context.Context, tx *storage.Tx, provi
 	for rows.Next() {
 		rec, scanErr := scanSubscriptionRow(rows)
 		if scanErr != nil {
-			return nil, false, scanErr
+			return nil, scanErr
 		}
 		matches = append(matches, rec)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if len(matches) == 0 {
+	return matches, nil
+}
+
+func loadUniqueSubscriptionByColumnTx(ctx context.Context, tx *storage.Tx, provider, column, value string) (*existingSubscription, bool, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
 		return nil, false, nil
 	}
-	if len(matches) == 1 {
-		return matches[0], true, nil
-	}
-
-	// Multiple subscriptions share the linkage identifier (e.g. a customer with
-	// a historical expired subscription and one active subscription). Resolve
-	// only if there is strictly one non-terminal row; otherwise fail closed.
-	var nonTerminal []*existingSubscription
-	for _, m := range matches {
-		if !isTerminalSubscriptionStatus(m.Status) {
-			nonTerminal = append(nonTerminal, m)
-		}
+	// Filter non-terminal rows directly in SQL before LIMIT 2 so terminal rows
+	// never hide a second active subscription or crowd out the sole active one.
+	nonTerminal, err := querySubscriptionsByQueryTx(ctx, tx, selectSubscriptionByColumnSQL(column, tx.ForUpdateSuffix()), provider, trimmed)
+	if err != nil {
+		return nil, false, err
 	}
 	if len(nonTerminal) == 1 {
 		return nonTerminal[0], true, nil
 	}
+	if len(nonTerminal) > 1 {
+		return nil, false, ErrAmbiguousWebhookTarget
+	}
+
+	// Only fall back to terminal rows when 0 non-terminal subscriptions match,
+	// so idempotent/late events for already-terminal rows resolve cleanly.
+	terminal, err := querySubscriptionsByQueryTx(ctx, tx, selectTerminalSubscriptionByColumnSQL(column, tx.ForUpdateSuffix()), provider, trimmed)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(terminal) == 0 {
+		return nil, false, nil
+	}
+	if len(terminal) == 1 {
+		return terminal[0], true, nil
+	}
 	return nil, false, ErrAmbiguousWebhookTarget
+}
+
+func canFallbackToCustomerID(event *WebhookEvent) bool {
+	if strings.TrimSpace(event.CustomerID) == "" {
+		return false
+	}
+	// When an event carries an explicit order_id (e.g. LemonSqueezy
+	// order_refunded, dispute_created, dispute_resolved), latest_order_id is
+	// authoritative and must not fall back to provider_customer_id on mismatch.
+	if strings.TrimSpace(event.OrderID) != "" {
+		return false
+	}
+	// Paddle transaction.refunded without subscription_id represents a one-off
+	// transaction unless its transaction ID directly matches latest_charge_id.
+	if event.Provider == "paddle" && strings.EqualFold(strings.TrimSpace(event.EventType), "transaction.refunded") {
+		return false
+	}
+	return true
+}
+
+func hasConflictingCustomerFallbackLinkage(event *WebhookEvent, sub *existingSubscription) bool {
+	if sub == nil {
+		return false
+	}
+	if orderID := strings.TrimSpace(event.OrderID); orderID != "" && sub.LatestOrderID != "" && sub.LatestOrderID != orderID {
+		return true
+	}
+	if invoiceID := strings.TrimSpace(event.InvoiceID); invoiceID != "" && sub.LatestInvoiceID != "" && sub.LatestInvoiceID != invoiceID {
+		return true
+	}
+	if piID := strings.TrimSpace(event.PaymentIntentID); piID != "" && sub.LatestPaymentIntentID != "" && sub.LatestPaymentIntentID != piID {
+		return true
+	}
+	if chargeID := strings.TrimSpace(event.ChargeID); chargeID != "" && sub.LatestChargeID != "" && sub.LatestChargeID != chargeID {
+		return true
+	}
+	// Stripe subscription charges carry an invoice ID whereas one-off charges
+	// do not. Refuse customer-only fallback for a non-invoice charge.refunded
+	// when the matched subscription has explicit invoice linkage.
+	if event.Provider == "stripe" &&
+		strings.EqualFold(strings.TrimSpace(event.EventType), "charge.refunded") &&
+		strings.TrimSpace(event.InvoiceID) == "" &&
+		sub.LatestInvoiceID != "" {
+		return true
+	}
+	return false
 }
 
 func resolveSubscriptionForEventTx(ctx context.Context, tx *storage.Tx, event *WebhookEvent) (*existingSubscription, bool, error) {
@@ -246,7 +396,6 @@ func resolveSubscriptionForEventTx(ctx context.Context, tx *storage.Tx, event *W
 		{column: "latest_payment_intent_id", value: event.PaymentIntentID},
 		{column: "latest_invoice_id", value: event.InvoiceID},
 		{column: "latest_order_id", value: event.OrderID},
-		{column: "provider_customer_id", value: event.CustomerID},
 	}
 	for _, check := range linkageChecks {
 		if strings.TrimSpace(check.value) == "" {
@@ -257,6 +406,18 @@ func resolveSubscriptionForEventTx(ctx context.Context, tx *storage.Tx, event *W
 			return nil, false, err
 		}
 		if found {
+			return sub, true, nil
+		}
+	}
+
+	// 4. Customer fallback only when no authoritative order/one-off linkage
+	//    precludes it and the matched subscription has no conflicting linkage.
+	if canFallbackToCustomerID(event) {
+		sub, found, err := loadUniqueSubscriptionByColumnTx(ctx, tx, event.Provider, "provider_customer_id", event.CustomerID)
+		if err != nil {
+			return nil, false, err
+		}
+		if found && !hasConflictingCustomerFallbackLinkage(event, sub) {
 			return sub, true, nil
 		}
 	}
@@ -312,7 +473,7 @@ func (s *Service) recordRevocationTombstone(ctx context.Context, tomb revocation
 		     ELSE billing_revocation_tombstones.event_at
 		   END`,
 		tomb.Provider, tomb.ExternalID, tomb.Status, tomb.EventID,
-		tomb.EventAt.UTC().Format(time.RFC3339Nano), nowStr,
+		formatSQLTimestamp(tomb.EventAt), nowStr,
 	)
 	return err
 }
@@ -371,23 +532,9 @@ func isBoundedSubscriptionPeriod(periodEnd, now time.Time, updatedAt *time.Time)
 func clampBillingGrace(rawGrace, now time.Time, periodEnd, updatedAt *time.Time, maxGrace time.Duration) time.Time {
 	capped := rawGrace.UTC()
 	if periodEnd != nil {
-		if periodEnd.After(now) {
-			bound := periodEnd.Add(maxGrace)
-			if capped.After(bound) {
-				capped = bound
-			}
-			return capped
-		}
-		anchor := *periodEnd
-		if updatedAt != nil && updatedAt.After(anchor) {
-			anchor = *updatedAt
-		}
-		bound := anchor.Add(maxGrace)
+		bound := periodEnd.Add(maxGrace)
 		if capped.After(bound) {
 			capped = bound
-		}
-		if nowBound := now.Add(maxGrace); capped.After(nowBound) {
-			capped = nowBound
 		}
 		return capped
 	}
@@ -509,7 +656,7 @@ func syncUserPlanTx(ctx context.Context, tx *storage.Tx, userID string, now time
 
 	_, err = tx.Exec(ctx,
 		`UPDATE users SET plan = ?, updated_at = ? WHERE id = ?`,
-		bestPlan, now.UTC().Format(time.RFC3339Nano), userID,
+		bestPlan, formatSQLTimestamp(now), userID,
 	)
 	return err
 }
