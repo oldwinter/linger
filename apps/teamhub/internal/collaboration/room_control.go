@@ -348,24 +348,37 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err := g.Wait(); err != nil {
 		return httpapi.TenantRoomActivity{}, err
 	}
-	// LingerX: classify open shell/python activities only when at least one Room is running.
+	// LingerX: optional UI-ring enrichment for active shell/python tools;
+	// non-canceled lookup failures degrade gracefully instead of failing GET.
 	var openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow
 	if len(workingIDs) > 0 {
 		var err error
 		openActivityRows, err = s.queries.ListRunningRoomOpenActivitiesForTenantAccount(ctx, store.ListRunningRoomOpenActivitiesForTenantAccountParams{
-			TenantID: tenantID,
-			RoomIds:  workingIDs,
+			TenantID:  tenantID,
+			AccountID: accountID,
+			RoomIds:   workingIDs,
 		})
 		if err != nil {
-			return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
+			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "degrade tenant room activity: open tool activity lookup failed",
+					"tenant_id", tenantID,
+					"running_room_count", len(workingIDs),
+					"error", err,
+				)
+			}
+			openActivityRows = nil
 		}
 	}
 	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, openActivityRows), nil
 }
 
-// tenantRoomActivity runs the activity queries sequentially so callers
-// bound to a single-connection pgx.Tx never issue concurrent queries on one
-// transaction.
+// tenantRoomActivity runs the core activity queries sequentially so callers
+// bound to a single-connection pgx.Tx (such as requireIdleSideChat under
+// LockTenantDeliveryRooms) never issue concurrent queries or optional UI-ring
+// enrichment lookups while holding transaction locks.
 func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	workingIDs, err := queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
@@ -379,17 +392,7 @@ func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, 
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}
-	var openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow
-	if len(workingIDs) > 0 {
-		openActivityRows, err = queries.ListRunningRoomOpenActivitiesForTenantAccount(ctx, store.ListRunningRoomOpenActivitiesForTenantAccountParams{
-			TenantID: tenantID,
-			RoomIds:  workingIDs,
-		})
-		if err != nil {
-			return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
-		}
-	}
-	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, openActivityRows), nil
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, nil), nil
 }
 
 func buildTenantRoomActivity(

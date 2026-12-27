@@ -111,6 +111,9 @@ describe("activity-ring-classifier", () => {
       "scripts/transform.py",
       "timeout 30 python3 worker.py",
       "sudo -E python3 setup.py",
+      "ls -la # comment\npython3 real.py",
+      'echo "hello # world" && python3 real.py',
+      "echo foo#bar && python3 real.py",
       'bash -lc "cd /tmp && python3 job.py"',
       "sh -c 'PYTHONPATH=src python3 -m pkg'",
     ])("detects python invocation: %s", (command) => {
@@ -144,6 +147,9 @@ describe("activity-ring-classifier", () => {
       "cargo test --workspace",
       "uv run bash -c 'ls -la'",
       'env -S "echo python3"',
+      "ls -la # python3 script.py",
+      "ls -la # ; python3 script.py",
+      "ls -la # && python3 script.py",
       "conda run -n dev ls",
       "# python3 comment only",
     ])("keeps shell classification for: %s", (command) => {
@@ -175,7 +181,49 @@ describe("activity-ring-classifier", () => {
       expect(classifyToolActivityKind({ toolName })).toBe("shell");
     });
 
-    it("unwraps array-shaped commands with shell wrapper", () => {
+    it("preserves argv boundaries without joining and re-splitting literal arguments", () => {
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["echo", "foo && python3 x.py"],
+        }),
+      ).toBe("shell");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["git", "commit", "-m", "fix; python3"],
+        }),
+      ).toBe("shell");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["grep", "a | python3 b.py", "file.txt"],
+        }),
+      ).toBe("shell");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["env", "FOO=1", "python3", "a.py"],
+        }),
+      ).toBe("python");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["env", "-S", "python3 -u a.py"],
+        }),
+      ).toBe("python");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["env", "-S", "echo python3"],
+        }),
+      ).toBe("shell");
+      expect(
+        classifyToolActivityKind({
+          toolName: "exec_command",
+          command: ["uv", "run", "--with", "pandas", "script.py"],
+        }),
+      ).toBe("python");
       expect(
         classifyToolActivityKind({
           toolName: "exec_command",
@@ -493,6 +541,60 @@ describe("activity-ring-classifier", () => {
           jsonOutputBeforeCodeCommand,
         ]),
       ).toBe("python");
+
+      const argvJsonBlockLiteral: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "7",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-argv-literal",
+          kind: "command",
+          title: "exec_command",
+          content: [
+            {
+              format: "json",
+              label: "Input",
+              content: JSON.stringify({
+                command: ["echo", "foo && python3 x.py"],
+              }),
+            },
+          ],
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([argvJsonBlockLiteral]),
+      ).toBe("shell");
+
+      const redactedDelegatedPython: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "8",
+        segment_id: "seg-1",
+        event: {
+          type: "activity.started",
+          activity_id: "act-delegated-py",
+          kind: "command",
+          title: "Bash",
+          tool_activity_kind: "python",
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([redactedDelegatedPython]),
+      ).toBe("python");
+
+      const yieldedReset: TeamHubRuntimePresentationEventRecord = {
+        event_ordinal: "9",
+        segment_id: "seg-1",
+        event: {
+          type: "status.changed",
+          status: "queued",
+          stage: "yielded",
+        },
+      };
+      expect(
+        deriveLiveActivityKindFromPresentationEvents([
+          redactedDelegatedPython,
+          yieldedReset,
+        ]),
+      ).toBe("thinking");
     });
   });
 });

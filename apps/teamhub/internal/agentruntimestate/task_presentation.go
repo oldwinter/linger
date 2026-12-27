@@ -41,6 +41,19 @@ func taskPublicPresentationEvent(event normalizedPresentationEvent) (normalizedP
 	if err := json.Unmarshal(event.Payload, &fields); err != nil {
 		return normalizedPresentationEvent{}, err
 	}
+	// LingerX: preserve only the bounded safe execution category ("shell" | "python")
+	// before stripping private command content on delegated Task runs.
+	if event.EventType == "activity.started" {
+		if kind := ClassifyPresentationEventActivityKind(event.Payload); kind != "" {
+			encoded, err := json.Marshal(string(kind))
+			if err != nil {
+				return normalizedPresentationEvent{}, err
+			}
+			fields["tool_activity_kind"] = encoded
+		} else {
+			delete(fields, "tool_activity_kind")
+		}
+	}
 	delete(fields, "content")
 	delete(fields, "progress")
 	if event.EventType == "activity.updated" {

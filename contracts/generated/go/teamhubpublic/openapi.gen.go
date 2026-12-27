@@ -962,6 +962,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeActivityStartedEventToolActivityKind.
+const (
+	Python AgentRuntimeActivityStartedEventToolActivityKind = "python"
+	Shell  AgentRuntimeActivityStartedEventToolActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeActivityStartedEventToolActivityKind enum.
+func (e AgentRuntimeActivityStartedEventToolActivityKind) Valid() bool {
+	switch e {
+	case Python:
+		return true
+	case Shell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeCreatePlacementType.
 const (
 	AgentRuntimeCreatePlacementTypeLocal AgentRuntimeCreatePlacementType = "local"
@@ -20474,8 +20492,14 @@ type AgentRuntimeActivityStartedEvent struct {
 	Kind     AgentRuntimeActivityKind      `json:"kind"`
 	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
 	Title    string                        `json:"title"`
-	Type     string                        `json:"type"`
+
+	// ToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+	ToolActivityKind *AgentRuntimeActivityStartedEventToolActivityKind `json:"tool_activity_kind,omitempty"`
+	Type             string                                            `json:"type"`
 }
+
+// AgentRuntimeActivityStartedEventToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+type AgentRuntimeActivityStartedEventToolActivityKind string
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
@@ -39298,7 +39322,7 @@ type TenantRoomActivity struct {
 	// FailedRooms Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
 	FailedRooms *[]TenantFailedRoomRun `json:"failed_rooms,omitempty"`
 
-	// RunningRoomActivities Optional map of running Room ID (or active Thread Room ID) to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with older clients.
+	// RunningRoomActivities Optional map of authorized running Room ID to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with tolerant OpenAPI clients.
 	RunningRoomActivities *map[string]RoomRunningActivityKind `json:"running_room_activities,omitempty"`
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.

@@ -3,7 +3,9 @@ package collaboration
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -58,6 +60,12 @@ func TestClassifyToolActivityKind(t *testing.T) {
 		{name: "rm script.py stays shell", tool: "Bash", kind: "command", command: "rm -f tmp/test.py", expected: httpapi.RoomRunningActivityKindShell},
 		{name: "normal shell command", tool: "Bash", kind: "command", command: "pnpm test && ls -la", expected: httpapi.RoomRunningActivityKindShell},
 		{name: "env -S quoted echo python3 stays shell", tool: "Bash", kind: "command", command: `env -S "echo python3"`, expected: httpapi.RoomRunningActivityKindShell},
+		{name: "unquoted shell comment with python stays shell", tool: "Bash", kind: "command", command: "ls -la # python3 script.py", expected: httpapi.RoomRunningActivityKindShell},
+		{name: "unquoted shell comment with semicolon python stays shell", tool: "Bash", kind: "command", command: "ls -la # ; python3 script.py", expected: httpapi.RoomRunningActivityKindShell},
+		{name: "unquoted shell comment with chain python stays shell", tool: "Bash", kind: "command", command: "ls -la # && python3 script.py", expected: httpapi.RoomRunningActivityKindShell},
+		{name: "multiline comment followed by real python runs python", tool: "Bash", kind: "command", command: "ls -la # comment\npython3 real.py", expected: httpapi.RoomRunningActivityKindPython},
+		{name: "quoted hash does not strip following python", tool: "Bash", kind: "command", command: `echo "hello # world" && python3 real.py`, expected: httpapi.RoomRunningActivityKindPython},
+		{name: "mid-word hash does not strip following python", tool: "Bash", kind: "command", command: "echo foo#bar && python3 real.py", expected: httpapi.RoomRunningActivityKindPython},
 		{name: "empty command on shell tool", tool: "Bash", kind: "command", command: "", expected: httpapi.RoomRunningActivityKindShell},
 
 		// Non-shell / non-python tools -> empty (generic thinking ring)
@@ -96,21 +104,23 @@ func TestClassifyPresentationEventActivityKindAndPrivacy(t *testing.T) {
 
 	secretCmdPayload := json.RawMessage(`{"type":"activity.started","activity_id":"act-1","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"curl -H 'Authorization: Bearer super-secret-token' https://internal.example\"}"}]}`)
 	pythonCmdPayload := json.RawMessage(`{"type":"activity.started","activity_id":"act-2","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"API_KEY=secret123 uv run --with pandas analyze.py\"}"}]}`)
+	t1 := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
+	t2 := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 5, 0, time.UTC), Valid: true}
 
 	got := DeriveRunningRoomActivities([]store.ListRunningRoomOpenActivitiesForTenantAccountRow{
-		{RoomID: "room_shell", StatusRoomID: "room_shell", EventOrdinal: 4, Payload: secretCmdPayload},
-		{RoomID: "room_py", StatusRoomID: "thread_py", EventOrdinal: 9, Payload: pythonCmdPayload},
-		{RoomID: "room_unauthorized", StatusRoomID: "room_unauthorized", EventOrdinal: 10, Payload: pythonCmdPayload},
+		{RoomID: "room_shell", RunID: "run_1", EventOrdinal: 4, CreatedAt: t1, Payload: secretCmdPayload},
+		{RoomID: "room_py", RunID: "run_2", EventOrdinal: 9, CreatedAt: t2, Payload: pythonCmdPayload},
+		{RoomID: "room_unauthorized", RunID: "run_3", EventOrdinal: 10, CreatedAt: t2, Payload: pythonCmdPayload},
 	}, []string{"room_shell", "room_py"})
 
-	if len(got) != 3 {
-		t.Fatalf("DeriveRunningRoomActivities = %+v, want 3 entries (room_shell, room_py, thread_py)", got)
+	if len(got) != 2 {
+		t.Fatalf("DeriveRunningRoomActivities = %+v, want 2 entries (room_shell, room_py)", got)
 	}
 	if got["room_shell"] != httpapi.RoomRunningActivityKindShell {
 		t.Fatalf("room_shell = %q, want shell", got["room_shell"])
 	}
-	if got["room_py"] != httpapi.RoomRunningActivityKindPython || got["thread_py"] != httpapi.RoomRunningActivityKindPython {
-		t.Fatalf("room_py/thread_py = %+v, want python", got)
+	if got["room_py"] != httpapi.RoomRunningActivityKindPython {
+		t.Fatalf("room_py = %+v, want python", got)
 	}
 	if _, leaked := got["room_unauthorized"]; leaked {
 		t.Fatalf("unauthorized room leaked into map: %+v", got)
@@ -124,6 +134,91 @@ func TestClassifyPresentationEventActivityKindAndPrivacy(t *testing.T) {
 		if stringContains(string(encoded), secret) {
 			t.Fatalf("raw command fragment %q leaked into room-activity JSON: %s", secret, encoded)
 		}
+	}
+}
+
+func TestDeriveRunningRoomActivitiesCrossRunRankingByCreatedAtAndTieBreakers(t *testing.T) {
+	t.Parallel()
+
+	shellPayload := json.RawMessage(`{"type":"activity.started","activity_id":"a1","kind":"command","title":"Bash","content":[{"format":"code","label":"Command","content":"pnpm test"}]}`)
+	pythonPayload := json.RawMessage(`{"type":"activity.started","activity_id":"a2","kind":"command","title":"Bash","content":[{"format":"code","label":"Command","content":"python3 analyze.py"}]}`)
+
+	older := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
+	newer := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 5, 0, time.UTC), Valid: true}
+
+	// Run A is older with higher local ordinal (99); Run B is newer with lower local ordinal (2).
+	// Newer started.created_at MUST win regardless of row order.
+	rowsAB := []store.ListRunningRoomOpenActivitiesForTenantAccountRow{
+		{RoomID: "room_1", RunID: "run_old_high_ord", EventOrdinal: 99, CreatedAt: older, Payload: shellPayload},
+		{RoomID: "room_1", RunID: "run_new_low_ord", EventOrdinal: 2, CreatedAt: newer, Payload: pythonPayload},
+	}
+	rowsBA := []store.ListRunningRoomOpenActivitiesForTenantAccountRow{rowsAB[1], rowsAB[0]}
+	for _, rows := range [][]store.ListRunningRoomOpenActivitiesForTenantAccountRow{rowsAB, rowsBA} {
+		got := DeriveRunningRoomActivities(rows, []string{"room_1"})
+		if got["room_1"] != httpapi.RoomRunningActivityKindPython {
+			t.Fatalf("cross-run created_at ranking got %q, want python", got["room_1"])
+		}
+	}
+
+	// Equal created_at across distinct runs uses deterministic (run_id, event_ordinal) tie-breaker.
+	tieAB := []store.ListRunningRoomOpenActivitiesForTenantAccountRow{
+		{RoomID: "room_1", RunID: "run_a", EventOrdinal: 99, CreatedAt: newer, Payload: shellPayload},
+		{RoomID: "room_1", RunID: "run_b", EventOrdinal: 1, CreatedAt: newer, Payload: pythonPayload},
+	}
+	tieBA := []store.ListRunningRoomOpenActivitiesForTenantAccountRow{tieAB[1], tieAB[0]}
+	for _, rows := range [][]store.ListRunningRoomOpenActivitiesForTenantAccountRow{tieAB, tieBA} {
+		got := DeriveRunningRoomActivities(rows, []string{"room_1"})
+		if got["room_1"] != httpapi.RoomRunningActivityKindPython {
+			t.Fatalf("cross-run tie-breaker got %q, want python (run_b > run_a)", got["room_1"])
+		}
+	}
+}
+
+func TestClassifyArgvBoundariesPreserved(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		argv     []string
+		expected httpapi.RoomRunningActivityKind
+	}{
+		{name: "echo with && python literal stays shell", argv: []string{"echo", "foo && python3 x.py"}, expected: httpapi.RoomRunningActivityKindShell},
+		{name: "git commit message with ; python stays shell", argv: []string{"git", "commit", "-m", "fix; python3"}, expected: httpapi.RoomRunningActivityKindShell},
+		{name: "grep pattern with pipe python stays shell", argv: []string{"grep", "a | python3 b.py", "file.txt"}, expected: httpapi.RoomRunningActivityKindShell},
+		{name: "env wrapper with python3 argv", argv: []string{"env", "FOO=1", "python3", "a.py"}, expected: httpapi.RoomRunningActivityKindPython},
+		{name: "env -S python3 argv", argv: []string{"env", "-S", "python3 -u a.py"}, expected: httpapi.RoomRunningActivityKindPython},
+		{name: "env -S echo python3 stays shell", argv: []string{"env", "-S", "echo python3"}, expected: httpapi.RoomRunningActivityKindShell},
+		{name: "bash -lc nested python", argv: []string{"bash", "-lc", "cd /tmp && python3 a.py"}, expected: httpapi.RoomRunningActivityKindPython},
+		{name: "uv run script.py argv", argv: []string{"uv", "run", "--with", "pandas", "script.py"}, expected: httpapi.RoomRunningActivityKindPython},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ClassifyCommandArgv(tc.argv); got != tc.expected {
+				t.Fatalf("ClassifyCommandArgv(%q) = %q, want %q", tc.argv, got, tc.expected)
+			}
+			// Verify the same argv inside a JSON presentation activity payload preserves boundaries too.
+			cmdJSON, err := json.Marshal(map[string]any{"command": tc.argv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(map[string]any{
+				"type":        "activity.started",
+				"activity_id": "act-argv",
+				"kind":        "command",
+				"title":       "exec_command",
+				"content": []map[string]string{
+					{"format": "json", "label": "Input", "content": string(cmdJSON)},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ClassifyPresentationEventActivityKind(payload); got != tc.expected {
+				t.Fatalf("ClassifyPresentationEventActivityKind(argv=%q) = %q, want %q", tc.argv, got, tc.expected)
+			}
+		})
 	}
 }
 
@@ -164,6 +259,16 @@ func TestClassifyPresentationEventContentBlocks(t *testing.T) {
 			name:     "json Result block skipped in favor of code Command block",
 			payload:  `{"type":"activity.started","activity_id":"act-6","kind":"command","title":"Bash","content":[{"format":"json","label":"Result","content":"{\"command\":\"echo hi\"}"},{"format":"code","label":"Command","content":"python3 real_cmd.py"}]}`,
 			expected: httpapi.RoomRunningActivityKindPython,
+		},
+		{
+			name:     "redacted delegated task preserves preclassified python kind",
+			payload:  `{"type":"activity.started","activity_id":"act-7","kind":"command","title":"Bash","tool_activity_kind":"python"}`,
+			expected: httpapi.RoomRunningActivityKindPython,
+		},
+		{
+			name:     "redacted delegated task ignores out-of-bounds tool_activity_kind",
+			payload:  `{"type":"activity.started","activity_id":"act-8","kind":"command","title":"Bash","tool_activity_kind":"bogus"}`,
+			expected: httpapi.RoomRunningActivityKindShell,
 		},
 	}
 

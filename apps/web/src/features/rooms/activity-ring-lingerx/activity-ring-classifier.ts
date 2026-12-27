@@ -200,6 +200,10 @@ export function classifyToolActivityKind(
       ? input.activityKind.trim().toLowerCase()
       : "";
   if (SHELL_TOOL_NAMES.has(toolName) || activityKind === "command") {
+    const argv = extractArgvCommand(input.command);
+    if (argv !== undefined) {
+      return classifyCommandArgv(argv);
+    }
     const command = extractStringCommand(input.command);
     if (!command) return "shell";
     return classifyCommandString(command);
@@ -207,9 +211,18 @@ export function classifyToolActivityKind(
   return undefined;
 }
 
+export function classifyCommandArgv(
+  argv: readonly string[],
+): RoomRunningActivityKind {
+  if (argv.length === 0) return "shell";
+  return segmentRunsPython(argv, 0) ? "python" : "shell";
+}
+
 export function classifyCommandString(
   command: unknown,
 ): RoomRunningActivityKind {
+  const argv = extractArgvCommand(command);
+  if (argv !== undefined) return classifyCommandArgv(argv);
   const normalized = extractStringCommand(command);
   if (!normalized) return "shell";
   return classifyCommandWithDepth(normalized, 0);
@@ -236,7 +249,10 @@ export function deriveLiveActivityKindFromPresentationEvents(
     const event = record.event;
     if (!event || typeof event !== "object") continue;
 
-    if (event.type === "status.changed" && event.status === "stopped") {
+    if (
+      event.type === "status.changed" &&
+      (event.status === "stopped" || event.status === "queued")
+    ) {
       openTools.clear();
       continue;
     }
@@ -259,11 +275,25 @@ export function deriveLiveActivityKindFromPresentationEvents(
         continue;
       }
       const command = extractCommandFromContentBlocks(event.content);
-      const classified = classifyToolActivityKind({
-        toolName: event.title,
-        activityKind: event.kind,
-        command,
-      });
+      const hasExtractedCommand =
+        typeof command === "string"
+          ? command.length > 0
+          : Array.isArray(command) && command.length > 0;
+      const preclassified = normalizeRoomRunningActivityKind(
+        (event as { tool_activity_kind?: unknown }).tool_activity_kind,
+      );
+      const classified = hasExtractedCommand
+        ? classifyToolActivityKind({
+            toolName: event.title,
+            activityKind: event.kind,
+            command,
+          })
+        : (preclassified ??
+          classifyToolActivityKind({
+            toolName: event.title,
+            activityKind: event.kind,
+            command: undefined,
+          }));
       if (classified) {
         // Re-inserting moves the newest open tool to the end of Map iteration.
         openTools.delete(activityId);
@@ -317,26 +347,20 @@ function normalizeToolName(raw: string): string {
   return name;
 }
 
+function extractArgvCommand(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const words = raw.filter((item): item is string => typeof item === "string");
+  return words.length > 0 ? words : undefined;
+}
+
 function extractStringCommand(raw: unknown): string {
   if (typeof raw === "string") return raw.trim();
-  if (Array.isArray(raw)) {
-    const words = raw.filter(
-      (item): item is string => typeof item === "string",
-    );
-    if (words.length === 0) return "";
-    if (
-      words.length === 3 &&
-      isShellWrapperBinary(words[0]!) &&
-      isShellExecFlag(words[1]!)
-    ) {
-      return words[2]!.trim();
-    }
-    return words.join(" ").trim();
-  }
   return "";
 }
 
-function extractCommandFromContentBlocks(content: unknown): string {
+function extractCommandFromContentBlocks(
+  content: unknown,
+): string | readonly string[] {
   if (!Array.isArray(content)) return "";
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
@@ -363,6 +387,8 @@ function extractCommandFromContentBlocks(content: unknown): string {
         }
         const record = parsed as Record<string, unknown>;
         for (const key of ["command", "cmd", "script", "code"]) {
+          const argv = extractArgvCommand(record[key]);
+          if (argv !== undefined) return argv;
           const extracted = extractStringCommand(record[key]);
           if (extracted) return extracted;
         }
@@ -386,13 +412,91 @@ function classifyCommandWithDepth(
 ): RoomRunningActivityKind {
   const trimmed = command.trim();
   if (!trimmed || depth > 4) return "shell";
-  const segments = splitShellSegments(trimmed);
+  const cleaned = stripUnquotedShellComments(trimmed);
+  const segments = splitShellSegments(cleaned);
   for (const segment of segments) {
     const tokens = tokenizeShellSegment(segment);
     if (tokens.length === 0) continue;
     if (segmentRunsPython(tokens, depth)) return "python";
   }
   return "shell";
+}
+
+function stripUnquotedShellComments(input: string): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let atWordStart = true;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      atWordStart = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      out += ch;
+      atWordStart = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        escaped = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      out += ch;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      out += ch;
+      atWordStart = false;
+    } else if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      atWordStart = false;
+    } else if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      atWordStart = false;
+    } else if (ch === "#") {
+      if (atWordStart) {
+        while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
+          i += 1;
+        }
+        if (i < input.length) {
+          out += input[i]!;
+          atWordStart = true;
+        }
+        continue;
+      }
+      out += ch;
+    } else if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === "{"
+    ) {
+      out += ch;
+      atWordStart = true;
+    } else {
+      out += ch;
+      atWordStart = false;
+    }
+  }
+  return out;
 }
 
 function splitShellSegments(input: string): string[] {

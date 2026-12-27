@@ -1,6 +1,10 @@
 components:
   schemas:
     TenantRoomActivity:
+      # Tolerant-reader compatibility note: additionalProperties: false defines
+      # the server-side response contract while additive optional fields
+      # (failed_rooms, running_tasks, running_room_activities) are omitted when
+      # absent/empty so older tolerant OpenAPI clients safely ignore new keys.
       type: object
       additionalProperties: false
       required: [running_room_ids, failed_room_ids]
@@ -28,13 +32,17 @@ components:
           items:
             $ref: "#/components/schemas/TenantRunningTask"
         running_room_activities:
+          # Additive optional map keyed strictly by authorized Room IDs present
+          # in running_room_ids, with values bounded to RoomRunningActivityKind
+          # ("shell" | "python"). Safe for tolerant OpenAPI readers; omitted
+          # when no running Room has an active shell/python tool.
           type: object
           description: >-
-            Optional map of running Room ID (or active Thread Room ID) to its
-            currently active bounded tool execution category (shell or python),
-            derived server-side without exposing raw commands or arguments.
-            Rooms currently thinking or running other tools are omitted.
-            Optional for backward compatibility with older clients.
+            Optional map of authorized running Room ID to its currently active
+            bounded tool execution category (shell or python), derived
+            server-side without exposing raw commands or arguments. Rooms
+            currently thinking or running other tools are omitted. Optional for
+            backward compatibility with tolerant OpenAPI clients.
           additionalProperties:
             $ref: "#/components/schemas/RoomRunningActivityKind"
     RoomRunningActivityKind:
