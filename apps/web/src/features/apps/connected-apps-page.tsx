@@ -311,7 +311,6 @@ export function ConnectedAppsPage() {
     effectiveFilter === "all" &&
     (!connectedOnly || composioConfigured) &&
     (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
-  const showWebSearchPreferences = searchFilter && !connectedOnly && !hasSearch;
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -465,9 +464,9 @@ export function ConnectedAppsPage() {
             {t(m.title)}
           </h1>
         </DesktopBarTitle>
-        {apps.isPending || connections.isPending ? (
+        {!searchFilter && (apps.isPending || connections.isPending) ? (
           <PageMessage busy>{t(m.loadingConnectors)}</PageMessage>
-        ) : apps.error || connections.error ? (
+        ) : !searchFilter && (apps.error || connections.error) ? (
           <div className="py-10 text-center" role="alert">
             <p className="text-sm text-app-danger">
               {apps.error?.message ??
@@ -674,23 +673,21 @@ export function ConnectedAppsPage() {
                 ) : null}
               </div>
             ) : showSearch ? (
-              <>
-                <WebSearchSection
-                  backends={searchBackends}
-                  className={showApps ? "mt-7" : undefined}
-                  heading={!searchFilter}
-                  list={webSearch}
+              <WebSearchSection
+                backends={searchBackends}
+                className={showApps ? "mt-7" : undefined}
+                heading={!searchFilter}
+                list={webSearch}
+              />
+            ) : null}
+            {searchFilter ? (
+              <Suspense fallback={null}>
+                <LazyWebSearchPreferencesSections
+                  className="mt-7"
+                  tenantId={tenantId}
+                  webSearch={webSearch}
                 />
-                {showWebSearchPreferences ? (
-                  <Suspense fallback={null}>
-                    <LazyWebSearchPreferencesSections
-                      className="mt-7"
-                      tenantId={tenantId}
-                      webSearch={webSearch}
-                    />
-                  </Suspense>
-                ) : null}
-              </>
+              </Suspense>
             ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection

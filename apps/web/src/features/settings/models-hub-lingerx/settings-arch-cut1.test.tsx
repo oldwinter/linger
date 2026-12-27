@@ -14,7 +14,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadSettingsRoute } from "@/app/routes/settings-route-loaders";
 import { ConnectedAppsPage } from "@/features/apps/connected-apps-page";
-import type { CoreModuleId } from "@/features/core-modules/core-modules";
+import { CoreModuleRouteGate } from "@/features/core-modules/core-module-route-gate";
+import {
+  CORE_MODULE_IDS,
+  type CoreModuleAvailability,
+  type CoreModuleId,
+  type CoreModuleRuntimeStatus,
+} from "@/features/core-modules/core-modules";
 import {
   CoreModulesProvider,
   type CoreModulesControl,
@@ -22,6 +28,7 @@ import {
 import { CoreModulesSettingsPage } from "@/features/core-modules/core-modules-settings-page";
 import { EnterpriseSettingsPage } from "@/features/enterprise/enterprise-settings-page";
 import { ComputersPage } from "@/features/local-computer/computers-page";
+import { writeLastModelsComputer } from "@/features/local-models/last-models-computer";
 import {
   InterfaceContext,
   type useInterfaceMode,
@@ -31,6 +38,7 @@ import { SettingsToolDetailPage } from "@/features/settings/tools-lingerx/settin
 import { SettingsToolsLayout } from "@/features/settings/tools-lingerx/settings-tools-layout";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { ModelsHubPage, parseModelsHubTab } from "./models-hub-page";
 import {
@@ -44,6 +52,7 @@ const TENANT = "tenant-northstar";
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.restoreAllMocks();
 });
 
@@ -102,8 +111,12 @@ function renderArchCut1(
   options?: {
     readonly disabledCoreModules?: readonly CoreModuleId[];
     readonly enterpriseMode?: boolean;
+    readonly failConnectorQueries?: boolean;
+    readonly failDevicesQueries?: boolean;
     readonly simple?: boolean;
     readonly unconfiguredComposio?: { readonly canSave: boolean };
+    readonly useRealCoreModulesProvider?: boolean;
+    readonly wrapAppsWithRouteGate?: boolean;
   },
 ) {
   const runtime = createTestTeamHubRuntime();
@@ -260,7 +273,23 @@ function renderArchCut1(
     }),
   );
 
-  if (options?.unconfiguredComposio) {
+  if (options?.failDevicesQueries) {
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      teamHubErrorResponse(500, "INTERNAL_ERROR", "computers down"),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () =>
+      teamHubErrorResponse(500, "INTERNAL_ERROR", "agents down"),
+    );
+  }
+
+  if (options?.failConnectorQueries) {
+    vi.spyOn(runtime.client, "listExternalApps").mockRejectedValue(
+      new Error("Connectors catalog temporarily unavailable"),
+    );
+    vi.spyOn(runtime.client, "listExternalConnections").mockRejectedValue(
+      new Error("External connections temporarily unavailable"),
+    );
+  } else if (options?.unconfiguredComposio) {
     const canSave = options.unconfiguredComposio.canSave;
     const origListApps = runtime.client.listExternalApps.bind(runtime.client);
     vi.spyOn(runtime.client, "listExternalApps").mockImplementation(
@@ -279,6 +308,14 @@ function renderArchCut1(
     defaultOptions: { queries: { retry: false } },
   });
 
+  const appsElement = options?.wrapAppsWithRouteGate ? (
+    <CoreModuleRouteGate moduleId="external-connectors">
+      <ConnectedAppsPage />
+    </CoreModuleRouteGate>
+  ) : (
+    <ConnectedAppsPage />
+  );
+
   const router = createMemoryRouter(
     [
       { element: <div>Previous route</div>, path: "/previous" },
@@ -286,7 +323,7 @@ function renderArchCut1(
         path: "/t/:tenantId/apps",
         element: (
           <>
-            <ConnectedAppsPage />
+            {appsElement}
             <LocationProbe />
           </>
         ),
@@ -375,7 +412,13 @@ function renderArchCut1(
       <RouterProvider router={router} />
     </StatefulInterfaceProvider>
   );
-  if (coreModulesOverride) {
+  if (options?.useRealCoreModulesProvider) {
+    inner = (
+      <CoreModulesProvider accountId="acct-cold-desktop">
+        {inner}
+      </CoreModulesProvider>
+    );
+  } else if (coreModulesOverride) {
     inner = (
       <CoreModulesProvider initialOverride={coreModulesOverride}>
         {inner}
@@ -929,5 +972,189 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
     expect(
       screen.getByRole("region", { name: "Connector provider" }),
     ).toBeVisible();
+  });
+
+  it("keeps Computers Browser site-grant revocation working when Devices inventory/agents queries fail (R2 P2-1)", async () => {
+    const view = renderArchCut1(
+      [`/t/${TENANT}/settings/computers?tab=browser`],
+      { failDevicesQueries: true },
+    );
+
+    expect(await screen.findByTestId("tool-panel-browser")).toBeVisible();
+    const grantRow = await screen.findByTestId(
+      "browser-site-auth-row-grant-docs-1",
+    );
+    expect(grantRow).toHaveTextContent("docs.example.com");
+
+    // Revoking website authorization still works cleanly when Devices queries return 500.
+    fireEvent.click(
+      screen.getByTestId("browser-site-auth-revoke-grant-docs-1"),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Revoke access to docs.example.com?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Revoke" }),
+    );
+    await waitFor(() => expect(view.revokeSiteSpy).toHaveBeenCalledTimes(1));
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  });
+
+  it("carries the displayed Devices computer ID in ?computer= when switching to Computer use or Browser tabs (R2 P2-2)", async () => {
+    // Seed a different last-visited Models computer to prove Computers does not silently switch devices.
+    writeLastModelsComputer(TENANT, "computer-offline-lab");
+
+    renderArchCut1([`/t/${TENANT}/settings/computers`]);
+    expect(
+      await screen.findByRole("region", { name: "Jenny's Mac details" }),
+    ).toBeVisible();
+
+    const tabs = screen.getByRole("tablist", { name: "Computers sections" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Computer use" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?tab=computer-use&computer=computer-jenny-mac`,
+      ),
+    );
+    expect(await screen.findByTestId("tool-panel-computer-use")).toBeVisible();
+
+    // Switching back to Devices and then to Browser also preserves computer-jenny-mac.
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Devices" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?computer=computer-jenny-mac`,
+      ),
+    );
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Browser" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/computers?computer=computer-jenny-mac&tab=browser`,
+      ),
+    );
+  });
+
+  it("keeps Local Search & Provider-Reading preferences rendered and preserves drafts on /apps?tab=web-search even when Connector queries fail or filters empty search backends (R2 P2-3, P3-2)", async () => {
+    const view = renderArchCut1([`/t/${TENANT}/apps?tab=web-search`], {
+      failConnectorQueries: true,
+    });
+
+    // Connector catalog/connections failure must NOT replace ?tab=web-search with connectorsUnavailable.
+    expect(
+      await screen.findByTestId("web-search-preferences-sections"),
+    ).toBeVisible();
+    expect(
+      await screen.findByTestId("web-search-local-enabled-toggle"),
+    ).toBeVisible();
+    expect(
+      await screen.findByTestId("web-search-allow-provider-open-toggle"),
+    ).toBeVisible();
+
+    // Make an unsaved Local Search edit, then filter search backends to empty and toggle Connected only.
+    const baiduBtn = screen.getByTestId("web-search-engine-baidu");
+    expect(baiduBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(baiduBtn);
+    expect(baiduBtn).toHaveAttribute("aria-pressed", "true");
+
+    const searchBox = screen.getByRole("searchbox", {
+      name: "Search connectors",
+    });
+    fireEvent.change(searchBox, { target: { value: "zzz-no-match" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Connected only" }));
+
+    // Preferences remain mounted and keep the unsaved Baidu selection intact, ready to save.
+    expect(screen.getByTestId("web-search-engine-baidu")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const saveBtn = screen.getByTestId("web-search-local-save-btn");
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+    fireEvent.click(saveBtn);
+    await waitFor(() =>
+      expect(view.localSearchPutSpy).toHaveBeenCalledTimes(1),
+    );
+  });
+
+  it("waits for cold Desktop core-modules hydration on /settings/tools/web-search and redirects /apps?tab=web-search back to Tools when external-connectors resolves disabled (R2 P2-4)", async () => {
+    // 1. Cold Desktop start with empty localStorage and deferred desktop coreModules.getState() resolving disabled.
+    let resolveDesktopState!: (state: {
+      disabledIds: readonly CoreModuleId[];
+      statuses: Readonly<Record<CoreModuleId, CoreModuleRuntimeStatus>>;
+      availability: Readonly<Record<CoreModuleId, CoreModuleAvailability>>;
+    }) => void;
+    const getStatePromise = new Promise<{
+      disabledIds: readonly CoreModuleId[];
+      statuses: Readonly<Record<CoreModuleId, CoreModuleRuntimeStatus>>;
+      availability: Readonly<Record<CoreModuleId, CoreModuleAvailability>>;
+    }>((resolve) => {
+      resolveDesktopState = resolve;
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      coreModules: {
+        getState: vi.fn(() => getStatePromise),
+        onState: vi.fn(() => () => undefined),
+        resetDefaults: vi.fn(async () => ({
+          availability: Object.fromEntries(
+            CORE_MODULE_IDS.map((id) => [id, "available"]),
+          ),
+          disabledIds: [],
+          statuses: Object.fromEntries(
+            CORE_MODULE_IDS.map((id) => [id, "running"]),
+          ),
+        })),
+        setEnabled: vi.fn(),
+      },
+    };
+
+    renderArchCut1([`/t/${TENANT}/settings/tools/web-search`], {
+      useRealCoreModulesProvider: true,
+      wrapAppsWithRouteGate: true,
+    });
+
+    // While unhydrated, MUST stay on /settings/tools/web-search instead of prematurely redirecting to /apps.
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/t/${TENANT}/settings/tools/web-search`,
+    );
+    expect(
+      screen.queryByTestId("core-module-gate-external-connectors"),
+    ).toBeNull();
+
+    // Resolve Desktop state with external-connectors disabled -> renders ToolWebSearchPanel inline, never stranded.
+    resolveDesktopState({
+      availability: Object.fromEntries(
+        CORE_MODULE_IDS.map((id) => [id, "available"]),
+      ) as Record<CoreModuleId, CoreModuleAvailability>,
+      disabledIds: ["external-connectors"],
+      statuses: Object.fromEntries(
+        CORE_MODULE_IDS.map((id) => [
+          id,
+          id === "external-connectors" ? "off" : "running",
+        ]),
+      ) as Record<CoreModuleId, CoreModuleRuntimeStatus>,
+    });
+
+    expect(await screen.findByTestId("tool-panel-web-search")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/t/${TENANT}/settings/tools/web-search`,
+    );
+    expect(
+      screen.queryByTestId("core-module-gate-external-connectors"),
+    ).toBeNull();
+
+    // 2. Direct /apps?tab=web-search when external-connectors is disabled redirects back to Tools instead of gating.
+    cleanup();
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    renderArchCut1([`/t/${TENANT}/apps?tab=web-search&source=bookmark#local`], {
+      disabledCoreModules: ["external-connectors"],
+      wrapAppsWithRouteGate: true,
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/tools/web-search?source=bookmark#local`,
+      ),
+    );
+    expect(await screen.findByTestId("tool-panel-web-search")).toBeVisible();
   });
 });

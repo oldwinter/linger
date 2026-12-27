@@ -73,6 +73,15 @@ export function SettingsToolDetailPage() {
     "external-connectors",
   );
 
+  // Wait for cold Desktop core-modules hydration before deciding whether
+  // `web-search` or `connectors` redirects into the gated `/apps` route.
+  if (
+    (toolId === "web-search" || toolId === "connectors") &&
+    !coreModules.hydrated
+  ) {
+    return <ToolDetailFallback label={t(commonMessages.loading)} />;
+  }
+
   // When External Connectors is turned off, Web Search stays directly
   // reachable inside Tools instead of redirecting to the gated `/apps` page.
   if (toolId === "web-search" && !externalConnectorsEnabled) {
