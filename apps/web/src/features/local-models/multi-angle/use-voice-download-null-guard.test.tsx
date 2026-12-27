@@ -4,16 +4,21 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { ContextType } from "react";
+import type { ContextType, ReactNode } from "react";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubLocalSpeechView,
+  TeamHubLocalTtsView,
+} from "@/features/teamhub/teamhub-types";
 import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
 import { DEFAULT_VOICE_SETTINGS } from "@/features/voice-settings/voice-settings-queries";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -48,6 +53,8 @@ import {
   useVoiceModelCounts,
 } from "./multi-angle-sections";
 import { OcrTesterCard } from "./ocr-tester-card";
+import { useVoiceDownload } from "./use-voice-download";
+import { localModelsVoiceEnginesMessages } from "./voice-engines.messages";
 import {
   appleSiliconSupport,
   isHostAppleSilicon,
@@ -5910,6 +5917,489 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
             unmount();
           }
         }
+      }
+    }
+  });
+
+  it("emits canonical Go-trimmed id and engine when padded failed siblings outrank canonical absent rows so useVoiceDownload has zero false blocks (R8 P2)", async () => {
+    const canonicalAbsentEngine = {
+      id: "mlx-audio",
+      state: "absent",
+      installed: false,
+      can_install: true,
+      supported: true,
+    };
+
+    const paddings = [
+      { label: "space", pad: (value: string) => ` ${value} ` },
+      { label: "NEL", pad: (value: string) => `\u0085${value}\u0085` },
+    ] as const;
+
+    const voiceComputer = {
+      computer_id: computerId,
+      display_name: "Mac Studio",
+      status: "online" as const,
+      host: appleHost,
+    };
+    const speechModel = {
+      id: asrId,
+      name: asrId,
+      engine: "mlx-audio",
+      languages: ["zh", "en"],
+      language_count: 2,
+      quality_rating: "high-multilingual" as const,
+      license: "Apache-2.0",
+      license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+      disk_size_bytes: 2_467_900_000,
+      vram_estimate_bytes: 2_467_900_000,
+      ram_estimate_bytes: 2_467_900_000,
+      gpu_supported: true,
+      state: "absent" as const,
+      active: false,
+    };
+    const ttsModel = {
+      id: ttsId,
+      name: ttsId,
+      engine: "mlx-audio",
+      languages: ["zh", "en"],
+      language_count: 2,
+      license: "Apache-2.0",
+      license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+      disk_size_bytes: 1_973_600_000,
+      vram_estimate_bytes: 1_973_600_000,
+      ram_estimate_bytes: 1_973_600_000,
+      gpu_supported: true,
+      state: "absent" as const,
+      active: false,
+      voices: [],
+    };
+    const speechView: TeamHubLocalSpeechView = {
+      computer: voiceComputer,
+      viewer_is_owner: true,
+      available: true,
+      models: [speechModel],
+    };
+    const ttsView: TeamHubLocalTtsView = {
+      computer: voiceComputer,
+      viewer_is_owner: true,
+      available: true,
+      models: [ttsModel],
+    };
+
+    const hookRuntime = createTestTeamHubRuntime();
+    const hookQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const statusQueryKey = localMultimodalStatusQueryKey(tenantId, computerId);
+    const sentinelStatus = normalizeMultimodalStatus({
+      computer_id: "sentinel-reset",
+      online: false,
+      available: false,
+      engines: [],
+      models: [],
+    });
+    hookQueryClient.setQueryData(statusQueryKey, sentinelStatus);
+
+    const { result, unmount: unmountHook } = renderHook(
+      () => ({
+        asr: useVoiceDownload(tenantId, computerId, false, speechView),
+        tts: useVoiceDownload(tenantId, computerId, false, ttsView),
+      }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={hookQueryClient}>
+            <TeamHubRuntimeProvider runtime={hookRuntime}>
+              <AirgapProvider initialState={{ enabled: false }}>
+                {children}
+              </AirgapProvider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    const setHookStatus = async (status: LocalMultimodalStatusView) => {
+      await act(async () => {
+        hookQueryClient.setQueryData(statusQueryKey, status);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+    };
+
+    const downloadUnknownMessage =
+      localModelsVoiceEnginesMessages.downloadUnknown.source;
+    const engineUnavailableMessage =
+      localModelsVoiceEnginesMessages.engineUnavailable.source;
+    const engineIncludedHint = {
+      blocked: false,
+      message: localModelsVoiceEnginesMessages.engineIncluded.source,
+    };
+
+    let checkedHookCases = 0;
+
+    for (const padding of paddings) {
+      const paddedFailedEngine = {
+        ...canonicalAbsentEngine,
+        id: padding.pad("mlx-audio"),
+        state: "failed",
+      };
+      const scenarios = [
+        {
+          label: "padded engine id",
+          enginePair: [canonicalAbsentEngine, paddedFailedEngine] as const,
+          expectedEngineState: "failed" as const,
+          expectedHint: engineIncludedHint,
+          expectedModelState: "absent" as const,
+          asrPair: [validAsrCatalogModel] as const,
+          ttsPair: [validTtsCatalogModel] as const,
+        },
+        {
+          label: "padded model id",
+          enginePair: [validMlxEngine] as const,
+          expectedEngineState: "installed" as const,
+          expectedHint: undefined,
+          expectedModelState: "failed" as const,
+          asrPair: [
+            validAsrCatalogModel,
+            {
+              ...validAsrCatalogModel,
+              id: padding.pad(asrId),
+              state: "failed",
+            },
+          ] as const,
+          ttsPair: [
+            validTtsCatalogModel,
+            {
+              ...validTtsCatalogModel,
+              id: padding.pad(ttsId),
+              state: "failed",
+            },
+          ] as const,
+        },
+        {
+          label: "padded model engine",
+          enginePair: [validMlxEngine] as const,
+          expectedEngineState: "installed" as const,
+          expectedHint: undefined,
+          expectedModelState: "failed" as const,
+          asrPair: [
+            validAsrCatalogModel,
+            {
+              ...validAsrCatalogModel,
+              engine: padding.pad("mlx-audio"),
+              state: "failed",
+            },
+          ] as const,
+          ttsPair: [
+            validTtsCatalogModel,
+            {
+              ...validTtsCatalogModel,
+              engine: padding.pad("mlx-audio"),
+              state: "failed",
+            },
+          ] as const,
+        },
+        {
+          label: "padded engine id + model id + model engine",
+          enginePair: [canonicalAbsentEngine, paddedFailedEngine] as const,
+          expectedEngineState: "failed" as const,
+          expectedHint: engineIncludedHint,
+          expectedModelState: "failed" as const,
+          asrPair: [
+            validAsrCatalogModel,
+            {
+              ...validAsrCatalogModel,
+              id: padding.pad(asrId),
+              engine: padding.pad("mlx-audio"),
+              state: "failed",
+            },
+          ] as const,
+          ttsPair: [
+            validTtsCatalogModel,
+            {
+              ...validTtsCatalogModel,
+              id: padding.pad(ttsId),
+              engine: padding.pad("mlx-audio"),
+              state: "failed",
+            },
+          ] as const,
+        },
+      ] as const;
+
+      for (const scenario of scenarios) {
+        const orders = [
+          {
+            label: "[canonicalAbsent, paddedFailed]",
+            engines: [...scenario.enginePair],
+            models: [...scenario.asrPair, ...scenario.ttsPair],
+          },
+          {
+            label: "[paddedFailed, canonicalAbsent]",
+            engines: [...scenario.enginePair].reverse(),
+            models: [
+              ...[...scenario.asrPair].reverse(),
+              ...[...scenario.ttsPair].reverse(),
+            ],
+          },
+        ] as const;
+
+        for (const order of orders) {
+          const contextLabel = `${padding.label} / ${scenario.label} / ${order.label}`;
+          const rawPayload = {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: order.engines,
+            models: order.models,
+          };
+
+          const getNormalized = normalizeMultimodalStatus(rawPayload);
+          const reNormalized = normalizeMultimodalStatus(getNormalized);
+          const postNormalized = normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status;
+          const postReNormalized = normalizeMultimodalStatus(postNormalized);
+
+          expect(reNormalized, contextLabel).toEqual(getNormalized);
+          expect(postNormalized, contextLabel).toEqual(getNormalized);
+          expect(postReNormalized, contextLabel).toEqual(getNormalized);
+
+          for (const [stage, status] of [
+            ["GET", getNormalized],
+            ["renormalize", reNormalized],
+            ["POST", postNormalized],
+          ] as const) {
+            const stageLabel = `${contextLabel} (${stage})`;
+            expect(status.engines, stageLabel).toHaveLength(1);
+            expect(status.engines?.[0], stageLabel).toMatchObject({
+              id: "mlx-audio",
+              state: scenario.expectedEngineState,
+              supported: true,
+            });
+            expect(status.models, stageLabel).toHaveLength(2);
+            expect(
+              status.models?.find(
+                (item) => item.id === asrId && item.engine === "mlx-audio",
+              ),
+              stageLabel,
+            ).toMatchObject({
+              id: asrId,
+              engine: "mlx-audio",
+              state: scenario.expectedModelState,
+              installed: false,
+              can_download: true,
+              supported: true,
+            });
+            expect(
+              status.models?.find(
+                (item) => item.id === ttsId && item.engine === "mlx-audio",
+              ),
+              stageLabel,
+            ).toMatchObject({
+              id: ttsId,
+              engine: "mlx-audio",
+              state: scenario.expectedModelState,
+              installed: false,
+              can_download: true,
+              supported: true,
+            });
+
+            await setHookStatus(sentinelStatus);
+            expect(result.current.asr(speechModel)?.blocked, stageLabel).toBe(
+              true,
+            );
+            expect(result.current.tts(ttsModel)?.blocked, stageLabel).toBe(
+              true,
+            );
+
+            await setHookStatus(status);
+
+            const asrHint = result.current.asr(speechModel);
+            const ttsHint = result.current.tts(ttsModel);
+
+            for (const [role, hint] of [
+              ["asr", asrHint],
+              ["tts", ttsHint],
+            ] as const) {
+              const roleLabel = `${stageLabel} [${role}]`;
+              expect(hint?.blocked, roleLabel).not.toBe(true);
+              expect(hint?.message, roleLabel).not.toBe(downloadUnknownMessage);
+              expect(hint?.message, roleLabel).not.toBe(
+                engineUnavailableMessage,
+              );
+              expect(hint, roleLabel).toEqual(scenario.expectedHint);
+              checkedHookCases += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // 2 paddings x 4 scenarios x 2 orders x 3 stages x 2 voice models = 96 hook evaluations.
+    expect(checkedHookCases).toBe(96);
+    unmountHook();
+
+    // Missing or Go-whitespace-only engine preserves the exact "" fallback while still trimming id,
+    // and U+FEFF BOM remains preserved in Go-trimmed target IDs and engine strings.
+    const fallbackAndBomStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      engines: [
+        {
+          id: " \u0085\ufeffmlx-audio\ufeff\u0085 ",
+          state: "installed",
+          installed: true,
+          can_install: false,
+          supported: true,
+        },
+      ],
+      models: [
+        {
+          id: "\u0085pp-ocrv6-medium\u0085",
+          state: "absent",
+          installed: false,
+          can_download: false,
+          supported: true,
+        },
+        {
+          id: " pp-ocrv6-small ",
+          engine: " \u0085 ",
+          state: "absent",
+          installed: false,
+          can_download: false,
+          supported: true,
+        },
+        {
+          id: "\u0085\ufeffbom-model\ufeff\u0085",
+          engine: " \u0085\ufeffmlx-audio\ufeff\u0085 ",
+          state: "absent",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      ],
+    });
+    expect(fallbackAndBomStatus.engines?.[0]?.id).toBe("\ufeffmlx-audio\ufeff");
+    expect(fallbackAndBomStatus.models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "pp-ocrv6-medium", engine: "" }),
+        expect.objectContaining({ id: "pp-ocrv6-small", engine: "" }),
+        expect.objectContaining({
+          id: "\ufeffbom-model\ufeff",
+          engine: "\ufeffmlx-audio\ufeff",
+        }),
+      ]),
+    );
+
+    // End-to-end VoiceSettingsPage check across both row orders for space- and NEL-padded failed siblings
+    // via live HTTP GET normalization and POST multimodal-actions renormalization.
+    for (const padding of paddings) {
+      const paddedFailedEngine = {
+        ...canonicalAbsentEngine,
+        id: padding.pad("mlx-audio"),
+        state: "failed",
+      };
+      const paddedFailedAsr = {
+        ...validAsrCatalogModel,
+        id: padding.pad(asrId),
+        engine: padding.pad("mlx-audio"),
+        state: "failed",
+      };
+      const paddedFailedTts = {
+        ...validTtsCatalogModel,
+        id: padding.pad(ttsId),
+        engine: padding.pad("mlx-audio"),
+        state: "failed",
+      };
+      for (const [orderLabel, engines, models] of [
+        [
+          "[canonicalAbsent, paddedFailed]",
+          [canonicalAbsentEngine, paddedFailedEngine],
+          [
+            validAsrCatalogModel,
+            paddedFailedAsr,
+            validTtsCatalogModel,
+            paddedFailedTts,
+          ],
+        ],
+        [
+          "[paddedFailed, canonicalAbsent]",
+          [paddedFailedEngine, canonicalAbsentEngine],
+          [
+            paddedFailedAsr,
+            validAsrCatalogModel,
+            paddedFailedTts,
+            validTtsCatalogModel,
+          ],
+        ],
+      ] as const) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines,
+          models,
+        };
+        const { actions, queryClient } = setupVoiceSettings({
+          getMultimodalPayload: () => rawPayload,
+        });
+
+        const asrButton = await screen.findByRole("button", {
+          name: /Download Qwen3-ASR/,
+        });
+        const ttsButton = await screen.findByRole("button", {
+          name: /Download Qwen3-TTS/,
+        });
+
+        const pageLabel = `${padding.label} / ${orderLabel}`;
+        await waitFor(() => {
+          expect(asrButton, pageLabel).toBeEnabled();
+          expect(ttsButton, pageLabel).toBeEnabled();
+        });
+        expect(
+          screen.queryByText(downloadUnknownMessage),
+          pageLabel,
+        ).toBeNull();
+        expect(
+          screen.queryByText(engineUnavailableMessage),
+          pageLabel,
+        ).toBeNull();
+
+        const postRenormalized = normalizeMultimodalStatus(
+          normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status,
+        );
+        act(() => {
+          queryClient.setQueryData(statusQueryKey, postRenormalized);
+        });
+
+        await waitFor(() => {
+          expect(asrButton, `${pageLabel} (POST)`).toBeEnabled();
+          expect(ttsButton, `${pageLabel} (POST)`).toBeEnabled();
+        });
+        expect(
+          screen.queryByText(downloadUnknownMessage),
+          `${pageLabel} (POST)`,
+        ).toBeNull();
+        expect(
+          screen.queryByText(engineUnavailableMessage),
+          `${pageLabel} (POST)`,
+        ).toBeNull();
+
+        fireEvent.click(asrButton);
+        fireEvent.click(ttsButton);
+        await waitFor(() => {
+          expect(actions, pageLabel).toHaveLength(2);
+        });
+
+        cleanup();
       }
     }
   });

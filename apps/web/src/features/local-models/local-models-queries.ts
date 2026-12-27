@@ -1048,7 +1048,7 @@ function normalizeMultimodalEngineEntry(
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
     targetId,
     value: {
-      id: id as LocalMultimodalEngineView["id"],
+      id: targetId as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
       modality: isEngineModality(raw.modality) ? raw.modality : "audio",
       state: normalizedState,
@@ -1158,9 +1158,9 @@ function normalizeMultimodalModelEntry(
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
     targetId,
     value: {
-      id,
+      id: targetId,
       name: asString(raw.name) ?? "",
-      engine: (engine ?? "") as LocalMultimodalModelView["engine"],
+      engine: trimmedEngine as LocalMultimodalModelView["engine"],
       modality: isModelModality(raw.modality) ? raw.modality : "audio",
       role: asString(raw.role) ?? "",
       license: asString(raw.license) ?? "",
