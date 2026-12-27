@@ -1,12 +1,8 @@
 package webhook
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
-	"math"
-	"math/big"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -19,14 +15,10 @@ import (
 )
 
 const (
-	maxSignatureHeaderBytes    = 4096
-	maxLinearExtractedLabels   = 64
-	maxPercentDecodeRounds     = 3
-	maxExactDecimalNumberBytes = 64
-	maxExactDecimalExponent    = 308
-	minInt64AsFloat64          = -0x1p63 // -9223372036854775808, exact in IEEE-754 float64
-	maxInt64BoundF64           = 0x1p63  // +9223372036854775808, strictly greater than math.MaxInt64
-	maxUint64BoundF64          = 0x1p64  // +18446744073709551616, strictly greater than math.MaxUint64
+	maxSignatureHeaderBytes   = 4096
+	maxLinearExtractedLabels  = 64
+	maxPercentDecodeRounds    = 16
+	maxPercentDecodeWorkBytes = 1 << 20
 )
 
 var (
@@ -274,41 +266,37 @@ func fromHexByte(b byte) (byte, bool) {
 	}
 }
 
-// decodePercentBounded performs at most maxPercentDecodeRounds lenient
-// percent-decoding passes without failing on malformed '%' sequences. Each
-// decoded '%XX' replaces 3 bytes with at most 1 byte so output never expands.
-func decodePercentBounded(raw string) string {
-	cur := sanitizeWebhookString(raw)
-	for range maxPercentDecodeRounds {
-		if !strings.ContainsRune(cur, '%') {
-			break
-		}
-		var b strings.Builder
-		b.Grow(len(cur))
-		changed := false
-		for i := 0; i < len(cur); {
-			if cur[i] == '%' && i+2 < len(cur) {
-				if hi, okHi := fromHexByte(cur[i+1]); okHi {
-					if lo, okLo := fromHexByte(cur[i+2]); okLo {
-						decoded := (hi << 4) | lo
-						if decoded != 0 {
-							b.WriteByte(decoded)
-						}
-						i += 3
-						changed = true
-						continue
+// decodePercentOnce performs a single lenient percent-decoding pass without
+// failing on malformed '%' sequences. Each decoded '%XX' replaces 3 bytes with
+// at most 1 byte so output never expands.
+func decodePercentOnce(cur string) (string, bool) {
+	if !strings.ContainsRune(cur, '%') {
+		return cur, false
+	}
+	var b strings.Builder
+	b.Grow(len(cur))
+	changed := false
+	for i := 0; i < len(cur); {
+		if cur[i] == '%' && i+2 < len(cur) {
+			if hi, okHi := fromHexByte(cur[i+1]); okHi {
+				if lo, okLo := fromHexByte(cur[i+2]); okLo {
+					decoded := (hi << 4) | lo
+					if decoded != 0 {
+						b.WriteByte(decoded)
 					}
+					i += 3
+					changed = true
+					continue
 				}
 			}
-			b.WriteByte(cur[i])
-			i++
 		}
-		if !changed {
-			break
-		}
-		cur = sanitizeWebhookString(b.String())
+		b.WriteByte(cur[i])
+		i++
 	}
-	return cur
+	if !changed {
+		return cur, false
+	}
+	return sanitizeWebhookString(b.String()), true
 }
 
 func normalizeWhitespaceToSpace(s string) string {
@@ -338,7 +326,23 @@ func normalizeWhitespaceToSpace(s string) string {
 }
 
 func isInvisibleFormatRune(r rune) bool {
-	return unicode.Is(unicode.Cf, r) || r == '\u034f' || r == '\u180e'
+	if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) {
+		return true
+	}
+	switch r {
+	case '\u034f', // Combining Grapheme Joiner
+		'\u115f', // Hangul Choseong Filler
+		'\u1160', // Hangul Jungseong Filler
+		'\u17b4', // Khmer Vowel Inherent Aq
+		'\u17b5', // Khmer Vowel Inherent Aa
+		'\u180e', // Mongolian Vowel Separator
+		'\u2800', // Braille Pattern Blank
+		'\u3164', // Hangul Filler
+		'\uffa0': // Halfwidth Hangul Filler
+		return true
+	default:
+		return false
+	}
 }
 
 func stripInvisibleFormatRunes(s string) string {
@@ -366,15 +370,25 @@ func stripInvisibleFormatRunes(s string) string {
 	return b.String()
 }
 
-// normalizeObfuscatedMaterial strips invisible Unicode format/zero-width runes
-// before and after bounded lenient percent-decoding so raw zero-width runes,
-// percent-encoded UTF-8 zero-width bytes (e.g. %E2%80%8B), and zero-width
-// characters splitting %XX hex escapes cannot evade secret or ID detection.
+// normalizeObfuscatedMaterial alternates invisible-rune stripping and lenient
+// percent-decoding until a fixed point within strict round and byte-work
+// budgets so multi-layer percent-encoding, variation selectors, Hangul fillers,
+// and interleaved invisible characters cannot evade secret or ID detection.
 func normalizeObfuscatedMaterial(raw string) string {
-	cleaned := sanitizeWebhookString(raw)
-	stripped := stripInvisibleFormatRunes(cleaned)
-	decoded := decodePercentBounded(stripped)
-	return stripInvisibleFormatRunes(decoded)
+	cur := stripInvisibleFormatRunes(sanitizeWebhookString(raw))
+	workBytes := 0
+	for range maxPercentDecodeRounds {
+		if !strings.ContainsRune(cur, '%') || workBytes >= maxPercentDecodeWorkBytes {
+			break
+		}
+		workBytes += len(cur)
+		decoded, changed := decodePercentOnce(cur)
+		if !changed {
+			break
+		}
+		cur = stripInvisibleFormatRunes(decoded)
+	}
+	return cur
 }
 
 func stripWhitespaceAndControls(s string) string {
@@ -585,228 +599,6 @@ func normalizeWhereHeaders(sanitizedHeaders map[string]string, rules []WhereRule
 	return sanitizedHeaders
 }
 
-func decodeJSONWithUseNumber(raw []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return ErrPayloadInvalid
-	}
-	return nil
-}
-
-func asExactInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int:
-		return int64(n), true
-	case int8:
-		return int64(n), true
-	case int16:
-		return int64(n), true
-	case int32:
-		return int64(n), true
-	case int64:
-		return n, true
-	case uint8:
-		return int64(n), true
-	case uint16:
-		return int64(n), true
-	case uint32:
-		return int64(n), true
-	case json.Number:
-		i, err := n.Int64()
-		if err != nil {
-			return 0, false
-		}
-		return i, true
-	default:
-		return 0, false
-	}
-}
-
-func asExactUint64(v any) (uint64, bool) {
-	switch n := v.(type) {
-	case uint:
-		return uint64(n), true
-	case uint64:
-		return n, true
-	case json.Number:
-		u, err := strconv.ParseUint(string(n), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return u, true
-	default:
-		return 0, false
-	}
-}
-
-func int64EqualsFloat64(i int64, f float64) bool {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return false
-	}
-	if math.Trunc(f) != f {
-		return false
-	}
-	if f < minInt64AsFloat64 || f >= maxInt64BoundF64 {
-		return false
-	}
-	return int64(f) == i
-}
-
-func uint64EqualsFloat64(u uint64, f float64) bool {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return false
-	}
-	if math.Trunc(f) != f {
-		return false
-	}
-	if f < 0 || f >= maxUint64BoundF64 {
-		return false
-	}
-	return uint64(f) == u
-}
-
-func parseBoundedDecimalRat(raw string) (*big.Rat, bool) {
-	if raw == "" || len(raw) > maxExactDecimalNumberBytes || strings.ContainsRune(raw, '/') {
-		return nil, false
-	}
-	if idx := strings.IndexAny(raw, "eE"); idx >= 0 {
-		exp, err := strconv.Atoi(raw[idx+1:])
-		if err != nil || exp < -maxExactDecimalExponent || exp > maxExactDecimalExponent {
-			return nil, false
-		}
-	}
-	r, ok := new(big.Rat).SetString(raw)
-	if !ok {
-		return nil, false
-	}
-	return r, true
-}
-
-func asBoundedExactRat(v any) (*big.Rat, bool) {
-	switch n := v.(type) {
-	case int:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case int8:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case int16:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case int32:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case int64:
-		return new(big.Rat).SetInt64(n), true
-	case uint:
-		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(n))), true
-	case uint8:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case uint16:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case uint32:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case uint64:
-		return new(big.Rat).SetInt(new(big.Int).SetUint64(n)), true
-	case json.Number:
-		return parseBoundedDecimalRat(string(n))
-	default:
-		return nil, false
-	}
-}
-
-func exactIntRatEqualsFloat64(r *big.Rat, f float64) bool {
-	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
-		return false
-	}
-	rf := new(big.Rat).SetFloat64(f)
-	if rf == nil {
-		return false
-	}
-	return r.Cmp(rf) == 0
-}
-
-func scalarEqualNumeric(a, b any) (equal bool, handled bool) {
-	ai, aInt := asExactInt64(a)
-	bi, bInt := asExactInt64(b)
-	if aInt && bInt {
-		return ai == bi, true
-	}
-	au, aUint := asExactUint64(a)
-	bu, bUint := asExactUint64(b)
-	if aUint && bUint {
-		return au == bu, true
-	}
-	if aInt && bUint {
-		return ai >= 0 && uint64(ai) == bu, true
-	}
-	if aUint && bInt {
-		return bi >= 0 && au == uint64(bi), true
-	}
-	ra, aRat := asBoundedExactRat(a)
-	rb, bRat := asBoundedExactRat(b)
-	if aRat && bRat {
-		return ra.Cmp(rb) == 0, true
-	}
-	if aInt {
-		if bf, bok := asFloat(b); bok {
-			return int64EqualsFloat64(ai, bf), true
-		}
-		return false, true
-	}
-	if bInt {
-		if af, aok := asFloat(a); aok {
-			return int64EqualsFloat64(bi, af), true
-		}
-		return false, true
-	}
-	if aUint {
-		if bf, bok := asFloat(b); bok {
-			return uint64EqualsFloat64(au, bf), true
-		}
-		return false, true
-	}
-	if bUint {
-		if af, aok := asFloat(a); aok {
-			return uint64EqualsFloat64(bu, af), true
-		}
-		return false, true
-	}
-	if aRat && ra.IsInt() {
-		if bf, bok := asFloat(b); bok {
-			return exactIntRatEqualsFloat64(ra, bf), true
-		}
-		return false, true
-	}
-	if bRat && rb.IsInt() {
-		if af, aok := asFloat(a); aok {
-			return exactIntRatEqualsFloat64(rb, af), true
-		}
-		return false, true
-	}
-	if af, aok := asFloat(a); aok {
-		if bf, bok := asFloat(b); bok {
-			return math.Abs(af-bf) < 1e-9, true
-		}
-		return false, true
-	}
-	if _, bok := asFloat(b); bok {
-		return false, true
-	}
-	return false, false
-}
-
-func formatFloatScalarSafe(x float64) string {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return ""
-	}
-	if math.Trunc(x) == x && x >= -maxSafeJSONInt && x <= maxSafeJSONInt {
-		return strconv.FormatInt(int64(x), 10)
-	}
-	return strconv.FormatFloat(x, 'g', -1, 64)
-}
-
 func isHeaderRuleIndeterminateInSummary(sanitizedHeaders map[string]string, rule WhereRule) bool {
 	if len(sanitizedHeaders) == 0 {
 		return true
@@ -831,6 +623,7 @@ func isHeaderRuleIndeterminateInSummary(sanitizedHeaders map[string]string, rule
 }
 
 var reservedNonPublicTLDs = map[string]struct{}{
+	"alt":         {}, // RFC 9476
 	"local":       {},
 	"localhost":   {},
 	"internal":    {},

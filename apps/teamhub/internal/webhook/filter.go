@@ -572,7 +572,11 @@ func containsSecretMaterial(raw string) bool {
 		return true
 	}
 	normalized := strings.TrimSpace(normalizeObfuscatedMaterial(trimmed))
-	return normalized != "" && normalized != trimmed && containsSecretMaterialCandidate(normalized)
+	if normalized != "" && normalized != trimmed && containsSecretMaterialCandidate(normalized) {
+		return true
+	}
+	spaced := strings.TrimSpace(normalizeWhitespaceToSpace(normalized))
+	return spaced != "" && spaced != normalized && spaced != trimmed && containsSecretMaterialCandidate(spaced)
 }
 
 func containsSecretMaterialCandidate(trimmed string) bool {
@@ -991,6 +995,8 @@ func validWhereScalar(v any) bool {
 		return utf8.ValidString(x) && !strings.ContainsRune(x, '\x00') && utf8.RuneCountInString(x) <= maxWhereValueRunes
 	case bool:
 		return true
+	case json.Number:
+		return isSafeWebhookJSONNumber(x)
 	default:
 		_, ok := asFloat(v)
 		return ok
@@ -1058,7 +1064,7 @@ func scalarToString(v any) string {
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case json.Number:
-		return x.String()
+		return formatJSONNumberScalar(x)
 	default:
 		return ""
 	}
@@ -1134,6 +1140,11 @@ func sanitizeWebhookJSONValue(v any) any {
 	switch x := v.(type) {
 	case string:
 		return sanitizeWebhookString(x)
+	case json.Number:
+		if !isSafeWebhookJSONNumber(x) {
+			return nil
+		}
+		return x
 	case map[string]any:
 		return sanitizeWebhookJSONMap(x)
 	case []any:
@@ -1166,6 +1177,9 @@ func decodeWebhookObject(raw []byte) (map[string]any, error) {
 	}
 	var doc map[string]any
 	if err := decodeJSONWithUseNumber(trimmed, &doc); err != nil || doc == nil {
+		return nil, ErrPayloadInvalid
+	}
+	if !validateWebhookJSONNumbers(doc) {
 		return nil, ErrPayloadInvalid
 	}
 	return sanitizeWebhookJSONMap(doc), nil
