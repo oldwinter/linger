@@ -32,6 +32,7 @@ const (
 	KindApproval Kind = "approval"
 	KindTalk     Kind = "talk"
 	KindBriefing Kind = "briefing"
+	KindRooms    Kind = "rooms"
 	KindRoom     Kind = "room"
 	KindWidget   Kind = "widget"
 	KindHelpers  Kind = "helpers"
@@ -318,6 +319,23 @@ func Parse(raw string) (Link, error) {
 			BriefingID: briefingID,
 		}, nil
 
+	case string(KindRooms):
+		if len(segments) > 0 {
+			return Link{}, newParseError(ReasonMalformed, "rooms link must not include path segments")
+		}
+		if err := rejectUnknownParams(q, "host_id"); err != nil {
+			return Link{}, err
+		}
+		hostID, err := optionalID(q, "host_id")
+		if err != nil {
+			return Link{}, err
+		}
+		return Link{
+			Kind:   KindRooms,
+			RawURI: trimmed,
+			HostID: hostID,
+		}, nil
+
 	case string(KindRoom):
 		if len(segments) != 1 || !isValidID(segments[0]) {
 			return Link{}, newParseError(ReasonInvalidID, "missing or invalid room_id path segment")
@@ -445,6 +463,17 @@ func BuildApprovalURI(decisionID, roomID, hostID, eventID string) string {
 	}
 	if id := strings.TrimSpace(eventID); isValidID(id) {
 		q.Set("event_id", id)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// BuildRoomsURI builds a canonical lingerx://rooms deep link.
+func BuildRoomsURI(hostID string) string {
+	u := url.URL{Scheme: "lingerx", Host: string(KindRooms)}
+	q := url.Values{}
+	if id := strings.TrimSpace(hostID); isValidID(id) {
+		q.Set("host_id", id)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
