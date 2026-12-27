@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
@@ -627,4 +630,318 @@ func TestSearchAppToolsLogsRedactedWarnOn503AndTimeout(t *testing.T) {
 			t.Fatalf("unexpected log for 409 error: %s", logBuf.String())
 		}
 	})
+}
+
+type delayedConnectorAuthorizer struct {
+	delay time.Duration
+	auth  agentauth.Authorization
+	err   error
+}
+
+func (d delayedConnectorAuthorizer) Authorize(ctx context.Context, _ string, _ string) (agentauth.Authorization, error) {
+	if d.delay > 0 {
+		timer := time.NewTimer(d.delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return agentauth.Authorization{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if d.err != nil {
+		return agentauth.Authorization{}, d.err
+	}
+	return d.auth, nil
+}
+
+func (d delayedConnectorAuthorizer) AuthorizeInTx(ctx context.Context, _ pgx.Tx, token string, action string) (agentauth.Authorization, error) {
+	return d.Authorize(ctx, token, action)
+}
+
+func parseJSONLogEntries(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	var entries []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode JSON log line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func findWarnEntry(entries []map[string]any) map[string]any {
+	for _, entry := range entries {
+		if entry["level"] == "WARN" {
+			return entry
+		}
+	}
+	return nil
+}
+
+func TestDirectGooglePreAuthLogsRedactedWarnOn503AndTimeout(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 2, 0, 0, 0, time.UTC)
+
+	t.Run("search PG 08006 returns 503 and emits sanitized structured WARN", func(t *testing.T) {
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+		var logBuf bytes.Buffer
+		fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		const secretPGDetail = "pg-secret-dsn-password-5511"
+		const secretQuery = "find secret-payroll-4422 in gmail"
+		fixture.app.agentAuth = delayedConnectorAuthorizer{
+			delay: 15 * time.Millisecond,
+			err:   fmt.Errorf("connect: %w", &pgconn.PgError{Code: "08006", Message: secretPGDetail}),
+		}
+
+		rec := fixture.post(t, "/api/agent/v1/apps/tools/search", map[string]any{
+			"query":   secretQuery,
+			"app_key": "gmail",
+		})
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d body=%s, want 503", rec.Code, rec.Body.String())
+		}
+		assertAgentAPIError(t, rec, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable)
+		if len(fixture.postedCards) != 0 {
+			t.Fatalf("expected 0 provider_key cards on PG 08006, got %d", len(fixture.postedCards))
+		}
+
+		rawLogs := logBuf.String()
+		for _, forbidden := range []string{secretQuery, secretPGDetail, fixture.token, "Bearer"} {
+			if strings.Contains(rawLogs, forbidden) || strings.Contains(rec.Body.String(), forbidden) {
+				t.Fatalf("leaked %q in logs=%s body=%s", forbidden, rawLogs, rec.Body.String())
+			}
+		}
+
+		entries := parseJSONLogEntries(t, rawLogs)
+		warn := findWarnEntry(entries)
+		if warn == nil {
+			t.Fatalf("expected structured WARN log for PG 08006 503, got logs=%q", rawLogs)
+		}
+		durMs, ok := warn["duration_ms"].(float64)
+		if !ok || durMs < 10 {
+			t.Fatalf("expected elapsed duration_ms >= 10, got %+v", warn)
+		}
+		if warn["operation"] != "search_app_tools" ||
+			warn["status"] != float64(http.StatusServiceUnavailable) ||
+			warn["error_code"] != string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable) ||
+			warn["error_kind"] != string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable) ||
+			warn["stage"] != "direct_google_preauth" ||
+			warn["timeout"] != false ||
+			warn["connection_count"] != float64(0) ||
+			warn["app_count"] != float64(0) {
+			t.Fatalf("unexpected PG 08006 preauth WARN entry: %+v", warn)
+		}
+	})
+
+	t.Run("search DeadlineExceeded preserves 500 and emits sanitized structured WARN", func(t *testing.T) {
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+		var logBuf bytes.Buffer
+		fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		const secretErrDetail = "secret-preauth-token-9933"
+		const secretQuery = "find confidential-merger-6611"
+		fixture.app.agentAuth = delayedConnectorAuthorizer{
+			delay: 15 * time.Millisecond,
+			err:   fmt.Errorf("direct google preauth %s: %w", secretErrDetail, context.DeadlineExceeded),
+		}
+
+		rec := fixture.post(t, "/api/agent/v1/apps/tools/search", map[string]any{
+			"query":   secretQuery,
+			"app_key": "gmail",
+		})
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status=%d body=%s, want 500", rec.Code, rec.Body.String())
+		}
+		assertAgentAPIError(t, rec, teamhubagentapi.AgentApiErrorCodeInternalError)
+		if len(fixture.postedCards) != 0 {
+			t.Fatalf("expected 0 provider_key cards on DeadlineExceeded, got %d", len(fixture.postedCards))
+		}
+
+		rawLogs := logBuf.String()
+		for _, forbidden := range []string{secretQuery, secretErrDetail, fixture.token, "Bearer"} {
+			if strings.Contains(rawLogs, forbidden) || strings.Contains(rec.Body.String(), forbidden) {
+				t.Fatalf("leaked %q in logs=%s body=%s", forbidden, rawLogs, rec.Body.String())
+			}
+		}
+
+		entries := parseJSONLogEntries(t, rawLogs)
+		warn := findWarnEntry(entries)
+		if warn == nil {
+			t.Fatalf("expected structured WARN log on DeadlineExceeded preauth timeout, got logs=%q", rawLogs)
+		}
+		durMs, ok := warn["duration_ms"].(float64)
+		if !ok || durMs < 10 {
+			t.Fatalf("expected elapsed duration_ms >= 10, got %+v", warn)
+		}
+		if warn["operation"] != "search_app_tools" ||
+			warn["status"] != float64(http.StatusInternalServerError) ||
+			warn["error_code"] != string(teamhubagentapi.AgentApiErrorCodeInternalError) ||
+			warn["error_kind"] != "deadline_exceeded" ||
+			warn["stage"] != "direct_google_preauth" ||
+			warn["timeout"] != true ||
+			warn["connection_count"] != float64(0) ||
+			warn["app_count"] != float64(0) {
+			t.Fatalf("unexpected DeadlineExceeded preauth WARN entry: %+v", warn)
+		}
+	})
+
+	t.Run("resolve connector account preauth emits sanitized WARN on PG 08006 and DeadlineExceeded", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			err           error
+			wantStatus    int
+			wantCode      teamhubagentapi.AgentApiErrorCode
+			wantErrorKind string
+			wantTimeout   bool
+		}{
+			{
+				name:          "pg 08006",
+				err:           fmt.Errorf("connect: %w", &pgconn.PgError{Code: "08006", Message: "pg-secret-resolve"}),
+				wantStatus:    http.StatusServiceUnavailable,
+				wantCode:      teamhubagentapi.AgentApiErrorCodeDependencyUnavailable,
+				wantErrorKind: string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable),
+				wantTimeout:   false,
+			},
+			{
+				name:          "deadline exceeded",
+				err:           fmt.Errorf("resolve timeout secret-resolve-token: %w", context.DeadlineExceeded),
+				wantStatus:    http.StatusInternalServerError,
+				wantCode:      teamhubagentapi.AgentApiErrorCodeInternalError,
+				wantErrorKind: "deadline_exceeded",
+				wantTimeout:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+				var logBuf bytes.Buffer
+				fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+				fixture.app.agentAuth = delayedConnectorAuthorizer{delay: 15 * time.Millisecond, err: tc.err}
+
+				rec := fixture.post(t, "/api/agent/v1/apps/account", map[string]any{"app_key": "gmail"})
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+				}
+				assertAgentAPIError(t, rec, tc.wantCode)
+				rawLogs := logBuf.String()
+				if strings.Contains(rawLogs, "pg-secret-resolve") || strings.Contains(rawLogs, "secret-resolve-token") || strings.Contains(rawLogs, fixture.token) {
+					t.Fatalf("resolve connector account preauth leaked secret: %s", rawLogs)
+				}
+				warn := findWarnEntry(parseJSONLogEntries(t, rawLogs))
+				if warn == nil {
+					t.Fatalf("expected structured WARN log, got %q", rawLogs)
+				}
+				durMs, ok := warn["duration_ms"].(float64)
+				if !ok || durMs < 10 {
+					t.Fatalf("expected duration_ms >= 10, got %+v", warn)
+				}
+				if warn["operation"] != "resolve connector account" ||
+					warn["status"] != float64(tc.wantStatus) ||
+					warn["error_code"] != string(tc.wantCode) ||
+					warn["error_kind"] != tc.wantErrorKind ||
+					warn["stage"] != "direct_google_preauth" ||
+					warn["timeout"] != tc.wantTimeout {
+					t.Fatalf("unexpected resolve preauth WARN entry: %+v", warn)
+				}
+			})
+		}
+	})
+}
+
+func TestExecuteAppToolTimeoutLogsExplicitStageWithoutSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+		wantStage  string
+		wantConns  int
+		wantApps   int
+	}{
+		{
+			name: "GMAIL_SEND_DRAFT draft-read timeout logs read_draft on 503",
+			err: errors.Join(&agentconnectedapps.Error{
+				Code:            "provider_unavailable",
+				Message:         "The connected app provider is unavailable",
+				Retryable:       true,
+				Stage:           "read_draft",
+				ConnectionCount: 1,
+				AppCount:        1,
+			}, fmt.Errorf("draft body secret-draft-8833: %w", context.DeadlineExceeded)),
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "provider_unavailable",
+			wantStage:  "read_draft",
+			wantConns:  1,
+			wantApps:   1,
+		},
+		{
+			name: "GMAIL_FETCH_EMAILS execute-dispatch timeout logs execute_tool on 409",
+			err: errors.Join(&agentconnectedapps.Error{
+				Code:            "tool_execution_failed",
+				Message:         "The connected app tool result is uncertain and must not be retried automatically",
+				Stage:           "execute_tool",
+				ConnectionCount: 1,
+				AppCount:        1,
+			}, fmt.Errorf("fetch query secret-inbox-7711: %w", context.DeadlineExceeded)),
+			wantStatus: http.StatusConflict,
+			wantCode:   "tool_execution_failed",
+			wantStage:  "execute_tool",
+			wantConns:  1,
+			wantApps:   1,
+		},
+		{
+			name: "execute authorization timeout logs authorize on 500",
+			err: errors.Join(&agentconnectedapps.Error{
+				Code:            "internal_error",
+				Message:         "TeamHub could not complete the connected app operation",
+				Retryable:       true,
+				Stage:           "authorize",
+				ConnectionCount: 1,
+				AppCount:        1,
+			}, fmt.Errorf("auth token secret-bearer-9911: %w", context.DeadlineExceeded)),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "internal_error",
+			wantStage:  "authorize",
+			wantConns:  1,
+			wantApps:   1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			app := &App{logger: slog.New(slog.NewJSONHandler(&logBuf, nil))}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Set("request_id", "req_exec_"+tc.wantStage)
+
+			app.writeAgentConnectedAppsErrorWithDuration(c, "execute_app_tool", tc.err, 42*time.Millisecond)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			rawLogs := logBuf.String()
+			for _, secret := range []string{"secret-draft-8833", "secret-inbox-7711", "secret-bearer-9911"} {
+				if strings.Contains(rawLogs, secret) || strings.Contains(rec.Body.String(), secret) {
+					t.Fatalf("leaked secret %q in logs=%s body=%s", secret, rawLogs, rec.Body.String())
+				}
+			}
+			warn := findWarnEntry(parseJSONLogEntries(t, rawLogs))
+			if warn == nil {
+				t.Fatalf("expected structured WARN entry, got %q", rawLogs)
+			}
+			if warn["stage"] == "unknown" || warn["stage"] != tc.wantStage {
+				t.Fatalf("stage=%v want %q (entry=%+v)", warn["stage"], tc.wantStage, warn)
+			}
+			if warn["operation"] != "execute_app_tool" ||
+				warn["status"] != float64(tc.wantStatus) ||
+				warn["error_code"] != tc.wantCode ||
+				warn["error_kind"] != "deadline_exceeded" ||
+				warn["timeout"] != true ||
+				warn["connection_count"] != float64(tc.wantConns) ||
+				warn["app_count"] != float64(tc.wantApps) ||
+				warn["duration_ms"] != float64(42) {
+				t.Fatalf("unexpected execute timeout WARN entry: %+v", warn)
+			}
+		})
+	}
 }

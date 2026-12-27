@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -387,6 +388,14 @@ func (c *Client) setLatestToolForEpoch(slug string, epoch uint64, tool Tool) {
 	c.apiKeyMu.RUnlock()
 }
 
+// getLatestToolCached serves "latest" tool schemas from the epoch-scoped LRU
+// cache with singleflight deduplication. Every caller (cache hit, coalesced
+// waiter, or singleflight leader) passes CheckRequestAuthorization at admission
+// so unauthorized callers fail closed before observing cached or in-flight
+// metadata. Because the leader's admission check already authorizes attempt 0,
+// the detached singleflight context skips that duplicate check and re-invokes
+// CheckRequestAuthorization before every subsequent retry attempt (such as a
+// 429 retry), matching pinned GetTool's one-check-per-attempt contract.
 func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool, error) {
 	if err := ctx.Err(); err != nil {
 		return Tool{}, err
@@ -413,7 +422,7 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 		if c.httpClient != nil && c.httpClient.Timeout > 0 {
 			timeout = c.httpClient.Timeout
 		}
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		fetchCtx, cancel := context.WithTimeout(skipInitialRequestAuthorization(context.WithoutCancel(ctx)), timeout)
 		defer cancel()
 		tool, err := c.fetchToolUncachedWithAPIKey(fetchCtx, apiKey, toolSlug, "latest")
 		if err != nil {
@@ -432,6 +441,20 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 		tool, _ := result.Val.(Tool)
 		return cloneTool(tool), nil
 	}
+}
+
+func skipInitialRequestAuthorization(ctx context.Context) context.Context {
+	authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error)
+	if !ok || authorize == nil {
+		return ctx
+	}
+	var skipped atomic.Bool
+	return WithRequestAuthorization(ctx, func(callCtx context.Context) error {
+		if skipped.CompareAndSwap(false, true) {
+			return nil
+		}
+		return authorize(callCtx)
+	})
 }
 
 func cloneTool(tool Tool) Tool {

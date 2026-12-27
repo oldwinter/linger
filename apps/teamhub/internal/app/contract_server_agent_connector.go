@@ -44,6 +44,7 @@ func (a *App) prepareConnectorFileUpload(c *gin.Context) {
 // Account selection never borrows a Human's connection. Only the existing card
 // decision can create a grant; this endpoint merely requests that decision.
 func (a *App) resolveConnectorAccount(c *gin.Context) {
+	startedAt := time.Now()
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return
@@ -77,7 +78,7 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 			return
 		}
 		directActive, err := a.directGoogleActiveForToken(c.Request.Context(), token, input.AppKey)
-		if a.writeAgentAuthError(c, "resolve connector account", err) {
+		if a.writeConnectedAppsPreAuthError(c, "resolve connector account", err, time.Since(startedAt)) {
 			return
 		}
 		if !directActive {
@@ -85,7 +86,6 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 			return
 		}
 	}
-	startedAt := time.Now()
 	connections, err := a.listConnectorAccounts(c.Request.Context(), token)
 	if a.writeAgentConnectedAppsErrorWithDuration(c, "resolve connector account", err, time.Since(startedAt)) {
 		return

@@ -1,14 +1,20 @@
 package agentconnectedapps
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
@@ -135,4 +141,400 @@ func hasDiagnosticStage(err error, stage string, conns, apps int) bool {
 		domain.Stage == stage &&
 		domain.ConnectionCount == conns &&
 		domain.AppCount == apps
+}
+
+type executeStageTestProvider struct {
+	mu           sync.Mutex
+	tools        map[string]composio.Tool
+	executeCalls []string
+	executeFn    func(ctx context.Context, slug string, arguments map[string]any) (composio.ToolExecution, error)
+}
+
+func (p *executeStageTestProvider) GetConnectionStatusForToolkit(context.Context, string, string) (composio.ConnectionStatus, error) {
+	return composio.ConnectionActive, nil
+}
+
+func (p *executeStageTestProvider) SearchTools(context.Context, composio.ToolSearchRequest) ([]composio.Tool, error) {
+	return nil, nil
+}
+
+func (p *executeStageTestProvider) GetTool(_ context.Context, slug, _ string) (composio.Tool, error) {
+	if item, ok := p.tools[slug]; ok {
+		return item, nil
+	}
+	return composio.Tool{}, errToolNotFound
+}
+
+func (p *executeStageTestProvider) ExecuteTool(ctx context.Context, _, _, slug, _ string, arguments map[string]any) (composio.ToolExecution, error) {
+	p.mu.Lock()
+	p.executeCalls = append(p.executeCalls, slug)
+	p.mu.Unlock()
+	if p.executeFn != nil {
+		return p.executeFn(ctx, slug, arguments)
+	}
+	return composio.ToolExecution{Successful: true, Data: map[string]any{}}, nil
+}
+
+func (p *executeStageTestProvider) GetDiscordChannelGuild(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
+func (p *executeStageTestProvider) recordedCalls() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.executeCalls))
+	copy(out, p.executeCalls)
+	return out
+}
+
+func TestExecuteDraftReadDispatchAndAuthTimeoutsCarryExplicitStages(t *testing.T) {
+	conn := externalsource.AgentToolConnection{
+		ID:                   "conn_gmail_1",
+		AgentActorID:         "actor_agent",
+		AppKey:               "gmail",
+		ToolkitSlug:          "gmail",
+		UpstreamConnectionID: "ca_gmail_1",
+		UserID:               "owner_1",
+		WritePolicy:          externalsource.WritePolicyAuto,
+	}
+
+	t.Run("GMAIL_SEND_DRAFT draft-read timeout carries read_draft stage, 503 code, and no send execution", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		provider := &executeStageTestProvider{
+			tools: map[string]composio.Tool{
+				"GMAIL_SEND_DRAFT": tool("GMAIL_SEND_DRAFT", "gmail"),
+			},
+			executeFn: func(_ context.Context, slug string, _ map[string]any) (composio.ToolExecution, error) {
+				if slug == "GMAIL_GET_DRAFT" {
+					return composio.ToolExecution{}, fmt.Errorf("draft read secret-draft-body-912: %w", context.DeadlineExceeded)
+				}
+				return composio.ToolExecution{}, fmt.Errorf("unexpected tool call %s", slug)
+			},
+		}
+		svc := &Service{
+			logger:                slog.New(slog.NewJSONHandler(&logBuf, nil)),
+			provider:              provider,
+			statusCheckRetryDelay: time.Millisecond,
+		}
+
+		res, err := svc.execute(t.Context(), ExecuteInput{
+			ConnectionID: conn.ID,
+			ToolSlug:     "GMAIL_SEND_DRAFT",
+			ToolVersion:  provider.tools["GMAIL_SEND_DRAFT"].Version,
+			Arguments:    map[string]any{"draft_id": "draft_secret_555"},
+		}, func(context.Context) (externalsource.AgentToolConnection, error) {
+			return conn, nil
+		})
+		if res.Confirmation != nil || res.Data != nil {
+			t.Fatalf("expected empty result on draft-read timeout, got %+v", res)
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected *Error wrapping DeadlineExceeded, got %T (%v)", err, err)
+		}
+		if domain.Code != "provider_unavailable" || domain.Stage != "read_draft" ||
+			domain.ConnectionCount != 1 || domain.AppCount != 1 {
+			t.Fatalf("diagnostics = (code=%q stage=%q conns=%d apps=%d), want (provider_unavailable, read_draft, 1, 1)",
+				domain.Code, domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+		if calls := provider.recordedCalls(); len(calls) != 1 || calls[0] != "GMAIL_GET_DRAFT" {
+			t.Fatalf("expected only GMAIL_GET_DRAFT call (no send), got %v", calls)
+		}
+		if strings.Contains(logBuf.String(), "secret-draft-body-912") || strings.Contains(logBuf.String(), "draft_secret_555") {
+			t.Fatalf("service logs leaked draft secret: %s", logBuf.String())
+		}
+	})
+
+	t.Run("GMAIL_FETCH_EMAILS execute-dispatch timeout carries execute_tool stage, 409 code, and single attempt", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		provider := &executeStageTestProvider{
+			tools: map[string]composio.Tool{
+				"GMAIL_FETCH_EMAILS": tool("GMAIL_FETCH_EMAILS", "gmail"),
+			},
+			executeFn: func(_ context.Context, slug string, _ map[string]any) (composio.ToolExecution, error) {
+				if slug == "GMAIL_FETCH_EMAILS" {
+					return composio.ToolExecution{}, fmt.Errorf("gmail query secret-inbox-441: %w", context.DeadlineExceeded)
+				}
+				return composio.ToolExecution{}, fmt.Errorf("unexpected tool call %s", slug)
+			},
+		}
+		svc := &Service{
+			logger:                slog.New(slog.NewJSONHandler(&logBuf, nil)),
+			provider:              provider,
+			statusCheckRetryDelay: time.Millisecond,
+		}
+
+		res, err := svc.execute(t.Context(), ExecuteInput{
+			ConnectionID: conn.ID,
+			ToolSlug:     "GMAIL_FETCH_EMAILS",
+			ToolVersion:  provider.tools["GMAIL_FETCH_EMAILS"].Version,
+			Arguments:    map[string]any{"query": "secret-inbox-query-773"},
+		}, func(context.Context) (externalsource.AgentToolConnection, error) {
+			return conn, nil
+		})
+		if res.Confirmation != nil || res.Data != nil {
+			t.Fatalf("expected empty result on execute timeout, got %+v", res)
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected *Error wrapping DeadlineExceeded, got %T (%v)", err, err)
+		}
+		if domain.Code != "tool_execution_failed" || domain.Stage != "execute_tool" ||
+			domain.ConnectionCount != 1 || domain.AppCount != 1 {
+			t.Fatalf("diagnostics = (code=%q stage=%q conns=%d apps=%d), want (tool_execution_failed, execute_tool, 1, 1)",
+				domain.Code, domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+		if calls := provider.recordedCalls(); len(calls) != 1 || calls[0] != "GMAIL_FETCH_EMAILS" {
+			t.Fatalf("expected exactly one GMAIL_FETCH_EMAILS call (no replay), got %v", calls)
+		}
+		if strings.Contains(logBuf.String(), "secret-inbox-441") || strings.Contains(logBuf.String(), "secret-inbox-query-773") {
+			t.Fatalf("service logs leaked execute query secret: %s", logBuf.String())
+		}
+	})
+
+	t.Run("execute authorization timeouts carry authorize stage without dispatching tool", func(t *testing.T) {
+		provider := &executeStageTestProvider{
+			tools: map[string]composio.Tool{
+				"GMAIL_FETCH_EMAILS": tool("GMAIL_FETCH_EMAILS", "gmail"),
+			},
+		}
+		svc := &Service{
+			logger:                slog.New(slog.DiscardHandler),
+			provider:              provider,
+			statusCheckRetryDelay: time.Millisecond,
+		}
+
+		// Initial authorization timeout.
+		_, err := svc.execute(t.Context(), ExecuteInput{
+			ConnectionID: conn.ID,
+			ToolSlug:     "GMAIL_FETCH_EMAILS",
+			ToolVersion:  provider.tools["GMAIL_FETCH_EMAILS"].Version,
+			Arguments:    map[string]any{},
+		}, func(context.Context) (externalsource.AgentToolConnection, error) {
+			return externalsource.AgentToolConnection{}, context.DeadlineExceeded
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !hasDiagnosticStage(err, "authorize", 0, 0) {
+			t.Fatalf("initial authorize timeout diagnostics = %+v", err)
+		}
+
+		// Pre-dispatch revalidation authorization timeout.
+		var authCalls atomic.Int32
+		_, err = svc.execute(t.Context(), ExecuteInput{
+			ConnectionID: conn.ID,
+			ToolSlug:     "GMAIL_FETCH_EMAILS",
+			ToolVersion:  provider.tools["GMAIL_FETCH_EMAILS"].Version,
+			Arguments:    map[string]any{},
+		}, func(context.Context) (externalsource.AgentToolConnection, error) {
+			if authCalls.Add(1) == 1 {
+				return conn, nil
+			}
+			return externalsource.AgentToolConnection{}, context.DeadlineExceeded
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !hasDiagnosticStage(err, "authorize", 1, 1) {
+			t.Fatalf("revalidation authorize timeout diagnostics = %+v", err)
+		}
+		if calls := provider.recordedCalls(); len(calls) != 0 {
+			t.Fatalf("expected 0 ExecuteTool calls after revalidation timeout, got %v", calls)
+		}
+	})
+}
+
+type orderedErrorSearchProvider struct {
+	searchFn func(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error)
+	statusFn func(ctx context.Context, upstreamID, toolkit string) (composio.ConnectionStatus, error)
+}
+
+func (p *orderedErrorSearchProvider) GetConnectionStatusForToolkit(ctx context.Context, upstreamID, toolkit string) (composio.ConnectionStatus, error) {
+	if p.statusFn != nil {
+		return p.statusFn(ctx, upstreamID, toolkit)
+	}
+	return composio.ConnectionActive, nil
+}
+
+func (p *orderedErrorSearchProvider) SearchTools(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+	return p.searchFn(ctx, input)
+}
+
+func (p *orderedErrorSearchProvider) GetTool(context.Context, string, string) (composio.Tool, error) {
+	return composio.Tool{}, errToolNotFound
+}
+
+func (p *orderedErrorSearchProvider) ExecuteTool(context.Context, string, string, string, string, map[string]any) (composio.ToolExecution, error) {
+	return composio.ToolExecution{}, nil
+}
+
+func (p *orderedErrorSearchProvider) GetDiscordChannelGuild(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
+func TestSearchToolsDeterministicMultiAppErrorPrecedence(t *testing.T) {
+	connections := []externalsource.AgentToolConnection{
+		{ID: "conn_slack", AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_slack"},
+		{ID: "conn_gmail", AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_gmail"},
+	}
+	gmailRateLimit := &composio.RateLimitError{
+		Operation:  "search tools",
+		RetryAfter: 7 * time.Second,
+		Source:     composio.ErrorSourceComposio,
+	}
+
+	t.Run("slack timeout finishing before gmail 429 still returns gmail 429 deterministically", func(t *testing.T) {
+		slackDone := make(chan struct{})
+		gmailSawCancel := atomic.Bool{}
+		svc := &Service{
+			provider: &orderedErrorSearchProvider{
+				searchFn: func(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+					switch input.ToolkitSlug {
+					case "slack":
+						defer close(slackDone)
+						return nil, context.DeadlineExceeded
+					case "gmail":
+						select {
+						case <-slackDone:
+						case <-ctx.Done():
+							gmailSawCancel.Store(true)
+							return nil, ctx.Err()
+						}
+						if ctx.Err() != nil {
+							gmailSawCancel.Store(true)
+							return nil, ctx.Err()
+						}
+						return nil, gmailRateLimit
+					default:
+						return nil, nil
+					}
+				},
+			},
+		}
+
+		tools, err := svc.searchTools(t.Context(), connections, "messages", 10)
+		if tools != nil {
+			t.Fatalf("expected nil tools, got %+v", tools)
+		}
+		if gmailSawCancel.Load() {
+			t.Fatal("higher-index slack failure prematurely canceled lower-index gmail search")
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || domain.Code != "provider_rate_limited" || domain.RetryAfter != 7*time.Second {
+			t.Fatalf("err=%v want gmail provider_rate_limited (7s)", err)
+		}
+		if domain.Stage != "tool_search" || domain.ConnectionCount != 2 || domain.AppCount != 2 {
+			t.Fatalf("diagnostics = (stage=%q conns=%d apps=%d), want (tool_search, 2, 2)", domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+	})
+
+	t.Run("gmail 429 finishing first cancels higher-index slack immediately to bound latency", func(t *testing.T) {
+		slackEntered := make(chan struct{})
+		slackCanceled := atomic.Bool{}
+		svc := &Service{
+			provider: &orderedErrorSearchProvider{
+				searchFn: func(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+					switch input.ToolkitSlug {
+					case "gmail":
+						<-slackEntered
+						return nil, gmailRateLimit
+					case "slack":
+						close(slackEntered)
+						<-ctx.Done()
+						slackCanceled.Store(true)
+						return nil, ctx.Err()
+					default:
+						return nil, nil
+					}
+				},
+			},
+		}
+
+		tools, err := svc.searchTools(t.Context(), connections, "messages", 10)
+		if tools != nil {
+			t.Fatalf("expected nil tools, got %+v", tools)
+		}
+		if !slackCanceled.Load() {
+			t.Fatal("expected higher-index slack goroutine to be canceled when gmail failed")
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || domain.Code != "provider_rate_limited" || domain.RetryAfter != 7*time.Second {
+			t.Fatalf("err=%v want gmail provider_rate_limited (7s)", err)
+		}
+	})
+
+	t.Run("lower-index success after middle-index failure returns middle-index error and cancels higher-index", func(t *testing.T) {
+		threeConns := []externalsource.AgentToolConnection{
+			{ID: "conn_gmail", AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_gmail"},
+			{ID: "conn_notion", AppKey: "notion", ToolkitSlug: "notion", UpstreamConnectionID: "ca_notion"},
+			{ID: "conn_slack", AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_slack"},
+		}
+		slackEntered := make(chan struct{})
+		notionFailed := make(chan struct{})
+		slackCanceled := atomic.Bool{}
+		svc := &Service{
+			provider: &orderedErrorSearchProvider{
+				searchFn: func(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+					switch input.ToolkitSlug {
+					case "notion":
+						<-slackEntered
+						defer close(notionFailed)
+						return nil, context.DeadlineExceeded
+					case "gmail":
+						select {
+						case <-notionFailed:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+						return []composio.Tool{tool("GMAIL_LIST", "gmail")}, nil
+					case "slack":
+						close(slackEntered)
+						<-ctx.Done()
+						slackCanceled.Store(true)
+						return nil, ctx.Err()
+					default:
+						return nil, nil
+					}
+				},
+			},
+		}
+
+		_, err := svc.searchTools(t.Context(), threeConns, "find", 10)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v want DeadlineExceeded from notion", err)
+		}
+		if !slackCanceled.Load() {
+			t.Fatal("expected higher-index slack to be canceled when middle-index notion failed")
+		}
+	})
+
+	t.Run("filterActiveConnections preserves lowest-index error when higher index fails first", func(t *testing.T) {
+		orderedConns := []externalsource.AgentToolConnection{
+			{ID: "conn_first", AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_first"},
+			{ID: "conn_second", AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_second"},
+		}
+		secondDone := make(chan struct{})
+		svc := &Service{
+			logger:                slog.New(slog.DiscardHandler),
+			statusCheckRetryDelay: time.Millisecond,
+			provider: &orderedErrorSearchProvider{
+				statusFn: func(ctx context.Context, upstreamID, _ string) (composio.ConnectionStatus, error) {
+					if upstreamID == "ca_second" {
+						defer close(secondDone)
+						return "", context.DeadlineExceeded
+					}
+					select {
+					case <-secondDone:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+					return "", composioHTTPError(t, http.StatusUnauthorized)
+				},
+			},
+		}
+
+		_, err := svc.filterActiveConnections(t.Context(), orderedConns)
+		var domain *Error
+		if !errors.As(err, &domain) || domain.Code != "provider_auth_failed" {
+			t.Fatalf("err=%v want lowest-index provider_auth_failed", err)
+		}
+		if domain.Stage != "connection_status" || domain.ConnectionCount != 2 || domain.AppCount != 2 {
+			t.Fatalf("diagnostics = (stage=%q conns=%d apps=%d), want (connection_status, 2, 2)", domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+	})
 }

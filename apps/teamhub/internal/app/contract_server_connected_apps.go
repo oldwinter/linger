@@ -70,7 +70,7 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 		return
 	}
 	trimmedAppKey := strings.TrimSpace(input.AppKey)
-	if a.searchAppRequiresProviderKey(c, token, trimmedAppKey) {
+	if a.searchAppRequiresProviderKey(c, token, trimmedAppKey, startedAt) {
 		return
 	}
 	searchCtx := agentauth.WithConnectedAppKey(c.Request.Context(), trimmedAppKey)
@@ -85,7 +85,7 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 // (and unscoped/inactive Google services) when Composio is unconfigured so
 // direct tool-search calls prompt for a Composio API key instead of returning
 // a misleading 409 app_not_connected error.
-func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string) bool {
+func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string, startedAt time.Time) bool {
 	if appKey == "" || appKey == externalsource.FeishuMailAppKey {
 		return false
 	}
@@ -94,7 +94,7 @@ func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string)
 	}
 	if isDirectGoogleAppKey(appKey) {
 		directActive, err := a.directGoogleActiveForToken(c.Request.Context(), token, appKey)
-		if a.writeAgentAuthError(c, "search_app_tools", err) {
+		if a.writeConnectedAppsPreAuthError(c, "search_app_tools", err, time.Since(startedAt)) {
 			return true
 		}
 		if directActive {
@@ -103,6 +103,34 @@ func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string)
 	}
 	a.requestProviderKey(c, token, appKey)
 	return true
+}
+
+func (a *App) writeConnectedAppsPreAuthError(c *gin.Context, operation string, err error, duration time.Duration) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, agentauth.ErrInvalid),
+		errors.Is(err, agentauth.ErrCredentialInvalid),
+		errors.Is(err, agentauth.ErrForbidden):
+		return a.writeAgentAuthError(c, operation, err)
+	case databaseFailureCode(err) != "":
+		a.logConnectedAppsUnavailableWarn(
+			c, operation, http.StatusServiceUnavailable,
+			teamhubagentapi.AgentApiErrorCodeDependencyUnavailable,
+			"direct_google_preauth", err, 0, 0, duration,
+		)
+		return a.writeAgentAuthError(c, operation, err)
+	default:
+		if errors.Is(err, context.DeadlineExceeded) {
+			a.logConnectedAppsUnavailableWarn(
+				c, operation, http.StatusInternalServerError,
+				teamhubagentapi.AgentApiErrorCodeInternalError,
+				"direct_google_preauth", err, 0, 0, duration,
+			)
+		}
+		return a.writeAgentAuthError(c, operation, err)
+	}
 }
 
 func agentSearchAppToolsResponse(result []agentconnectedapps.AppTool) teamhubagentapi.AgentSearchAppToolsResponse {
@@ -232,34 +260,7 @@ func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation
 			}
 		}
 	}
-	isTimeout := errors.Is(err, context.DeadlineExceeded)
-	if (status == http.StatusServiceUnavailable || isTimeout) && a.logger != nil {
-		logStage := stage
-		if logStage == "" {
-			logStage = "unknown"
-		}
-		errorKind := string(code)
-		switch {
-		case isTimeout:
-			errorKind = "deadline_exceeded"
-		case errors.Is(err, context.Canceled):
-			errorKind = "context_canceled"
-		case status == http.StatusServiceUnavailable:
-			errorKind = "provider_unavailable"
-		}
-		a.logger.Warn("connected apps operation unavailable",
-			"request_id", c.GetString("request_id"),
-			"operation", operation,
-			"status", status,
-			"error_code", string(code),
-			"error_kind", errorKind,
-			"stage", logStage,
-			"timeout", isTimeout,
-			"connection_count", connectionCount,
-			"app_count", appCount,
-			"duration_ms", max(int64(0), duration.Milliseconds()),
-		)
-	}
+	a.logConnectedAppsUnavailableWarn(c, operation, status, code, stage, err, connectionCount, appCount, duration)
 	if status == http.StatusInternalServerError && a.logger != nil {
 		a.logger.Error("execute Connected Apps operation",
 			"request_id", c.GetString("request_id"), "operation", operation,
@@ -268,6 +269,48 @@ func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation
 	}
 	a.writeAgentAPIErrorWithIssues(c, status, code, message, issues)
 	return true
+}
+
+func (a *App) logConnectedAppsUnavailableWarn(
+	c *gin.Context,
+	operation string,
+	status int,
+	code teamhubagentapi.AgentApiErrorCode,
+	stage string,
+	err error,
+	connectionCount int,
+	appCount int,
+	duration time.Duration,
+) {
+	isTimeout := errors.Is(err, context.DeadlineExceeded)
+	if (status != http.StatusServiceUnavailable && !isTimeout) || a.logger == nil {
+		return
+	}
+	logStage := stage
+	if logStage == "" {
+		logStage = "unknown"
+	}
+	errorKind := string(code)
+	switch {
+	case isTimeout:
+		errorKind = "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		errorKind = "context_canceled"
+	case status == http.StatusServiceUnavailable && code == teamhubagentapi.AgentApiErrorCodeProviderUnavailable:
+		errorKind = "provider_unavailable"
+	}
+	a.logger.Warn("connected apps operation unavailable",
+		"request_id", c.GetString("request_id"),
+		"operation", operation,
+		"status", status,
+		"error_code", string(code),
+		"error_kind", errorKind,
+		"stage", logStage,
+		"timeout", isTimeout,
+		"connection_count", connectionCount,
+		"app_count", appCount,
+		"duration_ms", max(int64(0), duration.Milliseconds()),
+	)
 }
 
 // connectorCallContext carries the CLI's operation ID into the connected

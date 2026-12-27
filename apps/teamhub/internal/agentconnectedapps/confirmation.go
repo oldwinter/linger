@@ -54,11 +54,11 @@ type confirmationReloadKey struct{}
 func (s *Service) prepareConfirmation(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction, tier toolTier, canRemember bool) (Result, error) {
 	selection, selErr := s.selectNativeToolkit(ctx, connection)
 	if selErr != nil {
-		return Result{}, mapToolError(selErr, "execute")
+		return Result{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "select_toolkit", err: selErr}, "execute"), "select_toolkit", 1, 1)
 	}
 	canvas, err := s.checkedCanvasSource(ctx, connection, action)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attachSearchDiagnostics(err, "canvas_source", 1, 1)
 	}
 	action.CanvasSourceDigest = canvas.digest
 	card, complete := describeConfirmation(connection, action)
@@ -90,7 +90,7 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 		}
 		nativeConf, err := selection.PrepareConfirmation(ctx, connection, action.ToolSlug, action.Arguments, draftSnap)
 		if err != nil {
-			return Result{}, mapToolError(err, "execute")
+			return Result{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "prepare_confirmation", err: err}, "execute"), "prepare_confirmation", 1, 1)
 		}
 		action.NativeAuthMode = selection.AuthMode()
 		action.NativeConfirmation = nativeConf
@@ -407,7 +407,7 @@ func (s *Service) checkConnectionActive(ctx context.Context, connection external
 func (s *Service) readTool(ctx context.Context, connection externalsource.AgentToolConnection, slug, version string, arguments map[string]any) (map[string]any, error) {
 	selection, selErr := s.selectNativeToolkit(ctx, connection)
 	if selErr != nil {
-		return nil, mapToolError(selErr, "read")
+		return nil, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "select_toolkit", err: selErr}, "read"), "select_toolkit", 1, 1)
 	}
 	var execution composio.ToolExecution
 	var err error
@@ -415,12 +415,12 @@ func (s *Service) readTool(ctx context.Context, connection externalsource.AgentT
 		execution, err = selection.ExecuteTool(withRouteWritePolicy(ctx, connection.WritePolicy), connection.UpstreamConnectionID, slug, version, arguments)
 	} else {
 		if s.provider == nil {
-			return nil, unavailableError(nil)
+			return nil, attachSearchDiagnostics(unavailableError(nil), "read_draft", 1, 1)
 		}
 		execution, err = s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID, slug, version, arguments)
 	}
 	if err != nil {
-		return nil, mapToolError(err, "read")
+		return nil, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "read_draft", err: err}, "read"), "read_draft", 1, 1)
 	}
 	data, ok := execution.Data.(map[string]any)
 	if !execution.Successful || !ok {
