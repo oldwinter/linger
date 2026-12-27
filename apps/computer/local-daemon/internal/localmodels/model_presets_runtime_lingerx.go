@@ -658,6 +658,18 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 					clamped = &stripped
 				}
 			}
+			if store := l.PresetStore(); store != nil {
+				persistCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
+					EngineOMLX,
+					true,
+					omlx.Config().TotalMemoryBytes,
+					omlx.NativeContextTokens(modelID),
+					modelID,
+				), l.isModelVLM(modelID))
+				if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+					slog.Warn("local_models.omlx_preset_v2_degraded_persist_failed", "model", modelID, "error", redact.Text(stripErr.Error()))
+				}
+			}
 		}
 		return clamped, omlx, applyRes, nil
 	}
@@ -721,6 +733,18 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 				clamped = nil
 			} else {
 				clamped = &stripped
+			}
+		}
+		if store != nil {
+			persistCaps := ApplyModelVisionCapability(ResolveModelPresetCapabilities(
+				EngineOMLX,
+				true,
+				omlx.Config().TotalMemoryBytes,
+				omlx.NativeContextTokens(modelID),
+				modelID,
+			), l.isModelVLM(modelID))
+			if _, _, stripErr := store.StripUnsupportedFieldsForModel(modelID, v2Report.UnsupportedFields, persistCaps); stripErr != nil {
+				slog.Warn("local_models.omlx_preset_v2_degraded_persist_failed", "model", modelID, "error", redact.Text(stripErr.Error()))
 			}
 		}
 	}

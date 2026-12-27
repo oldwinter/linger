@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	lh "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 // Server-enforced validation bounds and canonical values for managed oMLX
@@ -50,6 +53,23 @@ var (
 	// expose GET /admin/api/update-check (older oMLX or admin auth disabled).
 	ErrOMLXUpdateCheckUnsupported = errors.New("omlx update-check endpoint is not supported")
 )
+
+// ModelPresetFieldPresence records which configurable fields were explicitly
+// present in a PUT /v1/local-models/presets JSON request so omitted fields
+// preserve their persisted values while explicit null/empty values clear only
+// the targeted field.
+type ModelPresetFieldPresence struct {
+	ContextLength        bool
+	Temperature          bool
+	MaxTokens            bool
+	MemoryGuardGB        bool
+	HotCacheMaxSize      bool
+	PagedSSDCacheMaxSize bool
+	KVCacheCompression   bool
+	SkipVisionEncoder    bool
+	GPUPowerLimitW       bool
+	ThinkingBudgetTokens bool
+}
 
 // OMLXV2ExplicitClears records v0.8.9 preset fields that a caller explicitly
 // cleared (for example via JSON null or empty string) so PUT /admin/api/models/{id}/settings
@@ -105,10 +125,127 @@ type OMLXUpdateCheckSnapshot struct {
 }
 
 type omlxV2BackendState struct {
-	appliedByModel map[string]ModelPreset
-	degradedFields map[string]bool
-	probe          *OMLXRuntimeProbeSnapshot
-	updatedAt      time.Time
+	appliedByModel   map[string]ModelPreset
+	degradedFields   map[string]bool
+	probe            *OMLXRuntimeProbeSnapshot
+	probeGeneration  uint64
+	probeRecordedRun bool
+	updatedAt        time.Time
+}
+
+type omlxLifecycleSnapshot struct {
+	managed           bool
+	running           bool
+	deliberateStop    bool
+	unexpectedExit    bool
+	closed            bool
+	processGeneration uint64
+}
+
+func (b *OMLXBackend) lifecycleSnapshot() omlxLifecycleSnapshot {
+	if b == nil {
+		return omlxLifecycleSnapshot{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return omlxLifecycleSnapshot{
+		managed:           strings.TrimSpace(b.cfg.BinaryPath) != "",
+		running:           b.running,
+		deliberateStop:    b.deliberateStop,
+		unexpectedExit:    b.unexpectedExit,
+		closed:            b.backendClosedLocked(),
+		processGeneration: b.processGeneration,
+	}
+}
+
+// IsExplicitlyStoppedOrClosed reports whether this oMLX backend was explicitly
+// stopped, closed, or exited unexpectedly.
+func (b *OMLXBackend) IsExplicitlyStoppedOrClosed() bool {
+	if b == nil {
+		return true
+	}
+	lc := b.lifecycleSnapshot()
+	return lc.closed || lc.deliberateStop || lc.unexpectedExit
+}
+
+func snapshotHasOMLXModel(snap *wire.LocalModelsSnapshot) bool {
+	if snap == nil || !snap.Available {
+		return false
+	}
+	for _, m := range snap.Models {
+		switch strings.ToLower(strings.TrimSpace(m.Engine)) {
+		case EngineOMLX, EngineMLX:
+			return true
+		}
+	}
+	return false
+}
+
+// IsRuntimeActiveForHealth reports whether this oMLX backend is currently
+// running/available for local-health evaluation. Stopped, closed, or crashed
+// backends immediately invalidate any cached runtime probe and return false so
+// stale health findings are never emitted.
+func (b *OMLXBackend) IsRuntimeActiveForHealth(snap *wire.LocalModelsSnapshot) bool {
+	if b == nil {
+		return false
+	}
+	lc := b.lifecycleSnapshot()
+	if lc.closed || lc.deliberateStop || lc.unexpectedExit {
+		b.InvalidateOMLXRuntimeProbe()
+		return false
+	}
+	if lc.managed {
+		if lc.running {
+			return true
+		}
+		if lc.processGeneration > 0 {
+			b.InvalidateOMLXRuntimeProbe()
+			return false
+		}
+		if omlxV2StateKey(b.BaseURL()) != "" && snapshotHasOMLXModel(snap) {
+			return true
+		}
+		b.InvalidateOMLXRuntimeProbe()
+		return false
+	}
+	if omlxV2StateKey(b.BaseURL()) != "" && snapshotHasOMLXModel(snap) {
+		return true
+	}
+	b.InvalidateOMLXRuntimeProbe()
+	return false
+}
+
+// ValidOMLXServedModelPathSegment reports whether id is safe to embed as a
+// single URL path segment in PUT /admin/api/models/{id}/settings without path
+// traversal, slash/percent smuggling, query/fragment injection, or control or
+// whitespace characters.
+func ValidOMLXServedModelPathSegment(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '/', '\\', '%', '?', '#':
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveServedModelIDForSettings resolves the upstream oMLX served model ID
+// for modelID without performing network I/O.
+func (b *OMLXBackend) ResolveServedModelIDForSettings(modelID string) string {
+	if b == nil {
+		return ""
+	}
+	return b.resolveServedModelID(modelID)
 }
 
 var (
@@ -147,25 +284,95 @@ func getOrCreateOMLXV2StateLocked(key string, now time.Time) *omlxV2BackendState
 	return st
 }
 
-// NormalizeKVCacheCompression validates and normalizes kv_cache_compression to
-// "", "off", "affine8", or "affine4", failing closed on any unknown value.
+// NormalizeKVCacheCompression strictly validates kv_cache_compression against
+// exact lowercase values "", "off", "affine8", or "affine4", failing closed on
+// any unknown spelling, uppercase letters, or leading/trailing whitespace.
 func NormalizeKVCacheCompression(raw string) (string, error) {
-	norm := strings.ToLower(strings.TrimSpace(raw))
-	switch norm {
+	switch raw {
 	case "", ModelPresetKVCacheCompressionOff, ModelPresetKVCacheCompressionAffine8, ModelPresetKVCacheCompressionAffine4:
-		return norm, nil
+		return raw, nil
 	default:
-		return "", fmt.Errorf("invalid kv_cache_compression %q (expected off, affine8, or affine4)", raw)
+		return "", fmt.Errorf("invalid kv_cache_compression %q (expected exact lowercase \"\", \"off\", \"affine8\", or \"affine4\")", raw)
 	}
 }
 
 // HasOMLXV2Settings reports whether preset configures any of the four managed
 // oMLX v0.8.9 preset extension fields.
 func (p ModelPreset) HasOMLXV2Settings() bool {
-	return strings.TrimSpace(p.KVCacheCompression) != "" ||
+	return p.KVCacheCompression != "" ||
 		p.SkipVisionEncoder != nil ||
 		p.GPUPowerLimitW != nil ||
 		p.ThinkingBudgetTokens != nil
+}
+
+func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence ModelPresetFieldPresence) ModelPreset {
+	out := cloneModelPreset(existing)
+	if presence.ContextLength {
+		if incoming.ContextLength != nil {
+			v := *incoming.ContextLength
+			out.ContextLength = &v
+		} else {
+			out.ContextLength = nil
+		}
+	}
+	if presence.Temperature {
+		if incoming.Temperature != nil {
+			v := *incoming.Temperature
+			out.Temperature = &v
+		} else {
+			out.Temperature = nil
+		}
+	}
+	if presence.MaxTokens {
+		if incoming.MaxTokens != nil {
+			v := *incoming.MaxTokens
+			out.MaxTokens = &v
+		} else {
+			out.MaxTokens = nil
+		}
+	}
+	if presence.MemoryGuardGB {
+		if incoming.MemoryGuardGB != nil {
+			v := *incoming.MemoryGuardGB
+			out.MemoryGuardGB = &v
+		} else {
+			out.MemoryGuardGB = nil
+		}
+	}
+	if presence.HotCacheMaxSize {
+		out.HotCacheMaxSize = incoming.HotCacheMaxSize
+	}
+	if presence.PagedSSDCacheMaxSize {
+		out.PagedSSDCacheMaxSize = incoming.PagedSSDCacheMaxSize
+	}
+	if presence.KVCacheCompression {
+		out.KVCacheCompression = incoming.KVCacheCompression
+	}
+	if presence.SkipVisionEncoder {
+		if incoming.SkipVisionEncoder != nil {
+			v := *incoming.SkipVisionEncoder
+			out.SkipVisionEncoder = &v
+		} else {
+			out.SkipVisionEncoder = nil
+		}
+	}
+	if presence.GPUPowerLimitW {
+		if incoming.GPUPowerLimitW != nil {
+			v := *incoming.GPUPowerLimitW
+			out.GPUPowerLimitW = &v
+		} else {
+			out.GPUPowerLimitW = nil
+		}
+	}
+	if presence.ThinkingBudgetTokens {
+		if incoming.ThinkingBudgetTokens != nil {
+			v := *incoming.ThinkingBudgetTokens
+			out.ThinkingBudgetTokens = &v
+		} else {
+			out.ThinkingBudgetTokens = nil
+		}
+	}
+	return out
 }
 
 // ApplyModelVisionCapability sets VLM vision capability flags on caps while
@@ -424,6 +631,12 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	if b == nil {
 		return 0, nil, errors.New("omlx backend is nil")
 	}
+	if b.IsExplicitlyStoppedOrClosed() {
+		return 0, nil, errors.New("managed oMLX backend is stopped")
+	}
+	if !ValidOMLXServedModelPathSegment(servedID) {
+		return 0, nil, errors.New("invalid omlx served model path segment")
+	}
 	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, nil, errors.New("refusing non-loopback omlx settings request")
@@ -500,8 +713,8 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 		return report, ErrReadOnlyEngine
 	}
 	served := b.resolveServedModelID(modelID)
-	if served == "" {
-		return report, errors.New("omlx settings requires a model ID")
+	if !ValidOMLXServedModelPathSegment(served) {
+		return report, errors.New("omlx settings requires a valid single-segment model ID")
 	}
 
 	remaining := slices.Clone(groups)
@@ -629,6 +842,37 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	return report, nil
 }
 
+// ApplyModelKVCacheCompressionWithDegradation pushes ONLY the
+// kv_cache_compression settings group to managed oMLX without re-sending or
+// clobbering unrelated v0.8.9 preset fields (such as gpu_power_limit_w or
+// thinking_budget_tokens).
+func (b *OMLXBackend) ApplyModelKVCacheCompressionWithDegradation(
+	ctx context.Context,
+	modelID string,
+	targetKV string,
+	clearKV bool,
+) (OMLXSettingsApplyReport, error) {
+	if b == nil || !b.IsManaged() {
+		return OMLXSettingsApplyReport{}, ErrReadOnlyEngine
+	}
+	target := &ModelPreset{KVCacheCompression: targetKV}
+	clears := OMLXV2ExplicitClears{ClearKVCacheCompression: clearKV}
+	groups := BuildOMLXModelSettingsGroups(target, nil, clears)
+	if len(groups) == 0 {
+		return OMLXSettingsApplyReport{}, nil
+	}
+	report, err := b.ConfigureModelSettingsWithDegradation(ctx, modelID, groups)
+	if err != nil {
+		return report, err
+	}
+	applied, _ := b.trackedAppliedV2Preset(modelID)
+	if !slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
+		applied.KVCacheCompression = targetKV
+	}
+	b.recordAppliedV2State(modelID, applied, report.UnsupportedFields)
+	return report, nil
+}
+
 func (b *OMLXBackend) trackedAppliedV2Preset(modelID string) (ModelPreset, bool) {
 	if b == nil {
 		return ModelPreset{}, false
@@ -708,10 +952,35 @@ func (b *OMLXBackend) DegradedPresetCapabilities() []string {
 	return out
 }
 
+// InvalidateOMLXRuntimeProbe clears any cached runtime probe snapshot for this
+// oMLX backend (for example when the managed backend stops, closes, or becomes
+// unreachable).
+func (b *OMLXBackend) InvalidateOMLXRuntimeProbe() {
+	if b == nil {
+		return
+	}
+	key := omlxV2StateKey(b.BaseURL())
+	if key == "" {
+		return
+	}
+	omlxV2StateMu.Lock()
+	defer omlxV2StateMu.Unlock()
+	if st, ok := omlxV2States[key]; ok {
+		st.probe = nil
+		st.probeGeneration = 0
+		st.probeRecordedRun = false
+	}
+}
+
 // RecordOMLXRuntimeProbe caches a sanitized runtime probe snapshot for this
 // oMLX backend without performing network I/O.
 func (b *OMLXBackend) RecordOMLXRuntimeProbe(snap OMLXRuntimeProbeSnapshot) {
 	if b == nil {
+		return
+	}
+	lc := b.lifecycleSnapshot()
+	if lc.closed || lc.deliberateStop || lc.unexpectedExit {
+		b.InvalidateOMLXRuntimeProbe()
 		return
 	}
 	key := omlxV2StateKey(b.BaseURL())
@@ -721,6 +990,9 @@ func (b *OMLXBackend) RecordOMLXRuntimeProbe(snap OMLXRuntimeProbeSnapshot) {
 	now := snap.ObservedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
+		if b.now != nil {
+			now = b.now().UTC()
+		}
 		snap.ObservedAt = now
 	}
 	omlxV2StateMu.Lock()
@@ -728,22 +1000,47 @@ func (b *OMLXBackend) RecordOMLXRuntimeProbe(snap OMLXRuntimeProbeSnapshot) {
 	st := getOrCreateOMLXV2StateLocked(key, now)
 	copied := snap
 	st.probe = &copied
+	st.probeGeneration = lc.processGeneration
+	st.probeRecordedRun = lc.running
 }
 
 // CachedOMLXRuntimeProbe returns the most recently cached version and
 // custom-kernel probe snapshot for this oMLX backend without network I/O.
+// Probes are invalidated automatically if the backend stopped, closed, changed
+// process generation, or exceeded the freshness TTL.
 func (b *OMLXBackend) CachedOMLXRuntimeProbe() (OMLXRuntimeProbeSnapshot, bool) {
 	if b == nil {
+		return OMLXRuntimeProbeSnapshot{}, false
+	}
+	lc := b.lifecycleSnapshot()
+	if lc.closed || lc.deliberateStop || lc.unexpectedExit {
+		b.InvalidateOMLXRuntimeProbe()
 		return OMLXRuntimeProbeSnapshot{}, false
 	}
 	key := omlxV2StateKey(b.BaseURL())
 	if key == "" {
 		return OMLXRuntimeProbeSnapshot{}, false
 	}
+	now := time.Now().UTC()
+	if b.now != nil {
+		now = b.now().UTC()
+	}
 	omlxV2StateMu.Lock()
 	defer omlxV2StateMu.Unlock()
 	st, ok := omlxV2States[key]
 	if !ok || st.probe == nil {
+		return OMLXRuntimeProbeSnapshot{}, false
+	}
+	if st.probeGeneration != lc.processGeneration || (st.probeRecordedRun && !lc.running) {
+		st.probe = nil
+		st.probeGeneration = 0
+		st.probeRecordedRun = false
+		return OMLXRuntimeProbeSnapshot{}, false
+	}
+	if st.probe.ObservedAt.IsZero() || now.Sub(st.probe.ObservedAt) >= defaultOMLXRuntimeProbeCacheTTL {
+		st.probe = nil
+		st.probeGeneration = 0
+		st.probeRecordedRun = false
 		return OMLXRuntimeProbeSnapshot{}, false
 	}
 	return *st.probe, true
@@ -758,8 +1055,13 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 	if b == nil {
 		return OMLXRuntimeProbeSnapshot{}, errors.New("omlx backend is nil")
 	}
+	if b.IsExplicitlyStoppedOrClosed() {
+		b.InvalidateOMLXRuntimeProbe()
+		return OMLXRuntimeProbeSnapshot{}, errors.New("omlx backend is stopped")
+	}
 	baseURL := omlxV2StateKey(b.BaseURL())
 	if validatedLoopbackURL(baseURL) == "" {
+		b.InvalidateOMLXRuntimeProbe()
 		return OMLXRuntimeProbeSnapshot{}, errors.New("refusing non-loopback omlx status probe")
 	}
 	now := time.Now().UTC()
@@ -772,16 +1074,19 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 	client := wrapDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
 	statusBody, statusCode, err := getLoopbackJSON(probeCtx, client, baseURL+"/api/status", b.apiKey, maxOMLXAdminResponseBytes)
 	if err != nil {
+		b.InvalidateOMLXRuntimeProbe()
 		return OMLXRuntimeProbeSnapshot{}, err
 	}
 	var snap OMLXRuntimeProbeSnapshot
 	if statusCode == http.StatusOK {
 		parsed, parseErr := ParseOMLXStatusProbe(statusBody, now)
 		if parseErr != nil {
+			b.InvalidateOMLXRuntimeProbe()
 			return OMLXRuntimeProbeSnapshot{}, parseErr
 		}
 		snap = parsed
 	} else if statusCode != http.StatusNotFound && statusCode != http.StatusNotImplemented && statusCode != http.StatusUnauthorized {
+		b.InvalidateOMLXRuntimeProbe()
 		return OMLXRuntimeProbeSnapshot{}, fmt.Errorf("omlx status probe returned HTTP %d", statusCode)
 	}
 
@@ -801,10 +1106,15 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 }
 
 // RefreshOMLXRuntimeProbeIfStale refreshes the cached loopback probe only when
-// absent or older than ttl (defaulting to 5 minutes).
+// absent or older than ttl (defaulting to 5 minutes). Stopped or closed
+// backends invalidate cached probe state and fail without network I/O.
 func (b *OMLXBackend) RefreshOMLXRuntimeProbeIfStale(ctx context.Context, ttl time.Duration) (OMLXRuntimeProbeSnapshot, error) {
 	if b == nil {
 		return OMLXRuntimeProbeSnapshot{}, errors.New("omlx backend is nil")
+	}
+	if b.IsExplicitlyStoppedOrClosed() {
+		b.InvalidateOMLXRuntimeProbe()
+		return OMLXRuntimeProbeSnapshot{}, errors.New("omlx backend is stopped")
 	}
 	if ttl <= 0 {
 		ttl = defaultOMLXRuntimeProbeCacheTTL
@@ -853,54 +1163,102 @@ func ParseOMLXStatusProbe(body []byte, now time.Time) (OMLXRuntimeProbeSnapshot,
 }
 
 func parseOMLXCustomKernelsField(raw []byte) (reported bool, available int, total int) {
-	// Integer count: e.g. 0 or 3.
-	var count int
-	if err := json.Unmarshal(raw, &count); err == nil {
-		if count < 0 {
-			count = 0
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, 0, 0
+	}
+	// Strict non-negative integer count: e.g. 0 or 3 (rejects negative ints and floats).
+	if trimmed[0] >= '0' && trimmed[0] <= '9' {
+		count, err := strconv.Atoi(string(trimmed))
+		if err == nil && count >= 0 {
+			return true, count, count
 		}
-		return true, count, count
+		return false, 0, 0
 	}
 	// Boolean flag: e.g. false or true.
 	var flag bool
-	if err := json.Unmarshal(raw, &flag); err == nil {
+	if err := json.Unmarshal(trimmed, &flag); err == nil {
 		if flag {
 			return true, 1, 1
 		}
 		return true, 0, 0
 	}
-	// Array of kernel names or objects: e.g. [] or ["paged_attention"].
+	// Array of kernel names or valid kernel entries: e.g. [] or ["paged_attention"].
 	var list []json.RawMessage
-	if err := json.Unmarshal(raw, &list); err == nil {
-		return true, len(list), len(list)
-	}
-	// Map of kernel name -> {"available": bool} or bool.
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err == nil {
+	if err := json.Unmarshal(trimmed, &list); err == nil {
 		avail := 0
-		for _, val := range obj {
-			var b bool
-			if json.Unmarshal(val, &b) == nil {
-				if b {
-					avail++
+		for _, elem := range list {
+			var name string
+			if json.Unmarshal(elem, &name) == nil {
+				if strings.TrimSpace(name) == "" {
+					return false, 0, 0
 				}
+				avail++
 				continue
 			}
-			var entry struct {
-				Available *bool `json:"available"`
-				Enabled   *bool `json:"enabled"`
+			active, valid := parseOMLXCustomKernelMapValue(elem)
+			if !valid {
+				return false, 0, 0
 			}
-			if json.Unmarshal(val, &entry) == nil {
-				if entry.Available != nil && *entry.Available {
-					avail++
-				} else if entry.Available == nil && entry.Enabled != nil && *entry.Enabled {
-					avail++
-				}
+			if active {
+				avail++
+			}
+		}
+		return true, avail, len(list)
+	}
+	// Map of kernel name -> bool or {"available": bool} / {"enabled": bool}.
+	// Any unrecognized or mixed value shape returns reported=false so malformed
+	// payloads never trigger a false omlx_missing_native_kernels finding.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
+		avail := 0
+		for _, val := range obj {
+			active, valid := parseOMLXCustomKernelMapValue(val)
+			if !valid {
+				return false, 0, 0
+			}
+			if active {
+				avail++
 			}
 		}
 		return true, avail, len(obj)
 	}
 	return false, 0, 0
+}
+
+func parseOMLXCustomKernelMapValue(raw []byte) (active bool, valid bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, false
+	}
+	var b bool
+	if json.Unmarshal(trimmed, &b) == nil {
+		return b, true
+	}
+	var nested map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &nested) != nil || nested == nil {
+		return false, false
+	}
+	avRaw, hasAv := nested["available"]
+	enRaw, hasEn := nested["enabled"]
+	if !hasAv && !hasEn {
+		return false, false
+	}
+	var avBool, enBool bool
+	if hasAv {
+		if json.Unmarshal(avRaw, &avBool) != nil {
+			return false, false
+		}
+	}
+	if hasEn {
+		if json.Unmarshal(enRaw, &enBool) != nil {
+			return false, false
+		}
+	}
+	if hasAv {
+		return avBool, true
+	}
+	return enBool, true
 }
 
 // FetchUpdateCheck performs a strictly read-only, bounded loopback request to
@@ -979,18 +1337,18 @@ func ParseOMLXUpdateCheck(body []byte, now time.Time) (OMLXUpdateCheckSnapshot, 
 		latest = strings.TrimSpace(raw.Latest)
 	}
 	updateAvail := false
-	if curVer, okCur := parseOMLXPresetSemver(cur); okCur {
-		if latestVer, okLatest := parseOMLXPresetSemver(latest); okLatest {
-			updateAvail = compareOMLXPresetSemver(curVer, latestVer) < 0
+	if curVer, okCur := lh.ParseOMLXSemver(cur); okCur {
+		if latestVer, okLatest := lh.ParseOMLXSemver(latest); okLatest {
+			updateAvail = lh.CompareOMLXSemver(curVer, latestVer) < 0
 		} else if raw.UpdateAvailable != nil {
 			updateAvail = *raw.UpdateAvailable
 		}
 	} else if raw.UpdateAvailable != nil {
 		updateAvail = *raw.UpdateAvailable
 	}
-	releaseURL := sanitizeOfficialOMLXReleaseURL(raw.ReleaseURL)
+	releaseURL := lh.SanitizeOfficialOMLXReleaseURL(raw.ReleaseURL)
 	if releaseURL == "" {
-		releaseURL = sanitizeOfficialOMLXReleaseURL(raw.DownloadURL)
+		releaseURL = lh.SanitizeOfficialOMLXReleaseURL(raw.DownloadURL)
 	}
 	return OMLXUpdateCheckSnapshot{
 		CurrentVersion:  clip(cur, 64),
@@ -999,24 +1357,6 @@ func ParseOMLXUpdateCheck(body []byte, now time.Time) (OMLXUpdateCheckSnapshot, 
 		ReleaseURL:      releaseURL,
 		CheckedAt:       now,
 	}, nil
-}
-
-func sanitizeOfficialOMLXReleaseURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 256 {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme != "https" {
-		return ""
-	}
-	if !strings.EqualFold(parsed.Hostname(), "github.com") {
-		return ""
-	}
-	if !strings.HasPrefix(strings.ToLower(parsed.Path), "/jundot/omlx/") {
-		return ""
-	}
-	return parsed.String()
 }
 
 func getLoopbackJSON(ctx context.Context, client *http.Client, rawURL, apiKey string, maxBytes int64) ([]byte, int, error) {
@@ -1048,82 +1388,21 @@ func getLoopbackJSON(ctx context.Context, client *http.Client, rawURL, apiKey st
 	return body, resp.StatusCode, nil
 }
 
-type omlxPresetSemver struct {
-	major      int
-	minor      int
-	patch      int
-	prerelease string
-}
-
-func parseOMLXPresetSemver(raw string) (omlxPresetSemver, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return omlxPresetSemver{}, false
-	}
-	s = strings.TrimPrefix(s, "v")
-	s = strings.TrimPrefix(s, "V")
-	if core, _, found := strings.Cut(s, "+"); found {
-		s = core
-	}
-	core, pre, _ := strings.Cut(s, "-")
-	parts := strings.Split(core, ".")
-	if len(parts) != 3 {
-		return omlxPresetSemver{}, false
-	}
-	maj, err1 := strconv.Atoi(parts[0])
-	minVal, err2 := strconv.Atoi(parts[1])
-	pat, err3 := strconv.Atoi(parts[2])
-	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || minVal < 0 || pat < 0 {
-		return omlxPresetSemver{}, false
-	}
-	return omlxPresetSemver{
-		major:      maj,
-		minor:      minVal,
-		patch:      pat,
-		prerelease: strings.TrimSpace(pre),
-	}, true
-}
-
-func compareOMLXPresetSemver(a, b omlxPresetSemver) int {
-	if a.major != b.major {
-		if a.major < b.major {
-			return -1
-		}
-		return 1
-	}
-	if a.minor != b.minor {
-		if a.minor < b.minor {
-			return -1
-		}
-		return 1
-	}
-	if a.patch != b.patch {
-		if a.patch < b.patch {
-			return -1
-		}
-		return 1
-	}
-	if a.prerelease == b.prerelease {
-		return 0
-	}
-	if a.prerelease == "" {
-		return 1
-	}
-	if b.prerelease == "" {
-		return -1
-	}
-	return strings.Compare(a.prerelease, b.prerelease)
-}
-
-func detectOMLXV2ExplicitClears(raw []byte) OMLXV2ExplicitClears {
+func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPreset, ModelPresetFieldPresence, OMLXV2ExplicitClears, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
-		return OMLXV2ExplicitClears{}
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("preset request body must be a JSON object")
 	}
 	var nested map[string]json.RawMessage
 	if presetRaw, ok := top["preset"]; ok {
-		_ = json.Unmarshal(presetRaw, &nested)
+		trimmedPreset := bytes.TrimSpace(presetRaw)
+		if string(trimmedPreset) != "null" {
+			if err := json.Unmarshal(trimmedPreset, &nested); err != nil {
+				return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("preset field must be a JSON object")
+			}
+		}
 	}
+
 	isExplicitNull := func(m map[string]json.RawMessage, key string) bool {
 		if m == nil {
 			return false
@@ -1131,21 +1410,182 @@ func detectOMLXV2ExplicitClears(raw []byte) OMLXV2ExplicitClears {
 		v, ok := m[key]
 		return ok && string(bytes.TrimSpace(v)) == "null"
 	}
-	isExplicitEmptyString := func(m map[string]json.RawMessage, key string) bool {
+	hasKey := func(m map[string]json.RawMessage, key string) bool {
 		if m == nil {
 			return false
 		}
-		v, ok := m[key]
-		if !ok {
-			return false
+		_, ok := m[key]
+		return ok
+	}
+
+	// Non-nullable fields MUST reject explicit JSON null fail-closed, matching
+	// Desktop Zod schemas and docs/omlx-wave1-contract.md.
+	if isExplicitNull(nested, "skip_vision_encoder") || isExplicitNull(top, "skip_vision_encoder") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("skip_vision_encoder must be a boolean and cannot be null")
+	}
+	if isExplicitNull(nested, "kv_cache_compression") || isExplicitNull(top, "kv_cache_compression") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("kv_cache_compression must be a string (\"\", \"off\", \"affine8\", or \"affine4\") and cannot be null")
+	}
+
+	var (
+		incoming ModelPreset
+		presence ModelPresetFieldPresence
+		clears   OMLXV2ExplicitClears
+	)
+
+	if hasKey(nested, "context_length") {
+		presence.ContextLength = true
+		if req.Preset != nil && req.Preset.ContextLength != nil {
+			v := *req.Preset.ContextLength
+			incoming.ContextLength = &v
 		}
-		var s string
-		return json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) == ""
+	} else if hasKey(top, "context_length") {
+		presence.ContextLength = true
+		if req.ContextLength != nil {
+			v := *req.ContextLength
+			incoming.ContextLength = &v
+		}
 	}
-	return OMLXV2ExplicitClears{
-		ClearKVCacheCompression:   isExplicitNull(nested, "kv_cache_compression") || isExplicitEmptyString(nested, "kv_cache_compression") || isExplicitNull(top, "kv_cache_compression"),
-		ClearSkipVisionEncoder:    isExplicitNull(nested, "skip_vision_encoder") || isExplicitNull(top, "skip_vision_encoder"),
-		ClearGPUPowerLimitW:       isExplicitNull(nested, "gpu_power_limit_w") || isExplicitNull(top, "gpu_power_limit_w"),
-		ClearThinkingBudgetTokens: isExplicitNull(nested, "thinking_budget_tokens") || isExplicitNull(top, "thinking_budget_tokens"),
+
+	if hasKey(nested, "temperature") {
+		presence.Temperature = true
+		if req.Preset != nil && req.Preset.Temperature != nil {
+			v := *req.Preset.Temperature
+			incoming.Temperature = &v
+		}
+	} else if hasKey(top, "temperature") {
+		presence.Temperature = true
+		if req.Temperature != nil {
+			v := *req.Temperature
+			incoming.Temperature = &v
+		}
 	}
+
+	if hasKey(nested, "max_tokens") {
+		presence.MaxTokens = true
+		if req.Preset != nil && req.Preset.MaxTokens != nil {
+			v := *req.Preset.MaxTokens
+			incoming.MaxTokens = &v
+		}
+	} else if hasKey(top, "max_tokens") {
+		presence.MaxTokens = true
+		if req.MaxTokens != nil {
+			v := *req.MaxTokens
+			incoming.MaxTokens = &v
+		}
+	}
+
+	if hasKey(nested, "memory_guard_gb") {
+		presence.MemoryGuardGB = true
+		if req.Preset != nil && req.Preset.MemoryGuardGB != nil {
+			v := *req.Preset.MemoryGuardGB
+			incoming.MemoryGuardGB = &v
+		}
+	} else if hasKey(top, "memory_guard_gb") {
+		presence.MemoryGuardGB = true
+		if req.MemoryGuardGB != nil {
+			v := *req.MemoryGuardGB
+			incoming.MemoryGuardGB = &v
+		}
+	}
+
+	if hasKey(nested, "hot_cache_max_size") {
+		presence.HotCacheMaxSize = true
+		if req.Preset != nil {
+			incoming.HotCacheMaxSize = strings.TrimSpace(req.Preset.HotCacheMaxSize)
+		}
+	} else if hasKey(top, "hot_cache_max_size") {
+		presence.HotCacheMaxSize = true
+		incoming.HotCacheMaxSize = strings.TrimSpace(req.HotCacheMaxSize)
+	} else if hasKey(top, "hot_cache_max_mb") {
+		presence.HotCacheMaxSize = true
+		if req.HotCacheMaxMB != nil && *req.HotCacheMaxMB > 0 {
+			incoming.HotCacheMaxSize = FormatPresetHotCacheMB(*req.HotCacheMaxMB)
+		}
+	}
+
+	if hasKey(nested, "paged_ssd_cache_max_size") {
+		presence.PagedSSDCacheMaxSize = true
+		if req.Preset != nil {
+			incoming.PagedSSDCacheMaxSize = strings.TrimSpace(req.Preset.PagedSSDCacheMaxSize)
+		}
+	} else if hasKey(top, "paged_ssd_cache_max_size") {
+		presence.PagedSSDCacheMaxSize = true
+		incoming.PagedSSDCacheMaxSize = strings.TrimSpace(req.PagedSSDCacheMaxSize)
+	} else if hasKey(top, "paged_ssd_cache_max_gb") {
+		presence.PagedSSDCacheMaxSize = true
+		if req.PagedSSDCacheMaxGB != nil && *req.PagedSSDCacheMaxGB > 0 {
+			incoming.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(*req.PagedSSDCacheMaxGB)
+		}
+	}
+
+	// Preserve exact raw kv_cache_compression spelling (no whitespace/case
+	// normalization) so invalid spellings fail closed in NormalizeKVCacheCompression.
+	if hasKey(nested, "kv_cache_compression") {
+		presence.KVCacheCompression = true
+		if req.Preset != nil {
+			incoming.KVCacheCompression = req.Preset.KVCacheCompression
+		}
+		if incoming.KVCacheCompression == "" {
+			clears.ClearKVCacheCompression = true
+		}
+	} else if hasKey(top, "kv_cache_compression") {
+		presence.KVCacheCompression = true
+		incoming.KVCacheCompression = req.KVCacheCompression
+		if incoming.KVCacheCompression == "" {
+			clears.ClearKVCacheCompression = true
+		}
+	}
+
+	if hasKey(nested, "skip_vision_encoder") {
+		presence.SkipVisionEncoder = true
+		if req.Preset != nil && req.Preset.SkipVisionEncoder != nil {
+			v := *req.Preset.SkipVisionEncoder
+			incoming.SkipVisionEncoder = &v
+		}
+	} else if hasKey(top, "skip_vision_encoder") {
+		presence.SkipVisionEncoder = true
+		if req.SkipVisionEncoder != nil {
+			v := *req.SkipVisionEncoder
+			incoming.SkipVisionEncoder = &v
+		}
+	}
+
+	if hasKey(nested, "gpu_power_limit_w") {
+		presence.GPUPowerLimitW = true
+		if isExplicitNull(nested, "gpu_power_limit_w") {
+			clears.ClearGPUPowerLimitW = true
+		} else if req.Preset != nil && req.Preset.GPUPowerLimitW != nil {
+			v := *req.Preset.GPUPowerLimitW
+			incoming.GPUPowerLimitW = &v
+		}
+	} else if hasKey(top, "gpu_power_limit_w") {
+		presence.GPUPowerLimitW = true
+		if isExplicitNull(top, "gpu_power_limit_w") {
+			clears.ClearGPUPowerLimitW = true
+		} else if req.GPUPowerLimitW != nil {
+			v := *req.GPUPowerLimitW
+			incoming.GPUPowerLimitW = &v
+		}
+	}
+
+	if hasKey(nested, "thinking_budget_tokens") {
+		presence.ThinkingBudgetTokens = true
+		if isExplicitNull(nested, "thinking_budget_tokens") {
+			clears.ClearThinkingBudgetTokens = true
+		} else if req.Preset != nil && req.Preset.ThinkingBudgetTokens != nil {
+			v := *req.Preset.ThinkingBudgetTokens
+			incoming.ThinkingBudgetTokens = &v
+		}
+	} else if hasKey(top, "thinking_budget_tokens") {
+		presence.ThinkingBudgetTokens = true
+		if isExplicitNull(top, "thinking_budget_tokens") {
+			clears.ClearThinkingBudgetTokens = true
+		} else if req.ThinkingBudgetTokens != nil {
+			v := *req.ThinkingBudgetTokens
+			incoming.ThinkingBudgetTokens = &v
+		}
+	}
+
+	return incoming, presence, clears, nil
 }

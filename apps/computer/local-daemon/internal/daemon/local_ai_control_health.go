@@ -486,13 +486,23 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 			rt.Host.OMLXMaxContextTokens = t.MaxContextTokens
 			rt.Host.OMLXMaxConcurrentReqs = t.MaxConcurrentRequests
 			rt.Host.OMLXMemoryGuardGB = t.MemoryGuardGB
-			if probe, ok := omlx.CachedOMLXRuntimeProbe(); ok {
-				rt.Host.OMLXVersion = probe.Version
-				rt.Host.OMLXLatestVersion = probe.LatestVersion
-				rt.Host.OMLXUpdateAvailable = probe.UpdateAvailable
-				rt.Host.OMLXReleaseURL = probe.ReleaseURL
-				rt.Host.OMLXCustomKernelsReported = probe.CustomKernelsReported
-				rt.Host.OMLXCustomKernelsAvailable = probe.CustomKernelsAvailable
+			if omlx.IsRuntimeActiveForHealth(snap) {
+				probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				probe, probeErr := omlx.RefreshOMLXRuntimeProbeIfStale(probeCtx, 0)
+				cancel()
+				if probeErr == nil {
+					rt.Host.OMLXRuntimeActive = true
+					rt.Host.OMLXVersion = probe.Version
+					rt.Host.OMLXLatestVersion = probe.LatestVersion
+					rt.Host.OMLXUpdateAvailable = probe.UpdateAvailable
+					rt.Host.OMLXReleaseURL = probe.ReleaseURL
+					rt.Host.OMLXCustomKernelsReported = probe.CustomKernelsReported
+					rt.Host.OMLXCustomKernelsAvailable = probe.CustomKernelsAvailable
+				} else {
+					omlx.InvalidateOMLXRuntimeProbe()
+				}
+			} else {
+				omlx.InvalidateOMLXRuntimeProbe()
 			}
 		}
 	}
@@ -551,7 +561,7 @@ func (a *daemonHealthAdapter) SnapshotContext() lh.ServiceRuntimeContext {
 		}
 		if store := a.modelPresetStore(); store != nil {
 			if preset, found, err := store.Get(rt.ActiveModel.ModelID); err == nil && found {
-				rt.Host.OMLXKVCacheCompression = strings.ToLower(strings.TrimSpace(preset.KVCacheCompression))
+				rt.Host.OMLXKVCacheCompression = preset.KVCacheCompression
 			}
 		}
 		if rt.ActiveModel.State == "loaded" && rt.Host.IdleUnloadTTLSec > 0 {
@@ -721,14 +731,15 @@ func (a *daemonHealthAdapter) ReadKnob(knobKey string) (string, bool) {
 			return "", false
 		}
 		modelID := strings.TrimPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix)
+		if !healthlm.ValidModelID(modelID) || !healthlm.ValidOMLXServedModelPathSegment(modelID) {
+			return "", false
+		}
 		if store := a.modelPresetStore(); store != nil {
 			if preset, found, err := store.Get(modelID); err == nil && found {
-				if kv := strings.ToLower(strings.TrimSpace(preset.KVCacheCompression)); kv != "" {
-					return kv, true
-				}
+				return preset.KVCacheCompression, true
 			}
 		}
-		return healthlm.ModelPresetKVCacheCompressionOff, true
+		return "", true
 	case knobKey == lh.KnobOMLXMaxConcurrentReqs:
 		if tunable != nil && tunable.OMLXBackend() != nil {
 			return strconv.Itoa(tunable.OMLXBackend().CurrentRestartTuning().MaxConcurrentRequests), true
@@ -879,43 +890,67 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 			return errors.New("managed oMLX backend unavailable for kv_cache_compression")
 		}
 		omlx := tunable.OMLXBackend()
+		knobSuffix := strings.TrimPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix)
 		modelID := targetID
 		if modelID == "" {
-			modelID = strings.TrimPrefix(knobKey, lh.KnobOMLXKVCacheCompressionPrefix)
+			modelID = knobSuffix
+		} else if knobSuffix != "" && knobSuffix != modelID {
+			return fmt.Errorf("kv_cache_compression target model ID %q does not match knob suffix %q", modelID, knobSuffix)
 		}
-		modelID = strings.TrimSpace(modelID)
-		if modelID == "" {
-			return errors.New("kv_cache_compression requires a target model ID")
+		if !healthlm.ValidModelID(modelID) || !healthlm.ValidOMLXServedModelPathSegment(modelID) {
+			return fmt.Errorf("invalid kv_cache_compression target model ID %q", modelID)
 		}
-		rawVal := strings.TrimSpace(value)
-		if isRestore && (rawVal == "" || strings.EqualFold(rawVal, "default")) {
-			rawVal = healthlm.ModelPresetKVCacheCompressionOff
+		servedID := omlx.ResolveServedModelIDForSettings(modelID)
+		if !healthlm.ValidOMLXServedModelPathSegment(servedID) {
+			return fmt.Errorf("invalid oMLX served model path segment for %q", modelID)
 		}
-		normKV, kvErr := healthlm.NormalizeKVCacheCompression(rawVal)
-		if kvErr != nil {
-			return kvErr
+
+		var (
+			persistedKV     string
+			clearUpstreamKV bool
+		)
+		if isRestore {
+			switch value {
+			case "", "default":
+				persistedKV = ""
+				clearUpstreamKV = true
+			case healthlm.ModelPresetKVCacheCompressionOff:
+				persistedKV = healthlm.ModelPresetKVCacheCompressionOff
+			case healthlm.ModelPresetKVCacheCompressionAffine8, healthlm.ModelPresetKVCacheCompressionAffine4:
+				persistedKV = value
+			default:
+				return fmt.Errorf("invalid kv_cache_compression restore value %q", value)
+			}
+		} else {
+			normKV, kvErr := healthlm.NormalizeKVCacheCompression(value)
+			if kvErr != nil {
+				return kvErr
+			}
+			if normKV == "" {
+				return errors.New("kv_cache_compression apply value cannot be empty")
+			}
+			persistedKV = normKV
 		}
-		if normKV == "" {
-			normKV = healthlm.ModelPresetKVCacheCompressionOff
+
+		if omlx.IsExplicitlyStoppedOrClosed() {
+			return errors.New("managed oMLX backend is stopped")
 		}
+
 		store := a.modelPresetStore()
 		var (
-			prevPreset   *healthlm.ModelPreset
 			nextPreset   healthlm.ModelPreset
 			rollbackDisk = func() (bool, error) { return false, nil }
 			finishDisk   = func() {}
 		)
 		if store != nil {
-			if existing, found, readErr := store.Get(modelID); readErr == nil && found {
-				copied := existing
-				prevPreset = &copied
+			existing, found, readErr := store.Get(modelID)
+			if readErr != nil {
+				return readErr
+			}
+			if found {
 				nextPreset = existing
 			}
-			if isRestore && normKV == healthlm.ModelPresetKVCacheCompressionOff {
-				nextPreset.KVCacheCompression = ""
-			} else {
-				nextPreset.KVCacheCompression = normKV
-			}
+			nextPreset.KVCacheCompression = persistedKV
 			isVLM := a.isModelVLM(modelID)
 			caps := healthlm.ApplyModelVisionCapability(
 				healthlm.ResolveModelPresetCapabilities(
@@ -927,31 +962,26 @@ func (a *daemonHealthAdapter) applyOrRestoreKnob(ctx context.Context, knobKey, t
 				),
 				isVLM,
 			)
-			saved, _, rb, fin, setErr := store.SetWithTx(modelID, nextPreset, caps)
+			_, _, rb, fin, setErr := store.SetWithTx(modelID, nextPreset, caps)
 			if setErr != nil {
 				return setErr
 			}
 			rollbackDisk = rb
 			finishDisk = fin
-			nextPreset = saved
-		} else {
-			nextPreset.KVCacheCompression = normKV
 		}
 		defer finishDisk()
 
-		clears := healthlm.OMLXV2ExplicitClears{
-			ClearKVCacheCompression: normKV == healthlm.ModelPresetKVCacheCompressionOff,
-		}
-		report, applyErr := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, &nextPreset, prevPreset, clears)
+		report, applyErr := omlx.ApplyModelKVCacheCompressionWithDegradation(ctx, modelID, persistedKV, clearUpstreamKV)
 		if applyErr != nil {
-			if !isRestore || omlx.Running() {
-				_, _ = rollbackDisk()
-				return applyErr
+			if _, rbErr := rollbackDisk(); rbErr != nil {
+				return fmt.Errorf("%w (preset disk rollback failed: %w)", applyErr, rbErr)
 			}
-			return nil
+			return applyErr
 		}
-		if !isRestore && report.Degraded && slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
-			_, _ = rollbackDisk()
+		if report.Degraded && slices.Contains(report.UnsupportedFields, "kv_cache_compression") {
+			if _, rbErr := rollbackDisk(); rbErr != nil {
+				return fmt.Errorf("oMLX server rejected kv_cache_compression (requires oMLX >= v0.8.6; preset disk rollback failed: %w)", rbErr)
+			}
 			return errors.New("oMLX server rejected kv_cache_compression (requires oMLX >= v0.8.6)")
 		}
 		return nil

@@ -101,7 +101,7 @@ func defaultRestoreValueForKnob(knobKey string, defaultIdleUnloadTTLSec int) str
 	case strings.HasPrefix(knobKey, KnobOMLXA8PrefillPrefix):
 		return "false"
 	case strings.HasPrefix(knobKey, KnobOMLXKVCacheCompressionPrefix):
-		return "off"
+		return "default"
 	default:
 		return "default"
 	}

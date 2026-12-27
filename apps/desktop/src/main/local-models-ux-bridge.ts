@@ -162,12 +162,22 @@ function asOptionalNonEmptyString(value: unknown): string | undefined {
 function asOptionalKVCacheCompression(
   value: unknown,
 ): LocalModelKVCacheCompression | undefined {
-  if (typeof value !== "string") return undefined;
-  const norm = value.trim().toLowerCase();
-  if (norm === "off" || norm === "affine8" || norm === "affine4") {
-    return norm;
+  if (
+    value === "" ||
+    value === "off" ||
+    value === "affine8" ||
+    value === "affine4"
+  ) {
+    return value;
   }
   return undefined;
+}
+
+function asOptionalNullableInt(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.trunc(value)
+    : undefined;
 }
 
 function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
@@ -187,8 +197,8 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
     typeof data.skip_vision_encoder === "boolean"
       ? data.skip_vision_encoder
       : undefined;
-  const gpuPowerLimitW = asOptionalFiniteNumber(data.gpu_power_limit_w);
-  const thinkingBudgetTokens = asOptionalFiniteNumber(
+  const gpuPowerLimitW = asOptionalNullableInt(data.gpu_power_limit_w);
+  const thinkingBudgetTokens = asOptionalNullableInt(
     data.thinking_budget_tokens,
   );
   const updatedAt = asOptionalNonEmptyString(data.updated_at);
@@ -203,14 +213,10 @@ function mapRuntimePreset(raw: unknown): LocalModelRuntimePreset {
       : {}),
     ...(hotCacheMaxSize ? { hotCacheMaxSize } : {}),
     ...(pagedSsdCacheMaxSize ? { pagedSsdCacheMaxSize } : {}),
-    ...(kvCacheCompression ? { kvCacheCompression } : {}),
+    ...(kvCacheCompression !== undefined ? { kvCacheCompression } : {}),
     ...(skipVisionEncoder !== undefined ? { skipVisionEncoder } : {}),
-    ...(gpuPowerLimitW !== undefined
-      ? { gpuPowerLimitW: Math.trunc(gpuPowerLimitW) }
-      : {}),
-    ...(thinkingBudgetTokens !== undefined
-      ? { thinkingBudgetTokens: Math.trunc(thinkingBudgetTokens) }
-      : {}),
+    ...(gpuPowerLimitW !== undefined ? { gpuPowerLimitW } : {}),
+    ...(thinkingBudgetTokens !== undefined ? { thinkingBudgetTokens } : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
@@ -405,7 +411,7 @@ function serializePresetPayload(
     out.paged_ssd_cache_max_size = preset.pagedSsdCacheMaxSize.trim();
   }
   if (typeof preset.kvCacheCompression === "string") {
-    out.kv_cache_compression = preset.kvCacheCompression.trim().toLowerCase();
+    out.kv_cache_compression = preset.kvCacheCompression;
   }
   if (typeof preset.skipVisionEncoder === "boolean") {
     out.skip_vision_encoder = preset.skipVisionEncoder;

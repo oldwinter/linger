@@ -1,7 +1,9 @@
 # oMLX Wave 1 Track B -> Track A Contract (`PR-OM2`)
 
-**Status**: Frozen for Wave 1 Track A (`PR-OM-UI1`, `item:1045`)  
-**Scope**: Managed oMLX `v0.8.6`–`v0.8.9` runtime preset extensions (`OM2`), deterministic `local-health` security/native-kernel/24 GiB memory rules (`OM3a`), and Desktop Electron IPC/Zod/Preload bridge.  
+**Status**: Frozen for Wave 1 Track A (`PR-OM-UI1`, `item:1045`)
+
+**Scope**: Managed oMLX `v0.8.6`–`v0.8.9` runtime preset extensions (`OM2`), deterministic `local-health` security/native-kernel/24 GiB memory rules (`OM3a`), and Desktop Electron IPC/Zod/Preload bridge.
+
 **Storage**: Zero SQL migrations. Persisted in owner-only `<stateDir>/local-models/model-presets-lingerx.json` (schema version `1`, strictly backward compatible) and existing `<stateDir>/telemetry/local-health.sqlite`.
 
 ## Authoritative Implementation Files
@@ -29,12 +31,19 @@ All four new preset fields are writable **only** when `capabilities.engine === "
 
 #### Extended `ModelPreset` JSON Schema (Backward-Compatible `version: 1`)
 
-| Control Socket JSON Field | Desktop TS Property    | Type / Enum                             | Bounds / Validation (Fail-Closed)                                                               | Clear Semantics                                             |
-| ------------------------- | ---------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `kv_cache_compression`    | `kvCacheCompression`   | `"" \| "off" \| "affine8" \| "affine4"` | Exact lowercase enum only; any other value rejected (`400`)                                     | `""` or `"off"` disables compression                        |
-| `skip_vision_encoder`     | `skipVisionEncoder`    | `boolean \| undefined`                  | Managed oMLX VLM only (`is_vlm === true`); non-VLM rejected (`400 non_vlm_skip_vision_encoder`) | `false` or omitted re-enables vision                        |
-| `gpu_power_limit_w`       | `gpuPowerLimitW`       | `integer \| null \| undefined`          | `10..120` watts inclusive; `9` / `121` / floats rejected                                        | `null` clears cap (`{"gpu_power_limit_w": null}`)           |
-| `thinking_budget_tokens`  | `thinkingBudgetTokens` | `integer \| null \| undefined`          | `256..32768` tokens inclusive; `255` / `32769` rejected                                         | `null` clears budget (`{"thinking_budget_enabled": false}`) |
+`PUT /v1/local-models/presets` uses **field-presence patch semantics**: omitted fields preserve their existing persisted values in `model-presets-lingerx.json`; explicit `null` clears only nullable numeric fields (`gpu_power_limit_w`, `thinking_budget_tokens`); explicit `""` clears `kv_cache_compression`. Non-nullable fields (`skip_vision_encoder`, `kv_cache_compression`) reject explicit JSON `null` fail-closed (`400 invalid_preset`).
+
+| Control Socket JSON Field | Desktop TS Property    | Type / Enum                             | Bounds / Validation (Fail-Closed)                                                            | Clear Semantics                                             |
+| ------------------------- | ---------------------- | --------------------------------------- | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `kv_cache_compression`    | `kvCacheCompression`   | `"" \| "off" \| "affine8" \| "affine4"` | Exact lowercase enum only (no whitespace/case normalization; `null` rejected `400`)          | `""` clears override; `"off"` explicitly disables           |
+| `skip_vision_encoder`     | `skipVisionEncoder`    | `boolean \| undefined`                  | Managed oMLX VLM only (`is_vlm === true`); `null` rejected (`400`); non-VLM rejected (`400`) | `false` re-enables vision; omitted preserves prior value    |
+| `gpu_power_limit_w`       | `gpuPowerLimitW`       | `integer \| null \| undefined`          | `10..120` watts inclusive; `9` / `121` / floats rejected                                     | `null` clears cap (`{"gpu_power_limit_w": null}`)           |
+| `thinking_budget_tokens`  | `thinkingBudgetTokens` | `integer \| null \| undefined`          | `256..32768` tokens inclusive; `255` / `32769` rejected                                      | `null` clears budget (`{"thinking_budget_enabled": false}`) |
+
+#### `apply_now` Save-Only vs Live Apply Semantics
+
+- `apply_now: false`: Save-only (`applied_mode: "next_load"`). Persists the merged preset to `model-presets-lingerx.json` with zero upstream oMLX HTTP calls.
+- `apply_now: true`: Live apply. Genuine upstream failures (HTTP `500`, `401`/`403`, transport/timeout error, or stopped/unavailable managed oMLX backend) are **never** swallowed — the daemon rolls back the disk preset transaction and returns HTTP `500` (`apply_preset_failed`). Only an explicit HTTP `422` (`extra_forbidden` / `value_error.extra`) or `404`/`501` degrades gracefully into a stripped successful response.
 
 #### Upstream oMLX `PUT /admin/api/models/{id}/settings` Wire Mapping
 
@@ -138,7 +147,7 @@ All four new preset fields are writable **only** when `capabilities.engine === "
 When `PUT /admin/api/models/{id}/settings` returns HTTP `422` (FastAPI/Pydantic `extra_forbidden` or `value_error.extra`) or `404`/`501`:
 
 1. The daemon extracts rejected upstream keys and maps them back to LingerX preset field names (`kv_cache_compression`, `skip_vision_encoder`, `gpu_power_limit_w`, `thinking_budget_tokens`), or falls back to bounded per-group probing when the `422` payload has no structured `loc` list.
-2. Supported fields are retried and applied cleanly; unsupported fields are stripped/rolled back from `model-presets-lingerx.json` so disk state stays truthful and model loading is **never** wedged.
+2. Supported fields are retried and applied cleanly; unsupported fields are stripped/rolled back and persisted back to `model-presets-lingerx.json` on both immediate-apply and preload paths so subsequent loads send zero unsupported keys and model loading is **never** wedged.
 3. The response returns sorted `degraded_capabilities` and `unsupported_fields` arrays so the UI can surface an honest upgrade hint.
 
 #### Structured Error Codes (`PUT /v1/local-models/presets`)
@@ -242,7 +251,7 @@ Desktop main Zod validation in `desktop-ipc-local-models-ux.ts` enforces the exa
 
 ## 2. `local-health` Deterministic Rules Contract (`OM3a`)
 
-All three rules emit **zero findings** on non-Mac hosts or when oMLX is not installed/running.
+All three rules emit **zero findings** on non-Mac hosts or when oMLX is not installed, stopped, or unavailable. During production `local-health` input collection, the daemon runs a bounded loopback probe refresh (`RefreshOMLXRuntimeProbeIfStale`) only when oMLX is actively running/available, invalidates cached probes immediately on stop/close/crash, and gates all three rules on an active live runtime signal.
 
 | Rule ID                       | Severity   | Platform / Engine Gate                               | `action_kind`  | `writable` | `requires_reload` | Primary Knob Key                              |
 | ----------------------------- | ---------- | ---------------------------------------------------- | -------------- | ---------- | ----------------- | --------------------------------------------- |
@@ -252,25 +261,25 @@ All three rules emit **zero findings** on non-Mac hosts or when oMLX is not inst
 
 ### 2.1 `omlx_security_version`
 
-- **Trigger**: Attached or managed oMLX reports a parseable SemVer `< 0.8.6` (e.g., `0.8.5`, `v0.8.5`, `0.8.5-rc1`, `0.8.6-rc1`). Never false-alarms on `0.8.6`, `0.8.9`, `0.10.0`, `1.0.0`, empty, or unparseable strings.
+- **Trigger**: Active running/available attached or managed oMLX reports a strict SemVer 2.0.0 version `< 0.8.6` (e.g., `0.8.5`, `v0.8.5`, `0.8.5-rc1`, `0.8.6-rc1`). Leading/trailing whitespace, leading zeros in core or numeric prerelease identifiers, empty segments, multiple `+`, and invalid characters return `ok=false` and never false-alarm; safe versions (`0.8.6`, `0.8.9`, `0.10.0`, `1.0.0`) never trigger.
 - **Structured `benefit_params`**:
   - `current_version` (`string`, normalized SemVer without `v`)
   - `min_safe_version` (`"0.8.6"`)
   - `recommended_version` (`"0.8.9"` or newer `latest_version` from read-only loopback `/admin/api/update-check`)
   - `security_fix_count` (`5`)
   - `security_fixes`: `["unauthenticated_admin_key_takeover", "vlm_template_sandbox_escapes_x6", "trace_log_admin_key_leak"]`
-  - `download_url` (`https://github.com/jundot/omlx/releases/latest` or validated official GitHub tag URL)
-  - `update_available` (`boolean`)
+  - `download_url` (`https://github.com/jundot/omlx/releases/latest` or validated official release link under `/jundot/omlx/releases/...` with no query, fragment, userinfo, explicit port, or traversal)
+  - `update_available` (`boolean`, derived honestly from validated version comparison or `update-check` response; `false` when no validated update is known)
   - `summary` (`string`)
 - **Manual Commands** (`manual_commands`):
   1. `label_code: "local_health.manual.omlx_upgrade_dmg"`, `kind: "ui_instruction"`, `command: "https://github.com/jundot/omlx/releases/latest"`
   2. `label_code: "local_health.manual.omlx_upgrade_cli"`, `kind: "shell_command"`, `command: "pip install --upgrade 'omlx>=0.8.9'"`
-- **Read-Only Update Check Safety**: Optional loopback `GET /admin/api/update-check` enforces loopback-only host + explicit port, bounded timeout (`<= 3s`), no redirects, and official `https://github.com/jundot/omlx/...` URL sanitization. LingerX never auto-downloads or executes unapproved binaries.
+- **Read-Only Update Check Safety**: Optional loopback `GET /admin/api/update-check` enforces loopback-only host + explicit port, bounded timeout (`<= 3s`), no redirects, and canonical `https://github.com/jundot/omlx/releases/...` URL sanitization (rejecting query strings, fragments, userinfo, ports, traversal, and non-release repo paths). LingerX never auto-downloads or executes unapproved binaries.
 
 ### 2.2 `omlx_missing_native_kernels`
 
-- **Trigger**: `darwin/arm64` host running managed or attached oMLX whose `/api/status` explicitly includes `custom_kernels` with `0` available kernels (`0`, `false`, `[]`, `{}`, or map with all `available: false`).
-- **Anti-False-Alarm Guarantee**: Older oMLX `/api/status` responses that omit `custom_kernels` or set it to `null` leave `custom_kernels_reported = false` and never trigger this rule.
+- **Trigger**: `darwin/arm64` host with active running/available managed or attached oMLX whose `/api/status` explicitly includes `custom_kernels` with `0` available kernels (`0`, `false`, `[]`, `{}`, or map with all `available: false` / `false`).
+- **Anti-False-Alarm Guarantee**: Older oMLX `/api/status` responses that omit `custom_kernels` or set it to `null`, as well as malformed/unknown `custom_kernels` shapes (negative integers such as `-1`, unrecognized nested objects, or arbitrary strings), leave `custom_kernels_reported = false` and never trigger this rule.
 - **Structured `benefit_params`**: `custom_kernels_available: 0`, `download_url`, `build_flag: "--with-custom-kernel"`.
 - **Manual Commands** (`manual_commands`):
   1. `label_code: "local_health.manual.omlx_install_dmg"`, `kind: "ui_instruction"`, `command: "https://github.com/jundot/omlx/releases/latest"`
@@ -281,9 +290,9 @@ All three rules emit **zero findings** on non-Mac hosts or when oMLX is not inst
 - **Trigger**: macOS (`darwin`) host with unified memory `<= 26 GiB`, `engine_kind === "omlx_managed"`, active model does **not** already have `kv_cache_compression` set to `"affine8"` or `"affine4"`, and telemetry/history records OOM stepdown (`oom_stepdown_24h >= 1`, `oom_stepdown_7d >= 1`, or `forced_overcommit >= 1`) or high memory pressure (`memory_pressure` in `warn|warning|high|critical`, `mem_pressure_hours >= 2`, or `swap_mb >= 4096`).
 - **One-Click Tuning Action (2-Phase Saga + 48h Auto-Rollback)**:
   - Reuses existing control actions: `local_health_prepare_apply` -> `local_health_apply_daemon` -> `local_health_finalize_snapshot`, and `local_health_rollback_daemon` (48-hour `window_sec: 172800` auto-rollback guard).
-  - Step knob: `daemon.omlx.kv_cache_compression:<model_id>` (`before_value: "off"`, `after_value: "affine8"`, `payload: { model_id, kv_cache_compression: "affine8" }`).
-  - Applying persists `kv_cache_compression: "affine8"` into `model-presets-lingerx.json` and pushes `PUT /admin/api/models/{id}/settings`; if an older oMLX rejects it with HTTP `422`, the Daemon rolls back the preset file and fails the Saga cleanly.
-  - Rollback and one-click Reset Defaults restore `"off"`.
+  - Step knob: `daemon.omlx.kv_cache_compression:<model_id>` (`before_value: ""` when originally unset or `"off"` when explicitly `"off"`, `after_value: "affine8"`, `payload: { model_id, kv_cache_compression: "affine8" }`). Target model IDs and served path segments are validated fail-closed (`ValidModelID` + single path segment) before touching the store or issuing HTTP requests.
+  - Applying persists `kv_cache_compression: "affine8"` into `model-presets-lingerx.json` and pushes `PUT /admin/api/models/{id}/settings`; if an older oMLX rejects it with HTTP `422`/`404`/`501`, or fails with `5xx`/auth/transport/stopped-backend error, the Daemon rolls back the preset file and fails the Saga cleanly.
+  - Saga rollback restores the exact prior persisted value (`""` when originally unset, `"off"` when originally `"off"`) and fails **closed** (rolling back disk state and transitioning the Saga to `failed_needs_reconcile`) on any upstream error (`422`/`404`/`501`, `5xx`, auth, transport, or stopped backend). One-click Reset Defaults independently restores factory unset (`"default"` -> `""`).
 - **Structured `benefit_params` / `cost_params`**:
   - `benefit_params`: `{ model, mode: "affine8", total_memory_gb, oom_count }`
   - `cost_params`: `{ model, invalidates_legacy_prefix_cache: true }`

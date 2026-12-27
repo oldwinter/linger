@@ -89,7 +89,7 @@ func (p ModelPreset) IsEmpty() bool {
 		p.MemoryGuardGB == nil &&
 		strings.TrimSpace(p.HotCacheMaxSize) == "" &&
 		strings.TrimSpace(p.PagedSSDCacheMaxSize) == "" &&
-		strings.TrimSpace(p.KVCacheCompression) == "" &&
+		p.KVCacheCompression == "" &&
 		p.SkipVisionEncoder == nil &&
 		p.GPUPowerLimitW == nil &&
 		p.ThinkingBudgetTokens == nil
@@ -594,8 +594,8 @@ func ClampAndValidateModelPreset(
 		out.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(gb)
 	}
 
-	if rawKV := strings.TrimSpace(in.KVCacheCompression); rawKV != "" {
-		normKV, kvErr := NormalizeKVCacheCompression(rawKV)
+	if in.KVCacheCompression != "" {
+		normKV, kvErr := NormalizeKVCacheCompression(in.KVCacheCompression)
 		if kvErr != nil {
 			return ModelPreset{}, nil, kvErr
 		}

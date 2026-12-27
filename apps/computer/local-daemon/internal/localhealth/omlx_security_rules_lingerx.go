@@ -2,6 +2,8 @@ package localhealth
 
 import (
 	"fmt"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -51,26 +53,32 @@ func (v OMLXSemver) String() string {
 	return base
 }
 
-// ParseOMLXSemver strictly parses an oMLX version string such as "0.8.5",
-// "v0.8.5-rc1", "0.8.6", or "0.10.0+build.1". Unparseable or empty values
-// return ok=false so missing or custom dev strings never trigger false alarms.
+// ParseOMLXSemver strictly parses an oMLX SemVer 2.0.0 version string such as
+// "0.8.5", "v0.8.5-rc1", "0.8.6", or "0.10.0+build.1". Leading or trailing
+// whitespace, leading zeros on numeric core or prerelease identifiers, empty
+// dot-separated segments, multiple "+" separators, and invalid characters all
+// return ok=false so malformed or dev strings never trigger false alarms.
 func ParseOMLXSemver(raw string) (OMLXSemver, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	if raw == "" || raw != strings.TrimSpace(raw) {
 		return OMLXSemver{}, false
 	}
+	s := raw
 	if strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
 		s = s[1:]
 	}
 	if s == "" {
 		return OMLXSemver{}, false
 	}
-	// Build metadata (+...) does not participate in SemVer precedence.
-	if beforeBuild, _, hasBuild := strings.Cut(s, "+"); hasBuild {
+	// Build metadata (+...) does not participate in SemVer precedence, but must
+	// still conform strictly to SemVer 2.0.0 dot-separated [0-9A-Za-z-]+ identifiers.
+	if beforeBuild, build, hasBuild := strings.Cut(s, "+"); hasBuild {
+		if !validSemverDotIdentifiers(build, false) {
+			return OMLXSemver{}, false
+		}
 		s = beforeBuild
 	}
 	core, prerelease, hasPre := strings.Cut(s, "-")
-	if hasPre && strings.TrimSpace(prerelease) == "" {
+	if hasPre && !validSemverDotIdentifiers(prerelease, true) {
 		return OMLXSemver{}, false
 	}
 	parts := strings.Split(core, ".")
@@ -79,7 +87,7 @@ func ParseOMLXSemver(raw string) (OMLXSemver, bool) {
 	}
 	nums := make([]int, 3)
 	for i, part := range parts {
-		if part == "" || !allASCIIDigits(part) {
+		if !validSemverNumericIdentifier(part) {
 			return OMLXSemver{}, false
 		}
 		n, err := strconv.Atoi(part)
@@ -92,8 +100,97 @@ func ParseOMLXSemver(raw string) (OMLXSemver, bool) {
 		Major:      nums[0],
 		Minor:      nums[1],
 		Patch:      nums[2],
-		Prerelease: strings.TrimSpace(prerelease),
+		Prerelease: prerelease,
 	}, true
+}
+
+func validSemverNumericIdentifier(s string) bool {
+	if !allASCIIDigits(s) {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	return true
+}
+
+func validSemverDotIdentifiers(s string, forbidNumericLeadingZero bool) bool {
+	if s == "" {
+		return false
+	}
+	segments := strings.Split(s, ".")
+	for _, seg := range segments {
+		if seg == "" {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			isDigit := c >= '0' && c <= '9'
+			isUpper := c >= 'A' && c <= 'Z'
+			isLower := c >= 'a' && c <= 'z'
+			if !isDigit && !isUpper && !isLower && c != '-' {
+				return false
+			}
+		}
+		if forbidNumericLeadingZero && allASCIIDigits(seg) && len(seg) > 1 && seg[0] == '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeOfficialOMLXReleaseURL validates that raw is an official HTTPS
+// GitHub release link under https://github.com/jundot/omlx/releases (or a clean
+// subpath under /jundot/omlx/releases/...), rejecting query strings, fragments,
+// userinfo, explicit ports, path traversal, double slashes, and non-release
+// repository paths. It returns the canonical URL or "" when rejected.
+func SanitizeOfficialOMLXReleaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, "?#\\ \t\r\n") {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] >= 0x7f {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "https" {
+		return ""
+	}
+	if parsed.User != nil || !strings.EqualFold(parsed.Host, "github.com") {
+		return ""
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery || parsed.Opaque != "" {
+		return ""
+	}
+	escaped := parsed.EscapedPath()
+	if escaped == "" || !strings.HasPrefix(escaped, "/") || strings.Contains(escaped, "//") {
+		return ""
+	}
+	lowerEscaped := strings.ToLower(escaped)
+	if strings.Contains(lowerEscaped, "%2f") ||
+		strings.Contains(lowerEscaped, "%5c") ||
+		strings.Contains(lowerEscaped, "%2e") ||
+		strings.Contains(lowerEscaped, "%00") {
+		return ""
+	}
+	if parsed.Path == "" || strings.Contains(parsed.Path, "\\") || path.Clean(parsed.Path) != parsed.Path {
+		return ""
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return ""
+		}
+	}
+	lowerPath := strings.ToLower(parsed.Path)
+	if lowerPath != "/jundot/omlx/releases" && !strings.HasPrefix(lowerPath, "/jundot/omlx/releases/") {
+		return ""
+	}
+	return "https://github.com" + escaped
 }
 
 func allASCIIDigits(s string) bool {
@@ -223,7 +320,7 @@ func resolveHostPlatformArch(in EvalInput) (platform, arch string) {
 
 func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 	platform, _ := resolveHostPlatformArch(in)
-	if platform != "darwin" || !isOMLXEngineKind(in.EngineKind) {
+	if platform != "darwin" || !isOMLXEngineKind(in.EngineKind) || !in.Host.OMLXRuntimeActive {
 		return plannedFinding{}, false
 	}
 	vulnerable, normalized := IsOMLXSecurityVulnerableVersion(in.Host.OMLXVersion)
@@ -232,15 +329,19 @@ func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 	}
 	parsedCur, _ := ParseOMLXSemver(normalized)
 	recommended := OMLXRecommendedVersion
+	var updateAvailable bool
 	if latest, ok := ParseOMLXSemver(in.Host.OMLXLatestVersion); ok {
+		updateAvailable = CompareOMLXSemver(parsedCur, latest) < 0
 		recVer, _ := ParseOMLXSemver(OMLXRecommendedVersion)
 		if CompareOMLXSemver(latest, recVer) > 0 {
 			recommended = latest.String()
 		}
+	} else {
+		updateAvailable = in.Host.OMLXUpdateAvailable
 	}
 	releaseURL := OMLXOfficialReleasesURL
-	if candidate := strings.TrimSpace(in.Host.OMLXReleaseURL); strings.HasPrefix(strings.ToLower(candidate), "https://github.com/jundot/omlx/") {
-		releaseURL = candidate
+	if sanitized := SanitizeOfficialOMLXReleaseURL(in.Host.OMLXReleaseURL); sanitized != "" {
+		releaseURL = sanitized
 	}
 	modelID := nonEmpty(in.ActiveModel.ModelID, "omlx")
 	thFixes := float64(omlxSecurityFixesMissingIn085)
@@ -304,7 +405,7 @@ func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 					"trace_log_admin_key_leak",
 				},
 				"download_url":     releaseURL,
-				"update_available": in.Host.OMLXUpdateAvailable || true,
+				"update_available": updateAvailable,
 				"summary":          omlxSecuritySummaryDescription,
 			},
 			CostCode:   "local_health.cost.manual_engine_restart",
@@ -316,7 +417,7 @@ func evalOMLXSecurityVersion(in EvalInput) (plannedFinding, bool) {
 
 func evalOMLXMissingNativeKernels(in EvalInput) (plannedFinding, bool) {
 	platform, arch := resolveHostPlatformArch(in)
-	if platform != "darwin" || arch != "arm64" || !isOMLXEngineKind(in.EngineKind) {
+	if platform != "darwin" || arch != "arm64" || !isOMLXEngineKind(in.EngineKind) || !in.Host.OMLXRuntimeActive {
 		return plannedFinding{}, false
 	}
 	// Strictly require explicit presence of custom_kernels in /api/status so
@@ -379,7 +480,7 @@ func evalOMLXMissingNativeKernels(in EvalInput) (plannedFinding, bool) {
 
 func evalOMLXRecommendKVAffine8(in EvalInput) (plannedFinding, bool) {
 	platform, _ := resolveHostPlatformArch(in)
-	if platform != "darwin" || !isManagedOMLX(in.EngineKind) {
+	if platform != "darwin" || !isManagedOMLX(in.EngineKind) || !in.Host.OMLXRuntimeActive {
 		return plannedFinding{}, false
 	}
 	if in.Host.TotalMemoryGB <= 0 || in.Host.TotalMemoryGB > omlxMaxMemoryGBForAffine8Rec {
@@ -389,7 +490,7 @@ func evalOMLXRecommendKVAffine8(in EvalInput) (plannedFinding, bool) {
 	if modelID == "" {
 		return plannedFinding{}, false
 	}
-	curKV := strings.ToLower(strings.TrimSpace(in.Host.OMLXKVCacheCompression))
+	curKV := in.Host.OMLXKVCacheCompression
 	if curKV == "affine8" || curKV == "affine4" {
 		return plannedFinding{}, false
 	}
@@ -403,7 +504,9 @@ func evalOMLXRecommendKVAffine8(in EvalInput) (plannedFinding, bool) {
 		return plannedFinding{}, false
 	}
 
-	beforeKV := nonEmpty(curKV, "off")
+	// Retain exact prior persisted value ("" when unset vs "off" when explicitly
+	// "off") so Saga rollback restores the exact original preset state.
+	beforeKV := curKV
 	knobKey := KnobOMLXKVCacheCompressionPrefix + modelID
 	diffs := []ParamDiff{{
 		KnobKey:     knobKey,

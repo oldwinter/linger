@@ -517,7 +517,7 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 		}
 	}
 	kvNotice := ""
-	if caps.SupportsKVCacheCompression && savedPtr != nil && strings.TrimSpace(savedPtr.KVCacheCompression) != "" {
+	if caps.SupportsKVCacheCompression && savedPtr != nil && savedPtr.KVCacheCompression != "" {
 		kvNotice = omlxKVCacheCompressionReloadNoteText
 	}
 	writeLocalModelsControlOK(w, ModelPresetView{
@@ -532,59 +532,6 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 		UnsupportedFields:        unsupportedFields,
 		KVCacheCompressionNotice: kvNotice,
 	})
-}
-
-func extractPresetPayload(req putModelPresetRequest) ModelPreset {
-	var preset ModelPreset
-	if req.Preset != nil {
-		preset = cloneModelPreset(*req.Preset)
-	}
-	if preset.ContextLength == nil && req.ContextLength != nil {
-		v := *req.ContextLength
-		preset.ContextLength = &v
-	}
-	if preset.Temperature == nil && req.Temperature != nil {
-		v := *req.Temperature
-		preset.Temperature = &v
-	}
-	if preset.MaxTokens == nil && req.MaxTokens != nil {
-		v := *req.MaxTokens
-		preset.MaxTokens = &v
-	}
-	if preset.MemoryGuardGB == nil && req.MemoryGuardGB != nil {
-		v := *req.MemoryGuardGB
-		preset.MemoryGuardGB = &v
-	}
-	if strings.TrimSpace(preset.HotCacheMaxSize) == "" {
-		if strings.TrimSpace(req.HotCacheMaxSize) != "" {
-			preset.HotCacheMaxSize = strings.TrimSpace(req.HotCacheMaxSize)
-		} else if req.HotCacheMaxMB != nil && *req.HotCacheMaxMB > 0 {
-			preset.HotCacheMaxSize = FormatPresetHotCacheMB(*req.HotCacheMaxMB)
-		}
-	}
-	if strings.TrimSpace(preset.PagedSSDCacheMaxSize) == "" {
-		if strings.TrimSpace(req.PagedSSDCacheMaxSize) != "" {
-			preset.PagedSSDCacheMaxSize = strings.TrimSpace(req.PagedSSDCacheMaxSize)
-		} else if req.PagedSSDCacheMaxGB != nil && *req.PagedSSDCacheMaxGB > 0 {
-			preset.PagedSSDCacheMaxSize = FormatPresetSSDCacheGB(*req.PagedSSDCacheMaxGB)
-		}
-	}
-	if strings.TrimSpace(preset.KVCacheCompression) == "" && strings.TrimSpace(req.KVCacheCompression) != "" {
-		preset.KVCacheCompression = strings.TrimSpace(req.KVCacheCompression)
-	}
-	if preset.SkipVisionEncoder == nil && req.SkipVisionEncoder != nil {
-		v := *req.SkipVisionEncoder
-		preset.SkipVisionEncoder = &v
-	}
-	if preset.GPUPowerLimitW == nil && req.GPUPowerLimitW != nil {
-		v := *req.GPUPowerLimitW
-		preset.GPUPowerLimitW = &v
-	}
-	if preset.ThinkingBudgetTokens == nil && req.ThinkingBudgetTokens != nil {
-		v := *req.ThinkingBudgetTokens
-		preset.ThinkingBudgetTokens = &v
-	}
-	return preset
 }
 
 func freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts ModelPresetsHTTPOptions, targetModelID string) error {
@@ -919,15 +866,13 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		opts.Library.EnsureLoadedPresetFrozen(modelID, prevEffective)
 	}
 
-	var prevSavedPtr *ModelPreset
-	if existing, found, prevReadErr := store.Get(modelID); prevReadErr == nil && found && !existing.IsEmpty() {
-		copied := cloneModelPreset(existing)
-		prevSavedPtr = &copied
+	incoming, presence, explicitClears, patchErr := parsePutModelPresetPatch(raw, req)
+	if patchErr != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_preset", redact.Text(patchErr.Error()))
+		return
 	}
-	explicitClears := detectOMLXV2ExplicitClears(raw)
 
-	incoming := extractPresetPayload(req)
-	saved, clamped, rollbackPreset, finishTx, err := store.SetWithTx(modelID, incoming, caps)
+	saved, prevSavedPtr, clamped, rollbackPreset, finishTx, err := store.PatchWithTx(modelID, incoming, presence, caps)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrReadOnlyEngine):
@@ -984,25 +929,43 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		appliedMode = "reloaded"
 		reloadedModelID = modelID
 	} else if req.ApplyNow && opts.Library != nil && caps.Engine == EngineOMLX && caps.Managed {
-		if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil && omlx.IsManaged() && omlx.BaseURL() != "" {
-			var targetPtr *ModelPreset
-			if !saved.IsEmpty() {
-				copied := cloneModelPreset(saved)
-				targetPtr = &copied
+		var targetPtr *ModelPreset
+		if !saved.IsEmpty() {
+			copied := cloneModelPreset(saved)
+			targetPtr = &copied
+		}
+		if len(BuildOMLXModelSettingsGroups(targetPtr, prevSavedPtr, explicitClears)) > 0 {
+			omlx := opts.Library.omlxBackendForModel(modelID, row)
+			if omlx == nil || !omlx.IsManaged() || omlx.BaseURL() == "" {
+				if _, rbErr := rollbackPreset(); rbErr != nil {
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("managed oMLX backend unavailable for immediate apply (preset rollback failed: %v)", rbErr)))
+					return
+				}
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", "Managed oMLX backend is unavailable to apply runtime settings immediately.")
+				return
 			}
 			settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears)
-			if settingsErr == nil {
-				v2Report = settingsReport
-				if settingsReport.Degraded {
-					stripped := StripUnsupportedPresetFields(saved, prevSavedPtr, settingsReport.UnsupportedFields)
-					if updated, _, storeErr := store.Set(modelID, stripped, caps); storeErr == nil {
-						saved = updated
-					} else {
-						saved = stripped
-					}
+			if settingsErr != nil {
+				if _, rbErr := rollbackPreset(); rbErr != nil {
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("%v (preset rollback failed: %v)", settingsErr, rbErr)))
+					return
 				}
-			} else if omlx.Running() {
-				slog.Warn("local_models.omlx_preset_v2_settings_deferred", "model", modelID, "error", redact.Text(settingsErr.Error()))
+				writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(settingsErr.Error()))
+				return
+			}
+			v2Report = settingsReport
+			if settingsReport.Degraded {
+				stripped := StripUnsupportedPresetFields(saved, prevSavedPtr, settingsReport.UnsupportedFields)
+				updated, _, storeErr := store.Set(modelID, stripped, caps)
+				if storeErr != nil {
+					if _, rbErr := rollbackPreset(); rbErr != nil {
+						writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("persist degraded preset: %v (preset rollback failed: %v)", storeErr, rbErr)))
+						return
+					}
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(storeErr.Error()))
+					return
+				}
+				saved = updated
 			}
 		}
 	}
@@ -1013,9 +976,9 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 	}
 	prevKV := ""
 	if prevSavedPtr != nil {
-		prevKV = strings.ToLower(strings.TrimSpace(prevSavedPtr.KVCacheCompression))
+		prevKV = prevSavedPtr.KVCacheCompression
 	}
-	nextKV := strings.ToLower(strings.TrimSpace(saved.KVCacheCompression))
+	nextKV := saved.KVCacheCompression
 	kvChanged := prevKV != nextKV && !slices.Contains(v2Report.UnsupportedFields, "kv_cache_compression")
 	kvNotice := ""
 	kvRequiresReload := false

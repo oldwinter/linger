@@ -44,6 +44,7 @@ type HostContext struct {
 	OMLXMaxConcurrentReqs       int
 	OMLXMemoryGuardGB           int
 	OMLXA8PrefillEnabled        bool
+	OMLXRuntimeActive           bool
 	OMLXVersion                 string
 	OMLXLatestVersion           string
 	OMLXUpdateAvailable         bool

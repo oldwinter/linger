@@ -810,6 +810,156 @@ func (s *ModelPresetStore) SetWithTx(
 	return s.setInternal(modelID, preset, caps, true)
 }
 
+// PatchWithTx atomically loads the existing persisted preset for modelID under
+// the shared store lock, merges only fields explicitly marked in presence
+// (preserving omitted fields while allowing explicit null/empty clears),
+// validates/clamps the merged preset, persists it, and returns the saved
+// preset, the prior saved preset snapshot (nil when previously absent),
+// clamped fields, a superseded-aware rollback closure, and a finish callback.
+func (s *ModelPresetStore) PatchWithTx(
+	modelID string,
+	incoming ModelPreset,
+	presence ModelPresetFieldPresence,
+	caps ModelPresetCapabilities,
+) (ModelPreset, *ModelPreset, []string, func() (superseded bool, err error), func(), error) {
+	noopRollback := func() (bool, error) { return false, nil }
+	noopFinish := func() {}
+	id := strings.TrimSpace(modelID)
+	if !ValidModelID(id) {
+		return ModelPreset{}, nil, nil, noopRollback, noopFinish, errors.New("invalid local model identifier")
+	}
+	if caps.ReadOnly {
+		return ModelPreset{}, nil, nil, noopRollback, noopFinish, ErrReadOnlyEngine
+	}
+	if s == nil {
+		return ModelPreset{}, nil, nil, noopRollback, noopFinish, errors.New("model preset store is nil")
+	}
+	s = s.reconcileDirIdentity(true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc, err := s.readLocked()
+	if err != nil {
+		return ModelPreset{}, nil, nil, noopRollback, noopFinish, err
+	}
+	prevVal, hadPrev := doc.Presets[id]
+	var prevPtr *ModelPreset
+	if hadPrev {
+		prevVal = cloneModelPreset(prevVal)
+		if !prevVal.IsEmpty() {
+			copied := cloneModelPreset(prevVal)
+			prevPtr = &copied
+		}
+	}
+	merged := mergeModelPresetPatch(prevVal, incoming, presence)
+	normalized, clamped, err := ClampAndValidateModelPreset(merged, caps)
+	if err != nil {
+		return ModelPreset{}, prevPtr, nil, noopRollback, noopFinish, err
+	}
+	if normalized.IsEmpty() {
+		delete(doc.Presets, id)
+	} else {
+		normalized.UpdatedAt = s.nowUTC().Format(time.RFC3339Nano)
+		doc.Presets[id] = normalized
+	}
+	if err := s.writeLocked(doc); err != nil {
+		return ModelPreset{}, prevPtr, nil, noopRollback, noopFinish, err
+	}
+	s.bumpKeySeqLocked(id)
+	rollback, finish := s.makePerKeyRollbackLocked(id, prevVal, hadPrev)
+	return cloneModelPreset(normalized), prevPtr, clamped, rollback, finish, nil
+}
+
+// StripUnsupportedFieldsForModel atomically removes unsupportedFields from the
+// persisted preset for modelID under the shared store lock so subsequent loads
+// do not re-send fields rejected by an older oMLX server.
+func (s *ModelPresetStore) StripUnsupportedFieldsForModel(
+	modelID string,
+	unsupportedFields []string,
+	caps ModelPresetCapabilities,
+) (ModelPreset, bool, error) {
+	id := strings.TrimSpace(modelID)
+	if s == nil || !ValidModelID(id) || len(unsupportedFields) == 0 {
+		return ModelPreset{}, false, nil
+	}
+	if caps.ReadOnly {
+		return ModelPreset{}, false, ErrReadOnlyEngine
+	}
+	s = s.reconcileDirIdentity(true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc, err := s.readLocked()
+	if err != nil {
+		return ModelPreset{}, false, err
+	}
+	existing, found := doc.Presets[id]
+	if !found {
+		return ModelPreset{}, false, nil
+	}
+	stripped := StripUnsupportedPresetFields(existing, nil, unsupportedFields)
+	normalized, _, err := ClampAndValidateModelPreset(stripped, caps)
+	if err != nil {
+		return ModelPreset{}, false, err
+	}
+	if normalized.IsEmpty() {
+		delete(doc.Presets, id)
+	} else {
+		normalized.UpdatedAt = s.nowUTC().Format(time.RFC3339Nano)
+		doc.Presets[id] = normalized
+	}
+	if err := s.writeLocked(doc); err != nil {
+		return ModelPreset{}, false, err
+	}
+	s.bumpKeySeqLocked(id)
+	return cloneModelPreset(normalized), !normalized.IsEmpty(), nil
+}
+
+func (s *ModelPresetStore) makePerKeyRollbackLocked(
+	id string,
+	prevVal ModelPreset,
+	hadPrev bool,
+) (func() (bool, error), func()) {
+	tx := &activePresetRollbackTx{
+		key: id,
+	}
+	s.registerRollbackTxLocked(tx)
+	rolledBack := false
+	rollback := func() (bool, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if rolledBack {
+			return false, nil
+		}
+		rolledBack = true
+		defer s.closeRollbackTxLocked(tx)
+		if tx.evicted {
+			return false, ErrModelPresetRollbackExpired
+		}
+		if tx.globalBroken || tx.keyMutated {
+			return true, nil
+		}
+		cur, readErr := s.readLocked()
+		if readErr != nil {
+			return false, readErr
+		}
+		if hadPrev {
+			cur.Presets[id] = cloneModelPreset(prevVal)
+		} else {
+			delete(cur.Presets, id)
+		}
+		if writeErr := s.writeLocked(cur); writeErr != nil {
+			return false, writeErr
+		}
+		s.bumpKeySeqLocked(id)
+		return false, nil
+	}
+	finish := func() {
+		s.mu.Lock()
+		s.closeRollbackTxLocked(tx)
+		s.mu.Unlock()
+	}
+	return rollback, finish
+}
+
 func (s *ModelPresetStore) setInternal(
 	modelID string,
 	preset ModelPreset,
@@ -853,45 +1003,7 @@ func (s *ModelPresetStore) setInternal(
 	if !trackRollback {
 		return cloneModelPreset(normalized), clamped, noopRollback, noopFinish, nil
 	}
-	tx := &activePresetRollbackTx{
-		key: id,
-	}
-	s.registerRollbackTxLocked(tx)
-	rolledBack := false
-	rollback := func() (bool, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if rolledBack {
-			return false, nil
-		}
-		rolledBack = true
-		defer s.closeRollbackTxLocked(tx)
-		if tx.evicted {
-			return false, ErrModelPresetRollbackExpired
-		}
-		if tx.globalBroken || tx.keyMutated {
-			return true, nil
-		}
-		cur, readErr := s.readLocked()
-		if readErr != nil {
-			return false, readErr
-		}
-		if hadPrev {
-			cur.Presets[id] = cloneModelPreset(prevVal)
-		} else {
-			delete(cur.Presets, id)
-		}
-		if writeErr := s.writeLocked(cur); writeErr != nil {
-			return false, writeErr
-		}
-		s.bumpKeySeqLocked(id)
-		return false, nil
-	}
-	finish := func() {
-		s.mu.Lock()
-		s.closeRollbackTxLocked(tx)
-		s.mu.Unlock()
-	}
+	rollback, finish := s.makePerKeyRollbackLocked(id, prevVal, hadPrev)
 	return cloneModelPreset(normalized), clamped, rollback, finish, nil
 }
 

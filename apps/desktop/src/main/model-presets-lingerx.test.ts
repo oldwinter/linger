@@ -451,12 +451,15 @@ describe("LocalModelsUxBridge model presets IPC", () => {
     for (const badPreset of [
       { kvCacheCompression: "q4_0" },
       { kvCacheCompression: "affine2" },
+      { kvCacheCompression: "AFFINE8" },
+      { kvCacheCompression: " affine8 " },
       { gpuPowerLimitW: 9 },
       { gpuPowerLimitW: 121 },
       { gpuPowerLimitW: 45.5 },
       { thinkingBudgetTokens: 255 },
       { thinkingBudgetTokens: 32769 },
       { skipVisionEncoder: "true" },
+      { skipVisionEncoder: null },
     ]) {
       expect(() =>
         saveHandler?.({
@@ -464,6 +467,125 @@ describe("LocalModelsUxBridge model presets IPC", () => {
           preset: badPreset,
         }),
       ).toThrow();
+    }
+  });
+
+  it("preserves explicit empty kvCacheCompression and null numeric fields in response mapping and partial patches", async () => {
+    const calls: Array<{ method: string; path: string; payload?: unknown }> =
+      [];
+    const requestDaemon: DaemonControlRequester = async (
+      method,
+      requestPath,
+      payload,
+    ) => {
+      calls.push({ method, path: requestPath, payload });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            model_id: "qwen2.5-vl-7b:4bit",
+            model_state: "idle",
+            has_custom_preset: true,
+            preset: {
+              kv_cache_compression: "",
+              skip_vision_encoder: true,
+              gpu_power_limit_w: null,
+              thinking_budget_tokens: null,
+            },
+            defaults: {
+              context_length: 32768,
+              kv_cache_compression: "off",
+              gpu_power_limit_w: null,
+              thinking_budget_tokens: null,
+            },
+            effective: {
+              context_length: 32768,
+              kv_cache_compression: "",
+              skip_vision_encoder: true,
+              gpu_power_limit_w: null,
+              thinking_budget_tokens: null,
+            },
+            capabilities: {
+              engine: "omlx",
+              managed: true,
+              read_only: false,
+              is_vlm: true,
+              supports_common_params: true,
+              supports_context: true,
+              supports_temperature: true,
+              supports_max_tokens: true,
+              supports_memory_guard: true,
+              supports_hot_cache: true,
+              supports_ssd_cache: true,
+              supports_kv_cache_compression: true,
+              supports_skip_vision_encoder: true,
+              supports_gpu_power_limit: true,
+              supports_thinking_budget: true,
+              supports_reload_apply: true,
+              bounds: {
+                context_length_min: 512,
+                context_length_max: 65536,
+                temperature_min: 0,
+                temperature_max: 2,
+                max_tokens_min: 64,
+                max_tokens_max: 65536,
+                gpu_power_limit_w_min: 10,
+                gpu_power_limit_w_max: 120,
+                thinking_budget_tokens_min: 256,
+                thinking_budget_tokens_max: 32768,
+              },
+            },
+            applied_mode: "next_load",
+            restarted_omlx: false,
+          },
+        },
+      };
+    };
+
+    const bridge = new LocalModelsUxBridge({
+      requestDaemon,
+      userDataDir: "/tmp/linger-test",
+    });
+
+    // Partial patch sending ONLY gpuPowerLimitW: null must NOT include omitted sibling keys.
+    const saved = await bridge.saveModelPreset({
+      modelId: "qwen2.5-vl-7b:4bit",
+      preset: {
+        gpuPowerLimitW: null,
+      },
+    });
+    expect(calls[0]?.payload).toEqual({
+      model_id: "qwen2.5-vl-7b:4bit",
+      apply_now: false,
+      preset: {
+        gpu_power_limit_w: null,
+      },
+    });
+    expect(saved.ok).toBe(true);
+    if (saved.ok) {
+      expect(saved.data.preset).toEqual({
+        kvCacheCompression: "",
+        skipVisionEncoder: true,
+        gpuPowerLimitW: null,
+        thinkingBudgetTokens: null,
+      });
+      expect(saved.data.effective.kvCacheCompression).toBe("");
+      expect(saved.data.effective.gpuPowerLimitW).toBeNull();
+      expect(saved.data.effective.thinkingBudgetTokens).toBeNull();
+      expect(saved.data.defaults.gpuPowerLimitW).toBeNull();
+      expect(saved.data.defaults.thinkingBudgetTokens).toBeNull();
+    }
+
+    // GET round-trip preserves explicit "" and null verbatim.
+    const fetched = await bridge.getModelPreset({
+      modelId: "qwen2.5-vl-7b:4bit",
+    });
+    expect(fetched.ok).toBe(true);
+    if (fetched.ok) {
+      expect(fetched.data.preset?.kvCacheCompression).toBe("");
+      expect(fetched.data.preset?.gpuPowerLimitW).toBeNull();
+      expect(fetched.data.preset?.thinkingBudgetTokens).toBeNull();
     }
   });
 });
