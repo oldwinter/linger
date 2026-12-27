@@ -416,8 +416,20 @@ describe("Local Computer release", () => {
       const appEntries = await tarList(path.join(output, "files", app.file));
       expect(appEntries).toEqual([...appEntries].sort());
       if (target.startsWith("win32-")) {
-        // Windows unpacks both archives into one bundle and has no bash
-        // installer to update itself with.
+        const installer = await execFileAsync("tar", [
+          "-xOzf",
+          path.join(output, "files", app.file),
+          "installer/linger-computer.ps1",
+        ]);
+        expect(installer.stdout).toBe(
+          await readFile(path.join(output, "linger-computer.ps1"), "utf8"),
+        );
+        expect(installer.stdout).toContain(
+          "__LINGER_RELEASE_METADATA_BASE64__",
+        );
+        expect(installer.stdout).not.toContain(
+          "__LINGER_INSTALLER_HELPER_BASE64__",
+        );
         expect(appEntries).toContain("daemon/linger-computer-daemon.exe");
         expect(appEntries).toContain("cli/linger-computer.exe");
         expect(appEntries).toContain("cli/teamhub.exe");

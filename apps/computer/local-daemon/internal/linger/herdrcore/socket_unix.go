@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 // validateUnixSocket verifies that socketPath refers directly to a Unix domain
@@ -14,12 +16,18 @@ import (
 // inside a 0700-or-stricter parent directory owned by the current effective
 // user, with neither path being a symlink.
 //
-// Unix bind(2) inherits the process umask (commonly 022 -> 0755 on macOS, as
-// created by real hc binaries). Enforcing a strict 0700 owner-only parent
-// directory prevents other users from traversing to the socket while also
-// rejecting group/world-writable socket permissions (0666, 0660, 0777, etc.);
-// Client.dial additionally verifies the peer UID via LOCAL_PEERCRED/SO_PEERCRED.
+// Unix bind(2) inherits the process umask (commonly 022 -> 0755 on macOS, or
+// 002 -> 0775 under Linux User Private Groups). Enforcing a strict 0700
+// owner-only parent directory prevents other users from traversing to the
+// socket while rejecting world-writable sockets (0666, 0777, etc.) and
+// shared-group writable sockets, permitting group-write (0o020) only for a
+// verified single-user Linux UPG. Client.dial additionally verifies the peer
+// UID via LOCAL_PEERCRED/SO_PEERCRED.
 func validateUnixSocket(socketPath string) error {
+	return validateUnixSocketWithUPG(socketPath, privatefs.IsLinuxUserPrivateGroup)
+}
+
+func validateUnixSocketWithUPG(socketPath string, isUPG func(uid, gid uint32) bool) error {
 	dirPath := filepath.Dir(socketPath)
 	dirInfo, err := os.Lstat(dirPath)
 	if err != nil {
@@ -50,13 +58,16 @@ func validateUnixSocket(socketPath string) error {
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("herdr-core socket %q is not a Unix domain socket", socketPath)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("herdr-core socket %q permissions %04o must not allow group or other write access", socketPath, info.Mode().Perm())
-	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		if int(stat.Uid) != os.Geteuid() {
+		euid := os.Geteuid()
+		if int(stat.Uid) != euid {
 			return fmt.Errorf("herdr-core socket %q is not owned by the current user", socketPath)
 		}
+		if !privatefs.IsPrivateWriteMode(info.Mode(), stat.Uid, stat.Gid, uint32(euid), uint32(os.Getegid()), isUPG) {
+			return fmt.Errorf("herdr-core socket %q permissions %04o must not allow group or other write access", socketPath, info.Mode().Perm())
+		}
+	} else if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("herdr-core socket %q permissions %04o must not allow group or other write access", socketPath, info.Mode().Perm())
 	}
 	return nil
 }

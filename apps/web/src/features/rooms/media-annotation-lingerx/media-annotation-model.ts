@@ -12,6 +12,13 @@ export const MAX_EXPORT_EDGE_PX = 2048;
 export const MIN_BOX_SIZE_NORMALIZED = 0.015;
 export const MIN_BOX_DRAG_PX = 12;
 export const MAX_VIDEO_FRAMES = 5;
+/**
+ * Upper bound on safe media timestamps in seconds (`<= MAX_SAFE_INTEGER / 1000`)
+ * so scaling by 10/100/1000 never overflows to `Infinity` or loses integer precision.
+ */
+export const MAX_SAFE_MEDIA_SECONDS = Math.floor(
+  Number.MAX_SAFE_INTEGER / 1000,
+);
 const MAX_HISTORY_ENTRIES = 50;
 /** Cap on distinct cached frame media entries retained for Undo recovery. */
 const MAX_RETAINED_MEDIA_ENTRIES = 10;
@@ -142,13 +149,25 @@ export function normalizedToPixelBox(
   };
 }
 
+export function isSafeMediaSeconds(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_SAFE_MEDIA_SECONDS &&
+    Number.isFinite(value * 10)
+  );
+}
+
 /**
  * Truncates (floors) seconds to 0.1s precision without ever carrying `14.98s`
  * up into the next whole second (`15.0s`).
  */
 export function truncateTimestampTenths(seconds: number): number {
-  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
-  return Math.floor((seconds + 1e-9) * 10) / 10;
+  if (!isSafeMediaSeconds(seconds) || seconds <= 0) return 0;
+  const scaled = (seconds + 1e-9) * 10;
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.floor(scaled) / 10;
 }
 
 /**
@@ -161,6 +180,9 @@ export function formatTimestamp(
 ): string {
   const truncated = truncateTimestampTenths(seconds);
   const totalTenths = Math.round(truncated * 10);
+  if (!Number.isFinite(totalTenths) || totalTenths < 0) {
+    return options?.includeTenths ? "00:00.0" : "00:00";
+  }
   const wholeSeconds = Math.floor(totalTenths / 10);
   const tenths = totalTenths % 10;
   const hours = Math.floor(wholeSeconds / 3600);

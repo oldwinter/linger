@@ -17,9 +17,12 @@ import (
 )
 
 const (
-	defaultOMLXTelemetryTimeout = 2 * time.Second
-	defaultOMLXStallTimeout     = 60 * time.Second
-	maxOMLXAdminResponseBytes   = 256 << 10
+	defaultOMLXTelemetryTimeout  = 2 * time.Second
+	defaultOMLXStallTimeout      = 60 * time.Second
+	maxOMLXAdminResponseBytes    = 256 << 10
+	maxOMLXPrefillEntries        = 64
+	maxOMLXTrackedPrefillEntries = maxOMLXPrefillEntries * 4
+	maxOMLXActivityTokenCount    = int64(9007199254740991)
 
 	// UnifiedMemory24GiBSafeRedlineBytes is the 15.5 GiB unified-memory safety
 	// redline on 24 GiB Apple Silicon Macs, leaving ~8.5 GiB for macOS,
@@ -51,6 +54,8 @@ type OMLXStatsSnapshot struct {
 	CustomKernelsAvailable int       `json:"custom_kernels_available,omitempty"`
 	CustomKernelsTotal     int       `json:"custom_kernels_total,omitempty"`
 	ANEPrefillAvailable    *bool     `json:"ane_prefill_available,omitempty"`
+	ANEPrefillEnabled      *bool     `json:"ane_prefill_enabled,omitempty"`
+	NativeINT8NAXSupported *bool     `json:"native_int8_nax_supported,omitempty"`
 	HotCacheUsedBytes      uint64    `json:"hot_cache_used_bytes,omitempty"`
 	HotCacheMaxBytes       uint64    `json:"hot_cache_max_bytes,omitempty"`
 	PagedSSDCacheUsedBytes uint64    `json:"paged_ssd_cache_used_bytes,omitempty"`
@@ -61,8 +66,20 @@ type OMLXStatsSnapshot struct {
 	ObservedAt             time.Time `json:"observed_at"`
 }
 
-// OMLXActivitySnapshot holds sanitized active-request counters decoded from
-// oMLX's GET /admin/api/activity endpoint for secondary stall detection.
+// OMLXPrefillEntry holds sanitized per-request prefill progress decoded from
+// oMLX v0.8.6+ GET /admin/api/activity active_models.models[].prefilling[].
+type OMLXPrefillEntry struct {
+	RequestID string  `json:"request_id"`
+	ModelID   string  `json:"model_id,omitempty"`
+	Processed int64   `json:"processed"`
+	Total     int64   `json:"total"`
+	Speed     float64 `json:"speed,omitempty"`
+	Phase     string  `json:"phase,omitempty"`
+}
+
+// OMLXActivitySnapshot holds sanitized active-request counters and per-request
+// prefill telemetry decoded from oMLX's GET /admin/api/activity endpoint for
+// secondary stall detection.
 //
 // OldestActiveSeconds preserves display/telemetry compatibility and may reflect
 // wall-clock elapsed request duration or waiting-queue age when oMLX does not
@@ -72,21 +89,37 @@ type OMLXStatsSnapshot struct {
 // explicitly reports idle time since the last token/activity for an executing
 // request (never from elapsed_seconds, duration_s, or waiting-queue entries).
 type OMLXActivitySnapshot struct {
-	WaitingRequests              int       `json:"waiting_requests"`
-	PrefillingRequests           int       `json:"prefilling_requests"`
-	GeneratingRequests           int       `json:"generating_requests"`
-	ActiveRequests               int       `json:"active_requests"`
-	OldestActiveSeconds          float64   `json:"oldest_active_seconds"`
-	ExecutingOldestActiveSeconds *float64  `json:"-"`
-	LastActivityAgeSeconds       *float64  `json:"last_activity_age_seconds,omitempty"`
-	CompletedRequests            uint64    `json:"completed_requests"`
-	TotalGeneratedTokens         uint64    `json:"total_generated_tokens"`
-	ModelMemoryUsed              uint64    `json:"model_memory_used,omitempty"`
-	ModelMemoryMax               uint64    `json:"model_memory_max,omitempty"`
-	MemorySoftBytes              uint64    `json:"memory_soft_bytes,omitempty"`
-	MemoryHardBytes              uint64    `json:"memory_hard_bytes,omitempty"`
-	MemoryPressureLevel          string    `json:"memory_pressure_level,omitempty"`
-	ObservedAt                   time.Time `json:"observed_at"`
+	WaitingRequests              int                `json:"waiting_requests"`
+	PrefillingRequests           int                `json:"prefilling_requests"`
+	GeneratingRequests           int                `json:"generating_requests"`
+	ActiveRequests               int                `json:"active_requests"`
+	OldestActiveSeconds          float64            `json:"oldest_active_seconds"`
+	ExecutingOldestActiveSeconds *float64           `json:"-"`
+	LastActivityAgeSeconds       *float64           `json:"last_activity_age_seconds,omitempty"`
+	CompletedRequests            uint64             `json:"completed_requests"`
+	TotalGeneratedTokens         uint64             `json:"total_generated_tokens"`
+	ModelMemoryUsed              uint64             `json:"model_memory_used,omitempty"`
+	ModelMemoryMax               uint64             `json:"model_memory_max,omitempty"`
+	MemorySoftBytes              uint64             `json:"memory_soft_bytes,omitempty"`
+	MemoryHardBytes              uint64             `json:"memory_hard_bytes,omitempty"`
+	MemoryPressureLevel          string             `json:"memory_pressure_level,omitempty"`
+	PrefillEntries               []OMLXPrefillEntry `json:"prefill_entries,omitempty"`
+	ObservedAt                   time.Time          `json:"observed_at"`
+}
+
+// FindPrefill returns the sanitized per-request prefill entry matching
+// requestID, or (zero, false) when absent.
+func (s OMLXActivitySnapshot) FindPrefill(requestID string) (OMLXPrefillEntry, bool) {
+	target := strings.TrimSpace(requestID)
+	if target == "" {
+		return OMLXPrefillEntry{}, false
+	}
+	for _, entry := range s.PrefillEntries {
+		if entry.RequestID == target {
+			return entry, true
+		}
+	}
+	return OMLXPrefillEntry{}, false
 }
 
 // OMLXHealthAssessment is the result of a two-level health evaluation combining
@@ -130,6 +163,7 @@ type OMLXStallDetector struct {
 	rolloverArmed                 bool
 	preRolloverTokens             uint64
 	postRolloverMonotoneIncreases int
+	lastPrefillProcessed          map[string]int64
 }
 
 // NewOMLXStallDetector returns a detector that flags an inference loop as
@@ -197,6 +231,11 @@ func cloneOMLXActivitySnapshot(src *OMLXActivitySnapshot) *OMLXActivitySnapshot 
 		v := *src.LastActivityAgeSeconds
 		copied.LastActivityAgeSeconds = &v
 	}
+	if len(src.PrefillEntries) > 0 {
+		copied.PrefillEntries = append([]OMLXPrefillEntry(nil), src.PrefillEntries...)
+	} else if src.PrefillEntries != nil {
+		copied.PrefillEntries = []OMLXPrefillEntry{}
+	}
 	return &copied
 }
 
@@ -250,6 +289,82 @@ func (d *OMLXStallDetector) advanceClockLocked(now time.Time) {
 	}
 }
 
+func collectOMLXPrefillProcessed(entries []OMLXPrefillEntry) map[string]int64 {
+	if len(entries) == 0 {
+		return nil
+	}
+	var current map[string]int64
+	for _, entry := range entries {
+		reqID := strings.TrimSpace(entry.RequestID)
+		if reqID == "" || entry.Processed < 0 || entry.Total < 0 {
+			continue
+		}
+		processed := entry.Processed
+		if entry.Total > 0 && processed > entry.Total {
+			processed = entry.Total
+		}
+		if current == nil {
+			current = make(map[string]int64, min(len(entries), maxOMLXPrefillEntries))
+		}
+		if prev, ok := current[reqID]; ok {
+			if processed > prev {
+				current[reqID] = processed
+			}
+			continue
+		}
+		if len(current) >= maxOMLXPrefillEntries {
+			continue
+		}
+		current[reqID] = processed
+	}
+	return current
+}
+
+func (d *OMLXStallDetector) observePrefillProgressLocked(current map[string]int64, allowProgress bool) bool {
+	if len(current) == 0 {
+		return false
+	}
+	if d.lastPrefillProcessed == nil {
+		d.lastPrefillProcessed = make(map[string]int64, len(current))
+	}
+	advanced := false
+	for reqID, processed := range current {
+		if prev, existed := d.lastPrefillProcessed[reqID]; existed {
+			if processed > prev {
+				d.lastPrefillProcessed[reqID] = processed
+				if allowProgress {
+					advanced = true
+				}
+			}
+			continue
+		}
+		if len(d.lastPrefillProcessed) < maxOMLXTrackedPrefillEntries {
+			d.lastPrefillProcessed[reqID] = processed
+		}
+	}
+	return advanced
+}
+
+func (d *OMLXStallDetector) prunePrefillProgressLocked(current map[string]int64) {
+	if len(current) == 0 {
+		d.lastPrefillProcessed = nil
+		return
+	}
+	for reqID := range d.lastPrefillProcessed {
+		if _, active := current[reqID]; !active {
+			delete(d.lastPrefillProcessed, reqID)
+		}
+	}
+	if d.lastPrefillProcessed == nil {
+		d.lastPrefillProcessed = make(map[string]int64, len(current))
+	}
+	for reqID, processed := range current {
+		if prev, existed := d.lastPrefillProcessed[reqID]; !existed || processed > prev {
+			d.lastPrefillProcessed[reqID] = processed
+		}
+	}
+}
+
 func (d *OMLXStallDetector) resetLocked() {
 	d.stalledElapsed = 0
 	d.lastObserved = time.Time{}
@@ -261,6 +376,7 @@ func (d *OMLXStallDetector) resetLocked() {
 	d.rolloverArmed = true
 	d.preRolloverTokens = 0
 	d.postRolloverMonotoneIncreases = 0
+	d.lastPrefillProcessed = nil
 }
 
 // Observe updates stall tracking with a fresh activity sample and reports
@@ -288,6 +404,8 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	reportedIdle, hasIdleAge := sanitizeReportedIdleDuration(activity.LastActivityAgeSeconds)
 	stage := omlxActivityPhaseStage(activity)
 	curExecOldest := omlxExecutingOldestActiveSeconds(activity, stage)
+	waitingOnly := isWaitingOnlyOMLXActivity(activity)
+	currentPrefill := collectOMLXPrefillProcessed(activity.PrefillEntries)
 
 	if !d.hasProgressWatermark {
 		d.hasProgressWatermark = true
@@ -299,6 +417,10 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		d.lastObserved = now
+		d.lastPrefillProcessed = nil
+		if !waitingOnly {
+			d.observePrefillProgressLocked(currentPrefill, false)
+		}
 		// Only explicit idle age since last token/activity may trigger stall
 		// on the first poll; wall-clock OldestActiveSeconds must never false-kill
 		// a healthy long-running generation.
@@ -314,17 +436,20 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	// - CompletedRequests strictly increases (unambiguous completion; re-arms rollover)
 	// - TotalGeneratedTokens strictly increases (re-arms rollover once tokens
 	//   exceed the pre-rollover watermark or advance monotonically twice)
+	// - PrefillEntries per-request Processed tokens strictly advance above that
+	//   request's monotonic high-water mark (prevents false kills during long
+	//   prefills without allowing oscillating or flickering entries to mask stalls)
 	// - Bounded turn rollover (token drop when not waiting-only, or executing
 	//   oldest-active drop by >1s while stage > 0) is accepted at most once
 	//   while rolloverArmed is true so oscillating counters cannot mask stalls.
-	waitingOnly := isWaitingOnlyOMLXActivity(activity)
 	completedIncreased := activity.CompletedRequests > d.lastCompletedRequests
 	tokensIncreased := activity.TotalGeneratedTokens > d.lastGeneratedTokens
+	prefillAdvanced := !waitingOnly && d.observePrefillProgressLocked(currentPrefill, true)
 	tokensDropped := !waitingOnly && d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
 	oldestDropped := stage > 0 && curExecOldest > 0 && d.lastOldestActiveSeconds > 0 &&
 		curExecOldest+omlxRolloverOldestDropThresholdSeconds < d.lastOldestActiveSeconds
 
-	genuineWork := completedIncreased || tokensIncreased
+	genuineWork := completedIncreased || tokensIncreased || prefillAdvanced
 	rawRollover := !genuineWork && (tokensDropped || oldestDropped)
 	acceptedRollover := rawRollover && d.rolloverArmed
 
@@ -338,6 +463,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.rolloverArmed = true
 		d.preRolloverTokens = 0
 		d.postRolloverMonotoneIncreases = 0
+		d.prunePrefillProgressLocked(currentPrefill)
 		progressReset = true
 
 	case tokensIncreased:
@@ -349,6 +475,24 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 				d.preRolloverTokens = 0
 				d.postRolloverMonotoneIncreases = 0
 			}
+		}
+		if d.rolloverArmed {
+			if curExecOldest > 0 {
+				d.lastOldestActiveSeconds = curExecOldest
+			}
+			d.prunePrefillProgressLocked(currentPrefill)
+		} else if curExecOldest > d.lastOldestActiveSeconds {
+			d.lastOldestActiveSeconds = curExecOldest
+		}
+		d.highestPhaseStage = stage
+		progressReset = true
+
+	case prefillAdvanced:
+		if tokensDropped && d.rolloverArmed {
+			d.rolloverArmed = false
+			d.preRolloverTokens = d.lastGeneratedTokens
+			d.postRolloverMonotoneIncreases = 0
+			d.lastGeneratedTokens = activity.TotalGeneratedTokens
 		}
 		if d.rolloverArmed && curExecOldest > 0 {
 			d.lastOldestActiveSeconds = curExecOldest
@@ -536,6 +680,14 @@ func mergeOMLXStatusIntoStats(dst *OMLXStatsSnapshot, statusSnap OMLXStatsSnapsh
 		v := *statusSnap.ANEPrefillAvailable
 		dst.ANEPrefillAvailable = &v
 	}
+	if dst.ANEPrefillEnabled == nil && statusSnap.ANEPrefillEnabled != nil {
+		v := *statusSnap.ANEPrefillEnabled
+		dst.ANEPrefillEnabled = &v
+	}
+	if dst.NativeINT8NAXSupported == nil && statusSnap.NativeINT8NAXSupported != nil {
+		v := *statusSnap.NativeINT8NAXSupported
+		dst.NativeINT8NAXSupported = &v
+	}
 	if dst.Version == "" && statusSnap.Version != "" {
 		dst.Version = statusSnap.Version
 	}
@@ -584,9 +736,31 @@ func (c *OMLXTelemetryClient) FetchActivity(ctx context.Context) (OMLXActivitySn
 		return OMLXActivitySnapshot{}, errOMLXAdminNotSupported
 	}
 	if statusCode != http.StatusOK {
-		return OMLXActivitySnapshot{}, fmt.Errorf("omlx activity request returned HTTP %d", statusCode)
+		return OMLXActivitySnapshot{}, &omlxHTTPStatusError{op: "activity request", statusCode: statusCode}
 	}
 	return decodeOMLXActivity(body, c.now().UTC())
+}
+
+// IsOMLXAdminPermanentError reports whether err indicates an unsupported or
+// unauthorized oMLX admin endpoint (HTTP 401/403/404/405/501) so polling loops
+// stop cleanly without log or network spam on older or external instances.
+func IsOMLXAdminPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errOMLXAdminNotSupported) {
+		return true
+	}
+	var statusErr *omlxHTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
 }
 
 // AssessHealth runs a two-level health probe: GET /health followed by secondary
@@ -710,7 +884,41 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 		} `json:"custom_kernels"`
 		ANEPrefill *struct {
 			PatchAvailable *bool `json:"patch_available"`
+			Enabled        *bool `json:"enabled"`
 		} `json:"ane_prefill"`
+		Qwen35ANEPrefillEnabled *bool `json:"qwen35_ane_prefill_enabled"`
+		NAXSupported            *bool `json:"nax_supported"`
+		INT8NAXSupported        *bool `json:"int8_nax_supported"`
+		NativeINT8Supported     *bool `json:"native_int8_supported"`
+		A8PrefillSupported      *bool `json:"a8_prefill_supported"`
+		INT8NAX                 *bool `json:"int8_nax"`
+		Hardware                *struct {
+			NAX                 *bool `json:"nax"`
+			NAXSupported        *bool `json:"nax_supported"`
+			INT8NAX             *bool `json:"int8_nax"`
+			INT8NAXSupported    *bool `json:"int8_nax_supported"`
+			NativeINT8          *bool `json:"native_int8"`
+			NativeINT8Supported *bool `json:"native_int8_supported"`
+			A8PrefillSupported  *bool `json:"a8_prefill_supported"`
+		} `json:"hardware"`
+		Capabilities *struct {
+			NAX                 *bool `json:"nax"`
+			NAXSupported        *bool `json:"nax_supported"`
+			INT8NAX             *bool `json:"int8_nax"`
+			INT8NAXSupported    *bool `json:"int8_nax_supported"`
+			NativeINT8          *bool `json:"native_int8"`
+			NativeINT8Supported *bool `json:"native_int8_supported"`
+			A8PrefillSupported  *bool `json:"a8_prefill_supported"`
+		} `json:"capabilities"`
+		Metal *struct {
+			NAX                 *bool `json:"nax"`
+			NAXSupported        *bool `json:"nax_supported"`
+			INT8NAX             *bool `json:"int8_nax"`
+			INT8NAXSupported    *bool `json:"int8_nax_supported"`
+			NativeINT8          *bool `json:"native_int8"`
+			NativeINT8Supported *bool `json:"native_int8_supported"`
+			A8PrefillSupported  *bool `json:"a8_prefill_supported"`
+		} `json:"metal"`
 		HotCacheUsedBytes      json.RawMessage `json:"hot_cache_used_bytes"`
 		HotCacheUsed           json.RawMessage `json:"hot_cache_used"`
 		HotCacheSize           json.RawMessage `json:"hot_cache_size"`
@@ -786,9 +994,15 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 	if len(raw.CustomKernels) > 0 {
 		total := len(raw.CustomKernels)
 		avail := 0
-		for _, k := range raw.CustomKernels {
+		for name, k := range raw.CustomKernels {
 			if k.Available != nil && *k.Available {
 				avail++
+			}
+			if k.Available != nil && isOMLXINT8NAXKernelKey(name) {
+				v := *k.Available
+				if snap.NativeINT8NAXSupported == nil || v {
+					snap.NativeINT8NAXSupported = &v
+				}
 			}
 		}
 		snap.CustomKernelsTotal = total
@@ -798,9 +1012,82 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 			snap.NativeKernelActive = &v
 		}
 	}
-	if raw.ANEPrefill != nil && raw.ANEPrefill.PatchAvailable != nil {
-		v := *raw.ANEPrefill.PatchAvailable
-		snap.ANEPrefillAvailable = &v
+	if raw.ANEPrefill != nil {
+		if raw.ANEPrefill.PatchAvailable != nil {
+			v := *raw.ANEPrefill.PatchAvailable
+			snap.ANEPrefillAvailable = &v
+		}
+		if raw.ANEPrefill.Enabled != nil {
+			v := *raw.ANEPrefill.Enabled
+			snap.ANEPrefillEnabled = &v
+		}
+	}
+	if raw.Qwen35ANEPrefillEnabled != nil {
+		v := *raw.Qwen35ANEPrefillEnabled
+		snap.ANEPrefillEnabled = &v
+	}
+	for _, flag := range []*bool{
+		raw.NAXSupported,
+		raw.INT8NAXSupported,
+		raw.NativeINT8Supported,
+		raw.A8PrefillSupported,
+		raw.INT8NAX,
+	} {
+		if flag != nil {
+			v := *flag
+			if snap.NativeINT8NAXSupported == nil || v {
+				snap.NativeINT8NAXSupported = &v
+			}
+		}
+	}
+	for _, group := range []struct {
+		nax, naxSup, int8NAX, int8NAXSup, nativeINT8, nativeINT8Sup, a8Sup *bool
+	}{
+		func() (out struct{ nax, naxSup, int8NAX, int8NAXSup, nativeINT8, nativeINT8Sup, a8Sup *bool }) {
+			if raw.Hardware != nil {
+				out.nax = raw.Hardware.NAX
+				out.naxSup = raw.Hardware.NAXSupported
+				out.int8NAX = raw.Hardware.INT8NAX
+				out.int8NAXSup = raw.Hardware.INT8NAXSupported
+				out.nativeINT8 = raw.Hardware.NativeINT8
+				out.nativeINT8Sup = raw.Hardware.NativeINT8Supported
+				out.a8Sup = raw.Hardware.A8PrefillSupported
+			}
+			return out
+		}(),
+		func() (out struct{ nax, naxSup, int8NAX, int8NAXSup, nativeINT8, nativeINT8Sup, a8Sup *bool }) {
+			if raw.Capabilities != nil {
+				out.nax = raw.Capabilities.NAX
+				out.naxSup = raw.Capabilities.NAXSupported
+				out.int8NAX = raw.Capabilities.INT8NAX
+				out.int8NAXSup = raw.Capabilities.INT8NAXSupported
+				out.nativeINT8 = raw.Capabilities.NativeINT8
+				out.nativeINT8Sup = raw.Capabilities.NativeINT8Supported
+				out.a8Sup = raw.Capabilities.A8PrefillSupported
+			}
+			return out
+		}(),
+		func() (out struct{ nax, naxSup, int8NAX, int8NAXSup, nativeINT8, nativeINT8Sup, a8Sup *bool }) {
+			if raw.Metal != nil {
+				out.nax = raw.Metal.NAX
+				out.naxSup = raw.Metal.NAXSupported
+				out.int8NAX = raw.Metal.INT8NAX
+				out.int8NAXSup = raw.Metal.INT8NAXSupported
+				out.nativeINT8 = raw.Metal.NativeINT8
+				out.nativeINT8Sup = raw.Metal.NativeINT8Supported
+				out.a8Sup = raw.Metal.A8PrefillSupported
+			}
+			return out
+		}(),
+	} {
+		for _, flag := range []*bool{group.nax, group.naxSup, group.int8NAX, group.int8NAXSup, group.nativeINT8, group.nativeINT8Sup, group.a8Sup} {
+			if flag != nil {
+				v := *flag
+				if snap.NativeINT8NAXSupported == nil || v {
+					snap.NativeINT8NAXSupported = &v
+				}
+			}
+		}
 	}
 	snap.HotCacheUsedBytes = firstOMLXByteSize(raw.HotCacheUsedBytes, raw.HotCacheUsed, raw.HotCacheSize)
 	snap.HotCacheMaxBytes = firstOMLXByteSize(raw.HotCacheMaxBytes, raw.HotCacheMaxSize)
@@ -898,10 +1185,79 @@ func firstOMLXByteSize(candidates ...json.RawMessage) uint64 {
 }
 
 type omlxActivityInFlightItem struct {
+	RequestID              string   `json:"request_id"`
 	ElapsedSeconds         *float64 `json:"elapsed_seconds"`
 	DurationS              *float64 `json:"duration_s"`
 	LastActivityAgeSeconds *float64 `json:"last_activity_age_seconds"`
 	GeneratedTokens        *float64 `json:"generated_tokens"`
+	Processed              *float64 `json:"processed"`
+	ProcessedTokens        *float64 `json:"processed_tokens"`
+	Total                  *float64 `json:"total"`
+	TotalTokens            *float64 `json:"total_tokens"`
+	Speed                  *float64 `json:"speed"`
+	TokensPerSecond        *float64 `json:"tokens_per_second"`
+	Phase                  string   `json:"phase"`
+}
+
+func isOMLXINT8NAXKernelKey(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return lower == "nax" ||
+		strings.Contains(lower, "int8_nax") ||
+		strings.Contains(lower, "nax_int8") ||
+		strings.Contains(lower, "a8_prefill") ||
+		strings.Contains(lower, "int8_prefill") ||
+		strings.Contains(lower, "native_int8")
+}
+
+func sanitizeOMLXPrefillEntry(modelID string, item omlxActivityInFlightItem) (OMLXPrefillEntry, bool) {
+	reqID := strings.TrimSpace(item.RequestID)
+	if !isValidOMLXRequestID(reqID) {
+		return OMLXPrefillEntry{}, false
+	}
+	rawTotal := item.Total
+	if rawTotal == nil {
+		rawTotal = item.TotalTokens
+	}
+	rawProcessed := item.Processed
+	if rawProcessed == nil {
+		rawProcessed = item.ProcessedTokens
+	}
+	if rawTotal == nil || rawProcessed == nil {
+		return OMLXPrefillEntry{}, false
+	}
+	totalVal := *rawTotal
+	procVal := *rawProcessed
+	if math.IsNaN(totalVal) || math.IsInf(totalVal, 0) || totalVal <= 0 || totalVal > float64(maxOMLXActivityTokenCount) {
+		return OMLXPrefillEntry{}, false
+	}
+	if math.IsNaN(procVal) || math.IsInf(procVal, 0) || procVal < 0 || procVal > float64(maxOMLXActivityTokenCount) {
+		return OMLXPrefillEntry{}, false
+	}
+	total := int64(totalVal)
+	processed := int64(procVal)
+	if total <= 0 {
+		return OMLXPrefillEntry{}, false
+	}
+	if processed > total {
+		processed = total
+	}
+	var speed float64
+	if item.Speed != nil {
+		speed = sanitizeNonNegativeFloat(*item.Speed)
+	} else if item.TokensPerSecond != nil {
+		speed = sanitizeNonNegativeFloat(*item.TokensPerSecond)
+	}
+	return OMLXPrefillEntry{
+		RequestID: reqID,
+		ModelID:   clip(strings.TrimSpace(modelID), 256),
+		Processed: processed,
+		Total:     total,
+		Speed:     speed,
+		Phase:     clip(strings.ToLower(strings.TrimSpace(item.Phase)), 32),
+	}, true
 }
 
 type omlxFlatRequestKind int
@@ -1149,6 +1505,11 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			}
 			for _, item := range m.Prefilling {
 				observeNestedItem(item, true)
+				if len(snap.PrefillEntries) < maxOMLXPrefillEntries {
+					if entry, ok := sanitizeOMLXPrefillEntry(m.ID, item); ok {
+						snap.PrefillEntries = append(snap.PrefillEntries, entry)
+					}
+				}
 			}
 			for _, item := range m.Generating {
 				observeNestedItem(item, true)

@@ -30,6 +30,7 @@ import {
   memo,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -49,6 +50,7 @@ import {
   needsYouInboxCount,
   useNeedsYouInbox,
 } from "@/features/rooms/action-center/use-needs-you-inbox";
+import { RoomPanelHistoryContext } from "@/features/rooms/room-panel-history";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useRoomActivity } from "@/features/rooms/use-room-activity";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -417,7 +419,26 @@ export function WorldRadioPage({
   const atmosphere = useLiveAtmosphere();
   const labs = useExperimentalFeaturesControl();
   const runtime = useOptionalTeamHubRuntime();
+  const panelHistory = useContext(RoomPanelHistoryContext);
   const radio = useWorldRadioState();
+  const handleWorkspaceReturnClick = useCallback(
+    (event: React.MouseEvent<HTMLAnchorElement>) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      if (tenantId) {
+        panelHistory?.armWorkspaceReturn(tenantId);
+      }
+    },
+    [panelHistory, tenantId],
+  );
   const botFm = useBotFmState();
 
   const canQueryApi = Boolean(
@@ -627,12 +648,15 @@ export function WorldRadioPage({
         }
         if (embedded) return;
         event.preventDefault();
+        if (tenantId) {
+          panelHistory?.armWorkspaceReturn(tenantId);
+        }
         void navigate(`/t/${encodeURIComponent(tenantId)}/rooms`);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [embedded, navigate, postcardOpen, tenantId]);
+  }, [embedded, navigate, panelHistory, postcardOpen, tenantId]);
 
   const resolvedTheme = resolveWorldRadioGlobeTheme(radio.globeTheme, appTheme);
   const minuteDate = useMemo(
@@ -848,7 +872,11 @@ export function WorldRadioPage({
               </Link>
             ) : null
           ) : (
-            <Link className="wr-hud-btn" to={roomsHref}>
+            <Link
+              className="wr-hud-btn"
+              onClick={handleWorkspaceReturnClick}
+              to={roomsHref}
+            >
               <Icon icon={ArrowLeft01Icon} size={14} />
               <span>{t(m.backToWorkspace)}</span>
               <kbd className="wr-kbd-hint">Esc</kbd>
@@ -1068,6 +1096,7 @@ export function WorldRadioPage({
                 <Link
                   className="wr-hud-btn"
                   data-active="true"
+                  onClick={handleWorkspaceReturnClick}
                   to={recallTargetHref}
                 >
                   <span>{t(m.recallBannerReturn)}</span>

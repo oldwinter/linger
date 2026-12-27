@@ -128,10 +128,14 @@ WHERE capture.id=$1 AND segment.lane='live'
 ORDER BY segment.start_offset_ms,segment.end_offset_ms,segment.id;
 
 -- name: GetPendingCaptureQuickNotes :one
-SELECT sqlc.embed(session), coalesce(a.generation_language, '')::text AS output_language
+SELECT sqlc.embed(session),
+       coalesce(a.generation_language, '')::text AS output_language,
+       coalesce(vs.custom_vocabulary, '[]'::jsonb)::jsonb AS custom_vocabulary,
+       vs.summary_output_language AS summary_output_language
 FROM capture_sessions session
 LEFT JOIN actors h ON h.tenant_id = session.tenant_id AND h.id = session.created_by_actor_id
 LEFT JOIN accounts a ON a.id = h.account_id
+LEFT JOIN voice_settings vs ON vs.account_id = h.account_id AND vs.tenant_id = session.tenant_id
 WHERE session.id=$1 AND session.quick_notes_state='pending';
 
 -- name: SettleCaptureQuickNotes :one

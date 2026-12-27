@@ -213,9 +213,17 @@ export function ComposerContextGauge({
       ? (entry.compaction_threshold_tokens / contextWindow) * 100
       : null;
 
+  const hasRealTelemetry =
+    entry.availability === "exact" && roundedPct != null && roundedPct > 0;
   const showPercentAtGlance =
-    roundedPct != null &&
-    roundedPct >= layoutPolicy.contextGaugeThresholdPercent;
+    hasRealTelemetry && roundedPct >= layoutPolicy.contextGaugeThresholdPercent;
+  const nearCompactionThreshold =
+    hasRealTelemetry &&
+    occupancyPct != null &&
+    thresholdPct != null &&
+    Number.isFinite(thresholdPct) &&
+    thresholdPct > 0 &&
+    occupancyPct >= thresholdPct * 0.9;
   const revealPercent =
     roundedPct != null && (showPercentAtGlance || hovered || focused || open);
 
@@ -231,7 +239,14 @@ export function ComposerContextGauge({
         : undefined
     : undefined;
 
-  if (simple && !showPercentAtGlance && !hasKvWarning && !open) return null;
+  if (
+    !open &&
+    !showPercentAtGlance &&
+    !nearCompactionThreshold &&
+    !hasKvWarning
+  ) {
+    return null;
+  }
   const triggerAriaLabel =
     entry.availability === "exact" &&
     lastUsage &&

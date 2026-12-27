@@ -561,8 +561,12 @@ export function OpsCanvasHandoffInspector({
   } | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
 
+  const savedPrompt =
+    typeof wire.handoffPromptTemplate === "string"
+      ? wire.handoffPromptTemplate
+      : "";
   const trigger = draft ? draft.trigger : wire.trigger;
-  const prompt = draft ? draft.prompt : wire.handoffPromptTemplate;
+  const prompt = draft ? draft.prompt : savedPrompt;
   const requireOwnerApproval = draft
     ? draft.requireOwnerApproval
     : wire.requireOwnerApproval;
@@ -578,7 +582,7 @@ export function OpsCanvasHandoffInspector({
   ) => {
     setDraft((prev) => ({
       maxHops: prev ? prev.maxHops : wire.maxHops,
-      prompt: prev ? prev.prompt : wire.handoffPromptTemplate,
+      prompt: prev ? prev.prompt : savedPrompt,
       requireOwnerApproval: prev
         ? prev.requireOwnerApproval
         : wire.requireOwnerApproval,
@@ -593,7 +597,7 @@ export function OpsCanvasHandoffInspector({
   const isDirty =
     draft !== null &&
     (trigger !== wire.trigger ||
-      prompt.trim() !== wire.handoffPromptTemplate.trim() ||
+      prompt.trim() !== savedPrompt.trim() ||
       requireOwnerApproval !== wire.requireOwnerApproval ||
       maxHops !== wire.maxHops);
 

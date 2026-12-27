@@ -1838,6 +1838,12 @@ func TestOMLXStallDetectorConcurrentRace(t *testing.T) {
 						ActiveRequests:         1,
 						PrefillingRequests:     1,
 						LastActivityAgeSeconds: floatPtr(math.NaN()),
+						PrefillEntries: []OMLXPrefillEntry{{
+							RequestID: fmt.Sprintf("req-%d", worker),
+							Processed: int64(i * 64),
+							Total:     16384,
+							Phase:     "prefill",
+						}},
 					}, ts)
 				case 3:
 					detector.Observe(OMLXActivitySnapshot{ActiveRequests: 0}, ts)
@@ -1848,4 +1854,339 @@ func TestOMLXStallDetectorConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestOMLXStallDetectorPrefillProgressHarmonization(t *testing.T) {
+	now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	t.Run("healthy_long_prefill_with_waiting_idle_isolation_never_false_stalls", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		steps := []struct {
+			offset    time.Duration
+			elapsed   float64
+			processed int64
+		}{
+			{0 * time.Second, 5.0, 4096},
+			{20 * time.Second, 25.0, 12288},
+			{40 * time.Second, 45.0, 20480},
+			{60 * time.Second, 65.0, 28672},
+			{80 * time.Second, 85.0, 32768},
+		}
+		for i, step := range steps {
+			ts := now.Add(step.offset)
+			payload := fmt.Sprintf(`{
+				"active_models": {
+					"models": [{
+						"id": "mlx-community/Qwen3.5-9B-oQ4e",
+						"active_requests": 2,
+						"waiting_requests": 1,
+						"prefilling": [{
+							"request_id": "req-long-prefill",
+							"processed": %d,
+							"total": 32768,
+							"speed": 410.5,
+							"phase": "prefill",
+							"elapsed_seconds": %.1f
+						}],
+						"waiting": [{
+							"elapsed_seconds": 95.0,
+							"last_activity_age_seconds": 95.0
+						}]
+					}],
+					"total_active_requests": 2,
+					"total_waiting_requests": 1
+				}
+			}`, step.processed, step.elapsed)
+			act, err := decodeOMLXActivity([]byte(payload), ts)
+			if err != nil {
+				t.Fatalf("step %d decodeOMLXActivity: %v", i, err)
+			}
+			if act.LastActivityAgeSeconds != nil {
+				t.Fatalf("step %d LastActivityAgeSeconds = %v, want nil (waiting idle age must not leak)", i, *act.LastActivityAgeSeconds)
+			}
+			entry, ok := act.FindPrefill("req-long-prefill")
+			if !ok || entry.Processed != step.processed || entry.Total != 32768 {
+				t.Fatalf("step %d FindPrefill = (%+v, %v), want processed=%d total=32768", i, entry, ok, step.processed)
+			}
+			stalled, dur := detector.Observe(act, ts)
+			if stalled || dur != 0 {
+				t.Fatalf("step %d (+%v, processed=%d) = (%v, %v), want (false, 0)", i, step.offset, step.processed, stalled, dur)
+			}
+		}
+
+		// Transition from prefilling to generating resets timer once, then tokens advance.
+		genTS := now.Add(100 * time.Second)
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:      1,
+			GeneratingRequests:  1,
+			OldestActiveSeconds: 105.0,
+		}, genTS); stalled || dur != 0 {
+			t.Fatalf("prefill -> generating transition = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		tokTS := genTS.Add(15 * time.Second)
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:       1,
+			GeneratingRequests:   1,
+			OldestActiveSeconds:  120.0,
+			TotalGeneratedTokens: 32,
+		}, tokTS); stalled || dur != 0 {
+			t.Fatalf("first generated tokens = (%v, %v), want (false, 0)", stalled, dur)
+		}
+	})
+
+	t.Run("wedged_prefill_stalls_promptly", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		snap := OMLXActivitySnapshot{
+			ActiveRequests:      1,
+			PrefillingRequests:  1,
+			OldestActiveSeconds: 10.0,
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-wedged",
+				Processed: 4096,
+				Total:     32768,
+				Phase:     "prefill",
+			}},
+		}
+		if stalled, dur := detector.Observe(snap, now); stalled || dur != 0 {
+			t.Fatalf("poll 1 = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		snap.OldestActiveSeconds = 25.0
+		if stalled, dur := detector.Observe(snap, now.Add(15*time.Second)); stalled || dur != 15*time.Second {
+			t.Fatalf("poll 2 (+15s) = (%v, %v), want (false, 15s)", stalled, dur)
+		}
+		snap.OldestActiveSeconds = 40.0
+		if stalled, dur := detector.Observe(snap, now.Add(30*time.Second)); !stalled || dur != 30*time.Second {
+			t.Fatalf("poll 3 (+30s) = (%v, %v), want (true, 30s)", stalled, dur)
+		}
+	})
+
+	t.Run("oscillating_flickering_and_unseen_prefill_entries_cannot_mask_stall", func(t *testing.T) {
+		t.Run("same_request_oscillating_processed", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			for i, proc := range []int64{4096, 1000, 4096, 1000} {
+				elapsed := time.Duration(i*10) * time.Second
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:     1,
+					PrefillingRequests: 1,
+					PrefillEntries: []OMLXPrefillEntry{{
+						RequestID: "req-osc",
+						Processed: proc,
+						Total:     8192,
+					}},
+				}, now.Add(elapsed))
+				wantStalled := elapsed >= 30*time.Second
+				if stalled != wantStalled || dur != elapsed {
+					t.Fatalf("step %d (+%v, proc=%d) = (%v, %v), want (%v, %v)", i, elapsed, proc, stalled, dur, wantStalled, elapsed)
+				}
+			}
+		})
+
+		t.Run("flicker_absent_then_reappear_lower_then_prior_high", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			samples := [][]OMLXPrefillEntry{
+				{{RequestID: "req-flicker", Processed: 4096, Total: 8192}},
+				nil,
+				{{RequestID: "req-flicker", Processed: 100, Total: 8192}},
+				{{RequestID: "req-flicker", Processed: 4096, Total: 8192}},
+			}
+			for i, entries := range samples {
+				elapsed := time.Duration(i*10) * time.Second
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:     1,
+					PrefillingRequests: 1,
+					PrefillEntries:     entries,
+				}, now.Add(elapsed))
+				wantStalled := elapsed >= 30*time.Second
+				if stalled != wantStalled || dur != elapsed {
+					t.Fatalf("step %d (+%v) = (%v, %v), want (%v, %v)", i, elapsed, stalled, dur, wantStalled, elapsed)
+				}
+			}
+		})
+
+		t.Run("two_id_alternating_flicker_after_single_real_advance_stalls", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			samples := [][]OMLXPrefillEntry{
+				{{RequestID: "req-a", Processed: 1000, Total: 4096}, {RequestID: "req-b", Processed: 100, Total: 4096}},
+				{{RequestID: "req-b", Processed: 200, Total: 4096}}, // genuine advance on req-b resets timer at +10s
+				{{RequestID: "req-a", Processed: 50, Total: 4096}, {RequestID: "req-b", Processed: 200, Total: 4096}},
+				{{RequestID: "req-a", Processed: 1000, Total: 4096}},
+				{{RequestID: "req-a", Processed: 1000, Total: 4096}, {RequestID: "req-b", Processed: 50, Total: 4096}},
+				{{RequestID: "req-b", Processed: 200, Total: 4096}},
+			}
+			stalledAt := time.Duration(-1)
+			for i, entries := range samples {
+				elapsed := time.Duration(i*10) * time.Second
+				stalled, _ := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:     2,
+					PrefillingRequests: 2,
+					PrefillEntries:     entries,
+				}, now.Add(elapsed))
+				if stalled && stalledAt < 0 {
+					stalledAt = elapsed
+				}
+				if stalledAt >= 0 && !stalled {
+					t.Fatalf("step %d (+%v) cleared stall after stalling at %v", i, elapsed, stalledAt)
+				}
+			}
+			if stalledAt != 40*time.Second {
+				t.Fatalf("two-id alternating flicker first stalled at %v, want 40s (30s after single real advance at 10s)", stalledAt)
+			}
+		})
+
+		t.Run("rotating_unseen_request_ids_without_progress_stalls", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			for i := range 4 {
+				elapsed := time.Duration(i*10) * time.Second
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:     1,
+					PrefillingRequests: 1,
+					PrefillEntries: []OMLXPrefillEntry{{
+						RequestID: fmt.Sprintf("req-new-%d", i),
+						Processed: 512,
+						Total:     4096,
+					}},
+				}, now.Add(elapsed))
+				wantStalled := elapsed >= 30*time.Second
+				if stalled != wantStalled || dur != elapsed {
+					t.Fatalf("step %d (+%v) = (%v, %v), want (%v, %v)", i, elapsed, stalled, dur, wantStalled, elapsed)
+				}
+			}
+		})
+
+		t.Run("duplicate_request_id_in_same_poll_never_fakes_advance", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:     1,
+				PrefillingRequests: 1,
+			}, now); stalled || dur != 0 {
+				t.Fatalf("poll 1 = (%v, %v), want (false, 0)", stalled, dur)
+			}
+			if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:     1,
+				PrefillingRequests: 1,
+				PrefillEntries: []OMLXPrefillEntry{
+					{RequestID: "req-dup", Processed: 100, Total: 4096},
+					{RequestID: "req-dup", Processed: 500, Total: 4096},
+				},
+			}, now.Add(30*time.Second)); !stalled || dur != 30*time.Second {
+				t.Fatalf("duplicate first-sighting poll (+30s) = (%v, %v), want (true, 30s)", stalled, dur)
+			}
+		})
+
+		t.Run("waiting_only_snapshot_ignores_stray_prefill_entries", func(t *testing.T) {
+			detector := NewOMLXStallDetector(30 * time.Second)
+			for i, proc := range []int64{100, 500, 1000, 2000} {
+				elapsed := time.Duration(i*10) * time.Second
+				stalled, dur := detector.Observe(OMLXActivitySnapshot{
+					ActiveRequests:  1,
+					WaitingRequests: 1,
+					PrefillEntries: []OMLXPrefillEntry{{
+						RequestID: "req-stray",
+						Processed: proc,
+						Total:     4096,
+					}},
+				}, now.Add(elapsed))
+				wantStalled := elapsed >= 30*time.Second
+				if stalled != wantStalled || dur != elapsed {
+					t.Fatalf("step %d (+%v, proc=%d) = (%v, %v), want (%v, %v)", i, elapsed, proc, stalled, dur, wantStalled, elapsed)
+				}
+			}
+		})
+	})
+
+	t.Run("explicit_wedged_idle_age_overrides_prefill_progress", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		if stalled, _ := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         2,
+			PrefillingRequests:     1,
+			GeneratingRequests:     1,
+			LastActivityAgeSeconds: floatPtr(0.5),
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-prefill",
+				Processed: 1000,
+				Total:     8192,
+			}},
+		}, now); stalled {
+			t.Fatal("initial healthy poll must not stall")
+		}
+		stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:         2,
+			PrefillingRequests:     1,
+			GeneratingRequests:     1,
+			LastActivityAgeSeconds: floatPtr(45.0),
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-prefill",
+				Processed: 4096,
+				Total:     8192,
+			}},
+		}, now.Add(5*time.Second))
+		if !stalled || dur != 45*time.Second {
+			t.Fatalf("explicit wedged idle age 45s with advancing prefill = (%v, %v), want (true, 45s)", stalled, dur)
+		}
+	})
+
+	t.Run("concurrent_token_drop_on_prefill_advance_does_not_leave_stale_free_rollover", func(t *testing.T) {
+		detector := NewOMLXStallDetector(30 * time.Second)
+		if stalled, _ := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:       2,
+			PrefillingRequests:   1,
+			GeneratingRequests:   1,
+			TotalGeneratedTokens: 500,
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-p2",
+				Processed: 512,
+				Total:     8192,
+			}},
+		}, now); stalled {
+			t.Fatal("poll 1 must not stall")
+		}
+		// Sibling generating request finishes (tokens 500 -> 0) while req-p2 advances 512 -> 4096.
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:       1,
+			PrefillingRequests:   1,
+			TotalGeneratedTokens: 0,
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-p2",
+				Processed: 4096,
+				Total:     8192,
+			}},
+		}, now.Add(10*time.Second)); stalled || dur != 0 {
+			t.Fatalf("poll 2 concurrent prefill advance + token drop = (%v, %v), want (false, 0)", stalled, dur)
+		}
+		// Now req-p2 wedges at 4096 / 0 tokens; must stall 30s later without a delayed free rollover.
+		if stalled, dur := detector.Observe(OMLXActivitySnapshot{
+			ActiveRequests:       1,
+			PrefillingRequests:   1,
+			TotalGeneratedTokens: 0,
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-p2",
+				Processed: 4096,
+				Total:     8192,
+			}},
+		}, now.Add(40*time.Second)); !stalled || dur != 30*time.Second {
+			t.Fatalf("poll 3 wedged after concurrent drop (+30s) = (%v, %v), want (true, 30s)", stalled, dur)
+		}
+	})
+
+	t.Run("clone_activity_snapshot_deep_copies_prefill_entries", func(t *testing.T) {
+		src := &OMLXActivitySnapshot{
+			ActiveRequests:         1,
+			PrefillingRequests:     1,
+			LastActivityAgeSeconds: floatPtr(0.5),
+			PrefillEntries: []OMLXPrefillEntry{{
+				RequestID: "req-1",
+				ModelID:   "m1",
+				Processed: 1200,
+				Total:     4000,
+			}},
+		}
+		cloned := cloneOMLXActivitySnapshot(src)
+		if cloned == nil || len(cloned.PrefillEntries) != 1 {
+			t.Fatalf("unexpected clone: %+v", cloned)
+		}
+		cloned.PrefillEntries[0].Processed = 9999
+		if src.PrefillEntries[0].Processed != 1200 {
+			t.Fatalf("mutating cloned PrefillEntries mutated source: %+v", src.PrefillEntries)
+		}
+	})
 }

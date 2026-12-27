@@ -125,6 +125,8 @@ export interface LocalASRTranscribeInput {
   readonly wav: Buffer;
   readonly modelId?: string;
   readonly language?: string;
+  readonly spokenLanguages?: readonly string[];
+  readonly customVocabulary?: readonly string[];
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly vadDetector?: VoiceVadDetector;
@@ -147,6 +149,8 @@ export interface LocalASRProviderOptions {
   readonly mode: "chat_dictation" | "hardware_control";
   readonly modelId?: string;
   readonly language?: string;
+  readonly spokenLanguages?: readonly string[];
+  readonly customVocabulary?: readonly string[];
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly relay?: LocalASRRelayTarget;
@@ -392,6 +396,8 @@ export class LocalASRProvider implements ASRProvider {
         wav: encodePcm16Wav(warmUpClip()),
         modelId: this.options.modelId,
         language: this.options.language,
+        spokenLanguages: this.options.spokenLanguages,
+        customVocabulary: this.options.customVocabulary,
         useGpu: this.options.useGpu,
         keepLoadedSeconds: this.options.keepLoadedSeconds,
         vadDetector: this.vadDetector,
@@ -1197,6 +1203,8 @@ class LocalASRStream implements ASRStream {
             wav,
             modelId: this.options.modelId,
             language: this.options.language,
+            spokenLanguages: this.options.spokenLanguages,
+            customVocabulary: this.options.customVocabulary,
             useGpu: this.options.useGpu,
             keepLoadedSeconds: this.options.keepLoadedSeconds,
             vadDetector: this.vadDetector,
@@ -1476,6 +1484,8 @@ class LocalASRStream implements ASRStream {
                 wav: payload,
                 modelId: this.options.modelId,
                 language: this.options.language,
+                spokenLanguages: this.options.spokenLanguages,
+                customVocabulary: this.options.customVocabulary,
                 useGpu: this.options.useGpu,
                 keepLoadedSeconds: this.options.keepLoadedSeconds,
                 vadDetector: this.vadDetector,
@@ -1840,6 +1850,12 @@ function createRelayTranscribe(
             computer_id: relay.computerId,
             ...(input.modelId ? { model_id: input.modelId } : {}),
             ...(input.language ? { language: input.language } : {}),
+            ...(input.spokenLanguages?.length
+              ? { spoken_languages: [...input.spokenLanguages] }
+              : {}),
+            ...(input.customVocabulary?.length
+              ? { custom_vocabulary: [...input.customVocabulary] }
+              : {}),
             ...(input.useGpu === undefined ? {} : { use_gpu: input.useGpu }),
             ...(input.keepLoadedSeconds === undefined
               ? {}
@@ -1911,8 +1927,22 @@ function createDirectTranscribe(
           "segment.wav",
         );
         form.append("model", input.modelId || "default");
-        if (input.language && input.language !== "auto") {
+        if (input.spokenLanguages?.length === 1) {
+          const single = input.spokenLanguages[0]?.trim();
+          if (single && single !== "auto") {
+            form.append("language", single);
+          }
+        } else if ((input.spokenLanguages?.length ?? 0) > 1) {
+          form.append("language_hints", input.spokenLanguages!.join(","));
+        } else if (input.language && input.language !== "auto") {
           form.append("language", input.language);
+        }
+        const prompt = formatDirectVocabularyPrompt(
+          input.modelId,
+          input.customVocabulary,
+        );
+        if (prompt) {
+          form.append("prompt", prompt);
         }
         form.append("response_format", "json");
         const response = await fetchImpl(endpoint, {
@@ -2133,4 +2163,39 @@ function windowLevelDb(window: Int16Array): number {
   let sum = 0;
   for (const sample of window) sum += sample * sample;
   return 10 * Math.log10(Math.max(sum / window.length, 1) / 32_768 ** 2);
+}
+
+const DIRECT_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+function formatDirectVocabularyPrompt(
+  modelId: string | undefined,
+  terms: readonly string[] | undefined,
+): string {
+  if (!terms || terms.length === 0) return "";
+  const lower = (modelId ?? "").trim().toLowerCase();
+  if (
+    !lower ||
+    lower === "default" ||
+    lower.startsWith("sensevoice") ||
+    lower.startsWith("parakeet") ||
+    lower.startsWith("lx-qwen3-asr") ||
+    lower.startsWith("lx-funasr")
+  ) {
+    return "";
+  }
+  const parts: string[] = [];
+  let totalRunes = 0;
+  for (const raw of terms) {
+    if (typeof raw !== "string" || DIRECT_VOCAB_CONTROL_PATTERN.test(raw))
+      continue;
+    const clean = raw.trim();
+    if (!clean) continue;
+    const runeLen = [...clean].length;
+    if (runeLen > 64) continue;
+    if (totalRunes > 0 && totalRunes + 2 + runeLen > 1600) break;
+    parts.push(clean);
+    totalRunes += runeLen + 2;
+    if (parts.length >= 200) break;
+  }
+  return parts.join(", ");
 }

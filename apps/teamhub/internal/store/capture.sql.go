@@ -228,16 +228,22 @@ func (q *Queries) GetCaptureTranscriptAcceptedOffset(ctx context.Context, id str
 }
 
 const getPendingCaptureQuickNotes = `-- name: GetPendingCaptureQuickNotes :one
-SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, coalesce(a.generation_language, '')::text AS output_language
+SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused,
+       coalesce(a.generation_language, '')::text AS output_language,
+       coalesce(vs.custom_vocabulary, '[]'::jsonb)::jsonb AS custom_vocabulary,
+       vs.summary_output_language AS summary_output_language
 FROM capture_sessions session
 LEFT JOIN actors h ON h.tenant_id = session.tenant_id AND h.id = session.created_by_actor_id
 LEFT JOIN accounts a ON a.id = h.account_id
+LEFT JOIN voice_settings vs ON vs.account_id = h.account_id AND vs.tenant_id = session.tenant_id
 WHERE session.id=$1 AND session.quick_notes_state='pending'
 `
 
 type GetPendingCaptureQuickNotesRow struct {
-	CaptureSession CaptureSession `json:"capture_session"`
-	OutputLanguage string         `json:"output_language"`
+	CaptureSession        CaptureSession `json:"capture_session"`
+	OutputLanguage        string         `json:"output_language"`
+	CustomVocabulary      []byte         `json:"custom_vocabulary"`
+	SummaryOutputLanguage pgtype.Text    `json:"summary_output_language"`
 }
 
 func (q *Queries) GetPendingCaptureQuickNotes(ctx context.Context, id string) (GetPendingCaptureQuickNotesRow, error) {
@@ -282,6 +288,8 @@ func (q *Queries) GetPendingCaptureQuickNotes(ctx context.Context, id string) (G
 		&i.CaptureSession.QuickNotes,
 		&i.CaptureSession.QuickNotesMemoFused,
 		&i.OutputLanguage,
+		&i.CustomVocabulary,
+		&i.SummaryOutputLanguage,
 	)
 	return i, err
 }

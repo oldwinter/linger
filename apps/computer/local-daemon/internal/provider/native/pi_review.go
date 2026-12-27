@@ -137,6 +137,12 @@ func (p *piProcess) answerDialog(frame []byte) {
 		}
 		return
 	}
+	if request.Method == "setStatus" && request.StatusKey == piOMLXRequestStatusKey {
+		if turn := p.boundTurn(); turn != nil {
+			turn.observeOMLXRequest(request.StatusText)
+		}
+		return
+	}
 	switch request.Method {
 	case "select", "confirm", "input", "editor":
 	default:

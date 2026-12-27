@@ -11,17 +11,21 @@ import (
 )
 
 type fakeZoneContextResolver struct {
-	mu      sync.RWMutex
-	docs    map[string]ZoneWikiRefContent // key: tenantID\x00accountID\x00docID
-	wikis   map[string]ZoneWikiRefContent // key: tenantID\x00humanActorID\x00pageKey
-	revoked map[string]bool               // key: refID
+	mu           sync.RWMutex
+	docs         map[string]ZoneWikiRefContent // key: tenantID\x00accountID\x00docID
+	wikis        map[string]ZoneWikiRefContent // key: tenantID\x00humanActorID\x00pageKey
+	wikisByAcc   map[string]ZoneWikiRefContent // key: tenantID\x00accountID\x00pageKey
+	wikiAccOwner map[string]string             // key: tenantID\x00humanActorID\x00pageKey -> accountID
+	revoked      map[string]bool               // key: refID
 }
 
 func newFakeZoneContextResolver() *fakeZoneContextResolver {
 	return &fakeZoneContextResolver{
-		docs:    make(map[string]ZoneWikiRefContent),
-		wikis:   make(map[string]ZoneWikiRefContent),
-		revoked: make(map[string]bool),
+		docs:         make(map[string]ZoneWikiRefContent),
+		wikis:        make(map[string]ZoneWikiRefContent),
+		wikisByAcc:   make(map[string]ZoneWikiRefContent),
+		wikiAccOwner: make(map[string]string),
+		revoked:      make(map[string]bool),
 	}
 }
 
@@ -41,10 +45,14 @@ func (f *fakeZoneContextResolver) addDoc(tenantID, accountID, docID, title, cont
 }
 
 func (f *fakeZoneContextResolver) addWiki(tenantID, humanActorID, pageKey, docID, title, content string) {
+	f.addWikiForAccount(tenantID, "", humanActorID, pageKey, docID, title, content)
+}
+
+func (f *fakeZoneContextResolver) addWikiForAccount(tenantID, accountID, humanActorID, pageKey, docID, title, content string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	canonical := canonicalZoneWikiPageKey(pageKey)
-	f.wikis[tenantID+"\x00"+humanActorID+"\x00"+canonical] = ZoneWikiRefContent{
+	item := ZoneWikiRefContent{
 		Ref: ZoneWikiRef{
 			RefID:       "wiki:" + canonical,
 			Kind:        ZoneWikiRefKindWikiPage,
@@ -55,11 +63,20 @@ func (f *fakeZoneContextResolver) addWiki(tenantID, humanActorID, pageKey, docID
 		},
 		Content: content,
 	}
+	humanKey := tenantID + "\x00" + humanActorID + "\x00" + canonical
+	f.wikis[humanKey] = item
+	if accountID != "" {
+		f.wikisByAcc[tenantID+"\x00"+accountID+"\x00"+canonical] = item
+		f.wikiAccOwner[humanKey] = accountID
+	}
 }
 
 func (f *fakeZoneContextResolver) AuthorizeWikiRef(_ context.Context, scope Scope, input ZoneWikiRefInput) (ZoneWikiRef, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if strings.TrimSpace(scope.TenantID) == "" || strings.TrimSpace(scope.AccountID) == "" {
+		return ZoneWikiRef{}, ErrWikiRefNotFound
+	}
 	switch input.Kind {
 	case ZoneWikiRefKindDocument:
 		item, ok := f.docs[scope.TenantID+"\x00"+scope.AccountID+"\x00"+input.DocumentID]
@@ -69,7 +86,11 @@ func (f *fakeZoneContextResolver) AuthorizeWikiRef(_ context.Context, scope Scop
 		return item.Ref, nil
 	case ZoneWikiRefKindWikiPage:
 		canonical := canonicalZoneWikiPageKey(input.WikiPageKey)
-		item, ok := f.wikis[scope.TenantID+"\x00"+scope.HumanActorID+"\x00"+canonical]
+		humanKey := scope.TenantID + "\x00" + scope.HumanActorID + "\x00" + canonical
+		item, ok := f.wikis[humanKey]
+		if ownerAcc, bound := f.wikiAccOwner[humanKey]; bound && ownerAcc != scope.AccountID {
+			ok = false
+		}
 		if !ok || f.revoked[item.Ref.RefID] {
 			return ZoneWikiRef{}, fmt.Errorf("%w: wiki_page %s", ErrWikiRefNotFound, canonical)
 		}
@@ -82,6 +103,9 @@ func (f *fakeZoneContextResolver) AuthorizeWikiRef(_ context.Context, scope Scop
 func (f *fakeZoneContextResolver) LoadAuthorizedWikiRefContent(_ context.Context, scope Scope, ref ZoneWikiRef) (ZoneWikiRefContent, bool, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	if strings.TrimSpace(scope.TenantID) == "" || strings.TrimSpace(scope.AccountID) == "" {
+		return ZoneWikiRefContent{}, false, nil
+	}
 	if f.revoked[ref.RefID] {
 		return ZoneWikiRefContent{}, false, nil
 	}
@@ -91,7 +115,15 @@ func (f *fakeZoneContextResolver) LoadAuthorizedWikiRefContent(_ context.Context
 		return item, ok, nil
 	case ZoneWikiRefKindWikiPage:
 		canonical := canonicalZoneWikiPageKey(ref.WikiPageKey)
-		item, ok := f.wikis[scope.TenantID+"\x00"+scope.HumanActorID+"\x00"+canonical]
+		if strings.TrimSpace(scope.HumanActorID) != "" {
+			humanKey := scope.TenantID + "\x00" + scope.HumanActorID + "\x00" + canonical
+			item, ok := f.wikis[humanKey]
+			if ownerAcc, bound := f.wikiAccOwner[humanKey]; bound && ownerAcc != scope.AccountID {
+				return ZoneWikiRefContent{}, false, nil
+			}
+			return item, ok, nil
+		}
+		item, ok := f.wikisByAcc[scope.TenantID+"\x00"+scope.AccountID+"\x00"+canonical]
 		return item, ok, nil
 	default:
 		return ZoneWikiRefContent{}, false, nil

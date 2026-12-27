@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync, lstatSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,6 +54,10 @@ delete process.env.LINGER_PI_STRATA_PIN;
 // extension load; cleared immediately so child processes never observe it.
 const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
 delete process.env.LINGER_PI_OMLX_WARMUP;
+// Ephemeral/incognito oMLX full prefix-cache isolation flag consumed at
+// extension load; cleared immediately so child processes never observe it.
+const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
+delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -1442,8 +1447,14 @@ export function parseStrataPinConfig(raw) {
   };
 }
 
+export const OMLX_CACHE_HEADER = "X-oMLX-Cache";
+export const OMLX_CACHE_OFF = "off";
 export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 export const OMLX_CACHE_STORE_OFF = "off";
+export const OMLX_REQUEST_ID_HEADER = "x-omlx-request-id";
+export const OMLX_REQUEST_STATUS_KEY = "linger.omlx_request";
+
+const OMLX_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,256}$/u;
 
 const OMLX_DEFAULT_PORT = "8000";
 
@@ -1591,6 +1602,461 @@ export function registerOMLXPrefixWarmupHooks(pi) {
     }
     return next;
   });
+}
+
+function parseStrictLoopbackOrigin(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string" || !value.trim()) {
+    return "";
+  }
+  try {
+    const parsed = new URL(value.trim());
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return "";
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+      return "";
+    }
+    if (parsed.pathname.startsWith("/p/")) {
+      return "";
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+function hasStrictLoopbackTargetUrl(event, ctx) {
+  const candidates = [
+    event?.url,
+    event?.baseUrl,
+    event?.baseURL,
+    ctx?.model?.baseUrl,
+    ctx?.model?.baseURL,
+  ]
+    .map((value) => (value instanceof URL ? value.href : value))
+    .filter((value) => typeof value === "string" && value.trim() !== "");
+  if (candidates.length === 0) {
+    return false;
+  }
+  let expectedOrigin = "";
+  for (const candidate of candidates) {
+    const origin = parseStrictLoopbackOrigin(candidate);
+    if (!origin) {
+      return false;
+    }
+    if (!expectedOrigin) {
+      expectedOrigin = origin;
+    } else if (origin !== expectedOrigin) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Injects X-oMLX-Cache: off (and X-oMLX-Cache-Store: off for older oMLX) on
+ * incognito/ephemeral chats targeting verified loopback oMLX models so private
+ * sessions neither read nor write prefix cache blocks and cache headers never
+ * leak to non-loopback endpoints.
+ */
+export function registerOMLXCacheOffHooks(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  pi.on("before_provider_headers", (event, ctx) => {
+    if (!event?.headers || typeof event.headers !== "object") {
+      return undefined;
+    }
+    if (!isOMLXModel(ctx?.model) || !hasStrictLoopbackTargetUrl(event, ctx)) {
+      return undefined;
+    }
+    event.headers[OMLX_CACHE_HEADER] = OMLX_CACHE_OFF;
+    event.headers[OMLX_CACHE_STORE_HEADER] = OMLX_CACHE_STORE_OFF;
+    return undefined;
+  });
+  return true;
+}
+
+function readRawResponseHeader(rawHeaders, targetLower) {
+  if (!rawHeaders) {
+    return "";
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const key = Buffer.isBuffer(rawHeaders[i])
+        ? rawHeaders[i].toString("latin1")
+        : String(rawHeaders[i] ?? "");
+      if (key.toLowerCase() === targetLower) {
+        const val = Buffer.isBuffer(rawHeaders[i + 1])
+          ? rawHeaders[i + 1].toString("utf8")
+          : String(rawHeaders[i + 1] ?? "");
+        return val.trim();
+      }
+    }
+    return "";
+  }
+  if (typeof rawHeaders.get === "function") {
+    return String(rawHeaders.get(targetLower) ?? "").trim();
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (key.toLowerCase() === targetLower && typeof val === "string") {
+        return val.trim();
+      }
+    }
+  }
+  return "";
+}
+
+function sanitizeOmlxRequestId(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !OMLX_REQUEST_ID_PATTERN.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Observes HTTP response headers for foreground loopback oMLX inference
+ * requests via Node undici diagnostics channels (and after_provider_response)
+ * to capture X-oMLX-Request-ID before prefill finishes and forward its
+ * lifecycle (started / first_token / ended) to the Local Computer Daemon.
+ *
+ * Each matching HTTP POST stream gets its own isolated per-request state so
+ * overlapping concurrent requests never overwrite or tear down each other.
+ */
+export function registerOMLXRequestTracking(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const guard = getForegroundRequestGuard(pi);
+  const requestStates = new WeakMap();
+  const inFlightStreams = new Set();
+  const fallbackStates = new Set();
+  const seenRequestIds = new Set();
+  const pendingConfigsByOrigin = new Map();
+  let pendingFallbackConfig = null;
+  const listeners = [];
+
+  const unsubscribeAll = () => {
+    for (const remove of listeners.splice(0)) {
+      remove();
+    }
+  };
+
+  const maybeUnsubscribe = () => {
+    if (inFlightStreams.size === 0 && pendingConfigsByOrigin.size === 0) {
+      unsubscribeAll();
+    }
+  };
+
+  const rememberRequestId = (requestId) => {
+    if (!requestId) {
+      return;
+    }
+    if (seenRequestIds.size >= 64) {
+      seenRequestIds.clear();
+    }
+    seenRequestIds.add(requestId);
+  };
+
+  const emitStarted = (streamState, rawRequestId) => {
+    if (!streamState || streamState.ended || streamState.requestId) {
+      return;
+    }
+    const requestId = sanitizeOmlxRequestId(rawRequestId);
+    if (!requestId) {
+      return;
+    }
+    streamState.requestId = requestId;
+    rememberRequestId(requestId);
+    try {
+      streamState.send(
+        OMLX_REQUEST_STATUS_KEY,
+        JSON.stringify({
+          state: "started",
+          requestId,
+          model: streamState.model,
+          baseUrl: streamState.baseUrl,
+        }),
+      );
+    } catch {
+      /* Best effort. */
+    }
+  };
+
+  const finishStreamState = (streamState, request) => {
+    if (!streamState || streamState.ended) {
+      return;
+    }
+    streamState.ended = true;
+    if (request) {
+      requestStates.delete(request);
+    }
+    inFlightStreams.delete(streamState);
+    fallbackStates.delete(streamState);
+    if (streamState.requestId) {
+      try {
+        streamState.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({ state: "ended", requestId: streamState.requestId }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    if (pendingConfigsByOrigin.size === 0) {
+      pendingFallbackConfig = null;
+    }
+    maybeUnsubscribe();
+  };
+
+  const clearFallbackStates = () => {
+    for (const fallbackState of [...fallbackStates]) {
+      finishStreamState(fallbackState);
+    }
+  };
+
+  const ensureListeners = () => {
+    if (listeners.length > 0) {
+      return;
+    }
+    const subscribe = (name, handler) => {
+      const channel = diagnosticsChannel("undici:" + name);
+      const safe = (event) => {
+        try {
+          handler(event);
+        } catch {
+          /* Best effort. */
+        }
+      };
+      channel.subscribe(safe);
+      listeners.push(() => channel.unsubscribe(safe));
+    };
+
+    subscribe("request:create", ({ request }) => {
+      if (!request || request.method !== "POST") {
+        return;
+      }
+      const path = String(request.path ?? "").split("?", 1)[0];
+      if (!/\/(chat\/completions|messages|responses)$/u.test(path)) {
+        return;
+      }
+      const origin = String(request.origin ?? "");
+      if (!origin) {
+        return;
+      }
+      const queue = pendingConfigsByOrigin.get(origin);
+      if (!queue || queue.length === 0) {
+        return;
+      }
+      const cfg = queue.shift();
+      if (queue.length === 0) {
+        pendingConfigsByOrigin.delete(origin);
+      }
+      if (pendingFallbackConfig === cfg || pendingConfigsByOrigin.size === 0) {
+        pendingFallbackConfig = null;
+      }
+      const streamState = {
+        origin: cfg.origin,
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        send: cfg.send,
+        requestId: "",
+        firstTokenSent: false,
+        ended: false,
+      };
+      requestStates.set(request, streamState);
+      inFlightStreams.add(streamState);
+    });
+
+    subscribe("request:headers", ({ request, response }) => {
+      const streamState = requestStates.get(request);
+      if (!streamState || streamState.ended) {
+        return;
+      }
+      emitStarted(
+        streamState,
+        readRawResponseHeader(response?.headers, OMLX_REQUEST_ID_HEADER),
+      );
+    });
+
+    subscribe("request:trailers", ({ request }) => {
+      const streamState = requestStates.get(request);
+      if (streamState) {
+        finishStreamState(streamState, request);
+      }
+    });
+
+    subscribe("request:error", ({ request }) => {
+      const streamState = requestStates.get(request);
+      if (streamState) {
+        finishStreamState(streamState, request);
+      }
+    });
+  };
+
+  const resetWindow = () => {
+    pendingConfigsByOrigin.clear();
+    pendingFallbackConfig = null;
+    seenRequestIds.clear();
+    clearFallbackStates();
+    maybeUnsubscribe();
+  };
+
+  const shutdownAll = () => {
+    pendingConfigsByOrigin.clear();
+    pendingFallbackConfig = null;
+    seenRequestIds.clear();
+    clearFallbackStates();
+    for (const streamState of [...inFlightStreams]) {
+      finishStreamState(streamState);
+    }
+    unsubscribeAll();
+  };
+
+  guard.onReset(resetWindow);
+  pi.on("session_shutdown", shutdownAll);
+  pi.on("message_update", (event) => {
+    const updateType = event?.assistantMessageEvent?.type;
+    if (
+      updateType !== "text_start" &&
+      updateType !== "text_delta" &&
+      updateType !== "thinking_start" &&
+      updateType !== "thinking_delta" &&
+      updateType !== "toolcall_start" &&
+      updateType !== "toolcall_delta"
+    ) {
+      return undefined;
+    }
+    const targetId = sanitizeOmlxRequestId(event?.requestId);
+    const liveCount = inFlightStreams.size + fallbackStates.size;
+    if (!targetId && liveCount !== 1) {
+      return undefined;
+    }
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
+      if (
+        streamState.ended ||
+        !streamState.requestId ||
+        streamState.firstTokenSent
+      ) {
+        continue;
+      }
+      if (targetId && streamState.requestId !== targetId) {
+        continue;
+      }
+      streamState.firstTokenSent = true;
+      try {
+        streamState.send(
+          OMLX_REQUEST_STATUS_KEY,
+          JSON.stringify({
+            state: "first_token",
+            requestId: streamState.requestId,
+          }),
+        );
+      } catch {
+        /* Best effort. */
+      }
+    }
+    return undefined;
+  });
+  pi.on("after_provider_response", (event) => {
+    const requestId = sanitizeOmlxRequestId(
+      readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
+    );
+    if (!requestId || seenRequestIds.has(requestId)) {
+      return undefined;
+    }
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
+      if (!streamState.ended && streamState.requestId === requestId) {
+        return undefined;
+      }
+    }
+    if (inFlightStreams.size === 1) {
+      const [singleStream] = inFlightStreams;
+      if (singleStream && !singleStream.ended && !singleStream.requestId) {
+        pendingFallbackConfig = null;
+        emitStarted(singleStream, requestId);
+        return undefined;
+      }
+    }
+    const cfg = pendingFallbackConfig;
+    if (!cfg) {
+      return undefined;
+    }
+    pendingFallbackConfig = null;
+    const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
+    if (pendingQueue && pendingQueue.length > 0) {
+      pendingQueue.shift();
+      if (pendingQueue.length === 0) {
+        pendingConfigsByOrigin.delete(cfg.origin);
+      }
+    }
+    maybeUnsubscribe();
+    const fallbackState = {
+      origin: cfg.origin,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      send: cfg.send,
+      requestId: "",
+      firstTokenSent: false,
+      ended: false,
+    };
+    fallbackStates.add(fallbackState);
+    emitStarted(fallbackState, requestId);
+    return undefined;
+  });
+
+  guard.onForegroundRequest((event, ctx) => {
+    clearFallbackStates();
+    const model = ctx?.model;
+    const rawBase = model?.baseUrl ?? model?.baseURL;
+    if (
+      !isOMLXModel(model) ||
+      !hasStrictLoopbackTargetUrl(event, ctx) ||
+      !isLoopbackHttpBaseUrl(rawBase) ||
+      typeof ctx?.ui?.setStatus !== "function"
+    ) {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = new URL(rawBase.trim());
+    } catch {
+      return;
+    }
+    if (parsed.pathname.startsWith("/p/")) {
+      return;
+    }
+    const cfg = {
+      origin: parsed.origin,
+      baseUrl: parsed.origin,
+      model: typeof model.id === "string" ? model.id.trim() : "",
+      send: ctx.ui.setStatus.bind(ctx.ui),
+    };
+    const queue = pendingConfigsByOrigin.get(cfg.origin) ?? [];
+    queue.push(cfg);
+    pendingConfigsByOrigin.set(cfg.origin, queue);
+    pendingFallbackConfig = cfg;
+    ensureListeners();
+  });
+
+  return true;
 }
 
 /**
@@ -2069,7 +2535,12 @@ export function registerPrefillProgressTelemetry(pi, options = {}) {
       return;
     }
     stripStrataProgressHeader(event.headers, ctx?.model?.headers);
-    if (enabled && isForeground && isEligiblePrefillProgressModel(ctx?.model)) {
+    if (
+      enabled &&
+      isForeground &&
+      isEligiblePrefillProgressModel(ctx?.model) &&
+      !isOMLXModel(ctx?.model)
+    ) {
       event.headers[STRATA_PROGRESS_HEADER] = "1";
     }
   });
@@ -4197,9 +4668,10 @@ export function registerCompactionGuard(
       const rawFetch = options?.fetch ?? globalThis.fetch;
       const canWrapFetch =
         !NO_CUSTOM_FETCH_APIS.has(model?.api) && typeof rawFetch === "function";
-      const omlxNoStoreHeaders = isOMLXModel(model)
-        ? { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF }
-        : undefined;
+      const omlxNoStoreHeaders =
+        isOMLXModel(model) && hasStrictLoopbackTargetUrl(undefined, { model })
+          ? { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF }
+          : undefined;
       const mergedOptionHeaders = omlxNoStoreHeaders
         ? {
             ...(isPlainRecord(options?.headers) ? options.headers : {}),
@@ -4816,6 +5288,10 @@ export default async function managedExtension(
   } else if (omlxWarmupEnabled) {
     registerOMLXPrefixWarmupHooks(pi);
   } else {
+    registerOMLXRequestTracking(pi);
+    if (omlxCacheOffEnabled) {
+      registerOMLXCacheOffHooks(pi);
+    }
     registerIncompleteResponseGuard(pi);
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);

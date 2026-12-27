@@ -1049,6 +1049,29 @@ teamhub automation watch-pr stop https://github.com/oldwinter/linger/pull/42
 {"command":["automation","watch-pr","stop"],"description":"Stop an active composite watch-pr Automation for a GitHub PR.","read_only":false,"input_schema":{"type":"object","required":["pr"],"properties":{"pr":{"type":"string","minLength":1,"maxLength":512},"target_agent_id":{"type":"string","minLength":1,"maxLength":64},"mention_actor_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["stopped","pr_subject"],"properties":{"stopped":{"type":"boolean"},"pr_subject":{"type":"string"},"routine_id":{"type":"string"},"routine":{"type":"object"}},"additionalProperties":false},"cli":{"usage":["teamhub automation watch-pr stop <owner/repo#number|github-pr-url> [--target-agent-id <actor-id>] [--mention-actor-id <id>]"],"arguments":["<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42)."],"options":{"--target-agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor; stops the PR watch in that Agent's Direct Room."},"--mention-actor-id":{"description":"Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "brief today": {
+    "help": "exit 0
+teamhub brief today [--window-hours <n>] [--limit <n>] [flags]
+Fetch a single server-aggregated daily brief covering caller-owned pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals.
+
+Options:
+  --window-hours <value>  Lookback window in hours for recent failed runs (default 24, range 1..168).
+  --limit <value>  Maximum items returned per brief section (default 10, range 1..25).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only Tier A composite view backed by GET /api/agent/v1/brief/today with Cache-Control: no-store.
+Personal Pulse active_goals are populated only when authorized for get_personal_goals (AnotherMe outside Task Context); other callers receive an empty array.
+Examples:
+teamhub brief today --json
+teamhub brief today --window-hours 48 --limit 5 --compact --json
+teamhub brief today --fields summary_counts,pending_confirmations --json
+",
+    "schema": "exit 0
+{"command":["brief","today"],"description":"Fetch a single server-aggregated daily brief covering caller-owned pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"window_hours":{"type":"integer","minimum":1,"maximum":168},"limit":{"type":"integer","minimum":1,"maximum":25}}},"output_schema":{"type":"object","additionalProperties":false,"required":["generated_at","window_hours","pending_confirmations","active_work_items","recent_failed_runs","active_goals","summary_counts"],"properties":{"generated_at":{"type":"string","format":"date-time"},"window_hours":{"type":"integer","minimum":1,"maximum":168},"pending_confirmations":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["request_id","action","room_id","status"],"properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"action":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"status":{"enum":["pending","approved","rejected","expired","cancelled"]},"summary":{"type":"string","maxLength":512},"expires_at":{"type":"string","format":"date-time"}}}},"active_work_items":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["id","title","status","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","maxLength":240},"status":{"type":"string","minLength":1,"maxLength":64},"updated_at":{"type":"string","format":"date-time"}}}},"recent_failed_runs":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["run_id","status","updated_at"],"properties":{"run_id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"status":{"type":"string","minLength":1,"maxLength":64},"error_summary":{"type":"string","maxLength":240},"updated_at":{"type":"string","format":"date-time"}}}},"active_goals":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["id","title","status","health","progress_percent"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","maxLength":240},"status":{"type":"string","minLength":1,"maxLength":64},"health":{"type":"string","minLength":1,"maxLength":64},"progress_percent":{"type":"integer","minimum":0,"maximum":100},"target_date":{"type":"string","maxLength":64}}}},"summary_counts":{"type":"object","additionalProperties":false,"required":["pending_confirmations","active_work_items","recent_failed_runs","active_goals","truncated"],"properties":{"pending_confirmations":{"type":"integer","minimum":0},"active_work_items":{"type":"integer","minimum":0},"recent_failed_runs":{"type":"integer","minimum":0},"active_goals":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}}}}},"cli":{"usage":["[--window-hours <n>] [--limit <n>] [flags]"],"arguments":[],"options":{"--window-hours":{"description":"Lookback window in hours for recent failed runs (default 24, range 1..168)."},"--limit":{"description":"Maximum items returned per brief section (default 10, range 1..25)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only Tier A composite view backed by GET /api/agent/v1/brief/today with Cache-Control: no-store.","Personal Pulse active_goals are populated only when authorized for get_personal_goals (AnotherMe outside Task Context); other callers receive an empty array."]}}
+",
+  },
   "briefing asr action": {
     "help": "exit 0
 teamhub briefing asr action <download|cancel|remove|load|unload|configure> [--model <model-id>] [--language <lang>] [--gpu | --no-gpu] [--keep-loaded-seconds <-1..86400>] [--include-gpu-engine] [--rationale <reason>] [flags]
@@ -4748,7 +4771,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
 Examples:
-teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+teamhub models custom import /opt/models/my-onnx --category embedding --json
 ",
     "schema": "exit 0
 {"command":["models","custom","import"],"description":"Register an existing local weights directory in non-destructive read-only reference mode (removing never deletes your files).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["local_path"],"properties":{"local_path":{"type":"string","minLength":1,"maxLength":4096},"category":{"enum":["llm","vlm","embedding","reranker","asr","tts","ocr","image","video","other"]},"name":{"type":"string","maxLength":128},"model_id":{"type":"string","maxLength":80}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","accepted","model"],"properties":{"computer_id":{"type":"string"},"accepted":{"type":"boolean"},"model":{"type":"object"}}},"cli":{"usage":["<dir> [--category <cat>] [--name <label>] [--model-id <custom-id>]"],"arguments":["<dir>  Absolute path to an existing local weights directory."],"options":{"--category":{"description":"Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other."},"--name":{"description":"Optional display name."},"--model-id":{"description":"Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory."]}}
@@ -6451,6 +6474,30 @@ teamhub room archive --json
 {"command":["room","archive"],"description":"Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":true},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.","Work Rooms, Threads, and active Direct Rooms cannot be archived directly.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift)."]}}
 ",
   },
+  "room catchup": {
+    "help": "exit 0
+teamhub room catchup --room-id <id> [--since <dur>] [--limit <n>] [flags]
+Fetch a sanitized, noise-filtered Room catchup projection with recent highlights, open work items, caller-owned pending confirmations, and recent runs.
+
+Options:
+  --room-id <value>  Authorized Room ID to catch up on (required).
+  --since <value>  Lookback duration such as 24h, 6h, or 30m (default 24h, range 1m..168h).
+  --limit <value>  Maximum recent message highlights to return (default 30, range 1..100).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only Tier A composite view backed by GET /api/agent/v1/rooms/{roomId}/catchup with Cache-Control: no-store.
+Verifies Room membership in your authenticated Tenant before reading any data and returns only caller-owned pending confirmations.
+Examples:
+teamhub room catchup --room-id room_123 --json
+teamhub room catchup --room-id room_123 --since 6h --limit 20 --compact --json
+teamhub room catchup --room-id room_123 --since 30m --fields room,window,highlights --json
+",
+    "schema": "exit 0
+{"command":["room","catchup"],"description":"Fetch a sanitized, noise-filtered Room catchup projection with recent highlights, open work items, caller-owned pending confirmations, and recent runs.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["room_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},"since_ms":{"type":"integer","minimum":60000,"maximum":604800000},"limit":{"type":"integer","minimum":1,"maximum":100}}},"output_schema":{"type":"object","additionalProperties":false,"required":["room","window","highlights","open_work_items","pending_confirmations","recent_runs"],"properties":{"room":{"type":"object","additionalProperties":false,"required":["id","name","kind"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["room","direct","thread"]}}},"window":{"type":"object","additionalProperties":false,"required":["since","until","message_count","truncated"],"properties":{"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"message_count":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}}},"highlights":{"type":"array","maxItems":100,"items":{"type":"object","additionalProperties":false,"required":["message_id","author_actor_id","author_display_name","author_kind","message_kind","excerpt","created_at"],"properties":{"message_id":{"type":"string","minLength":1,"maxLength":128},"author_actor_id":{"type":"string","minLength":1,"maxLength":128},"author_display_name":{"type":"string","maxLength":120},"author_kind":{"type":"string","minLength":1,"maxLength":32},"message_kind":{"type":"string","minLength":1,"maxLength":64},"excerpt":{"type":"string","maxLength":400},"created_at":{"type":"string","format":"date-time"}}}},"open_work_items":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["id","title","status","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","maxLength":240},"status":{"type":"string","minLength":1,"maxLength":64},"updated_at":{"type":"string","format":"date-time"}}}},"pending_confirmations":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["request_id","action","room_id","status"],"properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"action":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"status":{"enum":["pending","approved","rejected","expired","cancelled"]},"summary":{"type":"string","maxLength":512},"expires_at":{"type":"string","format":"date-time"}}}},"recent_runs":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["run_id","status","updated_at"],"properties":{"run_id":{"type":"string","minLength":1,"maxLength":128},"agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"status":{"type":"string","minLength":1,"maxLength":64},"summary":{"type":"string","maxLength":240},"updated_at":{"type":"string","format":"date-time"}}}}}},"cli":{"usage":["--room-id <id> [--since <dur>] [--limit <n>] [flags]"],"arguments":[],"options":{"--room-id":{"description":"Authorized Room ID to catch up on (required)."},"--since":{"description":"Lookback duration such as 24h, 6h, or 30m (default 24h, range 1m..168h)."},"--limit":{"description":"Maximum recent message highlights to return (default 30, range 1..100)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only Tier A composite view backed by GET /api/agent/v1/rooms/{roomId}/catchup with Cache-Control: no-store.","Verifies Room membership in your authenticated Tenant before reading any data and returns only caller-owned pending confirmations."]}}
+",
+  },
   "room collaborate": {
     "help": "exit 0
 teamhub room collaborate [flags]
@@ -7451,6 +7498,33 @@ teamhub sidebar sort manual --manual-order room_a,room_b --json
 ",
     "schema": "exit 0
 {"command":["sidebar","sort"],"description":"Set the sidebar sort mode (default, running-first, or manual) and optionally update manual room order.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["sort_mode"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_agent_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["sort_mode","pinned_order","manual_order","custom_sections","collapsed_sections","pinned_rooms","ungrouped_rooms"],"properties":{"sort_mode":{"enum":["default","running-first","manual"]},"pinned_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"manual_order":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"custom_sections":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["id","name","room_ids","collapsed","rooms"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"name":{"type":"string","minLength":1,"maxLength":48},"room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}},"collapsed":{"type":"boolean"},"rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}}}}},"collapsed_sections":{"type":"object","additionalProperties":{"type":"boolean"}},"pinned_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"ungrouped_rooms":{"type":"array","maxItems":500,"items":{"type":"object","additionalProperties":false,"required":["room_id","name","kind","pinned"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"kind":{"enum":["direct","group","thread"]},"direct_agent_actor_id":{"type":"string","minLength":1,"maxLength":128},"pinned":{"type":"boolean"}}}},"updated_at":{"type":"string","format":"date-time"},"replayed":{"type":"boolean"},"affected_section_id":{"type":"string","minLength":1,"maxLength":64},"resolved_room_ids":{"type":"array","maxItems":500,"items":{"type":"string","minLength":1,"maxLength":128}}}},"cli":{"usage":["<default|running-first|manual> [--manual-order <room-id>...] [--manual-agent <agent-id>...] [flags]"],"arguments":["<mode>  Sidebar sort mode: default, running-first, or manual."],"options":{"--manual-order":{"description":"Optional ordered Room IDs for manual sort mode (repeatable or comma-separated).","repeatable":true},"--manual-agent":{"description":"Optional ordered Sponsor-owned Agent IDs for manual sort mode (repeatable or comma-separated).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Preserves all custom groups, pinned rooms, and collapsed section states."]}}
+",
+  },
+  "skills preflight": {
+    "help": "exit 0
+teamhub skills preflight [--commands <csv>] [--mcp-tools <csv>] [--shared-cli <csv>] [--manifest <path>] [--requires-sandbox-enforced] [--offline] [flags]
+Verify whether required teamhub CLI commands, MCP tools/resources, shared host CLI binaries, live policy tiers, and SandboxPassport enforcement are ready before executing a Skill.
+
+Options:
+  --commands <value>  Comma-separated teamhub command paths (e.g. "pulse goals,room catchup,room delete").
+  --mcp-tools <value>  Comma-separated MCP tool names or linger:// resource URIs.
+  --shared-cli <value>  Comma-separated bare local executable names checked read-only via PATH (e.g. git,gh,jq).
+  --manifest <value>  Optional local Skill JSON, YAML, or SKILL.md frontmatter file declaring requirements (max 256 KiB; blocked in MCP --read-only).
+  --requires-sandbox-enforced  Require live SandboxPassport enforcement; blocks preflight if degraded, unverified, or offline.
+  --offline  Skip live GET /api/agent/v1/whoami/capabilities policy and SandboxPassport probing.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Offline-capable Tier A governance check. Shared CLI verification inspects PATH permissions read-only and never spawns target binaries.
+Passing --manifest reads a local file (<= 256 KiB) and is marked as a judge/local-IO flag blocked fail-closed under MCP --read-only.
+Examples:
+teamhub skills preflight --commands "pulse goals,brief today" --offline --json
+teamhub skills preflight --commands "room catchup,room delete" --mcp-tools "invoke_capability,linger://brief/today" --shared-cli "git,jq" --json
+teamhub skills preflight --manifest ./SKILL.md --requires-sandbox-enforced --json
+",
+    "schema": "exit 0
+{"command":["skills","preflight"],"description":"Verify whether required teamhub CLI commands, MCP tools/resources, shared host CLI binaries, live policy tiers, and SandboxPassport enforcement are ready before executing a Skill.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"commands":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128}},"mcp_tools":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"shared_cli":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,63}$"}},"manifest":{"type":"string","minLength":1,"maxLength":1024},"requires_sandbox_enforced":{"type":"boolean"},"offline":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["preflight_status","offline","required_max_tier","checks","missing_capabilities","sandbox_passport_enforced"],"properties":{"preflight_status":{"enum":["ready","degraded","blocked"]},"offline":{"type":"boolean"},"required_max_tier":{"anyOf":[{"enum":["A","B","C"]},{"type":"null"}]},"checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["category","target","status"],"properties":{"category":{"enum":["cli_command","mcp_tool","mcp_resource","shared_cli","live_policy","sandbox_passport"]},"target":{"type":"string","minLength":1,"maxLength":256},"status":{"enum":["ok","warn","fail"]},"reason":{"type":"string","maxLength":512},"next_action":{"type":"string","maxLength":128}}}},"missing_capabilities":{"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"sandbox_passport_enforced":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}},"cli":{"usage":["[--commands <csv>] [--mcp-tools <csv>] [--shared-cli <csv>] [--manifest <path>] [--requires-sandbox-enforced] [--offline] [flags]"],"arguments":[],"options":{"--commands":{"description":"Comma-separated teamhub command paths (e.g. \\"pulse goals,room catchup,room delete\\")."},"--mcp-tools":{"description":"Comma-separated MCP tool names or linger:// resource URIs."},"--shared-cli":{"description":"Comma-separated bare local executable names checked read-only via PATH (e.g. git,gh,jq)."},"--manifest":{"description":"Optional local Skill JSON, YAML, or SKILL.md frontmatter file declaring requirements (max 256 KiB; blocked in MCP --read-only)."},"--requires-sandbox-enforced":{"description":"Require live SandboxPassport enforcement; blocks preflight if degraded, unverified, or offline.","boolean":true},"--offline":{"description":"Skip live GET /api/agent/v1/whoami/capabilities policy and SandboxPassport probing.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Offline-capable Tier A governance check. Shared CLI verification inspects PATH permissions read-only and never spawns target binaries.","Passing --manifest reads a local file (<= 256 KiB) and is marked as a judge/local-IO flag blocked fail-closed under MCP --read-only."]}}
 ",
   },
   "slack channels": {
@@ -8919,6 +8993,7 @@ Commands:
   alchemy
   apps
   automation
+  brief
   briefing
   browser
   capabilities
@@ -8956,6 +9031,7 @@ Commands:
   routine
   side-chat
   sidebar
+  skills
   slack
   studio
   system
@@ -9742,6 +9818,24 @@ Options:
 Examples:
 teamhub automation watch-pr stop oldwinter/linger#42
 teamhub automation watch-pr stop https://github.com/oldwinter/linger/pull/42
+",
+  "brief": "exit 0
+teamhub brief today [--window-hours <n>] [--limit <n>] [flags]
+Fetch a single server-aggregated daily brief covering caller-owned pending confirmations, active work items, recent failed runs, and authorized Personal Pulse goals.
+
+Options:
+  --window-hours <value>  Lookback window in hours for recent failed runs (default 24, range 1..168).
+  --limit <value>  Maximum items returned per brief section (default 10, range 1..25).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only Tier A composite view backed by GET /api/agent/v1/brief/today with Cache-Control: no-store.
+Personal Pulse active_goals are populated only when authorized for get_personal_goals (AnotherMe outside Task Context); other callers receive an empty array.
+Examples:
+teamhub brief today --json
+teamhub brief today --window-hours 48 --limit 5 --compact --json
+teamhub brief today --fields summary_counts,pending_confirmations --json
 ",
   "briefing": "exit 0
 teamhub briefing asr status [flags]
@@ -11703,7 +11797,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
 Examples:
-teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+teamhub models custom import /opt/models/my-onnx --category embedding --json
 
 teamhub models custom remove <custom-model-id> [--reason <text>]
 Request Sponsor confirmation (exit 6) to remove a managed custom model or unregister a local directory import.
@@ -12260,6 +12354,24 @@ Use --dry-run to inspect the deletion plan and state version without creating a 
 Examples:
 teamhub room delete room_old --dry-run --json
 teamhub room delete room_old --rationale "Project completed and archived" --expected-version roomv1:0123456789abcdef --json
+
+teamhub room catchup --room-id <id> [--since <dur>] [--limit <n>] [flags]
+Fetch a sanitized, noise-filtered Room catchup projection with recent highlights, open work items, caller-owned pending confirmations, and recent runs.
+
+Options:
+  --room-id <value>  Authorized Room ID to catch up on (required).
+  --since <value>  Lookback duration such as 24h, 6h, or 30m (default 24h, range 1m..168h).
+  --limit <value>  Maximum recent message highlights to return (default 30, range 1..100).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only Tier A composite view backed by GET /api/agent/v1/rooms/{roomId}/catchup with Cache-Control: no-store.
+Verifies Room membership in your authenticated Tenant before reading any data and returns only caller-owned pending confirmations.
+Examples:
+teamhub room catchup --room-id room_123 --json
+teamhub room catchup --room-id room_123 --since 6h --limit 20 --compact --json
+teamhub room catchup --room-id room_123 --since 30m --fields room,window,highlights --json
 ",
   "routine": "exit 0
 teamhub routine trigger-options
@@ -12845,6 +12957,28 @@ Examples:
 teamhub sidebar pin --agent-id actor_bot_1 --room-id room_family --json
 teamhub sidebar pin --room-id room_family --unpin --json
 teamhub sidebar pin --room-id room_b,room_a --order --json
+",
+  "skills": "exit 0
+teamhub skills preflight [--commands <csv>] [--mcp-tools <csv>] [--shared-cli <csv>] [--manifest <path>] [--requires-sandbox-enforced] [--offline] [flags]
+Verify whether required teamhub CLI commands, MCP tools/resources, shared host CLI binaries, live policy tiers, and SandboxPassport enforcement are ready before executing a Skill.
+
+Options:
+  --commands <value>  Comma-separated teamhub command paths (e.g. "pulse goals,room catchup,room delete").
+  --mcp-tools <value>  Comma-separated MCP tool names or linger:// resource URIs.
+  --shared-cli <value>  Comma-separated bare local executable names checked read-only via PATH (e.g. git,gh,jq).
+  --manifest <value>  Optional local Skill JSON, YAML, or SKILL.md frontmatter file declaring requirements (max 256 KiB; blocked in MCP --read-only).
+  --requires-sandbox-enforced  Require live SandboxPassport enforcement; blocks preflight if degraded, unverified, or offline.
+  --offline  Skip live GET /api/agent/v1/whoami/capabilities policy and SandboxPassport probing.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Offline-capable Tier A governance check. Shared CLI verification inspects PATH permissions read-only and never spawns target binaries.
+Passing --manifest reads a local file (<= 256 KiB) and is marked as a judge/local-IO flag blocked fail-closed under MCP --read-only.
+Examples:
+teamhub skills preflight --commands "pulse goals,brief today" --offline --json
+teamhub skills preflight --commands "room catchup,room delete" --mcp-tools "invoke_capability,linger://brief/today" --shared-cli "git,jq" --json
+teamhub skills preflight --manifest ./SKILL.md --requires-sandbox-enforced --json
 ",
   "slack": "exit 0
 slack common operations.

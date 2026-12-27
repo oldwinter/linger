@@ -1,6 +1,12 @@
 import { z } from "zod";
 
-import { LOCAL_MODELS_UX_IPC } from "../shared/local-models-ux-api.js";
+import {
+  LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX,
+  LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN,
+  LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MAX,
+  LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MIN,
+  LOCAL_MODELS_UX_IPC,
+} from "../shared/local-models-ux-api.js";
 import type { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
 
 const engineLogsRequestSchema = z
@@ -49,6 +55,8 @@ const getModelPresetRequestSchema = z
   })
   .strict();
 
+const kvCacheCompressionSchema = z.enum(["", "off", "affine8", "affine4"]);
+
 const runtimePresetFieldsSchema = z
   .object({
     contextLength: z.number().finite().int().min(1).max(1_048_576).optional(),
@@ -57,6 +65,24 @@ const runtimePresetFieldsSchema = z
     memoryGuardGb: z.number().finite().int().min(1).max(1024).optional(),
     hotCacheMaxSize: cacheSizeFieldSchema.optional(),
     pagedSsdCacheMaxSize: cacheSizeFieldSchema.optional(),
+    kvCacheCompression: kvCacheCompressionSchema.optional(),
+    skipVisionEncoder: z.boolean().optional(),
+    gpuPowerLimitW: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN)
+      .max(LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX)
+      .nullable()
+      .optional(),
+    thinkingBudgetTokens: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MIN)
+      .max(LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MAX)
+      .nullable()
+      .optional(),
   })
   .strict();
 

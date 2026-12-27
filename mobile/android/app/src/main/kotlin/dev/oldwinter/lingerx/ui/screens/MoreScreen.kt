@@ -709,6 +709,34 @@ fun MoreScreen(
                                                 stringResource(R.string.ux_pref_swipe_to_reply_subtitle),
                                             )
                                         }
+                                        PreferenceItem.PROXIMITY_EARPIECE -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.proximityEarpieceEnabled,
+                                                { enabled ->
+                                                    uxStore?.setProximityEarpieceEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_proximity_earpiece_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.FLIP_TO_MUTE -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.flipToMuteEnabled,
+                                                { enabled ->
+                                                    uxStore?.setFlipToMuteEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_flip_to_mute_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.RETURN_SENDS -> SettingsToggleRow(
                                             item.icon, label, core.composerReturnSends || core.prefs.composerReturnSends,
                                             { controller.setComposerReturnSends(it) }, stringResource(R.string.settings_return_sends_hint),

@@ -182,6 +182,13 @@ type ModelInvokeRequest struct {
 	// managed local model (never empty/default or BYOK), decoupled from
 	// LocalEngine so PolyStrata BYOK endpoints work normally when LocalOnly=false.
 	LocalOnly bool
+	// OMLXCacheOff instructs Pi extensions to send X-oMLX-Cache: off on local
+	// oMLX requests (incognito/ephemeral chats and clean probes) so prefix
+	// cache blocks are neither read nor written.
+	OMLXCacheOff bool
+	// OMLXController optionally bridges a managed loopback oMLX backend for
+	// millisecond single-request abort when the invocation context is canceled.
+	OMLXController native.OMLXRequestController
 	// PiPromptExceedsContext checks an ambiguous rejection with the local
 	// model's tokenizer. It is only set for managed PolyStrata calls.
 	PiPromptExceedsContext func(ctx context.Context, instructions, input string) bool

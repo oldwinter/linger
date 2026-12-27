@@ -13,7 +13,7 @@ import {
   navigateAndAwaitEnterprise,
   runAndAwaitResponse,
   runWithModelErrorObservation,
-  waitForComposerPrivacyShield,
+  waitForRoomComposer,
 } from "./local-model-test-support";
 
 type Schemas = components["schemas"];
@@ -1220,7 +1220,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
             count: isLocalOrigin ? 2 : 1,
             description: `/v0/tenants/${tenantId}/enterprise/security-policy`,
             settleObservedRequests,
-            waitForReady: () => waitForComposerPrivacyShield(page),
+            waitForReady: () => waitForRoomComposer(page),
           },
         );
 
@@ -1317,7 +1317,7 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
           {
             requirePolicy: true,
             settleObservedRequests,
-            waitForReady: () => waitForComposerPrivacyShield(page),
+            waitForReady: () => waitForRoomComposer(page),
           },
           () => page.goto(url(directRoomPath)),
         );
