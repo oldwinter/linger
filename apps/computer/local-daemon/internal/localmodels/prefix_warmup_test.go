@@ -407,7 +407,7 @@ func TestPrefixWarmupTransientErrorRecoversAndMarksWarmed(t *testing.T) {
 		record := &recorder{}
 		library := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      withFakeGoRace(map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")}),
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			Publish:          record.publish,
 			ProgressInterval: time.Second,
@@ -469,7 +469,7 @@ func TestPrefixWarmupTransientErrorRecoversAndMarksWarmed(t *testing.T) {
 		record := &recorder{}
 		library := New(Options{
 			Tool:             &fake.tool,
-			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			Environment:      withFakeGoRace(map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")}),
 			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
 			Publish:          record.publish,
 			ProgressInterval: time.Second,

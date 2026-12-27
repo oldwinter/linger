@@ -70,12 +70,12 @@ func TestWarmupPiPrefix(t *testing.T) {
 			profile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:       "prefix-warmup",
 					piFakeArgvEnv:   argvPath,
 					piFakeRecordEnv: recordPath,
 					"NODE_PATH":     "/existing/node_modules",
-				},
+				}),
 			}
 			if err := WarmupPiPrefix(t.Context(), profile, workDir, instructionsPath, "localmodels/test-qwen", "", pin, tc.mcpConfig); err != nil {
 				t.Fatalf("WarmupPiPrefix: %v", err)
@@ -179,10 +179,10 @@ func TestWarmupPiPrefixCancelsCleanly(t *testing.T) {
 	profile := Profile{
 		Program:             program,
 		ManagedMCPExtension: extPath,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:    "prefix-warmup-cancel",
 			piFakeLogEnv: promptedPath,
-		},
+		}),
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -232,7 +232,7 @@ func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env:                 map[string]string{piFakeEnv: "prefix-warmup-length"},
+			Env:                 withFakeGoRace(map[string]string{piFakeEnv: "prefix-warmup-length"}),
 		}
 		if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil); err != nil {
 			t.Fatalf("WarmupPiPrefix with prefill_only stopReason=length = %v, want nil", err)
@@ -243,7 +243,7 @@ func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env:                 map[string]string{piFakeEnv: "prefix-warmup-error"},
+			Env:                 withFakeGoRace(map[string]string{piFakeEnv: "prefix-warmup-error"}),
 		}
 		err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil)
 		if err == nil || !strings.Contains(err.Error(), "exceed_context_size_error") {
@@ -273,11 +273,11 @@ func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
 	profile := Profile{
 		Program:             program,
 		ManagedMCPExtension: extPath,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:       "prefix-warmup-reasoning",
 			piFakeArgvEnv:   argvPath,
 			piFakeRecordEnv: recordPath,
-		},
+		}),
 	}
 	pin := fixtureWarmup("linger-meta-xhigh", "disk")
 	if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "xhigh", pin, nil); err != nil {
@@ -330,10 +330,10 @@ func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
 			failProfile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:       tc.mode,
 					piFakeRecordEnv: recPath,
-				},
+				}),
 			}
 			err := WarmupPiPrefix(t.Context(), failProfile, temp, instructionsPath, "localmodels/test-qwen", tc.effort, pin, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.wantMatch) {
@@ -360,10 +360,10 @@ func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
 			okProfile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:       tc.mode,
 					piFakeRecordEnv: recPath,
-				},
+				}),
 			}
 			nonePin := fixtureWarmup("linger-meta-none", "disk")
 			if err := WarmupPiPrefix(t.Context(), okProfile, temp, instructionsPath, "localmodels/test-qwen", "none", nonePin, nil); err != nil {
@@ -387,6 +387,7 @@ func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
 }
 
 func TestWarmupPiPrefixWithResult(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -417,11 +418,11 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 	profile := Profile{
 		Program:             program,
 		ManagedMCPExtension: extPath,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			piFakeEnv:       "prefix-warmup",
 			piFakeArgvEnv:   argvPath,
 			piFakeRecordEnv: recordPath,
-		},
+		}),
 	}
 
 	mcpConfig := json.RawMessage(`{"mcpServers":{"computer":{"type":"http","url":"http://127.0.0.1:4321/mcp/warmup","tool_timeout_sec":600}}}`)
@@ -495,10 +496,10 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		missingProfile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:     "prefix-warmup",
 				piFakeArgvEnv: missingArgvPath,
-			},
+			}),
 		}
 		gotTokens, err := WarmupPiPrefixWithResult(
 			t.Context(),
@@ -530,7 +531,7 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		zeroProfile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env:                 map[string]string{piFakeEnv: "prefix-warmup-zero-usage"},
+			Env:                 withFakeGoRace(map[string]string{piFakeEnv: "prefix-warmup-zero-usage"}),
 		}
 		gotTokens, err := WarmupPiPrefixWithResult(
 			t.Context(),
@@ -549,7 +550,7 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		errProfile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env:                 map[string]string{piFakeEnv: "prefix-warmup-error"},
+			Env:                 withFakeGoRace(map[string]string{piFakeEnv: "prefix-warmup-error"}),
 		}
 		gotTokens, err = WarmupPiPrefixWithResult(
 			t.Context(),
@@ -581,10 +582,10 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 				clampProfile := Profile{
 					Program:             program,
 					ManagedMCPExtension: extPath,
-					Env: map[string]string{
+					Env: withFakeGoRace(map[string]string{
 						piFakeEnv:       tc.mode,
 						piFakeRecordEnv: recPath,
-					},
+					}),
 				}
 				gotTokens, gotErr := WarmupPiPrefixWithResult(
 					t.Context(),
@@ -631,11 +632,11 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		canceledProfile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:       "prefix-warmup",
 				piFakeArgvEnv:   canceledArgv,
 				piFakeRecordEnv: canceledRecord,
-			},
+			}),
 		}
 		gotTokens, gotErr := WarmupPiPrefixWithResult(
 			canceledCtx,
@@ -878,7 +879,7 @@ func TestWarmupPiPrefixToolFreeMatchesAModelCall(t *testing.T) {
 	argvPath := filepath.Join(temp, "argv.txt")
 	profile := Profile{
 		Program: program, ManagedMCPExtension: extPath,
-		Env: map[string]string{piFakeEnv: "prefix-warmup", piFakeArgvEnv: argvPath, piFakeRecordEnv: filepath.Join(temp, "record.json")},
+		Env: withFakeGoRace(map[string]string{piFakeEnv: "prefix-warmup", piFakeArgvEnv: argvPath, piFakeRecordEnv: filepath.Join(temp, "record.json")}),
 	}
 	opts := PiPrefixWarmupOptions{AllowEffortClamp: true, ToolFree: true, ScratchDir: temp}
 	if _, err := WarmupPiPrefixWithResult(t.Context(), profile, opts, instructionsPath, "localmodels/test-qwen", "none", fixtureWarmup("linger-voice", "disk"), nil); err != nil {
@@ -933,11 +934,11 @@ func TestWarmupPiOMLXPrefix(t *testing.T) {
 			profile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:       "prefix-warmup-length",
 					piFakeArgvEnv:   argvPath,
 					piFakeRecordEnv: recordPath,
-				},
+				}),
 			}
 			if err := WarmupPiOMLXPrefix(t.Context(), profile, workDir, instructionsPath, "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", nil, PiOMLXWarmupOptions{ContextWindow: tc.contextWindow}); err != nil {
 				t.Fatalf("WarmupPiOMLXPrefix: %v", err)
@@ -995,11 +996,11 @@ func TestWarmupPiPrefixClearsCrossProtocolAmbientEnv(t *testing.T) {
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:       "prefix-warmup-length",
 				piFakeRecordEnv: recordPath,
 				piWarmupEnvKey:  `{"headers":{"X-Fixture-Warmup":"1"},"extra_body":{"fixture_pin":{"name":"stale-pin"}}}`,
-			},
+			}),
 		}
 		if err := WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", nil, PiOMLXWarmupOptions{ContextWindow: 64 * 1024}); err != nil {
 			t.Fatalf("WarmupPiOMLXPrefix: %v", err)
@@ -1025,11 +1026,11 @@ func TestWarmupPiPrefixClearsCrossProtocolAmbientEnv(t *testing.T) {
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:          "prefix-warmup",
 				piFakeRecordEnv:    recordPath,
 				piOMLXWarmupEnvKey: "1",
-			},
+			}),
 		}
 		pin := fixtureWarmup("linger-meta", "ram")
 		if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil); err != nil {
@@ -1135,7 +1136,7 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 			profile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env:                 env,
+				Env:                 withFakeGoRace(env),
 			}
 			var runErr error
 			if tc.omlx {
@@ -1170,11 +1171,11 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 					profile := Profile{
 						Program:             program,
 						ManagedMCPExtension: extPath,
-						Env: map[string]string{
+						Env: withFakeGoRace(map[string]string{
 							piFakeEnv:             "prefix-warmup",
 							piFakeRecordEnv:       recPath,
 							"PI_FAKE_STATE_MODEL": "localmodels/B",
-						},
+						}),
 					}
 					var runErr error
 					if omlx {
@@ -1205,12 +1206,12 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:                  "prefix-warmup-reasoning",
 				piFakeRecordEnv:            recPath,
 				"PI_FAKE_STATE_MODEL_FILE": stateFile,
 				"PI_FAKE_DRIFT_STATE_MODEL_AFTER_SET_THINKING": "localmodels-lib-qwen3-model-b/Qwen3-Model-B",
-			},
+			}),
 		}
 		err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels-lib-qwen3-model-a/Qwen3-Model-A", "xhigh", pin, nil)
 		if !errors.Is(err, errPiModelMismatch) {
@@ -1223,6 +1224,7 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 }
 
 func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkills(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1266,10 +1268,10 @@ func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkill
 				profile := Profile{
 					Program:             program,
 					ManagedMCPExtension: extPath,
-					Env: map[string]string{
+					Env: withFakeGoRace(map[string]string{
 						piFakeEnv:       "prefix-warmup-length",
 						piFakeRecordEnv: recordPath,
-					},
+					}),
 				}
 				tokens, err := WarmupPiOMLXPrefixWithResult(
 					t.Context(),
@@ -1315,11 +1317,11 @@ func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkill
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:       "prefix-warmup-reasoning",
 				piFakeArgvEnv:   argvPath,
 				piFakeRecordEnv: recordPath,
-			},
+			}),
 		}
 		tokens, err := WarmupPiOMLXPrefixWithResult(
 			t.Context(),
@@ -1392,10 +1394,10 @@ func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkill
 		profile := Profile{
 			Program:             program,
 			ManagedMCPExtension: extPath,
-			Env: map[string]string{
+			Env: withFakeGoRace(map[string]string{
 				piFakeEnv:       "prefix-warmup-clamped",
 				piFakeRecordEnv: recordPath,
-			},
+			}),
 		}
 		tokens, err := WarmupPiOMLXPrefixWithResult(
 			t.Context(),
@@ -1429,6 +1431,7 @@ func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkill
 }
 
 func TestWarmupPiPrefixDeferExternalMCPAndOptionsForwarding(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1486,12 +1489,12 @@ func TestWarmupPiPrefixDeferExternalMCPAndOptionsForwarding(t *testing.T) {
 			profile := Profile{
 				Program:             program,
 				ManagedMCPExtension: extPath,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:                "prefix-warmup",
 					piFakeArgvEnv:            argvPath,
 					piFakeRecordEnv:          recordPath,
 					piDeferExternalMCPEnvKey: tc.ambientDefer,
-				},
+				}),
 			}
 			if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil, tc.opts...); err != nil {
 				t.Fatalf("WarmupPiPrefix: %v", err)

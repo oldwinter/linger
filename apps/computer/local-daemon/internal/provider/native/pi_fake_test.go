@@ -617,7 +617,7 @@ func (f *piFakeProcess) act() int {
 	case "cancel":
 		program, _ := os.Executable()
 		child := exec.Command(program)
-		child.Env = []string{piFakeEnv + "=sleep"}
+		child.Env = withFakeGoRaceSlice([]string{piFakeEnv + "=sleep"})
 		if err := child.Start(); err != nil {
 			return 26
 		}

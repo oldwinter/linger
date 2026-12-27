@@ -225,6 +225,41 @@ func (q *Queries) IsThreadRoom(ctx context.Context, roomID string) (bool, error)
 	return exists, err
 }
 
+const listActiveChildThreadIDsByParentRooms = `-- name: ListActiveChildThreadIDsByParentRooms :many
+SELECT id
+FROM rooms
+WHERE parent_room_id = ANY($1::text[])
+  AND tenant_id = $2::text
+  AND deleted_at IS NULL
+  AND side_chat_kind <> 'btw'
+ORDER BY id
+`
+
+type ListActiveChildThreadIDsByParentRoomsParams struct {
+	ParentRoomIds []string `json:"parent_room_ids"`
+	TenantID      string   `json:"tenant_id"`
+}
+
+func (q *Queries) ListActiveChildThreadIDsByParentRooms(ctx context.Context, arg ListActiveChildThreadIDsByParentRoomsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listActiveChildThreadIDsByParentRooms, arg.ParentRoomIds, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLatestThreadReplyAuthors = `-- name: ListLatestThreadReplyAuthors :many
 WITH latest AS (
     SELECT DISTINCT ON (reply.author_actor_id)
@@ -379,6 +414,27 @@ func (q *Queries) ListMessageThreadSummaries(ctx context.Context, arg ListMessag
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockParentRoomForThreadCreation = `-- name: LockParentRoomForThreadCreation :one
+SELECT id
+FROM rooms
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND deleted_at IS NULL
+FOR SHARE
+`
+
+type LockParentRoomForThreadCreationParams struct {
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) LockParentRoomForThreadCreation(ctx context.Context, arg LockParentRoomForThreadCreationParams) (string, error) {
+	row := q.db.QueryRow(ctx, lockParentRoomForThreadCreation, arg.ID, arg.TenantID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
 }
 
 const markThreadOpened = `-- name: MarkThreadOpened :exec
