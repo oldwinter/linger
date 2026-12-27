@@ -7,6 +7,7 @@ import (
 )
 
 func TestAntigravityPendingFileChallenge(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []error{errors.New("unconfirmed shutdown"), context.Canceled} {
 		first := AntigravityProbe{Stage: "shutdown", AuthenticationRequired: true}
 		result, err := first.pendingFileChallenge(failure)

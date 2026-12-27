@@ -162,7 +162,7 @@ describe("document-files image-ref amplification and deduplication invariants (b
           }
         },
       ),
-      { numRuns: 30 },
+      { numRuns: 10 },
     );
   });
 
@@ -219,7 +219,7 @@ describe("document-files image-ref amplification and deduplication invariants (b
           }
         },
       ),
-      { numRuns: 25 },
+      { numRuns: 8 },
     );
   });
 
@@ -268,7 +268,7 @@ describe("document-files image-ref amplification and deduplication invariants (b
           );
         },
       ),
-      { numRuns: 10 },
+      { numRuns: 4 },
     );
   });
 

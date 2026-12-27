@@ -84,6 +84,7 @@ func piCollect(t *testing.T, run *Run) ([]Event, Outcome) {
 }
 
 func TestPiSessionLifecycle(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "finish", nil)
 	if _, err := h.runtime.Start(t.Context(), "", RunSpec{PrepareOnly: true, Dir: h.dir}); err == nil {
 		t.Fatal("a blank prepare-only prompt started")
@@ -134,6 +135,7 @@ func TestPiSessionIdentityFormat(t *testing.T) {
 }
 
 func TestPiStartPreconditions(t *testing.T) {
+	t.Parallel()
 	h := piNewHarness(t, "finish", nil)
 	cases := map[string]struct {
 		prompt string
@@ -499,7 +501,7 @@ func TestPiAnswersTheManagedExtensionsReview(t *testing.T) {
 			t.Parallel()
 			dialogs := filepath.Join(t.TempDir(), "dialogs")
 			h := piNewHarness(t, "review", map[string]string{piFakeDialogEnv: dialogs})
-			h.runtime, _ = Open("pi", Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension})
+			h.runtime, _ = Open("pi", Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension})
 			requester := agyDenyingRequester{asked: make(chan string, 1)}
 			spec := RunSpec{}
 			if c.reviewer {
@@ -593,13 +595,13 @@ func TestPiInputUnderPipePressure(t *testing.T) {
 	t.Run("blocked", func(t *testing.T) {
 		// The blocked fake answers neither abort nor stdin close, so both
 		// waits expire before the stop escalates to signals.
-		shortenForTest(t, &piAbortBudget, 200*time.Millisecond)
-		shortenForTest(t, &piExitWait, 200*time.Millisecond)
+		shortenForTest(t, &piAbortBudget, 60*time.Millisecond)
+		shortenForTest(t, &piExitWait, 60*time.Millisecond)
 		h := piNewHarness(t, "blocked", nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		run := h.start(ctx, prompt, RunSpec{})
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		began := time.Now()
 		cancel()
 		_, outcome := piCollect(t, run)
@@ -612,20 +614,21 @@ func TestPiInputUnderPipePressure(t *testing.T) {
 func TestPiBudgetTimeout(t *testing.T) {
 	t.Parallel()
 	h := piNewHarness(t, "steer", nil)
-	_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Budget: 300 * time.Millisecond}))
+	_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Budget: 120 * time.Millisecond}))
 	if outcome.Status != statusTimeout || outcome.Error == "" || outcome.Diagnostics.ExitCode != nil {
 		t.Fatalf("outcome = %+v", outcome)
 	}
 }
 
 func TestPiLaunchArguments(t *testing.T) {
+	t.Parallel()
 	argv := filepath.Join(t.TempDir(), "argv")
 	extension := filepath.Join(t.TempDir(), "mcp-extension.js")
 	if err := os.WriteFile(extension, []byte("export default {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
-	h.runtime, _ = Open("pi", Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension})
+	h.runtime, _ = Open("pi", Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension})
 	if err := os.MkdirAll(filepath.Join(h.dir, ".agents", "skills"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +683,7 @@ func TestPiLaunchArguments(t *testing.T) {
 	}
 
 	// Without a configured managed extension, a plain Run omits --extension and NODE_PATH.
-	program := h.runtime.(*piRuntime).profile.Program
+	program := runtimeProfileForTest(h.runtime).Program
 	plain, err := Open("pi", Profile{Program: program, Env: h.env})
 	if err != nil {
 		t.Fatal(err)
@@ -775,7 +778,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		const gitBash = `C:\Linger\resources\runtime\git-bash\bin\bash.exe`
 		rt := &piRuntime{
 			profile: Profile{
-				Program:             h.runtime.(*piRuntime).profile.Program,
+				Program:             runtimeProfileForTest(h.runtime).Program,
 				Env:                 h.env,
 				ManagedMCPExtension: extension,
 				WindowsGitBashPath:  gitBash,
@@ -855,7 +858,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension},
 			goosOverride: "windows",
 		}
 		h.runtime = rt
@@ -877,7 +880,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env},
 			goosOverride: "windows",
 		}
 		h.runtime = rt
@@ -899,7 +902,7 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		argv := filepath.Join(t.TempDir(), "argv")
 		h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
 		rt := &piRuntime{
-			profile:      Profile{Program: h.runtime.(*piRuntime).profile.Program, Env: h.env, ManagedMCPExtension: extension},
+			profile:      Profile{Program: runtimeProfileForTest(h.runtime).Program, Env: h.env, ManagedMCPExtension: extension},
 			goosOverride: "linux",
 		}
 		h.runtime = rt
@@ -1908,6 +1911,7 @@ func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
 }
 
 func TestPiDeferExternalMCPHelpers(t *testing.T) {
+	t.Parallel()
 	// Universal external MCP deferral applies across all context windows (local and cloud).
 	for _, cw := range []int{0, 16 * 1024, 32768, 65536, 65537, 128 * 1024, 200000, 1_000_000} {
 		if !shouldDeferExternalMCP(cw) {

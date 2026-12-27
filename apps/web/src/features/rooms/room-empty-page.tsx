@@ -4,8 +4,10 @@ import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { shellDeclutterMessages as sm } from "@/i18n/shell-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { requireRoomRouteParam } from "./room-route-params";
 import { roomSurfaceMessages } from "./room-surface.messages";
 
@@ -17,6 +19,7 @@ const RoomCreator = lazy(async () => ({
 export function RoomEmptyPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [createOpen, setCreateOpen] = useState(false);
+  const simple = Boolean(useInterfaceMode()?.simple);
   const t = useT();
 
   return (
@@ -26,10 +29,14 @@ export function RoomEmptyPage() {
           <Icon icon={HashtagIcon} size={20} />
         </span>
         <h1 className="mt-4 text-lg">
-          {t(roomSurfaceMessages.createFirstRoom)}
+          {t(
+            simple
+              ? sm.everydayEmptyTitle
+              : roomSurfaceMessages.createFirstRoom,
+          )}
         </h1>
         <p className="mt-2 text-sm leading-6 text-muted-foreground">
-          {t(roomSurfaceMessages.firstRoomBody)}
+          {t(simple ? sm.everydayEmptyBody : roomSurfaceMessages.firstRoomBody)}
         </p>
         <Button
           className="mt-5"
@@ -37,7 +44,7 @@ export function RoomEmptyPage() {
           tone="primary"
         >
           <Icon icon={PlusSignIcon} size={16} />
-          {t(roomSurfaceMessages.createRoom)}
+          {t(simple ? sm.everydayEmptyCta : roomSurfaceMessages.createRoom)}
         </Button>
       </div>
       {createOpen ? (

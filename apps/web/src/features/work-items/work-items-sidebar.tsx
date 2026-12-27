@@ -18,6 +18,7 @@ import {
   secondaryNavigationTitleClass,
 } from "@/components/ui/secondary-navigation";
 import { useSecondaryNavigationWidth } from "@/components/ui/use-sidebar-width";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import {
   WORKSPACE_HEADING_ICON_SIZE,
@@ -116,6 +117,7 @@ export function WorkItemsSidebar({
   tenantId,
 }: WorkItemsSidebarProps) {
   const t = useT();
+  const isSimpleMode = useInterfaceMode()?.simple ?? false;
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const navigationWidth = useSecondaryNavigationWidth(tenantId);
   const hasNarrowingFilters = hasWorkItemDashboardNarrowingFilters(filters);
@@ -242,6 +244,7 @@ export function WorkItemsSidebar({
     {
       active: filters.execution === "running",
       count: counts.running,
+      engineeringOnly: true,
       icon: Activity01Icon,
       id: "running",
       label: t(m.executionAgentRunning),
@@ -254,6 +257,7 @@ export function WorkItemsSidebar({
     {
       active: filters.execution === "failed",
       count: counts.failed,
+      engineeringOnly: true,
       icon: AlertCircleIcon,
       id: "failed",
       label: t(m.executionAgentFailed),
@@ -372,32 +376,39 @@ export function WorkItemsSidebar({
             <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
               {t(vm.sidebarFocusHeading)}
             </h2>
-            {focusRows.map((row) => (
-              <button
-                aria-pressed={row.active}
-                className={rowButtonClass(row.active)}
-                key={row.id}
-                onClick={() => {
-                  row.onToggle();
-                  onMobileClose?.();
-                }}
-                type="button"
-              >
-                <Icon
-                  className={
-                    row.active ? "shrink-0" : "shrink-0 text-app-muted"
-                  }
-                  icon={row.icon}
-                  size={WORKSPACE_HEADING_ICON_SIZE}
-                />
-                <span className="min-w-0 flex-1 truncate">{row.label}</span>
-                {row.count > 0 ? (
-                  <span className="shrink-0 text-xs tabular-nums text-app-muted">
-                    {row.count}
-                  </span>
-                ) : null}
-              </button>
-            ))}
+            {focusRows
+              .filter(
+                (row) =>
+                  !isSimpleMode ||
+                  !("engineeringOnly" in row && row.engineeringOnly) ||
+                  row.active,
+              )
+              .map((row) => (
+                <button
+                  aria-pressed={row.active}
+                  className={rowButtonClass(row.active)}
+                  key={row.id}
+                  onClick={() => {
+                    row.onToggle();
+                    onMobileClose?.();
+                  }}
+                  type="button"
+                >
+                  <Icon
+                    className={
+                      row.active ? "shrink-0" : "shrink-0 text-app-muted"
+                    }
+                    icon={row.icon}
+                    size={WORKSPACE_HEADING_ICON_SIZE}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{row.label}</span>
+                  {row.count > 0 ? (
+                    <span className="shrink-0 text-xs tabular-nums text-app-muted">
+                      {row.count}
+                    </span>
+                  ) : null}
+                </button>
+              ))}
           </section>
 
           <section

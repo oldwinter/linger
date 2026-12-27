@@ -20,6 +20,7 @@ import (
 )
 
 func TestAgentRuntimePresentationConflictDetails(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		err   error
 		field string
@@ -52,6 +53,7 @@ func TestAgentRuntimePresentationConflictDetails(t *testing.T) {
 }
 
 func TestAgentRuntimeInboxAuthorizationDoesNotFenceContext(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		err    error
@@ -79,6 +81,7 @@ func TestAgentRuntimeInboxAuthorizationDoesNotFenceContext(t *testing.T) {
 }
 
 func TestAgentRuntimeStateRequestCancellation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		canceled bool

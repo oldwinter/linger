@@ -394,6 +394,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
         ? zhCN.workItems.itemCount.other.replace("{count}", "1")
         : "1 item";
       const badge = await screen.findByTestId("action-home-count");
+      // Briefing Action Home defaults to a compact 1-line strip; expand to inspect cards.
+      expect(screen.queryAllByRole("article")).toHaveLength(0);
+      fireEvent.click(screen.getByTestId("action-home-strip-toggle"));
       expect(screen.getAllByRole("article")).toHaveLength(4);
       expect(
         screen.getByTestId(`action-home-primary-${decision.id}`),
@@ -422,7 +425,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
 
       harness.setItems([]);
       fireEvent.click(screen.getByTestId("action-home-refresh"));
-      await screen.findByTestId("action-home-calm-empty");
+      await waitFor(() =>
+        expect(screen.queryByTestId("action-home-section")).toBeNull(),
+      );
       expect(screen.queryByTestId("action-home-count")).toBeNull();
       expect(screen.queryByText(oneItem)).toBeNull();
       expect(screen.queryByRole("status")).toBeNull();
@@ -479,6 +484,8 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     const harness = createHarness(items);
     harness.renderWithProviders(<SimpleChatActionStrip tenantId="tenant_1" />);
     const section = await screen.findByTestId("action-home-section");
+    expect(screen.queryByTestId("action-home-card-list")).toBeNull();
+    fireEvent.click(screen.getByTestId("action-home-strip-toggle"));
     const list = await screen.findByTestId("action-home-card-list");
     const scroller = list.parentElement!;
     const toggle = screen.getByTestId("action-home-expand-toggle");
@@ -615,6 +622,10 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       </>,
     );
 
+    const briefingToggle = await screen.findByTestId(
+      "action-home-strip-toggle",
+    );
+    fireEvent.click(briefingToggle);
     expect(
       await screen.findByTestId("action-home-card-look_around:sug_1"),
     ).toBeInTheDocument();
@@ -664,26 +675,30 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows a serene calm empty state with zero noise when no actions are pending", async () => {
+  it("stays quiet with zero empty noise across home, briefing, chat-strip, and live-center when no actions are pending", async () => {
     const harness = createHarness([]);
     harness.renderWithProviders(
       <>
         <SimpleHomeActionDesk tenantId="tenant_1" />
         <BriefingActionHomeBar tenantId="tenant_1" />
+        <SimpleChatActionStrip tenantId="tenant_1" />
         <LiveCenterActionHomeStrip tenantId="tenant_1" />
       </>,
     );
 
-    expect(
-      await screen.findByTestId("action-home-calm-empty"),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("action-home-section")).toBeNull();
+    });
+    expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
     expect(
       document.querySelector('[data-action-home-variant="home"]'),
     ).toBeNull();
     expect(
+      document.querySelector('[data-action-home-variant="briefing"]'),
+    ).toBeNull();
+    expect(
       document.querySelector('[data-action-home-variant="live-center"]'),
     ).toBeNull();
-    expect(screen.getAllByText(/All clear for today/i)).toHaveLength(1);
   });
 
   it("keeps live-center quiet when empty (or muted-only / receipt-only) so it never renders a contradictory calm banner (#1716)", async () => {
@@ -1176,7 +1191,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     );
   });
 
-  it("renders non-urgent items immediately instead of an empty grid and reacts to viewport resize across 640px", async () => {
+  it("renders non-urgent items on home desk, defaults chat-strip collapsed on desktop and mobile, and demotes live-center CTAs to calm secondary tone", async () => {
     const nonUrgentOnly = sampleItems().filter(
       (item) => item.source === "look_around" || item.source === "due_followup",
     );
@@ -1196,40 +1211,34 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     ).toBeVisible();
     homeView.unmount();
 
-    // Verify chat-strip reacts to resize across 640px.
-    const previousWidth = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", {
-      configurable: true,
-      value: 1024,
-      writable: true,
-    });
-    try {
-      const stripHarness = createHarness(nonUrgentOnly);
-      stripHarness.renderWithProviders(
-        <SimpleChatActionStrip tenantId="tenant_resize" />,
-      );
-      expect(
-        await screen.findByTestId("action-home-card-look_around:sug_1"),
-      ).toBeVisible();
+    // Verify chat-strip defaults to a slim 1-line collapsed strip on desktop
+    // too and expands on demand to reveal cards.
+    const stripHarness = createHarness(nonUrgentOnly);
+    const stripView = stripHarness.renderWithProviders(
+      <SimpleChatActionStrip tenantId="tenant_desktop_collapsed" />,
+    );
+    expect(await screen.findByTestId("action-home-count")).toHaveTextContent(
+      "2",
+    );
+    expect(
+      screen.queryByTestId("action-home-card-look_around:sug_1"),
+    ).toBeNull();
+    const stripToggle = screen.getByTestId("action-home-strip-toggle");
+    expect(stripToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(stripToggle);
+    expect(stripToggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      await screen.findByTestId("action-home-card-look_around:sug_1"),
+    ).toBeVisible();
+    stripView.unmount();
 
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: 390,
-        writable: true,
-      });
-      fireEvent(window, new Event("resize"));
-      await waitFor(() =>
-        expect(
-          screen.queryByTestId("action-home-card-look_around:sug_1"),
-        ).toBeNull(),
-      );
-    } finally {
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: previousWidth,
-        writable: true,
-      });
-    }
+    // Verify Live Center demotes competing primary CTAs to calm secondary tone.
+    const liveHarness = createHarness(nonUrgentOnly);
+    liveHarness.renderWithProviders(
+      <LiveCenterActionHomeStrip tenantId="tenant_live_calm" />,
+    );
+    const liveList = await screen.findByTestId("action-home-card-list");
+    expect(liveList).toHaveAttribute("data-action-home-cta-tone", "secondary");
   });
 
   it.each(["en", "zh-CN"] as const)(

@@ -100,7 +100,12 @@ func (a *App) postAgentComputerProgressScreenshot(c *gin.Context) {
 	}
 
 	// Refuse unauthorized contexts before staging image bytes in object storage.
-	if _, err := a.agentAuth.Authorize(c.Request.Context(), token, "post_computer_screenshot"); a.writeAgentSendMessageError(c, err) {
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "post_computer_screenshot")
+	if a.writeAgentSendMessageError(c, err) {
+		return
+	}
+	if auth.IsReadOnlySweep() {
+		a.writeReadOnlySweepForbidden(c)
 		return
 	}
 

@@ -75,13 +75,13 @@ func testManifestWithHashes(videoData, posterData []byte) *Manifest {
 	}
 }
 
-func TestDefaultManifestValidatesAllThirteenEntries(t *testing.T) {
+func TestDefaultManifestValidatesAllFourteenEntries(t *testing.T) {
 	m, err := DefaultManifest()
 	if err != nil {
 		t.Fatalf("DefaultManifest failed: %v", err)
 	}
-	if len(m.Releases) != 13 {
-		t.Fatalf("got %d releases, want 13", len(m.Releases))
+	if len(m.Releases) != 14 {
+		t.Fatalf("got %d releases, want 14", len(m.Releases))
 	}
 	v09, ok := m.Lookup("v0.9.0")
 	if !ok || v09.Status != StatusReady || v09.VideoKey != "v0.9.0/lingerx-v0.9.0-atlas.mp4" {
@@ -102,6 +102,10 @@ func TestDefaultManifestValidatesAllThirteenEntries(t *testing.T) {
 	v13, ok := m.Lookup("v0.13.0")
 	if !ok || v13.Status != StatusReady || v13.VideoKey != "v0.13.0/lingerx-v0.13.0-atlas.mp4" {
 		t.Fatalf("unexpected v0.13.0 entry: ok=%v %+v", ok, v13)
+	}
+	v14, ok := m.Lookup("v0.14.0")
+	if !ok || v14.Status != StatusReady || v14.VideoKey != "v0.14.0/lingerx-v0.14.0-atlas.mp4" {
+		t.Fatalf("unexpected v0.14.0 entry: ok=%v %+v", ok, v14)
 	}
 }
 

@@ -13,7 +13,7 @@ const META_CLS = "text-xs leading-[1.45] text-app-muted";
 const BADGE_CLS =
   "inline-flex min-h-[22px] items-center rounded-full border border-[var(--app-status-neutral-border)] bg-[var(--app-status-neutral-surface)] px-[9px] text-[11px] font-semibold tracking-[0.01em] text-[var(--app-status-neutral-text)]";
 const PANEL_BASE_CLS =
-  "sz-a4-panel flex min-h-[104px] min-w-0 cursor-pointer flex-col rounded-md border p-2 text-left text-app-ink transition-[border-color,background-color] duration-150 ease-out hover:border-app-border-interactive hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none";
+  "sz-a4-panel flex min-h-[104px] min-w-0 cursor-pointer flex-col rounded-md border p-2 text-left text-app-ink transition-colors duration-150 ease-out hover:border-app-border-interactive hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none";
 const PANEL_SELECTED_CLS = "border-solid border-app-ink bg-app-selected";
 const PANEL_IDLE_CLS = "border-dashed border-app-border-strong bg-app-canvas";
 

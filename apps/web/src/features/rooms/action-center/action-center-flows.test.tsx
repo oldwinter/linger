@@ -370,10 +370,15 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
       }),
     ).toHaveFocus();
 
-    // 4. Sponsor grants Slack external access and declines GitHub external access.
-    fireEvent.click(
-      within(slackRow).getByRole("button", { name: "Grant access" }),
-    );
+    // 4. Sponsor grants Slack external access (after the 500ms anti-misclick
+    // mount cooldown unlocks) and declines GitHub external access immediately.
+    const grantAccessButton = within(slackRow).getByRole("button", {
+      name: "Grant access",
+    });
+    await waitFor(() => expect(grantAccessButton).toBeEnabled(), {
+      timeout: 2000,
+    });
+    fireEvent.click(grantAccessButton);
     await waitFor(() =>
       expect(submittedDecisions).toEqual([
         {

@@ -776,14 +776,14 @@ func verifyRelativeKitEntry(kitDir, resolvedKit, rel string, expectDir bool) (st
 			if !info.IsDir() {
 				return "", errors.New("expected directory")
 			}
-			if err := checkKitEntryPermissions(info, true); err != nil {
+			if err := checkKitEntryPermissionsAtPath(current, info, true); err != nil {
 				return "", err
 			}
 		} else {
 			if !info.Mode().IsRegular() {
 				return "", errors.New("expected regular file")
 			}
-			if err := checkKitEntryPermissions(info, false); err != nil {
+			if err := checkKitEntryPermissionsAtPath(current, info, false); err != nil {
 				return "", err
 			}
 		}

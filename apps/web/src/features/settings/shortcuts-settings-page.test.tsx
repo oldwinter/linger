@@ -13,10 +13,12 @@ import {
   clearSendShortcutPreference,
   writeSendShortcutMode,
 } from "@/features/rooms/chat/composer-writing-ux-lingerx/send-shortcut-preference";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { keyboardShortcutGroups } from "./keyboard-shortcuts";
 import {
+  detectShortcutPlatform,
   formatAcceleratorKeys,
   keyboardEventToAccelerator,
   ShortcutsSettingsPage,
@@ -28,7 +30,8 @@ afterEach(() => {
 });
 
 describe("Shortcuts settings page", () => {
-  it("lists every group and its shortcuts", () => {
+  it("lists every group and displays single-OS keycaps for the current platform", () => {
+    const platform = detectShortcutPlatform();
     render(<ShortcutsSettingsPage />);
 
     expect(
@@ -50,10 +53,11 @@ describe("Shortcuts settings page", () => {
         expect(
           Array.from(row!.querySelectorAll("kbd"), (cap) => cap.textContent),
         ).toEqual(
-          shortcut.keys.alternatives ??
-            (shortcut.keys.other === undefined
-              ? [shortcut.keys.mac]
-              : [shortcut.keys.mac, shortcut.keys.other]),
+          shortcut.keys.alternatives ?? [
+            platform === "mac"
+              ? shortcut.keys.mac
+              : (shortcut.keys.other ?? shortcut.keys.mac),
+          ],
         );
       }
     }
@@ -352,6 +356,7 @@ describe("Shortcuts settings page", () => {
   });
 
   it("renders the live composer queue and focused-writing shortcuts in English and zh-CN", async () => {
+    const platform = detectShortcutPlatform();
     render(<ShortcutsSettingsPage />);
     const composer = screen.getByRole("heading", {
       level: 2,
@@ -360,11 +365,11 @@ describe("Shortcuts settings page", () => {
     expect(composer).toHaveTextContent(
       "Queue the message while an Agent is running",
     );
-    expect(composer).toHaveTextContent("⌘↵");
-    expect(composer).toHaveTextContent("Ctrl ↵");
+    expect(composer).toHaveTextContent(platform === "mac" ? "⌘↵" : "Ctrl ↵");
     expect(composer).toHaveTextContent("Expand writing");
-    expect(composer).toHaveTextContent("⌘⇧E");
-    expect(composer).toHaveTextContent("Ctrl Shift E");
+    expect(composer).toHaveTextContent(
+      platform === "mac" ? "⌘⇧E" : "Ctrl Shift E",
+    );
     expect(composer).not.toHaveTextContent("Steer a running Agent immediately");
 
     await setLanguage("zh-CN");
@@ -382,6 +387,7 @@ describe("Shortcuts settings page", () => {
   });
 
   it("keeps the composer list and rehearsal in sync with the chosen send shortcut", () => {
+    const platform = detectShortcutPlatform();
     writeSendShortcutMode("mod-enter");
     try {
       render(<ShortcutsSettingsPage />);
@@ -391,8 +397,7 @@ describe("Shortcuts settings page", () => {
       const queue = "Queue the message while an Agent is running";
       expect(screen.queryByText(queue)).toBeNull();
       const send = screen.getByText("Send the message").closest("div")!;
-      expect(send).toHaveTextContent("⌘↵");
-      expect(send).toHaveTextContent("Ctrl ↵");
+      expect(send).toHaveTextContent(platform === "mac" ? "⌘↵" : "Ctrl ↵");
       for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
         fireEvent.keyDown(window, { key: "Enter", ...modifier });
         expect(stage).toHaveTextContent("Send the message");
@@ -503,5 +508,56 @@ describe("Shortcuts settings page", () => {
     );
 
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
+
+  it("renders macOS-only or non-macOS-only keycaps, hides Engineering-only shortcuts in Everyday Mode, and removes duplicate PointChatSettingsCard", () => {
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      pointChat: {
+        getSettings: vi.fn(async () => ({
+          shortcutRegistered: true,
+          coreModuleSuspended: false,
+          settings: { enabled: true, shortcut: "CommandOrControl+Shift+Space" },
+        })),
+      },
+    };
+    const { unmount } = render(
+      <InterfaceContext.Provider value={everydayValue}>
+        <ShortcutsSettingsPage />
+      </InterfaceContext.Provider>,
+    );
+    const searchRow = screen.getByText("Open search").closest("div")!;
+    expect(
+      Array.from(searchRow.querySelectorAll("kbd"), (el) => el.textContent),
+    ).toEqual(["⌘K"]);
+    expect(screen.queryByText("Toggle Agent Tower")).toBeNull();
+    expect(screen.queryByTestId("point-chat-settings-card")).toBeNull();
+    unmount();
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "win32",
+    };
+    render(<ShortcutsSettingsPage />);
+    const winSearchRow = screen.getByText("Open search").closest("div")!;
+    expect(
+      Array.from(winSearchRow.querySelectorAll("kbd"), (el) => el.textContent),
+    ).toEqual(["Ctrl K"]);
+    expect(screen.getByText("Toggle Agent Tower")).toBeVisible();
   });
 });

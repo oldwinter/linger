@@ -13,7 +13,12 @@ import (
 // live load is falsely refused as deliberately stopped even though no
 // external Stop ever happened.
 func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
-	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "800", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	t.Parallel()
+	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "250", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	b.mu.Lock()
+	b.readyTimeout = 250 * time.Millisecond
+	b.readyPollInterval = 15 * time.Millisecond
+	b.mu.Unlock()
 	ctx, done := context.WithTimeout(context.Background(), 180*time.Second)
 	defer done()
 	defer b.Close(ctx)
@@ -70,7 +75,12 @@ func TestR17CancelDuringRecoveryStopClearsPrivateFlag(t *testing.T) {
 // be cleared so the manual load and later live loads of both models
 // succeed (no external Stop ever occurred).
 func TestR17ManualLoadDuringAutoRecoveryStop(t *testing.T) {
-	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "1500", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	t.Parallel()
+	b := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "400", "LINGER_FAKE_OMLX_TWO_MODELS": "1", "GORACE": "atexit_sleep_ms=0"})
+	b.mu.Lock()
+	b.readyTimeout = 250 * time.Millisecond
+	b.readyPollInterval = 15 * time.Millisecond
+	b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	s, _, err := b.Snapshot(ctx, time.Now())

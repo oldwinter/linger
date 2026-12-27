@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -19,7 +20,9 @@ import {
   classifyVerificationRun,
   formatGithubOutputs,
   formatStepSummary,
+  listChangedFilesFromGit,
   parseFileListInput,
+  resolveEffectiveBaseForGit,
 } from "./classify-agent-verification.mjs";
 
 const repoRoot = path.resolve(
@@ -484,6 +487,425 @@ describe("classify-agent-verification path routing", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("resolves stale pull_request base.sha to HEAD^1 on synthetic PR merges while failing closed on contributor merges", () => {
+    const tempDir = mkdtempSync(
+      path.join(tmpdir(), "linger-classify-stale-base-"),
+    );
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([name]) =>
+          ![
+            "GITHUB_REF",
+            "GITHUB_SHA",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_EVENT_PATH",
+            "PR_HEAD_SHA",
+            "BASE",
+          ].includes(name),
+      ),
+    );
+    const gitEnv = {
+      ...cleanEnv,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    };
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+
+    try {
+      const repo = path.join(tempDir, "repo");
+      execFileSync("git", ["init", "-q", "-b", "main", repo], { env: gitEnv });
+      writeFileSync(path.join(repo, "README.md"), "base\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "-q", "-m", "chore: base");
+      const staleBase = git(repo, "rev-parse", "HEAD");
+
+      // Docs-only PR branched from staleBase.
+      git(repo, "checkout", "-q", "-b", "docs-pr");
+      writeFileSync(path.join(repo, "README.md"), "docs pr update\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "-q", "-m", "docs: update readme");
+      const docsPrHead = git(repo, "rev-parse", "HEAD");
+
+      // Advance main with runtime Web edits (would force `full` if swept in).
+      git(repo, "checkout", "-q", "main");
+      mkdirSync(path.join(repo, "apps/web/src"), { recursive: true });
+      for (let i = 0; i < 5; i += 1) {
+        writeFileSync(
+          path.join(repo, `apps/web/src/main-${i}.ts`),
+          `export const v = ${i};\n`,
+        );
+        git(repo, "add", ".");
+        git(repo, "commit", "-q", "-m", `feat: main runtime ${i}`);
+      }
+      const mainTip = git(repo, "rev-parse", "HEAD");
+
+      // Synthetic refs/pull/2499/merge (parent1 = live main, parent2 = docsPrHead).
+      git(repo, "checkout", "-q", "--detach", mainTip);
+      git(
+        repo,
+        "merge",
+        "-q",
+        "--no-ff",
+        docsPrHead,
+        "-m",
+        `Merge ${docsPrHead} into ${mainTip}`,
+      );
+      const mergeHead = git(repo, "rev-parse", "HEAD");
+      git(repo, "update-ref", "refs/remotes/pull/2499/merge", mergeHead);
+
+      // Direct helper with PR_HEAD_SHA.
+      const resolved = resolveEffectiveBaseForGit({
+        base: staleBase,
+        head: "HEAD",
+        cwd: repo,
+        env: cleanEnv,
+        prHeadSha: docsPrHead,
+      });
+      expect(resolved).toEqual({
+        base: staleBase,
+        effectiveBase: mainTip,
+        head: mergeHead,
+        adjusted: true,
+      });
+      expect(
+        listChangedFilesFromGit({
+          base: staleBase,
+          head: "HEAD",
+          cwd: repo,
+          env: cleanEnv,
+          prHeadSha: docsPrHead,
+        }),
+      ).toEqual(["README.md"]);
+
+      // CLI with stale --base and --pr-head classifies as skip instead of full.
+      const cliByPrHead = spawnSync(
+        process.execPath,
+        [
+          classifierCli,
+          "--event",
+          "pull_request",
+          "--base",
+          staleBase,
+          "--pr-head",
+          docsPrHead,
+          "--repo-root",
+          repo,
+          "--format",
+          "json",
+        ],
+        { env: cleanEnv, encoding: "utf8" },
+      );
+      expect(cliByPrHead.status, cliByPrHead.stderr).toBe(0);
+      expect(JSON.parse(cliByPrHead.stdout)).toMatchObject({
+        mode: "skip",
+        filesCount: 1,
+      });
+      expect(cliByPrHead.stderr).toContain(
+        `BASE=${staleBase} EFFECTIVE_BASE=${mainTip} HEAD=${mergeHead}`,
+      );
+
+      // CLI with GITHUB_REF=refs/pull/2499/merge (without --pr-head) also resolves.
+      const cliByRef = spawnSync(
+        process.execPath,
+        [
+          classifierCli,
+          "--event",
+          "pull_request",
+          "--base",
+          staleBase,
+          "--repo-root",
+          repo,
+          "--format",
+          "json",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            GITHUB_REF: "refs/pull/2499/merge",
+            GITHUB_EVENT_NAME: "pull_request",
+            GITHUB_SHA: mergeHead,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(cliByRef.status, cliByRef.stderr).toBe(0);
+      expect(JSON.parse(cliByRef.stdout)).toMatchObject({
+        mode: "skip",
+        filesCount: 1,
+      });
+
+      // Contributor `git merge main` commit on a runtime PR MUST fail closed:
+      // HEAD^1 is the PR's runtime commit, HEAD^2 is main; must NOT drop HEAD^1.
+      git(repo, "checkout", "-q", "-b", "runtime-pr", staleBase);
+      mkdirSync(path.join(repo, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        path.join(repo, "apps/web/src/pr-runtime.ts"),
+        "export const runtime = true;\n",
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "feat: runtime edit");
+      git(repo, "merge", "-q", "--no-ff", mainTip, "-m", "chore: merge main");
+      const contributorMergeHead = git(repo, "rev-parse", "HEAD");
+
+      const contributorRun = spawnSync(
+        process.execPath,
+        [
+          classifierCli,
+          "--event",
+          "pull_request",
+          "--base",
+          staleBase,
+          "--pr-head",
+          contributorMergeHead,
+          "--repo-root",
+          repo,
+          "--format",
+          "json",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            GITHUB_REF: "refs/pull/2499/merge",
+            GITHUB_EVENT_NAME: "pull_request",
+            GITHUB_SHA: contributorMergeHead,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(contributorRun.status, contributorRun.stderr).toBe(0);
+      const contributorParsed = JSON.parse(contributorRun.stdout) as {
+        mode: string;
+        triggers: string[];
+      };
+      expect(contributorParsed.mode).toBe("full");
+      expect(contributorParsed.triggers).toContain(
+        "apps/web/src/pr-runtime.ts",
+      );
+
+      // Bare GITHUB_REF=refs/pull/123/merge alone (no merge ref, GITHUB_SHA, or
+      // PR_HEAD_SHA) MUST fail closed and keep the runtime file.
+      const bareRefRun = spawnSync(
+        process.execPath,
+        [
+          classifierCli,
+          "--event",
+          "pull_request",
+          "--base",
+          staleBase,
+          "--repo-root",
+          repo,
+          "--format",
+          "json",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            GITHUB_REF: "refs/pull/123/merge",
+            GITHUB_EVENT_NAME: "pull_request",
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(bareRefRun.status, bareRefRun.stderr).toBe(0);
+      const bareRefParsed = JSON.parse(bareRefRun.stdout) as {
+        mode: string;
+        triggers: string[];
+      };
+      expect(bareRefParsed.mode).toBe("full");
+      expect(bareRefParsed.triggers).toContain("apps/web/src/pr-runtime.ts");
+
+      // Symbolic PR_HEAD_SHA=main MUST fail closed (strict 40-hex OID required).
+      const symbolicPrHeadRun = spawnSync(
+        process.execPath,
+        [
+          classifierCli,
+          "--event",
+          "pull_request",
+          "--base",
+          staleBase,
+          "--pr-head",
+          "main",
+          "--repo-root",
+          repo,
+          "--format",
+          "json",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            GITHUB_REF: "refs/pull/123/merge",
+            GITHUB_EVENT_NAME: "pull_request",
+            GITHUB_SHA: contributorMergeHead,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(symbolicPrHeadRun.status, symbolicPrHeadRun.stderr).toBe(0);
+      const symbolicParsed = JSON.parse(symbolicPrHeadRun.stdout) as {
+        mode: string;
+        triggers: string[];
+      };
+      expect(symbolicParsed.mode).toBe("full");
+      expect(symbolicParsed.triggers).toContain("apps/web/src/pr-runtime.ts");
+
+      // Conflicting GITHUB_SHA alongside a valid 40-hex PR_HEAD_SHA MUST fail closed.
+      const conflictingSha = resolveEffectiveBaseForGit({
+        base: staleBase,
+        head: contributorMergeHead,
+        cwd: repo,
+        env: {
+          ...cleanEnv,
+          GITHUB_REF: "refs/pull/123/merge",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_SHA: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        },
+        prHeadSha: mainTip,
+      });
+      expect(conflictingSha.adjusted).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps runtime changes on a pinned rerun when moving main merged and reverted an earlier PR commit (pinned-57)", () => {
+    const tempDir = mkdtempSync(
+      path.join(tmpdir(), "linger-classify-pinned-57-"),
+    );
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([name]) =>
+          ![
+            "GITHUB_REF",
+            "GITHUB_SHA",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_EVENT_PATH",
+            "PR_HEAD_SHA",
+            "BASE",
+          ].includes(name),
+      ),
+    );
+    const gitEnv = {
+      ...cleanEnv,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    };
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+
+    try {
+      const repo = path.join(tempDir, "repo");
+      execFileSync("git", ["init", "-q", "-b", "main", repo], { env: gitEnv });
+      writeFileSync(path.join(repo, "README.md"), "base\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "chore: initial");
+      const eventBase = git(repo, "rev-parse", "HEAD");
+
+      writeFileSync(path.join(repo, "README.md"), "main A\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "chore: main A");
+      const mergeParentA = git(repo, "rev-parse", "HEAD");
+
+      // PR commits: runtime P followed by docs Q.
+      git(repo, "checkout", "-q", "-b", "feat/pinned-57", mergeParentA);
+      mkdirSync(path.join(repo, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        path.join(repo, "apps/web/src/example.ts"),
+        "export const example = 1;\n",
+      );
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "feat: runtime P");
+      const runtimeCommitP = git(repo, "rev-parse", "HEAD");
+
+      writeFileSync(path.join(repo, "README.md"), "docs Q\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "docs: Q");
+      const prHeadQ = git(repo, "rev-parse", "HEAD");
+
+      // Pinned synthetic PR merge M = merge(A, Q).
+      git(repo, "checkout", "-q", "--detach", mergeParentA);
+      git(
+        repo,
+        "merge",
+        "-q",
+        "--no-ff",
+        prHeadQ,
+        "-m",
+        `Merge ${prHeadQ} into ${mergeParentA}`,
+      );
+      const pinnedMergeM = git(repo, "rev-parse", "HEAD");
+      git(repo, "update-ref", "refs/remotes/pull/2499/merge", pinnedMergeM);
+
+      // Advance main 55 unrelated commits, merge P, then revert P.
+      git(repo, "checkout", "-q", "main");
+      mkdirSync(path.join(repo, "docs"), { recursive: true });
+      for (let i = 0; i < 55; i += 1) {
+        writeFileSync(
+          path.join(repo, `docs/unrelated-${String(i).padStart(2, "0")}.md`),
+          `note ${i}\n`,
+        );
+        git(repo, "add", ".");
+        git(repo, "commit", "-q", "-m", `docs: unrelated ${i}`);
+      }
+      git(repo, "merge", "-q", "--no-ff", runtimeCommitP, "-m", "merge: P");
+      git(repo, "revert", "--no-edit", runtimeCommitP);
+      const movingMainTip = git(repo, "rev-parse", "HEAD");
+      expect(git(repo, "merge-base", movingMainTip, pinnedMergeM)).toBe(
+        runtimeCommitP,
+      );
+
+      // Check out pinned merge M as actions/checkout@v7 does on rerun.
+      git(repo, "checkout", "-q", "--detach", pinnedMergeM);
+
+      const rerunEnv = {
+        ...cleanEnv,
+        GITHUB_REF: "refs/pull/2499/merge",
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_SHA: pinnedMergeM,
+      };
+
+      for (const baseInput of [eventBase, movingMainTip, "main"]) {
+        const cli = spawnSync(
+          process.execPath,
+          [
+            classifierCli,
+            "--event",
+            "pull_request",
+            "--base",
+            baseInput,
+            "--pr-head",
+            prHeadQ,
+            "--repo-root",
+            repo,
+            "--format",
+            "json",
+          ],
+          { env: rerunEnv, encoding: "utf8" },
+        );
+        expect(cli.status, `base=${baseInput}: ${cli.stderr}`).toBe(0);
+        const parsed = JSON.parse(cli.stdout) as {
+          mode: string;
+          filesCount: number;
+          triggers: string[];
+        };
+        expect(parsed.mode, `base=${baseInput}`).toBe("full");
+        expect(parsed.filesCount, `base=${baseInput}`).toBe(2);
+        expect(parsed.triggers, `base=${baseInput}`).toContain(
+          "apps/web/src/example.ts",
+        );
+        expect(cli.stderr, `base=${baseInput}`).toContain(
+          `BASE=${baseInput} EFFECTIVE_BASE=${mergeParentA} HEAD=${pinnedMergeM}`,
+        );
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("public-repo self-hosted runner defense-in-depth & workflow fast-track invariants", () => {
@@ -854,6 +1276,27 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     const aggRun = String(aggregator?.steps?.[0]?.run ?? "");
     expect(aggRun).toContain('if [ "$CLASSIFY_QUICK_RESULT" != success ]');
     expect(aggRun).toContain('if [ "$VERIFY_FULL_RESULT" != success ]');
+
+    // Both jobs keep pinned pull_request.base.sha as fallback BASE (never
+    // moving origin/<base_ref>, which can distort merge-base on pinned reruns)
+    // and pass PR_HEAD_SHA so the scripts bind verified synthetic PR merges to
+    // HEAD^1 before any merge-base calculation.
+    for (const [label, job] of [
+      ["classify-and-quick", fastJob],
+      ["verify-full", fullJob],
+    ] as const) {
+      const baseExpr = String(job?.env?.BASE ?? "");
+      expect(baseExpr, label).toContain("github.event.pull_request.base.sha");
+      expect(baseExpr, label).not.toContain(
+        "format('origin/{0}', github.base_ref)",
+      );
+      expect(String(job?.env?.PR_HEAD_SHA ?? ""), label).toContain(
+        "github.event.pull_request.head.sha",
+      );
+    }
+    expect(String(fastSteps[classifyIndex]?.run ?? "")).toContain(
+      '--pr-head "$PR_HEAD_SHA"',
+    );
   });
 
   it("keeps evolution-ratchet.yml pull_request unfiltered so live-repo ratchets cover all PRs", () => {

@@ -10,6 +10,7 @@ import (
 // A trigger takes exactly the listener shapes the proactive installer writes,
 // normalized; anything else is invalid.
 func TestParseTriggerSpecAcceptsOnlyInstalledShapes(t *testing.T) {
+	t.Parallel()
 	specs, canonical, err := parseTriggerSpec(json.RawMessage(`[
 		{"type":"slack","account":" conn_slack ","channel":"*","match":{"kind":"mention"}},
 		{"type":"gmail","account":"conn_gmail","match":{"label_id":"INBOX"}},
@@ -53,6 +54,7 @@ func TestParseTriggerSpecAcceptsOnlyInstalledShapes(t *testing.T) {
 }
 
 func TestMatchEventAppliesTheSpecFilter(t *testing.T) {
+	t.Parallel()
 	inbox := ListenerSpec{Type: ListenerGmail, Match: &ListenerMatch{LabelID: "INBOX"}}
 	calendar := ListenerSpec{Type: ListenerGCal, Events: []string{"created", "cancelled"}}
 	outlookCalendar := ListenerSpec{Type: ListenerOutlookCalendar, Events: []string{"created", "cancelled"}}
@@ -82,6 +84,7 @@ func TestMatchEventAppliesTheSpecFilter(t *testing.T) {
 
 // A listener Routine is listed by its connection provider.
 func TestListenerOfNamesTheProvider(t *testing.T) {
+	t.Parallel()
 	for trigger, want := range map[string]string{
 		`[{"type":"gcal","account":"a","events":["created"]}]`:                                              "google_calendar",
 		`[{"type":"outlook_calendar","account":"a","events":["created"]}]`:                                  "outlook_calendar",

@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import { usePinnedGlance } from "./glance-preview-lingerx";
 import { IdleSideChatsDialog } from "./safe-cleanup-lingerx/idle-side-chats-dialog";
 import { useRoomRenderTiming } from "./room-render-timing";

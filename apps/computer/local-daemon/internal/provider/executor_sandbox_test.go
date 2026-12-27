@@ -66,6 +66,66 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 	}
 }
 
+func TestBuildOperationSandboxPolicyGatewayIsolatesGitConfigAndLease(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	xdg := filepath.Join(root, "xdg")
+	leaseConfig := filepath.Join(root, "lease", "gitconfig", "config")
+	authHeader := filepath.Join(root, "lease", "auth-header")
+	spec := OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "codex",
+		WorkingDirectory: workDir,
+		Environment:      map[string]string{"XDG_CONFIG_HOME": xdg},
+		GitGateway: &GitGatewayBinding{
+			GlobalConfigPath: leaseConfig,
+			AuthHeaderPath:   authHeader,
+		},
+	}
+	gatewayDeniedPaths := []string{
+		filepath.Join(hostHome, ".gitconfig"),
+		filepath.Join(hostHome, ".config", "git", "config"),
+		filepath.Join(xdg, "git", "config"),
+	}
+	if runtime.GOOS != "windows" {
+		gatewayDeniedPaths = append(gatewayDeniedPaths, "/etc/gitconfig")
+	}
+	if runtime.GOOS == "darwin" {
+		gatewayDeniedPaths = append(gatewayDeniedPaths,
+			"/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+			"/usr/local/etc/gitconfig",
+			"/opt/homebrew/etc/gitconfig",
+		)
+	}
+	normal, _ := buildOperationSandboxPolicy(OperationSpec{OperationKind: "run.start", Provider: "codex"}, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	for _, path := range gatewayDeniedPaths {
+		if slices.Contains(normal.DeniedPaths, path) {
+			t.Fatalf("non-gateway policy denies gateway-only git config %q: %v", path, normal.DeniedPaths)
+		}
+	}
+	policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if policy == nil {
+		t.Fatal("expected gateway sandbox policy")
+	}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("gateway policy.Validate: %v", err)
+	}
+	for _, path := range gatewayDeniedPaths {
+		if !slices.Contains(policy.DeniedPaths, path) {
+			t.Fatalf("gateway policy missing denied git config %q: %v", path, policy.DeniedPaths)
+		}
+	}
+	if !slices.Contains(policy.WritablePaths, filepath.Dir(leaseConfig)) {
+		t.Fatalf("gateway policy missing writable lease config dir %q: %v", filepath.Dir(leaseConfig), policy.WritablePaths)
+	}
+	if !slices.Contains(policy.ReadOnlyPaths, authHeader) {
+		t.Fatalf("gateway policy missing readable auth header %q: %v", authHeader, policy.ReadOnlyPaths)
+	}
+}
+
 func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "home")

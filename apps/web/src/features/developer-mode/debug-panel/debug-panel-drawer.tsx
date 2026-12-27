@@ -851,9 +851,13 @@ export function DebugPanelDrawer() {
     >
       <button
         aria-label={t(m.closeDrawer)}
-        className="fixed inset-0 cursor-default bg-(--app-overlay) backdrop-blur-[2px]"
+        className="fixed inset-0 cursor-default bg-(--app-overlay)"
         data-voice-close=""
         onClick={closeDebugPanel}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
         tabIndex={-1}
         type="button"
       />
@@ -913,163 +917,186 @@ export function DebugPanelDrawer() {
         {/* Body (allows vertical scroll on narrow viewports, split scroll on desktop) */}
         <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-4 lg:overflow-hidden">
           {activeTab === "traces" ? (
-            <div className="grid min-h-0 grid-cols-1 gap-3 lg:h-full lg:grid-cols-12">
-              {/* Trace list */}
-              <div className="flex max-h-60 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-3 lg:max-h-none">
-                <div className="space-y-2 border-b border-border p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">
-                      {t(m.tracesListTitle)}
-                    </span>
-                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                      {traceEntries.length}
-                    </span>
+            traceEntries.length === 0 &&
+            !effectiveTarget &&
+            !traceSearch.trim() &&
+            traceStatusFilter === "all" &&
+            !roomRunsQuery.isError ? (
+              <div
+                className="flex h-full min-h-64 flex-col items-center justify-center rounded-xl border border-border bg-card p-8 text-center"
+                data-testid="developer-debug-traces-empty"
+              >
+                <Icon
+                  className="text-muted-foreground"
+                  icon={Activity01Icon}
+                  size={22}
+                />
+                <p className="mt-2.5 text-sm font-semibold text-foreground">
+                  {t(m.tracesEmptyTitle)}
+                </p>
+                <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                  {t(m.tracesEmptyBody)}
+                </p>
+              </div>
+            ) : (
+              <div className="grid min-h-0 grid-cols-1 gap-3 lg:h-full lg:grid-cols-12">
+                {/* Trace list */}
+                <div className="flex max-h-60 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-3 lg:max-h-none">
+                  <div className="space-y-2 border-b border-border p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-foreground">
+                        {t(m.tracesListTitle)}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {traceEntries.length}
+                      </span>
+                    </div>
+                    <div className="relative">
+                      <Icon
+                        className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+                        icon={Search01Icon}
+                        size={12}
+                      />
+                      <input
+                        aria-label={t(m.tracesSearchPlaceholder)}
+                        className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onChange={(event) => setTraceSearch(event.target.value)}
+                        placeholder={t(m.tracesSearchPlaceholder)}
+                        type="search"
+                        value={traceSearch}
+                      />
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {(["all", "running", "failed"] as const).map((status) => (
+                        <button
+                          aria-pressed={traceStatusFilter === status}
+                          className={cn(
+                            "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                            traceStatusFilter === status
+                              ? "bg-accent text-foreground"
+                              : "text-muted-foreground hover:bg-muted",
+                          )}
+                          key={status}
+                          onClick={() => setTraceStatusFilter(status)}
+                          type="button"
+                        >
+                          {status === "all"
+                            ? t(m.tracesFilterAll)
+                            : status === "running"
+                              ? t(m.tracesFilterRunning)
+                              : t(m.tracesFilterFailed)}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="relative">
-                    <Icon
-                      className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
-                      icon={Search01Icon}
-                      size={12}
-                    />
-                    <input
-                      aria-label={t(m.tracesSearchPlaceholder)}
-                      className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onChange={(event) => setTraceSearch(event.target.value)}
-                      placeholder={t(m.tracesSearchPlaceholder)}
-                      type="search"
-                      value={traceSearch}
-                    />
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {(["all", "running", "failed"] as const).map((status) => (
-                      <button
-                        aria-pressed={traceStatusFilter === status}
-                        className={cn(
-                          "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                          traceStatusFilter === status
-                            ? "bg-accent text-foreground"
-                            : "text-muted-foreground hover:bg-muted",
-                        )}
-                        key={status}
-                        onClick={() => setTraceStatusFilter(status)}
-                        type="button"
+
+                  <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
+                    {roomRunsQuery.isError ? (
+                      <p
+                        className="mb-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-[11px] text-(--app-status-danger-text)"
+                        data-testid="developer-debug-runs-error"
+                        role="alert"
                       >
-                        {status === "all"
-                          ? t(m.tracesFilterAll)
-                          : status === "running"
-                            ? t(m.tracesFilterRunning)
-                            : t(m.tracesFilterFailed)}
-                      </button>
-                    ))}
+                        {t(m.tracesRoomLoadFailed)}
+                      </p>
+                    ) : null}
+                    {traceEntries.length === 0 ? (
+                      <div className="px-3 py-8 text-center">
+                        <p className="text-xs font-medium text-foreground">
+                          {t(m.tracesEmptyTitle)}
+                        </p>
+                        <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+                          {t(m.tracesEmptyBody)}
+                        </p>
+                      </div>
+                    ) : (
+                      <ul className="space-y-1">
+                        {traceEntries.map((entry) => {
+                          const selected = effectiveTarget?.id === entry.id;
+                          return (
+                            <li key={entry.id}>
+                              <button
+                                className={cn(
+                                  "flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                                  selected
+                                    ? "bg-accent text-foreground"
+                                    : "text-foreground/90 hover:bg-muted/60",
+                                )}
+                                onClick={() => selectTraceTarget(entry)}
+                                type="button"
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="truncate font-medium">
+                                    {entry.agentName}
+                                  </span>
+                                  {entry.status ? (
+                                    <StatusPill
+                                      tone={
+                                        entry.status === "aborted"
+                                          ? "warning"
+                                          : entry.status === "active"
+                                            ? "info"
+                                            : "neutral"
+                                      }
+                                    >
+                                      {entry.status}
+                                    </StatusPill>
+                                  ) : null}
+                                </div>
+                                <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                  {entry.title ?? entry.id}
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </div>
                 </div>
 
-                <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
-                  {roomRunsQuery.isError ? (
-                    <p
-                      className="mb-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-[11px] text-(--app-status-danger-text)"
-                      data-testid="developer-debug-runs-error"
-                      role="alert"
-                    >
-                      {t(m.tracesRoomLoadFailed)}
-                    </p>
-                  ) : null}
-                  {traceEntries.length === 0 ? (
-                    <div className="px-3 py-8 text-center">
-                      <p className="text-xs font-medium text-foreground">
+                {/* Trace Inspector detail */}
+                <div className="min-h-0 lg:col-span-9">
+                  {!effectiveTarget ? (
+                    <div className="flex h-full flex-col items-center justify-center rounded-xl border border-border bg-card p-8 text-center">
+                      <Icon
+                        className="text-muted-foreground"
+                        icon={Activity01Icon}
+                        size={22}
+                      />
+                      <p className="mt-2.5 text-sm font-semibold text-foreground">
                         {t(m.tracesEmptyTitle)}
                       </p>
-                      <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+                      <p className="mt-1 max-w-md text-xs text-muted-foreground">
                         {t(m.tracesEmptyBody)}
                       </p>
                     </div>
+                  ) : traceStillLoading ? (
+                    <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
+                      {t(m.tracesLoading)}
+                    </div>
+                  ) : traceBothFailed ? (
+                    <div
+                      className="flex h-full items-center justify-center rounded-xl border border-(--app-status-danger-border) bg-card p-8 text-xs text-(--app-status-danger-text)"
+                      data-testid="developer-trace-load-error"
+                      role="alert"
+                    >
+                      {t(m.tracesLoadFailed)}
+                    </div>
+                  ) : builtTrace ? (
+                    <TraceInspectorView
+                      key={builtTrace.traceId}
+                      trace={builtTrace}
+                      unlinkedRunNotice={unlinkedRunNotice}
+                    />
                   ) : (
-                    <ul className="space-y-1">
-                      {traceEntries.map((entry) => {
-                        const selected = effectiveTarget?.id === entry.id;
-                        return (
-                          <li key={entry.id}>
-                            <button
-                              className={cn(
-                                "flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                                selected
-                                  ? "bg-accent text-foreground"
-                                  : "text-foreground/90 hover:bg-muted/60",
-                              )}
-                              onClick={() => selectTraceTarget(entry)}
-                              type="button"
-                            >
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className="truncate font-medium">
-                                  {entry.agentName}
-                                </span>
-                                {entry.status ? (
-                                  <StatusPill
-                                    tone={
-                                      entry.status === "aborted"
-                                        ? "warning"
-                                        : entry.status === "active"
-                                          ? "info"
-                                          : "neutral"
-                                    }
-                                  >
-                                    {entry.status}
-                                  </StatusPill>
-                                ) : null}
-                              </div>
-                              <span className="truncate font-mono text-[10.5px] text-muted-foreground">
-                                {entry.title ?? entry.id}
-                              </span>
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                    <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
+                      {t(m.tracesLoadFailed)}
+                    </div>
                   )}
                 </div>
               </div>
-
-              {/* Trace Inspector detail */}
-              <div className="min-h-0 lg:col-span-9">
-                {!effectiveTarget ? (
-                  <div className="flex h-full flex-col items-center justify-center rounded-xl border border-border bg-card p-8 text-center">
-                    <Icon
-                      className="text-muted-foreground"
-                      icon={Activity01Icon}
-                      size={22}
-                    />
-                    <p className="mt-2.5 text-sm font-semibold text-foreground">
-                      {t(m.tracesEmptyTitle)}
-                    </p>
-                    <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                      {t(m.tracesEmptyBody)}
-                    </p>
-                  </div>
-                ) : traceStillLoading ? (
-                  <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
-                    {t(m.tracesLoading)}
-                  </div>
-                ) : traceBothFailed ? (
-                  <div
-                    className="flex h-full items-center justify-center rounded-xl border border-(--app-status-danger-border) bg-card p-8 text-xs text-(--app-status-danger-text)"
-                    data-testid="developer-trace-load-error"
-                    role="alert"
-                  >
-                    {t(m.tracesLoadFailed)}
-                  </div>
-                ) : builtTrace ? (
-                  <TraceInspectorView
-                    key={builtTrace.traceId}
-                    trace={builtTrace}
-                    unlinkedRunNotice={unlinkedRunNotice}
-                  />
-                ) : (
-                  <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
-                    {t(m.tracesLoadFailed)}
-                  </div>
-                )}
-              </div>
-            </div>
+            )
           ) : activeTab === "runtime" ? (
             <div className="workspace-scrollbar h-full space-y-4 overflow-y-auto pr-1">
               {/* Quick Actions */}

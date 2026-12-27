@@ -91,6 +91,7 @@ interface VoiceMediaController {
     fun setMuted(muted: Boolean)
     fun setSpeakerOn(enabled: Boolean)
     fun setCaptionsVisible(visible: Boolean)
+    fun setMeterActive(active: Boolean) {}
     fun disconnect()
     fun beginPreparing() {}
     fun reportPreparationError(code: String?, message: String?) {}

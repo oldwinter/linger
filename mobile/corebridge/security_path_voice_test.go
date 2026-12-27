@@ -13,6 +13,7 @@ import (
 )
 
 func TestCoreBridgeRejectsPathTraversalAndNULInRoutinesRoomsAndDocs1360_1410(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -147,6 +148,7 @@ func TestCoreBridgeRejectsPathTraversalAndNULInRoutinesRoomsAndDocs1360_1410(t *
 }
 
 func TestVoicePrepareSessionBlockedWhileBiometricLocked1379(t *testing.T) {
+	t.Parallel()
 	// 1. Demo mode while biometric locked must fail closed with BIOMETRIC_LOCKED.
 	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir(), Platform: "android"})
 	rtDemo, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})

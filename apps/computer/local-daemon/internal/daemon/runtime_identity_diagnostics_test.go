@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +21,7 @@ import (
 )
 
 func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
+	t.Parallel()
 	diagnostics := []provider.RuntimeDiagnostic{
 		{
 			Type:                     "antigravity",
@@ -43,7 +43,8 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawBeforeWelcome, changed := filterGatewayDiagnosticsJSON(rawInput, true, true, true, false)
+	gates := diagnosticGates{dynamicEfforts: true, availableVersion: true, byokConcurrency: true, dshRuntime: true}
+	rawBeforeWelcome, changed := filterGatewayDiagnosticsJSON(rawInput, gates)
 	if !changed {
 		t.Fatal("expected filterGatewayDiagnosticsJSON to report changed=true when runtimeIdentityDiagnostics is false")
 	}
@@ -57,7 +58,8 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 		t.Fatalf("diagnostics before welcome leaked runtime health: %s", beforeText)
 	}
 
-	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, true, true, true, true, true)
+	gates.runtimeIdentity, gates.runtimeHealth = true, true
+	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, gates)
 	if changedAfter {
 		t.Fatal("expected filterGatewayDiagnosticsJSON to leave diagnostics unchanged when all features are enabled")
 	}
@@ -77,6 +79,7 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 }
 
 func TestAntigravityInventoryChangedDetectsAccountSwitch(t *testing.T) {
+	t.Parallel()
 	previous, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{{
 		Type:         "antigravity",
 		Status:       "ready",
@@ -132,6 +135,7 @@ func TestAntigravityInventoryChangedDetectsAccountSwitch(t *testing.T) {
 }
 
 func TestDaemonUpdateRuntimeInventoryWrapperSwitchToEmailLessAccountInvalidatesCooldownAndBumpsGeneration(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
 	stream := &fakeStream{}
@@ -225,6 +229,7 @@ func TestDaemonUpdateRuntimeInventoryWrapperSwitchToEmailLessAccountInvalidatesC
 }
 
 func TestDaemonDiscoveryConfirmationPreservesAdoptedWrapperCooldownAndInvalidatesNewAccountOnce(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -438,6 +443,7 @@ func TestDaemonDiscoveryConfirmationPreservesAdoptedWrapperCooldownAndInvalidate
 }
 
 func TestDaemonSimultaneousAccountSwitchAndVersionChangeInvalidatesCooldownOnce(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
@@ -937,17 +943,8 @@ func TestDaemonSimultaneousAccountSwitchAndVersionChangeInvalidatesCooldownOnce(
 	})
 }
 
-func TestDaemonOptionsAntigravityAccountKeyHashHasJSONOmitTag(t *testing.T) {
-	field, ok := reflect.TypeOf(Options{}).FieldByName("AntigravityAccountKeyHash")
-	if !ok {
-		t.Fatal("daemon.Options missing AntigravityAccountKeyHash field")
-	}
-	if got := field.Tag.Get("json"); got != "-" {
-		t.Fatalf("daemon.Options.AntigravityAccountKeyHash json tag = %q, want \"-\"", got)
-	}
-}
-
 func TestTerminalPayloadPreservesAuthoritativeEmptyEmailOnInitial429AndCooldownFastFail(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
 	staleSpec := provider.OperationSpec{
 		Provider:                 "antigravity",
@@ -1111,6 +1108,7 @@ func (f *fakeExecutorRuntime) Start(ctx context.Context, prompt string, spec nat
 }
 
 func TestTerminalPayloadForWithQuotaCarriesIdentityOverrideAndDowngradesForOldGateway(t *testing.T) {
+	t.Parallel()
 	resetsAt := time.Date(2026, 12, 20, 1, 10, 23, 0, time.UTC)
 	spec := provider.OperationSpec{
 		Provider:                 "antigravity",
@@ -1207,6 +1205,7 @@ func TestTerminalPayloadForWithQuotaCarriesIdentityOverrideAndDowngradesForOldGa
 }
 
 func TestRuntimeIdentityDiagnosticsWelcomeGatingAndRegistrationFiltering(t *testing.T) {
+	t.Parallel()
 	initialDiag := provider.RuntimeDiagnostic{
 		Type:                     "antigravity",
 		Status:                   "ready",

@@ -7,6 +7,7 @@ import (
 )
 
 func TestProjectionDropsUserHooksAndTrust(t *testing.T) {
+	t.Parallel()
 	home, opts := projectionFixture(t)
 	projectionWrite(t, filepath.Join(opts.SharedHome, "config.toml"), `model='fixture'
 [hooks]
