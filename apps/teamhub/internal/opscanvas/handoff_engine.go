@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 )
 
-type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string)
+type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string, error)
 
 type handoffWireEngine struct {
 	store            *sidecarStore
@@ -905,8 +905,29 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 
 				// Honor paused Project Context Zones cleanly: halt new dispatches
 				// originating from or targeting any paused zone without firing.
+				// Fail closed on read/lock errors so paused zones can never be bypassed.
 				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-					if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, w.Source, w.Target); zonePaused {
+					zonePaused, pausedZoneID, pauseErr := pauseChecker(tenantID, w.AccountID, w.Source, w.Target)
+					if pauseErr != nil {
+						run := persistedHandoffRun{
+							OperationID:   opID,
+							SourceEventID: event.SourceEventID,
+							Status:        HandoffRunStatusFailed,
+							HopCount:      0,
+							ReasonCode:    "zone_pause_check_failed",
+							Message:       "Handoff halted: unable to verify project zone pause state",
+							CreatedAt:     now,
+							UpdatedAt:     now,
+						}
+						rec := run.toReceipt()
+						w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+						w.LastRunReceipt = &rec
+						w.UpdatedAt = now
+						immediateReceipts = append(immediateReceipts, rec)
+						mutatedInPhase1 = true
+						continue
+					}
+					if zonePaused {
 						msg := fmt.Sprintf("Handoff paused because project zone %s is paused", pausedZoneID)
 						cancelledAt := now
 						run := persistedHandoffRun{
@@ -1031,8 +1052,13 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				// Defense-in-depth send-back circuit breaker guard across automated
 				// upstream regenerations on the same chain: if a prior run on this
 				// wire & chain already tripped the breaker, refuse infinite loops.
+				// Preserve the snapshotted run-level sendBackLimit across regenerations
+				// on the same chain so mutating the wire cannot expand an in-flight cap.
 				effectiveSendBackLimit := clampSendBackLimit(w.SendBackLimit)
-				priorSendBackCount, priorTripped, priorHistory := carryForwardSendBackState(w.Runs, lineage.ChainID)
+				priorSendBackCount, priorLimit, priorTripped, priorHistory := carryForwardSendBackState(w.Runs, lineage.ChainID)
+				if priorLimit >= MinSendBackLimit && priorLimit <= MaxSendBackLimit {
+					effectiveSendBackLimit = priorLimit
+				}
 				if priorTripped || (w.YouReview && priorSendBackCount >= effectiveSendBackLimit && priorSendBackCount > 0 && hasTrippedChainRun(w.Runs, lineage.ChainID)) {
 					msg := fmt.Sprintf("Handoff halted: send-back circuit breaker already tripped (%d/%d) on chain %s", priorSendBackCount, effectiveSendBackLimit, lineage.ChainID)
 					run := persistedHandoffRun{
@@ -1192,7 +1218,24 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				return nil
 			}
 			if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-				if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, w.Source, w.Target); zonePaused {
+				zonePaused, pausedZoneID, pauseErr := pauseChecker(tenantID, w.AccountID, w.Source, w.Target)
+				if pauseErr != nil {
+					r.Status = HandoffRunStatusFailed
+					r.ReasonCode = "zone_pause_check_failed"
+					r.Message = "Handoff halted: unable to verify project zone pause state"
+					r.UpdatedAt = now
+					rec := r.toReceipt()
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+					if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+						return writeErr
+					}
+					finalReceipts = append(finalReceipts, rec)
+					publishedAny = true
+					return nil
+				}
+				if zonePaused {
 					r.Status = HandoffRunStatusCancelled
 					r.ReasonCode = "zone_paused"
 					r.Message = SanitizeSingleLine(fmt.Sprintf("Cancelled because project zone %s is paused", pausedZoneID), MaxSummaryRunes)
@@ -1255,7 +1298,9 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				}
 				r.Status = HandoffRunStatusAwaitingReview
 				r.ApprovalRequestID = reviewID
-				r.SendBackLimit = clampSendBackLimit(w.SendBackLimit)
+				if r.SendBackLimit < MinSendBackLimit || r.SendBackLimit > MaxSendBackLimit {
+					r.SendBackLimit = clampSendBackLimit(w.SendBackLimit)
+				}
 				r.ReasonCode = reason
 				r.Message = "Awaiting owner review: approve to advance downstream or send back for revision"
 				if len(cand.risk.Flags) > 0 {
@@ -1456,7 +1501,11 @@ func (e *handoffWireEngine) ApproveRun(
 			return nil
 		}
 		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-			if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
+			zonePaused, pausedZoneID, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target)
+			if pauseErr != nil {
+				return pauseErr
+			}
+			if zonePaused {
 				return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
 			}
 		}
@@ -1469,7 +1518,7 @@ func (e *handoffWireEngine) ApproveRun(
 				WireID:        w.WireID,
 				OperationID:   r.OperationID,
 				SendBackCount: r.SendBackCount,
-				SendBackLimit: clampSendBackLimit(w.SendBackLimit),
+				SendBackLimit: effectiveRunSendBackLimit(r.SendBackLimit, w.SendBackLimit),
 				Status:        r.Status,
 			}
 		case HandoffRunStatusAwaitingApproval, HandoffRunStatusAwaitingReview:
@@ -1775,8 +1824,11 @@ func (e *handoffWireEngine) SendBackRun(
 			return ErrHandoffRunNotFound
 		}
 		r := &w.Runs[runIdx]
-		limit := clampSendBackLimit(w.SendBackLimit)
-		if r.SendBackLimit <= 0 || r.SendBackLimit > MaxSendBackLimit {
+		// Always enforce the run's persisted snapshotted SendBackLimit (clamped
+		// 1..5); only fall back to the wire/default limit for legacy pre-Phase-3
+		// runs that lack a snapshotted cap.
+		limit := effectiveRunSendBackLimit(r.SendBackLimit, w.SendBackLimit)
+		if r.SendBackLimit < MinSendBackLimit || r.SendBackLimit > MaxSendBackLimit {
 			r.SendBackLimit = limit
 		}
 
@@ -1805,7 +1857,11 @@ func (e *handoffWireEngine) SendBackRun(
 		}
 
 		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
-			if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
+			zonePaused, pausedZoneID, pauseErr := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target)
+			if pauseErr != nil {
+				return pauseErr
+			}
+			if zonePaused {
 				return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
 			}
 		}
@@ -1959,18 +2015,31 @@ func (e *handoffWireEngine) SendBackRun(
 	return finalResult, nil
 }
 
-func carryForwardSendBackState(runs []persistedHandoffRun, chainID string) (int, bool, []HandoffSendBackRecord) {
+func effectiveRunSendBackLimit(runLimit, wireLimit int) int {
+	if runLimit >= MinSendBackLimit && runLimit <= MaxSendBackLimit {
+		return runLimit
+	}
+	return clampSendBackLimit(wireLimit)
+}
+
+func carryForwardSendBackState(runs []persistedHandoffRun, chainID string) (int, int, bool, []HandoffSendBackRecord) {
 	if strings.TrimSpace(chainID) == "" {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	var (
 		maxCount int
+		minLimit int
 		tripped  bool
 		bestHist []HandoffSendBackRecord
 	)
 	for _, run := range runs {
 		if run.ChainID != chainID {
 			continue
+		}
+		if run.SendBackLimit >= MinSendBackLimit && run.SendBackLimit <= MaxSendBackLimit {
+			if minLimit == 0 || run.SendBackLimit < minLimit {
+				minLimit = run.SendBackLimit
+			}
 		}
 		if run.CircuitBreakerTripped || run.Status == HandoffRunStatusNeedsYouEscalated {
 			tripped = true
@@ -1982,7 +2051,7 @@ func carryForwardSendBackState(runs []persistedHandoffRun, chainID string) (int,
 			}
 		}
 	}
-	return maxCount, tripped, bestHist
+	return maxCount, minLimit, tripped, bestHist
 }
 
 func hasTrippedChainRun(runs []persistedHandoffRun, chainID string) bool {

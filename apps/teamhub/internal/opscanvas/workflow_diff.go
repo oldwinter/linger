@@ -286,14 +286,14 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 		}
 		return fmt.Sprintf("%s->%s:%s", h.From, h.To, tr)
 	}
+	// Monotonic review gate: a handoff may add you_review: true, never disable
+	// a source step's you_review: true.
 	effectiveHandoffReview := func(h WorkflowHandoff, stepMap map[string]WorkflowStep) bool {
-		if h.YouReview != nil {
-			return *h.YouReview
-		}
+		stepRev := false
 		if s, ok := stepMap[h.From]; ok {
-			return s.YouReview
+			stepRev = s.YouReview
 		}
-		return false
+		return stepRev || (h.YouReview != nil && *h.YouReview)
 	}
 	effectiveHandoffSendBack := func(h WorkflowHandoff, stepMap map[string]WorkflowStep) int {
 		if h.SendBackLimit != nil {
@@ -356,12 +356,18 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 
 		case inPrev && !inNext:
 			result.Summary.HandoffsRemoved++
+			impact := WorkflowDiffRiskLow
+			if effectiveHandoffReview(oldH, prevSteps) {
+				impact = WorkflowDiffRiskElevated
+				addReason("review_gate_removed", oldH.From, key, "you_review",
+					fmt.Sprintf("Removed handoff %s that enforced a you_review gate", key))
+			}
 			addChange(WorkflowDiffChange{
 				Kind:        "handoff_removed",
 				StepID:      oldH.From,
 				HandoffKey:  key,
 				BeforeValue: key,
-				RiskImpact:  WorkflowDiffRiskLow,
+				RiskImpact:  impact,
 				Message:     fmt.Sprintf("Removed handoff %s", key),
 			})
 

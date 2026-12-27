@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -920,5 +922,429 @@ handoffs: []
 				t.Fatalf("expected reason code %q, got: %+v", tc.wantReason, diff.Reasons)
 			}
 		})
+	}
+}
+
+func TestP1_1_HandoffCannotDisableSourceStepYouReview(t *testing.T) {
+	// 1. Parser/validator rejects contradictory sourceStep.you_review=true + handoff.you_review=false.
+	bypassYAML := strings.Replace(
+		sampleEverydayWorkflowYAML,
+		"    you_review: true\n    send_back_limit: 3\n    max_hops: 5",
+		"    you_review: false\n    send_back_limit: 3\n    max_hops: 5",
+		1,
+	)
+	_, err := ParseWorkflowYAML(bypassYAML)
+	if err == nil {
+		t.Fatal("expected ParseWorkflowYAML to reject handoff you_review: false overriding source step you_review: true")
+	}
+	var valErr *WorkflowValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected WorkflowValidationError, got %T: %v", err, err)
+	}
+	found := false
+	for _, issue := range valErr.Issues {
+		if issue.Code == "review_gate_bypass_forbidden" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected review_gate_bypass_forbidden issue, got: %+v", valErr.Issues)
+	}
+
+	// 2. Defense-in-depth in DiffWorkflowTemplates: monotonic OR ensures a handoff
+	//    with you_review=false never disables a source step's you_review=true.
+	fVal := false
+	baseTpl := WorkflowTemplate{
+		SchemaVersion: "1",
+		ID:            "monotonic-test",
+		Name:          "Monotonic Review Test",
+		Steps: []WorkflowStep{
+			{ID: "s1", Name: "Draft", HandIn: WorkflowHandInNote, YouReview: true, SendBackLimit: 3, Prompt: "Draft note."},
+			{ID: "s2", Name: "Share", HandIn: WorkflowHandInDocument, YouReview: false, SendBackLimit: 3, Prompt: "Share note."},
+		},
+		Handoffs: []WorkflowHandoff{
+			{From: "s1", To: "s2", Trigger: HandoffTriggerOnComplete, YouReview: &fVal, MaxHops: 5},
+		},
+	}
+	// If we now flip s1.YouReview true -> false, effective review transitions true -> false -> elevated!
+	nextTpl := baseTpl
+	nextTpl.Steps = append([]WorkflowStep(nil), baseTpl.Steps...)
+	nextTpl.Steps[0].YouReview = false
+	diff := DiffWorkflowTemplates(baseTpl, nextTpl, "prev", "next")
+	if diff.RiskLevel != WorkflowDiffRiskElevated {
+		t.Fatalf("expected elevated risk when disabling step you_review despite handoff false, got %s", diff.RiskLevel)
+	}
+	foundHandoffReason := false
+	for _, r := range diff.Reasons {
+		if r.Code == "review_gate_removed" && r.HandoffKey == "s1->s2:on_complete" {
+			foundHandoffReason = true
+			break
+		}
+	}
+	if !foundHandoffReason {
+		t.Fatalf("expected handoff-level review_gate_removed reason via monotonic OR, got: %+v", diff.Reasons)
+	}
+}
+
+func TestP1_2_PersistedRunSendBackLimitNotBypassedByWireMutation(t *testing.T) {
+	ctx := context.Background()
+	var upstreamCount atomic.Int32
+	svc, scope := newPhase3TestService(t, phase3SampleRawState(), func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+		if ev.IsSendBack {
+			upstreamCount.Add(1)
+		}
+		return HandoffDispatchReceipt{MessageID: newRandomHexID("msg")}, nil
+	})
+
+	youRev := true
+	initialLimit := 2
+	created, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_team"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Deliver weekly brief",
+		YouReview:             &youRev,
+		SendBackLimit:         &initialLimit,
+	})
+	if err != nil {
+		t.Fatalf("CreateHandoffWire failed: %v", err)
+	}
+
+	receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      scope.TenantID,
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "ev-p1-2-limit",
+	})
+	if err != nil || len(receipts) != 1 || receipts[0].Status != HandoffRunStatusAwaitingReview {
+		t.Fatalf("TriggerHandoff unexpected: err=%v receipts=%+v", err, receipts)
+	}
+	opID := receipts[0].OperationID
+
+	// Mutate wire sendBackLimit from 2 -> 5 while run is paused in review.
+	raisedLimit := 5
+	if _, err := svc.UpdateHandoffWire(ctx, scope, created.Wire.WireID, UpdateHandoffWireInput{
+		SendBackLimit: &raisedLimit,
+	}); err != nil {
+		t.Fatalf("UpdateHandoffWire 2->5 failed: %v", err)
+	}
+
+	// Send-backs #1 and #2 succeed against persisted run limit 2.
+	for i := 1; i <= 2; i++ {
+		res, sbErr := svc.SendBackHandoffWireRun(ctx, scope, created.Wire.WireID, SendBackHandoffInput{
+			OperationID: opID,
+			Feedback:    fmt.Sprintf("Revision %d", i),
+		})
+		if sbErr != nil {
+			t.Fatalf("send-back #%d failed: %v", i, sbErr)
+		}
+		if res.SendBackLimit != 2 || res.RemainingSendBacks != 2-i {
+			t.Fatalf("expected persisted run limit 2, got %+v", res)
+		}
+	}
+
+	// Send-back #3 MUST trip circuit breaker at persisted cap 2 (NEVER granted 5!).
+	_, err = svc.SendBackHandoffWireRun(ctx, scope, created.Wire.WireID, SendBackHandoffInput{
+		OperationID: opID,
+		Feedback:    "Third bounce must trip breaker at 2",
+	})
+	var cbErr *SendBackCircuitBreakerError
+	if !errors.As(err, &cbErr) || cbErr.SendBackLimit != 2 || cbErr.SendBackCount != 2 || cbErr.Status != HandoffRunStatusNeedsYouEscalated {
+		t.Fatalf("expected circuit breaker at persisted cap 2/2, got err=%v cbErr=%+v", err, cbErr)
+	}
+	if upstreamCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 upstream dispatches, got %d", upstreamCount.Load())
+	}
+}
+
+func TestP1_3_DeletingExplicitYouReviewHandoffForcesElevatedRisk(t *testing.T) {
+	ctx := context.Background()
+	svc, scope := newPhase3TestService(t, phase3SampleRawState(), nil)
+
+	prevYAML := `schema_version: "1"
+id: explicit-handoff-review
+name: Explicit Handoff Review
+steps:
+  - id: draft_step
+    name: Draft Note
+    hand_in: note
+    you_review: false
+    send_back_limit: 3
+    prompt: Draft the daily summary note.
+  - id: share_step
+    name: Share Note
+    hand_in: document
+    you_review: false
+    send_back_limit: 3
+    prompt: Share the daily summary note.
+handoffs:
+  - from: draft_step
+    to: share_step
+    trigger: on_complete
+    you_review: true
+    send_back_limit: 3
+    max_hops: 5
+`
+	nextYAML := `schema_version: "1"
+id: explicit-handoff-review
+name: Explicit Handoff Review
+steps:
+  - id: draft_step
+    name: Draft Note
+    hand_in: note
+    you_review: false
+    send_back_limit: 3
+    prompt: Draft the daily summary note.
+  - id: share_step
+    name: Share Note
+    hand_in: document
+    you_review: false
+    send_back_limit: 3
+    prompt: Share the daily summary note.
+handoffs: []
+`
+	diff, err := svc.DiffWorkflow(ctx, scope, WorkflowDiffInput{
+		PreviousYAML: prevYAML,
+		NextYAML:     nextYAML,
+	})
+	if err != nil {
+		t.Fatalf("DiffWorkflow failed: %v", err)
+	}
+	if diff.RiskLevel != WorkflowDiffRiskElevated {
+		t.Fatalf("expected riskLevel=elevated when deleting explicit you_review: true handoff, got %s (reasons=%+v)", diff.RiskLevel, diff.Reasons)
+	}
+	found := false
+	for _, r := range diff.Reasons {
+		if r.Code == "review_gate_removed" && r.HandoffKey == "draft_step->share_step:on_complete" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected review_gate_removed reason for deleted handoff, got: %+v", diff.Reasons)
+	}
+}
+
+func TestP1_4_WorkflowImportAtomicRollbackOnSecondSidecarWriteFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// Case A: Fresh tenant (no prior wire file) -> second sidecar write fails -> 0 orphan wires remain.
+	svcA, scopeA := newPhase3TestService(t, phase3SampleRawState(), nil)
+	wfTargetPathA := svcA.store.workflowTemplatePath(scopeA.TenantID, scopeA.AccountID)
+	if err := os.MkdirAll(filepath.Join(wfTargetPathA, "blocker"), 0o700); err != nil {
+		t.Fatalf("setup fault directory failed: %v", err)
+	}
+	if _, err := svcA.ImportWorkflow(ctx, scopeA, WorkflowImportInput{
+		OperationID: "wf-fault-a",
+		YAML:        sampleEverydayWorkflowYAML,
+	}); err == nil {
+		t.Fatal("expected ImportWorkflow to fail when workflow sidecar target is a directory")
+	}
+	wiresA, err := svcA.ListHandoffWires(ctx, scopeA)
+	if err != nil {
+		t.Fatalf("ListHandoffWires after rollback failed: %v", err)
+	}
+	if len(wiresA) != 0 {
+		t.Fatalf("expected 0 orphan wires after atomic rollback, got %d: %+v", len(wiresA), wiresA)
+	}
+
+	// Case B: Existing wire present -> ReplaceExisting import fails on second write -> original wire restored verbatim.
+	svcB, scopeB := newPhase3TestService(t, phase3SampleRawState(), nil)
+	existing, err := svcB.CreateHandoffWire(ctx, scopeB, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_editor"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_review"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Keep this existing wire intact",
+	})
+	if err != nil {
+		t.Fatalf("create existing wire failed: %v", err)
+	}
+	wfTargetPathB := svcB.store.workflowTemplatePath(scopeB.TenantID, scopeB.AccountID)
+	if err := os.MkdirAll(filepath.Join(wfTargetPathB, "blocker"), 0o700); err != nil {
+		t.Fatalf("setup fault directory B failed: %v", err)
+	}
+	if _, err := svcB.ImportWorkflow(ctx, scopeB, WorkflowImportInput{
+		OperationID:     "wf-fault-b",
+		YAML:            sampleEverydayWorkflowYAML,
+		ReplaceExisting: true,
+	}); err == nil {
+		t.Fatal("expected ReplaceExisting ImportWorkflow to fail on workflow sidecar write error")
+	}
+	wiresB, err := svcB.ListHandoffWires(ctx, scopeB)
+	if err != nil {
+		t.Fatalf("ListHandoffWires B failed: %v", err)
+	}
+	if len(wiresB) != 1 || wiresB[0].WireID != existing.Wire.WireID {
+		t.Fatalf("expected original wire %s restored intact after rollback, got %+v", existing.Wire.WireID, wiresB)
+	}
+}
+
+func TestP1_5_ForbiddenEngineeringVocabularyRejectedInContentFields(t *testing.T) {
+	// Ordinary everyday English words that contain substrings like "git" ("digital")
+	// or "repo" ("report", "reposition") MUST NOT be falsely flagged.
+	everydaySafeYAML := `schema_version: "1"
+id: everyday-digital-report
+name: Weekly Digital Status Report
+description: Prepare a digital executive report and reposition quarterly priorities.
+steps:
+  - id: draft_report
+    name: Draft Digital Report
+    description: Compile reporting highlights for leadership.
+    agent_role: reporting_coordinator
+    hand_in: document
+    you_review: true
+    send_back_limit: 3
+    outcomes:
+      - report_ready
+    prompt: Draft the digital weekly report and summarize key team decisions.
+handoffs: []
+`
+	if _, err := ParseWorkflowYAML(everydaySafeYAML); err != nil {
+		t.Fatalf("everyday English words falsely rejected: %v", err)
+	}
+
+	// Forbidden engineering terms across name, description, agent_role, outcomes, prompt MUST fail closed.
+	forbiddenCases := []struct {
+		name      string
+		yaml      string
+		wantField string
+	}{
+		{
+			name:      "forbidden git in root name",
+			yaml:      strings.Replace(everydaySafeYAML, "Weekly Digital Status Report", "Weekly Git Sync", 1),
+			wantField: "name",
+		},
+		{
+			name:      "forbidden worktree in root description",
+			yaml:      strings.Replace(everydaySafeYAML, "Prepare a digital executive report and reposition quarterly priorities.", "Sync the active worktree for review.", 1),
+			wantField: "description",
+		},
+		{
+			name:      "forbidden ssh in step agent_role",
+			yaml:      strings.Replace(everydaySafeYAML, "reporting_coordinator", "ssh operator", 1),
+			wantField: "steps[0].agent_role",
+		},
+		{
+			name:      "forbidden branch in step outcomes",
+			yaml:      strings.Replace(everydaySafeYAML, "report_ready", "branch merged", 1),
+			wantField: "steps[0].outcomes[0]",
+		},
+		{
+			name:      "forbidden code_path_allowlist in step prompt",
+			yaml:      strings.Replace(everydaySafeYAML, "Draft the digital weekly report and summarize key team decisions.", "Check code_path_allowlist before editing.", 1),
+			wantField: "steps[0].prompt",
+		},
+		{
+			name:      "forbidden repo in step name",
+			yaml:      strings.Replace(everydaySafeYAML, "Draft Digital Report", "Sync Repo Notes", 1),
+			wantField: "steps[0].name",
+		},
+	}
+
+	for _, tc := range forbiddenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseWorkflowYAML(tc.yaml)
+			if err == nil {
+				t.Fatalf("expected forbidden_vocabulary error on %s, got nil", tc.wantField)
+			}
+			var valErr *WorkflowValidationError
+			if !errors.As(err, &valErr) {
+				t.Fatalf("expected WorkflowValidationError, got %T: %v", err, err)
+			}
+			matched := false
+			for _, issue := range valErr.Issues {
+				if issue.Code == "forbidden_vocabulary" && issue.Field == tc.wantField {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("expected forbidden_vocabulary on field %q, got issues: %+v", tc.wantField, valErr.Issues)
+			}
+		})
+	}
+}
+
+func TestP1_6_PauseZoneCheckFailsClosedOnStoreError(t *testing.T) {
+	ctx := context.Background()
+	var downstreamCount atomic.Int32
+	var upstreamCount atomic.Int32
+	svc, scope := newPhase3TestService(t, phase3SampleRawState(), func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+		if ev.IsSendBack {
+			upstreamCount.Add(1)
+		} else {
+			downstreamCount.Add(1)
+		}
+		return HandoffDispatchReceipt{MessageID: newRandomHexID("msg")}, nil
+	})
+
+	youRev := true
+	wire, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room_team"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Deliver weekly brief",
+		YouReview:             &youRev,
+	})
+	if err != nil {
+		t.Fatalf("CreateHandoffWire failed: %v", err)
+	}
+	receipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      scope.TenantID,
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "ev-p1-6-init",
+	})
+	if err != nil || len(receipts) != 1 || receipts[0].Status != HandoffRunStatusAwaitingReview {
+		t.Fatalf("TriggerHandoff failed: err=%v receipts=%+v", err, receipts)
+	}
+	opID := receipts[0].OperationID
+
+	// Inject a real zone sidecar read error by writing corrupted JSON to the zone store file.
+	zonesFile := svc.store.projectZonesPath(scope.TenantID)
+	if err := os.MkdirAll(filepath.Dir(zonesFile), 0o700); err != nil {
+		t.Fatalf("mkdir zones dir failed: %v", err)
+	}
+	if err := os.WriteFile(zonesFile, []byte("{corrupted-zone-json"), 0o600); err != nil {
+		t.Fatalf("corrupt zones file failed: %v", err)
+	}
+
+	// 1. Approve MUST fail closed (error returned, 0 downstream dispatches).
+	if _, err := svc.ApproveHandoffWireRun(ctx, scope, wire.Wire.WireID, opID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected ApproveHandoffWireRun to fail closed with ErrUnavailable, got: %v", err)
+	}
+	if downstreamCount.Load() != 0 {
+		t.Fatalf("approve bypassed corrupted zone store! downstreamCount=%d", downstreamCount.Load())
+	}
+
+	// 2. SendBack MUST fail closed (error returned, 0 upstream dispatches).
+	if _, err := svc.SendBackHandoffWireRun(ctx, scope, wire.Wire.WireID, SendBackHandoffInput{
+		OperationID: opID,
+		Feedback:    "Should fail closed",
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected SendBackHandoffWireRun to fail closed with ErrUnavailable, got: %v", err)
+	}
+	if upstreamCount.Load() != 0 {
+		t.Fatalf("send-back bypassed corrupted zone store! upstreamCount=%d", upstreamCount.Load())
+	}
+
+	// 3. New TriggerHandoff MUST fail closed (status failed, zone_pause_check_failed, 0 dispatches).
+	trigReceipts, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      scope.TenantID,
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: "act_writer"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "ev-p1-6-corrupt",
+	})
+	if err != nil || len(trigReceipts) != 1 || trigReceipts[0].Status != HandoffRunStatusFailed || trigReceipts[0].ReasonCode != "zone_pause_check_failed" {
+		t.Fatalf("expected TriggerHandoff fail-closed receipt, got err=%v receipts=%+v", err, trigReceipts)
+	}
+	if downstreamCount.Load() != 0 {
+		t.Fatalf("trigger bypassed corrupted zone store! downstreamCount=%d", downstreamCount.Load())
+	}
+
+	// 4. IsRoutinePausedByZone MUST also fail closed (paused=true).
+	if paused, reason := svc.IsRoutinePausedByZone(ctx, scope.TenantID, scope.AccountID, "room_team", "act_writer"); !paused || reason == "" {
+		t.Fatalf("expected IsRoutinePausedByZone to fail closed on store error, got paused=%v reason=%q", paused, reason)
 	}
 }

@@ -3,6 +3,7 @@ package opscanvas
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -279,6 +280,14 @@ func ValidWorkflowHandInKind(kind WorkflowHandInKind) bool {
 	}
 }
 
+// forbiddenWorkflowContentPattern matches whole-word engineering/infrastructure
+// tokens forbidden inside everyday collaboration workflow content fields
+// (name, description, agent_role, outcomes, prompt) without false-positiving
+// on ordinary English words like "digital", "report", or "reposition".
+var forbiddenWorkflowContentPattern = regexp.MustCompile(
+	`(?i)(?:^|[^a-z0-9])(git|worktrees?|ssh|repos?|repositor(?:y|ies)|branch(?:es)?|code[-_ ]?path(?:s)?(?:[-_ ]?allowlist)?|allowlist[-_ ]?paths?|(?:git|ssh|worktree|repo|shell|bash)[-_][a-z0-9_-]+|kubectl|terraform|dockerfile)(?:$|[^a-z0-9])`,
+)
+
 func isForbiddenDevVocabulary(raw string) bool {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	if _, bad := forbiddenDeveloperVocabularyKeys[norm]; bad {
@@ -290,4 +299,17 @@ func isForbiddenDevVocabulary(raw string) bool {
 		}
 	}
 	return false
+}
+
+// findForbiddenEngineeringTerm returns the first whole-word forbidden
+// engineering term found inside a workflow text field, or "" when clean.
+func findForbiddenEngineeringTerm(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	match := forbiddenWorkflowContentPattern.FindStringSubmatch(raw)
+	if len(match) >= 2 {
+		return strings.ToLower(strings.TrimSpace(match[1]))
+	}
+	return ""
 }

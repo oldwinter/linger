@@ -369,12 +369,17 @@ func validateAndNormalizeWorkflow(raw rawWorkflowDocument) (WorkflowTemplate, er
 	name := SanitizeSingleLine(raw.Name, MaxWorkflowNameRunes)
 	if name == "" {
 		addIssue("name", "required", "name is required")
+	} else if term := findForbiddenEngineeringTerm(raw.Name); term != "" {
+		addIssue("name", "forbidden_vocabulary", fmt.Sprintf("name contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
 	}
 	if utf8.RuneCountInString(strings.TrimSpace(raw.Name)) > MaxWorkflowNameRunes {
 		addIssue("name", "too_long", fmt.Sprintf("name exceeds %d characters", MaxWorkflowNameRunes))
 	}
 
 	desc := SanitizeSingleLine(raw.Description, MaxWorkflowDescRunes)
+	if term := findForbiddenEngineeringTerm(raw.Description); term != "" {
+		addIssue("description", "forbidden_vocabulary", fmt.Sprintf("description contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+	}
 	if utf8.RuneCountInString(strings.TrimSpace(raw.Description)) > MaxWorkflowDescRunes {
 		addIssue("description", "too_long", fmt.Sprintf("description exceeds %d characters", MaxWorkflowDescRunes))
 	}
@@ -402,18 +407,29 @@ func validateAndNormalizeWorkflow(raw rawWorkflowDocument) (WorkflowTemplate, er
 		sname := SanitizeSingleLine(s.Name, MaxWorkflowNameRunes)
 		if sname == "" {
 			addIssue(prefix+".name", "required", "step name is required")
-		} else if utf8.RuneCountInString(strings.TrimSpace(s.Name)) > MaxWorkflowNameRunes {
-			addIssue(prefix+".name", "too_long", fmt.Sprintf("step name exceeds %d characters", MaxWorkflowNameRunes))
+		} else {
+			if utf8.RuneCountInString(strings.TrimSpace(s.Name)) > MaxWorkflowNameRunes {
+				addIssue(prefix+".name", "too_long", fmt.Sprintf("step name exceeds %d characters", MaxWorkflowNameRunes))
+			}
+			if term := findForbiddenEngineeringTerm(s.Name); term != "" {
+				addIssue(prefix+".name", "forbidden_vocabulary", fmt.Sprintf("step name contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+			}
 		}
 
 		sdesc := SanitizeSingleLine(s.Description, MaxWorkflowDescRunes)
 		if utf8.RuneCountInString(strings.TrimSpace(s.Description)) > MaxWorkflowDescRunes {
 			addIssue(prefix+".description", "too_long", fmt.Sprintf("step description exceeds %d characters", MaxWorkflowDescRunes))
 		}
+		if term := findForbiddenEngineeringTerm(s.Description); term != "" {
+			addIssue(prefix+".description", "forbidden_vocabulary", fmt.Sprintf("step description contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+		}
 
 		role := SanitizeSingleLine(s.AgentRole, MaxWorkflowRoleRunes)
 		if utf8.RuneCountInString(strings.TrimSpace(s.AgentRole)) > MaxWorkflowRoleRunes {
 			addIssue(prefix+".agent_role", "too_long", fmt.Sprintf("agent_role exceeds %d characters", MaxWorkflowRoleRunes))
+		}
+		if term := findForbiddenEngineeringTerm(s.AgentRole); term != "" {
+			addIssue(prefix+".agent_role", "forbidden_vocabulary", fmt.Sprintf("agent_role contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
 		}
 
 		hint := SanitizeSingleLine(s.AssigneeHint, MaxWorkflowHintRunes)
@@ -443,8 +459,13 @@ func validateAndNormalizeWorkflow(raw rawWorkflowDocument) (WorkflowTemplate, er
 		promptTrimmed := strings.TrimSpace(strings.ReplaceAll(s.Prompt, "\r\n", "\n"))
 		if promptTrimmed == "" {
 			addIssue(prefix+".prompt", "required", "step prompt is required")
-		} else if utf8.RuneCountInString(promptTrimmed) > MaxHandoffPromptRunes {
-			addIssue(prefix+".prompt", "too_long", fmt.Sprintf("step prompt exceeds %d characters", MaxHandoffPromptRunes))
+		} else {
+			if utf8.RuneCountInString(promptTrimmed) > MaxHandoffPromptRunes {
+				addIssue(prefix+".prompt", "too_long", fmt.Sprintf("step prompt exceeds %d characters", MaxHandoffPromptRunes))
+			}
+			if term := findForbiddenEngineeringTerm(promptTrimmed); term != "" {
+				addIssue(prefix+".prompt", "forbidden_vocabulary", fmt.Sprintf("step prompt contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+			}
 		}
 		prompt := SanitizeMultiline(promptTrimmed, MaxHandoffPromptRunes)
 
@@ -509,11 +530,17 @@ func validateAndNormalizeWorkflow(raw rawWorkflowDocument) (WorkflowTemplate, er
 			} else {
 				hPrompt = SanitizeMultiline(trimmed, MaxHandoffPromptRunes)
 			}
+			if term := findForbiddenEngineeringTerm(trimmed); term != "" {
+				addIssue(prefix+".prompt", "forbidden_vocabulary", fmt.Sprintf("handoff prompt contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+			}
 		}
 
 		var youReviewPtr *bool
 		if h.YouReview != nil {
 			v := *h.YouReview
+			if hasFrom && fromStep.YouReview && !v {
+				addIssue(prefix+".you_review", "review_gate_bypass_forbidden", fmt.Sprintf("handoff from %q cannot set you_review: false when source step enforces you_review: true", from))
+			}
 			youReviewPtr = &v
 		}
 
@@ -537,6 +564,9 @@ func validateAndNormalizeWorkflow(raw rawWorkflowDocument) (WorkflowTemplate, er
 		}
 
 		whenOutcome := SanitizeSingleLine(h.WhenOutcome, MaxWorkflowOutcomeRunes)
+		if term := findForbiddenEngineeringTerm(h.WhenOutcome); term != "" {
+			addIssue(prefix+".when_outcome", "forbidden_vocabulary", fmt.Sprintf("when_outcome contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", term))
+		}
 		if whenOutcome != "" && hasFrom && len(fromStep.Outcomes) > 0 && !containsString(fromStep.Outcomes, whenOutcome) {
 			addIssue(prefix+".when_outcome", "unknown_outcome", fmt.Sprintf("when_outcome %q is not declared in step %q outcomes", whenOutcome, from))
 		}
@@ -611,6 +641,10 @@ func normalizeUniqueWorkflowStrings(
 		}
 		if utf8.RuneCountInString(trimmed) > maxRunes {
 			addIssue(fmt.Sprintf("%s[%d]", field, idx), "too_long", fmt.Sprintf("entry exceeds %d characters", maxRunes))
+			continue
+		}
+		if term := findForbiddenEngineeringTerm(trimmed); term != "" {
+			addIssue(fmt.Sprintf("%s[%d]", field, idx), "forbidden_vocabulary", fmt.Sprintf("%s contains forbidden engineering term %q; workflow templates use everyday collaboration vocabulary only", field, term))
 			continue
 		}
 		clean := SanitizeSingleLine(trimmed, maxRunes)

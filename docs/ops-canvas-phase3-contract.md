@@ -15,7 +15,8 @@ This document freezes the TeamHub Ops Canvas Phase 3 backend wire contract for f
   - All Phase 3 responses set `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Preserved Track B2 & Track B3 Safety Invariants**:
   - Hard hop cap (`maxHops <= 5`) and tenant-wide alias-aware DAG cycle detection remain enforced across wire creation, updates, and atomic workflow imports.
-  - Track B3 owner-scoped `pauseZone` checks remain enforced on both `approve` and `send-back`: new send-backs touching a paused zone fail closed with `409 OPS_CANVAS_ZONE_PAUSED` (zero upstream dispatches), while idempotent replay of an already-recorded `sendBackOperationId` (or already-dispatched `/approve`) still returns `200 OK` safely.
+  - Workflow import persistence is atomic: if persisting the workflow template sidecar fails after updating the handoff wire sidecar, the handoff sidecar is deterministically rolled back under lock so zero partial orphan wires remain.
+  - Track B3 owner-scoped `pauseZone` checks remain enforced on `approve`, `send-back`, and triggers and **fail closed** (`503 OPS_CANVAS_UNAVAILABLE` / halted run) on any zone store read/lock error. Idempotent replay of an already-recorded `sendBackOperationId` (or already-dispatched `/approve`) still returns `200 OK` safely while a zone is paused.
 
 ---
 
@@ -30,8 +31,9 @@ This document freezes the TeamHub Ops Canvas Phase 3 backend wire contract for f
   - Rejects deeply nested or oversized YAML bombs (`depth > 16` or total YAML AST nodes `> 4096`).
   - Rejects duplicate mapping keys, non-string keys, and unknown fields (`KnownFields(true)` plus explicit AST key checks).
 - **Everyday Collaboration Vocabulary Only**:
-  - Non-everyday developer/infrastructure keys, tools, or permissions (such as `git`, `worktree`, `branch`, `repo`, `ssh`, `shell`, `code_paths`) are explicitly rejected with `code: "forbidden_vocabulary"`.
-- **Graph Safety**:
+  - Non-everyday developer/infrastructure keys, tools, permissions, and whole-word engineering terms inside `name`, `description`, `agent_role`, `outcomes`, `prompt`, or `when_outcome` (such as `git`, `worktree`, `branch`, `repo`, `ssh`, `code_path_allowlist`, `shell`, `kubectl`, `terraform`, `dockerfile`) are explicitly rejected with `code: "forbidden_vocabulary"`.
+- **Monotonic Review Gate & Graph Safety**:
+  - A handoff may add `you_review: true`, but can never override a source step's `you_review: true` with `you_review: false` (rejected with `code: "review_gate_bypass_forbidden"`, plus monotonic logical OR defense-in-depth during import and diff).
   - Rejects self-loops (`from == to`), duplicate `(from, to, trigger)` handoffs, directed cycles (`code: "workflow_cycle"`), and directed chains longer than `5` hops (`code: "max_hops_exceeded"`).
 
 ### Schema Reference
@@ -129,7 +131,7 @@ source settles
 
 ### Concurrency & Circuit Breaker Invariants
 
-1. **Per-Tenant Serialization**: `approve`, `send-back`, `reject`, wire mutations, and triggers execute under `withWireLock(tenantID)` (in-process mutex + cross-process advisory file lock). Concurrent `/send-back` calls cannot exceed `sendBackLimit`, and concurrent `/approve` + `/send-back` calls cannot double-advance downstream.
+1. **Per-Tenant Serialization & Immutable Run-Level Cap**: `approve`, `send-back`, `reject`, wire mutations, and triggers execute under `withWireLock(tenantID)` (in-process mutex + cross-process advisory file lock). Each run snapshots and persists its `sendBackLimit` upon creation/review entry (clamped `1..5`, default `3`), and `send-back` always enforces that persisted run-level cap so raising `wire.sendBackLimit` mid-flight cannot grant extra retries to an in-flight run. Concurrent `/send-back` calls cannot exceed the persisted cap, and concurrent `/approve` + `/send-back` calls cannot double-advance downstream.
 2. **Idempotent Replay vs `pauseZone`**: Supplying `sendBackOperationId` (body) or `Idempotency-Key` (header) replays an already-recorded send-back (`200 OK`, `idempotentReplay: true`) even while a Project Context Zone is paused. Reusing the same key with different `feedback` or `reason` returns `409 IDEMPOTENCY_KEY_REUSED`. New send-backs while paused return `409 OPS_CANVAS_ZONE_PAUSED`.
 3. **Escalated `needs_you_escalated` State**: Once tripped, further `/send-back` and `/approve` calls return `409 OPS_CANVAS_SEND_BACK_LIMIT_REACHED` (with structured `details[0]` reporting `code: "circuit_breaker_tripped"`), automated re-triggers on the same chain remain halted, and `GET /ops-canvas/snapshot` + `GET /ops-canvas/mobile-outline` surface a red `needs_you` approval node (`"Review send-back limit reached"`). The owner may dismiss/close the escalated run via `POST .../reject`.
 
@@ -145,6 +147,7 @@ source settles
 | -------------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------------------- |
 | Step `you_review` changed `true -> false`                                                                                        | `elevated`  | `review_gate_removed`      |
 | Deleting any step with `you_review: true`                                                                                        | `elevated`  | `review_gate_removed`      |
+| Deleting any handoff with effective `you_review: true` (explicit or inherited from source step)                                  | `elevated`  | `review_gate_removed`      |
 | Handoff effective `you_review` changed `true -> false`                                                                           | `elevated`  | `review_gate_removed`      |
 | Adding any new tool to any step                                                                                                  | `elevated`  | `tool_added`               |
 | Adding any new permission to any step                                                                                            | `elevated`  | `permission_added`         |

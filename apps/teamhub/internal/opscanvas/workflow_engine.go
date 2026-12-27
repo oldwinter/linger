@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 )
@@ -168,10 +169,9 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 		if err != nil {
 			return WorkflowImportResult{}, err
 		}
-		youReview := srcStep.YouReview
-		if h.YouReview != nil {
-			youReview = *h.YouReview
-		}
+		// Defense-in-depth monotonic review gate: a handoff may add you_review,
+		// never override and disable a source step's you_review: true.
+		youReview := srcStep.YouReview || (h.YouReview != nil && *h.YouReview)
 		sendBackLimit := clampSendBackLimit(srcStep.SendBackLimit)
 		if h.SendBackLimit != nil {
 			sendBackLimit = clampSendBackLimit(*h.SendBackLimit)
@@ -361,6 +361,27 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 			sortHandoffWires(outWires)
 
 			if !input.DryRun {
+				// Capture prior handoff sidecar bytes under withWireLock BEFORE
+				// writing so any failure while persisting the workflow sidecar
+				// deterministically rolls back the handoff sidecar with zero
+				// orphaned partial wires.
+				var (
+					priorWireBytes []byte
+					hadPriorFile   bool
+				)
+				if s.store != nil && s.store.root != "" {
+					rawPrior, readPriorErr := os.ReadFile(s.store.handoffWiresPath(scope.TenantID))
+					switch {
+					case readPriorErr == nil:
+						priorWireBytes = rawPrior
+						hadPriorFile = true
+					case errors.Is(readPriorErr, os.ErrNotExist):
+						hadPriorFile = false
+					default:
+						return fmt.Errorf("snapshot prior handoff wires before workflow import: %w", readPriorErr)
+					}
+				}
+
 				wireState.Wires = nextWires
 				if writeErr := s.store.writeHandoffStateUnlocked(scope.TenantID, wireState); writeErr != nil {
 					return writeErr
@@ -383,6 +404,17 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 					})
 				}
 				if writeErr := s.store.writeWorkflowStateUnlocked(scope.TenantID, scope.AccountID, wfState); writeErr != nil {
+					if s.store != nil && s.store.root != "" {
+						var rollbackErr error
+						if hadPriorFile {
+							rollbackErr = writeFileAtomic0600(s.store.handoffWiresPath(scope.TenantID), priorWireBytes)
+						} else if rmErr := os.Remove(s.store.handoffWiresPath(scope.TenantID)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+							rollbackErr = rmErr
+						}
+						if rollbackErr != nil {
+							return errors.Join(writeErr, fmt.Errorf("rollback handoff wires after workflow write failure: %w", rollbackErr))
+						}
+					}
 					return writeErr
 				}
 			}
@@ -526,6 +558,7 @@ func buildExportWorkflowTemplate(
 				stepIdxByID[st.ID] = i
 			}
 			updatedHandoffs := make([]WorkflowHandoff, len(tpl.Handoffs))
+			stepHasReview := make(map[string]bool, len(tpl.Steps))
 			for i, h := range tpl.Handoffs {
 				key := h.From + "\x00" + h.To + "\x00" + string(h.Trigger)
 				if w, ok := wireByStepPair[key]; ok {
@@ -538,11 +571,37 @@ func buildExportWorkflowTemplate(
 						h.Prompt = w.HandoffPromptTemplate
 					}
 					if idx, ok := stepIdxByID[h.From]; ok {
-						tpl.Steps[idx].YouReview = w.YouReview
 						tpl.Steps[idx].SendBackLimit = sbl
 					}
+					if w.YouReview {
+						stepHasReview[h.From] = true
+					}
+				} else if h.YouReview != nil && *h.YouReview {
+					stepHasReview[h.From] = true
 				}
 				updatedHandoffs[i] = h
+			}
+			for i := range tpl.Steps {
+				stepID := tpl.Steps[i].ID
+				if has, seen := stepHasReview[stepID]; seen {
+					tpl.Steps[i].YouReview = has
+				} else {
+					// If all live wires from this step were updated to youReview: false,
+					// reflect that on the step so exported YAML never contradicts itself.
+					for _, h := range updatedHandoffs {
+						if h.From == stepID && h.YouReview != nil && !*h.YouReview {
+							tpl.Steps[i].YouReview = false
+						}
+					}
+				}
+			}
+			// Enforce monotonic consistency: if a step still has you_review: true,
+			// ensure all outgoing handoffs from that step reflect you_review: true.
+			for i, h := range updatedHandoffs {
+				if idx, ok := stepIdxByID[h.From]; ok && tpl.Steps[idx].YouReview {
+					tVal := true
+					updatedHandoffs[i].YouReview = &tVal
+				}
 			}
 			tpl.Handoffs = updatedHandoffs
 		}
