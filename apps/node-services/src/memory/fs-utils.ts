@@ -1,5 +1,5 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
-import fs, { type FileHandle } from "node:fs/promises";
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -20,17 +20,22 @@ import { memoryLogger } from "./run-telemetry.js";
 export const MEMORY_REVISION_FILE = "memory.revision";
 
 // Transient lock codes antivirus scanners and indexers raise on Windows during atomic replace.
-const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_RENAME_MAX_ATTEMPTS = 5;
 const WINDOWS_RENAME_INITIAL_DELAY_MS = 20;
 
-const ATOMIC_FILE_LOCK_STALE_MS = 30_000;
-const ATOMIC_FILE_LOCK_TIMEOUT_MS = 10_000;
-const ATOMIC_FILE_LOCK_INITIAL_DELAY_MS = 5;
-const ATOMIC_FILE_LOCK_MAX_DELAY_MS = 50;
-const ATOMIC_FILE_LOCK_CORRUPT_GRACE_MS = 1_000;
-const ATOMIC_FILE_RECLAIM_GUARD_STALE_MS = 5_000;
-const ATOMIC_FILE_LOCK_RELEASE_TIMEOUT_MS = 5_000;
+const LOCK_TIMEOUT_MS = 10_000;
+const LOCK_INITIAL_DELAY_MS = 5;
+const LOCK_MAX_DELAY_MS = 50;
+const LOCK_REMOTE_STALE_MS = 120_000;
+const LOCK_CORRUPT_GRACE_MS = 5_000;
+const LOCK_RELEASE_TIMEOUT_MS = 5_000;
+
+const CHOOSING_PATTERN = /^([A-Za-z0-9_-]+)\.choosing$/u;
+const TICKET_PATTERN = /^(\d{16})-([A-Za-z0-9_-]+)\.ticket$/u;
+const TEMP_PATTERN = /^\.tmp\.(\d+)\.[A-Za-z0-9_-]+$/u;
+
+export type LocalProcessState = "alive" | "dead" | "eperm";
 
 export class AtomicFileLockLostError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -41,66 +46,54 @@ export class AtomicFileLockLostError extends Error {
 
 export class AtomicFileLockTimeoutError extends Error {
   readonly code = "ETIMEDOUT";
-
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "AtomicFileLockTimeoutError";
   }
 }
 
-export interface AtomicFileLockPayload {
+export interface AtomicFileLockEntry {
+  readonly version: 1;
   readonly token: string;
   readonly pid: number;
   readonly hostname: string;
-  readonly acquiredAtMs: number;
-  readonly updatedAtMs: number;
+  readonly createdAtMs: number;
+  readonly seq?: number;
 }
 
 export interface AtomicFileLockHandle {
-  readonly lockPath: string;
+  readonly lockDir: string;
+  readonly ticketPath: string;
   readonly token: string;
+  readonly seq: number;
   assertOwned(): Promise<void>;
 }
 
 export interface AtomicFileLockOptions {
-  readonly staleMs?: number;
   readonly timeoutMs?: number;
   readonly initialDelayMs?: number;
   readonly maxDelayMs?: number;
+  readonly remoteStaleMs?: number;
   readonly corruptGraceMs?: number;
   readonly bypassProcessQueue?: boolean;
   readonly hostname?: string;
   readonly pid?: number;
   readonly now?: () => number;
   readonly monotonicNow?: () => number;
-  readonly isPidAlive?: (pid: number) => boolean;
+  readonly classifyPid?: (pid: number) => LocalProcessState;
 }
 
-interface ResolvedLockOptions {
-  readonly staleMs: number;
-  readonly timeoutMs: number;
-  readonly initialDelayMs: number;
-  readonly maxDelayMs: number;
-  readonly corruptGraceMs: number;
-  readonly bypassProcessQueue: boolean;
-  readonly hostname: string;
-  readonly pid: number;
-  readonly now: () => number;
-  readonly monotonicNow: () => number;
-  readonly isPidAlive: (pid: number) => boolean;
-}
-
+type ResolvedLockOptions = Required<AtomicFileLockOptions>;
 interface FileIdentity {
   readonly dev: bigint;
   readonly ino: bigint;
 }
-
-type LockFileInspection =
+type EntryInspection =
   | { readonly kind: "missing" }
   | {
       readonly kind: "present";
       readonly stat: BigIntStats;
-      readonly payload?: AtomicFileLockPayload;
+      readonly payload?: AtomicFileLockEntry;
     }
   | { readonly kind: "transient"; readonly error: NodeJS.ErrnoException };
 
@@ -108,56 +101,67 @@ const atomicFileQueues = new Map<string, Promise<unknown>>();
 
 export function atomicFileLockPath(filePath: string): string {
   const resolved = path.resolve(filePath);
-  return path.join(path.dirname(resolved), `.${path.basename(resolved)}.lock`);
-}
-
-export function isLocalProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means the process exists under another user; only ESRCH proves it is dead.
-    return !isNodeError(error, "ESRCH");
-  }
-}
-
-function resolveLockOptions(
-  options?: AtomicFileLockOptions,
-): ResolvedLockOptions {
-  return {
-    staleMs: options?.staleMs ?? ATOMIC_FILE_LOCK_STALE_MS,
-    timeoutMs: options?.timeoutMs ?? ATOMIC_FILE_LOCK_TIMEOUT_MS,
-    initialDelayMs:
-      options?.initialDelayMs ?? ATOMIC_FILE_LOCK_INITIAL_DELAY_MS,
-    maxDelayMs: options?.maxDelayMs ?? ATOMIC_FILE_LOCK_MAX_DELAY_MS,
-    corruptGraceMs:
-      options?.corruptGraceMs ?? ATOMIC_FILE_LOCK_CORRUPT_GRACE_MS,
-    bypassProcessQueue: options?.bypassProcessQueue ?? false,
-    hostname: options?.hostname ?? os.hostname(),
-    pid: options?.pid ?? process.pid,
-    now: options?.now ?? Date.now,
-    monotonicNow: options?.monotonicNow ?? (() => performance.now()),
-    isPidAlive: options?.isPidAlive ?? isLocalProcessAlive,
-  };
-}
-
-function isWindowsTransientLockError(
-  error: unknown,
-): error is NodeJS.ErrnoException {
-  if (process.platform !== "win32" || !isNodeError(error)) {
-    return false;
-  }
-  return (
-    typeof error.code === "string" && WINDOWS_RENAME_RETRY_CODES.has(error.code)
+  return path.join(
+    path.dirname(resolved),
+    `.${path.basename(resolved)}.linger-atomic.lock`,
   );
 }
 
-function parseAtomicFileLockPayload(
+export function classifyLocalProcess(pid: number): LocalProcessState {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return "dead";
+  try {
+    process.kill(pid, 0);
+    return "alive";
+  } catch (error) {
+    if (isNodeError(error, "ESRCH")) return "dead";
+    return isNodeError(error, "EPERM") ? "eperm" : "alive";
+  }
+}
+
+export function isLocalProcessAlive(pid: number): boolean {
+  return classifyLocalProcess(pid) !== "dead";
+}
+
+function resolveLockOptions(opts?: AtomicFileLockOptions): ResolvedLockOptions {
+  return {
+    timeoutMs: opts?.timeoutMs ?? LOCK_TIMEOUT_MS,
+    initialDelayMs: opts?.initialDelayMs ?? LOCK_INITIAL_DELAY_MS,
+    maxDelayMs: opts?.maxDelayMs ?? LOCK_MAX_DELAY_MS,
+    remoteStaleMs: opts?.remoteStaleMs ?? LOCK_REMOTE_STALE_MS,
+    corruptGraceMs: opts?.corruptGraceMs ?? LOCK_CORRUPT_GRACE_MS,
+    bypassProcessQueue: opts?.bypassProcessQueue ?? false,
+    hostname: opts?.hostname ?? os.hostname(),
+    pid: opts?.pid ?? process.pid,
+    now: opts?.now ?? Date.now,
+    monotonicNow: opts?.monotonicNow ?? (() => performance.now()),
+    classifyPid: opts?.classifyPid ?? classifyLocalProcess,
+  };
+}
+
+function isWindowsTransient(error: unknown): error is NodeJS.ErrnoException {
+  return (
+    process.platform === "win32" &&
+    isNodeError(error) &&
+    typeof error.code === "string" &&
+    WINDOWS_RETRY_CODES.has(error.code)
+  );
+}
+
+function parseTicketName(
+  name: string,
+): { readonly seq: number; readonly token: string } | undefined {
+  const match = TICKET_PATTERN.exec(name);
+  const seq = match ? Number(match[1]) : 0;
+  return match && Number.isSafeInteger(seq) && seq >= 1
+    ? { seq, token: match[2]! }
+    : undefined;
+}
+
+function parseEntryPayload(
   raw: string,
-): AtomicFileLockPayload | undefined {
+  expectedToken: string,
+  expectedSeq?: number,
+): AtomicFileLockEntry | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -166,558 +170,456 @@ function parseAtomicFileLockPayload(
   }
   if (
     !isRecord(parsed) ||
-    typeof parsed.token !== "string" ||
-    parsed.token.length === 0 ||
+    parsed.version !== 1 ||
+    parsed.token !== expectedToken ||
     typeof parsed.pid !== "number" ||
     !Number.isSafeInteger(parsed.pid) ||
     parsed.pid <= 0 ||
     typeof parsed.hostname !== "string" ||
     parsed.hostname.length === 0 ||
-    typeof parsed.acquiredAtMs !== "number" ||
-    !Number.isFinite(parsed.acquiredAtMs) ||
-    typeof parsed.updatedAtMs !== "number" ||
-    !Number.isFinite(parsed.updatedAtMs)
+    typeof parsed.createdAtMs !== "number" ||
+    !Number.isFinite(parsed.createdAtMs) ||
+    parsed.seq !== expectedSeq
   ) {
     return undefined;
   }
   return {
+    version: 1,
     token: parsed.token,
     pid: parsed.pid,
     hostname: parsed.hostname,
-    acquiredAtMs: parsed.acquiredAtMs,
-    updatedAtMs: parsed.updatedAtMs,
+    createdAtMs: parsed.createdAtMs,
+    ...(expectedSeq !== undefined ? { seq: expectedSeq } : {}),
   };
 }
 
-async function readLockFile(lockPath: string): Promise<LockFileInspection> {
-  let stat: BigIntStats;
+async function isWindowsPendingDeleteDir(
+  lockDir: string,
+  error: unknown,
+): Promise<boolean> {
+  if (!isWindowsTransient(error)) return false;
+  const parent = await fs.lstat(path.dirname(lockDir)).catch(() => undefined);
+  if (!parent?.isDirectory()) return false;
   try {
-    stat = await fs.lstat(lockPath, { bigint: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return { kind: "missing" };
-    }
-    if (isWindowsTransientLockError(error)) {
-      return { kind: "transient", error };
-    }
-    throw error;
-  }
-  if (stat.isSymbolicLink()) {
-    throw new UnsafeDirectoryError(`Unsafe atomic file lock path: ${lockPath}`);
-  }
-  if (stat.isDirectory()) {
-    throw Object.assign(
-      new Error(`EISDIR: illegal operation on a directory, open '${lockPath}'`),
-      { code: "EISDIR", path: lockPath },
-    );
-  }
-  if (!stat.isFile()) {
-    throw Object.assign(
-      new Error(`EINVAL: unsupported atomic file lock entry '${lockPath}'`),
-      { code: "EINVAL", path: lockPath },
-    );
-  }
-  let raw: string;
-  try {
-    raw = await fs.readFile(lockPath, "utf8");
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return { kind: "missing" };
-    }
-    if (isWindowsTransientLockError(error)) {
-      return { kind: "transient", error };
-    }
-    throw error;
-  }
-  return {
-    kind: "present",
-    stat,
-    payload: parseAtomicFileLockPayload(raw),
-  };
-}
-
-function isLockReclaimable(
-  info: Extract<LockFileInspection, { readonly kind: "present" }>,
-  nowMs: number,
-  options: ResolvedLockOptions,
-  staleThresholdMs = options.staleMs,
-): boolean {
-  if (!info.payload) {
-    return nowMs - Number(info.stat.mtimeMs) >= options.corruptGraceMs;
-  }
-  if (nowMs - info.payload.updatedAtMs >= staleThresholdMs) {
+    await fs.lstat(lockDir);
     return true;
-  }
-  return (
-    info.payload.hostname === options.hostname &&
-    !options.isPidAlive(info.payload.pid)
-  );
-}
-
-function isSameOwnedLock(
-  info: Extract<LockFileInspection, { readonly kind: "present" }>,
-  token: string,
-  identity: FileIdentity | undefined,
-): boolean {
-  if (!info.payload || info.payload.token !== token) {
-    return false;
-  }
-  if (
-    identity &&
-    hasFileIdentity(info.stat) &&
-    (info.stat.dev !== identity.dev || info.stat.ino !== identity.ino)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-async function cleanupAbortedLockFile(
-  lockPath: string,
-  token: string,
-  identity: FileIdentity | undefined,
-): Promise<void> {
-  try {
-    const info = await readLockFile(lockPath);
-    if (info.kind !== "present") {
-      return;
-    }
-    if (info.payload && info.payload.token !== token) {
-      return;
-    }
-    if (
-      identity &&
-      hasFileIdentity(info.stat) &&
-      (info.stat.dev !== identity.dev || info.stat.ino !== identity.ino)
-    ) {
-      return;
-    }
-    await fs.unlink(lockPath);
-  } catch {
-    // Best-effort cleanup of an uncommitted lockfile.
+  } catch (statError) {
+    return isNodeError(statError, "ENOENT") || isWindowsTransient(statError);
   }
 }
 
-async function createLockFileExclusive(
-  lockPath: string,
-  payload: AtomicFileLockPayload,
-  syncFile: boolean,
+async function writeUniqueEntry(
+  lockDir: string,
+  finalName: string,
+  payload: AtomicFileLockEntry,
 ): Promise<FileIdentity | undefined> {
-  const serialized = `${JSON.stringify(payload)}\n`;
-  const handle: FileHandle = await fs.open(
-    lockPath,
+  const tmpPath = path.join(lockDir, `.tmp.${payload.pid}.${randomUUID()}`);
+  const flags =
     constants.O_WRONLY |
-      constants.O_CREAT |
-      constants.O_EXCL |
-      (constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(tmpPath, flags, 0o600);
   let identity: FileIdentity | undefined;
+  let closed = false;
+  let renamed = false;
   try {
-    try {
-      const stat = await handle.stat({ bigint: true });
-      if (hasFileIdentity(stat)) {
-        identity = { dev: stat.dev, ino: stat.ino };
-      }
-    } catch {
-      // Optional identity optimization; ownership is always verified by token.
+    const stat = await handle.stat({ bigint: true }).catch(() => undefined);
+    if (stat && hasFileIdentity(stat)) {
+      identity = { dev: stat.dev, ino: stat.ino };
     }
-    await handle.writeFile(serialized, "utf8");
-    if (syncFile) {
-      await handle.sync();
-    }
-  } catch (writeError) {
-    await handle.close().catch(() => undefined);
-    await cleanupAbortedLockFile(lockPath, payload.token, identity);
-    throw writeError;
-  }
-  try {
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
     await handle.close();
-  } catch (closeError) {
-    await cleanupAbortedLockFile(lockPath, payload.token, identity);
-    throw closeError;
+    closed = true;
+    await fs.rename(tmpPath, path.join(lockDir, finalName));
+    renamed = true;
+    return identity;
+  } finally {
+    if (!closed) await handle.close().catch(() => undefined);
+    if (!renamed) await fs.unlink(tmpPath).catch(() => undefined);
   }
-  return identity;
 }
 
-async function unlinkWithWindowsRetry(
-  targetPath: string,
+async function readEntryFile(
+  entryPath: string,
+  expectedToken: string,
+  expectedSeq?: number,
+): Promise<EntryInspection> {
+  try {
+    const stat = await fs.lstat(entryPath, { bigint: true });
+    if (stat.isSymbolicLink()) {
+      throw new UnsafeDirectoryError(
+        `Unsafe atomic file lock entry: ${entryPath}`,
+      );
+    }
+    if (!stat.isFile()) {
+      const code = stat.isDirectory() ? "EISDIR" : "EINVAL";
+      throw Object.assign(
+        new Error(`${code}: invalid atomic file lock entry '${entryPath}'`),
+        { code, path: entryPath },
+      );
+    }
+    const raw = await fs.readFile(entryPath, "utf8");
+    return {
+      kind: "present",
+      stat,
+      payload: parseEntryPayload(raw, expectedToken, expectedSeq),
+    };
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return { kind: "missing" };
+    if (isWindowsTransient(error)) return { kind: "transient", error };
+    throw error;
+  }
+}
+
+function isEntryReclaimable(
+  info: Extract<EntryInspection, { readonly kind: "present" }>,
+  options: ResolvedLockOptions,
+): boolean {
+  const ageMs = options.now() - Number(info.stat.mtimeMs);
+  if (!info.payload) return ageMs >= options.corruptGraceMs;
+  if (info.payload.hostname === options.hostname) {
+    // Live or EPERM local owners are never stealable regardless of age.
+    return options.classifyPid(info.payload.pid) === "dead";
+  }
+  return ageMs >= options.remoteStaleMs;
+}
+
+async function sweepStaleTemp(
+  tmpPath: string,
+  tmpPid: number,
   deadlineMs: number,
   options: ResolvedLockOptions,
 ): Promise<void> {
-  let delayMs = options.initialDelayMs;
-  for (;;) {
-    try {
-      await fs.unlink(targetPath);
-      return;
-    } catch (error) {
-      if (isNodeError(error, "ENOENT")) {
-        return;
-      }
-      if (!isWindowsTransientLockError(error)) {
-        throw error;
-      }
-      const remainingMs = deadlineMs - options.monotonicNow();
-      if (remainingMs <= 0) {
-        throw new AtomicFileLockTimeoutError(
-          `Timed out removing atomic file lock ${targetPath}`,
-          { cause: error },
-        );
-      }
-      await sleep(Math.min(delayMs, remainingMs));
-      delayMs = Math.min(delayMs * 2, options.maxDelayMs);
-    }
+  if (options.monotonicNow() >= deadlineMs) return;
+  const stat = await fs.lstat(tmpPath, { bigint: true }).catch(() => undefined);
+  if (!stat?.isFile() || stat.isSymbolicLink()) return;
+  const stale =
+    options.classifyPid(tmpPid) === "dead" ||
+    options.now() - Number(stat.mtimeMs) >= options.corruptGraceMs;
+  if (stale && options.monotonicNow() < deadlineMs) {
+    await fs.unlink(tmpPath).catch(() => undefined);
   }
 }
 
-async function releaseGuardFile(
-  guardPath: string,
+async function assertOwnTicketPresent(
+  ticketPath: string,
   token: string,
-  identity: FileIdentity | undefined,
-  deadlineMs: number,
-  options: ResolvedLockOptions,
-): Promise<void> {
-  let delayMs = options.initialDelayMs;
-  for (;;) {
-    const info = await readLockFile(guardPath);
-    if (info.kind === "missing") {
-      return;
-    }
-    if (info.kind === "transient") {
-      const remainingMs = deadlineMs - options.monotonicNow();
-      if (remainingMs <= 0) {
-        throw new AtomicFileLockTimeoutError(
-          `Timed out verifying atomic file lock guard ${guardPath}`,
-          { cause: info.error },
-        );
-      }
-      await sleep(Math.min(delayMs, remainingMs));
-      delayMs = Math.min(delayMs * 2, options.maxDelayMs);
-      continue;
-    }
-    if (!isSameOwnedLock(info, token, identity)) {
-      return;
-    }
-    await unlinkWithWindowsRetry(guardPath, deadlineMs, options);
-    return;
-  }
-}
-
-async function withReclaimGuard<T>(
-  lockPath: string,
-  deadlineMs: number,
-  options: ResolvedLockOptions,
-  operation: () => Promise<T>,
-): Promise<T> {
-  const guardPath = `${lockPath}.reclaim.lock`;
-  const guardStaleMs = Math.min(
-    options.staleMs,
-    ATOMIC_FILE_RECLAIM_GUARD_STALE_MS,
-  );
-  let delayMs = options.initialDelayMs;
-  let lastError: unknown;
-
-  for (;;) {
-    const nowMs = options.now();
-    const guardPayload: AtomicFileLockPayload = {
-      token: randomUUID(),
-      pid: options.pid,
-      hostname: options.hostname,
-      acquiredAtMs: nowMs,
-      updatedAtMs: nowMs,
-    };
-    let guardIdentity: FileIdentity | undefined;
-    let acquired = false;
-    try {
-      guardIdentity = await createLockFileExclusive(
-        guardPath,
-        guardPayload,
-        false,
-      );
-      acquired = true;
-    } catch (error) {
-      if (!isNodeError(error, "EEXIST")) {
-        throw error;
-      }
-      lastError = error;
-    }
-
-    if (acquired) {
-      const releaseGuard = () =>
-        releaseGuardFile(
-          guardPath,
-          guardPayload.token,
-          guardIdentity,
-          options.monotonicNow() +
-            Math.min(
-              Math.max(options.timeoutMs, 500),
-              ATOMIC_FILE_LOCK_RELEASE_TIMEOUT_MS,
-            ),
-          options,
-        );
-      let result: T;
-      try {
-        result = await operation();
-      } catch (primaryError) {
-        try {
-          await releaseGuard();
-        } catch (releaseError) {
-          memoryLogger().log("warn", "memory.atomic_file_lock_release_failed", {
-            lock_file: path.basename(guardPath),
-            error:
-              releaseError instanceof Error
-                ? releaseError.message
-                : String(releaseError),
-            primary_error:
-              primaryError instanceof Error
-                ? primaryError.message
-                : String(primaryError),
-          });
-        }
-        throw primaryError;
-      }
-      await releaseGuard();
-      return result;
-    }
-
-    const info = await readLockFile(guardPath);
-    if (info.kind === "transient") {
-      lastError = info.error;
-    } else if (
-      info.kind === "present" &&
-      isLockReclaimable(info, options.now(), options, guardStaleMs)
-    ) {
-      const stalePath = `${guardPath}.stale.${options.pid}.${randomUUID().slice(0, 8)}`;
-      try {
-        await fs.rename(guardPath, stalePath);
-        try {
-          const reclaimed = await readLockFile(stalePath);
-          if (
-            reclaimed.kind === "present" &&
-            !isLockReclaimable(reclaimed, options.now(), options, guardStaleMs)
-          ) {
-            // Restore only if the slot is still empty (never overwrite a newer guard).
-            await fs.link(stalePath, guardPath).catch(() => undefined);
-          }
-        } finally {
-          await fs.unlink(stalePath).catch(() => undefined);
-        }
-      } catch (error) {
-        if (
-          !isNodeError(error, "ENOENT") &&
-          !isWindowsTransientLockError(error)
-        ) {
-          throw error;
-        }
-        lastError = error;
-      }
-    }
-
-    const remainingMs = deadlineMs - options.monotonicNow();
-    if (remainingMs <= 0) {
-      throw new AtomicFileLockTimeoutError(
-        `Timed out acquiring atomic file lock guard ${guardPath}`,
-        { cause: lastError },
-      );
-    }
-    await sleep(Math.min(delayMs, remainingMs));
-    delayMs = Math.min(delayMs * 2, options.maxDelayMs);
-  }
-}
-
-async function tryReclaimAndAcquireLock(
-  lockPath: string,
-  deadlineMs: number,
-  options: ResolvedLockOptions,
-): Promise<
-  | {
-      readonly acquired: true;
-      readonly payload: AtomicFileLockPayload;
-      readonly identity: FileIdentity | undefined;
-    }
-  | { readonly acquired: false; readonly lastError?: unknown }
-> {
-  return withReclaimGuard(lockPath, deadlineMs, options, async () => {
-    const rechecked = await readLockFile(lockPath);
-    if (rechecked.kind === "transient") {
-      return { acquired: false, lastError: rechecked.error };
-    }
-    if (rechecked.kind === "present") {
-      if (!isLockReclaimable(rechecked, options.now(), options)) {
-        return { acquired: false };
-      }
-      await unlinkWithWindowsRetry(lockPath, deadlineMs, options);
-    }
-    const nowMs = options.now();
-    const payload: AtomicFileLockPayload = {
-      token: randomUUID(),
-      pid: options.pid,
-      hostname: options.hostname,
-      acquiredAtMs: nowMs,
-      updatedAtMs: nowMs,
-    };
-    try {
-      const identity = await createLockFileExclusive(lockPath, payload, true);
-      return { acquired: true, payload, identity };
-    } catch (error) {
-      if (isNodeError(error, "EEXIST")) {
-        return { acquired: false, lastError: error };
-      }
-      throw error;
-    }
-  });
-}
-
-async function acquireAtomicFileLock(
-  lockPath: string,
-  options: ResolvedLockOptions,
-): Promise<{
-  readonly payload: AtomicFileLockPayload;
-  readonly identity: FileIdentity | undefined;
-}> {
-  const deadlineMs = options.monotonicNow() + options.timeoutMs;
-  let delayMs = options.initialDelayMs;
-  let lastError: unknown;
-
-  for (;;) {
-    assertDirectoryLock();
-    const nowMs = options.now();
-    const payload: AtomicFileLockPayload = {
-      token: randomUUID(),
-      pid: options.pid,
-      hostname: options.hostname,
-      acquiredAtMs: nowMs,
-      updatedAtMs: nowMs,
-    };
-    try {
-      const identity = await createLockFileExclusive(lockPath, payload, true);
-      return { payload, identity };
-    } catch (error) {
-      // Only EEXIST indicates lock contention; surface permission, directory, and I/O failures immediately.
-      if (!isNodeError(error, "EEXIST")) {
-        throw error;
-      }
-      lastError = error;
-    }
-
-    const info = await readLockFile(lockPath);
-    if (info.kind === "transient") {
-      lastError = info.error;
-    } else if (
-      info.kind === "present" &&
-      isLockReclaimable(info, options.now(), options)
-    ) {
-      const reclaimed = await tryReclaimAndAcquireLock(
-        lockPath,
-        deadlineMs,
-        options,
-      );
-      if (reclaimed.acquired) {
-        return { payload: reclaimed.payload, identity: reclaimed.identity };
-      }
-      if (reclaimed.lastError !== undefined) {
-        lastError = reclaimed.lastError;
-      }
-    }
-
-    const remainingMs = deadlineMs - options.monotonicNow();
-    if (remainingMs <= 0) {
-      throw new AtomicFileLockTimeoutError(
-        `Timed out acquiring atomic file lock ${lockPath} after ${options.timeoutMs}ms`,
-        { cause: lastError },
-      );
-    }
-    await sleep(Math.min(delayMs, remainingMs));
-    delayMs = Math.min(delayMs * 2, options.maxDelayMs);
-  }
-}
-
-async function verifyLockOwned(
-  lockPath: string,
-  token: string,
+  seq: number,
   identity: FileIdentity | undefined,
   options: ResolvedLockOptions,
+  verifyDeadlineMs?: number,
+  timeoutAs: "timeout" | "lost" = "lost",
 ): Promise<void> {
-  const verifyTimeoutMs = Math.min(Math.max(options.timeoutMs, 200), 2_000);
-  const deadlineMs = options.monotonicNow() + verifyTimeoutMs;
+  const deadlineMs =
+    verifyDeadlineMs ??
+    options.monotonicNow() + Math.min(Math.max(options.timeoutMs, 200), 2_000);
+  const timeoutMsg = `Timed out verifying atomic file lock ownership: ${ticketPath}`;
+  const failTimeout = (cause?: unknown): never => {
+    const errOpts = cause !== undefined ? { cause } : undefined;
+    throw timeoutAs === "timeout"
+      ? new AtomicFileLockTimeoutError(timeoutMsg, errOpts)
+      : new AtomicFileLockLostError(timeoutMsg, errOpts);
+  };
   let delayMs = options.initialDelayMs;
   for (;;) {
     assertDirectoryLock();
-    let info: LockFileInspection;
+    if (options.monotonicNow() >= deadlineMs) failTimeout();
+    let info: EntryInspection;
     try {
-      info = await readLockFile(lockPath);
+      info = await readEntryFile(ticketPath, token, seq);
     } catch (error) {
-      if (error instanceof UnsafeDirectoryError) {
-        throw error;
-      }
+      if (error instanceof UnsafeDirectoryError) throw error;
       throw new AtomicFileLockLostError(
-        `Unable to inspect atomic file lock before mutation: ${lockPath}`,
+        `Unable to verify atomic file lock ownership: ${ticketPath}`,
         { cause: error },
       );
     }
-    if (info.kind === "missing") {
-      throw new AtomicFileLockLostError(
-        `Atomic file lock disappeared before mutation: ${lockPath}`,
-      );
-    }
     if (info.kind === "transient") {
-      const remainingMs = deadlineMs - options.monotonicNow();
-      if (remainingMs <= 0) {
-        throw new AtomicFileLockLostError(
-          `Unable to verify atomic file lock ownership: ${lockPath}`,
-          { cause: info.error },
-        );
-      }
-      await sleep(Math.min(delayMs, remainingMs));
+      const remaining = deadlineMs - options.monotonicNow();
+      if (remaining <= 0) failTimeout(info.error);
+      await sleep(Math.min(delayMs, remaining));
       delayMs = Math.min(delayMs * 2, options.maxDelayMs);
       continue;
     }
-    if (!isSameOwnedLock(info, token, identity)) {
+    if (
+      info.kind === "missing" ||
+      !info.payload ||
+      (identity &&
+        hasFileIdentity(info.stat) &&
+        (info.stat.dev !== identity.dev || info.stat.ino !== identity.ino))
+    ) {
       throw new AtomicFileLockLostError(
-        `Atomic file lock ownership lost before mutation: ${lockPath}`,
+        `Atomic file lock ticket lost before mutation: ${ticketPath}`,
       );
     }
+    assertDirectoryLock();
     return;
   }
 }
 
-async function releaseAtomicFileLock(
-  lockPath: string,
-  token: string,
-  identity: FileIdentity | undefined,
-  options: ResolvedLockOptions,
-): Promise<void> {
-  const releaseTimeoutMs = Math.min(
-    Math.max(options.timeoutMs, 500),
-    ATOMIC_FILE_LOCK_RELEASE_TIMEOUT_MS,
-  );
-  const deadlineMs = options.monotonicNow() + releaseTimeoutMs;
-  await withReclaimGuard(lockPath, deadlineMs, options, async () => {
-    let delayMs = options.initialDelayMs;
+async function acquireBakeryLock(lockDir: string, opts: ResolvedLockOptions) {
+  const deadlineMs = opts.monotonicNow() + opts.timeoutMs;
+  const timeoutMsg = `Timed out acquiring atomic file lock ${lockDir} after ${opts.timeoutMs}ms`;
+  const token = randomUUID();
+  const choosingName = `${token}.choosing`;
+  const check = (cause?: unknown): void => {
+    assertDirectoryLock();
+    if (opts.monotonicNow() >= deadlineMs) {
+      throw new AtomicFileLockTimeoutError(
+        timeoutMsg,
+        cause !== undefined ? { cause } : undefined,
+      );
+    }
+  };
+  const backoff = async (delay: number, cause?: unknown): Promise<number> => {
+    const remaining = deadlineMs - opts.monotonicNow();
+    if (remaining <= 0) {
+      throw new AtomicFileLockTimeoutError(
+        timeoutMsg,
+        cause !== undefined ? { cause } : undefined,
+      );
+    }
+    await sleep(Math.min(delay, remaining));
+    return Math.min(delay * 2, opts.maxDelayMs);
+  };
+  const entry = (seq?: number): AtomicFileLockEntry => ({
+    version: 1,
+    token,
+    pid: opts.pid,
+    hostname: opts.hostname,
+    createdAtMs: opts.now(),
+    ...(seq !== undefined ? { seq } : {}),
+  });
+
+  let canonicalLockDir = "";
+  let choosingPath = "";
+  let ticketPath = "";
+  let choosingPublished = false;
+  let ticketPublished = false;
+
+  try {
+    // Step 1: Ensure real lockDir and publish choosing marker (retry if peer rmdir'd empty lockDir).
+    let delayMs = opts.initialDelayMs;
     for (;;) {
-      const info = await readLockFile(lockPath);
-      if (info.kind === "missing") {
-        return;
-      }
-      if (info.kind === "transient") {
-        const remainingMs = deadlineMs - options.monotonicNow();
-        if (remainingMs <= 0) {
-          throw new AtomicFileLockTimeoutError(
-            `Timed out verifying atomic file lock ownership before release: ${lockPath}`,
-            { cause: info.error },
-          );
+      check();
+      try {
+        await fs.mkdir(lockDir, { recursive: true }).catch((error: unknown) => {
+          if (!isNodeError(error, "EEXIST")) throw error;
+        });
+        canonicalLockDir = await canonicalRealDirectory(
+          lockDir,
+          `Unsafe atomic file lock directory: ${lockDir}`,
+        );
+        choosingPath = path.join(canonicalLockDir, choosingName);
+        check();
+        await writeUniqueEntry(canonicalLockDir, choosingName, entry());
+        choosingPublished = true;
+        break;
+      } catch (error) {
+        if (
+          !isNodeError(error, "ENOENT") &&
+          !(await isWindowsPendingDeleteDir(lockDir, error))
+        ) {
+          throw error;
         }
-        await sleep(Math.min(delayMs, remainingMs));
-        delayMs = Math.min(delayMs * 2, options.maxDelayMs);
+        delayMs = await backoff(delayMs, error);
+      }
+    }
+
+    // Step 2: Pick strictly higher ticket number (wait-free).
+    check();
+    let maxSeq = 0;
+    for (const name of await fs.readdir(canonicalLockDir)) {
+      const parsed = parseTicketName(name);
+      if (parsed && parsed.seq > maxSeq) maxSeq = parsed.seq;
+    }
+    const seq = maxSeq + 1;
+    const ticketName = `${String(seq).padStart(16, "0")}-${token}.ticket`;
+    ticketPath = path.join(canonicalLockDir, ticketName);
+    check();
+    const identity = await writeUniqueEntry(
+      canonicalLockDir,
+      ticketName,
+      entry(seq),
+    );
+    ticketPublished = true;
+
+    // Step 3: Exit Choosing (any failure rolls back both choosing and ticket).
+    delayMs = opts.initialDelayMs;
+    for (;;) {
+      check();
+      try {
+        await fs.unlink(choosingPath);
+        break;
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) break;
+        if (!isWindowsTransient(error)) throw error;
+        delayMs = await backoff(delayMs, error);
+      }
+    }
+    choosingPublished = false;
+
+    // Step 4: Wait until sole lowest live ticket and zero live choosers.
+    delayMs = opts.initialDelayMs;
+    let rescanStreak = 0;
+    let lastCause: unknown;
+    for (;;) {
+      check(lastCause);
+      await assertOwnTicketPresent(
+        ticketPath,
+        token,
+        seq,
+        identity,
+        opts,
+        deadlineMs,
+        "timeout",
+      );
+      check(lastCause);
+
+      let blocked = false;
+      let needRescan = false;
+      for (const name of await fs.readdir(canonicalLockDir)) {
+        if (name === ticketName) continue;
+        const tmpMatch = TEMP_PATTERN.exec(name);
+        if (tmpMatch) {
+          const tmpPid = Number(tmpMatch[1]);
+          if (Number.isSafeInteger(tmpPid) && tmpPid > 0) {
+            await sweepStaleTemp(
+              path.join(canonicalLockDir, name),
+              tmpPid,
+              deadlineMs,
+              opts,
+            );
+          }
+          continue;
+        }
+        const choosingToken = CHOOSING_PATTERN.exec(name)?.[1];
+        const peer = choosingToken ? undefined : parseTicketName(name);
+        if (
+          !choosingToken &&
+          (!peer ||
+            !(peer.seq < seq || (peer.seq === seq && peer.token < token)))
+        ) {
+          continue;
+        }
+        check(lastCause);
+        const entryPath = path.join(canonicalLockDir, name);
+        const info = await readEntryFile(
+          entryPath,
+          choosingToken ?? peer!.token,
+          choosingToken ? undefined : peer!.seq,
+        );
+        if (info.kind === "missing") {
+          // A vanished chooser may have just published a lower ticket after our readdir snapshot.
+          if (choosingToken) needRescan = true;
+          continue;
+        }
+        if (info.kind === "transient") {
+          lastCause = info.error;
+          blocked = true;
+          break;
+        }
+        if (!isEntryReclaimable(info, opts)) {
+          blocked = true;
+          break;
+        }
+        check(lastCause);
+        try {
+          await fs.unlink(entryPath);
+          if (choosingToken) needRescan = true;
+        } catch (error) {
+          if (isNodeError(error, "ENOENT")) {
+            if (choosingToken) needRescan = true;
+            continue;
+          }
+          if (isWindowsTransient(error)) {
+            lastCause = error;
+            blocked = true;
+            break;
+          }
+          throw error;
+        }
+      }
+      if (!blocked && !needRescan) {
+        check(lastCause);
+        return { lockDir: canonicalLockDir, ticketPath, token, seq, identity };
+      }
+      if (!blocked && needRescan && rescanStreak === 0) {
+        rescanStreak += 1;
         continue;
       }
-      if (!isSameOwnedLock(info, token, identity)) {
-        return;
-      }
-      await unlinkWithWindowsRetry(lockPath, deadlineMs, options);
-      return;
+      rescanStreak = 0;
+      delayMs = await backoff(delayMs, lastCause);
     }
-  });
+  } catch (acquireError) {
+    if (choosingPublished) await fs.unlink(choosingPath).catch(() => undefined);
+    if (ticketPublished) await fs.unlink(ticketPath).catch(() => undefined);
+    if (canonicalLockDir)
+      await fs.rmdir(canonicalLockDir).catch(() => undefined);
+    throw acquireError;
+  }
+}
+
+function startTicketHeartbeat(
+  ticketPath: string,
+  opts: ResolvedLockOptions,
+): () => void {
+  if (!Number.isFinite(opts.remoteStaleMs) || opts.remoteStaleMs <= 0) {
+    return () => undefined;
+  }
+  const intervalMs = Math.max(
+    10,
+    Math.min(10_000, Math.floor(opts.remoteStaleMs / 3)),
+  );
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    const now = new Date(opts.now());
+    void fs.utimes(ticketPath, now, now).catch(() => undefined);
+  }, intervalMs);
+  timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
+async function releaseBakeryLock(
+  lockDir: string,
+  ticketPath: string,
+  stopHeartbeat: () => void,
+  opts: ResolvedLockOptions,
+): Promise<void> {
+  stopHeartbeat();
+  const timeoutMsg = `Timed out releasing atomic file lock ticket ${ticketPath}`;
+  const deadlineMs =
+    opts.monotonicNow() +
+    Math.min(Math.max(opts.timeoutMs, 500), LOCK_RELEASE_TIMEOUT_MS);
+  let delayMs = opts.initialDelayMs;
+  try {
+    for (;;) {
+      if (opts.monotonicNow() >= deadlineMs) {
+        throw new AtomicFileLockTimeoutError(timeoutMsg);
+      }
+      try {
+        await fs.unlink(ticketPath);
+        break;
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) break;
+        if (!isWindowsTransient(error)) throw error;
+        const remaining = deadlineMs - opts.monotonicNow();
+        if (remaining <= 0) {
+          throw new AtomicFileLockTimeoutError(timeoutMsg, { cause: error });
+        }
+        await sleep(Math.min(delayMs, remaining));
+        delayMs = Math.min(delayMs * 2, opts.maxDelayMs);
+      }
+    }
+  } finally {
+    // Non-recursive rmdir removes lockDir only when empty; never rm -rf.
+    await fs.rmdir(lockDir).catch(() => undefined);
+  }
 }
 
 export async function withAtomicFileLock<T>(
@@ -726,20 +628,33 @@ export async function withAtomicFileLock<T>(
   options?: AtomicFileLockOptions,
 ): Promise<T> {
   const resolved = path.resolve(filePath);
-  const lockPath = atomicFileLockPath(resolved);
-  const resolvedOptions = resolveLockOptions(options);
+  const lockDir = atomicFileLockPath(resolved);
+  const opts = resolveLockOptions(options);
 
   const runLocked = async (): Promise<T> => {
-    const { payload, identity } = await acquireAtomicFileLock(
-      lockPath,
-      resolvedOptions,
-    );
+    const acquired = await acquireBakeryLock(lockDir, opts);
+    const stopHeartbeat = startTicketHeartbeat(acquired.ticketPath, opts);
     const handle: AtomicFileLockHandle = {
-      lockPath,
-      token: payload.token,
+      lockDir: acquired.lockDir,
+      ticketPath: acquired.ticketPath,
+      token: acquired.token,
+      seq: acquired.seq,
       assertOwned: () =>
-        verifyLockOwned(lockPath, payload.token, identity, resolvedOptions),
+        assertOwnTicketPresent(
+          acquired.ticketPath,
+          acquired.token,
+          acquired.seq,
+          acquired.identity,
+          opts,
+        ),
     };
+    const release = () =>
+      releaseBakeryLock(
+        acquired.lockDir,
+        acquired.ticketPath,
+        stopHeartbeat,
+        opts,
+      );
     let result: T;
     try {
       assertDirectoryLock();
@@ -747,15 +662,10 @@ export async function withAtomicFileLock<T>(
       assertDirectoryLock();
     } catch (primaryError) {
       try {
-        await releaseAtomicFileLock(
-          lockPath,
-          payload.token,
-          identity,
-          resolvedOptions,
-        );
+        await release();
       } catch (releaseError) {
         memoryLogger().log("warn", "memory.atomic_file_lock_release_failed", {
-          lock_file: path.basename(lockPath),
+          lock_file: path.basename(acquired.ticketPath),
           error:
             releaseError instanceof Error
               ? releaseError.message
@@ -768,18 +678,11 @@ export async function withAtomicFileLock<T>(
       }
       throw primaryError;
     }
-    await releaseAtomicFileLock(
-      lockPath,
-      payload.token,
-      identity,
-      resolvedOptions,
-    );
+    await release();
     return result;
   };
 
-  if (resolvedOptions.bypassProcessQueue) {
-    return runLocked();
-  }
+  if (opts.bypassProcessQueue) return runLocked();
 
   const queueKey = comparablePath(resolved);
   const previous = atomicFileQueues.get(queueKey) ?? Promise.resolve();
@@ -803,6 +706,7 @@ async function renameAtomic(
   for (let attempt = 1; ; attempt += 1) {
     assertDirectoryLock();
     await lock.assertOwned();
+    assertDirectoryLock();
     try {
       await fs.rename(from, to);
       return;
@@ -811,7 +715,7 @@ async function renameAtomic(
       if (
         process.platform !== "win32" ||
         !code ||
-        !WINDOWS_RENAME_RETRY_CODES.has(code) ||
+        !WINDOWS_RETRY_CODES.has(code) ||
         attempt >= WINDOWS_RENAME_MAX_ATTEMPTS
       ) {
         throw error;
@@ -905,6 +809,7 @@ async function quarantineCorruptFileUnlocked(
 ): Promise<string | undefined> {
   assertDirectoryLock();
   await lock.assertOwned();
+  assertDirectoryLock();
   let stat: Stats;
   try {
     stat = await fs.lstat(filePath);
