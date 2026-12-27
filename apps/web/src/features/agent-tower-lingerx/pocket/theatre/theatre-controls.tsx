@@ -198,14 +198,13 @@ export function PlaybackControls({
           ? m.playAudio
           : m.playFilm;
   const sound = muted ? m.unmute : m.mute;
-  const repair =
-    playing || (!live && notice === "media")
+  const repair = muted
+    ? m.muted
+    : playing || (!live && notice === "media")
       ? m.reconnect
       : live
         ? m.listen
-        : muted
-          ? m.muted
-          : m.reloadPlay;
+        : m.reloadPlay;
   const canDirect = live && notice && notice !== "quiet" && notice !== "hidden";
   return (
     <div

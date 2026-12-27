@@ -272,3 +272,36 @@ it("keeps the sound repair action distinct from mute and reduced motion", () => 
   fireEvent.click(button("Less motion"));
   expect(button("Less motion")).toHaveAttribute("aria-pressed", "false");
 });
+
+it.each([
+  ["Restore sound", true],
+  ["Test sound", false],
+] as const)("replaces %s with Muted on the live stage", (label, playing) => {
+  const { controller } = mount();
+  const publish = vi.mocked(openVenue).mock.calls[0]![5];
+  act(() => publish({ playing, started: true, direct: false }));
+  const button = (name: string) => screen.getByRole("button", { name });
+  const helper = button(label);
+  fireEvent.click(button("Mute"));
+  try {
+    expect(button("Muted")).toBe(helper);
+    expect(helper).toHaveAttribute("title", "Muted");
+    expect(helper).toHaveAttribute("aria-keyshortcuts", "T");
+    expect(button("Unmute")).toHaveAttribute("aria-keyshortcuts", "M");
+    fireEvent.click(helper);
+    fireEvent.keyDown(helper, { code: "KeyT" });
+    expect(controller.act.mock.calls.map(([action]) => action)).toEqual([
+      "listen",
+      "listen",
+    ]);
+    expect(controller.configure).toHaveBeenLastCalledWith(
+      expect.objectContaining({ muted: true }),
+    );
+  } finally {
+    fireEvent.click(button("Unmute"));
+  }
+  expect(button(label)).toBe(helper);
+  expect(controller.configure).toHaveBeenLastCalledWith(
+    expect.objectContaining({ muted: false }),
+  );
+});

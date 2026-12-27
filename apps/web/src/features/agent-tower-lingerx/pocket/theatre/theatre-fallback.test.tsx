@@ -91,3 +91,55 @@ it("offers recovery after media failure but not after focus loss", async () => {
   expect(play).toHaveBeenCalledTimes(2);
   expect(button("Pause")).toBeVisible();
 });
+
+it.each([
+  ["Play film", false],
+  ["Play audio", true],
+] as const)(
+  "keeps the sound helper muted during and after %s",
+  async (go, reduce) => {
+    const { load, play, surface } = await openFallback(reduce);
+    const video = surface.querySelector("video")!;
+    function checkMuted(label: string) {
+      const helper = button(label);
+      fireEvent.click(button("Mute"));
+      try {
+        expect(button("Muted")).toBe(helper);
+        expect(helper).toHaveAttribute("title", "Muted");
+        expect(helper).toHaveAttribute("aria-keyshortcuts", "T");
+        expect(button("Unmute")).toHaveAttribute("aria-keyshortcuts", "M");
+        play.mockClear();
+        fireEvent.click(helper);
+        expect(screen.getByRole("status")).toHaveTextContent(
+          "Unmute to hear the music.",
+        );
+        expect(video.muted).toBe(true);
+        fireEvent.keyDown(surface, { code: "KeyT" });
+        expect(video.muted).toBe(true);
+        expect(load).not.toHaveBeenCalled();
+        expect(play).not.toHaveBeenCalled();
+      } finally {
+        fireEvent.keyDown(surface, { code: "KeyM" });
+      }
+      expect(video.muted).toBe(false);
+      expect(button(label)).toBe(helper);
+    }
+    fireEvent.click(button(go));
+    checkMuted("Restore sound");
+    fireEvent.click(button("Pause"));
+    checkMuted("Reload & play");
+  },
+);
+
+it("keeps a media error visible without offering to unmute through recovery", async () => {
+  const { play } = await openFallback();
+  fireEvent.click(button("Mute"));
+  try {
+    play.mockRejectedValueOnce(new Error("Media unavailable"));
+    fireEvent.click(button("Play film"));
+    await screen.findByText("Playback failed. Try restoring sound.");
+    expect(button("Muted")).toBeVisible();
+  } finally {
+    fireEvent.click(button("Unmute"));
+  }
+});
