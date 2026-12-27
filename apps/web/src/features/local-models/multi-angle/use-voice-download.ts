@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useMemo } from "react";
 
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -24,6 +25,7 @@ import {
   actOnLocalComputerMultimodal,
   localMultimodalActionMutationKey,
   localMultimodalStatusQueryOptions,
+  normalizeMultimodalStatus,
   refreshLocalComputerModels,
 } from "../local-models-queries";
 import { localModelsVoiceEnginesMessages as m } from "./voice-engines.messages";
@@ -45,6 +47,17 @@ export interface VoiceDownloadHint {
   onRecheck?: () => void;
 }
 
+function isNonNullObject<T extends object>(
+  value: T | null | undefined,
+): value is T {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+
 function needsDownload(model: VoiceModel) {
   return model.state === "absent" || model.state === "failed";
 }
@@ -62,8 +75,11 @@ export function useVoiceDownload(
   const t = useT();
   const { client } = useTeamHubRuntime();
   const airgap = useAirgap();
-  const computer = view?.computer;
-  const host = computer?.host;
+  const safeView = isNonNullObject(view) ? view : undefined;
+  const computer = isNonNullObject(safeView?.computer)
+    ? safeView.computer
+    : undefined;
+  const host = isNonNullObject(computer?.host) ? computer.host : undefined;
   const offline = computerOffline || computer?.status === "offline";
   const matches =
     !!tenantId.trim() &&
@@ -83,17 +99,26 @@ export function useVoiceDownload(
       matches &&
       !offline &&
       !airgap.enabled &&
-      view?.viewer_is_owner === true &&
-      view.available &&
+      safeView?.viewer_is_owner === true &&
+      safeView.available === true &&
       isHostAppleSilicon(host) &&
-      Array.isArray(view.models) &&
-      view.models.some(
+      Array.isArray(safeView.models) &&
+      safeView.models.some(
         (model) =>
-          model &&
+          isNonNullObject(model) &&
+          typeof model.id === "string" &&
+          model.id.length > 0 &&
           needsDownload(model) &&
-          getPhase3VoiceModelMeta(model.id)?.appleSiliconOnly,
+          getPhase3VoiceModelMeta(model.id)?.appleSiliconOnly === true,
       ),
   });
+  const normalizedCapabilities = useMemo(
+    () =>
+      isNonNullObject(capabilities.data)
+        ? normalizeMultimodalStatus(capabilities.data)
+        : undefined,
+    [capabilities.data],
+  );
   const mutationKey = localMultimodalActionMutationKey(tenantId, target);
   const pending = useIsMutating({ mutationKey }) > 0;
   const repair = useMutation({
@@ -106,9 +131,17 @@ export function useVoiceDownload(
           target,
           { target_type: "engine", target_id: "mlx-audio", action: "install" },
         );
-        if (!result.accepted || result.status.computer_id !== target)
+        if (
+          !isNonNullObject(result) ||
+          result.accepted !== true ||
+          !isNonNullObject(result.status) ||
+          result.status.computer_id !== target
+        )
           throw new Error("Voice installation not confirmed");
-        queryClient.setQueryData(options.queryKey, result.status);
+        queryClient.setQueryData(
+          options.queryKey,
+          normalizeMultimodalStatus(result.status),
+        );
       } else if (action === "host") {
         // Trigger a fresh host snapshot from the selected computer, then re-read
         // speech/TTS views even if the host snapshot was already saved.
@@ -132,15 +165,15 @@ export function useVoiceDownload(
   });
 
   return (model: VoiceModel): VoiceDownloadHint | undefined => {
-    if (!needsDownload(model)) return;
+    if (!isNonNullObject(model) || !needsDownload(model)) return;
     const block = (message: string) => ({ blocked: true, message });
     if (!matches) return block(t(m.downloadUnknown));
     if (airgap.enabled) return block(t(m.downloadAirgap));
     if (offline) return block(t(m.downloadOffline));
     const meta = getPhase3VoiceModelMeta(model.id);
     if (!meta?.appleSiliconOnly) return;
-    if (!view?.available) return block(t(m.downloadUnknown));
-    if (!view.viewer_is_owner) return block(t(m.downloadOwner));
+    if (safeView?.available !== true) return block(t(m.downloadUnknown));
+    if (safeView.viewer_is_owner !== true) return block(t(m.downloadOwner));
     // Host restrictions and their guidance also apply to installed models.
     const hostSupport = appleSiliconSupport(host);
     if (hostSupport === false) return;
@@ -167,49 +200,61 @@ export function useVoiceDownload(
       };
     };
     if (capabilities.isLoading || pending) return block(t(m.downloadChecking));
-    const status = capabilities.data;
+    const status = normalizedCapabilities;
     if (capabilities.isError || !status || status.computer_id !== computerId) {
       return recheck(t(m.downloadUnknown));
     }
-    if (!status.online) return recheck(t(m.downloadOffline));
-    if (!status.available) return recheck(t(m.downloadUnknown));
-    const engine = status.engines?.find((item) => item.id === meta.engineKind);
-    const catalogModel = status.models?.find(
+    if (status.online !== true) return recheck(t(m.downloadOffline));
+    if (status.available !== true) return recheck(t(m.downloadUnknown));
+    const engine = (status.engines ?? []).find(
+      (item) => item.id === meta.engineKind,
+    );
+    const catalogModel = (status.models ?? []).find(
       (item) => item.id === model.id && item.engine === meta.engineKind,
     );
     if (
-      status.management_available === false ||
-      status.platform_supported === false ||
-      engine?.supported === false
+      (status.management_available !== undefined &&
+        status.management_available !== true) ||
+      (status.platform_supported !== undefined &&
+        status.platform_supported !== true) ||
+      (engine?.supported !== undefined && engine.supported !== true)
     ) {
       return recheck(t(m.voiceUnavailable));
     }
     if (!engine) return recheck(t(m.engineUnavailable));
     if (!catalogModel) return recheck(t(m.downloadUnknown));
+    const modelJobRunning =
+      isNonNullObject(catalogModel.job) &&
+      catalogModel.job.status === "running";
     if (
-      catalogModel.supported === false ||
+      (catalogModel.supported !== undefined &&
+        catalogModel.supported !== true) ||
       catalogModel.state === "removing" ||
       catalogModel.state === "downloading" ||
-      catalogModel.job?.status === "running"
+      modelJobRunning
     )
       return recheck(t(m.downloadUnavailable));
     const installed =
-      catalogModel.installed && catalogModel.state === "installed";
+      catalogModel.installed === true && catalogModel.state === "installed";
+    const engineInstalled =
+      engine.installed === true && engine.state === "installed";
+    const engineJobRunning =
+      isNonNullObject(engine.job) && engine.job.status === "running";
     if (
       engine.state === "installing" ||
       engine.state === "uninstalling" ||
-      engine.job?.status === "running"
+      engineJobRunning
     )
       return recheck(t(m.engineBusy), installed);
-    if (!engine.installed && !engine.can_install)
+    if (!engineInstalled && engine.can_install !== true)
       return recheck(t(m.engineUnavailable));
     // Installed weights intentionally have can_download=false. Do not submit a
     // second model transfer when only the shared engine needs to be installed.
     if (installed && model.state === "failed") {
       if (
         engine.installed === false &&
-        engine.can_install &&
-        !catalogModel.error &&
+        engine.can_install === true &&
+        !isNonNullObject(catalogModel.error) &&
         (engine.state === "absent" || engine.state === "failed")
       ) {
         return {
@@ -226,15 +271,26 @@ export function useVoiceDownload(
         true,
       );
     }
-    if (catalogModel.installed || !catalogModel.can_download)
+    if (catalogModel.installed === true || catalogModel.can_download !== true)
       return recheck(t(m.downloadUnavailable));
     const hint = (message: string) => ({ blocked: false, message });
+    const modelErrorCode = isNonNullObject(model.error)
+      ? model.error.code
+      : undefined;
+    const catalogErrorCode = isNonNullObject(catalogModel.error)
+      ? catalogModel.error.code
+      : undefined;
     if (
-      model.error?.code === "DISK_INSUFFICIENT" ||
-      catalogModel.error?.code === "DISK_INSUFFICIENT"
+      modelErrorCode === "DISK_INSUFFICIENT" ||
+      catalogErrorCode === "DISK_INSUFFICIENT"
     )
       return hint(t(m.spaceRefused));
-    const size = catalogModel.estimated_disk_bytes || model.disk_size_bytes;
+    const size =
+      typeof catalogModel.estimated_disk_bytes === "number" &&
+      Number.isSafeInteger(catalogModel.estimated_disk_bytes) &&
+      catalogModel.estimated_disk_bytes > 0
+        ? catalogModel.estimated_disk_bytes
+        : model.disk_size_bytes;
     if (
       !Number.isSafeInteger(host.disk_free_bytes) ||
       host.disk_free_bytes < 0 ||
@@ -252,6 +308,6 @@ export function useVoiceDownload(
       );
     }
     // AudioProvider starts an installable engine with the single download action.
-    if (!engine.installed) return hint(t(m.engineIncluded));
+    if (!engineInstalled) return hint(t(m.engineIncluded));
   };
 }
