@@ -626,14 +626,15 @@ func prepareToolReview(
 			}
 		}
 	}
-	if acpKind := strings.ToLower(strings.TrimSpace(call.Kind)); acpKind != "" {
-		// Always overwrite any caller-supplied acp_kind (and remove case-variant
-		// keys) so rawInput can never spoof or shadow the authoritative ACP kind.
-		for key := range input {
-			if strings.EqualFold(key, "acp_kind") && key != "acp_kind" {
-				delete(input, key)
-			}
+	// Always strip any caller-supplied acp_kind (including case variants) so
+	// untrusted rawInput can never inject or shadow the authoritative ACP kind,
+	// even when call.Kind is empty.
+	for key := range input {
+		if strings.EqualFold(key, "acp_kind") {
+			delete(input, key)
 		}
+	}
+	if acpKind := strings.ToLower(strings.TrimSpace(call.Kind)); acpKind != "" {
 		input["acp_kind"] = acpKind
 	}
 	encoded, _ := json.Marshal(input)

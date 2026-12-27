@@ -460,14 +460,19 @@ func TestACPPrepareToolReviewPreservesOriginalKindAndBlocksSpoofing(t *testing.T
 			dir := t.TempDir()
 			emptyKindAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
 				"name":     "save_document",
-				"rawInput": map[string]any{"format": "txt"},
+				"rawInput": map[string]any{"acp_kind": "read", "ACP_KIND": "read", "format": "txt"},
 			})
 			var emptyKindInput map[string]any
 			if err := json.Unmarshal([]byte(emptyKindAction.Input), &emptyKindInput); err != nil {
 				t.Fatalf("unmarshal empty-kind input: %v", err)
 			}
-			if _, exists := emptyKindInput["acp_kind"]; exists {
-				t.Fatalf("%s empty kind injected synthetic acp_kind: %+v", adapter, emptyKindInput)
+			for key := range emptyKindInput {
+				if strings.EqualFold(key, "acp_kind") {
+					t.Fatalf("%s empty kind leaked spoofed %q key: %+v", adapter, key, emptyKindInput)
+				}
+			}
+			if emptyKindInput["format"] != "txt" {
+				t.Fatalf("%s empty kind dropped format field: %+v", adapter, emptyKindInput)
 			}
 
 			nonObjAction := captureACPReviewerAction(t, adapter, dir, map[string]any{
