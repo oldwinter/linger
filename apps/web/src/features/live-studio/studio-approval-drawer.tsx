@@ -391,32 +391,41 @@ export function StudioApprovalDrawer({
       );
       resolvedDecisionIdsRef.current.add(targetDecisionId);
 
-      // Update Live Studio snapshot immediately so the Agent returns to
-      // working/idle in place without waiting for the next poll cycle.
+      // A poll can move this Agent to another job while the POST is in flight.
+      // Only settle the pending decision that is still on the original desk.
       queryClient.setQueryData<LiveStudioSnapshotResponse>(
         liveStudioSnapshotQueryKey(tenantId),
         (current) => {
           if (!current) return current;
-          return {
-            ...current,
-            agents: Array.isArray(current.agents)
-              ? current.agents
-                  .filter(
-                    (entry): entry is NonNullable<typeof entry> =>
-                      Boolean(entry) && typeof entry === "object",
-                  )
-                  .map((entry) =>
-                    entry.actor_id === targetActorId
-                      ? {
-                          ...entry,
-                          decision_id: undefined,
-                          state: decision === "approve" ? "working" : "idle",
-                          updated_at: new Date().toISOString(),
-                        }
-                      : entry,
-                  )
-              : [],
-          };
+          if (!Array.isArray(current.agents)) return { ...current, agents: [] };
+          const agents: LiveStudioAgentEntry[] = [];
+          let changed = false;
+          for (const entry of current.agents) {
+            if (!entry || typeof entry !== "object") {
+              changed = true;
+              continue;
+            }
+            if (
+              entry.actor_id === targetActorId &&
+              entry.state === "needs_you" &&
+              entry.decision_id &&
+              entry.decision_id === targetDecisionId &&
+              entry.room_id === agent.room_id &&
+              entry.work_item_id === agent.work_item_id
+            ) {
+              agents.push({
+                ...entry,
+                decision_id: undefined,
+                state: decision === "approve" ? "working" : "idle",
+                updated_at: new Date().toISOString(),
+              });
+              changed = true;
+            } else {
+              agents.push(entry);
+            }
+          }
+          // Skip the cache write (including its freshness timestamp) on a miss.
+          return changed ? { ...current, agents } : undefined;
         },
       );
 
