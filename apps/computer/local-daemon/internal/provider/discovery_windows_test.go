@@ -24,7 +24,9 @@ func TestMain(m *testing.M) {
 		runWindowsDiscoveryFixture()
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupAntigravityFakeBinary()
+	os.Exit(code)
 }
 func runWindowsDiscoveryFixture() {
 	if os.Getenv("LINGER_DIAGNOSTIC_SECRET") != "" || os.Getenv("FIXTURE_ENV") != "isolated" {

@@ -8,6 +8,7 @@ import (
 )
 
 func TestResidentRunParkedIdleTTLReclaimsIdleResidents(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	table.setParkedIdle(40 * time.Millisecond)
 
@@ -25,6 +26,7 @@ func TestResidentRunParkedIdleTTLReclaimsIdleResidents(t *testing.T) {
 }
 
 func TestResidentSharedIdleCapEvictsOldestAcrossProviders(t *testing.T) {
+	t.Parallel()
 	tableA := newFakeTable(4)
 	tableB := newFakeTable(4)
 
@@ -49,6 +51,7 @@ func TestResidentSharedIdleCapEvictsOldestAcrossProviders(t *testing.T) {
 }
 
 func TestEvictIdleResidentsRetiresParkedWithoutBlockingFutureParks(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	p1 := newFakeResident("evict-1", nil)
 	p2 := newFakeResident("evict-2", nil)
@@ -80,6 +83,7 @@ func TestEvictIdleResidentsRetiresParkedWithoutBlockingFutureParks(t *testing.T)
 }
 
 func TestShorteningParkedIdleTTLConvergesExistingEntriesImmediately(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	table.setParkedIdle(30 * time.Minute)
 
@@ -108,6 +112,7 @@ func TestShorteningParkedIdleTTLConvergesExistingEntriesImmediately(t *testing.T
 }
 
 func TestLoweringSharedResidentCapEvictsExcessImmediately(t *testing.T) {
+	t.Parallel()
 	tableA := newFakeTable(6)
 	tableB := newFakeTable(6)
 
@@ -132,6 +137,7 @@ func TestLoweringSharedResidentCapEvictsExcessImmediately(t *testing.T) {
 }
 
 func TestLiveResidentSnapshotsTracksReusedResidentAcrossOperations(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	p := newFakeResident("reuse-key", nil)
 	originProf := Profile{TaskID: "op-origin-A", AgentID: "agent-1", ContextKey: "ctx-1"}
@@ -177,6 +183,7 @@ func TestLiveResidentSnapshotsTracksReusedResidentAcrossOperations(t *testing.T)
 }
 
 func TestLiveResidentSnapshotsAndTableEvictionRaceFree(t *testing.T) {
+	t.Parallel()
 	table := newFakeTable(4)
 	stop := make(chan struct{})
 	var readerWG sync.WaitGroup

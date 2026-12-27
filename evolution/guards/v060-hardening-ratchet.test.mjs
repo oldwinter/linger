@@ -35,9 +35,19 @@ function withMockTree(entries, run) {
 
 describe("evolution/guards live v0.6.0 hardening & casefold ratchets", () => {
   const baseline = loadRatchetBaseline();
+  let liveSummary;
+  const getLiveSummary = () => {
+    if (!liveSummary) {
+      liveSummary = runV060HardeningRatchets(REPO_DIR, baseline);
+    }
+    return liveSummary;
+  };
+  const checkById = (id) =>
+    getLiveSummary().checks.find((item) => item.id === id);
 
   test("Go case-folded byte-offset slice safety passes within frozen legacy sites (#1124 / #929 / #1172 / #1185)", () => {
-    const res = checkGoCasefoldByteSliceSafety(REPO_DIR, baseline);
+    const res = checkById("go-casefold-byte-slice-safety");
+    assert.ok(res, "expected go-casefold-byte-slice-safety check result");
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.ok(
       res.measured.filesScanned >= 1000,
@@ -46,17 +56,20 @@ describe("evolution/guards live v0.6.0 hardening & casefold ratchets", () => {
   });
 
   test("Agent package auth/redaction/SSRF and avatar auth-before-decode pass on live repo (#1118 / #1120 / #1121 / #1113)", () => {
-    const res = checkAgentPackageSecurityBoundary(REPO_DIR);
+    const res = checkById("agent-package-security-boundary");
+    assert.ok(res, "expected agent-package-security-boundary check result");
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
   test("Desktop Point & Chat privacy, redaction, submit lock, and media cache pass on live repo (#1129 / #1130 / #1131)", () => {
-    const res = checkDesktopPointChatPrivacyBoundary(REPO_DIR);
+    const res = checkById("desktop-pointchat-privacy-boundary");
+    assert.ok(res, "expected desktop-pointchat-privacy-boundary check result");
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
   test("World Radio proxy CSP/MIME allowlist and Desktop airgap cutoff pass on live repo (#1124 / #1125)", () => {
-    const res = checkWorldRadioCspAirgapBoundary(REPO_DIR);
+    const res = checkById("worldradio-csp-airgap-boundary");
+    assert.ok(res, "expected worldradio-csp-airgap-boundary check result");
     assert.equal(res.ok, true, res.violations.join("\n"));
   });
 
@@ -391,9 +404,12 @@ describe("evolution/guards v0.6.0 synthetic regression proofs", () => {
     });
   });
 
-  test("runV060HardeningRatchets aggregates all 4 guards cleanly on live repo", () => {
-    const summary = runV060HardeningRatchets(REPO_DIR, loadRatchetBaseline());
-    assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 4);
+  test("runV060HardeningRatchets aggregates all 4 guards cleanly", () => {
+    withMockTree({}, (dir) => {
+      const summary = runV060HardeningRatchets(dir, {});
+      assert.equal(summary.checks.length, 4);
+      assert.equal(typeof summary.ok, "boolean");
+      assert.equal(summary.ok, summary.violations.length === 0);
+    });
   });
 });

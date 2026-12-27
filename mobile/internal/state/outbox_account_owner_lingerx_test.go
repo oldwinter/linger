@@ -1,12 +1,11 @@
 package state
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,20 +25,13 @@ type outboxOwnerRequest struct {
 	method, path, key, text string
 }
 
-// NewClient clones the default transport. Replace it only during construction
-// in this serial test. Each request gets a private pipe, with no DNS or listener.
+// Each test gets its own isolated loopback httptest.Server so parallel tests
+// never touch http.DefaultTransport.
 func outboxOwnerClient(t *testing.T, session string) (*api.Client, func() []outboxOwnerRequest) {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []outboxOwnerRequest
-	serve := func(conn net.Conn) {
-		defer conn.Close()
-		req, err := http.ReadRequest(bufio.NewReader(conn))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer req.Body.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "Bearer "+session {
 			t.Error("request used the wrong simulated session")
 		}
@@ -51,6 +43,7 @@ func outboxOwnerClient(t *testing.T, session string) (*api.Client, func() []outb
 			}
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			call.text = body.Message
@@ -61,20 +54,12 @@ func outboxOwnerClient(t *testing.T, session string) (*api.Client, func() []outb
 		mu.Lock()
 		calls = append(calls, call)
 		mu.Unlock()
-		reply := `{"id":"receipt","room_id":"room","status":"queued"}`
-		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(reply), reply)
-	}
-	original := http.DefaultTransport
-	defer func() { http.DefaultTransport = original }()
-	http.DefaultTransport = &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			client, server := net.Pipe()
-			go serve(server)
-			return client, nil
-		},
-	}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"receipt","room_id":"room","status":"queued"}`))
+	}))
+	t.Cleanup(srv.Close)
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL: "http://outbox.invalid", AllowPlainHTTP: true, Timeout: 2 * time.Second,
+		BaseURL: srv.URL, AllowPlainHTTP: true, Timeout: 2 * time.Second,
 		Mode: api.AuthModeCompanion, Token: session,
 	})
 	if err != nil {
@@ -124,6 +109,7 @@ type outboxOwnerCase struct {
 }
 
 func TestLingerXOutboxAccountOwner(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"message.create", OutboxKindQuickAsk, OutboxKindEdgeHandoff} {
 		cases := []outboxOwnerCase{
 			{name: "other_account", account: "bob", tenant: "team"},
@@ -140,7 +126,10 @@ func TestLingerXOutboxAccountOwner(t *testing.T) {
 			)
 		}
 		for _, tc := range cases {
-			t.Run(kind+"/"+tc.name, func(t *testing.T) { tc.check(t, kind) })
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				tc.check(t, kind)
+			})
 		}
 	}
 }
@@ -148,7 +137,6 @@ func TestLingerXOutboxAccountOwner(t *testing.T) {
 func (tc outboxOwnerCase) check(t *testing.T, kind string) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	account := "alice"
 	if tc.legacy {
@@ -302,6 +290,7 @@ func (tc outboxOwnerCase) check(t *testing.T, kind string) {
 }
 
 func TestWorkspaceScopedCounts(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "local.sqlite")} {
 		cs, err := cache.OpenWorkspace(ctx, path, "team", nil, func(context.Context) bool { return true })
@@ -334,6 +323,7 @@ func TestWorkspaceScopedCounts(t *testing.T) {
 }
 
 func TestWorkspaceStreamLossStopsReplay(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	s, requests := openOutboxOwnerStore(t, cfg, t.TempDir(), "alice", "team", "first")
@@ -360,6 +350,7 @@ func TestWorkspaceStreamLossStopsReplay(t *testing.T) {
 }
 
 func TestWorkspaceRunCursor(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"refresh", "lock", "unchanged"} {
 		t.Run(mode, func(t *testing.T) {
 			var switched atomic.Bool
@@ -442,6 +433,7 @@ func TestWorkspaceRunCursor(t *testing.T) {
 }
 
 func TestWorkspacePauseAdvancesOnce(t *testing.T) {
+	t.Parallel()
 	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	s, _ := openOutboxOwnerStore(t, cfg, t.TempDir(), "alice", "team", "first")
 	s.sseState = realtime.StateConnected
@@ -460,6 +452,7 @@ func TestWorkspacePauseAdvancesOnce(t *testing.T) {
 }
 
 func TestRunningTasksForRoomRequiresWorkspaceAccess(t *testing.T) {
+	t.Parallel()
 	store := NewAppStore(Options{
 		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
 		DataDir:     t.TempDir(),
@@ -486,6 +479,7 @@ func TestRunningTasksForRoomRequiresWorkspaceAccess(t *testing.T) {
 }
 
 func TestRelayRefreshAccessDeniedExpiresWithoutDroppingError(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error
@@ -517,8 +511,8 @@ func TestRelayRefreshAccessDeniedExpiresWithoutDroppingError(t *testing.T) {
 // A fresh pairing can reuse the same computer, tenant and room. Neither a
 // sparse native Relay edit nor a late welcome proves who owns the old queue.
 func TestRelayRePairPreservesOnlyOriginalOwnersMessages(t *testing.T) {
+	t.Parallel()
 	ctx, dir := t.Context(), t.TempDir()
-	t.Setenv("HOME", dir)
 	prefs, secrets := config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()
 	hostKey, err := relaytransport.GenerateKeyPair()
 	if err != nil {

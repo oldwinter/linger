@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
@@ -50,11 +51,13 @@ func setupGardenTestEnv(t *testing.T, mode string) (*Service, *auth.Service, *st
 	cfg := config.DefaultConfig()
 	cfg.Mode = mode
 	authSvc := auth.NewService(db, cfg)
+	authSvc.SetScryptCostForTest(128)
 	gardenSvc := NewService(db, blobs, cfg, fakeTXTResolver{records: map[string][]string{}})
 	return gardenSvc, authSvc, db
 }
 
 func TestGardenPublishPathTraversalCSPDNSTXTCustomDomainAndUnpublish(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeCloud)
 
@@ -223,6 +226,7 @@ func TestGardenPublishPathTraversalCSPDNSTXTCustomDomainAndUnpublish(t *testing.
 }
 
 func TestGardenZipBundlePublishOverHTTP(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, _ := setupGardenTestEnv(t, config.ModeSelfHosted)
 
@@ -274,22 +278,36 @@ func TestGardenZipBundlePublishOverHTTP(t *testing.T) {
 }
 
 func TestGardenUnverifiedDomainSquattingBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeCloud)
 
-	ownerA, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "owner-a@example.com",
-		Password: "strong-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register A: %v", err)
+	var (
+		ownerA, squatterB *auth.AuthResponse
+		errA, errB        error
+		regWG             sync.WaitGroup
+	)
+	regWG.Add(2)
+	go func() {
+		defer regWG.Done()
+		ownerA, errA = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "owner-a@example.com",
+			Password: "strong-password-123",
+		})
+	}()
+	go func() {
+		defer regWG.Done()
+		squatterB, errB = authSvc.Register(ctx, auth.RegisterRequest{
+			Email:    "squatter-b@example.com",
+			Password: "strong-password-123",
+		})
+	}()
+	regWG.Wait()
+	if errA != nil {
+		t.Fatalf("register A: %v", errA)
 	}
-	squatterB, err := authSvc.Register(ctx, auth.RegisterRequest{
-		Email:    "squatter-b@example.com",
-		Password: "strong-password-123",
-	})
-	if err != nil {
-		t.Fatalf("register B: %v", err)
+	if errB != nil {
+		t.Fatalf("register B: %v", errB)
 	}
 	for _, uid := range []string{ownerA.User.ID, squatterB.User.ID} {
 		if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, uid); err != nil {
@@ -337,6 +355,7 @@ func TestGardenUnverifiedDomainSquattingBlocked(t *testing.T) {
 }
 
 func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	db, err := storage.Open(ctx, "sqlite://:memory:")
 	if err != nil {
@@ -396,6 +415,7 @@ func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
 }
 
 func TestGardenContentTypeSpoofingBlockedAndAllowlisted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	gardenSvc, authSvc, db := setupGardenTestEnv(t, config.ModeSelfHosted)
 

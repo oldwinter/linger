@@ -15,6 +15,7 @@ import (
 )
 
 func TestStoreMultiHostProbeMetaEditHealthAndDeviceRevoke(t *testing.T) {
+	t.Parallel()
 	srv1, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer 1: %v", err)
@@ -32,7 +33,7 @@ func TestStoreMultiHostProbeMetaEditHealthAndDeviceRevoke(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	// Seed two saved hosts (host_1 paired to srv1, host_2 saved for srv2).
 	if err := store.ConfigurePreviewHost(context.Background(), srv1.URL, srv1.ValidToken, srv1.Fingerprint, false); err != nil {
@@ -108,6 +109,7 @@ func TestStoreMultiHostProbeMetaEditHealthAndDeviceRevoke(t *testing.T) {
 }
 
 func TestAdversarialMultiHostSlowFetchDoesNotOverwriteActiveHost(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)
@@ -155,7 +157,7 @@ func TestAdversarialMultiHostSlowFetchDoesNotOverwriteActiveHost(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	_ = cfgStore.UpsertHost(config.HostProfile{
 		ID: "host_A", Name: "Studio A", Mode: config.HostModeCompanion,
@@ -223,6 +225,7 @@ func TestAdversarialMultiHostSlowFetchDoesNotOverwriteActiveHost(t *testing.T) {
 }
 
 func TestAdversarialProbeSavedHostPreservesMetaEditsAndDeletedHosts(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -234,7 +237,7 @@ func TestAdversarialProbeSavedHostPreservesMetaEditsAndDeletedHosts(t *testing.T
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	_ = cfgStore.UpsertHost(config.HostProfile{
 		ID: "host_edit", Name: "Old Name", Mode: config.HostModeCompanion,

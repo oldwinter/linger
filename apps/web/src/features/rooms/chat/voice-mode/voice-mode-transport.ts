@@ -35,6 +35,7 @@ import {
   publishVoiceMicrophone,
   setVoiceMicrophoneMuted,
 } from "@/features/rooms/voice-control/voice-media-connection";
+import { loadLivekitClient } from "@/features/rooms/voice-control/livekit-loader";
 import {
   acquireVoiceMicrophone,
   closeAbandonedVoiceSession,
@@ -53,6 +54,21 @@ import { voiceSessionMessages as m } from "./voice-session.messages";
 export const voiceDictationTtsTopic = "linger.voice.dictation.tts";
 export const voiceDictationReplyTrack = "linger-dictation-reply";
 const publisherPrefix = "publisher-";
+
+type OpenVoiceModeFn = typeof openVoiceMode;
+let openVoiceModeForTest: OpenVoiceModeFn | null = null;
+
+export function setOpenVoiceModeForTest(override: OpenVoiceModeFn | null) {
+  openVoiceModeForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    openVoiceModeForTest = null;
+  });
+}
 
 export async function openVoiceMode(input: {
   client: TeamHubClient;
@@ -86,11 +102,14 @@ export async function openVoiceMode(input: {
   stopSignal?: AbortSignal;
   signal: AbortSignal;
 }): Promise<VoiceModeConnection> {
+  if (import.meta.env.MODE === "test" && openVoiceModeForTest !== null) {
+    return openVoiceModeForTest(input);
+  }
   const requests = new VoiceRequestScope();
   const { client, signal, stopSignal } = input;
   const isStopRequested = () => stopping || Boolean(stopSignal?.aborted);
   signal.throwIfAborted();
-  const livekitModulePromise = import("livekit-client");
+  const livekitModulePromise = loadLivekitClient();
   const release = await acquireVoiceMicrophone(input.acquireMicrophone, signal);
   let session: TeamHubVoiceSession | undefined;
   let room: Room | undefined;

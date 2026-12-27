@@ -354,6 +354,11 @@ type RoutinePrecheckConfig struct {
 	// DefaultRoutinePrecheckTimeout (15s) and is capped at
 	// MaxRoutinePrecheckTimeout (60s; Daemon clamps to 30s).
 	Timeout time.Duration
+	// QuotaGuardThresholdPercent is TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT;
+	// defaults to 90 (valid range 1..100). Scheduled Routines targeting an
+	// online Antigravity assistant defer automatically once live usage reaches
+	// or exceeds this percentage.
+	QuotaGuardThresholdPercent int
 }
 
 // WebSearchConfig configures TeamHub's managed metasearch sidecar.
@@ -532,8 +537,9 @@ func Default() Config {
 		Mobile:       MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
 		RoomDocument: defaultRoomDocumentConfig(),
 		RoutinePrecheck: RoutinePrecheckConfig{
-			Enabled: true,
-			Timeout: DefaultRoutinePrecheckTimeout,
+			Enabled:                    true,
+			Timeout:                    DefaultRoutinePrecheckTimeout,
+			QuotaGuardThresholdPercent: 90,
 		},
 		BackgroundApprovalTTL: DefaultBackgroundApprovalTTL,
 		MaxRunningTasks:       DefaultMaxRunningTasks,
@@ -725,6 +731,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.RoutinePrecheck.Timeout <= 0 || cfg.RoutinePrecheck.Timeout > MaxRoutinePrecheckTimeout {
 		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
+	}
+	if cfg.RoutinePrecheck.QuotaGuardThresholdPercent <= 0 || cfg.RoutinePrecheck.QuotaGuardThresholdPercent > 100 {
+		return errors.New("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT must be an integer between 1 and 100")
 	}
 	if err := validateBackgroundApprovalTTL(cfg); err != nil {
 		return err
@@ -929,6 +938,13 @@ func applyRoutinePrecheck(cfg *Config) error {
 			return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
 		}
 		cfg.RoutinePrecheck.Timeout = timeout
+	}
+	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT")); value != "" {
+		threshold, err := strconv.Atoi(value)
+		if err != nil || threshold <= 0 || threshold > 100 {
+			return errors.New("TEAMHUB_ROUTINE_QUOTA_GUARD_THRESHOLD_PERCENT must be an integer between 1 and 100")
+		}
+		cfg.RoutinePrecheck.QuotaGuardThresholdPercent = threshold
 	}
 	return nil
 }

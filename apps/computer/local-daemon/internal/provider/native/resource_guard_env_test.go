@@ -8,6 +8,7 @@ import (
 )
 
 func TestChildResourceGuardLimitsForRAMTiers(t *testing.T) {
+	t.Parallel()
 	const gib int64 = 1 << 30
 	cases := []struct {
 		name     string
@@ -149,6 +150,7 @@ func TestApplyChildResourceGuardEnvIdempotentAndRespectsExisting(t *testing.T) {
 }
 
 func TestDetectV8HeapOOMAndHint(t *testing.T) {
+	t.Parallel()
 	if !DetectV8HeapOOM("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory") {
 		t.Fatal("expected V8 heap OOM detection")
 	}

@@ -117,6 +117,7 @@ func assertSeedOutcome(t *testing.T, logs, outcome string) {
 }
 
 func TestCodexModelsCacheSeedsNewestMatchingSiblingStampedNow(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	older := seedCache(fixture.now.Add(-time.Hour), "0.153.4")
 	newest := seedCache(fixture.now.Add(-10*time.Minute), "0.153.4")
@@ -145,6 +146,7 @@ func TestCodexModelsCacheSeedsNewestMatchingSiblingStampedNow(t *testing.T) {
 }
 
 func TestCodexModelsCacheIgnoresOtherAccountOrAuthMode(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	makeSibling(t, fixture.codexRoot, "other-account", `{"auth_mode":"chatgpt","tokens":{"account_id":"acct-B"}}`, seedCache(fixture.now, "0.153.4"), fixture.now)
 	makeSibling(t, fixture.codexRoot, "api-key", `{"auth_mode":"apikey","tokens":{"account_id":"acct-A"}}`, seedCache(fixture.now, "0.153.4"), fixture.now)
@@ -156,6 +158,7 @@ func TestCodexModelsCacheIgnoresOtherAccountOrAuthMode(t *testing.T) {
 }
 
 func TestCodexModelsCacheIgnoresClientVersionMismatch(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		codexVersion  string
@@ -180,6 +183,7 @@ func TestCodexModelsCacheIgnoresClientVersionMismatch(t *testing.T) {
 }
 
 func TestCodexModelsCacheSkipsCorruptAndOversizedCandidates(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	valid := seedCache(fixture.now.Add(-20*time.Minute), "0.153.4")
 	makeSibling(t, fixture.codexRoot, "corrupt", seedAccountAuth, `{"fetched_at":`, fixture.now.Add(-time.Minute))
@@ -192,6 +196,7 @@ func TestCodexModelsCacheSkipsCorruptAndOversizedCandidates(t *testing.T) {
 }
 
 func TestCodexModelsCacheKeepsAFreshOwnCache(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	makeSibling(t, fixture.codexRoot, "sibling", seedAccountAuth, seedCache(fixture.now, "0.153.4"), fixture.now)
 	// The first call creates the home; its own cache is then written.
@@ -211,6 +216,7 @@ func TestCodexModelsCacheKeepsAFreshOwnCache(t *testing.T) {
 }
 
 func TestCodexModelsCacheRenewsAStaleOwnCacheNewerThanEveryPeer(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	makeSibling(t, fixture.codexRoot, "sibling", seedAccountAuth, seedCache(fixture.now.Add(-45*time.Minute), "0.153.4"), fixture.now)
 	if _, err := PrepareCodexHome(fixture.home, fixture.opts, nil); err != nil {
@@ -224,6 +230,7 @@ func TestCodexModelsCacheRenewsAStaleOwnCacheNewerThanEveryPeer(t *testing.T) {
 }
 
 func TestCodexModelsCacheReplacesAStaleOwnCacheWithANewerPeer(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	peer := seedCache(fixture.now.Add(-10*time.Minute), "0.153.4")
 	makeSibling(t, fixture.codexRoot, "sibling", seedAccountAuth, peer, fixture.now)
@@ -237,6 +244,7 @@ func TestCodexModelsCacheReplacesAStaleOwnCacheWithANewerPeer(t *testing.T) {
 }
 
 func TestCodexModelsCacheMatchesAProbedVersionBanner(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name          string
 		codexVersion  string
@@ -260,6 +268,7 @@ func TestCodexModelsCacheMatchesAProbedVersionBanner(t *testing.T) {
 }
 
 func TestCodexModelsCacheSeedsFromTheSourceAndNamedHomes(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	source := seedCache(fixture.now.Add(-40*time.Minute), "0.153.4")
 	projectionWrite(t, filepath.Join(fixture.opts.SharedHome, codexModelsCacheName), source)
@@ -278,6 +287,7 @@ func TestCodexModelsCacheSeedsFromTheSourceAndNamedHomes(t *testing.T) {
 }
 
 func TestCodexModelsCacheSeedsNothingWithoutPeers(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	makeSibling(t, fixture.codexRoot, "sibling", seedAccountAuth, seedCache(fixture.now, "0.153.4"), fixture.now)
 	fixture.opts.ModelsCache = nil
@@ -295,6 +305,7 @@ func TestCodexModelsCacheSeedsNothingWithoutPeers(t *testing.T) {
 }
 
 func TestCodexInvokeHomeSeedsItsModelsCache(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	cache := seedCache(fixture.now.Add(-20*time.Minute), "0.153.4")
 	makeSibling(t, fixture.codexRoot, "context", seedAccountAuth, cache, fixture.now)
@@ -306,6 +317,7 @@ func TestCodexInvokeHomeSeedsItsModelsCache(t *testing.T) {
 }
 
 func TestCodexRuntimeHomeSeedsFromOtherContextsAndNamedHomes(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	root := t.TempDir()
 	identity := RuntimeHomeIdentity{TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "scope", ProviderType: "codex"}
@@ -323,6 +335,7 @@ func TestCodexRuntimeHomeSeedsFromOtherContextsAndNamedHomes(t *testing.T) {
 }
 
 func TestCodexModelsCacheNoAuthSkipsSeedingButPrepares(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	makeSibling(t, fixture.codexRoot, "sibling", seedAccountAuth, seedCache(fixture.now, "0.153.4"), fixture.now)
 	if err := os.Remove(filepath.Join(fixture.opts.SharedHome, "auth.json")); err != nil {
@@ -336,6 +349,7 @@ func TestCodexModelsCacheNoAuthSkipsSeedingButPrepares(t *testing.T) {
 }
 
 func TestCodexModelsCacheIgnoresUnreadableAndLinkedSiblings(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	valid := seedCache(fixture.now.Add(-20*time.Minute), "0.153.4")
 	// Root reads through mode 0, so the unreadable sibling exists only for other users.
@@ -362,6 +376,7 @@ func TestCodexModelsCacheIgnoresUnreadableAndLinkedSiblings(t *testing.T) {
 }
 
 func TestCodexModelsCacheConsidersOnlyNewestEightByMtime(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	valid := seedCache(fixture.now.Add(-20*time.Minute), "0.153.4")
 	for i := range codexModelsCacheMaxCandidates {
@@ -377,6 +392,7 @@ func TestCodexModelsCacheConsidersOnlyNewestEightByMtime(t *testing.T) {
 }
 
 func TestCodexModelsCacheParsesFractionalFetchedAt(t *testing.T) {
+	t.Parallel()
 	fixture := newSeedFixture(t)
 	fetched := fixture.now.Add(-15 * time.Minute).UTC().Truncate(time.Second).Add(123456789 * time.Nanosecond)
 	body := `{"fetched_at":"` + fetched.Format(time.RFC3339Nano) + `","client_version":"0.153.4"}`
@@ -387,6 +403,7 @@ func TestCodexModelsCacheParsesFractionalFetchedAt(t *testing.T) {
 }
 
 func TestCodexModelsCacheSkipsCachesOlderThanMaxSeedAge(t *testing.T) {
+	t.Parallel()
 	t.Run("skips stale peer cache", func(t *testing.T) {
 		fixture := newSeedFixture(t)
 		stale := seedCache(fixture.now.Add(-2*time.Hour), "0.153.4")
@@ -425,6 +442,7 @@ func TestCodexModelsCacheSkipsCachesOlderThanMaxSeedAge(t *testing.T) {
 }
 
 func TestCodexModelsCacheOriginTimeCapsRenewalAndPreservesMtime(t *testing.T) {
+	t.Parallel()
 	t0 := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
 
 	t.Run("repeated renewals stop once origin time exceeds max seed age", func(t *testing.T) {
