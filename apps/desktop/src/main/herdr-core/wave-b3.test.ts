@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -18,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import type { HerdrCoreTerminal } from "./types.js";
 import {
+  buildReadOnlyGitEnv,
   FEATURE_HERDR_CORE_ARCHIVE_V1,
   FEATURE_HERDR_CORE_REWIND_V1,
   FEATURE_HERDR_CORE_SEARCH_V1,
@@ -29,14 +29,40 @@ import {
   resolveReopenArgv,
 } from "./ux-v3.js";
 
-function countFilesRecursive(dir: string): number {
-  let count = 0;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) count += countFilesRecursive(full);
-    else count += 1;
-  }
-  return count;
+function initFixtureGitRepo(repoDir: string): void {
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], {
+    cwd: repoDir,
+  });
+  execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: repoDir });
+  // Prevent git commit from spawning detached auto-maintenance processes that
+  // create and unlink transient .git/objects/maintenance.lock files.
+  execFileSync("git", ["config", "maintenance.auto", "false"], {
+    cwd: repoDir,
+  });
+  execFileSync("git", ["config", "gc.auto", "0"], { cwd: repoDir });
+}
+
+// Enumerate every object ID in the main object database (including unreachable
+// objects), independent of transient maintenance locks or pack layout.
+function listMainGitObjectIds(repoDir: string): readonly string[] {
+  const out = execFileSync(
+    "git",
+    ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: buildReadOnlyGitEnv(),
+    },
+  );
+  const oids = out
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .sort();
+  expect(oids.length).toBeGreaterThan(0);
+  return oids;
 }
 
 describe("herdr-core Wave B3 desktop local bridge parity", () => {
@@ -238,11 +264,7 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
     const repoDir = mkdtempSync(path.join(tmpdir(), "linger-b3-landed-repo-"));
     tempDirs.push(stateDir, repoDir);
 
-    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], {
-      cwd: repoDir,
-    });
+    initFixtureGitRepo(repoDir);
     writeFileSync(path.join(repoDir, "a.txt"), "hello\n");
     execFileSync("git", ["add", "a.txt"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
@@ -255,8 +277,7 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
     execFileSync("git", ["merge", "--squash", "feat/squash"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "squash feat"], { cwd: repoDir });
 
-    const objectsDir = path.join(repoDir, ".git", "objects");
-    const beforeCount = countFilesRecursive(objectsDir);
+    const objectsBefore = listMainGitObjectIds(repoDir);
 
     const bridge = new HerdrCoreLocalBridge({
       uxStateDir: stateDir,
@@ -284,8 +305,7 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
     expect(landed.landed).toBe(true);
     expect(landed.status).toBe("squashed");
 
-    const afterCount = countFilesRecursive(objectsDir);
-    expect(afterCount).toBe(beforeCount);
+    expect(listMainGitObjectIds(repoDir)).toEqual(objectsBefore);
 
     if (process.platform !== "win32") {
       const cacheStat = statSync(path.join(stateDir, "landed-commits.json"));
@@ -443,20 +463,15 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
     const nonGitDir = mkdtempSync(path.join(tmpdir(), "linger-b3-p12-nogit-"));
     tempDirs.push(stateDir, repoDir, nonGitDir);
 
-    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
-    execFileSync("git", ["config", "user.email", "test@example.com"], {
-      cwd: repoDir,
-    });
+    initFixtureGitRepo(repoDir);
     writeFileSync(path.join(repoDir, "app.txt"), "v1-original\n");
     execFileSync("git", ["add", "app.txt"], { cwd: repoDir });
     execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
 
     const mainIndexBefore = readFileSync(path.join(repoDir, ".git", "index"));
     const mainHeadBefore = readFileSync(path.join(repoDir, ".git", "HEAD"));
-    const objectsBefore = countFilesRecursive(
-      path.join(repoDir, ".git", "objects"),
-    );
+    const objectsBefore = listMainGitObjectIds(repoDir);
+    expect(objectsBefore).toHaveLength(3);
 
     const bridge = new HerdrCoreLocalBridge({
       uxStateDir: stateDir,
@@ -567,9 +582,7 @@ describe("herdr-core Wave B3 desktop local bridge parity", () => {
     expect(
       readFileSync(path.join(repoDir, ".git", "HEAD")).equals(mainHeadBefore),
     ).toBe(true);
-    expect(countFilesRecursive(path.join(repoDir, ".git", "objects"))).toBe(
-      objectsBefore,
-    );
+    expect(listMainGitObjectIds(repoDir)).toEqual(objectsBefore);
 
     // Non-Git directory MUST fail honestly and NEVER return fake code_restored: true.
     await expect(
