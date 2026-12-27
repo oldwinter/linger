@@ -244,14 +244,10 @@ func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
 // even if another account was added to the user's primary group (e.g. a shared
 // dev host running Go t.TempDir() whose outer mkdtemp dir is 0700).
 func hasOwnerOnlyAncestor(parent string, currentUID uint32) bool {
-	if parent == "" {
+	if parent == "" || !filepath.IsAbs(parent) {
 		return false
 	}
-	absParent, err := filepath.Abs(parent)
-	if err != nil {
-		return false
-	}
-	cur := filepath.Dir(filepath.Clean(absParent))
+	cur := filepath.Dir(filepath.Clean(parent))
 	for {
 		f, openErr := os.OpenFile(cur, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if openErr != nil {

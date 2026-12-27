@@ -808,6 +808,21 @@ func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) 
 		}
 	})
 
+	ensurePrimaryGID := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.Chown(dir, -1, os.Getgid()); err != nil {
+			t.Fatalf("Chown(%s, primary gid %d): %v", dir, gid, err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", dir, err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Gid != gid {
+			t.Fatalf("dir %s gid = %v (ok=%v), want primary gid %d", dir, stat.Gid, ok, gid)
+		}
+	}
+
 	// 2. Exposed primary-group 0775 dir directly under /tmp (and under a 0755 dir
 	// under /tmp) has no owner-only ancestor; when the primary group is not a
 	// strict single-user UPG, both EnsureDir and WriteFile must fail closed
@@ -821,6 +836,7 @@ func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) 
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(exposedDir) })
+		ensurePrimaryGID(t, exposedDir)
 		if err := os.Chmod(exposedDir, 0o775); err != nil {
 			t.Fatal(err)
 		}
@@ -840,6 +856,7 @@ func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) 
 		if err := os.Mkdir(exposedChild, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		ensurePrimaryGID(t, exposedChild)
 		if err := os.Chmod(exposedChild, 0o775); err != nil {
 			t.Fatal(err)
 		}
@@ -880,6 +897,7 @@ func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) 
 		if err := os.Mkdir(targetChild, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		ensurePrimaryGID(t, targetChild)
 		if err := os.Chmod(targetChild, 0o775); err != nil {
 			t.Fatal(err)
 		}
@@ -915,6 +933,51 @@ func TestEnsureDirEnclosedVsExposedPrimaryGroupAndSymlinkAncestor(t *testing.T) 
 			}
 			if info, statErr := os.Stat(targetChild); statErr != nil || info.Mode().Perm() != 0o775 {
 				t.Fatalf("EnsureDir mutated symlink-reached targetChild: got %04o (err=%v)", info.Mode().Perm(), statErr)
+			}
+		}
+	})
+
+	// 4. Relative paths must fail closed in hasOwnerOnlyAncestor even when the
+	// process working directory sits inside a self-owned 0700 directory.
+	t.Run("relative_path_fails_closed_even_inside_0700_cwd", func(t *testing.T) {
+		privRoot := t.TempDir()
+		if err := os.Chmod(privRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		relDir := filepath.Join(privRoot, "rel")
+		relSub := filepath.Join(relDir, "sub")
+		if err := os.MkdirAll(relSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ensurePrimaryGID(t, relSub)
+		if err := os.Chmod(relSub, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(privRoot)
+
+		for _, rel := range []string{"rel/sub", "./rel/sub", "."} {
+			if hasOwnerOnlyAncestor(rel, uid) {
+				t.Fatalf("hasOwnerOnlyAncestor(%q) = true inside 0700 cwd, want false", rel)
+			}
+		}
+		if canTightenUPGParentDirWith(
+			"rel/sub",
+			fs.ModeDir|0o775,
+			uid,
+			gid,
+			uid,
+			gid,
+			func(uint32, uint32) bool { return false },
+			hasOwnerOnlyAncestor,
+		) {
+			t.Fatal("canTightenUPGParentDirWith(rel/sub) = true inside 0700 cwd, want false")
+		}
+		if !IsUserPrivateGroup(uid, gid) {
+			if err := EnsureDir("rel/sub"); !errors.Is(err, errUnsafePathPermissions) {
+				t.Fatalf("EnsureDir(rel/sub) = %v, want errUnsafePathPermissions", err)
+			}
+			if info, statErr := os.Stat(relSub); statErr != nil || info.Mode().Perm() != 0o775 {
+				t.Fatalf("EnsureDir(rel/sub) mutated mode: got %04o (err=%v)", info.Mode().Perm(), statErr)
 			}
 		}
 	})
