@@ -436,36 +436,61 @@ type idleTimeoutReader struct {
 	cancel   context.CancelFunc
 	mu       sync.Mutex
 	timer    *time.Timer
+	readGen  uint64
+	inRead   bool
+	stopped  bool
 	timedOut bool
 }
 
 func newIdleTimeoutReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *idleTimeoutReader {
-	ir := &idleTimeoutReader{
+	return &idleTimeoutReader{
 		r:       r,
 		timeout: timeout,
 		cancel:  cancel,
 	}
-	if timeout > 0 && cancel != nil {
-		ir.timer = time.AfterFunc(timeout, func() {
-			ir.mu.Lock()
-			ir.timedOut = true
-			ir.mu.Unlock()
-			cancel()
-		})
-	}
-	return ir
 }
 
 func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
-	n, err := ir.r.Read(p)
-	if n > 0 {
-		ir.mu.Lock()
-		if ir.timer != nil {
-			ir.timer.Reset(ir.timeout)
-		}
+	ir.mu.Lock()
+	if ir.stopped {
 		ir.mu.Unlock()
+		return ir.r.Read(p)
 	}
-	if err != nil && ir.TimedOut() {
+	ir.readGen++
+	gen := ir.readGen
+	ir.inRead = true
+	if !ir.timedOut && ir.timeout > 0 && ir.cancel != nil {
+		if ir.timer != nil {
+			ir.timer.Stop()
+		}
+		ir.timer = time.AfterFunc(ir.timeout, func() {
+			ir.mu.Lock()
+			if ir.stopped || !ir.inRead || ir.readGen != gen {
+				ir.mu.Unlock()
+				return
+			}
+			ir.timedOut = true
+			ir.mu.Unlock()
+			ir.cancel()
+		})
+	}
+	ir.mu.Unlock()
+
+	n, err := ir.r.Read(p)
+
+	ir.mu.Lock()
+	ir.inRead = false
+	if ir.timer != nil {
+		ir.timer.Stop()
+		ir.timer = nil
+	}
+	if errors.Is(err, io.EOF) {
+		ir.stopped = true
+	}
+	timedOut := ir.timedOut
+	ir.mu.Unlock()
+
+	if err != nil && timedOut {
 		return n, errors.New("upstream model stream timed out waiting for data")
 	}
 	return n, err
@@ -479,6 +504,7 @@ func (ir *idleTimeoutReader) TimedOut() bool {
 
 func (ir *idleTimeoutReader) Stop() {
 	ir.mu.Lock()
+	ir.stopped = true
 	if ir.timer != nil {
 		ir.timer.Stop()
 		ir.timer = nil
@@ -1318,7 +1344,7 @@ func forwardUpstreamChatRequestWithTimeout(
 	if err != nil {
 		return nil, false, err
 	}
-	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, targetURL, model.APIKey, bodyBytes, headerTimeout)
+	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, model, targetURL, bodyBytes, headerTimeout)
 }
 
 func forwardUpstreamEmbeddingsRequestWithTimeout(
@@ -1333,7 +1359,7 @@ func forwardUpstreamEmbeddingsRequestWithTimeout(
 	if err != nil {
 		return nil, false, err
 	}
-	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, targetURL, model.APIKey, bodyBytes, headerTimeout)
+	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, model, targetURL, bodyBytes, headerTimeout)
 }
 
 func isClientCancelled(clientCtx context.Context, cw *countingResponseWriter) bool {
@@ -1358,8 +1384,8 @@ func forwardUpstreamJSONRequestWithTimeout(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	client *http.Client,
+	model ModelInfo,
 	targetURL string,
-	apiKey string,
 	bodyBytes []byte,
 	headerTimeout time.Duration,
 ) (*http.Response, bool, error) {
@@ -1371,7 +1397,7 @@ func forwardUpstreamJSONRequestWithTimeout(
 		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := strings.TrimSpace(apiKey); key != "" {
+	if key := strings.TrimSpace(model.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	var timedOut atomic.Bool
@@ -1393,10 +1419,27 @@ func forwardUpstreamJSONRequestWithTimeout(
 	if !wonHeader {
 		// The header timeout callback won the race and is cancelling ctx, so
 		// never hand back a response body bound to an already-cancelled context.
+		// If the late response belongs to oMLX with a valid request ID header,
+		// trigger the shared one-shot async abort before closing it so oMLX
+		// stops generating on the orphaned request.
+		if fireAbort := newOMLXAbortLauncher(ctx, client, model, resp); fireAbort != nil {
+			fireAbort()
+		}
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		return nil, true, context.DeadlineExceeded
+	}
+	if doErr != nil && resp != nil {
+		if ctx.Err() != nil {
+			if fireAbort := newOMLXAbortLauncher(ctx, client, model, resp); fireAbort != nil {
+				fireAbort()
+			}
+		}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, timedOut.Load(), doErr
 	}
 	if doErr == nil && resp != nil && resp.Body != nil {
 		resp.Body = newCancelClosingReadCloser(ctx, resp.Body)
@@ -1450,31 +1493,122 @@ func (c *cancelClosingReadCloser) Close() error {
 	return c.closeUnderlying()
 }
 
+// newOMLXAbortLauncher returns a sync.Once-guarded async launcher that posts a
+// single-request /abort to a local oMLX server when the response belongs to
+// oMLX and carries a non-empty X-oMLX-Request-ID header.
+func newOMLXAbortLauncher(
+	ctx context.Context,
+	client *http.Client,
+	model ModelInfo,
+	resp *http.Response,
+) func() {
+	if resp == nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(model.Engine), localmodels.EngineOMLX) {
+		return nil
+	}
+	reqID := strings.TrimSpace(resp.Header.Get(localmodels.OMLXRequestIDHeader))
+	if reqID == "" {
+		return nil
+	}
+	var abortOnce sync.Once
+	return func() {
+		abortOnce.Do(func() {
+			go func() {
+				_ = localmodels.AbortOMLXRequest(ctx, client, model.BaseURL, model.APIKey, model.ServedModel, reqID)
+			}()
+		})
+	}
+}
+
+// omlxStreamAbort coordinates asynchronous single-request oMLX aborts between
+// context.AfterFunc and deferred handler cleanup so a cancelled stream never
+// drops an abort when cancelClosingReadCloser wakes Read before AfterFunc runs,
+// while guaranteeing zero spurious aborts once normal upstream completion is
+// confirmed.
+type omlxStreamAbort struct {
+	upCtx             context.Context
+	fireAbortOnce     func()
+	stopAfterFunc     func() bool
+	completedNormally atomic.Bool
+}
+
+func newOMLXStreamAbort(
+	upCtx context.Context,
+	client *http.Client,
+	model ModelInfo,
+	resp *http.Response,
+) *omlxStreamAbort {
+	g := &omlxStreamAbort{upCtx: upCtx}
+	if upCtx == nil {
+		return g
+	}
+	fireAbortOnce := newOMLXAbortLauncher(upCtx, client, model, resp)
+	if fireAbortOnce == nil {
+		return g
+	}
+	g.fireAbortOnce = fireAbortOnce
+	g.stopAfterFunc = context.AfterFunc(upCtx, func() {
+		if g.completedNormally.Load() {
+			return
+		}
+		fireAbortOnce()
+	})
+	return g
+}
+
+// MarkCompleted confirms normal upstream terminal completion and disarms the
+// cancellation callback so slow final downstream writes or later cancellation
+// never trigger a spurious oMLX /abort request.
+func (g *omlxStreamAbort) MarkCompleted() {
+	if g == nil {
+		return
+	}
+	g.completedNormally.Store(true)
+	if g.stopAfterFunc != nil {
+		g.stopAfterFunc()
+	}
+}
+
+// Disarm stops the cancellation callback on handler exit. When upCtx is already
+// cancelled or timed out and normal upstream completion was not confirmed,
+// Disarm invokes the shared sync.Once-guarded fireAbortOnce launcher so closing
+// the response body on cancel can never suppress the oMLX /abort POST.
+func (g *omlxStreamAbort) Disarm() {
+	if g == nil {
+		return
+	}
+	if g.stopAfterFunc != nil {
+		g.stopAfterFunc()
+	}
+	if g.fireAbortOnce == nil || g.upCtx == nil || g.completedNormally.Load() {
+		return
+	}
+	if g.upCtx.Err() != nil {
+		g.fireAbortOnce()
+	}
+}
+
 // armOMLXStreamAbort registers a cancellation callback on upCtx when the
 // upstream response belongs to a local oMLX server and returned
-// X-oMLX-Request-ID. On normal completion, callers invoke the returned stop
-// function before canceling upCtx so no abort request or goroutine is spawned.
+// X-oMLX-Request-ID. On normal completion, callers invoke the returned disarm
+// function before cancelling upCtx so no abort request is spawned; on cancelled
+// exit, disarm still guarantees the one-shot abort fires even when closing the
+// response body woke Read before AfterFunc began executing.
 func armOMLXStreamAbort(
 	upCtx context.Context,
 	client *http.Client,
 	model ModelInfo,
 	resp *http.Response,
 ) func() {
-	if resp == nil || upCtx == nil {
-		return func() {}
-	}
-	if !strings.EqualFold(strings.TrimSpace(model.Engine), localmodels.EngineOMLX) {
-		return func() {}
-	}
-	reqID := strings.TrimSpace(resp.Header.Get(localmodels.OMLXRequestIDHeader))
-	if reqID == "" {
-		return func() {}
-	}
-	stop := context.AfterFunc(upCtx, func() {
-		_ = localmodels.AbortOMLXRequest(upCtx, client, model.BaseURL, model.APIKey, model.ServedModel, reqID)
-	})
+	guard := newOMLXStreamAbort(upCtx, client, model, resp)
 	return func() {
-		stop()
+		if guard.upCtx != nil && guard.upCtx.Err() == nil {
+			guard.MarkCompleted()
+			return
+		}
+		guard.Disarm()
 	}
 }
 

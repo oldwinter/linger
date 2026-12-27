@@ -139,14 +139,18 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
-	defer stopOMLXAbort()
+	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer omlxAbort.Disarm()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		idleReader.Stop()
+		if readErr == nil {
+			omlxAbort.MarkCompleted()
+		}
 		if readErr != nil && !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 			s.recordRequestMetric(started, "chat", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
 			return
@@ -169,6 +173,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 
 	if !stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
+		idleReader.Stop()
 		if readErr != nil {
 			if !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 				s.recordRequestMetric(started, "chat", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
@@ -189,6 +194,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 			s.recordRequestMetric(started, "chat", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		omlxAbort.MarkCompleted()
 		trimmedResp := bytes.TrimSpace(respBytes)
 		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
@@ -471,6 +477,10 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		}
 		return writeChatChunk(chunk)
 	})
+	idleReader.Stop()
+	if streamErr == nil {
+		omlxAbort.MarkCompleted()
+	}
 
 	// Validate stream completeness BEFORE emitting [DONE].
 	if streamErr == nil {

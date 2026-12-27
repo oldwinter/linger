@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 type slowGatewayUpstream struct {
@@ -914,5 +917,659 @@ func TestUnifiedGatewayEnsureLoadedIndependentCancelAndTimeout(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func extractOMLXAbortRequestID(path string) (string, bool) {
+	const prefix = "/admin/api/models/"
+	const marker = "/requests/"
+	const suffix = "/abort"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return "", false
+	}
+	idx := strings.Index(path, marker)
+	if idx < 0 {
+		return "", false
+	}
+	reqID := path[idx+len(marker) : len(path)-len(suffix)]
+	if reqID == "" || strings.Contains(reqID, "/") {
+		return "", false
+	}
+	return reqID, true
+}
+
+func TestUnifiedGatewayOMLXCancelAbortZeroDropsUnderStress(t *testing.T) {
+	t.Run("direct_cancel_closing_race", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			abortCounts = make(map[string]int)
+			totalAborts atomic.Int64
+		)
+		abortCh := make(chan string, 512)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				if reqID, ok := extractOMLXAbortRequestID(r.URL.Path); ok {
+					mu.Lock()
+					abortCounts[reqID]++
+					mu.Unlock()
+					totalAborts.Add(1)
+					abortCh <- reqID
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		model := ModelInfo{
+			ID:          "qwen35-local",
+			ServedModel: "qwen35-local",
+			Engine:      localmodels.EngineOMLX,
+			BaseURL:     srv.URL + "/v1",
+			APIKey:      "omlx-test-key",
+		}
+
+		// Verify idempotence: normal completion never aborts even if Disarm is called
+		// again after ctx cancellation.
+		normalCtx, cancelNormal := context.WithCancel(t.Context())
+		normalResp := &http.Response{Header: http.Header{}}
+		normalResp.Header.Set(localmodels.OMLXRequestIDHeader, "req-normal-0")
+		normalGuard := newOMLXStreamAbort(normalCtx, srv.Client(), model, normalResp)
+		normalGuard.MarkCompleted()
+		normalGuard.Disarm()
+		cancelNormal()
+		normalGuard.Disarm()
+
+		// Also verify armOMLXStreamAbort wrapper idempotence on normal completion.
+		wrapCtx, cancelWrap := context.WithCancel(t.Context())
+		wrapResp := &http.Response{Header: http.Header{}}
+		wrapResp.Header.Set(localmodels.OMLXRequestIDHeader, "req-normal-wrap")
+		stopWrap := armOMLXStreamAbort(wrapCtx, srv.Client(), model, wrapResp)
+		stopWrap()
+		cancelWrap()
+		stopWrap()
+
+		const iterations = 200
+		for i := range iterations {
+			reqID := fmt.Sprintf("req-direct-%03d", i)
+			ctx, cancel := context.WithCancel(t.Context())
+			rawBody := &blockingSSEReader{
+				enteredCh: make(chan struct{}),
+				closedCh:  make(chan struct{}),
+			}
+			closingBody := newCancelClosingReadCloser(ctx, rawBody)
+			resp := &http.Response{Header: http.Header{}}
+			resp.Header.Set(localmodels.OMLXRequestIDHeader, reqID)
+			guard := newOMLXStreamAbort(ctx, srv.Client(), model, resp)
+
+			doneCh := make(chan struct{})
+			go func() {
+				defer close(doneCh)
+				defer guard.Disarm()
+				buf := make([]byte, 32)
+				_, _ = closingBody.Read(buf)
+				_ = closingBody.Close()
+			}()
+
+			<-rawBody.enteredCh
+			cancel()
+			<-doneCh
+			// Repeated Disarm must remain idempotent.
+			guard.Disarm()
+
+			select {
+			case gotID := <-abortCh:
+				if gotID != reqID {
+					t.Fatalf("iter %d: abort reqID = %q, want %q", i, gotID, reqID)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("iter %d: dropped oMLX /abort POST for %s", i, reqID)
+			}
+		}
+
+		time.Sleep(30 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		if got := totalAborts.Load(); got != iterations {
+			t.Fatalf("total oMLX /abort POSTs = %d, want %d (dropped or duplicated aborts)", got, iterations)
+		}
+		for i := range iterations {
+			reqID := fmt.Sprintf("req-direct-%03d", i)
+			if c := abortCounts[reqID]; c != 1 {
+				t.Fatalf("reqID %s abort count = %d, want 1", reqID, c)
+			}
+		}
+		if abortCounts["req-normal-0"] != 0 || abortCounts["req-normal-wrap"] != 0 {
+			t.Fatalf("normal completion fired spurious abort: %+v", abortCounts)
+		}
+	})
+
+	endpoints := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "openai_chat",
+			path: "/v1/chat/completions",
+			body: `{"model":"qwen35-local","stream":true,"messages":[{"role":"user","content":"cancel-stress"}]}`,
+		},
+		{
+			name: "anthropic_messages",
+			path: "/v1/messages",
+			body: `{"model":"qwen35-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"cancel-stress"}]}`,
+		},
+		{
+			name: "openai_responses",
+			path: "/v1/responses",
+			body: `{"model":"qwen35-local","stream":true,"input":"cancel-stress"}`,
+		},
+	}
+
+	const iterationsPerTranslator = 60
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			var (
+				mu          sync.Mutex
+				abortCounts = make(map[string]int, iterationsPerTranslator)
+				totalAborts atomic.Int64
+				seq         atomic.Int64
+			)
+			abortCh := make(chan string, iterationsPerTranslator*2)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					if reqID, ok := extractOMLXAbortRequestID(r.URL.Path); ok {
+						mu.Lock()
+						abortCounts[reqID]++
+						mu.Unlock()
+						totalAborts.Add(1)
+						abortCh <- reqID
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				n := seq.Add(1)
+				reqID := fmt.Sprintf("req-%s-%03d", ep.name, n)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set(localmodels.OMLXRequestIDHeader, reqID)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-stress\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen35-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"chunk-1\"},\"finish_reason\":null}]}\n\n")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+
+			cat := &fakeCatalog{
+				models: []ModelInfo{{
+					ID:             "qwen35-local",
+					Name:           "Qwen3.5 Local",
+					Kind:           ModelKindLLM,
+					Capabilities:   []string{CapabilityChat},
+					PiModel:        "localmodels-lib-omlx/qwen35-local",
+					State:          "loaded",
+					Engine:         localmodels.EngineOMLX,
+					BaseURL:        srv.URL + "/v1",
+					ServedModel:    "qwen35-local",
+					APIKey:         "omlx-stress-key",
+					Installed:      true,
+					MaxConcurrency: 1,
+				}},
+			}
+			port := freeLoopbackPort(t)
+			svc, err := NewService(Options{
+				StateDirectory:     t.TempDir(),
+				Catalog:            cat,
+				HTTPClient:         srv.Client(),
+				AirgapEnabled:      func() bool { return false },
+				DiscoverLANIPs:     func() []string { return nil },
+				LANRefreshInterval: -1,
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer svc.Close(context.Background())
+
+			if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			if _, err := svc.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			apiKey, _ := svc.SecretAPIKey()
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+			for i := 1; i <= iterationsPerTranslator; i++ {
+				wantReqID := fmt.Sprintf("req-%s-%03d", ep.name, i)
+				ctx, cancel := context.WithCancel(t.Context())
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+ep.path, strings.NewReader(ep.body))
+				if err != nil {
+					cancel()
+					t.Fatalf("iter %d: new request: %v", i, err)
+				}
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+				req.Header.Set("Content-Type", "application/json")
+
+				resp, err := client.Do(req)
+				if err != nil {
+					cancel()
+					t.Fatalf("iter %d: POST %s: %v", i, ep.path, err)
+				}
+				if resp.StatusCode != http.StatusOK {
+					raw, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					cancel()
+					t.Fatalf("iter %d: status=%d body=%s", i, resp.StatusCode, string(raw))
+				}
+
+				_ = readFirstGatewaySSEChunk(t, resp.Body)
+				cancel()
+				_ = resp.Body.Close()
+
+				select {
+				case gotID := <-abortCh:
+					if gotID != wantReqID {
+						t.Fatalf("iter %d: abort reqID = %q, want %q", i, gotID, wantReqID)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s iter %d: dropped oMLX /abort POST for %s", ep.name, i, wantReqID)
+				}
+
+				waitUntilZero(t, time.Second, func() bool {
+					return svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+				}, fmt.Sprintf("%s iter %d drain", ep.name, i))
+			}
+
+			time.Sleep(30 * time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			if got := totalAborts.Load(); got != iterationsPerTranslator {
+				t.Fatalf("%s: total oMLX /abort POSTs = %d, want %d", ep.name, got, iterationsPerTranslator)
+			}
+			for i := 1; i <= iterationsPerTranslator; i++ {
+				reqID := fmt.Sprintf("req-%s-%03d", ep.name, i)
+				if c := abortCounts[reqID]; c != 1 {
+					t.Fatalf("%s: reqID %s abort count = %d, want 1", ep.name, reqID, c)
+				}
+			}
+		})
+	}
+}
+
+func TestUnifiedGatewayOMLXLateHeaderTimeoutRaceFiresAbort(t *testing.T) {
+	cases := []struct {
+		name      string
+		path      string
+		body      string
+		engine    string
+		wantAbort bool
+	}{
+		{
+			name:      "openai_chat_stream_omlx",
+			path:      "/v1/chat/completions",
+			body:      `{"model":"qwen35-local","stream":true,"messages":[{"role":"user","content":"late-header"}]}`,
+			engine:    localmodels.EngineOMLX,
+			wantAbort: true,
+		},
+		{
+			name:      "openai_chat_non_stream_omlx",
+			path:      "/v1/chat/completions",
+			body:      `{"model":"qwen35-local","stream":false,"messages":[{"role":"user","content":"late-header"}]}`,
+			engine:    localmodels.EngineOMLX,
+			wantAbort: true,
+		},
+		{
+			name:      "anthropic_messages_stream_omlx",
+			path:      "/v1/messages",
+			body:      `{"model":"qwen35-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"late-header"}]}`,
+			engine:    localmodels.EngineOMLX,
+			wantAbort: true,
+		},
+		{
+			name:      "openai_responses_stream_omlx",
+			path:      "/v1/responses",
+			body:      `{"model":"qwen35-local","stream":true,"input":"late-header"}`,
+			engine:    localmodels.EngineOMLX,
+			wantAbort: true,
+		},
+		{
+			name:      "openai_chat_non_omlx_skips_abort",
+			path:      "/v1/chat/completions",
+			body:      `{"model":"qwen35-local","stream":true,"messages":[{"role":"user","content":"late-header"}]}`,
+			engine:    "llama.cpp",
+			wantAbort: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqID := "req-late-" + tc.name
+			var abortHits atomic.Int32
+			abortURICh := make(chan string, 4)
+
+			upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/requests/") && strings.HasSuffix(r.URL.Path, "/abort") {
+					abortHits.Add(1)
+					abortURICh <- r.RequestURI
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set(localmodels.OMLXRequestIDHeader, reqID)
+				w.WriteHeader(http.StatusOK)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer upSrv.Close()
+
+			baseTransport := upSrv.Client().Transport
+			raceClient := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if strings.HasSuffix(req.URL.Path, "/chat/completions") {
+						// Fetch a real loopback response carrying X-oMLX-Request-ID, then hold
+						// returning it until the gateway header-timeout timer has fired and
+						// cancelled req.Context() so forwardUpstreamJSONRequestWithTimeout
+						// deterministically takes the !wonHeader discard branch.
+						detached := req.Clone(context.Background())
+						realResp, err := baseTransport.RoundTrip(detached)
+						if err != nil {
+							return nil, err
+						}
+						<-req.Context().Done()
+						return realResp, nil
+					}
+					return baseTransport.RoundTrip(req)
+				}),
+			}
+
+			cat := &fakeCatalog{
+				models: []ModelInfo{{
+					ID:             "qwen35-local",
+					Name:           "Qwen3.5 Local",
+					Kind:           ModelKindLLM,
+					Capabilities:   []string{CapabilityChat},
+					PiModel:        "localmodels-lib-omlx/qwen35-local",
+					State:          "loaded",
+					Engine:         tc.engine,
+					BaseURL:        upSrv.URL + "/v1",
+					ServedModel:    "qwen35-local",
+					APIKey:         "omlx-late-key",
+					Installed:      true,
+					MaxConcurrency: 1,
+				}},
+			}
+			port := freeLoopbackPort(t)
+			svc, err := NewService(Options{
+				StateDirectory:      t.TempDir(),
+				Catalog:             cat,
+				HTTPClient:          raceClient,
+				UpstreamIdleTimeout: 30 * time.Millisecond,
+				AirgapEnabled:       func() bool { return false },
+				DiscoverLANIPs:      func() []string { return nil },
+				LANRefreshInterval:  -1,
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer svc.Close(context.Background())
+
+			if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			if _, err := svc.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			apiKey, _ := svc.SecretAPIKey()
+			req, err := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				fmt.Sprintf("http://127.0.0.1:%d%s", port, tc.path),
+				strings.NewReader(tc.body),
+			)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", tc.path, err)
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read response body: %v", readErr)
+			}
+			if resp.StatusCode != http.StatusGatewayTimeout {
+				t.Fatalf("status=%d body=%q, want 504 Gateway Timeout", resp.StatusCode, string(raw))
+			}
+
+			if tc.wantAbort {
+				select {
+				case gotURI := <-abortURICh:
+					wantURI := "/admin/api/models/qwen35-local/requests/" + reqID + "/abort"
+					if gotURI != wantURI {
+						t.Fatalf("abort URI = %q, want %q", gotURI, wantURI)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("late response losing header timeout race did not fire oMLX /abort POST")
+				}
+				time.Sleep(30 * time.Millisecond)
+				if got := abortHits.Load(); got != 1 {
+					t.Fatalf("abort hits = %d, want exactly 1", got)
+				}
+			} else {
+				time.Sleep(40 * time.Millisecond)
+				if got := abortHits.Load(); got != 0 {
+					t.Fatalf("non-oMLX late response fired %d abort POSTs, want 0", got)
+				}
+			}
+
+			waitUntilZero(t, time.Second, func() bool {
+				return svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+			}, "late header race drain")
+		})
+	}
+}
+
+type slowFinalFrameResponseWriter struct {
+	http.ResponseWriter
+	triggerSubstring string
+	delay            time.Duration
+	delayed          atomic.Bool
+}
+
+func (w *slowFinalFrameResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *slowFinalFrameResponseWriter) Write(p []byte) (int, error) {
+	if w.triggerSubstring != "" && strings.Contains(string(p), w.triggerSubstring) && w.delayed.CompareAndSwap(false, true) {
+		time.Sleep(w.delay)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *slowFinalFrameResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func TestUnifiedGatewayOMLXSlowFinalDownstreamFlushNoSpuriousAbort(t *testing.T) {
+	cases := []struct {
+		name             string
+		path             string
+		body             string
+		nonStream        bool
+		triggerSubstring string
+		wantBodyMarker   string
+	}{
+		{
+			name:             "openai_chat_stream",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"qwen35-local","stream":true,"messages":[{"role":"user","content":"slow-flush"}]}`,
+			triggerSubstring: "[DONE]",
+			wantBodyMarker:   "data: [DONE]",
+		},
+		{
+			name:             "openai_chat_non_stream",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"qwen35-local","stream":false,"messages":[{"role":"user","content":"slow-flush"}]}`,
+			nonStream:        true,
+			triggerSubstring: "slow-flush-ok",
+			wantBodyMarker:   "slow-flush-ok",
+		},
+		{
+			name:             "anthropic_messages_stream",
+			path:             "/v1/messages",
+			body:             `{"model":"qwen35-local","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"slow-flush"}]}`,
+			triggerSubstring: "message_stop",
+			wantBodyMarker:   "event: message_stop",
+		},
+		{
+			name:             "openai_responses_stream",
+			path:             "/v1/responses",
+			body:             `{"model":"qwen35-local","stream":true,"input":"slow-flush"}`,
+			triggerSubstring: "response.completed",
+			wantBodyMarker:   "event: response.completed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var abortHits atomic.Int32
+			upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/requests/") && strings.HasSuffix(r.URL.Path, "/abort") {
+					abortHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set(localmodels.OMLXRequestIDHeader, "req-slow-flush-"+tc.name)
+				if tc.nonStream {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"id":"chatcmpl-ok","object":"chat.completion","created":1700000000,"model":"qwen35-local","choices":[{"index":0,"message":{"role":"assistant","content":"slow-flush-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen35-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"slow-flush-ok\"},\"finish_reason\":null}]}\n\n")
+				_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-ok\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen35-local\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}\n\n")
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}))
+			defer upSrv.Close()
+
+			cat := &fakeCatalog{
+				models: []ModelInfo{{
+					ID:             "qwen35-local",
+					Name:           "Qwen3.5 Local",
+					Kind:           ModelKindLLM,
+					Capabilities:   []string{CapabilityChat},
+					PiModel:        "localmodels-lib-omlx/qwen35-local",
+					State:          "loaded",
+					Engine:         localmodels.EngineOMLX,
+					BaseURL:        upSrv.URL + "/v1",
+					ServedModel:    "qwen35-local",
+					APIKey:         "omlx-slow-flush-key",
+					Installed:      true,
+					MaxConcurrency: 1,
+				}},
+			}
+			svc, err := NewService(Options{
+				StateDirectory:      t.TempDir(),
+				Catalog:             cat,
+				HTTPClient:          upSrv.Client(),
+				UpstreamIdleTimeout: 50 * time.Millisecond,
+				ClientWriteTimeout:  5 * time.Second,
+				AirgapEnabled:       func() bool { return false },
+				DiscoverLANIPs:      func() []string { return nil },
+				LANRefreshInterval:  -1,
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			defer svc.Close(context.Background())
+
+			var slowTriggered atomic.Bool
+			frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sw := &slowFinalFrameResponseWriter{
+					ResponseWriter:   w,
+					triggerSubstring: tc.triggerSubstring,
+					delay:            130 * time.Millisecond,
+				}
+				svc.handler.ServeHTTP(sw, r)
+				if sw.delayed.Load() {
+					slowTriggered.Store(true)
+				}
+			}))
+			defer frontend.Close()
+
+			frontendPort := frontend.Listener.Addr().(*net.TCPAddr).Port
+			if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &frontendPort}); err != nil {
+				t.Fatalf("UpdateConfig: %v", err)
+			}
+			apiKey, _ := svc.SecretAPIKey()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, frontend.URL+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := frontend.Client().Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", tc.path, err)
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read response body: %v", readErr)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status=%d body=%q, want 200 OK", resp.StatusCode, string(raw))
+			}
+			if !slowTriggered.Load() {
+				t.Fatalf("expected 130ms slow final downstream write delay to trigger for %q", tc.triggerSubstring)
+			}
+			bodyText := string(raw)
+			if !strings.Contains(bodyText, "slow-flush-ok") || !strings.Contains(bodyText, tc.wantBodyMarker) {
+				t.Fatalf("unexpected response body %q; want slow-flush-ok and %q", bodyText, tc.wantBodyMarker)
+			}
+
+			// Wait beyond another idle timeout window to catch any late spurious abort.
+			time.Sleep(70 * time.Millisecond)
+			if got := abortHits.Load(); got != 0 {
+				t.Fatalf("%s: slow final downstream flush triggered %d spurious oMLX /abort POSTs, want 0", tc.name, got)
+			}
+
+			metrics := svc.Metrics()
+			if len(metrics.Recent) == 0 {
+				t.Fatalf("expected recorded metric")
+			}
+			rec := metrics.Recent[len(metrics.Recent)-1]
+			if rec.Status != http.StatusOK || rec.State != "complete" {
+				t.Fatalf("metric = %+v, want status=200 state=complete", rec)
+			}
+			waitUntilZero(t, time.Second, func() bool {
+				return svc.ActiveRequestCount() == 0 && cat.activeLeases.Load() == 0
+			}, "slow final flush drain")
+		})
 	}
 }

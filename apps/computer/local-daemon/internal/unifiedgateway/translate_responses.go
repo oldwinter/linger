@@ -262,14 +262,18 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
-	defer stopOMLXAbort()
+	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer omlxAbort.Disarm()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		idleReader.Stop()
+		if readErr == nil {
+			omlxAbort.MarkCompleted()
+		}
 		if readErr != nil && !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 			s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
 			return
@@ -292,6 +296,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
+		idleReader.Stop()
 		if readErr != nil {
 			if !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
 				s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
@@ -312,6 +317,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		omlxAbort.MarkCompleted()
 		trimmedResp := bytes.TrimSpace(respBytes)
 		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
 			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
@@ -384,7 +390,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 	}
-	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
+	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, omlxAbort, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
 		shouldStore:        shouldStore,
 		keyVersion:         requestKeyVersion,
 		storeGen:           startStoreGen,
@@ -941,6 +947,7 @@ func (s *Service) streamResponsesFromChatSSE(
 	upCtx context.Context,
 	clientCtx context.Context,
 	idleReader *idleTimeoutReader,
+	omlxAbort *omlxStreamAbort,
 	cw *countingResponseWriter,
 	modelID string,
 	started time.Time,
@@ -1361,6 +1368,10 @@ func (s *Service) streamResponsesFromChatSSE(
 		}
 		return nil
 	})
+	idleReader.Stop()
+	if streamErr == nil {
+		omlxAbort.MarkCompleted()
+	}
 
 	usageObj := map[string]any{
 		"input_tokens":  promptTok,
