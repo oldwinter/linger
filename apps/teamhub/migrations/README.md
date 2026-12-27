@@ -83,6 +83,22 @@ whitelist function that uses the resulting schema.
 | 00934            | 01039        | tracking_follow_up                         |
 | 00935            | 01040        | tracking_notifications                     |
 | 00936            | 01041        | background_run_retry_backoff               |
+| 00937            | 01052        | allow_acp_local_runtime                    |
+| 00938            | 01053        | channel_session_lifecycle                  |
+| 00939            | 01054        | channel_plugin_identifiers                 |
+| 00940            | 01055        | computer_plugin_inventory                  |
+
+Migration `01056` restores the union of upstream (`acp`) and fork-only
+(`gemini`, `cursor`, `opencode`, `hermes`, `dsh`) local runtimes on
+`agent_registrations_placement_check` (which unmodified upstream `01052`
+narrows), adds `acp` to `agent_registrations_pending_runtime_switch_check`,
+`system_model_routes_runtime_type_check`, and
+`local_computer_subscription_accounts_runtime_check`, and widens
+`im_channel_pending_revokes_provider_check` to accept `plugin.<pkg>.<channel>`
+identifiers. Because `01052` keeps exact upstream bytes, existing fork
+databases that already hold rows with fork-only `local_runtime_type` values
+must run `01052` and `01056` carefully or temporarily reconcile those rows
+before applying `01052`.
 
 Migration `01042` combines the fork steering, external-trigger and Routine
 folding checks from `01016` with the retry isolation added by `01041`.

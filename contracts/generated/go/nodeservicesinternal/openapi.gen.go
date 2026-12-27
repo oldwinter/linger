@@ -817,187 +817,259 @@ func (e ExportDocumentResultMediaType) Valid() bool {
 
 // Defines values for HerdrCoreToolName.
 const (
-	Answer               HerdrCoreToolName = "answer"
-	ArchiveConversation  HerdrCoreToolName = "archive_conversation"
-	ArchiveCreate        HerdrCoreToolName = "archive_create"
-	ArchiveDelete        HerdrCoreToolName = "archive_delete"
-	ArchiveList          HerdrCoreToolName = "archive_list"
-	ArchiveReopen        HerdrCoreToolName = "archive_reopen"
-	Branch               HerdrCoreToolName = "branch"
-	Conversation         HerdrCoreToolName = "conversation"
-	ConversationSubagent HerdrCoreToolName = "conversation_subagent"
-	DocGet               HerdrCoreToolName = "doc_get"
-	DocSet               HerdrCoreToolName = "doc_set"
-	Exec                 HerdrCoreToolName = "exec"
-	FileEdit             HerdrCoreToolName = "file_edit"
-	FileRead             HerdrCoreToolName = "file_read"
-	FileWrite            HerdrCoreToolName = "file_write"
-	Get                  HerdrCoreToolName = "get"
-	Image                HerdrCoreToolName = "image"
-	Interrupt            HerdrCoreToolName = "interrupt"
-	Keep                 HerdrCoreToolName = "keep"
-	Keys                 HerdrCoreToolName = "keys"
-	Kill                 HerdrCoreToolName = "kill"
-	Label                HerdrCoreToolName = "label"
-	LandedCheck          HerdrCoreToolName = "landed_check"
-	List                 HerdrCoreToolName = "list"
-	Machines             HerdrCoreToolName = "machines"
-	ModelsList           HerdrCoreToolName = "models_list"
-	MutesSet             HerdrCoreToolName = "mutes_set"
-	PermissionModeSet    HerdrCoreToolName = "permission_mode_set"
-	PinsSet              HerdrCoreToolName = "pins_set"
-	Put                  HerdrCoreToolName = "put"
-	Read                 HerdrCoreToolName = "read"
-	RecapGenerate        HerdrCoreToolName = "recap_generate"
-	RecapGet             HerdrCoreToolName = "recap_get"
-	RepliesGenerate      HerdrCoreToolName = "replies_generate"
-	Rewind               HerdrCoreToolName = "rewind"
-	RewindPoints         HerdrCoreToolName = "rewind_points"
-	RewindPreview        HerdrCoreToolName = "rewind_preview"
-	Rm                   HerdrCoreToolName = "rm"
-	Run                  HerdrCoreToolName = "run"
-	ScheduleResumeDelete HerdrCoreToolName = "schedule_resume_delete"
-	ScheduleResumeSet    HerdrCoreToolName = "schedule_resume_set"
-	ScheduledSendDelete  HerdrCoreToolName = "scheduled_send_delete"
-	ScheduledSendList    HerdrCoreToolName = "scheduled_send_list"
-	ScheduledSendSet     HerdrCoreToolName = "scheduled_send_set"
-	Search               HerdrCoreToolName = "search"
-	Send                 HerdrCoreToolName = "send"
-	SessionRepair        HerdrCoreToolName = "session_repair"
-	SleepSettingsGet     HerdrCoreToolName = "sleep_settings_get"
-	SleepSettingsSet     HerdrCoreToolName = "sleep_settings_set"
-	Status               HerdrCoreToolName = "status"
-	Templates            HerdrCoreToolName = "templates"
-	Wait                 HerdrCoreToolName = "wait"
-	WorktreeCreate       HerdrCoreToolName = "worktree_create"
-	WorktreeFile         HerdrCoreToolName = "worktree_file"
-	WorktreeList         HerdrCoreToolName = "worktree_list"
-	WorktreePrune        HerdrCoreToolName = "worktree_prune"
-	WorktreeRemove       HerdrCoreToolName = "worktree_remove"
-	WorktreeStatus       HerdrCoreToolName = "worktree_status"
-	WorktreeTree         HerdrCoreToolName = "worktree_tree"
+	HerdrCoreToolNameAnswer               HerdrCoreToolName = "answer"
+	HerdrCoreToolNameArchiveConversation  HerdrCoreToolName = "archive_conversation"
+	HerdrCoreToolNameArchiveCreate        HerdrCoreToolName = "archive_create"
+	HerdrCoreToolNameArchiveDelete        HerdrCoreToolName = "archive_delete"
+	HerdrCoreToolNameArchiveList          HerdrCoreToolName = "archive_list"
+	HerdrCoreToolNameArchiveReopen        HerdrCoreToolName = "archive_reopen"
+	HerdrCoreToolNameBranch               HerdrCoreToolName = "branch"
+	HerdrCoreToolNameConversation         HerdrCoreToolName = "conversation"
+	HerdrCoreToolNameConversationSubagent HerdrCoreToolName = "conversation_subagent"
+	HerdrCoreToolNameDocGet               HerdrCoreToolName = "doc_get"
+	HerdrCoreToolNameDocSet               HerdrCoreToolName = "doc_set"
+	HerdrCoreToolNameExec                 HerdrCoreToolName = "exec"
+	HerdrCoreToolNameFileEdit             HerdrCoreToolName = "file_edit"
+	HerdrCoreToolNameFileRead             HerdrCoreToolName = "file_read"
+	HerdrCoreToolNameFileWrite            HerdrCoreToolName = "file_write"
+	HerdrCoreToolNameGet                  HerdrCoreToolName = "get"
+	HerdrCoreToolNameImage                HerdrCoreToolName = "image"
+	HerdrCoreToolNameInterrupt            HerdrCoreToolName = "interrupt"
+	HerdrCoreToolNameKeep                 HerdrCoreToolName = "keep"
+	HerdrCoreToolNameKeys                 HerdrCoreToolName = "keys"
+	HerdrCoreToolNameKill                 HerdrCoreToolName = "kill"
+	HerdrCoreToolNameLabel                HerdrCoreToolName = "label"
+	HerdrCoreToolNameLandedCheck          HerdrCoreToolName = "landed_check"
+	HerdrCoreToolNameList                 HerdrCoreToolName = "list"
+	HerdrCoreToolNameMachines             HerdrCoreToolName = "machines"
+	HerdrCoreToolNameModelsList           HerdrCoreToolName = "models_list"
+	HerdrCoreToolNameMutesSet             HerdrCoreToolName = "mutes_set"
+	HerdrCoreToolNamePermissionModeSet    HerdrCoreToolName = "permission_mode_set"
+	HerdrCoreToolNamePinsSet              HerdrCoreToolName = "pins_set"
+	HerdrCoreToolNamePut                  HerdrCoreToolName = "put"
+	HerdrCoreToolNameRead                 HerdrCoreToolName = "read"
+	HerdrCoreToolNameRecapGenerate        HerdrCoreToolName = "recap_generate"
+	HerdrCoreToolNameRecapGet             HerdrCoreToolName = "recap_get"
+	HerdrCoreToolNameRepliesGenerate      HerdrCoreToolName = "replies_generate"
+	HerdrCoreToolNameRewind               HerdrCoreToolName = "rewind"
+	HerdrCoreToolNameRewindPoints         HerdrCoreToolName = "rewind_points"
+	HerdrCoreToolNameRewindPreview        HerdrCoreToolName = "rewind_preview"
+	HerdrCoreToolNameRm                   HerdrCoreToolName = "rm"
+	HerdrCoreToolNameRun                  HerdrCoreToolName = "run"
+	HerdrCoreToolNameScheduleResumeDelete HerdrCoreToolName = "schedule_resume_delete"
+	HerdrCoreToolNameScheduleResumeSet    HerdrCoreToolName = "schedule_resume_set"
+	HerdrCoreToolNameScheduledSendDelete  HerdrCoreToolName = "scheduled_send_delete"
+	HerdrCoreToolNameScheduledSendList    HerdrCoreToolName = "scheduled_send_list"
+	HerdrCoreToolNameScheduledSendSet     HerdrCoreToolName = "scheduled_send_set"
+	HerdrCoreToolNameSearch               HerdrCoreToolName = "search"
+	HerdrCoreToolNameSend                 HerdrCoreToolName = "send"
+	HerdrCoreToolNameSessionRepair        HerdrCoreToolName = "session_repair"
+	HerdrCoreToolNameSleepSettingsGet     HerdrCoreToolName = "sleep_settings_get"
+	HerdrCoreToolNameSleepSettingsSet     HerdrCoreToolName = "sleep_settings_set"
+	HerdrCoreToolNameStatus               HerdrCoreToolName = "status"
+	HerdrCoreToolNameTemplates            HerdrCoreToolName = "templates"
+	HerdrCoreToolNameWait                 HerdrCoreToolName = "wait"
+	HerdrCoreToolNameWorktreeCreate       HerdrCoreToolName = "worktree_create"
+	HerdrCoreToolNameWorktreeFile         HerdrCoreToolName = "worktree_file"
+	HerdrCoreToolNameWorktreeList         HerdrCoreToolName = "worktree_list"
+	HerdrCoreToolNameWorktreePrune        HerdrCoreToolName = "worktree_prune"
+	HerdrCoreToolNameWorktreeRemove       HerdrCoreToolName = "worktree_remove"
+	HerdrCoreToolNameWorktreeStatus       HerdrCoreToolName = "worktree_status"
+	HerdrCoreToolNameWorktreeTree         HerdrCoreToolName = "worktree_tree"
 )
 
 // Valid indicates whether the value is a known member of the HerdrCoreToolName enum.
 func (e HerdrCoreToolName) Valid() bool {
 	switch e {
-	case Answer:
+	case HerdrCoreToolNameAnswer:
 		return true
-	case ArchiveConversation:
+	case HerdrCoreToolNameArchiveConversation:
 		return true
-	case ArchiveCreate:
+	case HerdrCoreToolNameArchiveCreate:
 		return true
-	case ArchiveDelete:
+	case HerdrCoreToolNameArchiveDelete:
 		return true
-	case ArchiveList:
+	case HerdrCoreToolNameArchiveList:
 		return true
-	case ArchiveReopen:
+	case HerdrCoreToolNameArchiveReopen:
 		return true
-	case Branch:
+	case HerdrCoreToolNameBranch:
 		return true
-	case Conversation:
+	case HerdrCoreToolNameConversation:
 		return true
-	case ConversationSubagent:
+	case HerdrCoreToolNameConversationSubagent:
 		return true
-	case DocGet:
+	case HerdrCoreToolNameDocGet:
 		return true
-	case DocSet:
+	case HerdrCoreToolNameDocSet:
 		return true
-	case Exec:
+	case HerdrCoreToolNameExec:
 		return true
-	case FileEdit:
+	case HerdrCoreToolNameFileEdit:
 		return true
-	case FileRead:
+	case HerdrCoreToolNameFileRead:
 		return true
-	case FileWrite:
+	case HerdrCoreToolNameFileWrite:
 		return true
-	case Get:
+	case HerdrCoreToolNameGet:
 		return true
-	case Image:
+	case HerdrCoreToolNameImage:
 		return true
-	case Interrupt:
+	case HerdrCoreToolNameInterrupt:
 		return true
-	case Keep:
+	case HerdrCoreToolNameKeep:
 		return true
-	case Keys:
+	case HerdrCoreToolNameKeys:
 		return true
-	case Kill:
+	case HerdrCoreToolNameKill:
 		return true
-	case Label:
+	case HerdrCoreToolNameLabel:
 		return true
-	case LandedCheck:
+	case HerdrCoreToolNameLandedCheck:
 		return true
-	case List:
+	case HerdrCoreToolNameList:
 		return true
-	case Machines:
+	case HerdrCoreToolNameMachines:
 		return true
-	case ModelsList:
+	case HerdrCoreToolNameModelsList:
 		return true
-	case MutesSet:
+	case HerdrCoreToolNameMutesSet:
 		return true
-	case PermissionModeSet:
+	case HerdrCoreToolNamePermissionModeSet:
 		return true
-	case PinsSet:
+	case HerdrCoreToolNamePinsSet:
 		return true
-	case Put:
+	case HerdrCoreToolNamePut:
 		return true
-	case Read:
+	case HerdrCoreToolNameRead:
 		return true
-	case RecapGenerate:
+	case HerdrCoreToolNameRecapGenerate:
 		return true
-	case RecapGet:
+	case HerdrCoreToolNameRecapGet:
 		return true
-	case RepliesGenerate:
+	case HerdrCoreToolNameRepliesGenerate:
 		return true
-	case Rewind:
+	case HerdrCoreToolNameRewind:
 		return true
-	case RewindPoints:
+	case HerdrCoreToolNameRewindPoints:
 		return true
-	case RewindPreview:
+	case HerdrCoreToolNameRewindPreview:
 		return true
-	case Rm:
+	case HerdrCoreToolNameRm:
 		return true
-	case Run:
+	case HerdrCoreToolNameRun:
 		return true
-	case ScheduleResumeDelete:
+	case HerdrCoreToolNameScheduleResumeDelete:
 		return true
-	case ScheduleResumeSet:
+	case HerdrCoreToolNameScheduleResumeSet:
 		return true
-	case ScheduledSendDelete:
+	case HerdrCoreToolNameScheduledSendDelete:
 		return true
-	case ScheduledSendList:
+	case HerdrCoreToolNameScheduledSendList:
 		return true
-	case ScheduledSendSet:
+	case HerdrCoreToolNameScheduledSendSet:
 		return true
-	case Search:
+	case HerdrCoreToolNameSearch:
 		return true
-	case Send:
+	case HerdrCoreToolNameSend:
 		return true
-	case SessionRepair:
+	case HerdrCoreToolNameSessionRepair:
 		return true
-	case SleepSettingsGet:
+	case HerdrCoreToolNameSleepSettingsGet:
 		return true
-	case SleepSettingsSet:
+	case HerdrCoreToolNameSleepSettingsSet:
 		return true
-	case Status:
+	case HerdrCoreToolNameStatus:
 		return true
-	case Templates:
+	case HerdrCoreToolNameTemplates:
 		return true
-	case Wait:
+	case HerdrCoreToolNameWait:
 		return true
-	case WorktreeCreate:
+	case HerdrCoreToolNameWorktreeCreate:
 		return true
-	case WorktreeFile:
+	case HerdrCoreToolNameWorktreeFile:
 		return true
-	case WorktreeList:
+	case HerdrCoreToolNameWorktreeList:
 		return true
-	case WorktreePrune:
+	case HerdrCoreToolNameWorktreePrune:
 		return true
-	case WorktreeRemove:
+	case HerdrCoreToolNameWorktreeRemove:
 		return true
-	case WorktreeStatus:
+	case HerdrCoreToolNameWorktreeStatus:
 		return true
-	case WorktreeTree:
+	case HerdrCoreToolNameWorktreeTree:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelAuthChallengeType.
+const (
+	IMChannelAuthChallengeTypeCode IMChannelAuthChallengeType = "code"
+	IMChannelAuthChallengeTypeQr   IMChannelAuthChallengeType = "qr"
+	IMChannelAuthChallengeTypeUrl  IMChannelAuthChallengeType = "url"
+	IMChannelAuthChallengeTypeView IMChannelAuthChallengeType = "view"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelAuthChallengeType enum.
+func (e IMChannelAuthChallengeType) Valid() bool {
+	switch e {
+	case IMChannelAuthChallengeTypeCode:
+		return true
+	case IMChannelAuthChallengeTypeQr:
+		return true
+	case IMChannelAuthChallengeTypeUrl:
+		return true
+	case IMChannelAuthChallengeTypeView:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPairingComponentTone.
+const (
+	IMChannelPairingComponentToneError IMChannelPairingComponentTone = "error"
+	IMChannelPairingComponentToneInfo  IMChannelPairingComponentTone = "info"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPairingComponentTone enum.
+func (e IMChannelPairingComponentTone) Valid() bool {
+	switch e {
+	case IMChannelPairingComponentToneError:
+		return true
+	case IMChannelPairingComponentToneInfo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPairingComponentType.
+const (
+	IMChannelPairingComponentTypeConfirm IMChannelPairingComponentType = "confirm"
+	IMChannelPairingComponentTypeInput   IMChannelPairingComponentType = "input"
+	IMChannelPairingComponentTypeLink    IMChannelPairingComponentType = "link"
+	IMChannelPairingComponentTypeNotice  IMChannelPairingComponentType = "notice"
+	IMChannelPairingComponentTypeQr      IMChannelPairingComponentType = "qr"
+	IMChannelPairingComponentTypeSelect  IMChannelPairingComponentType = "select"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPairingComponentType enum.
+func (e IMChannelPairingComponentType) Valid() bool {
+	switch e {
+	case IMChannelPairingComponentTypeConfirm:
+		return true
+	case IMChannelPairingComponentTypeInput:
+		return true
+	case IMChannelPairingComponentTypeLink:
+		return true
+	case IMChannelPairingComponentTypeNotice:
+		return true
+	case IMChannelPairingComponentTypeQr:
+		return true
+	case IMChannelPairingComponentTypeSelect:
 		return true
 	default:
 		return false
@@ -1012,6 +1084,9 @@ const (
 	IMChannelPairingStatusNeedVerifyCode    IMChannelPairingStatus = "need_verify_code"
 	IMChannelPairingStatusScanned           IMChannelPairingStatus = "scanned"
 	IMChannelPairingStatusVerifyCodeBlocked IMChannelPairingStatus = "verify_code_blocked"
+	IMChannelPairingStatusWaiting           IMChannelPairingStatus = "waiting"
+	IMChannelPairingStatusWaitingAction     IMChannelPairingStatus = "waiting_action"
+	IMChannelPairingStatusWaitingBrowser    IMChannelPairingStatus = "waiting_browser"
 	IMChannelPairingStatusWaitingScan       IMChannelPairingStatus = "waiting_scan"
 )
 
@@ -1030,6 +1105,12 @@ func (e IMChannelPairingStatus) Valid() bool {
 		return true
 	case IMChannelPairingStatusVerifyCodeBlocked:
 		return true
+	case IMChannelPairingStatusWaiting:
+		return true
+	case IMChannelPairingStatusWaitingAction:
+		return true
+	case IMChannelPairingStatusWaitingBrowser:
+		return true
 	case IMChannelPairingStatusWaitingScan:
 		return true
 	default:
@@ -1037,36 +1118,39 @@ func (e IMChannelPairingStatus) Valid() bool {
 	}
 }
 
-// Defines values for IMChannelProvider.
+// Defines values for IMChannelPluginCapabilities.
 const (
-	Dingtalk   IMChannelProvider = "dingtalk"
-	Discord    IMChannelProvider = "discord"
-	Feishu     IMChannelProvider = "feishu"
-	Matrix     IMChannelProvider = "matrix"
-	Mattermost IMChannelProvider = "mattermost"
-	Slack      IMChannelProvider = "slack"
-	Telegram   IMChannelProvider = "telegram"
-	Wechat     IMChannelProvider = "wechat"
+	IMChannelPluginCapabilitiesFile   IMChannelPluginCapabilities = "file"
+	IMChannelPluginCapabilitiesImage  IMChannelPluginCapabilities = "image"
+	IMChannelPluginCapabilitiesText   IMChannelPluginCapabilities = "text"
+	IMChannelPluginCapabilitiesTyping IMChannelPluginCapabilities = "typing"
 )
 
-// Valid indicates whether the value is a known member of the IMChannelProvider enum.
-func (e IMChannelProvider) Valid() bool {
+// Valid indicates whether the value is a known member of the IMChannelPluginCapabilities enum.
+func (e IMChannelPluginCapabilities) Valid() bool {
 	switch e {
-	case Dingtalk:
+	case IMChannelPluginCapabilitiesFile:
 		return true
-	case Discord:
+	case IMChannelPluginCapabilitiesImage:
 		return true
-	case Feishu:
+	case IMChannelPluginCapabilitiesText:
 		return true
-	case Matrix:
+	case IMChannelPluginCapabilitiesTyping:
 		return true
-	case Mattermost:
-		return true
-	case Slack:
-		return true
-	case Telegram:
-		return true
-	case Wechat:
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPluginPairingHint.
+const (
+	Scan IMChannelPluginPairingHint = "scan"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPluginPairingHint enum.
+func (e IMChannelPluginPairingHint) Valid() bool {
+	switch e {
+	case Scan:
 		return true
 	default:
 		return false
@@ -1421,6 +1505,60 @@ func (e LocalAiModelQueueLaneHealthMode) Valid() bool {
 	}
 }
 
+// Defines values for LocalComputerPluginChannelsCapabilities.
+const (
+	File   LocalComputerPluginChannelsCapabilities = "file"
+	Image  LocalComputerPluginChannelsCapabilities = "image"
+	Text   LocalComputerPluginChannelsCapabilities = "text"
+	Typing LocalComputerPluginChannelsCapabilities = "typing"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsCapabilities enum.
+func (e LocalComputerPluginChannelsCapabilities) Valid() bool {
+	switch e {
+	case File:
+		return true
+	case Image:
+		return true
+	case Text:
+		return true
+	case Typing:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginChannelsStatus.
+const (
+	LocalComputerPluginChannelsStatusAuthenticationRequired LocalComputerPluginChannelsStatus = "authentication_required"
+	LocalComputerPluginChannelsStatusBlocked                LocalComputerPluginChannelsStatus = "blocked"
+	LocalComputerPluginChannelsStatusDisabled               LocalComputerPluginChannelsStatus = "disabled"
+	LocalComputerPluginChannelsStatusError                  LocalComputerPluginChannelsStatus = "error"
+	LocalComputerPluginChannelsStatusNotInstalled           LocalComputerPluginChannelsStatus = "not_installed"
+	LocalComputerPluginChannelsStatusPairable               LocalComputerPluginChannelsStatus = "pairable"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsStatus enum.
+func (e LocalComputerPluginChannelsStatus) Valid() bool {
+	switch e {
+	case LocalComputerPluginChannelsStatusAuthenticationRequired:
+		return true
+	case LocalComputerPluginChannelsStatusBlocked:
+		return true
+	case LocalComputerPluginChannelsStatusDisabled:
+		return true
+	case LocalComputerPluginChannelsStatusError:
+		return true
+	case LocalComputerPluginChannelsStatusNotInstalled:
+		return true
+	case LocalComputerPluginChannelsStatusPairable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalComputerToolCallServer.
 const (
 	Browser    LocalComputerToolCallServer = "browser"
@@ -1757,6 +1895,72 @@ func (e LocalModelsKitUpdateState) Valid() bool {
 	case LocalModelsKitUpdateStateVerifying:
 		return true
 	case LocalModelsKitUpdateStateWaitingForJobs:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalPluginDiagnosticErrorCode.
+const (
+	PluginCredentialsLocked             LocalPluginDiagnosticErrorCode = "PLUGIN_CREDENTIALS_LOCKED"
+	PluginPackageUnverified             LocalPluginDiagnosticErrorCode = "PLUGIN_PACKAGE_UNVERIFIED"
+	PluginRuntimeAuthenticationRequired LocalPluginDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	PluginRuntimeDiagnosticFailed       LocalPluginDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
+	PluginRuntimeIncompatible           LocalPluginDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
+	PluginRuntimeNotInstalled           LocalPluginDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginDiagnosticErrorCode enum.
+func (e LocalPluginDiagnosticErrorCode) Valid() bool {
+	switch e {
+	case PluginCredentialsLocked:
+		return true
+	case PluginPackageUnverified:
+		return true
+	case PluginRuntimeAuthenticationRequired:
+		return true
+	case PluginRuntimeDiagnosticFailed:
+		return true
+	case PluginRuntimeIncompatible:
+		return true
+	case PluginRuntimeNotInstalled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalPluginStatus.
+const (
+	LocalPluginStatusAuthenticationRequired LocalPluginStatus = "authentication_required"
+	LocalPluginStatusDisabled               LocalPluginStatus = "disabled"
+	LocalPluginStatusDiscovered             LocalPluginStatus = "discovered"
+	LocalPluginStatusError                  LocalPluginStatus = "error"
+	LocalPluginStatusIncompatible           LocalPluginStatus = "incompatible"
+	LocalPluginStatusNotInstalled           LocalPluginStatus = "not_installed"
+	LocalPluginStatusReady                  LocalPluginStatus = "ready"
+	LocalPluginStatusUnknown                LocalPluginStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginStatus enum.
+func (e LocalPluginStatus) Valid() bool {
+	switch e {
+	case LocalPluginStatusAuthenticationRequired:
+		return true
+	case LocalPluginStatusDisabled:
+		return true
+	case LocalPluginStatusDiscovered:
+		return true
+	case LocalPluginStatusError:
+		return true
+	case LocalPluginStatusIncompatible:
+		return true
+	case LocalPluginStatusNotInstalled:
+		return true
+	case LocalPluginStatusReady:
+		return true
+	case LocalPluginStatusUnknown:
 		return true
 	default:
 		return false
@@ -2795,6 +2999,111 @@ func (e PersonalWikiSearchMode) Valid() bool {
 	}
 }
 
+// Defines values for PluginCapability.
+const (
+	PluginCapabilityChannel   PluginCapability = "channel"
+	PluginCapabilityConnector PluginCapability = "connector"
+	PluginCapabilityRuntime   PluginCapability = "runtime"
+	PluginCapabilitySkill     PluginCapability = "skill"
+)
+
+// Valid indicates whether the value is a known member of the PluginCapability enum.
+func (e PluginCapability) Valid() bool {
+	switch e {
+	case PluginCapabilityChannel:
+		return true
+	case PluginCapabilityConnector:
+		return true
+	case PluginCapabilityRuntime:
+		return true
+	case PluginCapabilitySkill:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorization.
+const (
+	PluginConnectorAuthorizationExpired    PluginConnectorAuthorization = "expired"
+	PluginConnectorAuthorizationPartial    PluginConnectorAuthorization = "partial"
+	PluginConnectorAuthorizationReady      PluginConnectorAuthorization = "ready"
+	PluginConnectorAuthorizationRequired   PluginConnectorAuthorization = "required"
+	PluginConnectorAuthorizationUnverified PluginConnectorAuthorization = "unverified"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorization enum.
+func (e PluginConnectorAuthorization) Valid() bool {
+	switch e {
+	case PluginConnectorAuthorizationExpired:
+		return true
+	case PluginConnectorAuthorizationPartial:
+		return true
+	case PluginConnectorAuthorizationReady:
+		return true
+	case PluginConnectorAuthorizationRequired:
+		return true
+	case PluginConnectorAuthorizationUnverified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorizationAttempt.
+const (
+	PluginConnectorAttemptFailed  PluginConnectorAuthorizationAttempt = "failed"
+	PluginConnectorAttemptPending PluginConnectorAuthorizationAttempt = "pending"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorizationAttempt enum.
+func (e PluginConnectorAuthorizationAttempt) Valid() bool {
+	switch e {
+	case PluginConnectorAttemptFailed:
+		return true
+	case PluginConnectorAttemptPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorTransport.
+const (
+	PluginConnectorTransportHTTP  PluginConnectorTransport = "http"
+	PluginConnectorTransportStdio PluginConnectorTransport = "stdio"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorTransport enum.
+func (e PluginConnectorTransport) Valid() bool {
+	switch e {
+	case PluginConnectorTransportHTTP:
+		return true
+	case PluginConnectorTransportStdio:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginSource.
+const (
+	PluginSourceBuiltin PluginSource = "builtin"
+	PluginSourceLocal   PluginSource = "local"
+)
+
+// Valid indicates whether the value is a known member of the PluginSource enum.
+func (e PluginSource) Valid() bool {
+	switch e {
+	case PluginSourceBuiltin:
+		return true
+	case PluginSourceLocal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveMandateStrength.
 const (
 	Create            ProactiveMandateStrength = "create"
@@ -3592,6 +3901,23 @@ type AgentMemoryTidyResponse struct {
 // AgentMemoryTidyResponseStatus defines model for AgentMemoryTidyResponse.Status.
 type AgentMemoryTidyResponseStatus string
 
+// AgentModel defines model for AgentModel.
+type AgentModel struct {
+	AllowedReasoningEffort *[]AgentReasoningEffort `json:"allowed_reasoning_effort,omitempty"`
+
+	// ContextWindow Effective model context window size in tokens when reported by the Runtime or loaded local model posture.
+	ContextWindow          *int64                `json:"context_window,omitempty"`
+	DefaultReasoningEffort *AgentReasoningEffort `json:"default_reasoning_effort,omitempty"`
+	Id                     string                `json:"id"`
+
+	// IsDefault The model the Runtime runs when none is selected.
+	IsDefault *bool  `json:"is_default,omitempty"`
+	Label     string `json:"label"`
+
+	// Link Runtime credential link mode (such as api or subscription) when reported.
+	Link *string `json:"link,omitempty"`
+}
+
 // AgentReasoningEffort defines model for AgentReasoningEffort.
 type AgentReasoningEffort = string
 
@@ -3757,6 +4083,9 @@ type ByokEndpointInput struct {
 	// Protocol Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
 	Protocol      ByokProtocol `json:"protocol"`
 	ReuseSavedKey *bool        `json:"reuse_saved_key,omitempty"`
+
+	// SelfHosted Discover a self-hosted endpoint from this Computer without saving it.
+	SelfHosted *bool `json:"self_hosted,omitempty"`
 }
 
 // ByokInput Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
@@ -3785,6 +4114,7 @@ type ByokModel struct {
 	Architecture  *string   `json:"architecture,omitempty"`
 	BuildInfo     *string   `json:"build_info,omitempty"`
 	Capabilities  *[]string `json:"capabilities,omitempty"`
+	Concurrency   *int      `json:"concurrency,omitempty"`
 	ContextWindow *int      `json:"context_window,omitempty"`
 
 	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
@@ -3809,8 +4139,11 @@ type ByokModel struct {
 
 // ByokModelList The models a BYOK endpoint lists, sorted by id.
 type ByokModelList struct {
+	Audio *bool `json:"audio,omitempty"`
+
 	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
 	DetectedBackend *ByokDetectedBackend `json:"detected_backend,omitempty"`
+	Kit             *bool                `json:"kit,omitempty"`
 	Models          []ByokModel          `json:"models"`
 
 	// Url The address that listed them.
@@ -4210,6 +4543,37 @@ type ExportDocumentResultMediaType string
 // HerdrCoreToolName Structured herdr_core tool dispatched over Runner Gateway computer_tool.
 type HerdrCoreToolName string
 
+// IMChannelAuthChallenge defines model for IMChannelAuthChallenge.
+type IMChannelAuthChallenge struct {
+	Components *[]IMChannelPairingComponent `json:"components,omitempty"`
+	Type       IMChannelAuthChallengeType   `json:"type"`
+	Value      *string                      `json:"value,omitempty"`
+}
+
+// IMChannelAuthChallengeType defines model for IMChannelAuthChallenge.Type.
+type IMChannelAuthChallengeType string
+
+// IMChannelPairingComponent defines model for IMChannelPairingComponent.
+type IMChannelPairingComponent struct {
+	Label   *string `json:"label,omitempty"`
+	Options *[]struct {
+		Label        string             `json:"label"`
+		Translations *map[string]string `json:"translations,omitempty"`
+		Value        string             `json:"value"`
+	} `json:"options,omitempty"`
+	Secret       *bool                          `json:"secret,omitempty"`
+	Tone         *IMChannelPairingComponentTone `json:"tone,omitempty"`
+	Translations *map[string]string             `json:"translations,omitempty"`
+	Type         IMChannelPairingComponentType  `json:"type"`
+	Value        *string                        `json:"value,omitempty"`
+}
+
+// IMChannelPairingComponentTone defines model for IMChannelPairingComponent.Tone.
+type IMChannelPairingComponentTone string
+
+// IMChannelPairingComponentType defines model for IMChannelPairingComponent.Type.
+type IMChannelPairingComponentType string
+
 // IMChannelPairingStatus Lifecycle state of an interactive IM channel pairing session.
 type IMChannelPairingStatus string
 
@@ -4218,8 +4582,26 @@ type IMChannelPairingVerifyRequest struct {
 	VerifyCode string `json:"verify_code"`
 }
 
+// IMChannelPlugin defines model for IMChannelPlugin.
+type IMChannelPlugin struct {
+	Capabilities []IMChannelPluginCapabilities `json:"capabilities"`
+	IconSvg      *string                       `json:"icon_svg,omitempty"`
+	Id           string                        `json:"id"`
+	MaxTextChars int                           `json:"max_text_chars"`
+	Name         string                        `json:"name"`
+
+	// PairingHint Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+	PairingHint *IMChannelPluginPairingHint `json:"pairing_hint,omitempty"`
+}
+
+// IMChannelPluginCapabilities defines model for IMChannelPlugin.Capabilities.
+type IMChannelPluginCapabilities string
+
+// IMChannelPluginPairingHint Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+type IMChannelPluginPairingHint string
+
 // IMChannelProvider Network IM channel provider identifier.
-type IMChannelProvider string
+type IMChannelProvider = string
 
 // IMChannelTestResponse defines model for IMChannelTestResponse.
 type IMChannelTestResponse struct {
@@ -4270,6 +4652,7 @@ type InternalErrorCode string
 
 // InternalIMChannelPairingPollResult defines model for InternalIMChannelPairingPollResult.
 type InternalIMChannelPairingPollResult struct {
+	Challenge   *IMChannelAuthChallenge `json:"challenge,omitempty"`
 	Config      *map[string]interface{} `json:"config,omitempty"`
 	Credentials *map[string]interface{} `json:"credentials,omitempty"`
 	ErrorCode   *string                 `json:"error_code,omitempty"`
@@ -4286,7 +4669,8 @@ type InternalIMChannelPairingPollResult struct {
 // InternalIMChannelPairingStartRequest defines model for InternalIMChannelPairingStartRequest.
 type InternalIMChannelPairingStartRequest struct {
 	// Provider Network IM channel provider identifier.
-	Provider IMChannelProvider `json:"provider"`
+	Provider IMChannelProvider        `json:"provider"`
+	Target   *InternalIMChannelTarget `json:"target,omitempty"`
 }
 
 // InternalIMChannelReconcileResult defines model for InternalIMChannelReconcileResult.
@@ -4307,6 +4691,17 @@ type InternalIMChannelRevokeResult struct {
 	BindingId     Id   `json:"binding_id"`
 	Revoked       bool `json:"revoked"`
 	StoppedRunner bool `json:"stopped_runner"`
+}
+
+// InternalIMChannelTarget defines model for InternalIMChannelTarget.
+type InternalIMChannelTarget struct {
+	ComputerId   string `json:"computer_id"`
+	Fingerprint  string `json:"fingerprint"`
+	OwnerActorId string `json:"owner_actor_id"`
+
+	// Session Owner-scoped session reserved for cleanup before contacting a local plugin.
+	Session  *string `json:"session,omitempty"`
+	TenantId string  `json:"tenant_id"`
 }
 
 // InternalIMChannelTestRequest defines model for InternalIMChannelTestRequest.
@@ -4524,6 +4919,60 @@ type LocalComputerLookAroundProbeResult struct {
 	WakeReason           *string `json:"wake_reason,omitempty"`
 	WorkspaceFingerprint string  `json:"workspace_fingerprint"`
 }
+
+// LocalComputerPlugin Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included.
+type LocalComputerPlugin struct {
+	AllowUnverified *bool              `json:"allow_unverified,omitempty"`
+	AllowedEnv      []PluginEnvKeySpec `json:"allowed_env"`
+
+	// AuthorizationOrigins Exact HTTPS origins declared for the plugin's CLI sign-in links.
+	AuthorizationOrigins *[]string           `json:"authorization_origins,omitempty"`
+	Capabilities         *[]PluginCapability `json:"capabilities,omitempty"`
+	Channels             *[]struct {
+		Capabilities *[]LocalComputerPluginChannelsCapabilities `json:"capabilities,omitempty"`
+
+		// Id Stable identifier of a curated or locally registered plugin.
+		Id           PluginId                           `json:"id"`
+		MaxTextChars *int                               `json:"max_text_chars,omitempty"`
+		Name         string                             `json:"name"`
+		Status       *LocalComputerPluginChannelsStatus `json:"status,omitempty"`
+	} `json:"channels,omitempty"`
+	ConfiguredEnvKeys []string                        `json:"configured_env_keys"`
+	Connectors        *[]PluginConnector              `json:"connectors,omitempty"`
+	Description       *string                         `json:"description,omitempty"`
+	DocsUrl           *string                         `json:"docs_url,omitempty"`
+	Enabled           bool                            `json:"enabled"`
+	ErrorCode         *LocalPluginDiagnosticErrorCode `json:"error_code,omitempty"`
+	Fingerprint       *string                         `json:"fingerprint,omitempty"`
+	IconSvg           *string                         `json:"icon_svg,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id            PluginId       `json:"id"`
+	InstallHint   *string        `json:"install_hint,omitempty"`
+	Installed     bool           `json:"installed"`
+	Message       *string        `json:"message,omitempty"`
+	Models        []AgentModel   `json:"models"`
+	Name          string         `json:"name"`
+	PluginVersion *string        `json:"plugin_version,omitempty"`
+	Skills        *[]PluginSkill `json:"skills,omitempty"`
+
+	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.linger/plugins/). Executable commands never come from the network.
+	Source PluginSource `json:"source"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status LocalPluginStatus `json:"status"`
+
+	// SubscriptionUrl Optional public HTTPS page for subscribing to or managing a runtime plan.
+	SubscriptionUrl *string `json:"subscription_url,omitempty"`
+	Uninstalled     *bool   `json:"uninstalled,omitempty"`
+	Version         *string `json:"version,omitempty"`
+}
+
+// LocalComputerPluginChannelsCapabilities defines model for LocalComputerPlugin.Channels.Capabilities.
+type LocalComputerPluginChannelsCapabilities string
+
+// LocalComputerPluginChannelsStatus defines model for LocalComputerPlugin.Channels.Status.
+type LocalComputerPluginChannelsStatus string
 
 // LocalComputerRoutinePrecheckRequest defines model for LocalComputerRoutinePrecheckRequest.
 type LocalComputerRoutinePrecheckRequest struct {
@@ -4803,6 +5252,12 @@ type LocalModelsStaticMetricsResponse struct {
 	CapturedAt time.Time                         `json:"captured_at"`
 	Models     []InternalLocalModelStaticMetrics `json:"models"`
 }
+
+// LocalPluginDiagnosticErrorCode defines model for LocalPluginDiagnosticErrorCode.
+type LocalPluginDiagnosticErrorCode string
+
+// LocalPluginStatus A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+type LocalPluginStatus string
 
 // LocalSkillCandidate defines model for LocalSkillCandidate.
 type LocalSkillCandidate struct {
@@ -5336,6 +5791,12 @@ type ModelSourceApplyCommand struct {
 	// Byok Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
 	Byok *ByokInput `json:"byok,omitempty"`
 
+	// ForgetSelfHosted Remove the saved connection without reassigning Agents. Send alone with mode byok.
+	ForgetSelfHosted *bool `json:"forget_self_hosted,omitempty"`
+
+	// KitAudio Explicitly grant the selected Kit access to speech and synthesis requests.
+	KitAudio *bool `json:"kit_audio,omitempty"`
+
 	// LocalModelId Stable localmodels library id: catalog id and variant, such as qwen3-4b:Q4_K_M.
 	LocalModelId *LocalModelId `json:"local_model_id,omitempty"`
 
@@ -5344,6 +5805,9 @@ type ModelSourceApplyCommand struct {
 
 	// Runtime Agent runtime harness driving turns on the Computer.
 	Runtime *ModelSourceRuntime `json:"runtime,omitempty"`
+
+	// SelfHosted Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
+	SelfHosted *ByokInput `json:"self_hosted,omitempty"`
 }
 
 // ModelSourceMode Active model source mode on a Local Computer.
@@ -5373,6 +5837,9 @@ type ModelSourceStatus struct {
 
 	// RuntimeModel After a switch, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default.
 	RuntimeModel string `json:"runtime_model"`
+
+	// SelfHosted Redacted saved connection, present only on Computers supporting self-hosted discovery.
+	SelfHosted *SelfHostedStatus `json:"self_hosted,omitempty"`
 }
 
 // PersistedSequence defines model for PersistedSequence.
@@ -5661,6 +6128,81 @@ type PersonalWikiSearchResponse struct {
 	Reranked bool                   `json:"reranked"`
 }
 
+// PluginCapability Product capability aspect provided by a local plugin bundle.
+type PluginCapability string
+
+// PluginConfigureRequest Owner data-only configuration update for a locally trusted local plugin. Never carries executable commands, arguments, or archive payloads; secret values are persisted only on the target Computer in a private 0600 file.
+type PluginConfigureRequest struct {
+	AllowUnverified *bool `json:"allow_unverified,omitempty"`
+
+	// AuthorizeConnector Stable identifier of a curated or locally registered plugin.
+	AuthorizeConnector *PluginId `json:"authorize_connector,omitempty"`
+	ClearEnvKeys       *[]string `json:"clear_env_keys,omitempty"`
+
+	// DisconnectConnector Stable identifier of a curated or locally registered plugin.
+	DisconnectConnector *PluginId          `json:"disconnect_connector,omitempty"`
+	Enabled             *bool              `json:"enabled,omitempty"`
+	Env                 *map[string]string `json:"env,omitempty"`
+	Fingerprint         *string            `json:"fingerprint,omitempty"`
+	Uninstall           *bool              `json:"uninstall,omitempty"`
+}
+
+// PluginConnector Redacted status and discovered tool count for one plugin MCP connector.
+type PluginConnector struct {
+	// Authorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+	Authorization *PluginConnectorAuthorization `json:"authorization,omitempty"`
+
+	// AuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+	AuthorizationAttempt *PluginConnectorAuthorizationAttempt `json:"authorization_attempt,omitempty"`
+	Description          *string                              `json:"description,omitempty"`
+
+	// HasSavedGrant A local OAuth grant can be forgotten even when the server cannot be reached.
+	HasSavedGrant *bool `json:"has_saved_grant,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id      PluginId `json:"id"`
+	Message *string  `json:"message,omitempty"`
+	Name    string   `json:"name"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status    LocalPluginStatus `json:"status"`
+	ToolCount int               `json:"tool_count"`
+
+	// Transport Transport used by a plugin MCP connector.
+	Transport PluginConnectorTransport `json:"transport"`
+}
+
+// PluginConnectorAuthorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+type PluginConnectorAuthorization string
+
+// PluginConnectorAuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+type PluginConnectorAuthorizationAttempt string
+
+// PluginConnectorTransport Transport used by a plugin MCP connector.
+type PluginConnectorTransport string
+
+// PluginEnvKeySpec One allowlisted business environment variable declared by a trusted local local plugin.
+type PluginEnvKeySpec struct {
+	Key         string  `json:"key"`
+	Label       string  `json:"label"`
+	Placeholder *string `json:"placeholder,omitempty"`
+	Required    *bool   `json:"required,omitempty"`
+	Secret      bool    `json:"secret"`
+}
+
+// PluginId Stable identifier of a curated or locally registered plugin.
+type PluginId = string
+
+// PluginSkill Metadata of one Agent Skill bundled inside a local plugin.
+type PluginSkill struct {
+	Description string `json:"description"`
+	HasScripts  *bool  `json:"has_scripts,omitempty"`
+	Name        string `json:"name"`
+}
+
+// PluginSource Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.linger/plugins/). Executable commands never come from the network.
+type PluginSource string
+
 // PocketNoteTrackingRefreshRequest defines model for PocketNoteTrackingRefreshRequest.
 type PocketNoteTrackingRefreshRequest struct {
 	// Date The Pocket Note day in TeamHub's local time zone.
@@ -5904,6 +6446,16 @@ type SavingsReferenceModelRequest struct {
 
 // SchemaVersion defines model for SchemaVersion.
 type SchemaVersion = int
+
+// SelfHostedStatus Redacted saved connection, present only on Computers supporting self-hosted discovery.
+type SelfHostedStatus struct {
+	Active bool `json:"active"`
+	Audio  bool `json:"audio"`
+
+	// Endpoint Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
+	Endpoint ByokSummary `json:"endpoint"`
+	Kit      bool        `json:"kit"`
+}
 
 // SemanticDocumentChange defines model for SemanticDocumentChange.
 type SemanticDocumentChange struct {
@@ -6808,6 +7360,9 @@ type QueryLocalComputerModelRequestMetricsJSONRequestBody = LocalModelRequestMet
 
 // QueryLocalComputerModelsStaticMetricsJSONRequestBody defines body for QueryLocalComputerModelsStaticMetrics for application/json ContentType.
 type QueryLocalComputerModelsStaticMetricsJSONRequestBody = LocalModelsStaticMetricsRequest
+
+// ConfigureLocalComputerPluginJSONRequestBody defines body for ConfigureLocalComputerPlugin for application/json ContentType.
+type ConfigureLocalComputerPluginJSONRequestBody = PluginConfigureRequest
 
 // ActOnLocalComputerSpeechJSONRequestBody defines body for ActOnLocalComputerSpeech for application/json ContentType.
 type ActOnLocalComputerSpeechJSONRequestBody = LocalSpeechActionCommand
@@ -8103,6 +8658,9 @@ type ClientInterface interface {
 
 	SubmitNodeIMChannelPairingVerifyCode(ctx context.Context, pairingId string, body SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// ListNodeChannelPlugins request
+	ListNodeChannelPlugins(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// TestNodeIMChannelWithBody request with any body
 	TestNodeIMChannelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8201,6 +8759,11 @@ type ClientInterface interface {
 	QueryLocalComputerModelsStaticMetricsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	QueryLocalComputerModelsStaticMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ConfigureLocalComputerPluginWithBody request with any body
+	ConfigureLocalComputerPluginWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	ConfigureLocalComputerPlugin(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, body ConfigureLocalComputerPluginJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ActOnLocalComputerSpeechWithBody request with any body
 	ActOnLocalComputerSpeechWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -9145,6 +9708,18 @@ func (c *Client) SubmitNodeIMChannelPairingVerifyCode(ctx context.Context, pairi
 	return c.Client.Do(req)
 }
 
+func (c *Client) ListNodeChannelPlugins(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListNodeChannelPluginsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 func (c *Client) TestNodeIMChannelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewTestNodeIMChannelRequestWithBody(c.Server, contentType, body)
 	if err != nil {
@@ -9591,6 +10166,30 @@ func (c *Client) QueryLocalComputerModelsStaticMetricsWithBody(ctx context.Conte
 
 func (c *Client) QueryLocalComputerModelsStaticMetrics(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewQueryLocalComputerModelsStaticMetricsRequest(c.Server, tenantId, ownerActorId, computerId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ConfigureLocalComputerPluginWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewConfigureLocalComputerPluginRequestWithBody(c.Server, tenantId, ownerActorId, computerId, pluginId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ConfigureLocalComputerPlugin(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, body ConfigureLocalComputerPluginJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewConfigureLocalComputerPluginRequest(c.Server, tenantId, ownerActorId, computerId, pluginId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -11803,6 +12402,33 @@ func NewSubmitNodeIMChannelPairingVerifyCodeRequestWithBody(server string, pairi
 	return req, nil
 }
 
+// NewListNodeChannelPluginsRequest generates requests for ListNodeChannelPlugins
+func NewListNodeChannelPluginsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/channels/plugins")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewTestNodeIMChannelRequest calls the generic TestNodeIMChannel builder with application/json body
 func NewTestNodeIMChannelRequest(server string, body TestNodeIMChannelJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -12936,6 +13562,74 @@ func NewQueryLocalComputerModelsStaticMetricsRequestWithBody(server string, tena
 	}
 
 	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/local-models/static-metrics", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewConfigureLocalComputerPluginRequest calls the generic ConfigureLocalComputerPlugin builder with application/json body
+func NewConfigureLocalComputerPluginRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, body ConfigureLocalComputerPluginJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewConfigureLocalComputerPluginRequestWithBody(server, tenantId, ownerActorId, computerId, pluginId, "application/json", bodyReader)
+}
+
+// NewConfigureLocalComputerPluginRequestWithBody generates requests for ConfigureLocalComputerPlugin with any type of body
+func NewConfigureLocalComputerPluginRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam3 string
+
+	pathParam3, err = runtime.StyleParamWithOptions("simple", false, "pluginId", pluginId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/local-plugins/%s", pathParam0, pathParam1, pathParam2, pathParam3)
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -14169,6 +14863,9 @@ type ClientWithResponsesInterface interface {
 
 	SubmitNodeIMChannelPairingVerifyCodeWithResponse(ctx context.Context, pairingId string, body SubmitNodeIMChannelPairingVerifyCodeJSONRequestBody, reqEditors ...RequestEditorFn) (*SubmitNodeIMChannelPairingVerifyCodeResponse, error)
 
+	// ListNodeChannelPluginsWithResponse request
+	ListNodeChannelPluginsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListNodeChannelPluginsResponse, error)
+
 	// TestNodeIMChannelWithBodyWithResponse request with any body
 	TestNodeIMChannelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error)
 
@@ -14267,6 +14964,11 @@ type ClientWithResponsesInterface interface {
 	QueryLocalComputerModelsStaticMetricsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error)
 
 	QueryLocalComputerModelsStaticMetricsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body QueryLocalComputerModelsStaticMetricsJSONRequestBody, reqEditors ...RequestEditorFn) (*QueryLocalComputerModelsStaticMetricsResponse, error)
+
+	// ConfigureLocalComputerPluginWithBodyWithResponse request with any body
+	ConfigureLocalComputerPluginWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConfigureLocalComputerPluginResponse, error)
+
+	ConfigureLocalComputerPluginWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, body ConfigureLocalComputerPluginJSONRequestBody, reqEditors ...RequestEditorFn) (*ConfigureLocalComputerPluginResponse, error)
 
 	// ActOnLocalComputerSpeechWithBodyWithResponse request with any body
 	ActOnLocalComputerSpeechWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ActOnLocalComputerSpeechResponse, error)
@@ -15735,6 +16437,37 @@ func (r SubmitNodeIMChannelPairingVerifyCodeResponse) ContentType() string {
 	return ""
 }
 
+type ListNodeChannelPluginsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *[]IMChannelPlugin
+	JSON401      *Unauthenticated
+}
+
+// Status returns HTTPResponse.Status
+func (r ListNodeChannelPluginsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListNodeChannelPluginsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListNodeChannelPluginsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type TestNodeIMChannelResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -16529,6 +17262,42 @@ func (r QueryLocalComputerModelsStaticMetricsResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r QueryLocalComputerModelsStaticMetricsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type ConfigureLocalComputerPluginResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalComputerPlugin
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON404      *NotFound
+	JSON409      *Conflict
+	JSON502      *BadGateway
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r ConfigureLocalComputerPluginResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ConfigureLocalComputerPluginResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ConfigureLocalComputerPluginResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -17792,6 +18561,15 @@ func (c *ClientWithResponses) SubmitNodeIMChannelPairingVerifyCodeWithResponse(c
 	return ParseSubmitNodeIMChannelPairingVerifyCodeResponse(rsp)
 }
 
+// ListNodeChannelPluginsWithResponse request returning *ListNodeChannelPluginsResponse
+func (c *ClientWithResponses) ListNodeChannelPluginsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListNodeChannelPluginsResponse, error) {
+	rsp, err := c.ListNodeChannelPlugins(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListNodeChannelPluginsResponse(rsp)
+}
+
 // TestNodeIMChannelWithBodyWithResponse request with arbitrary body returning *TestNodeIMChannelResponse
 func (c *ClientWithResponses) TestNodeIMChannelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TestNodeIMChannelResponse, error) {
 	rsp, err := c.TestNodeIMChannelWithBody(ctx, contentType, body, reqEditors...)
@@ -18117,6 +18895,23 @@ func (c *ClientWithResponses) QueryLocalComputerModelsStaticMetricsWithResponse(
 		return nil, err
 	}
 	return ParseQueryLocalComputerModelsStaticMetricsResponse(rsp)
+}
+
+// ConfigureLocalComputerPluginWithBodyWithResponse request with arbitrary body returning *ConfigureLocalComputerPluginResponse
+func (c *ClientWithResponses) ConfigureLocalComputerPluginWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConfigureLocalComputerPluginResponse, error) {
+	rsp, err := c.ConfigureLocalComputerPluginWithBody(ctx, tenantId, ownerActorId, computerId, pluginId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfigureLocalComputerPluginResponse(rsp)
+}
+
+func (c *ClientWithResponses) ConfigureLocalComputerPluginWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, pluginId PluginId, body ConfigureLocalComputerPluginJSONRequestBody, reqEditors ...RequestEditorFn) (*ConfigureLocalComputerPluginResponse, error) {
+	rsp, err := c.ConfigureLocalComputerPlugin(ctx, tenantId, ownerActorId, computerId, pluginId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfigureLocalComputerPluginResponse(rsp)
 }
 
 // ActOnLocalComputerSpeechWithBodyWithResponse request with arbitrary body returning *ActOnLocalComputerSpeechResponse
@@ -20329,6 +21124,39 @@ func ParseSubmitNodeIMChannelPairingVerifyCodeResponse(rsp *http.Response) (*Sub
 	return response, nil
 }
 
+// ParseListNodeChannelPluginsResponse parses an HTTP response from a ListNodeChannelPluginsWithResponse call
+func ParseListNodeChannelPluginsResponse(rsp *http.Response) (*ListNodeChannelPluginsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListNodeChannelPluginsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest []IMChannelPlugin
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseTestNodeIMChannelResponse parses an HTTP response from a TestNodeIMChannelWithResponse call
 func ParseTestNodeIMChannelResponse(rsp *http.Response) (*TestNodeIMChannelResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -21677,6 +22505,74 @@ func ParseQueryLocalComputerModelsStaticMetricsResponse(rsp *http.Response) (*Qu
 			return nil, err
 		}
 		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseConfigureLocalComputerPluginResponse parses an HTTP response from a ConfigureLocalComputerPluginWithResponse call
+func ParseConfigureLocalComputerPluginResponse(rsp *http.Response) (*ConfigureLocalComputerPluginResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ConfigureLocalComputerPluginResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalComputerPlugin
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
 		var dest BadGateway

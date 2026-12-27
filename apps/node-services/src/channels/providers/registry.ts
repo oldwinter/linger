@@ -93,11 +93,11 @@ export class ChannelProviderRegistry {
   }
 
   get(provider: string): ChannelProviderPlugin | undefined {
-    return this.#plugins.get(provider as ChannelProvider);
+    return this.#plugins.get(provider);
   }
 
   has(provider: string): provider is ChannelProvider {
-    return this.#plugins.has(provider as ChannelProvider);
+    return this.#plugins.has(provider);
   }
 
   list(): readonly ChannelProviderPlugin[] {

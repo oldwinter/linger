@@ -54,23 +54,7 @@ func newAgyHarness(t *testing.T, mode string, extra map[string]string) agyHarnes
 // requests returns the recorded client requests by method, in order.
 func (h agyHarness) requests(t *testing.T) map[string][]map[string]any {
 	t.Helper()
-	file, err := os.Open(h.record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	out := map[string][]map[string]any{}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
-	for scanner.Scan() {
-		var frame map[string]any
-		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
-			t.Fatalf("recorded frame is not JSON: %s", scanner.Text())
-		}
-		method, _ := frame["method"].(string)
-		out[method] = append(out[method], frame)
-	}
-	return out
+	return readACPRequests(t, h.record)
 }
 
 func drainAgy(t *testing.T, run *Run) ([]Event, Outcome) {
@@ -1596,7 +1580,7 @@ func TestAntigravityStopHookBlocksOnceAndGuardsReentry(t *testing.T) {
 				<-releaseInitialHandle
 			})
 			turn.handle(frame)
-		})
+		}, func() {})
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		defer cancelRun()
 		proc := &acpProcess{
@@ -1715,7 +1699,7 @@ func TestAntigravityStopHookBlocksOnceAndGuardsReentry(t *testing.T) {
 		var turn *antigravityTurn
 		conn := newACPConn(io.Discard, func(frame acpFrame) {
 			turn.handle(frame)
-		})
+		}, func() {})
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		defer cancelRun()
 		proc := &acpProcess{
@@ -2383,8 +2367,8 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 
 	t.Run("unconfirmed_shutdown_keeps_explicit_logout", func(t *testing.T) {
 		check := func(_ *exec.Cmd, budget time.Duration) bool { return budget != antigravityGroupWait }
-		previous := antigravityTreeCheck.Swap(&check)
-		t.Cleanup(func() { antigravityTreeCheck.Store(previous) })
+		previous := acpTreeCheck.Swap(&check)
+		t.Cleanup(func() { acpTreeCheck.Store(previous) })
 		for _, mode := range []string{"turn", "signed-out", "signed-out-on-retry"} {
 			h := newAgyHarness(t, mode, map[string]string{agyFakeEmptySessionsEnv: "1"})
 			probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{SkipModelCatalog: mode == "turn"})
@@ -2815,7 +2799,7 @@ func TestAntigravityACPErrorFailureClassificationAndPropagation(t *testing.T) {
 				Message: "upstream unavailable",
 				Data:    json.RawMessage(`{"status":503,"code":"UNAVAILABLE"}`),
 			},
-		}, nil)
+		}, nil, func() {})
 		close(conn.closed)
 
 		exited := make(chan struct{})
@@ -3672,7 +3656,7 @@ func TestAntigravityPromptQueuePreservesErrorBeforeCloseAndWireOrder(t *testing.
 					conn.serve(strings.NewReader(frame))
 				}
 				return len(p), nil
-			}), nil)
+			}), nil, func() {})
 
 			exited := make(chan struct{})
 			close(exited)
@@ -3747,7 +3731,7 @@ func TestAntigravityPromptQueuePreservesErrorBeforeCloseAndWireOrder(t *testing.
 					_ = stdoutW.Close()
 				}(gen1ID, append([]byte(nil), req.ID...))
 				return len(p), nil
-			}), nil)
+			}), nil, func() {})
 			go func() {
 				defer close(serveDone)
 				conn.serve(stdoutR)

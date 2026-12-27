@@ -19,8 +19,9 @@ type ClaudeSkill struct {
 }
 
 // DiscoverClaudeSkills reads the Computer user's own Claude Skill trees without
-// importing their files. Two sources qualify, and only two:
+// importing their files. The sources are:
 //
+//   - active Linger plugin Skills under the Computer user home;
 //   - personal Skills the user wrote or installed under `<configHome>/skills`;
 //   - Skills carried by a plugin the user actually installed, as recorded in
 //     `plugins/installed_plugins.json`.
@@ -85,7 +86,11 @@ func matchesClaudeRoot(roots []claudeDirRoot, targetPath string, targetInfo os.F
 	return false
 }
 
-func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
+func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSkill, error) {
+	pluginRoot := ""
+	if len(pluginRoots) > 0 {
+		pluginRoot = pluginRoots[0]
+	}
 	if strings.TrimSpace(configHome) == "" {
 		return nil, nil
 	}
@@ -181,11 +186,24 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	} else if !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
 		return nil, stripPathError(err)
 	}
-	// Allowed roots: ~/.claude/skills, installed plugin caches, and the explicit
-	// user-owned shared skill libraries resolved above. Arbitrary external dirs,
-	// skills/synced, and plugins/marketplaces are rejected.
-	allowedCanonicalRoots := make([]claudeDirRoot, 0, 1+len(userLibraryRoots)+len(plugins))
+	// Allowed roots: ~/.claude/skills, active plugin skills, installed plugin
+	// caches, and the explicit user-owned shared skill libraries resolved above.
+	// Arbitrary external dirs, skills/synced, and plugins/marketplaces are rejected.
+	allowedCanonicalRoots := make([]claudeDirRoot, 0, 2+len(userLibraryRoots)+len(plugins))
 	allowedCanonicalRoots = append(allowedCanonicalRoots, userLibraryRoots...)
+	if filepath.IsAbs(pluginRoot) {
+		if resolved, err := resolveDirectoryLinkPath(pluginRoot); err == nil {
+			info, statErr := os.Stat(resolved)
+			if isPermissionError(statErr) {
+				return nil, ErrSkillDirectoryUnreadable
+			}
+			if statErr == nil && info.IsDir() && !isExcluded(resolved, info) {
+				allowedCanonicalRoots = append(allowedCanonicalRoots, claudeDirRoot{path: resolved, fold: foldSkillPathKey(resolved), info: info})
+			}
+		} else if isPermissionError(err) {
+			return nil, ErrSkillDirectoryUnreadable
+		}
+	}
 	if resolved, err := resolveDirectoryLinkPath(userSkillsRoot); err == nil {
 		info, statErr := os.Stat(resolved)
 		if isPermissionError(statErr) {
@@ -314,6 +332,11 @@ func DiscoverClaudeSkills(configHome string) ([]ClaudeSkill, error) {
 	}
 	if err := scan(userSkillsRoot, "user", "~/.claude/skills"); err != nil {
 		return nil, err
+	}
+	if filepath.IsAbs(pluginRoot) {
+		if err := scan(pluginRoot, "plugin", "plugin skills"); err != nil {
+			return nil, err
+		}
 	}
 	for _, plugin := range validPlugins {
 		if err := scan(filepath.Join(plugin.installPath, "skills"), plugin.name, "claude plugin skills"); err != nil {
@@ -463,7 +486,7 @@ func parseSkillFrontmatterName(raw []byte) string {
 // host Skill that shares a name with one is skipped rather than renamed: two
 // entries answering to one name would let the model reach the wrong one.
 // Returned names are exactly the Skills that were linked.
-func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]string, error) {
+func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot string) ([]string, error) {
 	root := filepath.Join(configRoot, "skills")
 	if info, err := os.Lstat(root); err == nil {
 		if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
@@ -472,7 +495,7 @@ func SyncClaudeSkills(configRoot, configHome, platformSkillRoot string) ([]strin
 	} else if !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
 		return nil, stripPathError(err)
 	}
-	skills, err := DiscoverClaudeSkills(configHome)
+	skills, err := DiscoverClaudeSkills(configHome, pluginRoot)
 	if err != nil {
 		return nil, stripPathError(err)
 	}

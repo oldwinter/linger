@@ -118,7 +118,7 @@ func TestPiCatalogIsolatesManagedPiFromPersonalProfile(t *testing.T) {
 	managedMerged := catalog.MergeWithContext(
 		localOnlyDiag,
 		&OverlayState{Mode: "local", Runtime: "pi", RuntimeModel: localQualified},
-		PiCapabilities{},
+		nil,
 		snap,
 		stateDir,
 		baseEnv,
@@ -158,7 +158,7 @@ func TestPiCatalogLogsStructuredCatalogWritten(t *testing.T) {
 			}},
 		}},
 		nil,
-		PiCapabilities{},
+		nil,
 		loadedSnap,
 	)
 
@@ -167,7 +167,7 @@ func TestPiCatalogLogsStructuredCatalogWritten(t *testing.T) {
 	catalog.Merge(
 		[]provider.RuntimeDiagnostic{{Type: "pi", Status: "ready"}},
 		nil,
-		PiCapabilities{},
+		nil,
 		emptySnap,
 	)
 

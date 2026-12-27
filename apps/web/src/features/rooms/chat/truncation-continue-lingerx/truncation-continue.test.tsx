@@ -88,6 +88,7 @@ function makeDirectPeerState(
   overrides: Partial<ReturnType<typeof projectDirectPeerState>> = {},
 ): ReturnType<typeof projectDirectPeerState> {
   return {
+    blockedPlugin: undefined,
     deleted: false,
     directoryUnavailable: false,
     runtimeHealthy: true,

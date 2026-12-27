@@ -8,6 +8,8 @@ import type { AntigravityModelRecoveryBudget } from "./runtime-diagnostics-waite
 export type { AntigravityModelRecoveryBudget, EstimatedContextBreakdown };
 import {
   formatRuntimeFailureDiagnostics,
+  isSupportedLocalRuntimeType,
+  LOCAL_RUNTIME_TRAITS,
   RuntimeExecutionError,
   ProviderRunYieldedError,
   runtimeSessionAwaitsFirstRun,
@@ -1590,9 +1592,14 @@ const encodedBytes = (value: unknown): number => {
   }
 };
 
-// Codex and Antigravity name their own sessions (thread id); Claude and Pi use Linger UUIDs.
-const namesOwnSession = (runtime: string): boolean =>
-  runtime === "codex" || runtime === "antigravity";
+// Codex, Antigravity, and ACP runtimes name their own sessions (thread id);
+// Claude and Pi run a session id that Linger materialized.
+function namesOwnSession(runtime: string): boolean {
+  return (
+    isSupportedLocalRuntimeType(runtime) &&
+    LOCAL_RUNTIME_TRAITS[runtime].sessionIdentityMode === "server_assigned"
+  );
+}
 
 const assertNever = (value: never): never => {
   throw new RunnerGatewayProtocolError(

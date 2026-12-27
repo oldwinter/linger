@@ -76,6 +76,7 @@ export type ChannelTeamHubCallResult<T> =
       readonly ok: false;
       readonly status: number;
       readonly retryable: boolean;
+      readonly idempotencyConflict?: boolean;
     };
 
 export interface StatusReportRuntimeState {
@@ -647,7 +648,25 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     );
     if (!res) return { ok: false, status: 0, retryable: true };
     if (!res.ok) {
-      await res.body?.cancel().catch(() => undefined);
+      if (res.status === 409) {
+        try {
+          const body = await readBoundedBytes(res, 8192);
+          const envelope = body
+            ? (JSON.parse(new TextDecoder().decode(body)) as {
+                error?: { code?: unknown };
+              })
+            : undefined;
+          if (envelope?.error?.code === "IDEMPOTENCY_KEY_REUSED")
+            return {
+              ok: false,
+              status: 409,
+              retryable: false,
+              idempotencyConflict: true,
+            };
+        } catch {
+          /* An unreadable conflict must not advance the cursor. */
+        }
+      } else await res.body?.cancel().catch(() => undefined);
       return {
         ok: false,
         status: res.status,

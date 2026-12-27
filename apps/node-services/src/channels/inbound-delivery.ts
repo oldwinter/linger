@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import {
   advancePendingCard,
   channelIdempotencyKey,
@@ -43,6 +44,7 @@ export const MAX_INBOUND_INTENTS = 100;
 
 export interface InboundDeliveryRunner extends CommandRunner {
   readonly handledCardExternalIds: Set<string>;
+  cardClaim?: unknown;
   readonly inboundIntents: Map<string, BoundInboundIntent>;
   initialOutboundSynced: boolean;
 }
@@ -273,8 +275,28 @@ export async function handleInboundChannelMessage(
   msg: InboundChannelMessage,
   ctx: InboundDeliveryContext,
 ): Promise<boolean> {
-  if (runner.handledCardExternalIds.has(msg.externalId)) {
-    return false;
+  const acknowledgeSkipped = (
+    patch: Record<string, unknown> | undefined,
+  ): Promise<boolean> | false => {
+    if (typeof patch?.cursor !== "string") return false;
+    return ctx.teamHub.reportStatus(runner.bindingId, {
+      adapter_state_patch: patch,
+    });
+  };
+  const claim = runner.cardClaim;
+  const replay = isRecord(claim) && claim.external_id === msg.externalId;
+  if (
+    runner.handledCardExternalIds.has(msg.externalId) ||
+    (replay &&
+      (!runner.pendingCard ||
+        claim.decision_id !== runner.pendingCard.decisionId ||
+        claim.version !== runner.pendingCard.version))
+  ) {
+    ctx.rememberHandledCard(msg.externalId);
+    return acknowledgeSkipped({
+      ...msg.adapterStatePatch,
+      handled_card_ids: [...runner.handledCardExternalIds],
+    });
   }
   const bound = runner.inboundIntents.get(msg.externalId);
   if (bound?.kind === "command")
@@ -481,7 +503,11 @@ export async function handleInboundChannelMessage(
       if (!cardResult.handled && cardResult.outcomeKind === "stale") {
         return rejectStaleBoundCardInbound(runner, ctx, msg, existingIntent);
       }
-      if (cardResult.handled) return cardResult.patchPersisted;
+      if (cardResult.handled) {
+        return (
+          cardResult.patchPersisted || acknowledgeSkipped(msg.adapterStatePatch)
+        );
+      }
       // If a stale question card turned out to be closed/conflicted for free-form text,
       // update intent to chat before falling through.
       rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
@@ -636,7 +662,12 @@ export async function handleInboundChannelMessage(
           if (!cardResult.handled && cardResult.outcomeKind === "stale") {
             return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
           }
-          if (cardResult.handled) return cardResult.patchPersisted;
+          if (cardResult.handled) {
+            return (
+              cardResult.patchPersisted ||
+              acknowledgeSkipped(msg.adapterStatePatch)
+            );
+          }
           rememberInboundIntent(
             runner,
             msg.externalId,
@@ -656,6 +687,8 @@ export async function handleInboundChannelMessage(
   } else {
     rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
   }
+
+  if (replay) return acknowledgeSkipped(msg.adapterStatePatch);
 
   const inboundPatchWithIntents = {
     ...msg.adapterStatePatch,
@@ -757,7 +790,11 @@ export async function handleInboundChannelMessage(
       external_id: msg.externalId,
       status: ingest.status,
     });
-    return false;
+    return (
+      ([400, 413, 422].includes(ingest.status) ||
+        ingest.idempotencyConflict === true) &&
+      acknowledgeSkipped(msg.adapterStatePatch)
+    );
   }
   const response = ingest.value;
   if (!runner.ownerExternalId && msg.senderExternalId.trim()) {

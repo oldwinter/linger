@@ -730,7 +730,7 @@ func TestPiCoexistenceGuardrailsIssue497AndCatalogQuota(t *testing.T) {
 		Type:   "pi",
 		Status: "ready",
 		Models: gwModels,
-	}}, nil, PiCapabilities{}, snap)
+	}}, nil, nil, snap)
 	outModels := merged[0].Models
 	if len(outModels) != provider.MaxRuntimeModels {
 		t.Fatalf("merged catalog length = %d, want %d", len(outModels), provider.MaxRuntimeModels)

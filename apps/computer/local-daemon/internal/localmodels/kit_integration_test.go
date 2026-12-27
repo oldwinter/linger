@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -48,6 +49,13 @@ func TestKitHTTPAcrossDeployments(t *testing.T) {
 	if _, err := independent.get(ctx, "/v1/library/status", "", maxStatusOutputBytes); err == nil {
 		t.Fatal("private status exposed")
 	}
+	// Discovery tells a Kit from a gateway by these two keyless replies.
+	keyless := KitClient{origin: independent.origin, http: independent.http}
+	for path, want := range map[string]error{"/v1/runtimes": errKitUnauthorized, "/v1/library/status": errKitRouteMissing} {
+		if _, err := keyless.get(ctx, path, "", maxStatusOutputBytes); !errors.Is(err, want) {
+			t.Fatalf("keyless %s: %v", path, err)
+		}
+	}
 	state := t.TempDir()
 	remote := New(Options{StateDirectory: state})
 	defer remote.Close()
@@ -58,7 +66,7 @@ func TestKitHTTPAcrossDeployments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remote.remoteAudioSelector() != "" {
+	if remote.RemoteAudioSelector() != "" {
 		t.Fatal("chat enabled remote audio")
 	}
 	chatOnly := NewSpeech(SpeechOptions{Library: remote})

@@ -388,7 +388,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 	})
 
 	t.Run("socket control blocks arbitrary Fake-IPs not in the per-dial allowlist", func(t *testing.T) {
-		ctrl := dialControlForNetguard(false, map[netip.Addr]struct{}{fakeIP: {}}, func() bool { return false })
+		ctrl := dialControlForNetguard(false, false, map[netip.Addr]struct{}{fakeIP: {}}, func() bool { return false })
 		if err := ctrl("tcp4", "198.18.0.42:443", nil); err != nil {
 			t.Fatalf("expected allowlisted Fake-IP to pass control, got %v", err)
 		}

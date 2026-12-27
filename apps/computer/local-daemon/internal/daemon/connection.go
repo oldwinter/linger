@@ -154,16 +154,19 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	// from runner.hello and republished right after welcome when supported.
 	helloRuntimes := filterGatewayRuntimes(runtimes, false)
 	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, diagnosticGates{})
+	registrations := filterGatewayRegistrationObservations(
+		d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations))),
+		diagnosticGates{},
+	)
+	if !hasAssignedOrActiveACP(assignedRunners, activeOperations) {
+		helloRuntimes, helloDiagnostics, registrations = filterAcpForLegacyHello(helloRuntimes, helloDiagnostics, registrations)
+	}
 	if diagnosticsPayloadEmpty(helloDiagnostics) && !diagnosticsPayloadEmpty(runtimeDiagnostics) {
 		// RuntimeDiagnostics has minItems: 1 on the wire; when a Computer only
 		// has dsh diagnostics, send a schema-valid legacy not_installed entry
 		// (matching helloRuntimes=[]) until runner.welcome negotiates dsh_runtime.
 		helloDiagnostics = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(runtimeDiagnostics))
 	}
-	registrations := filterGatewayRegistrationObservations(
-		d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations))),
-		diagnosticGates{},
-	)
 	helloAgentRunners, err := json.Marshal(filterGatewayAgentRunners(filterLegacyAgentRunnerEfforts(assignedRunners), false))
 	if err != nil {
 		return transport.Hello{}, 0, fmt.Errorf("encode Agent Runner snapshots: %w", err)
@@ -514,6 +517,15 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("look_around_probe.outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityPlugin:
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
+			return errors.New("local plugin command uses a stale connection epoch")
+		}
+		go func() {
+			if err := d.handlePluginCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("local_plugin.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {
@@ -554,6 +566,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.byokEndpoint.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokEndpoint))
 	d.byokConcurrency.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokConcurrency))
 	d.byokDisplayName.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokDisplayName))
+	d.selfHostedModels.Store(slices.Contains(command.ServiceFeatures, "self_hosted_models"))
 	d.directPiModelSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDirectPiModelSource))
 	d.localGatewayV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalGatewayV1))
 	d.antigravityModelSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityModelSource))
@@ -618,6 +631,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.sessionCompactUsage.Store(slices.Contains(command.ServiceFeatures, serviceFeatureSessionCompactUsage))
 	d.compactionTokenDetails.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCompactionTokenDetails))
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
+	d.localPlugins.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePlugins))
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
 	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
@@ -714,8 +728,14 @@ func (d *Daemon) Reconciled() bool {
 	return d.reconciled && d.gatewayState == "connected"
 }
 
-func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, diagnostics json.RawMessage, observations []transport.RegistrationObservation) error {
-	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false, true)
+// UpdateRuntimeInventory publishes the Computer snapshot under one revision.
+func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, diagnostics json.RawMessage, observations []transport.RegistrationObservation, inventory ...*wire.PluginInventory) error {
+	hasInventory := len(inventory) > 0
+	var nextInventory *wire.PluginInventory
+	if hasInventory {
+		nextInventory = inventory[0]
+	}
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, "", false, true, nextInventory, hasInventory)
 }
 
 // CompleteStartupBackfill marks the startup discovery backfill complete and
@@ -739,7 +759,7 @@ func (d *Daemon) UpdateRuntimeInventoryWithAntigravityIdentity(
 	observations []transport.RegistrationObservation,
 	antigravityAccountKeyHash string,
 ) error {
-	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, true)
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, true, nil, false)
 }
 
 // UpdateRuntimeInventoryWithAntigravityObservation updates the Daemon's runtime
@@ -752,8 +772,14 @@ func (d *Daemon) UpdateRuntimeInventoryWithAntigravityObservation(
 	observations []transport.RegistrationObservation,
 	antigravityAccountKeyHash string,
 	freshObservation bool,
+	inventory ...*wire.PluginInventory,
 ) error {
-	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, freshObservation)
+	hasInventory := len(inventory) > 0
+	var nextInventory *wire.PluginInventory
+	if hasInventory {
+		nextInventory = inventory[0]
+	}
+	return d.updateRuntimeInventory(ctx, runtimes, diagnostics, observations, antigravityAccountKeyHash, true, freshObservation, nextInventory, hasInventory)
 }
 
 func (d *Daemon) updateRuntimeInventory(
@@ -764,6 +790,8 @@ func (d *Daemon) updateRuntimeInventory(
 	antigravityAccountKeyHash string,
 	hasAccountKeyHash bool,
 	freshAntigravityObservation bool,
+	inventory *wire.PluginInventory,
+	hasInventory bool,
 ) error {
 	if err := validateRuntimeInventoryScope(d.enabledRuntimes, runtimes, diagnostics, observations); err != nil {
 		return err
@@ -786,6 +814,10 @@ func (d *Daemon) updateRuntimeInventory(
 	reconcileAction := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
+	if hasInventory {
+		d.pluginInventory = inventory
+	}
+	publishedInventory := d.pluginInventory
 	if observations != nil {
 		d.runtimeObservations = append([]transport.RegistrationObservation(nil), observations...)
 	}
@@ -808,6 +840,14 @@ func (d *Daemon) updateRuntimeInventory(
 	}
 	gates := d.diagnosticGates()
 	payload, _ = filterGatewayDiagnosticsJSON(payload, gates)
+	if !d.localPlugins.Load() {
+		publishedInventory = nil
+		var stripped, nonEmpty bool
+		payload, stripped, nonEmpty = filterAcpDiagnosticsJSON(payload)
+		if stripped && !nonEmpty {
+			return nil
+		}
+	}
 	if gates.runtimeHealth && gates.sandboxPassport {
 		payload = d.projectSandboxPassports(payload)
 	}
@@ -823,8 +863,9 @@ func (d *Daemon) updateRuntimeInventory(
 	ev := protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
-		WindowsGitBash: d.WindowsGitBashReport(),
-		Payload:        payload,
+		WindowsGitBash:  d.WindowsGitBashReport(),
+		PluginInventory: publishedInventory,
+		Payload:         payload,
 	}
 	if d.cliTools.Load() {
 		ev.CLIToolsSupported = new(true)
@@ -986,6 +1027,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.windowsGitBashFeature.Store(false)
 		d.byokConcurrency.Store(false)
 		d.byokDisplayName.Store(false)
+		d.selfHostedModels.Store(false)
 		d.antigravityModelSource.Store(false)
 		d.runtimeAvailableVersion.Store(false)
 		d.runtimeIdentityDiagnostics.Store(false)
@@ -1010,6 +1052,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.modelResponseTruncation.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
+		d.localPlugins.Store(false)
 		d.localGatewayV1.Store(false)
 		d.systemTelemetryPinnedSource.Store(false)
 		cleared = true
@@ -1324,6 +1367,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if err != nil {
 		return err
 	}
+	allowPlugins := d.localPlugins.Load()
 	var postWelcomeActiveOps json.RawMessage
 	var postWelcomeAgentRunners json.RawMessage
 	var hasDSHActiveOps bool
@@ -1367,17 +1411,28 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	latestRev := d.diagnosticsRevision
 	pendingBackfill := d.startupBackfillPending.Load()
 	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, diagnosticGates{})
+	helloFiltered, _, _ = filterAcpDiagnosticsJSON(helloFiltered)
 	if diagnosticsPayloadEmpty(helloFiltered) && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		helloFiltered = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 	}
 	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, gates)
-	unlockedByWelcome := !bytes.Equal(helloFiltered, postWelcomeDiag)
+	inventory := d.pluginInventory
+	acpOnlyFiltered := false
+	if !allowPlugins {
+		inventory = nil
+		var stripped, nonEmpty bool
+		postWelcomeDiag, stripped, nonEmpty = filterAcpDiagnosticsJSON(postWelcomeDiag)
+		if stripped && !nonEmpty {
+			acpOnlyFiltered = true
+		}
+	}
+	unlockedByWelcome := inventory != nil || (!acpOnlyFiltered && !bytes.Equal(helloFiltered, postWelcomeDiag))
 	dshDiagUnlocked := gates.dshRuntime && !bytes.Equal(
 		mustFilterDiagnosticsWithoutDSH(d.runtimeDiagnostics, gates),
 		postWelcomeDiag,
 	)
 	dshSyncNeeded := gates.dshRuntime && (dshDiagUnlocked || hasDSHActiveOps || hasDSHRunners)
-	postWelcomeDiagEmpty := diagnosticsPayloadEmpty(postWelcomeDiag)
+	postWelcomeDiagEmpty := acpOnlyFiltered || diagnosticsPayloadEmpty(postWelcomeDiag)
 	needPublish := (!postWelcomeDiagEmpty &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
 			unlockedByWelcome ||
@@ -1387,7 +1442,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
 		reportByokDisplayName != nil
-	if postWelcomeDiagEmpty && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
+	if !acpOnlyFiltered && postWelcomeDiagEmpty && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
 		postWelcomeDiagEmpty = diagnosticsPayloadEmpty(postWelcomeDiag)
 	}
@@ -1417,6 +1472,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
 		WindowsGitBash:  reportWindowsGitBash,
 		ByokDisplayName: reportByokDisplayName,
+		PluginInventory: inventory,
 		Payload:         payloadDiag,
 	}
 	if d.reportRuntimeDiagnosticsPending.Load() {
@@ -1438,6 +1494,80 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	}
 	d.sentDiagnosticsRevision = max(d.sentDiagnosticsRevision, latestRev)
 	return nil
+}
+
+func hasAssignedOrActiveACP(assigned []assignment.Record, activeOperations json.RawMessage) bool {
+	for _, record := range assigned {
+		if len(record.Runtime) == 0 {
+			continue
+		}
+		var rt struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(record.Runtime, &rt) == nil && rt.Type == "acp" {
+			return true
+		}
+	}
+	if len(activeOperations) > 0 {
+		var ops []struct {
+			RuntimeType string `json:"runtime_type"`
+		}
+		if json.Unmarshal(activeOperations, &ops) == nil {
+			for _, op := range ops {
+				if op.RuntimeType == "acp" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func filterAcpForLegacyHello(
+	runtimes []string,
+	rawDiagnostics json.RawMessage,
+	registrations []transport.RegistrationObservation,
+) ([]string, json.RawMessage, []transport.RegistrationObservation) {
+	filteredDiag, stripped, nonEmpty := filterAcpDiagnosticsJSON(rawDiagnostics)
+	if !stripped || !nonEmpty {
+		return runtimes, rawDiagnostics, registrations
+	}
+	filteredRuntimes := slices.DeleteFunc(slices.Clone(runtimes), func(kind string) bool {
+		return kind == "acp"
+	})
+	filteredRegistrations := slices.DeleteFunc(slices.Clone(registrations), func(obs transport.RegistrationObservation) bool {
+		return obs.ProviderType == "acp"
+	})
+	return filteredRuntimes, filteredDiag, filteredRegistrations
+}
+
+func filterAcpDiagnosticsJSON(raw json.RawMessage) (filtered json.RawMessage, stripped bool, nonEmpty bool) {
+	if len(raw) == 0 {
+		return raw, false, false
+	}
+	var diagnostics []provider.RuntimeDiagnostic
+	if json.Unmarshal(raw, &diagnostics) != nil {
+		return raw, false, true
+	}
+	kept := make([]provider.RuntimeDiagnostic, 0, len(diagnostics))
+	for _, diag := range diagnostics {
+		if diag.Type == "acp" {
+			stripped = true
+			continue
+		}
+		kept = append(kept, diag)
+	}
+	if len(kept) == 0 {
+		return raw, stripped, false
+	}
+	if !stripped {
+		return raw, false, true
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return raw, false, true
+	}
+	return encoded, true, true
 }
 
 // filterLegacyAgentRunnerEfforts returns a copy of records with any non-legacy

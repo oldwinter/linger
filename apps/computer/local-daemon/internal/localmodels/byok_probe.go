@@ -128,6 +128,10 @@ type byokListedModel struct {
 // model list, enriched with native Ollama, LM Studio, or llama.cpp metadata on
 // private network endpoints.
 func ListByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint) (wire.ByokModelList, error) {
+	return listByokModels(ctx, client, endpoint, true)
+}
+
+func listByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint, enrichNative bool) (wire.ByokModelList, error) {
 	listed, err := fetchByokListedModels(ctx, client, endpoint)
 	if err != nil {
 		return wire.ByokModelList{}, err
@@ -137,7 +141,10 @@ func ListByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpo
 	for i := range rows {
 		rows[i] = listed[i].Item
 	}
-	detectedBackend := enrichByokModelList(ctx, client, endpoint, rows)
+	var detectedBackend string
+	if enrichNative {
+		detectedBackend = enrichByokModelList(ctx, client, endpoint, rows)
+	}
 	return wire.ByokModelList{URL: endpoint.ModelsURL(), DetectedBackend: detectedBackend, Models: rows}, nil
 }
 

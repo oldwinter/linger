@@ -120,7 +120,7 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Runtime is not enabled on this Computer", 0)
 	}
 	if !supportsProviderPrepareRuntime(command.RuntimeType) {
-		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, and Antigravity", 0)
+		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, Antigravity, and ACP", 0)
 	}
 	key := command.ExecutionContextKey
 	runtimeModel := providerPrepareRequestedModel(command.RuntimeType, request.Runtime)
@@ -203,7 +203,8 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 	}
 	// Only a cold predecessor owns the runtime home. Recheck residency after
 	// canceling a read-only resolve so its replacement stays off the start path.
-	if supersedes == nil && touchParked(command.RuntimeType, key) {
+	// External runtimes must compare the plugin identity in the launch shape.
+	if supersedes == nil && command.RuntimeType != "acp" && touchParked(command.RuntimeType, key) {
 		// Every presence hint is a prepare; a Context that already has a parked
 		// process for the requested Runtime is ready without resolving or
 		// projecting anything again, while renewing an unadopted prestart's
@@ -259,7 +260,7 @@ func (d *Daemon) handleProviderPrepareWithComposeSeq(ctx context.Context, stream
 }
 
 func supportsProviderPrepareRuntime(runtimeType string) bool {
-	return runtimeType == "codex" || runtimeType == "claude" || runtimeType == "pi" || runtimeType == "antigravity"
+	return runtimeType == "codex" || runtimeType == "claude" || runtimeType == "pi" || runtimeType == "antigravity" || runtimeType == "acp"
 }
 
 func (d *Daemon) runProviderPrepare(connCtx, ctx context.Context, stream transport.Stream, command protocol.Command, request providerPrepareRequest, entry *providerPrepare, supersedes *providerPrepare) {
@@ -325,7 +326,7 @@ func (d *Daemon) runProviderPrepare(connCtx, ctx context.Context, stream transpo
 
 func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protocol.Command, request providerPrepareRequest, parkedOnly bool) (provider.OperationSpec, string, string) {
 	if !supportsProviderPrepareRuntime(command.RuntimeType) {
-		return provider.OperationSpec{}, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, and Antigravity"
+		return provider.OperationSpec{}, "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, Antigravity, and ACP"
 	}
 	start := map[string]any{
 		"kind": "run.start", "runtime": request.Runtime,
@@ -361,9 +362,9 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	_, _, isMetaRoom := parseMetaRoomContextKey(command.ExecutionContextKey)
 	spec.PrepareRunCommunicationShape = isMetaRoom && d.runCommunicationPrepareAllowed(command.ExecutionContextKey) &&
 		command.RuntimeType != "codex" && native.RuntimeSupportsRunCommunication(command.RuntimeType)
-	// A Claude or Pi pre-start may create its session. Codex and Antigravity
+	// A Claude or Pi pre-start may create its session. Codex, Antigravity, and ACP
 	// also prepare blank rooms that have no retained session yet.
-	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""
+	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || command.RuntimeType == "acp" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""
 	if spec.Provider != command.RuntimeType || spec.OperationKind != "run.start" || !resumable {
 		if parkedOnly {
 			return provider.OperationSpec{}, "already_ready", "Provider process is already parked for this Context"
@@ -407,7 +408,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 
 // executeProviderPrepare resolves the start's spec through the same resolver
 // as run.start, without input, and parks a resumed thread (Codex) or a
-// pre-started CLI (Claude, Pi, Antigravity). It never submits a turn and never
+// pre-started CLI (Claude, Pi, Antigravity, ACP). It never submits a turn and never
 // fails a real start.
 func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Command, request providerPrepareRequest, entry *providerPrepare, parkedOnly bool) (outcome, reason string, resolved provider.OperationSpec, specReady bool) {
 	spec, earlyOutcome, earlyReason := d.resolveProviderPrepareSpec(ctx, command, request, parkedOnly)

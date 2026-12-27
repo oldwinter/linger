@@ -1486,7 +1486,7 @@ func TestBYORACPStopWaitsForConnClosed(t *testing.T) {
 		t.Fatalf("session/new: %v", err)
 	}
 	// Fire prompt without waiting for reply so stream-flood starts emitting frames.
-	if _, _, err := proc.conn.sendRequest("session/prompt", map[string]any{
+	if _, _, err := proc.conn.sendRequest(ctx, "session/prompt", map[string]any{
 		"sessionId": "sess-stream-1",
 		"prompt":    []any{map[string]any{"type": "text", "text": "go"}},
 	}); err != nil {

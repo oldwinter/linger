@@ -5,7 +5,6 @@ import { isManagedLocalOrByokPiModel } from "@linger/service-kit/local-pi-model"
 import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
 import type { ModelInvoke } from "@linger/wire-contracts/runner-gateway/types";
-import type { LocalRuntimeType } from "./runtime-model-call-teamhub.js";
 import type { RunnerGateway } from "./agent/runner-gateway/runner-gateway.js";
 import {
   isNodeAirgapBlockingOutbound,
@@ -33,7 +32,7 @@ type RuntimeModelEntry = NonNullable<
   ReturnType<Gateway["runtimeModels"]>
 >[number];
 
-const SUPPORTED_RUNTIMES: readonly LocalRuntimeType[] = [
+const SUPPORTED_RUNTIMES: readonly ModelInvoke["runtime_type"][] = [
   "pi",
   "claude",
   "codex",
@@ -47,7 +46,9 @@ const SUPPORTED_RUNTIMES: readonly LocalRuntimeType[] = [
 
 const SUPPORTED_RUNTIME_SET: ReadonlySet<string> = new Set(SUPPORTED_RUNTIMES);
 
-function isSupportedRuntime(value: unknown): value is LocalRuntimeType {
+function isSupportedRuntime(
+  value: unknown,
+): value is ModelInvoke["runtime_type"] {
   return typeof value === "string" && SUPPORTED_RUNTIME_SET.has(value);
 }
 
@@ -156,7 +157,7 @@ function findMatchingModel(
 
 interface ResolvedOptimizeTarget {
   readonly computerId: string;
-  readonly runtimeType: LocalRuntimeType;
+  readonly runtimeType: ModelInvoke["runtime_type"];
   readonly model?: string;
   readonly displayModel: string;
   readonly local: boolean;
@@ -273,7 +274,7 @@ function resolveStrictLocalTarget(
 function tryResolveCandidateRoute(
   gateway: Gateway,
   computerId: string,
-  runtimeType: LocalRuntimeType,
+  runtimeType: ModelInvoke["runtime_type"],
   requestedModel?: string,
 ): ResolvedOptimizeTarget | undefined {
   if (!gateway.supportsModelInvoke(computerId, runtimeType)) return undefined;

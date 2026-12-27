@@ -205,6 +205,11 @@ func residentStoresForProvider(provider string) []residentStore {
 			out = append(out, antigravityPrintResidents)
 		}
 		return out
+	case "acp":
+		if store := acpExternalResidentStore(); store != nil {
+			return []residentStore{store}
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -222,9 +227,9 @@ func residentStoreForRuntime(runtimeType string) residentStore {
 }
 
 // residentStores lists the provider tables in stop order: Codex, Claude,
-// Pi, Antigravity. A provider without a table yet contributes nil.
+// Pi, Antigravity, ACP. A provider without a table yet contributes nil.
 func residentStores() []residentStore {
-	stores := []residentStore{codexResidents, claudeResidents, claudeModelResidents, piResidentStore(), antigravityResidentStore(), antigravityPrintResidents}
+	stores := []residentStore{codexResidents, claudeResidents, claudeModelResidents, piResidentStore(), antigravityResidentStore(), antigravityPrintResidents, acpExternalResidentStore()}
 	out := stores[:0]
 	for _, store := range stores {
 		if store != nil {
@@ -234,6 +239,8 @@ func residentStores() []residentStore {
 	return out
 }
 
+// retireStores marks the matching entries of every given store and returns
+// the wait that stops them all. A failure in one store never skips the others.
 func retireStores(stores []residentStore, match func(*residency) bool) func() (int, error) {
 	type pending struct {
 		count int
@@ -370,7 +377,7 @@ func RetireOtherParkedResidentsForContext(keepRuntimeType, contextKey string) fu
 	}
 	keep := residentStoreForRuntime(keepRuntimeType)
 	var stores []residentStore
-	for _, runtimeType := range []string{"codex", "claude", "pi", "antigravity"} {
+	for _, runtimeType := range []string{"codex", "claude", "pi", "antigravity", "acp"} {
 		if runtimeType == keepRuntimeType {
 			continue
 		}

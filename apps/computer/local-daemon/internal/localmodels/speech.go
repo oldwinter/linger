@@ -439,7 +439,7 @@ func (s *SpeechLibrary) Refresh(ctx context.Context) wire.LocalSpeechSnapshot {
 func (s *SpeechLibrary) RefreshRuntime(ctx context.Context) wire.LocalSpeechSnapshot {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
-	if s.library != nil && (s.library.remoteAudioSelector() != "" || s.currentTool().hasModelServer()) {
+	if s.library != nil && (s.library.RemoteAudioSelector() != "" || s.currentTool().hasModelServer()) {
 		return s.refreshLocked(ctx)
 	}
 	if s.currentTool() == nil {
@@ -465,7 +465,7 @@ func (s *SpeechLibrary) RefreshRuntime(ctx context.Context) wire.LocalSpeechSnap
 }
 
 func (s *SpeechLibrary) refreshLocked(ctx context.Context) wire.LocalSpeechSnapshot {
-	if selector := s.library.remoteAudioSelector(); selector != "" {
+	if selector := s.library.RemoteAudioSelector(); selector != "" {
 		return s.refreshRemote(ctx, selector)
 	}
 	tool, toolGen := s.currentToolSnapshot()
@@ -808,7 +808,7 @@ func (s *SpeechLibrary) hasAdoptedJobLocked(snapshot wire.LocalSpeechSnapshot) b
 // Act executes one owner-chosen speech action (download, cancel, remove, load,
 // unload, configure, refresh) and returns nil when accepted or a refusal.
 func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline time.Time) (refusal *wire.LocalSpeechActionRefusal, answered bool) {
-	if s.library.remoteAudioSelector() != "" {
+	if s.library.RemoteAudioSelector() != "" {
 		if action.Name == SpeechActionRefresh {
 			s.Refresh(ctx)
 			return nil, true
@@ -816,7 +816,7 @@ func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline t
 		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Manage the audio deployment on its Kit host."}, true
 	}
 	if err := s.toolHandle.activate(ctx, false); err != nil {
-		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare the LocalModels Kit."}, true
+		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare Linger Model Runtime."}, true
 	}
 	if s.currentTool() == nil {
 		return &wire.LocalSpeechActionRefusal{Code: CodeToolNotInstalled}, true
@@ -1638,7 +1638,7 @@ func (s *SpeechLibrary) tryDirectUnload(
 // ShutdownSidecar asks the installed Kit to stop its local worker.
 // Only legacy Kits permit direct loopback control.
 func (s *SpeechLibrary) ShutdownSidecar(ctx context.Context) error {
-	if s.library.remoteAudioSelector() != "" {
+	if s.library.RemoteAudioSelector() != "" {
 		return nil
 	}
 	tool := s.currentTool()

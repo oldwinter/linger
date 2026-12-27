@@ -1,6 +1,7 @@
 import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
 import { useRef, useState } from "react";
 
+import { pluginRuntimeSelection } from "@/features/local-computer/local-plugin";
 import type {
   TeamHubAgentReasoningEffort,
   TeamHubLocalRuntimeType,
@@ -14,6 +15,7 @@ import {
   type LocalComputer,
   resolveDefaultRuntimeModel,
   resolveModelOnRuntime,
+  resolveReasoningEffort,
 } from "./agent-move-target";
 import {
   getRememberedAgentModelReasoningEffort,
@@ -52,6 +54,7 @@ export function useAgentMoveTarget(
   const [runtimeType, setRuntimeType] = useState<TeamHubLocalRuntimeType | "">(
     current?.runtime_type ?? "codex",
   );
+  const [pluginId, setPluginId] = useState<string | undefined>(undefined);
   const [requestedModel, setRequestedModel] = useState(
     registration.runtime.model,
   );
@@ -77,6 +80,7 @@ export function useAgentMoveTarget(
       setDirtyFields(CLEAN_FIELDS);
       setComputerId(currentComputerId);
       setRuntimeType(current?.runtime_type ?? "codex");
+      setPluginId(undefined);
       setRequestedModel(registration.runtime.model);
       setRequestedReasoningEffort(registration.runtime.reasoning_effort ?? "");
     } else {
@@ -85,6 +89,7 @@ export function useAgentMoveTarget(
       }
       if (!dirtyFields.computer && !dirtyFields.runtime) {
         setRuntimeType(current?.runtime_type ?? "codex");
+        setPluginId(undefined);
       }
       if (!dirtyFields.computer && !dirtyFields.runtime && !dirtyFields.model) {
         setRequestedModel(registration.runtime.model);
@@ -127,19 +132,28 @@ export function useAgentMoveTarget(
             item.grant_id === current?.workspace_grant_id &&
             item.mode === "workspace-write",
         ) ?? findWritableGrant(computer));
-  const runtime = runtimes.find((item) => item.type === runtimeType);
-  const modelOptions =
-    runtime?.status === "ready" && Array.isArray(runtime.models)
-      ? runtime.models
-      : [];
+  const reported = runtimes.find((item) => item.type === runtimeType);
+  const plugins = pluginRuntimeSelection({
+    computer,
+    runtime: reported,
+    pluginId,
+    modelId: requestedModel,
+    models:
+      reported?.status === "ready" && Array.isArray(reported.models)
+        ? reported.models
+        : [],
+  });
+  const { runtime, modelOptions } = plugins;
   const defaultModel = resolveDefaultRuntimeModel(modelOptions, runtimeType);
   // A Runtime chosen before it was ready has no model yet; once the Computer
   // reports it ready, it gets the model it would have had if chosen then.
   const rawModel =
     requestedModel ||
-    (runtime?.status === "ready"
-      ? resolveModelOnRuntime(registration, runtime).model
-      : "");
+    (pluginId
+      ? (plugins.defaultModel?.id ?? "")
+      : runtime?.status === "ready"
+        ? resolveModelOnRuntime(registration, runtime).model
+        : "");
   const selectedModel = runtimeType
     ? findRuntimeModelMatch(modelOptions, runtimeType, rawModel)
     : undefined;
@@ -167,7 +181,10 @@ export function useAgentMoveTarget(
     const allowed = Array.isArray(selectedModel?.allowed_reasoning_effort)
       ? selectedModel.allowed_reasoning_effort
       : [];
-    if (allowed.includes(requestedReasoningEffort)) {
+    if (
+      requestedReasoningEffort &&
+      allowed.includes(requestedReasoningEffort)
+    ) {
       return requestedReasoningEffort;
     }
     const saved = registration.runtime.reasoning_effort;
@@ -188,11 +205,7 @@ export function useAgentMoveTarget(
     ) {
       return saved;
     }
-    const selectedDefault = selectedModel?.default_reasoning_effort;
-    if (selectedDefault && allowed.includes(selectedDefault)) {
-      return selectedDefault;
-    }
-    return allowed[0];
+    return resolveReasoningEffort(selectedModel, undefined);
   })();
   const target: AgentMoveTarget | undefined =
     computer && grant && runtimeType && patchModel
@@ -275,6 +288,7 @@ export function useAgentMoveTarget(
       runtime: false,
     });
     setComputerId(nextComputerId);
+    setPluginId(undefined);
     if (nextComputerId === currentComputerId) {
       const nextRuntimeType = current?.runtime_type ?? "codex";
       const homeComputer = computerList?.find(
@@ -312,6 +326,12 @@ export function useAgentMoveTarget(
       return;
     }
     const selection = resolveModelOnRuntime(registration, ready);
+    if (ready.type === "acp" && !selection.model) {
+      setRuntimeType("");
+      setRequestedModel("");
+      setRequestedReasoningEffort("");
+      return;
+    }
     const remembered = Array.isArray(ready.models)
       ? resolveRememberedAllowedEffort(
           ready.type,
@@ -325,32 +345,40 @@ export function useAgentMoveTarget(
     setRequestedReasoningEffort(remembered ?? selection.reasoningEffort ?? "");
   }
 
-  function selectRuntime(next: TeamHubLocalRuntimeType) {
-    if (next === runtimeType) return;
+  function selectRuntime(value: string) {
+    const next = plugins.runtimeChoice(value);
+    const nextRuntimeType: TeamHubLocalRuntimeType | "" =
+      next.runtimeType ?? "";
+    if (nextRuntimeType === runtimeType && next.pluginId === pluginId) return;
     stashOutgoingEffort();
-    const nextRuntime = runtimes.find((item) => item.type === next);
     setDirtyFields((prev) => ({
       ...prev,
       model: false,
       reasoningEffort: false,
       runtime: true,
     }));
-    setRuntimeType(next);
-    if (nextRuntime?.status === "ready") {
-      const selection = resolveModelOnRuntime(registration, nextRuntime);
-      const remembered = Array.isArray(nextRuntime.models)
-        ? resolveRememberedAllowedEffort(
-            next,
-            nextRuntime.models,
-            selection.model,
-            true,
-          )
-        : undefined;
-      setRequestedModel(selection.model);
-      setRequestedReasoningEffort(
-        remembered ?? selection.reasoningEffort ?? "",
+    setRuntimeType(nextRuntimeType);
+    setPluginId(next.pluginId);
+    if (!next.pluginId && nextRuntimeType) {
+      const nextRuntime = runtimes.find(
+        (item) => item.type === nextRuntimeType,
       );
-      return;
+      if (nextRuntime?.status === "ready") {
+        const selection = resolveModelOnRuntime(registration, nextRuntime);
+        const remembered = Array.isArray(nextRuntime.models)
+          ? resolveRememberedAllowedEffort(
+              nextRuntimeType,
+              nextRuntime.models,
+              selection.model,
+              true,
+            )
+          : undefined;
+        setRequestedModel(selection.model);
+        setRequestedReasoningEffort(
+          remembered ?? selection.reasoningEffort ?? "",
+        );
+        return;
+      }
     }
     setRequestedModel("");
     setRequestedReasoningEffort("");
@@ -400,7 +428,9 @@ export function useAgentMoveTarget(
   return {
     computer,
     computerId,
+    activePlugin: plugins.activePlugin,
     defaultModel,
+    enabledPlugins: plugins.enabledPlugins,
     grant,
     localReady,
     model,
