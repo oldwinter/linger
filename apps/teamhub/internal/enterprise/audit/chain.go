@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -149,6 +150,9 @@ func (b *ChainBuilder) HeadHash() string {
 // contiguous sequence number and prev_hash, computes its canonical SHA-256
 // EventHash, and advances the chain head.
 func (b *ChainBuilder) Append(in EventInput) (AuditEvent, error) {
+	if b.lastSeq == math.MaxInt64 {
+		return AuditEvent{}, fmt.Errorf("%w: sequence overflow", ErrInvalidAuditEvent)
+	}
 	if err := ValidateEventInput(in); err != nil {
 		return AuditEvent{}, err
 	}
@@ -227,6 +231,11 @@ func VerifyChain(events []AuditEvent) ChainVerificationResult {
 // VerifyChainFrom verifies a contiguous slice of AuditEvents anchored at
 // expectedFirstSeq and expectedFirstPrevHash.
 func VerifyChainFrom(events []AuditEvent, expectedFirstSeq int64, expectedFirstPrevHash string) ChainVerificationResult {
+	return verifyAndAggregate(events, expectedFirstSeq, expectedFirstPrevHash, &ComplianceSummary{})
+}
+
+func verifyAndAggregate(events []AuditEvent, expectedFirstSeq int64, expectedFirstPrevHash string, summary *ComplianceSummary) ChainVerificationResult {
+	summary.RedactedCategoryCounts = make(map[string]int)
 	if len(events) == 0 {
 		return ChainVerificationResult{
 			Valid:         true,
@@ -366,7 +375,17 @@ func VerifyChainFrom(events []AuditEvent, expectedFirstSeq int64, expectedFirstP
 				Detail:          fmt.Sprintf("seq %d failed event validation: %v", ev.Seq, err),
 			}
 		}
-		wantSeq++
+		if !summary.addEvent(ev) || (i+1 < len(events) && wantSeq == math.MaxInt64) {
+			return ChainVerificationResult{
+				CheckedEvents: i, FirstSeq: events[0].Seq, LastSeq: lastValidSeq(events, i),
+				FirstPrevHash: events[0].PrevHash, HeadHash: wantPrev, FirstInvalidSeq: ev.Seq,
+				ObservedSeq: ev.Seq, FailureIndex: i, Reason: "counter_overflow",
+				Detail: fmt.Sprintf("seq %d: audit counter overflow", ev.Seq),
+			}
+		}
+		if i+1 < len(events) {
+			wantSeq++
+		}
 		wantPrev = ev.EventHash
 	}
 

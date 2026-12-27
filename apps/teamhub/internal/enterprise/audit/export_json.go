@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -106,9 +107,10 @@ func VerifyReportJSON(raw []byte) (ReportVerificationResult, error) {
 		recomputed.FirstInvalidSeq = chainRes.FirstInvalidSeq
 		recomputed.VerificationError = chainRes.Detail
 		recomputed.Verdict = VerdictChainIntegrityViolation
+		recomputed.VerdictReasons = []string{"chain_integrity_violation:" + chainRes.Reason}
 	}
 
-	summaryMatches, mismatchReason := compareComplianceSummary(chainRes.Valid, report.Summary, recomputed)
+	summaryMatches, mismatchReason := compareComplianceSummary(report.Summary, recomputed)
 
 	return ReportVerificationResult{
 		Valid:             chainRes.Valid && summaryMatches,
@@ -119,14 +121,12 @@ func VerifyReportJSON(raw []byte) (ReportVerificationResult, error) {
 	}, nil
 }
 
-func compareComplianceSummary(chainValid bool, reported, recomputed ComplianceSummary) (bool, string) {
-	if !chainValid {
-		if reported.Verdict == VerdictChainIntegrityViolation && !reported.ChainVerified {
-			return true, ""
-		}
-		return false, "reported summary claims valid chain despite integrity failure"
-	}
+func compareComplianceSummary(reported, recomputed ComplianceSummary) (bool, string) {
 	switch {
+	case !slices.Equal(reported.VerdictReasons, recomputed.VerdictReasons):
+		return false, "reported verdict_reasons do not match recomputed reasons"
+	case reported.VerificationError != recomputed.VerificationError:
+		return false, "reported verification_error does not match recomputed error"
 	case reported.ChainVerified != recomputed.ChainVerified:
 		return false, fmt.Sprintf("reported chain_verified %v does not match recomputed %v", reported.ChainVerified, recomputed.ChainVerified)
 	case reported.FirstInvalidSeq != recomputed.FirstInvalidSeq:

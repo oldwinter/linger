@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -345,18 +346,89 @@ func (m Mailbox) Address(ctx context.Context) (string, error) {
 	return validateMailboxAddress(response.Data.PrimaryEmailAddress)
 }
 
+// validateRawDraftHeaders accepts only the envelope and MIME fields used by
+// TeamHub drafts. Blind recipients must come from a structured Message.
+func validateRawDraftHeaders(raw []byte) (mail.Header, error) {
+	header, _, ok := bytes.Cut(raw, []byte("\r\n\r\n"))
+	if !ok {
+		return nil, errors.Join(ErrMalformedMessage, ErrInvalidHeader)
+	}
+	for line := range bytes.SplitSeq(header, []byte("\r\n")) {
+		if len(line) == 0 || bytes.ContainsAny(line, "\r\n\x00") {
+			return nil, ErrInvalidHeader
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if bytes.ContainsRune(line, ':') {
+				return nil, ErrInvalidHeader
+			}
+			continue
+		}
+		name, _, found := bytes.Cut(line, []byte(":"))
+		if !found || len(name) == 0 || bytes.ContainsAny(name, " \t") {
+			return nil, ErrInvalidHeader
+		}
+	}
+	parsed, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return nil, errors.Join(ErrMalformedMessage, ErrInvalidHeader)
+	}
+	for name, values := range parsed.Header {
+		if len(values) != 1 || containsHeaderControl(values[0]) {
+			return nil, ErrInvalidHeader
+		}
+		value := values[0]
+		switch name {
+		case "From", "To", "Cc":
+			addrs, err := mail.ParseAddressList(value)
+			if err != nil || len(addrs) == 0 || (name == "From" && len(addrs) != 1) {
+				return nil, ErrInvalidHeader
+			}
+			for _, addr := range addrs {
+				if containsHeaderControl(addr.Name) || containsHeaderControl(addr.Address) {
+					return nil, ErrInvalidHeader
+				}
+			}
+		case "Subject":
+			decoded, err := new(mime.WordDecoder).DecodeHeader(value)
+			if err != nil || containsHeaderControl(decoded) {
+				return nil, ErrInvalidHeader
+			}
+		case "Content-Type":
+			kind, _, err := mime.ParseMediaType(value)
+			if err != nil || !strings.Contains(kind, "/") {
+				return nil, ErrInvalidHeader
+			}
+		case "Date":
+			if _, err := mail.ParseDate(value); err != nil {
+				return nil, ErrInvalidHeader
+			}
+		case "Message-Id", "In-Reply-To", "References", "Mime-Version", "Content-Transfer-Encoding":
+			if value == "" {
+				return nil, ErrInvalidHeader
+			}
+		default:
+			return nil, ErrInvalidHeader
+		}
+	}
+	return parsed.Header, nil
+}
+
 // withSender gives raw a From header naming the mailbox when it has none.
 // Feishu refuses a draft without one as an invalid MIME message, and the
 // messages TeamHub builds, shared with Gmail, which fills it in, carry none.
 func (m Mailbox) withSender(ctx context.Context, raw []byte) ([]byte, error) {
-	parsed, err := mail.ReadMessage(bytes.NewReader(raw))
+	header, err := validateRawDraftHeaders(raw)
 	if err != nil {
-		return nil, ErrMalformedMessage
+		return nil, err
 	}
-	if parsed.Header.Get("From") != "" {
+	if header.Get("From") != "" {
 		return raw, nil
 	}
-	if err = m.checkIdentity(ctx); err != nil {
+	return m.prependMailboxSender(ctx, raw)
+}
+
+func (m Mailbox) prependMailboxSender(ctx context.Context, raw []byte) ([]byte, error) {
+	if err := m.checkIdentity(ctx); err != nil {
 		return nil, err
 	}
 	address := ""
@@ -364,6 +436,7 @@ func (m Mailbox) withSender(ctx context.Context, raw []byte) ([]byte, error) {
 		address = m.identity.address
 	}
 	if address == "" {
+		var err error
 		if address, err = m.Address(ctx); err != nil {
 			return nil, err
 		}
@@ -375,12 +448,33 @@ func (m Mailbox) withSender(ctx context.Context, raw []byte) ([]byte, error) {
 	return append([]byte("From: "+safeAddress+"\r\n"), raw...), nil
 }
 
+// SaveMessageDraft builds a draft from explicit recipients, including Bcc.
+// An empty draft ID creates a new draft.
+func (m Mailbox) SaveMessageDraft(ctx context.Context, draftID string, message Message) (string, error) {
+	raw, err := BuildMessage(message)
+	if err != nil {
+		return "", err
+	}
+	raw, err = m.prependMailboxSender(ctx, raw)
+	if err != nil {
+		return "", err
+	}
+	if draftID == "" {
+		return m.createDraft(ctx, raw)
+	}
+	return draftID, m.updateDraft(ctx, draftID, raw)
+}
+
 // CreateDraft saves raw, a whole RFC 5322 message, as a new draft.
 func (m Mailbox) CreateDraft(ctx context.Context, raw []byte) (string, error) {
 	raw, err := m.withSender(ctx, raw)
 	if err != nil {
 		return "", err
 	}
+	return m.createDraft(ctx, raw)
+}
+
+func (m Mailbox) createDraft(ctx context.Context, raw []byte) (string, error) {
 	var response draftResponse
 	if err := m.do(ctx, "draft create", http.MethodPost, "drafts", nil, map[string]string{"raw": base64.URLEncoding.EncodeToString(raw)}, &response); err != nil {
 		return "", err
@@ -397,6 +491,10 @@ func (m Mailbox) UpdateDraft(ctx context.Context, draftID string, raw []byte) er
 	if err != nil {
 		return err
 	}
+	return m.updateDraft(ctx, draftID, raw)
+}
+
+func (m Mailbox) updateDraft(ctx context.Context, draftID string, raw []byte) error {
 	return m.do(ctx, "draft update", http.MethodPut, "drafts/"+url.PathEscape(draftID), nil, map[string]string{"raw": base64.URLEncoding.EncodeToString(raw)}, nil)
 }
 

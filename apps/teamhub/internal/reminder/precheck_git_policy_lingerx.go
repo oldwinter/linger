@@ -1,12 +1,14 @@
 package reminder
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -86,6 +88,7 @@ var bannedGitLongFlags = []string{
 	"--open-files-in-pager",
 	"--filters",
 	"--show-signature",
+	"--recurse-submodules",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -158,7 +161,7 @@ func validateReadOnlyPrecheckProgram(program string, args []string) bool {
 	return false
 }
 
-func validateReadOnlyGitArgs(args []string) bool {
+func gitSubcommandIndex(args []string) int {
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
 		flag := args[idx]
@@ -167,18 +170,26 @@ func validateReadOnlyGitArgs(args []string) bool {
 			idx++
 		case "-C":
 			if idx+2 >= len(args) {
-				return false
+				return -1
 			}
 			dir := args[idx+1]
 			if dir == "" || strings.HasPrefix(dir, "-") || isUnsafeGitPathOperand(dir) {
-				return false
+				return -1
 			}
 			idx += 2
 		default:
-			return false
+			return -1
 		}
 	}
 	if idx >= len(args) {
+		return -1
+	}
+	return idx
+}
+
+func validateReadOnlyGitArgs(args []string) bool {
+	idx := gitSubcommandIndex(args)
+	if idx < 0 {
 		return false
 	}
 	subcommand := args[idx]
@@ -310,35 +321,67 @@ func isUnsafeGitPathOperand(arg string) bool {
 	return false
 }
 
+var gitPrecheckConfig = []string{
+	"core.fsmonitor=false", "diff.external=", "core.pager=cat", "pager.grep=false",
+	"log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false",
+	"core.sshCommand=false", "core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
+	"credential.helper=", "submodule.recurse=false",
+}
+
 func hardenGitPrecheckArgs(args []string) []string {
-	hardened := make([]string, 0, len(args)+17)
-	hardened = append(hardened,
-		"--no-pager",
-		"-c", "core.fsmonitor=false",
-		"-c", "diff.external=",
-		"-c", "core.pager=cat",
-		"-c", "pager.grep=false",
-		"-c", "log.showSignature=false",
-		"-c", "gpg.program=false",
-		"-c", "gpg.ssh.program=false",
-		"-c", "gpg.x509.program=false",
-	)
-	return append(hardened, args...)
+	hardened := []string{"--no-pager", "--no-optional-locks"}
+	for _, setting := range gitPrecheckConfig {
+		hardened = append(hardened, "-c", setting)
+	}
+	idx := gitSubcommandIndex(args)
+	hardened = append(hardened, args[:idx+1]...)
+	switch args[idx] {
+	case "diff", "log", "show":
+		// Repository attributes still select local drivers even when the
+		// global attributes file and diff.external are disabled.
+		hardened = append(hardened, "--no-ext-diff", "--no-textconv")
+	case "blame":
+		hardened = append(hardened, "--no-textconv")
+	}
+	return append(hardened, args[idx+1:]...)
 }
 
 func applyHardenedGitPrecheckEnv(kept map[string]string) {
 	kept["GIT_PAGER"] = "cat"
 	kept["PAGER"] = "cat"
 	kept["GIT_TERMINAL_PROMPT"] = "0"
-	kept["GIT_CONFIG_COUNT"] = "4"
-	kept["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
-	kept["GIT_CONFIG_VALUE_0"] = "false"
-	kept["GIT_CONFIG_KEY_1"] = "diff.external"
-	kept["GIT_CONFIG_VALUE_1"] = ""
-	kept["GIT_CONFIG_KEY_2"] = "core.pager"
-	kept["GIT_CONFIG_VALUE_2"] = "cat"
-	kept["GIT_CONFIG_KEY_3"] = "pager.grep"
-	kept["GIT_CONFIG_VALUE_3"] = "false"
+	kept["GIT_CONFIG_GLOBAL"] = os.DevNull
+	kept["GIT_CONFIG_SYSTEM"] = os.DevNull
+	kept["GIT_ATTR_NOSYSTEM"] = "1"
+	kept["GIT_NO_LAZY_FETCH"] = "1"
+	kept["GIT_ALLOW_PROTOCOL"] = ""
+	kept["GIT_CONFIG_COUNT"] = strconv.Itoa(len(gitPrecheckConfig))
+	for i, setting := range gitPrecheckConfig {
+		key, value, _ := strings.Cut(setting, "=")
+		kept["GIT_CONFIG_KEY_"+strconv.Itoa(i)] = key
+		kept["GIT_CONFIG_VALUE_"+strconv.Itoa(i)] = value
+	}
+}
+
+// Clean and process filters can run even during status. Inspect only key
+// names in the same repository, including -C and config includes, before
+// allowing Git to inspect the working tree. Never expose config in Detail.
+func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args, env []string, dir string) bool {
+	idx := gitSubcommandIndex(args)
+	probe := append(slices.Clone(args[:idx]), "config", "--includes", "--null", "--list", "--name-only")
+	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckArgs(probe))
+	cmd.Dir, cmd.Env = dir, env
+	out := &limitedPrecheckBuffer{limit: 64 << 10}
+	code, timedOut, canceled, err := executePrecheckProcess(ctx, parent, cmd, precheckStderrDiscard, out)
+	if err != nil || code != 0 || timedOut || canceled || out.Truncated() {
+		return false
+	}
+	for name := range bytes.SplitSeq(out.Bytes(), []byte{0}) {
+		if bytes.HasPrefix(name, []byte("filter.")) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolvePrecheckExecutable(program, pathEnv string) string {
@@ -430,10 +473,16 @@ func runValidatedPrecheckClauses(
 		}
 
 		args := clause.args
+		execPath := resolvePrecheckExecutable(clause.program, pathEnv)
 		if clause.program == "git" {
+			if !gitPrecheckFiltersSafe(runCtx, ctx, execPath, args, procVars, workDir) {
+				if ctx.Err() != nil {
+					return PrecheckResult{ExitCode: -1, Detail: "precheck canceled"}, ctx.Err()
+				}
+				return PrecheckResult{ExitCode: -1, RejectedByPolicy: true, Detail: "precheck git filter policy check failed"}, nil
+			}
 			args = hardenGitPrecheckArgs(args)
 		}
-		execPath := resolvePrecheckExecutable(clause.program, pathEnv)
 		cmd := buildDirectPrecheckCommand(execPath, args)
 		cmd.Env = procVars
 		if workDir != "" {

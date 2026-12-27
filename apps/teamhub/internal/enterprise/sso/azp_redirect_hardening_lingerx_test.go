@@ -43,6 +43,17 @@ func TestVerifyIDTokenEnforcesOIDCAZPRequirements(t *testing.T) {
 		}
 	}
 
+	t.Run("empty_audience_members_rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, aud := range []any{"", "  ", []string{""}, []string{"linger-client-a", ""}, []string{" ", "linger-client-a"}} {
+			c := makeClaims()
+			c["aud"] = aud
+			if _, err := VerifyIDToken(signer.sign(t, c), keySet, opts); !errors.Is(err, ErrMalformedJWT) {
+				t.Errorf("aud=%q: got %v, want ErrMalformedJWT", aud, err)
+			}
+		}
+	})
+
 	t.Run("multi_aud_missing_azp_rejected", func(t *testing.T) {
 		t.Parallel()
 		c := makeClaims()

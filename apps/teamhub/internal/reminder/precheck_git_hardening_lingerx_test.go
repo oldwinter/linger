@@ -167,6 +167,84 @@ func TestPrecheckRejectsAbbreviatedAndChainedGitBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX marker helper")
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	repo := filepath.Join(home, "repo")
+	if err := os.Mkdir(repo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), git, args...)
+		cmd.Dir = repo
+		cmd.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(git), "GIT_CONFIG_NOSYSTEM=1"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	setup("init", "-q")
+	write(".gitattributes", "*.foo diff=foo\n")
+	write("sample.foo", "before\n")
+	setup("add", ".gitattributes", "sample.foo")
+	setup("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial")
+	write("sample.foo", "after\n")
+	write("driver", "#!/bin/sh\n: > driver-called\n")
+	setup("config", "diff.foo.command", "./driver")
+	setup("config", "diff.foo.textconv", "./driver")
+	if got := setup("check-attr", "diff", "sample.foo"); got != "sample.foo: diff: foo" {
+		t.Fatalf("fixture has no active diff attribute: %q", got)
+	}
+	for _, dir := range []string{repo, home} {
+		prefix := "git "
+		if dir == home {
+			prefix = "git -C repo "
+		}
+		runner := NewPrecheckRunner(PrecheckRunnerConfig{
+			Enabled: true,
+			BaseEnv: func() []string {
+				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
+					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
+			},
+		})
+		for _, sub := range []string{"diff", "show -p HEAD", "log -p -1", "blame sample.foo", "status --short", "rev-parse HEAD"} {
+			command := prefix + sub
+			res, err := runner(t.Context(), Reminder{PrecheckCommand: &command})
+			if err != nil || !res.Passed {
+				t.Fatalf("%q failed: %+v, %v", command, res, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%q started a driver: stat=%v", command, err)
+			}
+		}
+	}
+	setup("config", "filter.foo.clean", "./driver")
+	write(".gitattributes", "*.foo diff=foo filter=foo\n")
+	command := "git -C repo status"
+	res, err := runPrecheckCommand(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)})
+	if err != nil || !res.RejectedByPolicy {
+		t.Fatalf("repository filter check: %+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("repository filter started: stat=%v", err)
+	}
+}
+
 func TestDaemonPrecheckServerFallbackBlocksGitRCEAndFileReadWrite(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -279,6 +357,10 @@ func TestPrecheckRunnerHardensGitInvocationArgsAndEnv(t *testing.T) {
 		"-c gpg.program=false",
 		"-c gpg.ssh.program=false",
 		"-c gpg.x509.program=false",
+		"-c core.hooksPath=" + os.DevNull,
+		"-c core.attributesFile=" + os.DevNull,
+		"-c core.sshCommand=false",
+		"-c credential.helper=",
 		"GIT_PAGER=cat",
 	} {
 		if !strings.Contains(logged, want) {

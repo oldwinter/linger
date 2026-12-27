@@ -24,6 +24,13 @@ func TestPrivateGardenAllowlistBlocksPathNormalizationBypasses(t *testing.T) {
 		"topics/%69ndex",
 		"topics%2FIndex%2Emd",
 		"%63ontacts%2Fperson.md",
+		"foo/%252fprivate/bar",
+		"private./x",
+		"sessions./x",
+		"notes/clients.%20/x",
+		"topics/%2569ndex.md.",
+		"topics/%zz",
+		"topics/%252525252525252569ndex.md",
 	}
 
 	for _, p := range bypassPaths {
@@ -35,6 +42,31 @@ func TestPrivateGardenAllowlistBlocksPathNormalizationBypasses(t *testing.T) {
 			t.Errorf("IsGardenPagePublishable(%q, %q, publishMD, true) = true, want false", p, col)
 		}
 	}
+}
+
+func TestGardenRedactsBareIntranetHosts(t *testing.T) {
+	t.Parallel()
+	private := []string{
+		"localhost", "LOCALHOST:8080", "app.localhost", "node.local", "git.corp.internal",
+		"127.0.0.1", "127.42.1.2:9000", "0.0.0.0", "::1", "[::1]:8080", "fe80::1%en0",
+		"fc00::1", "fd12::abcd", "::ffff:127.0.0.1", "fe80::42",
+	}
+	public := "localhosted notlocalhost my-localhost localhost.example.com v127.0.0.1 203.0.113.10 2606:4700:4700::1111"
+	res := SanitizeForGarden(GardenExportInput{
+		PageKey: "topics/net.md", Collection: "topics", Title: "Network",
+		Markdown: strings.Join(private, ", ") + ".\n" + public,
+		Options:  DefaultGardenExportOptions(),
+	})
+	if res.Blocked || !strings.Contains(res.SanitizedMarkdown, public) ||
+		!strings.Contains(res.SanitizedMarkdown, strings.Repeat("[redacted-internal-address], ", len(private)-1)+"[redacted-internal-address].") {
+		t.Fatalf("unexpected redactions:\n%s", res.SanitizedMarkdown)
+	}
+	for _, redaction := range res.Redactions {
+		if redaction.Kind == "internal_addresses" && redaction.Count == len(private) {
+			return
+		}
+	}
+	t.Fatalf("expected %d internal addresses, got %+v", len(private), res.Redactions)
 }
 
 func TestSanitizeForGardenRedactsNonCanonicalPrivateLinksAndIPv6Intranet(t *testing.T) {

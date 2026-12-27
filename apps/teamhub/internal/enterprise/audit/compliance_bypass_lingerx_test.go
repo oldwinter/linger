@@ -1,9 +1,103 @@
 package audit
 
 import (
+	"errors"
+	"math"
+	"strings"
 	"testing"
 	"time"
 )
+
+func verifyExport(t *testing.T, report ComplianceReport) ReportVerificationResult {
+	t.Helper()
+	raw, err := ExportJSON(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := VerifyReportJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestAuditRejectsInvalidStructureEvenWithMatchingHashes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		event          EventType
+		outcome        string
+		sent, received int64
+	}{
+		{"evil.event", "success", 0, 0},
+		{EventTypeAuthEvent, "mystery", 0, 0},
+		{EventTypeAuthEvent, "success", 9, 0},
+		{EventTypeAuthEvent, "success", 0, 9},
+	} {
+		in := EventInput{TenantID: "tenant", EventID: "event", EventType: tc.event,
+			OccurredAt: time.Now(), Action: "login", Outcome: tc.outcome, DomainClass: DomainClassNone,
+			BytesSent: tc.sent, BytesReceived: tc.received, AirgapLocked: true}
+		builder := NewChainBuilder()
+		if _, err := builder.Append(in); !errors.Is(err, ErrInvalidAuditEvent) || builder.LastSeq() != 0 {
+			t.Errorf("Append(%+v): got %v", tc, err)
+		}
+		events := buildForgedRawChain(t, []AuditEvent{{
+			TenantID: in.TenantID, EventID: in.EventID, EventType: in.EventType, OccurredAt: in.OccurredAt,
+			Action: in.Action, Outcome: in.Outcome, DomainClass: in.DomainClass, BytesSent: tc.sent,
+			BytesReceived: tc.received, AirgapLocked: true,
+		}})
+		report := BuildComplianceReport(ReportMeta{}, events, EvaluateOptions{})
+		if VerifyChain(events).Valid || report.Summary.ChainVerified || report.Summary.Verdict != VerdictChainIntegrityViolation || verifyExport(t, report).Valid {
+			t.Errorf("accepted invalid structure %+v: %+v", tc, report.Summary)
+		}
+	}
+}
+
+func TestComplianceRejectsOverflowAndSummaryTampering(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*AuditEvent)
+	}{
+		{"internet", func(e *AuditEvent) { e.DomainClass, e.BytesSent = DomainClassInternet, math.MaxInt64 }},
+		{"metadata", func(e *AuditEvent) { e.DomainClass, e.BytesSent = DomainClassMetadataBlocked, math.MaxInt64 }},
+		{"allowlisted", func(e *AuditEvent) { e.DomainClass, e.BytesSent = DomainClassAllowlisted, math.MaxInt64 }},
+		{"private", func(e *AuditEvent) { e.BytesSent = math.MaxInt64 }},
+		{"loopback", func(e *AuditEvent) { e.DomainClass, e.BytesSent = DomainClassLoopback, math.MaxInt64 }},
+		{"local", func(e *AuditEvent) { e.LocalTokens = math.MaxInt64 }},
+		{"pool", func(e *AuditEvent) { e.PoolTokens = math.MaxInt64 }},
+		{"cloud", func(e *AuditEvent) { e.CloudTokens = math.MaxInt64 }},
+		{"total", func(e *AuditEvent) { e.RedactedTotal = math.MaxInt }},
+		{"category", func(e *AuditEvent) { e.RedactedCategoryCounts = map[string]int{"ID": math.MaxInt} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := buildSampleAirgapChain(t, 2)
+			for i := range events {
+				tc.mutate(&events[i])
+			}
+			events = buildForgedRawChain(t, events)
+			if !VerifyChain(events[:1]).Valid {
+				t.Fatal("a single maximum counter is representable")
+			}
+			report := BuildComplianceReport(ReportMeta{}, events, EvaluateOptions{})
+			res := verifyExport(t, report)
+			if VerifyChain(events).Valid || res.Valid || res.ChainResult.Valid || !res.SummaryMatches ||
+				report.Summary.ChainVerified || report.Summary.Verdict != VerdictChainIntegrityViolation ||
+				!strings.Contains(report.Summary.VerificationError, "overflow") || report.Summary.FirstInvalidSeq != 2 {
+				t.Fatalf("overflow not reported: %+v", res)
+			}
+			report.Summary.VerificationError = "changed"
+			if verifyExport(t, report).SummaryMatches {
+				t.Error("accepted altered error on an invalid chain")
+			}
+			report.Summary.VerificationError = res.RecomputedSummary.VerificationError
+			report.Summary.VerdictReasons = []string{"changed"}
+			if verifyExport(t, report).SummaryMatches {
+				t.Error("accepted altered reasons on an invalid chain")
+			}
+		})
+	}
+}
 
 func buildForgedRawChain(t *testing.T, events []AuditEvent) []AuditEvent {
 	t.Helper()
@@ -192,6 +286,8 @@ func TestVerifyReportJSONBlocksComplianceBypasses(t *testing.T) {
 			mutate func(s *ComplianceSummary)
 		}{
 			{"zero_allowlisted_bytes", func(s *ComplianceSummary) { s.AllowlistedBytesSent = 0 }},
+			{"reasons", func(s *ComplianceSummary) { s.VerdictReasons = []string{"changed"} }},
+			{"verification_error", func(s *ComplianceSummary) { s.VerificationError = "changed" }},
 			{"zero_blocked_egress", func(s *ComplianceSummary) { s.BlockedEgressCount = 0 }},
 			{"zero_total_redacted", func(s *ComplianceSummary) { s.TotalRedacted = 0 }},
 			{"zero_local_tokens", func(s *ComplianceSummary) { s.LocalTokens = 0 }},

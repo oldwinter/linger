@@ -309,8 +309,8 @@ func parseAudienceClaim(v any) ([]string, error) {
 	}
 	switch typed := v.(type) {
 	case string:
-		if typed == "" {
-			return nil, nil
+		if strings.TrimSpace(typed) == "" {
+			return nil, fmt.Errorf("empty aud claim")
 		}
 		return []string{typed}, nil
 	case []any:
@@ -320,9 +320,10 @@ func parseAudienceClaim(v any) ([]string, error) {
 			if !ok {
 				return nil, fmt.Errorf("non-string element in aud array")
 			}
-			if s != "" {
-				out = append(out, s)
+			if strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("empty element in aud array")
 			}
+			out = append(out, s)
 		}
 		return out, nil
 	default:

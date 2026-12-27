@@ -131,8 +131,8 @@ var (
 	// Candidate URLs for intranet / loopback / IPv6 / unspecified host redaction.
 	candidateIntranetURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?|ssh|ftps?|sftp|redis|rediss|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|amqps?)://(?:[^\s/@<>)\]"'` + "`" + `]+@)?(?:\[[^\]\s<>)"'` + "`" + `]+\](?::\d{1,5})?(?:[/?#][^\s<>)\]"'` + "`" + `]*)?|[^\s<>)\]"'` + "`" + `]+)`)
 
-	// Bare private IPv4 addresses (RFC1918, CGNAT/Tailscale, link-local, unspecified 0.0.0.0) with optional :port.
-	barePrivateIPv4Pattern = regexp.MustCompile(`(?:0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})(?::\d{1,5})?`)
+	// Match host-shaped candidates only. The same classifier handles URLs and bare hosts.
+	bareHostPattern = regexp.MustCompile(`(?i)\[[a-f0-9:.]+(?:%[a-z0-9_.-]+)?\](?::\d{1,5})?|[a-f0-9]*:[a-f0-9:.]*:[a-f0-9:.]*(?:%[a-z0-9_.-]+)?|(?:localhost|(?:[a-z0-9_-]+\.)+(?:localhost|internal|local|corp|lan|intranet|home\.arpa)|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?`)
 
 	// Personal email addresses.
 	emailPattern = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
@@ -628,7 +628,7 @@ func sanitizeGardenPrivateContent(text string, opts GardenExportOptions, counts 
 	})
 
 	text = redactPrivateIntranetURLs(text, counts)
-	text = redactBarePrivateIPv4(text, counts)
+	text = redactBarePrivateHosts(text, counts)
 
 	// Anonymize or delink private contact, client, and session references (inline, embed, and reference definitions)
 	// after canonicalizing path traversal segments and backslashes.
@@ -759,6 +759,10 @@ func isPrivateOrInternalURL(rawURL string) bool {
 		return false
 	}
 	host := strings.TrimSpace(parsed.Hostname())
+	return isPrivateGardenHost(host)
+}
+
+func isPrivateGardenHost(host string) bool {
 	if host == "" {
 		return false
 	}
@@ -1025,8 +1029,8 @@ func redactChineseMobileNumbers(text string, counts map[string]int) string {
 	return out.String()
 }
 
-func redactBarePrivateIPv4(text string, counts map[string]int) string {
-	locs := barePrivateIPv4Pattern.FindAllStringIndex(text, -1)
+func redactBarePrivateHosts(text string, counts map[string]int) string {
+	locs := bareHostPattern.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return text
 	}
@@ -1036,72 +1040,36 @@ func redactBarePrivateIPv4(text string, counts map[string]int) string {
 		start, end := loc[0], loc[1]
 		if start > 0 {
 			prev := text[start-1]
-			if isAlphaNumByte(prev) || prev == '.' {
+			if isAlphaNumByte(prev) || prev == '.' || prev == '-' {
 				continue
 			}
 		}
 		if end < len(text) {
 			next := text[end]
-			if isAlphaNumByte(next) || (next == '.' && end+1 < len(text) && isAlphaNumByte(text[end+1])) {
+			if isAlphaNumByte(next) || next == '-' || (next == '.' && end+1 < len(text) && isAlphaNumByte(text[end+1])) {
 				continue
 			}
 		}
-		if !isValidIPv4WithOptionalPort(text[start:end]) {
+		raw := strings.TrimRight(text[start:end], ".")
+		host := raw
+		if strings.HasPrefix(raw, "[") {
+			host, _, _ = strings.Cut(raw[1:], "]")
+		} else if strings.Count(raw, ":") == 1 {
+			host, _, _ = strings.Cut(raw, ":")
+		}
+		if !isPrivateGardenHost(host) {
 			continue
 		}
 		out.WriteString(text[last:start])
 		out.WriteString("[redacted-internal-address]")
 		counts["internal_addresses"]++
-		last = end
+		last = start + len(raw)
 	}
 	if last == 0 {
 		return text
 	}
 	out.WriteString(text[last:])
 	return out.String()
-}
-
-func isValidIPv4WithOptionalPort(raw string) bool {
-	host := raw
-	if colon := strings.IndexByte(raw, ':'); colon >= 0 {
-		host = raw[:colon]
-		port := raw[colon+1:]
-		if len(port) == 0 || len(port) > 5 {
-			return false
-		}
-		p := 0
-		for i := range len(port) {
-			ch := port[i]
-			if ch < '0' || ch > '9' {
-				return false
-			}
-			p = p*10 + int(ch-'0')
-		}
-		if p < 1 || p > 65535 {
-			return false
-		}
-	}
-	parts := strings.Split(host, ".")
-	if len(parts) != 4 {
-		return false
-	}
-	for _, part := range parts {
-		if len(part) == 0 || len(part) > 3 {
-			return false
-		}
-		v := 0
-		for i := range len(part) {
-			ch := part[i]
-			if ch < '0' || ch > '9' {
-				return false
-			}
-			v = v*10 + int(ch-'0')
-		}
-		if v > 255 {
-			return false
-		}
-	}
-	return true
 }
 
 func isAlphaNumByte(b byte) bool {

@@ -50,15 +50,20 @@ func canonicalizeGardenPath(raw string) (cleaned []string, segments []string, un
 	if trimmed == "" {
 		return []string{""}, nil, false
 	}
-	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
-		unsafe = true
-	}
 	candidates := []string{trimmed}
-	if unescaped, err := url.PathUnescape(trimmed); err == nil && unescaped != trimmed {
-		if strings.ContainsRune(unescaped, '\x00') || strings.ContainsRune(unescaped, '\\') {
+	const maxDecodes = 4
+	for depth := 0; strings.Contains(trimmed, "%"); depth++ {
+		if depth >= maxDecodes {
 			unsafe = true
+			break
 		}
-		candidates = append(candidates, unescaped)
+		next, err := url.PathUnescape(trimmed)
+		if err != nil {
+			unsafe = true
+			break
+		}
+		trimmed = next
+		candidates = append(candidates, next)
 	}
 
 	seen := make(map[string]struct{})
@@ -76,18 +81,21 @@ func canonicalizeGardenPath(raw string) (cleaned []string, segments []string, un
 	}
 
 	for idx, cand := range candidates {
+		if strings.ContainsAny(cand, "\x00\\") {
+			unsafe = true
+		}
 		norm := strings.ToLower(strings.ReplaceAll(cand, "\\", "/"))
-		for _, seg := range strings.Split(strings.Trim(norm, "/"), "/") {
-			addSeg(seg)
+		parts := strings.Split(norm, "/")
+		for i, seg := range parts {
+			if strings.TrimRight(seg, " ") != ".." {
+				parts[i] = strings.TrimRight(seg, ". ")
+			} else {
+				parts[i] = ".."
+			}
+			// Keep even the segments that Clean would remove.
+			addSeg(parts[i])
 		}
-		c := strings.TrimPrefix(path.Clean("/"+norm), "/")
-		if c == "." {
-			c = ""
-		}
-		candidates[idx] = c
-		for _, seg := range strings.Split(c, "/") {
-			addSeg(seg)
-		}
+		candidates[idx] = strings.TrimPrefix(path.Clean("/"+strings.Join(parts, "/")), "/")
 	}
 	return candidates, segments, unsafe
 }
@@ -97,10 +105,10 @@ func canonicalizeGardenPath(raw string) (cleaned []string, segments []string, un
 // be exported or published to a Public Garden, even if frontmatter has
 // publish: true or publish_approved = true.
 func IsPermanentlyPrivateGardenPage(pageKey, collection string) bool {
-	if strings.ContainsRune(pageKey, '\x00') || strings.ContainsRune(collection, '\x00') {
+	keys, keySegments, unsafe := canonicalizeGardenPath(pageKey)
+	if unsafe {
 		return true
 	}
-	keys, keySegments, _ := canonicalizeGardenPath(pageKey)
 	for _, key := range keys {
 		switch path.Base(key) {
 		case "index.md", "index":
@@ -112,7 +120,10 @@ func IsPermanentlyPrivateGardenPage(pageKey, collection string) bool {
 			return true
 		}
 	}
-	_, colSegments, _ := canonicalizeGardenPath(collection)
+	_, colSegments, unsafe := canonicalizeGardenPath(collection)
+	if unsafe {
+		return true
+	}
 	for _, seg := range colSegments {
 		if _, blocked := privateGardenCollections[seg]; blocked {
 			return true
@@ -284,9 +295,6 @@ func countInternalFrontmatterKeys(header string) int {
 //     OR explicit strict boolean YAML frontmatter `publish: true`.
 func IsGardenPagePublishable(pageKey, collection, rawMarkdown string, publishApproved bool) bool {
 	if IsPermanentlyPrivateGardenPage(pageKey, collection) {
-		return false
-	}
-	if _, _, unsafe := canonicalizeGardenPath(pageKey); unsafe {
 		return false
 	}
 	return publishApproved || HasStrictFrontmatterPublishTrue(rawMarkdown)

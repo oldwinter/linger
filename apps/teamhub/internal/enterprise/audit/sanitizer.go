@@ -2,6 +2,7 @@ package audit
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -206,17 +207,11 @@ func ValidateEventInput(in EventInput) error {
 	if strings.TrimSpace(in.EventID) == "" {
 		return fmt.Errorf("%w: event_id is required", ErrInvalidAuditEvent)
 	}
-	if strings.TrimSpace(string(in.EventType)) == "" {
-		return fmt.Errorf("%w: event_type is required", ErrInvalidAuditEvent)
-	}
 	if in.OccurredAt.IsZero() {
 		return fmt.Errorf("%w: occurred_at is required", ErrInvalidAuditEvent)
 	}
 	if strings.TrimSpace(in.Action) == "" {
 		return fmt.Errorf("%w: action is required", ErrInvalidAuditEvent)
-	}
-	if strings.TrimSpace(in.Outcome) == "" {
-		return fmt.Errorf("%w: outcome is required", ErrInvalidAuditEvent)
 	}
 	if !in.DomainClass.IsValid() {
 		return fmt.Errorf("%w: unsupported domain_class %q", ErrInvalidAuditEvent, in.DomainClass)
@@ -253,6 +248,23 @@ func ValidateEventInput(in EventInput) error {
 		}
 	}
 
+	switch in.EventType {
+	case EventTypeInferenceRequest, EventTypeAirlockDecision, EventTypeEgressAttempt,
+		EventTypePolicyUpdated, EventTypePolicyViolation, EventTypeAirgapStateChange,
+		EventTypeMCPInvocation, EventTypeAuthEvent, EventTypeAuditExport:
+	default:
+		return fmt.Errorf("%w: unsupported event_type", ErrInvalidAuditEvent)
+	}
+	// Include the daemon outcomes normalized by the enterprise service.
+	switch in.Outcome {
+	case "success", "denied", "failure", "warning", "allowed", "ok", "complete", "blocked", "rejected", "warn", "redacted":
+	default:
+		return fmt.Errorf("%w: unsupported outcome", ErrInvalidAuditEvent)
+	}
+	if in.DomainClass == DomainClassNone && (in.BytesSent != 0 || in.BytesReceived != 0) {
+		return fmt.Errorf("%w: non-network events cannot transfer bytes", ErrInvalidAuditEvent)
+	}
+
 	// TargetHost must be a bare host or IP without URL credentials, paths, or query parameters.
 	if in.TargetHost != "" {
 		if err := validateSafeTargetHost(in.TargetHost); err != nil {
@@ -261,12 +273,16 @@ func ValidateEventInput(in EventInput) error {
 	}
 
 	// RedactedCategoryCounts must contain uppercase category identifiers and non-negative counts only.
+	categoryTotal := 0
 	for cat, count := range in.RedactedCategoryCounts {
 		if !safeCategoryKeyPattern.MatchString(cat) {
 			return fmt.Errorf("%w: redacted_category_counts key %q is not a valid category identifier", ErrSensitivePlaintextRejected, cat)
 		}
 		if count < 0 {
 			return fmt.Errorf("%w: redacted_category_counts[%q] must be non-negative", ErrInvalidAuditEvent, cat)
+		}
+		if !addCounter(&categoryTotal, count, math.MaxInt) {
+			return fmt.Errorf("%w: category total overflow", ErrInvalidAuditEvent)
 		}
 	}
 
