@@ -45,7 +45,9 @@ import {
   AGENT_INFO_INTERACTIVE_CARD_CLASS,
   AGENT_INFO_SECTION_INSET_CLASS,
   AGENT_INFO_SUBTAB_FADE_LEFT_CLASS,
+  AGENT_INFO_SUBTAB_FADE_LEFT_STYLE,
   AGENT_INFO_SUBTAB_FADE_RIGHT_CLASS,
+  AGENT_INFO_SUBTAB_FADE_RIGHT_STYLE,
   AGENT_INFO_TAB_PANEL_CLASS,
   AGENT_INFO_TAB_STACK_CLASS,
   agentInfoBasicTabPanelClass,
@@ -242,6 +244,7 @@ export function AgentInfoContent({
                   behavior: "smooth",
                 })
               }
+              style={AGENT_INFO_SUBTAB_FADE_LEFT_STYLE}
               tabIndex={-1}
               type="button"
             >
@@ -305,6 +308,7 @@ export function AgentInfoContent({
                   behavior: "smooth",
                 })
               }
+              style={AGENT_INFO_SUBTAB_FADE_RIGHT_STYLE}
               tabIndex={-1}
               type="button"
             >

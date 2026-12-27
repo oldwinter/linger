@@ -46,7 +46,7 @@ export interface UnreachableSurfaceProps {
 }
 
 const META_LINK_CLASS =
-  "cursor-pointer rounded-sm border-0 bg-transparent px-1 py-0.5 text-xs font-medium text-muted-foreground/90 transition-[color,background-color] duration-150 hover:bg-muted/85 hover:text-app-ink motion-reduce:transition-none";
+  "cursor-pointer rounded-sm border-0 bg-transparent px-1 py-0.5 text-xs font-medium text-muted-foreground/90 transition-colors duration-150 hover:bg-muted/85 hover:text-app-ink motion-reduce:transition-none";
 
 function isEditableOrInteractiveTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;

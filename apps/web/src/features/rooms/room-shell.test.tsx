@@ -28,6 +28,7 @@ import {
 import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
 import { SettingsLayout } from "@/features/settings/settings-page";
+import { createMediaQueryList } from "@/test/global-properties";
 import {
   acceptRoomCreation,
   acceptRoomMembers,
@@ -876,11 +877,9 @@ describe("Room shell Account menu", () => {
 });
 
 function mockMobileViewport() {
-  const matchMedia = window.matchMedia.bind(window);
-  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-    ...matchMedia(query),
-    matches: query === "(width < 48rem)",
-  }));
+  vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+    createMediaQueryList(query, query === "(width < 48rem)"),
+  );
 }
 
 describe("Room shell mention notifications", () => {

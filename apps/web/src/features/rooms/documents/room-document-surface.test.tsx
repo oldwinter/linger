@@ -28,7 +28,10 @@ import {
   it,
   vi,
 } from "vitest";
-import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  defineGlobalProperty,
+} from "@/test/global-properties";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import {
   teamHubErrorResponse,
@@ -2440,13 +2443,11 @@ describe("Unified Document page", () => {
   });
 
   it("opens and dismisses Library pages from a mobile Document header", async () => {
-    const matchMedia = window.matchMedia.bind(window);
     const viewport = vi
       .spyOn(window, "matchMedia")
-      .mockImplementation((query) => ({
-        ...matchMedia(query),
-        matches: query === "(width < 40rem)",
-      }));
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 40rem)"),
+      );
     try {
       const runtime = createDocumentTestRuntime();
       const document = seedNativeDocument(runtime, "mobile-tree");

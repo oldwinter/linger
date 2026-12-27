@@ -242,9 +242,13 @@ export function ActionCenterDrawer({
     >
       <div
         aria-hidden="true"
-        className="fixed inset-0 bg-(--app-overlay) backdrop-blur-[2px]"
+        className="fixed inset-0 bg-(--app-overlay)"
         data-testid="action-center-scrim"
         onClick={onClose}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
       />
       <section
         aria-labelledby={titleId}

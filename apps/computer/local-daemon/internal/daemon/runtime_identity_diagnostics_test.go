@@ -43,7 +43,8 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawBeforeWelcome, changed := filterGatewayDiagnosticsJSON(rawInput, true, true, true, false)
+	gates := diagnosticGates{dynamicEfforts: true, availableVersion: true, byokConcurrency: true, dshRuntime: true}
+	rawBeforeWelcome, changed := filterGatewayDiagnosticsJSON(rawInput, gates)
 	if !changed {
 		t.Fatal("expected filterGatewayDiagnosticsJSON to report changed=true when runtimeIdentityDiagnostics is false")
 	}
@@ -57,7 +58,8 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 		t.Fatalf("diagnostics before welcome leaked runtime health: %s", beforeText)
 	}
 
-	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, true, true, true, true, true)
+	gates.runtimeIdentity, gates.runtimeHealth = true, true
+	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, gates)
 	if changedAfter {
 		t.Fatal("expected filterGatewayDiagnosticsJSON to leave diagnostics unchanged when all features are enabled")
 	}

@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import { useCallback, useEffect, useState } from "react";
 
 import { agentAvatarAppearance, type AgentAvatarKey } from "./agent-avatar";

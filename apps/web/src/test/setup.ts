@@ -1,5 +1,9 @@
 import { afterAll, afterEach, expect, vi } from "vitest";
 
+import {
+  createMediaQueryList,
+  restoreGlobalProperties,
+} from "@/test/global-properties";
 // Marks a global this setup wrapped, so a file loading it again in a shared
 // environment does not wrap the wrapper.
 const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
@@ -304,16 +308,8 @@ if (
   if (typeof window !== "undefined" && !window.matchMedia) {
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: (query: string): MediaQueryList => ({
-        addEventListener: () => undefined,
-        addListener: () => undefined,
-        dispatchEvent: () => false,
-        matches: false,
-        media: query,
-        onchange: null,
-        removeEventListener: () => undefined,
-        removeListener: () => undefined,
-      }),
+      value: (query: string): MediaQueryList => createMediaQueryList(query),
+      writable: true,
     });
   }
 
@@ -673,6 +669,12 @@ if (
         key: "innerHeight",
         descriptor: Object.getOwnPropertyDescriptor(window, "innerHeight"),
       },
+      {
+        label: "window.matchMedia",
+        target: window,
+        key: "matchMedia",
+        descriptor: Object.getOwnPropertyDescriptor(window, "matchMedia"),
+      },
     ],
   };
   globalRegistry[DOM_HARNESS] = domHarness;
@@ -888,6 +890,7 @@ afterEach(() => {
   } finally {
     vi.useRealTimers();
     vi.unstubAllEnvs();
+    restoreGlobalProperties();
     for (const reset of preResetRegistry) reset();
     // TanStack Query keeps focus and network state in module singletons that a
     // test drives through browser events; a stale "offline" or "unfocused"
@@ -903,7 +906,16 @@ afterEach(() => {
     } finally {
       cancelPendingAnimationFrames();
     }
-    assertSharedClipboardDescriptorsRestored(unrecoverableClipboardGlobals);
+    // Re-sweep shared DOM descriptors after vi.restoreAllMocks() and
+    // vi.unstubAllGlobals() so a spy created over a raw Object.defineProperty
+    // override cannot write that leaked override back onto the shared window.
+    const postMockUnrecoverableGlobals = restoreSharedClipboardDescriptors();
+    assertSharedClipboardDescriptorsRestored([
+      ...new Set([
+        ...unrecoverableClipboardGlobals,
+        ...postMockUnrecoverableGlobals,
+      ]),
+    ]);
     for (const assert of assertRegistry) assert();
   }
 });
