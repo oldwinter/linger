@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.INFER_PACK_BASE_PINNED_ENGINE_VERSION
 import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.core.formatByteSize
@@ -72,7 +73,8 @@ import kotlin.math.roundToInt
  * - Enforces strict 8 GB gentle hardware gate + one-tap jump & highlight to `Spark-X2.6-4B`
  * - Enforces 12 GB Q4 primary lock, honest >=40 GB & streaming speed advisory, `MiniCPM5-15B` daily pick,
  *   and folds `Qwen4-35B-A3B Q3_K` (~30.9 GB) inside a "More versions" drawer requiring explicit checkbox confirmation
- * - Surfaces `v0.1.0 -> v0.2.0` engine pack upgrade guidance inline on Phase 2 MoE cards and preflight sheets
+ * - Surfaces `v0.1.0`/`v0.2.0 -> v0.3.0` engine pack upgrade guidance inline on MoE cards and preflight sheets
+ * - Surfaces native ABI v3 `IQ4_NL` Engram UFS offload status honestly on `Qwen4-35B-A3B` (never on `MiniCPM5` or dense models)
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -136,6 +138,7 @@ fun OnDeviceModelCenterCard(
         filter = activeFilter,
         showSecondaryInSimple = showSecondaryVersions,
         interfaceMode = interfaceMode,
+        inferPack = state.inferPack,
     )
     val hiddenSecondaryCount = if (interfaceMode == InterfaceMode.SIMPLE) {
         OnDeviceUiProjections.countHiddenSecondaryModels(state.allModels, state.hardware, activeFilter)
@@ -587,7 +590,7 @@ private fun ModelCenterRow(
             )
         }
 
-        // Inline v0.1.0 -> v0.2.0 engine pack upgrade guidance on active Phase 2 MoE cards
+        // Inline v0.1.0/v0.2.0 -> v0.3.0 engine pack upgrade guidance on active MoE cards
         if (card.isPhase2MoeFlagship &&
             !card.blockOnLowRam8Gb &&
             packGuidance.needsInstallOrUpgradeForPhase2Moe
@@ -601,6 +604,60 @@ private fun ModelCenterRow(
                 onInstallStaged = onInstallStagedInferPack,
                 onOpenPermission = onOpenInstallPermission,
             )
+        }
+
+        // Honest native IQ4_NL Engram UFS offload status (strictly ONLY for Qwen4-35B-A3B, never MiniCPM5/dense)
+        if (card.engramOffload.isApplicable && !card.blockOnLowRam8Gb) {
+            val engram = card.engramOffload
+            when (engram.status) {
+                OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3 -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.canvas)
+                            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(colors.successDot),
+                        )
+                        Text(
+                            text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                                stringResource(R.string.ondevice_engram_active_simple)
+                            } else {
+                                stringResource(R.string.ondevice_engram_active_expert_fmt, engram.installedEngineVersion)
+                            },
+                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL -> {
+                    Text(
+                        text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                            stringResource(R.string.ondevice_engram_upgrade_simple)
+                        } else {
+                            stringResource(
+                                R.string.ondevice_engram_upgrade_expert_fmt,
+                                engram.installedEngineVersion,
+                                engram.targetEngineVersion,
+                            )
+                        },
+                        style = TownTheme.typography.badge.tabular(),
+                        color = colors.warnText,
+                    )
+                }
+                OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> Unit
+                OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE -> Unit
+            }
         }
 
         // Multi-file manifest display:
@@ -1138,7 +1195,8 @@ private fun DownloadProgressBlock(
 
 /**
  * Pre-Download Preflight Sheet wired asynchronously to B4 `evaluateDownloadPreflight`:
- * - Engine pack `v0.1.0 -> v0.2.0` upgrade guidance for Phase 2 MoE models
+ * - Engine pack `v0.1.0`/`v0.2.0 -> v0.3.0` upgrade guidance for MoE models
+ * - Native ABI v3 `IQ4_NL` Engram UFS offload check on `Qwen4-35B-A3B`
  * - RAM gate / 8 GB gentle jump to `Spark-X2.6-4B` / 12 GB >=40 GB & elastic streaming honesty
  * - Storage headroom, UFS read speed tier (with benchmark trigger), battery & thermal, network
  */
@@ -1198,7 +1256,7 @@ fun DownloadPreflightSheet(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // 0A. Engine pack v0.1.0 -> v0.2.0 upgrade guidance when needed for Phase 2 MoE
+            // 0A. Engine pack v0.1.0/v0.2.0 -> v0.3.0 upgrade guidance when needed for MoE
             val packGuidance = preflight.inferPackGuidance
             if (packGuidance != null &&
                 OnDeviceUiProjections.isPhase2MoeFlagshipSpec(spec) &&
@@ -1212,6 +1270,14 @@ fun DownloadPreflightSheet(
                     onCancel = onCancelInferPack,
                     onInstallStaged = onInstallStagedInferPack,
                     onOpenPermission = onOpenInstallPermission,
+                )
+            }
+
+            // 0A-2. Honest native IQ4_NL Engram UFS offload status (Qwen4-35B-A3B only)
+            if (preflight.engramOffload.isApplicable) {
+                EngramOffloadPreflightRow(
+                    engram = preflight.engramOffload,
+                    interfaceMode = interfaceMode,
                 )
             }
 
@@ -1426,7 +1492,7 @@ fun DownloadPreflightSheet(
 
 /**
  * Pre-Launch Preflight Sheet shown before loading a large downloaded model whenever
- * UFS read speed is slow/untested, available RAM is tight, infer pack needs v0.2.0 upgrade,
+ * UFS read speed is slow/untested, available RAM is tight, infer pack needs v0.3.0 upgrade,
  * or 8 GB hardware blocks 35B. Prevents blind OOM loads while giving clear user choices.
  */
 @Composable
@@ -1455,10 +1521,14 @@ fun LaunchPreflightSheet(
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.ondevice_launch_preflight_title, titleName),
-        subtitle = stringResource(
-            if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_launch_preflight_subtitle_simple
-            else R.string.ondevice_launch_preflight_subtitle_expert,
-        ),
+        subtitle = if (interfaceMode == InterfaceMode.SIMPLE) {
+            stringResource(R.string.ondevice_launch_preflight_subtitle_simple)
+        } else {
+            stringResource(
+                R.string.ondevice_launch_preflight_subtitle_expert,
+                INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+            )
+        },
         scrollable = true,
     ) {
         Column(
@@ -1485,6 +1555,13 @@ fun LaunchPreflightSheet(
                     onCancel = onCancelInferPack,
                     onInstallStaged = onInstallStagedInferPack,
                     onOpenPermission = onOpenInstallPermission,
+                )
+            }
+
+            if (projection.engramOffload.isApplicable) {
+                EngramOffloadPreflightRow(
+                    engram = projection.engramOffload,
+                    interfaceMode = interfaceMode,
                 )
             }
 
@@ -1604,6 +1681,55 @@ fun LaunchPreflightSheet(
             }
         }
     }
+}
+
+@Composable
+private fun EngramOffloadPreflightRow(
+    engram: OnDeviceUiProjections.EngramOffloadProjection,
+    interfaceMode: InterfaceMode,
+) {
+    if (!engram.isApplicable) return
+    val colors = TownTheme.colors
+    val title = stringResource(
+        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_engram_preflight_title_simple
+        else R.string.ondevice_engram_preflight_title_expert,
+    )
+    val (detail, dotColor) = when (engram.status) {
+        OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3 -> {
+            val text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                stringResource(R.string.ondevice_engram_active_simple)
+            } else {
+                stringResource(R.string.ondevice_engram_active_expert_fmt, engram.installedEngineVersion)
+            }
+            text to colors.successDot
+        }
+        OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL -> {
+            val text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                stringResource(R.string.ondevice_engram_upgrade_simple)
+            } else {
+                stringResource(
+                    R.string.ondevice_engram_upgrade_expert_fmt,
+                    engram.installedEngineVersion,
+                    engram.targetEngineVersion,
+                )
+            }
+            text to colors.warn
+        }
+        OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> {
+            val text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                stringResource(R.string.ondevice_engram_upgrade_simple)
+            } else {
+                stringResource(R.string.ondevice_engram_missing_expert_fmt, engram.targetEngineVersion)
+            }
+            text to colors.warn
+        }
+        OnDeviceUiProjections.EngramOffloadUiStatus.NOT_APPLICABLE -> return
+    }
+    PreflightCheckRow(
+        title = title,
+        detail = detail,
+        dotColor = dotColor,
+    )
 }
 
 @Composable

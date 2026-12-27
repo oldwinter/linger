@@ -20,7 +20,7 @@ import {
   withRoomCapabilities,
 } from "../room-queries";
 import { roomSurfaceMessages } from "../room-surface.messages";
-import { notifyRoomActivitySummariesReady } from "./activity-group/summary-lingerx/activity-summary-store";
+import { notifyRoomActivitySummariesReady } from "./activity-group/summary-lingerx/activity-summary-bridge";
 import { createRoomProjection } from "./room-projection";
 
 /** How long joining or catching up may take before the header says so. */
