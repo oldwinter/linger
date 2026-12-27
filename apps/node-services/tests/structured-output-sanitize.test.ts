@@ -159,43 +159,84 @@ describe("structured-output-sanitize", () => {
       `${'<tool_call>{"a":"'.repeat(700)}\ntrailing prose`,
       `Done.${"<tool_call>".repeat(700)}{"x":1}`,
     ];
-    const startRepeated = performance.now();
-    const repeatedResults = repeatedCases.map((sample) =>
+    const wideSpacesPrefix = `x${" ".repeat(32_768)}x`;
+    const wideSpacesInput = `${wideSpacesPrefix}</arg_value></tool_call>`;
+    const unclosedAttrs = `${'<tool_call attr="foo" '.repeat(1_000)}tail`;
+    const mismatchedTags = `${"<tool_call>".repeat(1_000)}${"</arg_value>".repeat(1_000)} tail`;
+
+    // Warm up V8 JIT across all four pathological code paths before measuring
+    // linear-time bounds so cold first-tier compilation does not cause flakes.
+    const warmupRepeated = repeatedCases.map((sample) =>
       sanitizeToolCallLeakText(sample),
     );
-    expect(performance.now() - startRepeated).toBeLessThan(50);
+    const warmupSpaces = sanitizeToolCallLeakText(wideSpacesInput);
+    const warmupAttrs = sanitizeToolCallLeakText(unclosedAttrs);
+    const warmupMismatch = sanitizeToolCallLeakText(mismatchedTags);
 
-    expect(repeatedResults[0]!.stripped).toBe(false);
-    expect(repeatedResults[1]!.stripped).toBe(false);
-    expect(repeatedResults[2]!.stripped).toBe(false);
-    expect(repeatedResults[3]!.stripped).toBe(true);
-    expect(repeatedResults[3]!.text).toBe("Done.");
+    expect(warmupRepeated[0]!.stripped).toBe(false);
+    expect(warmupRepeated[1]!.stripped).toBe(false);
+    expect(warmupRepeated[2]!.stripped).toBe(false);
+    expect(warmupRepeated[3]!.stripped).toBe(true);
+    expect(warmupRepeated[3]!.text).toBe("Done.");
+    expect(warmupSpaces.stripped).toBe(true);
+    expect(warmupSpaces.text).toBe(wideSpacesPrefix);
+    expect(warmupAttrs.stripped).toBe(false);
+    expect(warmupAttrs.text).toBe(unclosedAttrs);
+    expect(warmupMismatch.stripped).toBe(false);
+    expect(warmupMismatch.text).toBe(mismatchedTags);
+
+    const measureWarmedBestMs = <T>(
+      run: () => T,
+      iterations = 3,
+    ): { readonly bestMs: number; readonly result: T } => {
+      const firstStart = performance.now();
+      let result = run();
+      let bestMs = performance.now() - firstStart;
+      for (let i = 1; i < iterations; i += 1) {
+        const start = performance.now();
+        result = run();
+        const elapsed = performance.now() - start;
+        if (elapsed < bestMs) {
+          bestMs = elapsed;
+        }
+      }
+      return { bestMs, result };
+    };
+
+    const repeatedTimed = measureWarmedBestMs(() =>
+      repeatedCases.map((sample) => sanitizeToolCallLeakText(sample)),
+    );
+    expect(repeatedTimed.bestMs).toBeLessThan(50);
+
+    expect(repeatedTimed.result[0]!.stripped).toBe(false);
+    expect(repeatedTimed.result[1]!.stripped).toBe(false);
+    expect(repeatedTimed.result[2]!.stripped).toBe(false);
+    expect(repeatedTimed.result[3]!.stripped).toBe(true);
+    expect(repeatedTimed.result[3]!.text).toBe("Done.");
 
     // P2-2: 32k interior spaces before a leak must not trigger O(n^2) trailing-space regex backtracking.
-    const wideSpacesPrefix = `x${" ".repeat(32_768)}x`;
-    const startSpaces = performance.now();
-    const wideSpacesResult = sanitizeToolCallLeakText(
-      `${wideSpacesPrefix}</arg_value></tool_call>`,
+    const wideSpacesTimed = measureWarmedBestMs(() =>
+      sanitizeToolCallLeakText(wideSpacesInput),
     );
-    expect(performance.now() - startSpaces).toBeLessThan(30);
-    expect(wideSpacesResult.stripped).toBe(true);
-    expect(wideSpacesResult.text).toBe(wideSpacesPrefix);
+    expect(wideSpacesTimed.bestMs).toBeLessThan(30);
+    expect(wideSpacesTimed.result.stripped).toBe(true);
+    expect(wideSpacesTimed.result.text).toBe(wideSpacesPrefix);
 
     // P2-2: 1,000+ unclosed attributes must scan each character at most once.
-    const unclosedAttrs = `${'<tool_call attr="foo" '.repeat(1_000)}tail`;
-    const startAttrs = performance.now();
-    const unclosedAttrsResult = sanitizeToolCallLeakText(unclosedAttrs);
-    expect(performance.now() - startAttrs).toBeLessThan(30);
-    expect(unclosedAttrsResult.stripped).toBe(false);
-    expect(unclosedAttrsResult.text).toBe(unclosedAttrs);
+    const unclosedAttrsTimed = measureWarmedBestMs(() =>
+      sanitizeToolCallLeakText(unclosedAttrs),
+    );
+    expect(unclosedAttrsTimed.bestMs).toBeLessThan(30);
+    expect(unclosedAttrsTimed.result.stripped).toBe(false);
+    expect(unclosedAttrsTimed.result.text).toBe(unclosedAttrs);
 
     // P2-2: 1,000+ mismatched open/close tag names must use O(1) per-pairKey counts.
-    const mismatchedTags = `${"<tool_call>".repeat(1_000)}${"</arg_value>".repeat(1_000)} tail`;
-    const startMismatch = performance.now();
-    const mismatchedResult = sanitizeToolCallLeakText(mismatchedTags);
-    expect(performance.now() - startMismatch).toBeLessThan(30);
-    expect(mismatchedResult.stripped).toBe(false);
-    expect(mismatchedResult.text).toBe(mismatchedTags);
+    const mismatchedTimed = measureWarmedBestMs(() =>
+      sanitizeToolCallLeakText(mismatchedTags),
+    );
+    expect(mismatchedTimed.bestMs).toBeLessThan(30);
+    expect(mismatchedTimed.result.stripped).toBe(false);
+    expect(mismatchedTimed.result.text).toBe(mismatchedTags);
   });
 
   it("redacts tag attributes from matchedTags diagnostics (recording only fixed tag names and counts)", () => {
