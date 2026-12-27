@@ -189,6 +189,7 @@ export function studio(canvas, gl) {
 
   // Resolve occlusion and depth of field in linear light. Cap the offscreen area,
   // including on Retina displays, and leave the renderer asleep between gestures.
+  const viewport = { height: 1 };
   function resize() {
     const width = Math.max(1, canvas.clientWidth),
       height = Math.max(1, canvas.clientHeight);
@@ -204,6 +205,7 @@ export function studio(canvas, gl) {
       h = Math.round(height * dpr);
     r.setSize(w, h, false);
     rt.setSize(w, h);
+    viewport.height = height;
     cam.aspect = width / height;
     cam.updateProjectionMatrix();
     grade.uniforms.px.value.set(1 / w, 1 / h);
@@ -229,6 +231,7 @@ export function studio(canvas, gl) {
   return {
     scene,
     cam,
+    viewport,
     render,
     resize,
     dispose,

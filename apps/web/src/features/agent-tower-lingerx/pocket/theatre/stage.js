@@ -25,6 +25,61 @@ const cameraKeys = [
   [12, ...base.slice(1)],
 ];
 
+function pulseAt(t, time, before, after) {
+  return fade(t, time - before, time) * (1 - fade(t, time, time + after));
+}
+
+/** @param {T.PerspectiveCamera} cam
+ * @param {number} viewport
+ * @param {import('./transport').Frame} frame
+ */
+export function frameCamera(
+  cam,
+  viewport,
+  { time: t, fixed: manual, reduced, season },
+) {
+  const compact = 1 - fade(viewport, 456, 560);
+  const fixed = reduced || cam.aspect < 1.31 ? 1 : Math.max(manual, compact);
+  let [x, y, z, yaw, el, height] = sample(t, cameraKeys).map(
+    (v, i) => v + (base[i + 1] - v) * fixed,
+  );
+  // A shallow downward follow, absorbed before the return stroke.
+  y +=
+    (1 - fixed) *
+    (0.38 * pulseAt(t, 4.827, 0.137, 0.245) -
+      0.62 * pulseAt(t, 5.121, 0.262, 0.255));
+  const aspect = cam.aspect;
+  const home =
+    fixed + (1 - fixed) * (1 - fade(t, 0.1, 1.02) + fade(t, 5.69, 6.7));
+  const short = fade(aspect, 2.1, 2.45);
+  height += home * ((aspect > 2 ? 23 : 14) + short * 11);
+  y -= home * (4 + short * 3);
+  if (season) {
+    height *= 1.07 + 0.09 * (1 - home);
+    y += 3 * home - 1.8 * (1 - home);
+  }
+  const d = height / (2 * Math.tan((9 * PI) / 180));
+  const vertical = Math.max(
+    height,
+    aspect < 1.31 ? 178 / aspect : (height * 1.66) / aspect,
+    // Reserve two clear bands around the 106-unit silhouette. Use the
+    // canvas height in CSS pixels, which excludes the host's review bar.
+    (106 * viewport * compact) / Math.max(80, viewport - 148),
+  );
+  cam.fov = (Math.atan(vertical / (2 * d)) * 360) / PI;
+  cam.updateProjectionMatrix();
+  yaw *= PI / 180;
+  el *= PI / 180;
+  cam.position.set(
+    x + d * Math.cos(el) * Math.sin(yaw),
+    y + d * Math.sin(el),
+    z + d * Math.cos(el) * Math.cos(yaw),
+  );
+  cam.lookAt(x, y, z);
+  cam.updateMatrixWorld();
+  return { d, fixed };
+}
+
 /** @param {ReturnType<import('./studio.js').studio>} room
  * @param {T.Group[]} models
  * @param {number} guest
@@ -130,7 +185,8 @@ export function performanceStage(room, models, guest) {
     rim.material = glow;
     tracks[i] = { pad, glow, stand, body, az, y, bend, pick };
   }
-  function draw({ time: t, fixed: manual, reduced, accent, greeting, season }) {
+  function draw(frame) {
+    const { time: t, reduced, accent, greeting, season } = frame;
     if (season && !festival) festival = createFestival(room);
     const cues = festival?.pose(season, t, reduced, accent);
 
@@ -146,8 +202,7 @@ export function performanceStage(room, models, guest) {
     const camState = cams.map((fn) => fn(p));
     let h = camState.map((o) => o.h),
       amp = reduced ? 0 : 1;
-    const pulse = (time, before, after) =>
-      fade(t, time - before, time) * (1 - fade(t, time, time + after));
+    const pulse = (time, before, after) => pulseAt(t, time, before, after);
     const tap = (i) => (accent?.actor === i ? accent.value : 0);
     // The strikers prime before each transient, compress quickly, dwell, and settle
     // into the next rest. Time is inverted from shaft phase for hand winding.
@@ -245,40 +300,7 @@ export function performanceStage(room, models, guest) {
       b.rotation.x =
         (0.32 * v + [0.33, 0.884, 1.111, 0.438][i] * strokes[i]) * amp;
     });
-    const fixed = reduced || cam.aspect < 1.31 ? 1 : manual;
-    let [x, y, z, yaw, el, height] = sample(t, cameraKeys).map(
-      (v, i) => v + (base[i + 1] - v) * fixed,
-    );
-    // A shallow downward follow, absorbed before the return stroke.
-    y +=
-      (1 - fixed) *
-      (0.38 * pulse(4.827, 0.137, 0.245) - 0.62 * pulse(5.121, 0.262, 0.255));
-    const aspect = cam.aspect;
-    const home =
-      fixed + (1 - fixed) * (1 - fade(t, 0.1, 1.02) + fade(t, 5.69, 6.7));
-    const short = fade(aspect, 2.1, 2.45);
-    height += home * ((aspect > 2 ? 23 : 14) + short * 11);
-    y -= home * (4 + short * 3);
-    if (season) {
-      height *= 1.07 + 0.09 * (1 - home);
-      y += 3 * home - 1.8 * (1 - home);
-    }
-    const d = height / (2 * Math.tan((9 * PI) / 180));
-    const vertical = Math.max(
-      height,
-      aspect < 1.31 ? 178 / aspect : (height * 1.66) / aspect,
-    );
-    cam.fov = (Math.atan(vertical / (2 * d)) * 360) / PI;
-    cam.updateProjectionMatrix();
-    yaw *= PI / 180;
-    el *= PI / 180;
-    cam.position.set(
-      x + d * Math.cos(el) * Math.sin(yaw),
-      y + d * Math.sin(el),
-      z + d * Math.cos(el) * Math.cos(yaw),
-    );
-    cam.lookAt(x, y, z);
-    cam.updateMatrixWorld();
+    const { d, fixed } = frameCamera(cam, room.viewport.height, frame);
     let [delta, blur] = sample(t, [
       [0, 0, 0.94],
       [0.12, 0, 0.94],
