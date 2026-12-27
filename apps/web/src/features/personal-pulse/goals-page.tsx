@@ -13,8 +13,6 @@ import {
   PlusSignIcon,
   RefreshIcon,
   SentIcon,
-  Shield01Icon,
-  ShieldCheckIcon,
   TaskAdd01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -28,10 +26,9 @@ import {
 } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button, buttonClassName } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -42,6 +39,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
+import { cn } from "@/lib/cn";
 
 import { GoalProgressBar } from "./goal-progress";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
@@ -51,18 +49,30 @@ import {
   useDeletePersonalGoal,
   usePersonalGoals,
   usePromoteIdeaToGoal,
+  useRefreshPersonalGoals,
   useSendToAnotherMe,
   useSpawnGoalWorkItem,
   useUpdatePersonalGoal,
   type GoalStatusFilter,
   type PersonalGoal,
   type PersonalGoalCadence,
-  type PersonalGoalCheckpoint,
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
   type PersonalGoalRecommendation,
-  type PersonalGoalStatus,
 } from "./queries";
+import {
+  GoalAdvancedConstraints,
+  GoalQuickCreate,
+} from "./v2-lingerx/ideas-goals-v2-components";
+import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
+import {
+  resolveGoalCoachNudge,
+  safeCheckpoints,
+  safeGoalRecommendations,
+  safeGoals,
+  safeLinkedWorkItems,
+  safeStringList,
+} from "./v2-lingerx/personal-pulse-v2-model";
 
 const MONOCHROME_TAB_INDICATOR_STYLE = {
   "--app-focus": "var(--app-ink)",
@@ -71,8 +81,6 @@ const MONOCHROME_TAB_INDICATOR_STYLE = {
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
 
 const safeText = (value: unknown) => (typeof value === "string" ? value : "");
-const safeList = <T,>(v: readonly T[] | null | undefined): T[] =>
-  Array.isArray(v) ? v.filter(Boolean) : [];
 
 function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   return (
@@ -83,41 +91,10 @@ function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   );
 }
 
-function isPersonalGoalCheckpointKind(
-  value: string,
-): value is PersonalGoalCheckpoint["kind"] {
-  return (
-    value === "manual" || value === "work_item" || value === "local_evidence"
-  );
-}
-
-function healthReasonMessage(reason: string | undefined) {
-  switch (reason) {
-    case "approval_needed":
-      return m.goalHealthReasonApproval;
-    case "work_item_failed":
-      return m.goalHealthReasonFailed;
-    case "work_item_waiting":
-      return m.goalHealthReasonWaiting;
-    case "checkpoint_ready_to_verify":
-      return m.goalHealthReasonReadyToVerify;
-    case "past_target_date":
-      return m.goalHealthReasonPastTarget;
-    case "cadence_overdue":
-      return m.goalHealthReasonCadenceOverdue;
-    case "behind_schedule":
-      return m.goalHealthReasonBehindSchedule;
-    case "stagnant":
-      return m.goalHealthReasonStagnant;
-    default:
-      return null;
-  }
-}
-
 function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
   if (wi.execution_status === "waiting_for_approval") {
     return {
-      label: m.goalLinkedStatusWaitingApproval,
+      label: v2m.goalLinkedStatusWaitingApproval,
       tone: "warning" as PillTone,
     };
   }
@@ -125,24 +102,30 @@ function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
     (wi.state === "resolved" && wi.resolution === "failed") ||
     wi.execution_status === "failed"
   ) {
-    return { label: m.goalLinkedStatusFailed, tone: "danger" as PillTone };
+    return { label: v2m.goalLinkedStatusProblem, tone: "danger" as PillTone };
   }
   if (wi.state === "resolved" && wi.resolution === "completed") {
-    return { label: m.goalLinkedStatusCompleted, tone: "success" as PillTone };
+    return {
+      label: v2m.goalLinkedStatusCompleted,
+      tone: "success" as PillTone,
+    };
   }
   if (wi.state === "resolved") {
-    return { label: m.goalLinkedStatusClosed, tone: "neutral" as PillTone };
+    return {
+      label: v2m.goalLinkedStatusCompleted,
+      tone: "neutral" as PillTone,
+    };
   }
-  if (wi.execution_status === "running") {
-    return { label: m.goalLinkedStatusRunning, tone: "info" as PillTone };
+  if (wi.execution_status === "running" || wi.state === "in_progress") {
+    return { label: v2m.goalLinkedStatusInProgress, tone: "info" as PillTone };
   }
   if (wi.state === "waiting") {
-    return { label: m.goalLinkedStatusWaiting, tone: "warning" as PillTone };
+    return {
+      label: v2m.goalLinkedStatusWaitingApproval,
+      tone: "warning" as PillTone,
+    };
   }
-  if (wi.state === "in_progress") {
-    return { label: m.goalLinkedStatusInProgress, tone: "info" as PillTone };
-  }
-  return { label: m.goalLinkedStatusOpen, tone: "neutral" as PillTone };
+  return { label: v2m.goalLinkedStatusOpen, tone: "neutral" as PillTone };
 }
 
 function healthBadgeTone(health: PersonalGoalHealth | undefined): PillTone {
@@ -160,20 +143,20 @@ function healthBadgeTone(health: PersonalGoalHealth | undefined): PillTone {
   }
 }
 
-function healthMessage(health: PersonalGoalHealth | undefined) {
+function healthLabelMessage(health: PersonalGoalHealth | undefined) {
   switch (health) {
     case "on_track":
-      return m.goalHealthOnTrack;
+      return v2m.goalHealthOnTrack;
     case "drifting":
-      return m.goalHealthDrifting;
+      return v2m.goalHealthDrifting;
     case "waiting_on_you":
-      return m.goalHealthWaiting;
+      return v2m.goalHealthWaiting;
     case "achieved":
-      return m.goalHealthAchieved;
+      return v2m.goalHealthAchieved;
     case "paused":
-      return m.goalHealthPaused;
+      return v2m.goalHealthPaused;
     default:
-      return m.goalHealthOnTrack;
+      return v2m.goalHealthOnTrack;
   }
 }
 
@@ -192,217 +175,19 @@ function cadenceMessage(cadence: PersonalGoalCadence | undefined) {
   }
 }
 
-function checkpointKindMessage(
-  kind: PersonalGoalCheckpoint["kind"] | undefined,
-) {
-  switch (kind) {
-    case "manual":
-      return m.checkpointKindManual;
-    case "work_item":
-      return m.checkpointKindWorkItem;
-    case "local_evidence":
-      return m.checkpointKindEvidence;
-    default:
-      return m.checkpointKindManual;
-  }
-}
-
-interface GoalStatusBucketStats {
-  readonly count: number;
-  readonly lockedContracts: number;
-  readonly totalCheckpoints: number;
-  readonly verifiedCheckpoints: number;
-}
-
-type GoalBucketsByStatus = Record<PersonalGoalStatus, GoalStatusBucketStats>;
-
-interface GoalSummaryValues {
-  readonly achieved: number;
-  readonly active: number;
-  readonly locked_contracts: number;
-  readonly total_checkpoints: number;
-  readonly verified_checkpoints: number;
-}
-
-interface GoalSummaryBaselineState {
-  readonly buckets: GoalBucketsByStatus;
-  readonly tenantId: string;
-}
-
-const EMPTY_GOAL_BUCKET: GoalStatusBucketStats = {
-  count: 0,
-  lockedContracts: 0,
-  totalCheckpoints: 0,
-  verifiedCheckpoints: 0,
-};
-
-function createEmptyGoalBuckets(): GoalBucketsByStatus {
-  return {
-    achieved: EMPTY_GOAL_BUCKET,
-    active: EMPTY_GOAL_BUCKET,
-    archived: EMPTY_GOAL_BUCKET,
-    paused: EMPTY_GOAL_BUCKET,
-  };
-}
-
 function safeNonNegativeCount(value: number | null | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.trunc(value)
     : 0;
 }
 
-function normalizeGoalSummary(
-  raw: Partial<GoalSummaryValues> | null | undefined,
-): GoalSummaryValues {
-  return {
-    achieved: safeNonNegativeCount(raw?.achieved),
-    active: safeNonNegativeCount(raw?.active),
-    locked_contracts: safeNonNegativeCount(raw?.locked_contracts),
-    total_checkpoints: safeNonNegativeCount(raw?.total_checkpoints),
-    verified_checkpoints: safeNonNegativeCount(raw?.verified_checkpoints),
-  };
+function recommendationKey(rec: PersonalGoalRecommendation): string {
+  return rec.source_key || rec.source_idea_id || rec.title;
 }
 
-function hasPositiveGoalSummary(summary: GoalSummaryValues): boolean {
-  return (
-    summary.active > 0 ||
-    summary.achieved > 0 ||
-    summary.locked_contracts > 0 ||
-    summary.total_checkpoints > 0 ||
-    summary.verified_checkpoints > 0
-  );
-}
-
-function goalBucketEqual(
-  a: GoalStatusBucketStats,
-  b: GoalStatusBucketStats,
-): boolean {
-  return (
-    a.count === b.count &&
-    a.lockedContracts === b.lockedContracts &&
-    a.totalCheckpoints === b.totalCheckpoints &&
-    a.verifiedCheckpoints === b.verifiedCheckpoints
-  );
-}
-
-function goalBucketsEqual(
-  a: GoalBucketsByStatus,
-  b: GoalBucketsByStatus,
-): boolean {
-  return (
-    goalBucketEqual(a.active, b.active) &&
-    goalBucketEqual(a.achieved, b.achieved) &&
-    goalBucketEqual(a.paused, b.paused) &&
-    goalBucketEqual(a.archived, b.archived)
-  );
-}
-
-function goalStatusKey(
-  status: PersonalGoal["status"] | undefined,
-): PersonalGoalStatus {
-  switch (status) {
-    case "achieved":
-    case "paused":
-    case "archived":
-      return status;
-    case "active":
-    default:
-      return "active";
-  }
-}
-
-function buildGoalBuckets(items: readonly PersonalGoal[]): GoalBucketsByStatus {
-  const mutable: Record<
-    PersonalGoalStatus,
-    {
-      count: number;
-      lockedContracts: number;
-      totalCheckpoints: number;
-      verifiedCheckpoints: number;
-    }
-  > = {
-    achieved: {
-      count: 0,
-      lockedContracts: 0,
-      totalCheckpoints: 0,
-      verifiedCheckpoints: 0,
-    },
-    active: {
-      count: 0,
-      lockedContracts: 0,
-      totalCheckpoints: 0,
-      verifiedCheckpoints: 0,
-    },
-    archived: {
-      count: 0,
-      lockedContracts: 0,
-      totalCheckpoints: 0,
-      verifiedCheckpoints: 0,
-    },
-    paused: {
-      count: 0,
-      lockedContracts: 0,
-      totalCheckpoints: 0,
-      verifiedCheckpoints: 0,
-    },
-  };
-  for (const goal of items) {
-    const bucket = mutable[goalStatusKey(goal.status)];
-    bucket.count += 1;
-    if (goal.contract_locked) bucket.lockedContracts += 1;
-    const checkpoints = safeList(goal.checkpoints);
-    bucket.totalCheckpoints += checkpoints.length;
-    bucket.verifiedCheckpoints += checkpoints.filter(
-      (cp) => cp.verified,
-    ).length;
-  }
-  return mutable;
-}
-
-function mergeFilteredGoalBuckets(
-  baseline: GoalBucketsByStatus,
-  statusFilter: GoalStatusFilter,
-  derived: GoalBucketsByStatus,
-): GoalBucketsByStatus {
-  if (statusFilter === "all") {
-    return derived;
-  }
-  const pickBucket = (status: PersonalGoalStatus): GoalStatusBucketStats => {
-    if (statusFilter === status) {
-      return derived[status];
-    }
-    return derived[status].count > baseline[status].count
-      ? derived[status]
-      : baseline[status];
-  };
-  return {
-    achieved: pickBucket("achieved"),
-    active: pickBucket("active"),
-    archived: pickBucket("archived"),
-    paused: pickBucket("paused"),
-  };
-}
-
-function summarizeGoalBuckets(buckets: GoalBucketsByStatus): GoalSummaryValues {
-  return {
-    achieved: buckets.achieved.count,
-    active: buckets.active.count,
-    locked_contracts:
-      buckets.active.lockedContracts +
-      buckets.achieved.lockedContracts +
-      buckets.paused.lockedContracts +
-      buckets.archived.lockedContracts,
-    total_checkpoints:
-      buckets.active.totalCheckpoints +
-      buckets.achieved.totalCheckpoints +
-      buckets.paused.totalCheckpoints +
-      buckets.archived.totalCheckpoints,
-    verified_checkpoints:
-      buckets.active.verifiedCheckpoints +
-      buckets.achieved.verifiedCheckpoints +
-      buckets.paused.verifiedCheckpoints +
-      buckets.archived.verifiedCheckpoints,
-  };
+interface GoalInlineError {
+  readonly conflict?: boolean;
+  readonly text: string;
 }
 
 export function GoalsPage() {
@@ -411,40 +196,50 @@ export function GoalsPage() {
 }
 
 function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
-  const { t } = useTranslation();
+  const { language, t } = useTranslation();
   const activeScopeRef = useRef(tenantId);
   const scopeSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
+  const adoptInFlightKeysRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
+    const adoptInFlightKeys = adoptInFlightKeysRef.current;
     activeScopeRef.current = tenantId;
     scopeSeqRef.current += 1;
+    refreshInFlightRef.current = false;
+    deleteInFlightRef.current = false;
+    adoptInFlightKeys.clear();
     return () => {
       activeScopeRef.current = "";
       scopeSeqRef.current += 1;
+      refreshInFlightRef.current = false;
+      deleteInFlightRef.current = false;
+      adoptInFlightKeys.clear();
     };
   }, [tenantId]);
+
   const [searchParams, setSearchParams] = useSearchParams();
   const [statusFilter, setStatusFilter] = useState<GoalStatusFilter>("active");
-  const [createOpen, setCreateOpen] = useState(false);
   const [deletingGoal, setDeletingGoal] = useState<PersonalGoal | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [initialTemplateIdx, setInitialTemplateIdx] = useState<number | null>(
-    null,
+  const [adoptingKeys, setAdoptingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
   );
-  const [initialRecommendation, setInitialRecommendation] =
-    useState<PersonalGoalRecommendation | null>(null);
+  const [goalErrors, setGoalErrors] = useState<
+    ReadonlyMap<string, GoalInlineError>
+  >(() => new Map());
   const [banner, setBanner] = useState<{
-    text: string;
-    isError?: boolean;
-    linkTo?: string;
-    linkLabel?: string;
-    actionLabel?: string;
-    onAction?: () => void;
+    readonly text: string;
+    readonly isError?: boolean;
+    readonly linkTo?: string;
+    readonly linkLabel?: string;
+    readonly actionLabel?: string;
+    readonly onAction?: () => void;
   } | null>(null);
 
-  const [fallbackBaseline, setFallbackBaseline] =
-    useState<GoalSummaryBaselineState | null>(null);
-
   const goalsQuery = usePersonalGoals(tenantId, statusFilter);
+  const refreshGoalsMutation = useRefreshPersonalGoals(tenantId);
   const createGoal = useCreatePersonalGoal(tenantId);
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
   const updateGoal = useUpdatePersonalGoal(tenantId);
@@ -452,197 +247,28 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
   const spawnWorkItem = useSpawnGoalWorkItem(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
-  const activeResponse = goalsQuery.isPlaceholderData
-    ? undefined
-    : goalsQuery.data;
-  const activeGoals = useMemo(
-    () => safeList(activeResponse?.items),
-    [activeResponse?.items],
-  );
   const goals = useMemo(
-    () => safeList(goalsQuery.data?.items),
+    () => safeGoals(goalsQuery.data?.items),
     [goalsQuery.data?.items],
   );
   const recommendations = useMemo(
-    () => safeList(goalsQuery.data?.recommendations),
+    () => safeGoalRecommendations(goalsQuery.data?.recommendations).slice(0, 3),
     [goalsQuery.data?.recommendations],
   );
-  const serverSummary = useMemo(
-    () => normalizeGoalSummary(activeResponse?.summary),
-    [activeResponse?.summary],
-  );
-  const hasServerSummary =
-    Boolean(activeResponse) && hasPositiveGoalSummary(serverSummary);
-  const scopedFallback =
-    fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
-  const shouldFetchAllBaseline =
-    statusFilter !== "all" && Boolean(activeResponse) && !hasServerSummary;
-  const allGoalsFallbackQuery = usePersonalGoals(tenantId, "all", {
-    enabled: shouldFetchAllBaseline,
-  });
-  const allFallbackResponse = allGoalsFallbackQuery.isPlaceholderData
-    ? undefined
-    : allGoalsFallbackQuery.data;
-  const activeUpdatedAt = goalsQuery.isPlaceholderData
-    ? 0
-    : goalsQuery.dataUpdatedAt;
-  const allFallbackUpdatedAt = allGoalsFallbackQuery.isPlaceholderData
-    ? 0
-    : allGoalsFallbackQuery.dataUpdatedAt;
 
-  useEffect(() => {
-    if (!allFallbackResponse) return;
-    const nextBuckets = buildGoalBuckets(safeList(allFallbackResponse.items));
-    const hasPositiveAll = hasPositiveGoalSummary(
-      summarizeGoalBuckets(nextBuckets),
+  const activeCount = useMemo(() => {
+    const serverActive = safeNonNegativeCount(goalsQuery.data?.summary?.active);
+    if (serverActive > 0) return serverActive;
+    return goals.filter((g) => g.status === "active").length;
+  }, [goals, goalsQuery.data?.summary?.active]);
+
+  const achievedCount = useMemo(() => {
+    const serverAchieved = safeNonNegativeCount(
+      goalsQuery.data?.summary?.achieved,
     );
-    setFallbackBaseline((prev) => {
-      if (!hasPositiveAll) {
-        return prev?.tenantId === tenantId ? null : prev;
-      }
-      if (
-        prev &&
-        prev.tenantId === tenantId &&
-        goalBucketsEqual(prev.buckets, nextBuckets)
-      ) {
-        return prev;
-      }
-      return {
-        buckets: nextBuckets,
-        tenantId,
-      };
-    });
-  }, [allFallbackResponse, allFallbackUpdatedAt, tenantId]);
-
-  useEffect(() => {
-    if (!activeResponse) return;
-    if (hasServerSummary) {
-      setFallbackBaseline((prev) =>
-        prev?.tenantId === tenantId ? null : prev,
-      );
-      return;
-    }
-    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
-      return;
-    }
-    const derived = buildGoalBuckets(activeGoals);
-    setFallbackBaseline((prev) => {
-      const base =
-        prev?.tenantId === tenantId ? prev.buckets : createEmptyGoalBuckets();
-      const nextBuckets = mergeFilteredGoalBuckets(base, statusFilter, derived);
-      if (!hasPositiveGoalSummary(summarizeGoalBuckets(nextBuckets))) {
-        return prev?.tenantId === tenantId ? null : prev;
-      }
-      if (
-        prev &&
-        prev.tenantId === tenantId &&
-        goalBucketsEqual(prev.buckets, nextBuckets)
-      ) {
-        return prev;
-      }
-      return {
-        buckets: nextBuckets,
-        tenantId,
-      };
-    });
-  }, [
-    activeGoals,
-    activeResponse,
-    activeUpdatedAt,
-    allFallbackUpdatedAt,
-    hasServerSummary,
-    statusFilter,
-    tenantId,
-  ]);
-
-  const lastActiveSyncRef = useRef<{
-    readonly allUpdatedAt: number;
-    readonly fetchStatus: typeof goalsQuery.fetchStatus;
-    readonly statusFilter: GoalStatusFilter;
-    readonly tenantId: string;
-    readonly updatedAt: number;
-  } | null>(null);
-  const refetchAllFallback = allGoalsFallbackQuery.refetch;
-  const allFallbackFetchStatus = allGoalsFallbackQuery.fetchStatus;
-  useEffect(() => {
-    const prev = lastActiveSyncRef.current;
-    const finishedSameTabRefetch =
-      prev !== null &&
-      prev.tenantId === tenantId &&
-      prev.statusFilter === statusFilter &&
-      ((prev.fetchStatus === "fetching" && goalsQuery.fetchStatus === "idle") ||
-        activeUpdatedAt > prev.updatedAt);
-    lastActiveSyncRef.current = {
-      allUpdatedAt: allFallbackUpdatedAt,
-      fetchStatus: goalsQuery.fetchStatus,
-      statusFilter,
-      tenantId,
-      updatedAt: activeUpdatedAt,
-    };
-    if (
-      finishedSameTabRefetch &&
-      Boolean(activeResponse) &&
-      !hasServerSummary &&
-      statusFilter !== "all" &&
-      allFallbackUpdatedAt > 0 &&
-      allFallbackUpdatedAt <= (prev?.allUpdatedAt ?? 0) &&
-      allFallbackFetchStatus === "idle"
-    ) {
-      void refetchAllFallback({ cancelRefetch: false });
-    }
-  }, [
-    activeResponse,
-    activeUpdatedAt,
-    allFallbackFetchStatus,
-    allFallbackUpdatedAt,
-    goalsQuery.fetchStatus,
-    hasServerSummary,
-    refetchAllFallback,
-    statusFilter,
-    tenantId,
-  ]);
-
-  async function handleRefreshGoals() {
-    const result = await goalsQuery.refetch();
-    if (
-      statusFilter !== "all" &&
-      !hasPositiveGoalSummary(normalizeGoalSummary(result.data?.summary))
-    ) {
-      await refetchAllFallback({ cancelRefetch: false });
-    }
-  }
-
-  const summary = useMemo(() => {
-    if (hasServerSummary) {
-      return serverSummary;
-    }
-    const base = scopedFallback?.buckets ?? createEmptyGoalBuckets();
-    if (!activeResponse) {
-      return scopedFallback
-        ? summarizeGoalBuckets(base)
-        : normalizeGoalSummary(goalsQuery.data?.summary);
-    }
-    if (statusFilter === "all") {
-      return summarizeGoalBuckets(buildGoalBuckets(activeGoals));
-    }
-    if (allFallbackUpdatedAt > activeUpdatedAt) {
-      return summarizeGoalBuckets(base);
-    }
-    const derived = buildGoalBuckets(activeGoals);
-    return summarizeGoalBuckets(
-      mergeFilteredGoalBuckets(base, statusFilter, derived),
-    );
-  }, [
-    activeGoals,
-    activeResponse,
-    activeUpdatedAt,
-    allFallbackUpdatedAt,
-    goalsQuery.data?.summary,
-    hasServerSummary,
-    scopedFallback,
-    serverSummary,
-    statusFilter,
-  ]);
+    if (serverAchieved > 0) return serverAchieved;
+    return goals.filter((g) => g.status === "achieved").length;
+  }, [goals, goalsQuery.data?.summary?.achieved]);
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);
@@ -676,22 +302,22 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
         {
           id: "active",
           label:
-            summary.active > 0
-              ? `${t(m.goalsTabActive)} (${summary.active})`
-              : t(m.goalsTabActive),
+            activeCount > 0
+              ? `${t(v2m.goalsStatusActive)} (${activeCount})`
+              : t(v2m.goalsStatusActive),
         },
         {
           id: "achieved",
           label:
-            summary.achieved > 0
-              ? `${t(m.goalsTabAchieved)} (${summary.achieved})`
-              : t(m.goalsTabAchieved),
+            achievedCount > 0
+              ? `${t(v2m.goalsStatusAchieved)} (${achievedCount})`
+              : t(v2m.goalsStatusAchieved),
         },
-        { id: "paused", label: t(m.goalsTabPaused) },
+        { id: "paused", label: t(v2m.goalsStatusPaused) },
         { id: "archived", label: t(m.goalsTabArchived) },
-        { id: "all", label: t(m.goalsTabAll) },
+        { id: "all", label: t(v2m.goalsStatusAll) },
       ],
-      [summary.achieved, summary.active, t],
+      [achievedCount, activeCount, t],
     );
 
   function selectGoal(goalId: string) {
@@ -702,17 +328,174 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     });
   }
 
-  function handleGoalMutationError(error: unknown) {
-    const message =
-      error instanceof TeamHubError && error.code === "GOAL_CONTRACT_LOCKED"
-        ? t(m.goalContractLockedError)
-        : t(m.goalSaveFailed);
-    setBanner({ isError: true, text: message });
+  function clearGoalError(goalId: string) {
+    setGoalErrors((current) => {
+      if (!current.has(goalId)) return current;
+      const next = new Map(current);
+      next.delete(goalId);
+      return next;
+    });
+  }
+
+  function setGoalError(goalId: string, error: GoalInlineError) {
+    setGoalErrors((current) => {
+      const next = new Map(current);
+      next.set(goalId, error);
+      return next;
+    });
+  }
+
+  function handleGoalMutationError(error: unknown, targetGoalId?: string) {
+    if (error instanceof TeamHubError) {
+      if (error.code === "GOAL_CONTRACT_LOCKED") {
+        const message = t(m.goalContractLockedError);
+        if (targetGoalId) {
+          setGoalError(targetGoalId, { text: message });
+        } else {
+          setBanner({ isError: true, text: message });
+        }
+        showToast({ message, tone: "danger" });
+        return;
+      }
+      if (error.code === "GOAL_CONTRACT_REVISION_CONFLICT") {
+        const message = t(v2m.goalRevisionConflictError);
+        if (targetGoalId) {
+          setGoalError(targetGoalId, { conflict: true, text: message });
+        } else {
+          setBanner({
+            actionLabel: t(v2m.goalRefreshLatestButton),
+            isError: true,
+            onAction: () => {
+              void goalsQuery.refetch();
+            },
+            text: message,
+          });
+        }
+        showToast({ message, tone: "danger" });
+        return;
+      }
+    }
+    const message = t(m.goalSaveFailed);
+    if (targetGoalId) {
+      setGoalError(targetGoalId, { text: message });
+    } else {
+      setBanner({ isError: true, text: message });
+    }
     showToast({ message, tone: "danger" });
   }
 
+  async function handleRefreshGoals() {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    try {
+      await refreshGoalsMutation.mutateAsync({
+        locale: language,
+        status: statusFilter,
+      });
+    } catch {
+      if (
+        activeScopeRef.current === reqScope &&
+        scopeSeqRef.current === scopeSeq
+      ) {
+        const message = t(m.loadFailed);
+        setBanner({ isError: true, text: message });
+        showToast({ message, tone: "danger" });
+      }
+    } finally {
+      if (
+        activeScopeRef.current === reqScope &&
+        scopeSeqRef.current === scopeSeq
+      ) {
+        refreshInFlightRef.current = false;
+      }
+    }
+  }
+
+  async function handleQuickCreateGoal(
+    body: Parameters<typeof createGoal.mutateAsync>[0],
+  ): Promise<boolean> {
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    setBanner(null);
+    try {
+      const created = await createGoal.mutateAsync(body);
+      if (isScopeStale()) return false;
+      setStatusFilter("active");
+      selectGoal(created.id);
+      return true;
+    } catch (err) {
+      if (isScopeStale()) return false;
+      handleGoalMutationError(err);
+      return false;
+    }
+  }
+
+  async function handleAdoptRecommendation(rec: PersonalGoalRecommendation) {
+    const recKey = recommendationKey(rec);
+    if (adoptInFlightKeysRef.current.has(recKey)) return;
+    adoptInFlightKeysRef.current.add(recKey);
+    const reqScope = tenantId;
+    const scopeSeq = scopeSeqRef.current;
+    const isScopeStale = () =>
+      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    setAdoptingKeys((current) => {
+      const next = new Set(current);
+      next.add(recKey);
+      return next;
+    });
+    setBanner(null);
+    const checkpoints = safeStringList(rec.checkpoints).map((title) => ({
+      kind: "manual" as const,
+      title,
+    }));
+    try {
+      const created = rec.source_idea_id
+        ? (
+            await promoteIdea.mutateAsync({
+              body: {
+                cadence: rec.cadence ?? "weekly",
+                checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
+                contract_locked: false,
+                locale: language,
+                outcome: rec.outcome || undefined,
+                title: rec.title,
+              },
+              ideaId: rec.source_idea_id,
+            })
+          ).goal
+        : await createGoal.mutateAsync({
+            cadence: rec.cadence ?? "weekly",
+            checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
+            contract_locked: false,
+            outcome: rec.outcome || undefined,
+            title: rec.title,
+          });
+      if (isScopeStale()) return;
+      setStatusFilter("active");
+      selectGoal(created.id);
+    } catch (err) {
+      if (isScopeStale()) return;
+      handleGoalMutationError(err);
+    } finally {
+      if (!isScopeStale()) {
+        adoptInFlightKeysRef.current.delete(recKey);
+        setAdoptingKeys((current) => {
+          if (!current.has(recKey)) return current;
+          const next = new Set(current);
+          next.delete(recKey);
+          return next;
+        });
+      }
+    }
+  }
+
   async function handleConfirmDeleteGoal() {
-    if (!deletingGoal) return;
+    if (!deletingGoal || deleteInFlightRef.current) return;
+    deleteInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
@@ -722,94 +505,77 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     try {
       await deleteGoal.mutateAsync(targetGoalId);
       if (isScopeStale()) return;
+      clearGoalError(targetGoalId);
       setDeletingGoal(null);
     } catch {
       if (isScopeStale()) return;
       setDeleteError(t(m.goalDeleteFailed));
+    } finally {
+      if (!isScopeStale()) {
+        deleteInFlightRef.current = false;
+      }
     }
   }
 
   return (
-    <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-canvas">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-6 py-6 sm:px-8 sm:py-8">
+    <main
+      aria-label={t(m.goalsTitle)}
+      className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-app-canvas"
+    >
+      <div
+        className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-5 px-4 py-6 sm:px-8 sm:py-8"
+        data-pulse-shell="goals"
+      >
         <PersonalPulseNav active="goals" tenantId={tenantId} />
 
         {/* Header */}
-        <header className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
+        <header className="flex flex-col gap-4 border-b border-border pb-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
             <h1 className="text-2xl font-medium tracking-tight text-foreground">
               {t(m.goalsTitle)}
             </h1>
             <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-              {t(m.goalsSubtitle)}
+              {t(v2m.goalsSubtitle)}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              className="rounded-lg"
-              loading={
-                goalsQuery.isFetching || allGoalsFallbackQuery.isFetching
-              }
-              onClick={() => void handleRefreshGoals()}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {goalsQuery.isFetching ||
-              allGoalsFallbackQuery.isFetching ? null : (
-                <Icon icon={RefreshIcon} size={13} />
-              )}
-              {t(m.refresh)}
-            </Button>
-            <Button
-              className="rounded-lg"
-              onClick={() => {
-                setInitialTemplateIdx(null);
-                setInitialRecommendation(null);
-                setCreateOpen(true);
-              }}
-              size="default"
-              tone="primary"
-              type="button"
-            >
-              <Icon icon={PlusSignIcon} size={14} />
-              {t(m.newGoalButton)}
-            </Button>
-          </div>
+          <Button
+            className="rounded-lg"
+            data-testid="goals-refresh-btn"
+            data-voice-risk="confirm"
+            loading={goalsQuery.isFetching || refreshGoalsMutation.isPending}
+            onClick={() => void handleRefreshGoals()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {goalsQuery.isFetching || refreshGoalsMutation.isPending ? null : (
+              <Icon icon={RefreshIcon} size={13} />
+            )}
+            {t(v2m.goalsRefreshButton)}
+          </Button>
         </header>
 
-        {/* Stationery Summary Ledger */}
-        <dl className="grid grid-cols-2 divide-y divide-border/70 border-b border-border pb-2 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-          <SummaryCell
-            label={t(m.metricActiveGoals)}
-            value={`${summary.active}`}
-          />
-          <SummaryCell
-            label={t(m.metricLockedContracts)}
-            value={`${summary.locked_contracts}`}
-          />
-          <SummaryCell
-            label={t(m.metricVerifiedProofs)}
-            value={`${summary.verified_checkpoints} / ${summary.total_checkpoints}`}
-          />
-          <SummaryCell
-            label={t(m.goalsTabAchieved)}
-            value={`${summary.achieved}`}
-          />
-        </dl>
+        {/* One-line Quick Create */}
+        <GoalQuickCreate
+          isSubmitting={createGoal.isPending}
+          onCreate={handleQuickCreateGoal}
+          tenantId={tenantId}
+        />
 
         {banner ? (
           <div
-            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
               banner.isError
                 ? "border-destructive/30 bg-destructive/5 text-destructive"
-                : "border-border bg-card text-foreground"
-            }`}
+                : "border-border bg-card text-foreground",
+            )}
             role={banner.isError ? "alert" : "status"}
           >
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
               <Icon
+                className="shrink-0"
                 icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
                 size={14}
               />
@@ -841,7 +607,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
               <button
                 aria-label={t(m.close)}
                 className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-voice-close
+                data-voice-close=""
                 onClick={() => setBanner(null)}
                 type="button"
               >
@@ -860,7 +626,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           />
         </div>
 
-        {/* Master-Detail Command Deck */}
+        {/* Goals Coach Layout */}
         {goalsQuery.isError ? (
           <div
             className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
@@ -869,6 +635,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
               className="rounded-lg"
+              data-voice-risk="confirm"
               onClick={() => void handleRefreshGoals()}
               size="compact"
               tone="secondary"
@@ -878,54 +645,51 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             </Button>
           </div>
         ) : goalsQuery.isPending && !goalsQuery.data ? (
-          <div className="grid gap-5 lg:grid-cols-[360px_minmax(0,1fr)]">
-            <Skeleton className="h-72 rounded-xl" />
-            <Skeleton className="h-96 rounded-xl" />
+          <div className="grid gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+            <Skeleton className="h-64 rounded-xl" />
+            <Skeleton className="h-80 rounded-xl" />
           </div>
         ) : goals.length > 0 && selectedGoal ? (
-          <div className="grid items-start gap-5 lg:grid-cols-[minmax(300px,360px)_minmax(0,1fr)]">
-            {/* Left Goal Brief List */}
-            <div className="flex flex-col gap-2.5">
+          <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
+            {/* Left Goal List */}
+            <div className="flex min-w-0 flex-col gap-2.5">
               {goals.map((goal) => {
                 const active = goal.id === selectedGoal.id;
-                const checkpoints = safeList(goal.checkpoints);
+                const checkpoints = safeCheckpoints(goal.checkpoints);
                 const verifiedCount = checkpoints.filter(
                   (c) => c.verified,
                 ).length;
+                const nudgePreview = resolveGoalCoachNudge(goal);
                 return (
                   <button
                     aria-current={active ? "true" : undefined}
-                    className={`flex w-full flex-col gap-3 rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    className={cn(
+                      "flex w-full min-w-0 flex-col gap-3 rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
-                        ? "border-foreground bg-card shadow-xs"
-                        : "border-border bg-card/75 hover:border-border-hover hover:bg-card"
-                    }`}
+                        ? "border-foreground bg-card"
+                        : "border-border bg-card/80 hover:border-border-hover hover:bg-card",
+                    )}
+                    data-voice-readonly=""
                     key={goal.id}
                     onClick={() => selectGoal(goal.id)}
                     type="button"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <StatusPill tone={healthBadgeTone(goal.health)}>
-                        {t(healthMessage(goal.health))}
+                        {t(healthLabelMessage(goal.health))}
                       </StatusPill>
                       {goal.contract_locked ? (
-                        <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
-                          <Icon icon={LockIcon} size={11} />
-                          {t(m.contractRevisionShort, {
-                            revision: goal.contract_revision,
-                          })}
-                        </span>
-                      ) : (
-                        <span className="font-mono text-[10px] text-muted-foreground">
-                          {t(m.contractRevisionShort, {
-                            revision: goal.contract_revision,
-                          })}
-                        </span>
-                      )}
+                        <Icon
+                          aria-label={t(v2m.goalAdvancedLockedTag)}
+                          className="text-muted-foreground"
+                          icon={LockIcon}
+                          size={12}
+                        />
+                      ) : null}
                     </div>
 
-                    <div>
-                      <h2 className="text-[15px] font-medium leading-snug text-foreground">
+                    <div className="min-w-0">
+                      <h2 className="text-[15px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
                         {goal.title}
                       </h2>
                       <p className="mt-1 text-xs text-muted-foreground">
@@ -934,6 +698,11 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                           ? ` · ${t(m.goalTargetDateLabel, { date: goal.target_date })}`
                           : ""}
                       </p>
+                      {nudgePreview ? (
+                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                          {nudgePreview}
+                        </p>
+                      ) : null}
                     </div>
 
                     <GoalProgressBar
@@ -946,14 +715,22 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
               })}
             </div>
 
-            {/* Right Command Deck Inspector */}
-            <GoalInspectorPanel
+            {/* Right Coach Inspector */}
+            <GoalCoachInspector
+              busyState={{
+                deleting: deleteGoal.isPending,
+                saving: updateGoal.isPending,
+                spawning: spawnWorkItem.isPending,
+                steering: sendToAnotherMe.isPending,
+              }}
               goal={selectedGoal}
-              isDeleting={deleteGoal.isPending}
-              isSaving={updateGoal.isPending}
-              isSpawning={spawnWorkItem.isPending}
-              isSteering={sendToAnotherMe.isPending}
+              goalError={goalErrors.get(selectedGoal.id)}
               key={`${tenantId}\0${selectedGoal.id}`}
+              onDismissError={() => clearGoalError(selectedGoal.id)}
+              onRefreshLatest={() => {
+                clearGoalError(selectedGoal.id);
+                void goalsQuery.refetch();
+              }}
               onRequestDelete={() => {
                 setDeleteError(null);
                 setDeletingGoal(selectedGoal);
@@ -964,12 +741,14 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                 const isScopeStale = () =>
                   activeScopeRef.current !== reqScope ||
                   scopeSeqRef.current !== scopeSeq;
+                const targetGoalId = selectedGoal.id;
+                clearGoalError(targetGoalId);
                 setBanner(null);
                 try {
                   const res = await spawnWorkItem.mutateAsync({
                     checkpointId,
                     description,
-                    goalId: selectedGoal.id,
+                    goalId: targetGoalId,
                     goalTitle: selectedGoal.title,
                     title,
                   });
@@ -981,7 +760,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                   });
                 } catch (err) {
                   if (isScopeStale()) return;
-                  handleGoalMutationError(err);
+                  handleGoalMutationError(err, targetGoalId);
                 }
               }}
               onSteer={async (directive) => {
@@ -991,6 +770,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                   activeScopeRef.current !== reqScope ||
                   scopeSeqRef.current !== scopeSeq;
                 const targetGoalId = selectedGoal.id;
+                clearGoalError(targetGoalId);
                 setBanner(null);
                 const prompt = [
                   t(m.goalSteerPromptHeader, {
@@ -1000,26 +780,6 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                   selectedGoal.outcome
                     ? t(m.goalSteerPromptOutcome, {
                         outcome: selectedGoal.outcome,
-                      })
-                    : "",
-                  selectedGoal.boundaries?.write_policy
-                    ? t(m.goalSteerPromptWritePolicy, {
-                        policy: selectedGoal.boundaries.write_policy,
-                      })
-                    : "",
-                  selectedGoal.boundaries?.budget_cap
-                    ? t(m.goalSteerPromptBudgetCap, {
-                        cap: selectedGoal.boundaries.budget_cap,
-                      })
-                    : "",
-                  selectedGoal.boundaries?.quiet_hours
-                    ? t(m.goalSteerPromptQuietHours, {
-                        hours: selectedGoal.boundaries.quiet_hours,
-                      })
-                    : "",
-                  selectedGoal.boundaries?.notes
-                    ? t(m.goalSteerPromptNotes, {
-                        notes: selectedGoal.boundaries.notes,
                       })
                     : "",
                   t(m.goalSteerPromptDirective, { directive }),
@@ -1032,7 +792,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                 } catch {
                   if (isScopeStale()) return false;
                   const message = t(m.anotherMeUnavailable);
-                  setBanner({ isError: true, text: message });
+                  setGoalError(targetGoalId, { text: message });
                   showToast({ message, tone: "danger" });
                   return false;
                 }
@@ -1043,13 +803,13 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                     goalId: targetGoalId,
                   });
                 } catch {
-                  // Steering directive was already delivered to Another Me.
+                  // Message already delivered to Another Me.
                 }
                 if (isScopeStale()) return false;
                 setBanner({
-                  linkLabel: t(m.openAnotherMeChat),
+                  linkLabel: t(v2m.openAssistantChat),
                   linkTo: `/t/${encodeURIComponent(reqScope)}/rooms/${encodeURIComponent(roomId)}/chat`,
-                  text: t(m.goalSteerSent),
+                  text: t(v2m.sentToAssistant),
                 });
                 return true;
               }}
@@ -1059,12 +819,14 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                 const isScopeStale = () =>
                   activeScopeRef.current !== reqScope ||
                   scopeSeqRef.current !== scopeSeq;
+                const targetGoalId = selectedGoal.id;
+                clearGoalError(targetGoalId);
                 setBanner(null);
                 const previousStatus = selectedGoal.status;
                 try {
                   const updated = await updateGoal.mutateAsync({
                     body,
-                    goalId: selectedGoal.id,
+                    goalId: targetGoalId,
                   });
                   if (isScopeStale()) return false;
                   if (
@@ -1089,7 +851,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                   return true;
                 } catch (err) {
                   if (isScopeStale()) return false;
-                  handleGoalMutationError(err);
+                  handleGoalMutationError(err, targetGoalId);
                   return false;
                 }
               }}
@@ -1097,147 +859,83 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             />
           </div>
         ) : (
-          <div className="flex flex-col gap-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-muted/25 px-6 py-5">
-              <div>
-                <p className="text-sm font-medium text-foreground">
-                  {t(m.goalsEmptyTitle)}
-                </p>
-                <p className="mt-1 max-w-xl text-sm leading-relaxed text-muted-foreground">
-                  {t(m.goalsEmptyBody)}
-                </p>
-              </div>
-              <Button
-                onClick={() => {
-                  setInitialTemplateIdx(null);
-                  setInitialRecommendation(null);
-                  setCreateOpen(true);
-                }}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                <Icon icon={PlusSignIcon} size={13} />
-                {t(m.newGoalButton)}
-              </Button>
-            </div>
-
-            {recommendations.length > 0 ? (
-              <GoalRecommendationsSection
-                onAdopt={(rec) => {
-                  setInitialTemplateIdx(null);
-                  setInitialRecommendation(rec);
-                  setCreateOpen(true);
-                }}
-                recommendations={recommendations}
-              />
-            ) : null}
-
-            <section className="flex flex-col gap-3">
-              <h2 className="text-xs font-medium text-muted-foreground">
-                {t(m.goalModalTemplatesLabel)}
-              </h2>
-              <div className="grid gap-3 md:grid-cols-3">
-                {[
-                  {
-                    index: 0,
-                    outcome: t(m.templateResearchOutcome),
-                    title: t(m.templateResearchTitle),
-                  },
-                  {
-                    index: 1,
-                    outcome: t(m.templateFollowupOutcome),
-                    title: t(m.templateFollowupTitle),
-                  },
-                  {
-                    index: 2,
-                    outcome: t(m.templateDeepWorkOutcome),
-                    title: t(m.templateDeepWorkTitle),
-                  },
-                ].map((tpl) => (
-                  <button
-                    className="group flex flex-col items-start justify-between gap-3 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-border-hover hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    key={tpl.index}
-                    onClick={() => {
-                      setInitialRecommendation(null);
-                      setInitialTemplateIdx(tpl.index);
-                      setCreateOpen(true);
-                    }}
-                    type="button"
-                  >
-                    <div>
-                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                        0{tpl.index + 1}
-                      </span>
-                      <p className="mt-1 text-sm font-medium leading-snug text-foreground">
-                        {tpl.title}
-                      </p>
-                      <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                        {tpl.outcome}
-                      </p>
-                    </div>
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                      {t(m.useTemplateButton)}
-                      <Icon icon={ArrowRight01Icon} size={12} />
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </section>
+          <div className="flex flex-col items-start gap-2 rounded-xl border border-border bg-app-surface-soft/50 px-6 py-5">
+            <p className="text-sm font-medium text-foreground">
+              {t(m.goalsEmptyTitle)}
+            </p>
+            <p className="max-w-xl text-sm leading-relaxed text-muted-foreground">
+              {t(v2m.goalsSubtitle)}
+            </p>
           </div>
         )}
 
-        {goals.length > 0 && recommendations.length > 0 ? (
-          <GoalRecommendationsSection
-            onAdopt={(rec) => {
-              setInitialTemplateIdx(null);
-              setInitialRecommendation(rec);
-              setCreateOpen(true);
-            }}
-            recommendations={recommendations}
-          />
+        {/* Grounded Recommendations (<= 3) */}
+        {recommendations.length > 0 ? (
+          <section
+            aria-label={t(v2m.goalRecommendationsTitle)}
+            className="flex flex-col gap-3 pt-1"
+          >
+            <div>
+              <h2 className="text-xs font-medium text-foreground">
+                {t(v2m.goalRecommendationsTitle)}
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t(v2m.goalRecommendationsSubtitle)}
+              </p>
+            </div>
+            <div className="grid gap-3 md:grid-cols-3">
+              {recommendations.map((rec) => {
+                const recKey = recommendationKey(rec);
+                const isAdopting = adoptingKeys.has(recKey);
+                return (
+                  <article
+                    className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
+                    key={recKey}
+                  >
+                    <div className="flex min-w-0 flex-col gap-2">
+                      <StatusPill tone="info">
+                        {t(cadenceMessage(rec.cadence))}
+                      </StatusPill>
+                      <h3 className="text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                        {rec.title}
+                      </h3>
+                      {rec.rationale ? (
+                        <p className="rounded-lg bg-app-surface-soft px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                          {rec.rationale}
+                        </p>
+                      ) : rec.outcome ? (
+                        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                          {rec.outcome}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    <Button
+                      aria-label={
+                        compactAriaTarget(rec.title)
+                          ? t(uxa.adoptGoalRecommendationTarget, {
+                              title: compactAriaTarget(rec.title),
+                            })
+                          : undefined
+                      }
+                      className="self-start rounded-lg"
+                      data-voice-risk="confirm"
+                      loading={isAdopting}
+                      onClick={() => void handleAdoptRecommendation(rec)}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      {isAdopting ? null : <Icon icon={Flag01Icon} size={12} />}
+                      {t(v2m.goalRecommendationAddButton)}
+                    </Button>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
         ) : null}
       </div>
-
-      {createOpen ? (
-        <CreateGoalModal
-          initialRecommendation={initialRecommendation}
-          initialTemplateIdx={initialTemplateIdx}
-          isSubmitting={createGoal.isPending || promoteIdea.isPending}
-          key={`${tenantId}\0${initialRecommendation?.source_key ?? ""}\0${initialTemplateIdx ?? ""}`}
-          onClose={() => {
-            setCreateOpen(false);
-            setInitialRecommendation(null);
-          }}
-          onSubmit={async (body) => {
-            const reqScope = tenantId;
-            const scopeSeq = scopeSeqRef.current;
-            const sourceIdeaId = initialRecommendation?.source_idea_id;
-            const isScopeStale = () =>
-              activeScopeRef.current !== reqScope ||
-              scopeSeqRef.current !== scopeSeq;
-            setBanner(null);
-            try {
-              const created = sourceIdeaId
-                ? (
-                    await promoteIdea.mutateAsync({
-                      body,
-                      ideaId: sourceIdeaId,
-                    })
-                  ).goal
-                : await createGoal.mutateAsync(body);
-              if (isScopeStale()) return;
-              setCreateOpen(false);
-              setInitialRecommendation(null);
-              setStatusFilter("active");
-              selectGoal(created.id);
-            } catch (err) {
-              if (isScopeStale()) return;
-              handleGoalMutationError(err);
-            }
-          }}
-        />
-      ) : null}
 
       {deletingGoal ? (
         <ConfirmDialog
@@ -1260,251 +958,103 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
   );
 }
 
-function GoalInspectorPanel({
+interface GoalCoachBusyState {
+  readonly deleting: boolean;
+  readonly saving: boolean;
+  readonly spawning: boolean;
+  readonly steering: boolean;
+}
+
+interface GoalBriefDraft {
+  readonly cadence: PersonalGoalCadence;
+  readonly outcome: string;
+  readonly targetDate: string;
+  readonly title: string;
+}
+
+type GoalUpdatePayload = Parameters<
+  ReturnType<typeof useUpdatePersonalGoal>["mutateAsync"]
+>[0]["body"];
+
+function serializeCheckpoints(checkpoints: ReturnType<typeof safeCheckpoints>) {
+  return checkpoints.map((cp) => ({
+    evidence_note: cp.evidence_note,
+    id: cp.id,
+    kind: cp.kind,
+    title: cp.title,
+    verified: cp.verified,
+    work_item_id: cp.work_item_id,
+  }));
+}
+
+function GoalInspectorHeader({
+  busyState,
   goal,
-  isDeleting,
-  isSaving,
-  isSpawning,
-  isSteering,
   onRequestDelete,
-  onSpawnWorkItem,
-  onSteer,
   onUpdate,
   tenantId,
 }: {
+  readonly busyState: GoalCoachBusyState;
   readonly goal: PersonalGoal;
-  readonly isDeleting: boolean;
-  readonly isSaving: boolean;
-  readonly isSpawning: boolean;
-  readonly isSteering: boolean;
   readonly onRequestDelete: () => void;
-  readonly onSpawnWorkItem: (
-    title: string,
-    description: string,
-    checkpointId?: string,
-  ) => Promise<void>;
-  readonly onSteer: (directive: string) => Promise<boolean>;
-  readonly onUpdate: (
-    body: Parameters<
-      ReturnType<typeof useUpdatePersonalGoal>["mutateAsync"]
-    >[0]["body"],
-  ) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
-  const goalScopeKey = `${tenantId}\0${goal.id}`;
-  const activeGoalScopeRef = useRef(goalScopeKey);
-  const goalSeqRef = useRef(0);
+  const [briefDraft, setBriefDraft] = useState<GoalBriefDraft | null>(null);
+  const actionInFlightRef = useRef(false);
+  const activeGoalIdRef = useRef(goal.id);
+  const isMutating = busyState.saving || busyState.deleting;
+
   useEffect(() => {
-    activeGoalScopeRef.current = goalScopeKey;
-    goalSeqRef.current += 1;
+    activeGoalIdRef.current = goal.id;
+    actionInFlightRef.current = false;
     return () => {
-      activeGoalScopeRef.current = "";
-      goalSeqRef.current += 1;
+      activeGoalIdRef.current = "";
+      actionInFlightRef.current = false;
     };
-  }, [goalScopeKey]);
-  const [verifyingCpId, setVerifyingCpId] = useState<string | null>(null);
-  const [evidenceInput, setEvidenceInput] = useState("");
-  const [newCheckpointTitle, setNewCheckpointTitle] = useState("");
-  const [newCheckpointKind, setNewCheckpointKind] =
-    useState<PersonalGoalCheckpoint["kind"]>("local_evidence");
-  const [steerInput, setSteerInput] = useState("");
-  const checkpoints = useMemo(
-    () => safeList(goal.checkpoints),
-    [goal.checkpoints],
-  );
-  const boundaries = goal.boundaries ?? {};
-  const [editingBrief, setEditingBrief] = useState(false);
-  const [editTitle, setEditTitle] = useState(safeText(goal.title));
-  const [editOutcome, setEditOutcome] = useState(safeText(goal.outcome));
-  const [editCadence, setEditCadence] = useState<PersonalGoalCadence>(
-    goal.cadence ?? "weekly",
-  );
-  const [editTargetDate, setEditTargetDate] = useState(
-    safeText(goal.target_date),
-  );
-  const [editWritePolicy, setEditWritePolicy] = useState(
-    safeText(boundaries.write_policy),
-  );
-  const [editBudgetCap, setEditBudgetCap] = useState(
-    safeText(boundaries.budget_cap),
-  );
-  const [editQuietHours, setEditQuietHours] = useState(
-    safeText(boundaries.quiet_hours),
-  );
-  const [editNotes, setEditNotes] = useState(safeText(boundaries.notes));
-  const isMutating = isSaving || isDeleting;
-  const reasonMsg = healthReasonMessage(goal.health_reason);
+  }, [goal.id]);
 
-  const linkedSummaries = useMemo(
-    () => safeList(goal.linked_work_items),
-    [goal.linked_work_items],
-  );
-  const linkedById = useMemo(
-    () => new Map(linkedSummaries.map((wi) => [wi.id, wi])),
-    [linkedSummaries],
-  );
-  const fallbackLinkedIds = useMemo(
-    () =>
-      safeList(goal.linked_work_item_ids).filter(
-        (id): id is string => typeof id === "string" && !linkedById.has(id),
-      ),
-    [goal.linked_work_item_ids, linkedById],
-  );
-
-  function openBriefEditor() {
-    setEditTitle(safeText(goal.title));
-    setEditOutcome(safeText(goal.outcome));
-    setEditCadence(goal.cadence ?? "weekly");
-    setEditTargetDate(safeText(goal.target_date));
-    setEditWritePolicy(safeText(boundaries.write_policy));
-    setEditBudgetCap(safeText(boundaries.budget_cap));
-    setEditQuietHours(safeText(boundaries.quiet_hours));
-    setEditNotes(safeText(boundaries.notes));
-    setEditingBrief(true);
+  async function runHeaderUpdate(body: GoalUpdatePayload) {
+    if (actionInFlightRef.current || isMutating) return false;
+    actionInFlightRef.current = true;
+    const reqGoalId = goal.id;
+    try {
+      return await onUpdate(body);
+    } finally {
+      if (activeGoalIdRef.current === reqGoalId) {
+        actionInFlightRef.current = false;
+      }
+    }
   }
 
   async function handleSaveBrief(event: FormEvent) {
     event.preventDefault();
-    const cleanedTitle = editTitle.trim();
-    if (!cleanedTitle || goal.contract_locked || isMutating) return;
-    const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
-    const saved = await onUpdate({
-      boundaries: {
-        budget_cap: editBudgetCap.trim() || undefined,
-        notes: editNotes.trim() || undefined,
-        quiet_hours: editQuietHours.trim() || undefined,
-        write_policy: editWritePolicy.trim() || undefined,
-      },
-      cadence: editCadence,
+    if (!briefDraft) return;
+    const cleanedTitle = briefDraft.title.trim();
+    if (!cleanedTitle || goal.contract_locked) return;
+    const reqGoalId = goal.id;
+    const saved = await runHeaderUpdate({
+      cadence: briefDraft.cadence,
       expected_contract_revision: goal.contract_revision,
-      outcome: editOutcome.trim(),
-      target_date: editTargetDate.trim(),
+      outcome: briefDraft.outcome.trim(),
+      target_date: briefDraft.targetDate.trim(),
       title: cleanedTitle,
     });
-    if (
-      saved &&
-      activeGoalScopeRef.current === reqScope &&
-      goalSeqRef.current === reqSeq
-    ) {
-      setEditingBrief(false);
-    }
-  }
-
-  function startVerifyCheckpoint(cp: PersonalGoalCheckpoint) {
-    setVerifyingCpId(cp.id);
-    if (cp.evidence_note) {
-      setEvidenceInput(cp.evidence_note);
-      return;
-    }
-    const linked =
-      cp.linked_work_item ??
-      (cp.work_item_id ? linkedById.get(cp.work_item_id) : undefined);
-    if (cp.ready_to_verify && linked) {
-      setEvidenceInput(
-        t(m.goalCheckpointDefaultEvidence, {
-          number: linked.number,
-          title: linked.title,
-        }),
-      );
-      return;
-    }
-    setEvidenceInput("");
-  }
-
-  async function handleAddCheckpoint(event: FormEvent) {
-    event.preventDefault();
-    const cleaned = newCheckpointTitle.trim();
-    if (!cleaned || goal.contract_locked || isMutating) return;
-    const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
-    const saved = await onUpdate({
-      checkpoints: [
-        ...checkpoints.map((cp) => ({
-          evidence_note: cp.evidence_note,
-          id: cp.id,
-          kind: cp.kind,
-          title: cp.title,
-          verified: cp.verified,
-          work_item_id: cp.work_item_id,
-        })),
-        { kind: newCheckpointKind, title: cleaned },
-      ],
-      expected_contract_revision: goal.contract_revision,
-    });
-    if (
-      saved &&
-      activeGoalScopeRef.current === reqScope &&
-      goalSeqRef.current === reqSeq
-    ) {
-      setNewCheckpointTitle("");
-    }
-  }
-
-  async function handleRemoveCheckpoint(checkpointId: string) {
-    if (goal.contract_locked || isMutating) return;
-    await onUpdate({
-      checkpoints: checkpoints
-        .filter((cp) => cp.id !== checkpointId)
-        .map((cp) => ({
-          evidence_note: cp.evidence_note,
-          id: cp.id,
-          kind: cp.kind,
-          title: cp.title,
-          verified: cp.verified,
-          work_item_id: cp.work_item_id,
-        })),
-      expected_contract_revision: goal.contract_revision,
-    });
-  }
-
-  async function handleConfirmVerify(checkpointId: string) {
-    const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
-    const saved = await onUpdate({
-      checkpoint_verification: {
-        checkpoint_id: checkpointId,
-        evidence_note: evidenceInput.trim() || undefined,
-        verified: true,
-      },
-    });
-    if (
-      saved &&
-      activeGoalScopeRef.current === reqScope &&
-      goalSeqRef.current === reqSeq
-    ) {
-      setVerifyingCpId(null);
-      setEvidenceInput("");
-    }
-  }
-
-  async function handleSteerSubmit(event: FormEvent) {
-    event.preventDefault();
-    const text = steerInput.trim();
-    if (!text || isSteering || isDeleting) return;
-    const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
-    const sent = await onSteer(text);
-    if (
-      sent &&
-      activeGoalScopeRef.current === reqScope &&
-      goalSeqRef.current === reqSeq
-    ) {
-      setSteerInput("");
+    if (saved && activeGoalIdRef.current === reqGoalId) {
+      setBriefDraft(null);
     }
   }
 
   return (
-    <section className="flex min-w-0 flex-col gap-5 rounded-2xl border border-border bg-card p-6 shadow-xs">
-      {/* Goal Header */}
+    <>
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <StatusPill tone={healthBadgeTone(goal.health)}>
-              {t(healthMessage(goal.health))}
+              {t(healthLabelMessage(goal.health))}
             </StatusPill>
-            <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1 rounded-md bg-app-surface-soft px-2 py-0.5 text-[11px] text-muted-foreground">
               <Icon icon={Calendar03Icon} size={12} />
               {t(cadenceMessage(goal.cadence))}
             </span>
@@ -1515,7 +1065,7 @@ function GoalInspectorPanel({
             ) : null}
             {goal.source_idea_id ? (
               <Link
-                className="inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground hover:underline"
                 to={`/t/${encodeURIComponent(tenantId)}/ideas`}
               >
                 <Icon icon={Idea01Icon} size={12} />
@@ -1524,30 +1074,29 @@ function GoalInspectorPanel({
             ) : null}
           </div>
 
-          <h2 className="mt-2 text-xl font-medium tracking-tight text-foreground">
+          <h2 className="mt-2 text-xl font-medium tracking-tight text-foreground [overflow-wrap:anywhere]">
             {goal.title}
           </h2>
-          {reasonMsg &&
-          (goal.health === "waiting_on_you" || goal.health === "drifting") ? (
-            <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-foreground/85">
-              <Icon icon={AlertCircleIcon} size={13} />
-              {t(reasonMsg)}
-            </p>
-          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           {!goal.contract_locked ? (
             <Button
               className="rounded-lg"
+              data-voice-readonly=""
               disabled={isMutating}
-              onClick={() => {
-                if (editingBrief) {
-                  setEditingBrief(false);
-                } else {
-                  openBriefEditor();
-                }
-              }}
+              onClick={() =>
+                setBriefDraft((cur) =>
+                  cur
+                    ? null
+                    : {
+                        cadence: goal.cadence ?? "weekly",
+                        outcome: safeText(goal.outcome),
+                        targetDate: safeText(goal.target_date),
+                        title: safeText(goal.title),
+                      },
+                )
+              }
               size="compact"
               tone="secondary"
               type="button"
@@ -1560,8 +1109,9 @@ function GoalInspectorPanel({
             <>
               <Button
                 className="rounded-lg"
+                data-voice-risk="confirm"
                 disabled={isMutating}
-                onClick={() => void onUpdate({ status: "paused" })}
+                onClick={() => void runHeaderUpdate({ status: "paused" })}
                 size="compact"
                 tone="secondary"
                 type="button"
@@ -1570,8 +1120,9 @@ function GoalInspectorPanel({
               </Button>
               <Button
                 className="rounded-lg"
+                data-voice-risk="confirm"
                 disabled={isMutating}
-                onClick={() => void onUpdate({ status: "achieved" })}
+                onClick={() => void runHeaderUpdate({ status: "achieved" })}
                 size="compact"
                 tone="secondary"
                 type="button"
@@ -1583,9 +1134,10 @@ function GoalInspectorPanel({
           ) : (
             <Button
               className="rounded-lg"
+              data-voice-risk="confirm"
               disabled={isMutating}
               onClick={() =>
-                void onUpdate({ health: "on_track", status: "active" })
+                void runHeaderUpdate({ health: "on_track", status: "active" })
               }
               size="compact"
               tone="secondary"
@@ -1599,7 +1151,7 @@ function GoalInspectorPanel({
             className="rounded-lg border border-border p-1.5 text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
             data-voice-risk="never"
             disabled={isMutating}
-            onClick={() => void onUpdate({ status: "archived" })}
+            onClick={() => void runHeaderUpdate({ status: "archived" })}
             title={t(m.goalStatusArchive)}
             type="button"
           >
@@ -1619,10 +1171,9 @@ function GoalInspectorPanel({
         </div>
       </div>
 
-      {/* Outcome Brief / Unlocked Brief Editor */}
-      {editingBrief && !goal.contract_locked ? (
+      {briefDraft && !goal.contract_locked ? (
         <form
-          className="flex flex-col gap-3 rounded-xl border border-border bg-muted/35 p-4"
+          className="flex flex-col gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-4"
           onSubmit={(event) => void handleSaveBrief(event)}
         >
           <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
@@ -1630,22 +1181,30 @@ function GoalInspectorPanel({
             <input
               className="ui-field-control w-full text-sm text-foreground"
               maxLength={140}
-              onChange={(e) => setEditTitle(e.target.value)}
+              onChange={(e) =>
+                setBriefDraft((cur) =>
+                  cur ? { ...cur, title: e.target.value } : cur,
+                )
+              }
               required
               type="text"
-              value={editTitle}
+              value={briefDraft.title}
             />
           </label>
           <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-            {t(m.fieldOutcomeLabel)}
+            {t(v2m.goalsQuickCreateOutcomePlaceholder)}
             <textarea
-              className="ui-field-control min-h-20 w-full text-sm text-foreground"
+              className="ui-field-control min-h-16 w-full text-sm text-foreground"
               maxLength={800}
-              onChange={(e) => setEditOutcome(e.target.value)}
-              value={editOutcome}
+              onChange={(e) =>
+                setBriefDraft((cur) =>
+                  cur ? { ...cur, outcome: e.target.value } : cur,
+                )
+              }
+              value={briefDraft.outcome}
             />
           </label>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2">
             <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
               {t(m.fieldCadenceLabel)}
               <Select
@@ -1653,9 +1212,13 @@ function GoalInspectorPanel({
                 className="w-full !border-border bg-card text-xs"
                 disabled={isMutating}
                 onValueChange={(value) => {
-                  if (isPersonalGoalCadence(value)) setEditCadence(value);
+                  if (isPersonalGoalCadence(value)) {
+                    setBriefDraft((cur) =>
+                      cur ? { ...cur, cadence: value } : cur,
+                    );
+                  }
                 }}
-                value={editCadence}
+                value={briefDraft.cadence}
               >
                 <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
                 <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
@@ -1669,60 +1232,21 @@ function GoalInspectorPanel({
               {t(m.fieldTargetDateLabel)}
               <input
                 className="ui-field-control w-full text-xs text-foreground"
-                onChange={(e) => setEditTargetDate(e.target.value)}
+                onChange={(e) =>
+                  setBriefDraft((cur) =>
+                    cur ? { ...cur, targetDate: e.target.value } : cur,
+                  )
+                }
                 type="date"
-                value={editTargetDate}
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              {t(m.fieldQuietHoursLabel)}
-              <input
-                className="ui-field-control w-full text-xs text-foreground"
-                maxLength={80}
-                onChange={(e) => setEditQuietHours(e.target.value)}
-                type="text"
-                value={editQuietHours}
+                value={briefDraft.targetDate}
               />
             </label>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              {t(m.fieldWritePolicyLabel)}
-              <input
-                className="ui-field-control w-full text-xs text-foreground"
-                maxLength={120}
-                onChange={(e) => setEditWritePolicy(e.target.value)}
-                type="text"
-                value={editWritePolicy}
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              {t(m.fieldBudgetCapLabel)}
-              <input
-                className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
-                maxLength={120}
-                onChange={(e) => setEditBudgetCap(e.target.value)}
-                placeholder={t(m.fieldBudgetCapPlaceholder)}
-                type="text"
-                value={editBudgetCap}
-              />
-            </label>
-          </div>
-          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-            {t(m.fieldNotesLabel)}
-            <textarea
-              className="ui-field-control min-h-16 w-full text-xs text-foreground placeholder:text-app-placeholder"
-              maxLength={400}
-              onChange={(e) => setEditNotes(e.target.value)}
-              placeholder={t(m.fieldNotesPlaceholder)}
-              value={editNotes}
-            />
-          </label>
           <div className="flex justify-end gap-2">
             <Button
               className="rounded-lg"
-              disabled={isSaving}
-              onClick={() => setEditingBrief(false)}
+              disabled={busyState.saving}
+              onClick={() => setBriefDraft(null)}
               size="compact"
               tone="secondary"
               type="button"
@@ -1731,8 +1255,9 @@ function GoalInspectorPanel({
             </Button>
             <Button
               className="rounded-lg"
-              disabled={!editTitle.trim() || isDeleting}
-              loading={isSaving}
+              data-voice-risk="confirm"
+              disabled={!briefDraft.title.trim() || busyState.deleting}
+              loading={busyState.saving}
               size="compact"
               tone="primary"
               type="submit"
@@ -1741,629 +1266,272 @@ function GoalInspectorPanel({
             </Button>
           </div>
         </form>
-      ) : (
-        <div className="rounded-xl bg-muted/55 p-4">
-          <p className="text-[11px] font-medium tracking-wide text-muted-foreground">
-            {t(m.goalOutcomeLabel)}
-          </p>
-          <p className="mt-1.5 text-sm leading-relaxed text-foreground">
-            {goal.outcome || t(m.goalOutcomeEmpty)}
-          </p>
-        </div>
-      )}
-
-      {/* Recommended Next Step Callout */}
-      {goal.status === "active" &&
-      typeof goal.recommended_next_step === "string" &&
-      goal.recommended_next_step.trim() ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-lake-500/25 bg-lake-500/5 px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-muted-foreground">
-              {t(m.goalNextStepLabel)}
-            </p>
-            <p className="mt-0.5 text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
-              {goal.recommended_next_step}
-            </p>
-          </div>
-          {goal.recommended_next_action === "verify_checkpoint" ? (
-            (() => {
-              const targetCp =
-                checkpoints.find((cp) => !cp.verified && cp.ready_to_verify) ??
-                checkpoints.find((cp) => !cp.verified);
-              if (!targetCp) return null;
-              return (
-                <Button
-                  className="shrink-0 rounded-lg"
-                  disabled={isMutating}
-                  onClick={() => startVerifyCheckpoint(targetCp)}
-                  size="compact"
-                  tone="primary"
-                  type="button"
-                >
-                  <Icon icon={Tick02Icon} size={13} />
-                  {t(m.goalNextStepActionVerify)}
-                </Button>
-              );
-            })()
-          ) : goal.recommended_next_action === "spawn_task" ? (
-            (() => {
-              const targetCp = checkpoints.find(
-                (cp) => !cp.verified && !cp.work_item_id,
-              );
-              return (
-                <Button
-                  className="shrink-0 rounded-lg"
-                  disabled={isDeleting}
-                  loading={isSpawning}
-                  onClick={() =>
-                    void onSpawnWorkItem(
-                      targetCp
-                        ? targetCp.title
-                        : t(m.goalSpawnWorkTitle, { title: goal.title }),
-                      goal.outcome || goal.title,
-                      targetCp?.id,
-                    )
-                  }
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {isSpawning ? null : <Icon icon={TaskAdd01Icon} size={13} />}
-                  {t(m.goalNextStepActionSpawn)}
-                </Button>
-              );
-            })()
-          ) : goal.recommended_next_action === "lock_contract" &&
-            !goal.contract_locked ? (
-            <Button
-              className="shrink-0 rounded-lg"
-              disabled={isMutating}
-              onClick={() =>
-                void onUpdate({
-                  contract_locked: true,
-                  expected_contract_revision: goal.contract_revision,
-                })
-              }
-              size="compact"
-              tone="primary"
-              type="button"
-            >
-              <Icon icon={LockIcon} size={13} />
-              {t(m.goalNextStepActionLock)}
-            </Button>
-          ) : goal.recommended_next_action === "mark_achieved" ? (
-            <Button
-              className="shrink-0 rounded-lg"
-              disabled={isMutating}
-              onClick={() => void onUpdate({ status: "achieved" })}
-              size="compact"
-              tone="primary"
-              type="button"
-            >
-              <Icon icon={CheckmarkCircle02Icon} size={13} />
-              {t(m.goalNextStepActionAchieve)}
-            </Button>
-          ) : goal.recommended_next_action === "approve_task" ||
-            goal.recommended_next_action === "review_failed_task" ||
-            goal.recommended_next_action === "unblock_task" ? (
-            <Link
-              className={buttonClassName({
-                className: "shrink-0 rounded-lg",
-                size: "compact",
-                tone: "secondary",
-              })}
-              to={`/t/${encodeURIComponent(tenantId)}/dashboard?goal=${encodeURIComponent(goal.id)}`}
-            >
-              {t(m.goalNextStepActionOpenTasks)}
-              <Icon icon={ArrowRight01Icon} size={12} />
-            </Link>
-          ) : goal.recommended_next_action === "checkin" ? (
-            <Button
-              className="shrink-0 rounded-lg"
-              disabled={isMutating}
-              onClick={() => void onUpdate({ record_checkin: true })}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              <Icon icon={CheckmarkCircle02Icon} size={13} />
-              {t(m.goalNextStepActionCheckin)}
-            </Button>
-          ) : null}
-        </div>
+      ) : goal.outcome ? (
+        <p className="text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+          {goal.outcome}
+        </p>
       ) : null}
+    </>
+  );
+}
 
-      {/* Acceptance Criteria Panel */}
-      <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <span
-              className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg ${
-                goal.contract_locked
-                  ? "bg-foreground text-background"
-                  : "bg-muted text-foreground"
-              }`}
-            >
-              <Icon
-                icon={goal.contract_locked ? ShieldCheckIcon : Shield01Icon}
-                size={16}
-              />
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-medium text-foreground">
-                  {t(m.contractLockTitle)}
-                </h3>
-                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                  {t(
-                    goal.contract_locked
-                      ? m.contractLockedBadge
-                      : m.contractDraftBadge,
-                    { revision: goal.contract_revision },
-                  )}
-                </span>
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                {t(
-                  goal.contract_locked
-                    ? m.contractLockedExplainer
-                    : m.contractDraftExplainer,
-                )}
-              </p>
-            </div>
-          </div>
+function GoalMilestonesSection({
+  checkpoints,
+  goal,
+  isMutating,
+  linkedById,
+  newStepTitle,
+  onAddStep,
+  onNewStepTitleChange,
+  onRemoveStep,
+  onUpdate,
+  verifiedCount,
+}: {
+  readonly checkpoints: ReturnType<typeof safeCheckpoints>;
+  readonly goal: PersonalGoal;
+  readonly isMutating: boolean;
+  readonly linkedById: ReadonlyMap<
+    string,
+    ReturnType<typeof safeLinkedWorkItems>[number]
+  >;
+  readonly newStepTitle: string;
+  readonly onAddStep: (event: FormEvent) => void;
+  readonly onNewStepTitleChange: (value: string) => void;
+  readonly onRemoveStep: (checkpointId: string) => void;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly verifiedCount: number;
+}) {
+  const { t } = useTranslation();
+  const verifyInFlightIdsRef = useRef<Set<string>>(new Set());
+  const activeGoalIdRef = useRef(goal.id);
 
-          <Button
-            className="shrink-0 rounded-lg"
-            disabled={isMutating}
-            onClick={() =>
-              void onUpdate({
-                contract_locked: !goal.contract_locked,
-                expected_contract_revision: goal.contract_revision,
-              })
-            }
-            size="compact"
-            tone={goal.contract_locked ? "secondary" : "primary"}
-            type="button"
-          >
-            <Icon icon={LockIcon} size={13} />
-            {t(
-              goal.contract_locked
-                ? m.unlockContractButton
-                : m.lockContractButton,
-            )}
-          </Button>
-        </div>
+  useEffect(() => {
+    const verifyInFlightIds = verifyInFlightIdsRef.current;
+    activeGoalIdRef.current = goal.id;
+    verifyInFlightIds.clear();
+    return () => {
+      activeGoalIdRef.current = "";
+      verifyInFlightIds.clear();
+    };
+  }, [goal.id]);
 
-        {/* Checkpoints List */}
-        <div className="mt-1 flex flex-col gap-2">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">
-              {t(m.goalCheckpointsTitle)}
-            </span>
-            <span className="tabular-nums">
-              {t(m.goalCheckpointCount, {
-                total: checkpoints.length,
-                verified: checkpoints.filter((cp) => cp.verified).length,
-              })}
-            </span>
-          </div>
+  async function handleToggleCheckpoint(
+    checkpointId: string,
+    verified: boolean,
+  ) {
+    if (isMutating || verifyInFlightIdsRef.current.has(checkpointId)) return;
+    verifyInFlightIdsRef.current.add(checkpointId);
+    const reqGoalId = goal.id;
+    try {
+      await onUpdate({
+        checkpoint_verification: {
+          checkpoint_id: checkpointId,
+          verified,
+        },
+      });
+    } finally {
+      if (activeGoalIdRef.current === reqGoalId) {
+        verifyInFlightIdsRef.current.delete(checkpointId);
+      }
+    }
+  }
 
-          <ul className="flex flex-col divide-y divide-border/70 rounded-xl border border-border/80 bg-app-surface">
-            {checkpoints.map((cp) => {
-              const isVerifying = verifyingCpId === cp.id;
-              const linkedWi =
-                cp.linked_work_item ??
-                (cp.work_item_id ? linkedById.get(cp.work_item_id) : undefined);
-              const linkedStatus = linkedWi
-                ? linkedWorkItemStatusBadge(linkedWi)
-                : null;
-              return (
-                <li
-                  className={`flex flex-col gap-2 p-3 ${
-                    cp.ready_to_verify && !cp.verified ? "bg-muted/35" : ""
-                  }`}
-                  key={cp.id}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                      <button
-                        aria-label={
-                          compactAriaTarget(cp.title)
-                            ? t(
-                                cp.verified
-                                  ? uxa.unverifyCheckpointTarget
-                                  : uxa.verifyCheckpointTarget,
-                                { title: compactAriaTarget(cp.title) },
-                              )
-                            : cp.verified
-                              ? t(m.checkpointUnverify)
-                              : t(m.checkpointVerify)
-                        }
-                        className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
-                          cp.verified
-                            ? "border-foreground bg-foreground text-background"
-                            : "border-border-hover bg-card text-transparent hover:border-foreground"
-                        }`}
-                        disabled={isMutating}
-                        onClick={() => {
-                          if (cp.verified) {
-                            void onUpdate({
-                              checkpoint_verification: {
-                                checkpoint_id: cp.id,
-                                verified: false,
-                              },
-                            });
-                          } else {
-                            startVerifyCheckpoint(cp);
-                          }
-                        }}
-                        type="button"
-                      >
-                        <Icon icon={Tick02Icon} size={12} />
-                      </button>
-
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`text-sm leading-snug ${
-                            cp.verified
-                              ? "text-muted-foreground line-through"
-                              : "text-foreground"
-                          }`}
-                        >
-                          {cp.title}
-                        </p>
-                        {cp.ready_to_verify && !cp.verified && linkedWi ? (
-                          <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-foreground">
-                            <Icon icon={CheckmarkCircle02Icon} size={12} />
-                            {t(m.goalCheckpointReadyBanner, {
-                              number: linkedWi.number,
-                            })}
-                          </p>
-                        ) : null}
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                            {t(checkpointKindMessage(cp.kind))}
-                          </span>
-                          {cp.evidence_digest ? (
-                            <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                              {cp.evidence_digest}
-                            </span>
-                          ) : null}
-                          {cp.work_item_id ? (
-                            <Link
-                              className="inline-flex max-w-full items-center gap-1 rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground underline-offset-2 hover:underline"
-                              to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(cp.work_item_id)}`}
-                            >
-                              <span className="truncate">
-                                {linkedWi
-                                  ? `#${linkedWi.number} · ${linkedWi.title}`
-                                  : t(m.checkpointOpenWorkItem)}
-                              </span>
-                              <Icon
-                                className="shrink-0"
-                                icon={ArrowRight01Icon}
-                                size={10}
-                              />
-                            </Link>
-                          ) : null}
-                          {linkedStatus ? (
-                            <StatusPill tone={linkedStatus.tone}>
-                              {t(linkedStatus.label)}
-                            </StatusPill>
-                          ) : null}
-                        </div>
-                        {cp.evidence_note ? (
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            {cp.evidence_note}
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {!cp.work_item_id ? (
-                        <button
-                          aria-label={
-                            compactAriaTarget(cp.title)
-                              ? t(uxa.spawnCheckpointTaskTarget, {
-                                  title: compactAriaTarget(cp.title),
-                                })
-                              : undefined
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                          disabled={isSpawning || isDeleting}
-                          onClick={() =>
-                            void onSpawnWorkItem(
-                              cp.title,
-                              goal.outcome || cp.title,
-                              cp.id,
-                            )
-                          }
-                          type="button"
-                        >
-                          <Icon icon={TaskAdd01Icon} size={12} />
-                          {t(m.checkpointSpawnWorkItem)}
-                        </button>
-                      ) : null}
-                      {!cp.verified && !isVerifying ? (
-                        <button
-                          aria-label={
-                            compactAriaTarget(cp.title)
-                              ? t(uxa.verifyCheckpointTarget, {
-                                  title: compactAriaTarget(cp.title),
-                                })
-                              : undefined
-                          }
-                          className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
-                            cp.ready_to_verify
-                              ? "border-foreground bg-foreground text-background hover:opacity-90"
-                              : "border-border bg-card text-foreground hover:border-foreground"
-                          }`}
-                          disabled={isMutating}
-                          onClick={() => startVerifyCheckpoint(cp)}
-                          type="button"
-                        >
-                          {t(m.checkpointVerify)}
-                        </button>
-                      ) : null}
-                      {!goal.contract_locked ? (
-                        <button
-                          aria-label={
-                            compactAriaTarget(cp.title)
-                              ? t(uxa.removeCheckpointTarget, {
-                                  title: compactAriaTarget(cp.title),
-                                })
-                              : t(m.goalCheckpointRemove)
-                          }
-                          className="inline-flex size-6 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                          data-voice-risk="never"
-                          disabled={isMutating}
-                          onClick={() => void handleRemoveCheckpoint(cp.id)}
-                          title={t(m.goalCheckpointRemove)}
-                          type="button"
-                        >
-                          <Icon icon={Cancel01Icon} size={11} />
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {isVerifying ? (
-                    <div className="ml-7 flex flex-col gap-2 rounded-lg border border-border bg-card p-2.5">
-                      <input
-                        className="w-full bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
-                        maxLength={320}
-                        onChange={(e) => setEvidenceInput(e.target.value)}
-                        placeholder={t(m.checkpointEvidencePlaceholder)}
-                        type="text"
-                        value={evidenceInput}
-                      />
-                      <div className="flex justify-end gap-1.5">
-                        <Button
-                          className="rounded-lg"
-                          disabled={isSaving}
-                          onClick={() => setVerifyingCpId(null)}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
-                        >
-                          {t(m.cancel)}
-                        </Button>
-                        <Button
-                          className="rounded-lg"
-                          disabled={isDeleting}
-                          loading={isSaving}
-                          onClick={() => void handleConfirmVerify(cp.id)}
-                          size="compact"
-                          tone="primary"
-                          type="button"
-                        >
-                          {isSaving ? null : (
-                            <Icon icon={ShieldCheckIcon} size={12} />
-                          )}
-                          {t(m.checkpointVerifyConfirm)}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-
-          {!goal.contract_locked ? (
-            <form
-              className="mt-1 flex flex-wrap items-center gap-2"
-              onSubmit={(event) => void handleAddCheckpoint(event)}
-            >
-              <Select
-                aria-label={t(m.goalCheckpointsTitle)}
-                className="w-32 shrink-0 !border-border bg-card text-xs"
-                disabled={isMutating}
-                onValueChange={(value) => {
-                  if (isPersonalGoalCheckpointKind(value)) {
-                    setNewCheckpointKind(value);
-                  }
-                }}
-                value={newCheckpointKind}
-              >
-                <SelectItem value="local_evidence">
-                  {t(m.checkpointKindEvidence)}
-                </SelectItem>
-                <SelectItem value="work_item">
-                  {t(m.checkpointKindWorkItem)}
-                </SelectItem>
-                <SelectItem value="manual">
-                  {t(m.checkpointKindManual)}
-                </SelectItem>
-              </Select>
-              <input
-                className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
-                maxLength={180}
-                onChange={(e) => setNewCheckpointTitle(e.target.value)}
-                placeholder={t(m.checkpointAddPlaceholder)}
-                type="text"
-                value={newCheckpointTitle}
-              />
-              <Button
-                className="rounded-lg"
-                disabled={!newCheckpointTitle.trim() || isMutating}
-                size="compact"
-                tone="secondary"
-                type="submit"
-              >
-                <Icon icon={PlusSignIcon} size={12} />
-                {t(m.checkpointAddButton)}
-              </Button>
-            </form>
-          ) : null}
-        </div>
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xs font-medium text-foreground">
+          {t(v2m.goalMilestonesTitle)}
+        </h3>
       </div>
 
-      {/* Boundaries & Linked Work Items */}
-      <div className="grid gap-4 md:grid-cols-2">
-        <div className="rounded-xl border border-border p-4">
-          <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
-            {t(m.goalBoundariesTitle)}
-          </h3>
-          <dl className="mt-3 flex flex-col gap-2.5 text-xs">
-            <BoundaryRow
-              label={t(m.boundaryWritePolicyLabel)}
-              value={boundaries.write_policy || t(m.boundaryWritePolicyDefault)}
-            />
-            {boundaries.budget_cap ? (
-              <BoundaryRow
-                label={t(m.boundaryBudgetCapLabel)}
-                value={boundaries.budget_cap}
-              />
-            ) : null}
-            <BoundaryRow
-              label={t(m.boundaryQuietHoursLabel)}
-              value={boundaries.quiet_hours || t(m.boundaryQuietHoursDefault)}
-            />
-            {boundaries.notes ? (
-              <BoundaryRow
-                label={t(m.boundaryNotesLabel)}
-                value={boundaries.notes}
-              />
-            ) : null}
-          </dl>
-        </div>
+      <GoalProgressBar
+        progressPercent={goal.progress_percent}
+        totalCheckpoints={checkpoints.length}
+        verifiedCount={verifiedCount}
+      />
 
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border p-4">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
-                {t(m.goalLinkedWorkTitle)}
-              </h3>
-              <Link
-                className="inline-flex items-center gap-1 rounded text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={`/t/${encodeURIComponent(tenantId)}/dashboard?goal=${encodeURIComponent(goal.id)}`}
+      {checkpoints.length > 0 ? (
+        <ul className="flex flex-col divide-y divide-border/70 rounded-xl border border-border/80 bg-app-surface">
+          {checkpoints.map((cp) => {
+            const linkedWi =
+              cp.linked_work_item ??
+              (cp.work_item_id ? linkedById.get(cp.work_item_id) : undefined);
+            const linkedStatus = linkedWi
+              ? linkedWorkItemStatusBadge(linkedWi)
+              : null;
+            const compactCp = compactAriaTarget(cp.title);
+            return (
+              <li
+                className="flex flex-wrap items-start justify-between gap-2 p-3"
+                key={cp.id}
               >
-                {t(m.goalViewInTasks)}
-                <Icon icon={ArrowRight01Icon} size={11} />
-              </Link>
-            </div>
-            {linkedSummaries.length > 0 || fallbackLinkedIds.length > 0 ? (
-              <ul className="mt-2.5 flex flex-col gap-1.5">
-                {linkedSummaries.map((wi) => {
-                  const status = linkedWorkItemStatusBadge(wi);
-                  return (
-                    <li
-                      className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
-                      key={wi.id}
-                    >
-                      <Link
-                        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
-                        to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wi.id)}`}
-                      >
-                        <span className="min-w-0 flex-1 truncate">
-                          <span className="mr-1.5 font-mono text-[11px] text-muted-foreground">
-                            #{wi.number}
-                          </span>
-                          {wi.title}
-                        </span>
-                        <StatusPill tone={status.tone}>
-                          {t(status.label)}
-                        </StatusPill>
-                      </Link>
-                      <button
-                        aria-label={
-                          compactAriaTarget(wi.title || `#${wi.number}`)
-                            ? t(uxa.unlinkWorkItemTarget, {
-                                target: compactAriaTarget(
-                                  wi.title || `#${wi.number}`,
-                                ),
-                              })
-                            : t(m.goalUnlinkWorkItem)
-                        }
-                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                        data-voice-risk="never"
-                        disabled={isMutating}
-                        onClick={() =>
-                          void onUpdate({ unlink_work_item_id: wi.id })
-                        }
-                        title={t(m.goalUnlinkWorkItem)}
-                        type="button"
-                      >
-                        <Icon icon={Cancel01Icon} size={11} />
-                      </button>
-                    </li>
-                  );
-                })}
-                {fallbackLinkedIds.map((wiId) => (
-                  <li
-                    className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
-                    key={wiId}
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <button
+                    aria-label={
+                      compactCp
+                        ? t(
+                            cp.verified
+                              ? uxa.unverifyCheckpointTarget
+                              : uxa.verifyCheckpointTarget,
+                            { title: compactCp },
+                          )
+                        : cp.verified
+                          ? t(m.checkpointUnverify)
+                          : t(m.checkpointVerify)
+                    }
+                    className={cn(
+                      "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                      cp.verified
+                        ? "border-foreground bg-foreground text-background"
+                        : "border-border-hover bg-card text-transparent hover:border-foreground",
+                    )}
+                    data-voice-risk="confirm"
+                    disabled={isMutating}
+                    onClick={() =>
+                      void handleToggleCheckpoint(cp.id, !cp.verified)
+                    }
+                    type="button"
                   >
-                    <Link
-                      className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
-                      to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wiId)}`}
+                    <Icon icon={Tick02Icon} size={12} />
+                  </button>
+
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={cn(
+                        "text-sm leading-snug [overflow-wrap:anywhere]",
+                        cp.verified
+                          ? "text-muted-foreground line-through"
+                          : "text-foreground",
+                      )}
                     >
-                      <span className="min-w-0 flex-1 truncate font-mono">
-                        {wiId}
-                      </span>
-                      <Icon
-                        className="shrink-0"
-                        icon={ArrowRight01Icon}
-                        size={12}
-                      />
-                    </Link>
+                      {cp.title}
+                    </p>
+                    {linkedStatus ? (
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <StatusPill tone={linkedStatus.tone}>
+                          {t(linkedStatus.label)}
+                        </StatusPill>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {!goal.contract_locked ? (
                     <button
                       aria-label={
-                        compactAriaTarget(wiId)
-                          ? t(uxa.unlinkWorkItemTarget, {
-                              target: compactAriaTarget(wiId),
+                        compactCp
+                          ? t(uxa.removeCheckpointTarget, {
+                              title: compactCp,
                             })
-                          : t(m.goalUnlinkWorkItem)
+                          : t(m.goalCheckpointRemove)
                       }
-                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      className="inline-flex size-6 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       data-voice-risk="never"
                       disabled={isMutating}
-                      onClick={() =>
-                        void onUpdate({ unlink_work_item_id: wiId })
-                      }
-                      title={t(m.goalUnlinkWorkItem)}
+                      onClick={() => onRemoveStep(cp.id)}
+                      title={t(m.goalCheckpointRemove)}
                       type="button"
                     >
                       <Icon icon={Cancel01Icon} size={11} />
                     </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                {t(m.goalLinkedWorkEmpty)}
-              </p>
-            )}
-          </div>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
 
+      {goal.contract_locked ? (
+        <p className="text-xs text-muted-foreground">
+          {t(v2m.goalMilestoneLockedHint)}
+        </p>
+      ) : (
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={onAddStep}
+        >
+          <input
+            className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            maxLength={180}
+            onChange={(event) => onNewStepTitleChange(event.target.value)}
+            placeholder={t(v2m.goalMilestoneAddPlaceholder)}
+            type="text"
+            value={newStepTitle}
+          />
+          <Button
+            className="rounded-lg"
+            data-voice-risk="confirm"
+            disabled={!newStepTitle.trim() || isMutating}
+            size="compact"
+            tone="secondary"
+            type="submit"
+          >
+            <Icon icon={PlusSignIcon} size={12} />
+            {t(m.checkpointAddButton)}
+          </Button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function GoalLinkedWorkSection({
+  busyState,
+  fallbackLinkedIds,
+  goal,
+  linkedSummaries,
+  onSpawnWorkItem,
+  onUpdate,
+  tenantId,
+}: {
+  readonly busyState: GoalCoachBusyState;
+  readonly fallbackLinkedIds: readonly string[];
+  readonly goal: PersonalGoal;
+  readonly linkedSummaries: ReturnType<typeof safeLinkedWorkItems>;
+  readonly onSpawnWorkItem: (
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) => Promise<void>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const isMutating = busyState.saving || busyState.deleting;
+  const unlinkInFlightIdsRef = useRef<Set<string>>(new Set());
+  const activeGoalIdRef = useRef(goal.id);
+
+  useEffect(() => {
+    const unlinkInFlightIds = unlinkInFlightIdsRef.current;
+    activeGoalIdRef.current = goal.id;
+    unlinkInFlightIds.clear();
+    return () => {
+      activeGoalIdRef.current = "";
+      unlinkInFlightIds.clear();
+    };
+  }, [goal.id]);
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-medium text-foreground">
+          {t(v2m.goalLinkedItemsTitle)}
+        </h3>
+        <div className="flex items-center gap-2">
+          <Link
+            className="inline-flex items-center gap-1 rounded text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline"
+            to={`/t/${encodeURIComponent(tenantId)}/dashboard?goal=${encodeURIComponent(goal.id)}`}
+          >
+            {t(m.goalViewInTasks)}
+            <Icon icon={ArrowRight01Icon} size={11} />
+          </Link>
           <Button
             className="rounded-lg"
             data-voice-risk="never"
-            disabled={isDeleting}
-            loading={isSpawning}
+            disabled={busyState.deleting}
+            loading={busyState.spawning}
             onClick={() =>
               void onSpawnWorkItem(
                 t(m.goalSpawnWorkTitle, { title: goal.title }),
@@ -2374,471 +1542,419 @@ function GoalInspectorPanel({
             tone="secondary"
             type="button"
           >
-            {isSpawning ? null : <Icon icon={TaskAdd01Icon} size={13} />}
-            {t(m.goalSpawnWorkButton)}
+            {busyState.spawning ? null : (
+              <Icon icon={TaskAdd01Icon} size={12} />
+            )}
+            {t(v2m.goalHandToAssistantButton)}
           </Button>
         </div>
       </div>
 
-      {/* Steer Another Me Bar */}
+      {linkedSummaries.length > 0 || fallbackLinkedIds.length > 0 ? (
+        <ul className="flex flex-col gap-1.5">
+          {linkedSummaries.map((wi) => {
+            const status = linkedWorkItemStatusBadge(wi);
+            return (
+              <li
+                className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
+                key={wi.id}
+              >
+                <Link
+                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
+                  to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wi.id)}`}
+                >
+                  <span className="min-w-0 flex-1 truncate">{wi.title}</span>
+                  <StatusPill tone={status.tone}>{t(status.label)}</StatusPill>
+                </Link>
+                <button
+                  aria-label={
+                    compactAriaTarget(wi.title || `#${wi.number}`)
+                      ? t(uxa.unlinkWorkItemTarget, {
+                          target: compactAriaTarget(
+                            wi.title || `#${wi.number}`,
+                          ),
+                        })
+                      : t(m.goalUnlinkWorkItem)
+                  }
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                  data-voice-risk="never"
+                  disabled={isMutating}
+                  onClick={() => {
+                    if (unlinkInFlightIdsRef.current.has(wi.id)) return;
+                    unlinkInFlightIdsRef.current.add(wi.id);
+                    const reqGoalId = goal.id;
+                    void onUpdate({ unlink_work_item_id: wi.id }).finally(
+                      () => {
+                        if (activeGoalIdRef.current === reqGoalId) {
+                          unlinkInFlightIdsRef.current.delete(wi.id);
+                        }
+                      },
+                    );
+                  }}
+                  title={t(m.goalUnlinkWorkItem)}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={11} />
+                </button>
+              </li>
+            );
+          })}
+          {fallbackLinkedIds.map((wiId) => (
+            <li
+              className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
+              key={wiId}
+            >
+              <Link
+                className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
+                to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wiId)}`}
+              >
+                <span className="min-w-0 flex-1 truncate">{wiId}</span>
+                <Icon className="shrink-0" icon={ArrowRight01Icon} size={12} />
+              </Link>
+              <button
+                aria-label={
+                  compactAriaTarget(wiId)
+                    ? t(uxa.unlinkWorkItemTarget, {
+                        target: compactAriaTarget(wiId),
+                      })
+                    : t(m.goalUnlinkWorkItem)
+                }
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                data-voice-risk="never"
+                disabled={isMutating}
+                onClick={() => {
+                  if (unlinkInFlightIdsRef.current.has(wiId)) return;
+                  unlinkInFlightIdsRef.current.add(wiId);
+                  const reqGoalId = goal.id;
+                  void onUpdate({ unlink_work_item_id: wiId }).finally(() => {
+                    if (activeGoalIdRef.current === reqGoalId) {
+                      unlinkInFlightIdsRef.current.delete(wiId);
+                    }
+                  });
+                }}
+                title={t(m.goalUnlinkWorkItem)}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={11} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {t(v2m.goalLinkedItemsEmpty)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface GoalCoachInspectorProps {
+  readonly busyState: GoalCoachBusyState;
+  readonly goal: PersonalGoal;
+  readonly goalError?: GoalInlineError;
+  readonly onDismissError: () => void;
+  readonly onRefreshLatest: () => void;
+  readonly onRequestDelete: () => void;
+  readonly onSpawnWorkItem: (
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) => Promise<void>;
+  readonly onSteer: (directive: string) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly tenantId: string;
+}
+
+function GoalCoachInspector(props: GoalCoachInspectorProps) {
+  const {
+    busyState,
+    goal,
+    goalError,
+    onDismissError,
+    onRefreshLatest,
+    onRequestDelete,
+    onSpawnWorkItem,
+    onSteer,
+    onUpdate,
+    tenantId,
+  } = props;
+  const { t } = useTranslation();
+  const goalScopeKey = `${tenantId}\0${goal.id}`;
+  const activeGoalScopeRef = useRef(goalScopeKey);
+  const goalSeqRef = useRef(0);
+  const locksRef = useRef({
+    addStep: false,
+    removeStepIds: new Set<string>(),
+    spawn: false,
+    steer: false,
+  });
+
+  useEffect(() => {
+    const locks = locksRef.current;
+    const reset = (scope: string) => {
+      activeGoalScopeRef.current = scope;
+      goalSeqRef.current += 1;
+      locks.spawn = false;
+      locks.steer = false;
+      locks.addStep = false;
+      locks.removeStepIds.clear();
+    };
+    reset(goalScopeKey);
+    return () => reset("");
+  }, [goalScopeKey]);
+
+  const [newStepTitle, setNewStepTitle] = useState("");
+  const [steerInput, setSteerInput] = useState("");
+
+  const checkpoints = safeCheckpoints(goal.checkpoints);
+  const linkedSummaries = safeLinkedWorkItems(goal.linked_work_items);
+  const linkedById = new Map(linkedSummaries.map((wi) => [wi.id, wi]));
+  const fallbackLinkedIds = safeStringList(goal.linked_work_item_ids).filter(
+    (id) => !linkedById.has(id),
+  );
+
+  const isMutating = busyState.saving || busyState.deleting;
+  const coachNudge = resolveGoalCoachNudge(goal);
+  const verifiedCount = checkpoints.filter((cp) => cp.verified).length;
+  const nextPendingStep = checkpoints.find((cp) => !cp.verified);
+
+  async function handleAddStep(event: FormEvent) {
+    event.preventDefault();
+    const cleaned = newStepTitle.trim();
+    if (
+      !cleaned ||
+      goal.contract_locked ||
+      isMutating ||
+      locksRef.current.addStep
+    ) {
+      return;
+    }
+    locksRef.current.addStep = true;
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
+    try {
+      const saved = await onUpdate({
+        checkpoints: [
+          ...serializeCheckpoints(checkpoints),
+          { kind: "manual", title: cleaned },
+        ],
+        expected_contract_revision: goal.contract_revision,
+      });
+      if (
+        saved &&
+        activeGoalScopeRef.current === reqScope &&
+        goalSeqRef.current === reqSeq
+      ) {
+        setNewStepTitle("");
+      }
+    } finally {
+      if (activeGoalScopeRef.current === reqScope)
+        locksRef.current.addStep = false;
+    }
+  }
+
+  async function handleRemoveStep(checkpointId: string) {
+    const ids = locksRef.current.removeStepIds;
+    if (goal.contract_locked || isMutating || ids.has(checkpointId)) return;
+    ids.add(checkpointId);
+    const reqScope = goalScopeKey;
+    try {
+      await onUpdate({
+        checkpoints: serializeCheckpoints(
+          checkpoints.filter((cp) => cp.id !== checkpointId),
+        ),
+        expected_contract_revision: goal.contract_revision,
+      });
+    } finally {
+      if (activeGoalScopeRef.current === reqScope) ids.delete(checkpointId);
+    }
+  }
+
+  async function handleSafeSpawn(
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) {
+    if (locksRef.current.spawn || busyState.spawning || busyState.deleting)
+      return;
+    locksRef.current.spawn = true;
+    const reqScope = goalScopeKey;
+    try {
+      await onSpawnWorkItem(title, description, checkpointId);
+    } finally {
+      if (activeGoalScopeRef.current === reqScope)
+        locksRef.current.spawn = false;
+    }
+  }
+
+  async function handleSteerSubmit(event: FormEvent) {
+    event.preventDefault();
+    const text = steerInput.trim();
+    if (
+      !text ||
+      locksRef.current.steer ||
+      busyState.steering ||
+      busyState.deleting
+    )
+      return;
+    locksRef.current.steer = true;
+    const reqScope = goalScopeKey;
+    const reqSeq = ++goalSeqRef.current;
+    try {
+      const sent = await onSteer(text);
+      if (
+        sent &&
+        activeGoalScopeRef.current === reqScope &&
+        goalSeqRef.current === reqSeq
+      ) {
+        setSteerInput("");
+      }
+    } finally {
+      if (activeGoalScopeRef.current === reqScope)
+        locksRef.current.steer = false;
+    }
+  }
+
+  return (
+    <section
+      className="flex min-w-0 flex-col gap-5 rounded-2xl border border-border bg-card p-5 sm:p-6"
+      data-testid="goal-coach-inspector"
+    >
+      <GoalInspectorHeader
+        busyState={busyState}
+        goal={goal}
+        onRequestDelete={onRequestDelete}
+        onUpdate={onUpdate}
+        tenantId={tenantId}
+      />
+
+      {goalError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
+          role="alert"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+            {goalError.text}
+          </span>
+          <div className="flex items-center gap-2">
+            {goalError.conflict ? (
+              <button
+                className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-risk="confirm"
+                onClick={onRefreshLatest}
+                type="button"
+              >
+                {t(v2m.goalRefreshLatestButton)}
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </button>
+            ) : null}
+            <button
+              aria-label={t(m.close)}
+              className="inline-flex size-5 items-center justify-center rounded text-current opacity-70 hover:opacity-100"
+              data-voice-close=""
+              onClick={onDismissError}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {goal.status === "active" && coachNudge ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-lake-500/25 bg-lake-500/5 px-4 py-3.5"
+          data-testid="goal-coach-nudge"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {t(v2m.goalCoachNudgeLabel)}
+            </p>
+            <p className="mt-1 text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
+              {coachNudge}
+            </p>
+          </div>
+          <Button
+            className="shrink-0 rounded-lg"
+            data-testid="goal-coach-advance-btn"
+            data-voice-risk="never"
+            disabled={busyState.deleting}
+            loading={busyState.spawning}
+            onClick={() =>
+              void handleSafeSpawn(
+                nextPendingStep
+                  ? nextPendingStep.title
+                  : t(m.goalSpawnWorkTitle, { title: goal.title }),
+                coachNudge || goal.outcome || goal.title,
+                nextPendingStep?.id,
+              )
+            }
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            {busyState.spawning ? null : <Icon icon={SentIcon} size={13} />}
+            {t(v2m.goalCoachAdvanceButton)}
+          </Button>
+        </div>
+      ) : null}
+
+      <GoalMilestonesSection
+        checkpoints={checkpoints}
+        goal={goal}
+        isMutating={isMutating}
+        linkedById={linkedById}
+        newStepTitle={newStepTitle}
+        onAddStep={(event) => void handleAddStep(event)}
+        onNewStepTitleChange={setNewStepTitle}
+        onRemoveStep={(checkpointId) => void handleRemoveStep(checkpointId)}
+        onUpdate={onUpdate}
+        verifiedCount={verifiedCount}
+      />
+
+      <GoalLinkedWorkSection
+        busyState={busyState}
+        fallbackLinkedIds={fallbackLinkedIds}
+        goal={goal}
+        linkedSummaries={linkedSummaries}
+        onSpawnWorkItem={handleSafeSpawn}
+        onUpdate={onUpdate}
+        tenantId={tenantId}
+      />
+
       <form
-        className="flex flex-col gap-2 rounded-xl border border-border bg-muted/45 p-3.5 sm:flex-row sm:items-center"
+        className="flex flex-col gap-2 rounded-xl border border-border bg-app-surface-soft/70 p-3 sm:flex-row sm:items-center"
         onSubmit={(event) => void handleSteerSubmit(event)}
       >
         <input
           className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
           maxLength={400}
-          onChange={(e) => setSteerInput(e.target.value)}
-          placeholder={t(m.goalSteerPlaceholder)}
+          onChange={(event) => setSteerInput(event.target.value)}
+          placeholder={t(v2m.goalCoachMessagePlaceholder)}
           type="text"
           value={steerInput}
         />
         <Button
           className="rounded-lg"
           data-voice-risk="never"
-          disabled={!steerInput.trim() || isDeleting}
-          loading={isSteering}
+          disabled={!steerInput.trim() || busyState.deleting}
+          loading={busyState.steering}
           size="compact"
           tone="primary"
           type="submit"
         >
-          {isSteering ? null : <Icon icon={SentIcon} size={13} />}
-          {t(m.goalSteerButton)}
+          {busyState.steering ? null : <Icon icon={SentIcon} size={13} />}
+          {t(v2m.goalCoachMessageSend)}
         </Button>
       </form>
+
+      <GoalAdvancedConstraints
+        goal={goal}
+        isMutating={isMutating}
+        onUpdate={onUpdate}
+      />
     </section>
-  );
-}
-
-function GoalRecommendationsSection({
-  onAdopt,
-  recommendations,
-}: {
-  readonly onAdopt: (rec: PersonalGoalRecommendation) => void;
-  readonly recommendations: readonly PersonalGoalRecommendation[];
-}) {
-  const { t } = useTranslation();
-  return (
-    <section
-      aria-label={t(m.goalRecommendationsTitle)}
-      className="flex flex-col gap-3"
-    >
-      <div>
-        <h2 className="text-xs font-medium text-foreground">
-          {t(m.goalRecommendationsTitle)}
-        </h2>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          {t(m.goalRecommendationsSubtitle)}
-        </p>
-      </div>
-      <div className="grid gap-3 md:grid-cols-3">
-        {recommendations.map((rec, idx) => {
-          const checkpoints = safeList(rec.checkpoints);
-          const evidence = safeList(rec.evidence);
-          return (
-            <article
-              className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
-              key={rec.source_key || `${rec.title}-${idx}`}
-            >
-              <div className="flex min-w-0 flex-col gap-2">
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <StatusPill tone="info">
-                    {t(cadenceMessage(rec.cadence))}
-                  </StatusPill>
-                  {typeof rec.confidence === "number" &&
-                  Number.isFinite(rec.confidence) ? (
-                    <span className="text-[11px] tabular-nums text-muted-foreground">
-                      {t(m.confidenceFit, { score: rec.confidence })}
-                    </span>
-                  ) : null}
-                </div>
-                <h3 className="text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
-                  {rec.title}
-                </h3>
-                {rec.outcome ? (
-                  <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                    {rec.outcome}
-                  </p>
-                ) : null}
-                {rec.rationale ? (
-                  <p className="rounded-lg bg-muted/45 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                    {rec.rationale}
-                  </p>
-                ) : null}
-                {checkpoints.length > 0 || evidence.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                    {checkpoints.length > 0 ? (
-                      <span>
-                        {t(m.goalRecommendationCheckpointsPreview, {
-                          count: checkpoints.length,
-                        })}
-                      </span>
-                    ) : null}
-                    {evidence.slice(0, 2).map((ev, evIdx) => (
-                      <span
-                        className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground"
-                        key={`${ev.kind}-${evIdx}`}
-                      >
-                        {ev.label}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-
-              <Button
-                aria-label={
-                  compactAriaTarget(rec.title)
-                    ? t(uxa.adoptGoalRecommendationTarget, {
-                        title: compactAriaTarget(rec.title),
-                      })
-                    : undefined
-                }
-                className="self-start rounded-lg"
-                onClick={() => onAdopt(rec)}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                <Icon icon={Flag01Icon} size={12} />
-                {t(m.goalRecommendationAdoptButton)}
-              </Button>
-            </article>
-          );
-        })}
-      </div>
-    </section>
-  );
-}
-
-function CreateGoalModal({
-  initialRecommendation,
-  initialTemplateIdx,
-  isSubmitting,
-  onClose,
-  onSubmit,
-}: {
-  readonly initialRecommendation?: PersonalGoalRecommendation | null;
-  readonly initialTemplateIdx?: number | null;
-  readonly isSubmitting: boolean;
-  readonly onClose: () => void;
-  readonly onSubmit: (
-    body: Parameters<
-      ReturnType<typeof useCreatePersonalGoal>["mutateAsync"]
-    >[0],
-  ) => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const templates = [
-    {
-      checkpoints: t(m.templateResearchCheckpoints),
-      outcome: t(m.templateResearchOutcome),
-      title: t(m.templateResearchTitle),
-    },
-    {
-      checkpoints: t(m.templateFollowupCheckpoints),
-      outcome: t(m.templateFollowupOutcome),
-      title: t(m.templateFollowupTitle),
-    },
-    {
-      checkpoints: t(m.templateDeepWorkCheckpoints),
-      outcome: t(m.templateDeepWorkOutcome),
-      title: t(m.templateDeepWorkTitle),
-    },
-  ];
-  const initialTemplate =
-    typeof initialTemplateIdx === "number"
-      ? templates[initialTemplateIdx]
-      : undefined;
-  const initialRecCheckpoints = initialRecommendation
-    ? safeList(initialRecommendation.checkpoints).join("\n")
-    : "";
-  const [title, setTitle] = useState(
-    initialRecommendation?.title ?? initialTemplate?.title ?? "",
-  );
-  const [outcome, setOutcome] = useState(
-    initialRecommendation?.outcome ?? initialTemplate?.outcome ?? "",
-  );
-  const [cadence, setCadence] = useState<PersonalGoalCadence>(
-    initialRecommendation?.cadence ?? "weekly",
-  );
-  const [targetDate, setTargetDate] = useState("");
-  const [checkpointsText, setCheckpointsText] = useState(
-    initialRecCheckpoints || initialTemplate?.checkpoints || "",
-  );
-  const [writePolicy, setWritePolicy] = useState(
-    t(m.boundaryWritePolicyDefault),
-  );
-  const [budgetCap, setBudgetCap] = useState("");
-  const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
-  const [notes, setNotes] = useState("");
-  const [lockContract, setLockContract] = useState(true);
-  const submitInFlightRef = useRef(false);
-
-  useEffect(() => {
-    submitInFlightRef.current = false;
-    return () => {
-      submitInFlightRef.current = false;
-    };
-  }, []);
-
-  async function handleFormSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (submitInFlightRef.current || isSubmitting) return;
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) return;
-    submitInFlightRef.current = true;
-    const lines = checkpointsText
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const checkpoints = lines.map((line, idx) => ({
-      kind:
-        idx === lines.length - 1
-          ? ("local_evidence" as const)
-          : ("work_item" as const),
-      title: line,
-    }));
-    try {
-      await onSubmit({
-        boundaries: {
-          budget_cap: budgetCap.trim() || undefined,
-          notes: notes.trim() || undefined,
-          quiet_hours: quietHours.trim() || undefined,
-          write_policy: writePolicy.trim() || undefined,
-        },
-        cadence,
-        checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
-        contract_locked: lockContract,
-        outcome: outcome.trim() || undefined,
-        target_date: targetDate.trim() || undefined,
-        title: trimmedTitle,
-      });
-    } finally {
-      submitInFlightRef.current = false;
-    }
-  }
-
-  return (
-    <ModalDialog
-      closeOnBackdrop={!isSubmitting}
-      description={t(m.goalModalSubtitle)}
-      footer={
-        <>
-          <Button
-            className="rounded-lg"
-            disabled={isSubmitting}
-            onClick={() => {
-              if (!isSubmitting) onClose();
-            }}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            {t(m.cancel)}
-          </Button>
-          <Button
-            className="rounded-lg"
-            disabled={!title.trim()}
-            form="create-goal-form"
-            loading={isSubmitting}
-            size="compact"
-            tone="primary"
-            type="submit"
-          >
-            {isSubmitting ? null : <Icon icon={Flag01Icon} size={13} />}
-            {t(m.createGoalSubmit)}
-          </Button>
-        </>
-      }
-      onClose={() => {
-        if (!isSubmitting) onClose();
-      }}
-      size="lg"
-      title={t(m.goalModalTitle)}
-    >
-      <form
-        className="flex flex-col gap-4 px-5 pt-1 pb-2"
-        id="create-goal-form"
-        onSubmit={(event) => void handleFormSubmit(event)}
-      >
-        <div>
-          <p className="text-[11px] font-medium text-muted-foreground">
-            {t(m.goalModalTemplatesLabel)}
-          </p>
-          <div className="mt-2 grid gap-2 sm:grid-cols-3">
-            {templates.map((tpl) => (
-              <button
-                className="rounded-lg border border-border bg-app-surface p-2.5 text-left text-xs font-medium text-foreground transition-colors hover:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                key={tpl.title}
-                onClick={() => {
-                  setTitle(tpl.title);
-                  setOutcome(tpl.outcome);
-                  setCheckpointsText(tpl.checkpoints);
-                }}
-                type="button"
-              >
-                {tpl.title}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-          {t(m.fieldTitleLabel)}
-          <input
-            className="ui-field-control w-full text-sm text-foreground placeholder:text-app-placeholder"
-            maxLength={140}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder={t(m.fieldTitlePlaceholder)}
-            required
-            type="text"
-            value={title}
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-          {t(m.fieldOutcomeLabel)}
-          <textarea
-            className="ui-field-control min-h-20 w-full text-sm text-foreground placeholder:text-app-placeholder"
-            maxLength={800}
-            onChange={(e) => setOutcome(e.target.value)}
-            placeholder={t(m.fieldOutcomePlaceholder)}
-            value={outcome}
-          />
-        </label>
-
-        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-          {t(m.fieldCheckpointsLabel)}
-          <textarea
-            className="ui-field-control min-h-20 w-full text-xs leading-relaxed text-foreground placeholder:text-app-placeholder"
-            onChange={(e) => setCheckpointsText(e.target.value)}
-            placeholder={t(m.fieldCheckpointsPlaceholder)}
-            value={checkpointsText}
-          />
-        </label>
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-            {t(m.fieldCadenceLabel)}
-            <Select
-              aria-label={t(m.fieldCadenceLabel)}
-              className="w-full !border-border bg-card text-xs"
-              disabled={isSubmitting}
-              onValueChange={(value) => {
-                if (isPersonalGoalCadence(value)) setCadence(value);
-              }}
-              value={cadence}
-            >
-              <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
-              <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
-              <SelectItem value="on_change">
-                {t(m.goalCadenceOnChange)}
-              </SelectItem>
-              <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
-            </Select>
-          </label>
-
-          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-            {t(m.fieldTargetDateLabel)}
-            <input
-              className="ui-field-control w-full text-xs text-foreground"
-              onChange={(e) => setTargetDate(e.target.value)}
-              type="date"
-              value={targetDate}
-            />
-          </label>
-
-          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-            {t(m.fieldQuietHoursLabel)}
-            <input
-              className="ui-field-control w-full text-xs text-foreground"
-              maxLength={80}
-              onChange={(e) => setQuietHours(e.target.value)}
-              type="text"
-              value={quietHours}
-            />
-          </label>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-            {t(m.fieldWritePolicyLabel)}
-            <input
-              className="ui-field-control w-full text-xs text-foreground"
-              maxLength={120}
-              onChange={(e) => setWritePolicy(e.target.value)}
-              type="text"
-              value={writePolicy}
-            />
-          </label>
-
-          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-            {t(m.fieldBudgetCapLabel)}
-            <input
-              className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
-              maxLength={120}
-              onChange={(e) => setBudgetCap(e.target.value)}
-              placeholder={t(m.fieldBudgetCapPlaceholder)}
-              type="text"
-              value={budgetCap}
-            />
-          </label>
-        </div>
-
-        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-          {t(m.fieldNotesLabel)}
-          <textarea
-            className="ui-field-control min-h-16 w-full text-xs text-foreground placeholder:text-app-placeholder"
-            maxLength={400}
-            onChange={(e) => setNotes(e.target.value)}
-            placeholder={t(m.fieldNotesPlaceholder)}
-            value={notes}
-          />
-        </label>
-
-        <label className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/50 px-3 py-2.5 text-xs font-medium text-foreground">
-          <input
-            checked={lockContract}
-            className="size-4 accent-foreground"
-            onChange={(e) => setLockContract(e.target.checked)}
-            type="checkbox"
-          />
-          {t(m.fieldLockContractLabel)}
-        </label>
-      </form>
-    </ModalDialog>
-  );
-}
-
-function SummaryCell({
-  label,
-  value,
-}: {
-  readonly label: string;
-  readonly value: string;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5 px-4 py-2 first:pl-0">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="text-[22px] leading-none font-medium tracking-[-0.02em] tabular-nums text-foreground">
-        {value}
-      </dd>
-    </div>
-  );
-}
-
-function BoundaryRow({
-  label,
-  value,
-}: {
-  readonly label: string;
-  readonly value: string;
-}) {
-  return (
-    <div className="flex flex-col gap-0.5">
-      <dt className="text-[11px] text-muted-foreground">{label}</dt>
-      <dd className="text-foreground">{value}</dd>
-    </div>
   );
 }

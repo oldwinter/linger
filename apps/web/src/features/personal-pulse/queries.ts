@@ -1,9 +1,5 @@
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import {
@@ -29,10 +25,18 @@ export type PersonalMomentFeedbackResponse =
   components["schemas"]["PersonalMomentFeedbackResponse"];
 export type PersonalMomentsEditionSlot =
   components["schemas"]["PersonalMomentsEditionSlot"];
+export type PersonalMomentRecommendedAction =
+  components["schemas"]["PersonalMomentRecommendedAction"];
+export type PersonalPulseGenerationSource =
+  components["schemas"]["PersonalPulseGenerationSource"];
 export type PersonalIdea = components["schemas"]["PersonalIdea"];
 export type PersonalIdeaStatus = components["schemas"]["PersonalIdeaStatus"];
 export type PersonalIdeaOriginKind =
   components["schemas"]["PersonalIdeaOriginKind"];
+export type PersonalIdeaSuggestionCategory =
+  components["schemas"]["PersonalIdeaSuggestionCategory"];
+export type PersonalIdeaEvidenceItem =
+  components["schemas"]["PersonalIdeaEvidenceItem"];
 export type PersonalIdeaListResponse =
   components["schemas"]["PersonalIdeaListResponse"];
 export type DistillPersonalIdeasResponse =
@@ -57,6 +61,12 @@ export type PersonalGoalNextAction =
   components["schemas"]["PersonalGoalNextAction"];
 export type PersonalPulseSynthesisMode =
   components["schemas"]["PersonalPulseSynthesisMode"];
+export type PersonalPulseCuration =
+  components["schemas"]["PersonalPulseCuration"];
+export type UpdatePersonalPulseCurationRequest =
+  components["schemas"]["UpdatePersonalPulseCurationRequest"];
+export type PersonalPulseDreamCurationStatus =
+  components["schemas"]["PersonalPulseDreamCurationStatusResponse"];
 export type PromotePersonalIdeaResponse =
   components["schemas"]["PromotePersonalIdeaResponse"];
 export type SpawnPersonalGoalWorkItemRequest =
@@ -69,6 +79,9 @@ export type MarkPersonalMomentsSeenResponse =
 export type MomentsCategoryFilter = "all" | PersonalMomentCategory;
 export type IdeaStatusFilter = "all" | PersonalIdeaStatus;
 export type GoalStatusFilter = "all" | PersonalGoalStatus;
+
+export const MOMENTS_GENERATING_POLL_INTERVAL_MS = 3_000;
+export const MOMENTS_GENERATING_POLL_MAX_MS = 90_000;
 
 export function momentsEditionQueryKey(
   tenantId: string,
@@ -93,8 +106,14 @@ export function momentsEditionQueryKey(
 export function personalIdeasQueryKey(
   tenantId: string,
   status: IdeaStatusFilter = "all",
+  locale?: string,
 ) {
-  return ["personal-pulse", "ideas", tenantId, { status }] as const;
+  return [
+    "personal-pulse",
+    "ideas",
+    tenantId,
+    { status, ...(locale ? { locale } : {}) },
+  ] as const;
 }
 
 export function personalGoalsQueryKey(
@@ -110,6 +129,14 @@ export function personalGoalsQueryKey(
   ] as const;
 }
 
+export function personalPulseCurationQueryKey(tenantId: string) {
+  return ["personal-pulse", "curation", tenantId] as const;
+}
+
+export function dreamCurationStatusQueryKey(tenantId: string) {
+  return ["personal-pulse", "dream-curation-status", tenantId] as const;
+}
+
 function localTimezoneOffsetMinutes(): number {
   return -new Date().getTimezoneOffset();
 }
@@ -119,13 +146,23 @@ export function useMomentsEdition(
   category: MomentsCategoryFilter = "all",
   day?: string,
   includeHidden = false,
+  options?: { readonly pollGeneration?: number },
 ) {
   const runtime = useOptionalTeamHubRuntime();
   const { language } = useTranslation();
   const effectiveDay = day ?? dayKey(new Date());
-  return useQuery({
+  const pollGeneration = options?.pollGeneration ?? 0;
+  const pollScope = `${tenantId}:${effectiveDay}:${language}:${pollGeneration}`;
+  const pollTrackerRef = useRef<{ scope: string; startedAt: number | null }>({
+    scope: "",
+    startedAt: null,
+  });
+  const [timedOutScope, setTimedOutScope] = useState<string | null>(null);
+
+  const query = useQuery({
     enabled: Boolean(runtime && tenantId),
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
     queryFn: async () => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -141,6 +178,7 @@ export function useMomentsEdition(
                 day: effectiveDay,
                 include_hidden: includeHidden || undefined,
                 locale: language,
+                refresh: false,
                 tz_offset_minutes: localTimezoneOffsetMinutes(),
               },
             },
@@ -155,8 +193,38 @@ export function useMomentsEdition(
       includeHidden,
       language,
     ),
+    refetchInterval: (currentQuery) => {
+      if (pollTrackerRef.current.scope !== pollScope) {
+        pollTrackerRef.current = { scope: pollScope, startedAt: null };
+      }
+      if (currentQuery.state.data?.generating !== true) {
+        pollTrackerRef.current.startedAt = null;
+        return false;
+      }
+      const now = Date.now();
+      if (pollTrackerRef.current.startedAt === null) {
+        pollTrackerRef.current.startedAt = now;
+      }
+      if (
+        now - pollTrackerRef.current.startedAt >=
+        MOMENTS_GENERATING_POLL_MAX_MS
+      ) {
+        setTimedOutScope((prev) => (prev === pollScope ? prev : pollScope));
+        return false;
+      }
+      return MOMENTS_GENERATING_POLL_INTERVAL_MS;
+    },
+    refetchIntervalInBackground: false,
     staleTime: 20_000,
   });
+
+  const pollingTimedOut =
+    query.data?.generating === true && timedOutScope === pollScope;
+
+  return {
+    ...query,
+    pollingTimedOut,
+  };
 }
 
 export function useRefreshMomentsEdition(tenantId: string) {
@@ -247,16 +315,26 @@ export function useRecordMomentFeedback(tenantId: string) {
       promoteToRule?: boolean;
       ruleText?: string;
       snoozeHours?: number;
+      topicSignature?: string;
+      entityAnchors?: readonly string[];
     }): Promise<PersonalMomentFeedbackResponse> => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const topicSignature = input.topicSignature?.trim();
+      const entityAnchors = input.entityAnchors?.flatMap((entry) => {
+        const trimmed = entry.trim();
+        return trimmed ? [trimmed] : [];
+      });
       return await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
           {
             body: {
               action: input.action,
+              ...(entityAnchors && entityAnchors.length > 0
+                ? { entity_anchors: entityAnchors }
+                : {}),
               locale: getLanguage(),
               moment_key: input.momentKey,
               moment_kind: input.momentKind,
@@ -265,6 +343,7 @@ export function useRecordMomentFeedback(tenantId: string) {
               rule_text: input.ruleText,
               snooze_hours: input.snoozeHours,
               subject_title: input.subjectTitle,
+              ...(topicSignature ? { topic_signature: topicSignature } : {}),
             },
             params: { path: { tenantId } },
           },
@@ -276,6 +355,12 @@ export function useRecordMomentFeedback(tenantId: string) {
         queryKey: ["personal-pulse", "moments", tenantId],
       });
       void queryClient.invalidateQueries({
+        queryKey: personalPulseCurationQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: dreamCurationStatusQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
         queryKey: ["teamhub", tenantId, "proactive-rules"],
       });
       void queryClient.invalidateQueries({
@@ -285,15 +370,103 @@ export function useRecordMomentFeedback(tenantId: string) {
   });
 }
 
+export function usePersonalPulseCuration(
+  tenantId: string,
+  options?: { readonly enabled?: boolean },
+) {
+  const runtime = useOptionalTeamHubRuntime();
+  return useQuery({
+    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    queryFn: async ({ signal }) => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      return await teamHubData(
+        runtime.client.api.GET(
+          "/v0/tenants/{tenantId}/personal-pulse/curation",
+          {
+            params: { path: { tenantId } },
+            signal,
+          },
+        ),
+      );
+    },
+    queryKey: personalPulseCurationQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+export function useUpdatePersonalPulseCuration(tenantId: string) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (
+      body: UpdatePersonalPulseCurationRequest,
+    ): Promise<PersonalPulseCuration> => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      return await teamHubData(
+        runtime.client.api.PUT(
+          "/v0/tenants/{tenantId}/personal-pulse/curation",
+          {
+            body,
+            params: { path: { tenantId } },
+          },
+        ),
+      );
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(personalPulseCurationQueryKey(tenantId), data);
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "moments", tenantId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: dreamCurationStatusQueryKey(tenantId),
+      });
+    },
+  });
+}
+
+export function useDreamCurationStatus(
+  tenantId: string,
+  options?: { readonly enabled?: boolean },
+) {
+  const runtime = useOptionalTeamHubRuntime();
+  return useQuery({
+    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    queryFn: async ({ signal }) => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      return await teamHubData(
+        runtime.client.api.GET(
+          "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+          {
+            params: { path: { tenantId } },
+            signal,
+          },
+        ),
+      );
+    },
+    queryKey: dreamCurationStatusQueryKey(tenantId),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+}
+
 export function usePersonalIdeas(
   tenantId: string,
   status: IdeaStatusFilter = "all",
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const { language } = useTranslation();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
     queryFn: async () => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -302,12 +475,15 @@ export function usePersonalIdeas(
         runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/ideas", {
           params: {
             path: { tenantId },
-            query: { status },
+            query: {
+              locale: language,
+              status,
+            },
           },
         }),
       );
     },
-    queryKey: personalIdeasQueryKey(tenantId, status),
+    queryKey: personalIdeasQueryKey(tenantId, status, language),
     staleTime: 15_000,
   });
 }
@@ -482,7 +658,8 @@ export function usePersonalGoals(
   const { language } = useTranslation();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
     queryFn: async () => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -501,6 +678,40 @@ export function usePersonalGoals(
     },
     queryKey: personalGoalsQueryKey(tenantId, status, language),
     staleTime: 15_000,
+  });
+}
+
+export function useRefreshPersonalGoals(tenantId: string) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input?: {
+      status?: GoalStatusFilter;
+      locale?: string;
+    }): Promise<PersonalGoalListResponse> => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      const status = input?.status ?? "all";
+      const locale = input?.locale ?? getLanguage();
+      const response = await teamHubData(
+        runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/goals", {
+          params: {
+            path: { tenantId },
+            query: {
+              locale,
+              refresh: true,
+              status,
+            },
+          },
+        }),
+      );
+      queryClient.setQueryData(
+        personalGoalsQueryKey(tenantId, status, locale),
+        response,
+      );
+      return response;
+    },
   });
 }
 
@@ -594,7 +805,7 @@ export function useDeletePersonalGoal(tenantId: string) {
 
 /**
  * Posts a structured prompt directly into the signed-in Human's Another Me room.
- * Used both for "Run with Another Me" on Ideas and "Steer Another Me" on Goals.
+ * Used both for "Have assistant do it" on Ideas/Moments and coaching on Goals.
  */
 export function useSendToAnotherMe(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();

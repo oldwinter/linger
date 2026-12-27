@@ -11,7 +11,11 @@ import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { PersonalMomentsEdition } from "@/features/personal-pulse/queries";
+import type {
+  PersonalMomentsEdition,
+  PersonalPulseDreamCurationStatus,
+} from "@/features/personal-pulse/queries";
+import { personalPulseV2Messages as v2m } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2.messages";
 import { LivePanelBlockView } from "@/features/pinned-widgets/live-panel-blocks";
 import { LivePanelCard } from "@/features/pinned-widgets/live-panel-card";
 import type { PinnedWidget } from "@/features/pinned-widgets/pinned-widgets-api";
@@ -54,6 +58,42 @@ function hasLoneSurrogate(value: string): boolean {
     }
   }
   return false;
+}
+
+function makeCurationStatus(
+  overrides: Partial<PersonalPulseDreamCurationStatus> = {},
+): PersonalPulseDreamCurationStatus {
+  return {
+    active_proactive_rules: 2,
+    auto_nightly_enabled: true,
+    clues_count: 2,
+    dreaming_rules: [
+      {
+        id: "rule_1",
+        source: "learned",
+        status: "active",
+        text: "Keep weekly notes concise",
+      },
+      {
+        id: "rule_2",
+        source: "learned",
+        status: "active",
+        text: "Group architecture notes under ADRs",
+      },
+      {
+        id: "rule_3",
+        source: "learned",
+        status: "shadow",
+        text: "Remind before archiving stale runbooks",
+      },
+    ],
+    generating: false,
+    last_synthesized_at: "2026-12-20T06:00:00.000Z",
+    local_morning_hour: 7,
+    shadow_proactive_rules: 1,
+    timezone: "UTC",
+    ...overrides,
+  };
 }
 
 function makeEdition(
@@ -498,6 +538,22 @@ describe("dream-curation-model pure functions", () => {
       expect(active.latestSnapshotAssetCount).toBe(14);
       expect(active.latestSnapshotNote).toContain("distilled 4 workspace");
     }
+    const activeFromStatus = deriveDreamCurationSummary({
+      curationStatus: makeCurationStatus({
+        auto_nightly_enabled: false,
+        dreaming_rules:
+          null as unknown as PersonalPulseDreamCurationStatus["dreaming_rules"],
+      }),
+      snapshots: makeSnapshots(),
+    });
+    expect(activeFromStatus.kind).toBe("active");
+    if (activeFromStatus.kind === "active") {
+      expect(activeFromStatus.activeRuleCount).toBe(2);
+      expect(activeFromStatus.shadowRuleCount).toBe(1);
+      expect(activeFromStatus.cluesCount).toBe(2);
+      expect(activeFromStatus.autoNightlyEnabled).toBe(false);
+      expect(activeFromStatus.localMorningHour).toBe(7);
+    }
   });
 });
 
@@ -536,12 +592,21 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     };
   }
 
-  it("renders Simple active state with calm dot, plain language, zero jargon, and read-only link", async () => {
+  it("renders Simple active state via /dream-curation-status with calm dot, plain language, zero /moments calls, and read-only link", async () => {
     const runtime = createTestTeamHubRuntime();
+    let momentsCalls = 0;
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      () => {
+        momentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
@@ -553,10 +618,14 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(card.tagName).toBe("SECTION");
     expect(card).not.toHaveAttribute("role", "status");
     expect(within(card).queryByRole("status")).toBeNull();
+    expect(momentsCalls).toBe(0);
 
     const dot = card.querySelector("[data-calm-status='online']");
     expect(dot).not.toBeNull();
     expect(card).toHaveTextContent(translate(m.simpleRunningTitle));
+    expect(card).toHaveTextContent(
+      translate(v2m.wikiDreamAutoNightlySchedule, { time: "07:00" }),
+    );
     expect(card.textContent).not.toMatch(
       /dreaming_rules|clues_count|nightly_dreaming/i,
     );
@@ -575,8 +644,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
@@ -611,12 +680,44 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(rulesLink).not.toHaveAttribute("data-voice-risk");
   });
 
+  it("renders paused schedule and handles Go null dreaming_rules cleanly when auto_nightly_enabled is false", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          active_proactive_rules: 1,
+          auto_nightly_enabled: false,
+          clues_count: 0,
+          dreaming_rules:
+            null as unknown as PersonalPulseDreamCurationStatus["dreaming_rules"],
+          shadow_proactive_rules: 0,
+        }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
+      makeSnapshots({ items: [], total_count: 0 }),
+    );
+
+    renderCard({ runtime, simple: true, tenantId: "ten_1" });
+
+    const card = await screen.findByTestId("wiki-dream-curation-card");
+    expect(card).toHaveTextContent(translate(v2m.wikiDreamAutoNightlyPaused));
+    expect(within(card).queryByRole("status")).toBeNull();
+  });
+
   it("renders gentle quiet_empty standby state when both endpoints return zero activity", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition({ clues_count: 0, dreaming_rules: [] }),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          active_proactive_rules: 0,
+          clues_count: 0,
+          dreaming_rules: [],
+          shadow_proactive_rules: 0,
+        }),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots({ items: [], total_count: 0 }),
@@ -634,8 +735,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       teamHubErrorResponse(500, "INTERNAL", "Snapshots offline"),
@@ -655,8 +756,8 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => teamHubErrorResponse(500, "INTERNAL", "Moments offline"),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => teamHubErrorResponse(500, "INTERNAL", "Status offline"),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       teamHubErrorResponse(404, "NOT_FOUND", "Snapshots unavailable"),
@@ -677,28 +778,31 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
 
   it("never flashes stale tenant-a metrics when switching to tenant-b", async () => {
     const runtime = createTestTeamHubRuntime();
-    let resolveTenantBMoments: ((val: PersonalMomentsEdition) => void) | null =
-      null;
+    let resolveTenantBStatus:
+      | ((val: PersonalPulseDreamCurationStatus) => void)
+      | null = null;
     let resolveTenantBSnapshots:
       | ((val: RecoverySnapshotListResponse) => void)
       | null = null;
 
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
       ({ params }) => {
         if (params.tenantId === "tenant-a") {
-          return makeEdition({
+          return makeCurationStatus({
+            active_proactive_rules: 3,
             clues_count: 5,
             dreaming_rules: [
               { id: "r1", source: "learned", status: "active", text: "A1" },
               { id: "r2", source: "learned", status: "active", text: "A2" },
               { id: "r3", source: "learned", status: "active", text: "A3" },
             ],
+            shadow_proactive_rules: 0,
           });
         }
-        return new Promise<PersonalMomentsEdition>((resolve) => {
-          resolveTenantBMoments = resolve;
+        return new Promise<PersonalPulseDreamCurationStatus>((resolve) => {
+          resolveTenantBStatus = resolve;
         });
       },
     );
@@ -749,13 +853,18 @@ describe("DreamCurationCard states, modes, degradation, and tenant isolation", (
     expect(screen.queryByText("3 active rules")).toBeNull();
 
     await waitFor(() => {
-      expect(resolveTenantBMoments).not.toBeNull();
+      expect(resolveTenantBStatus).not.toBeNull();
       expect(resolveTenantBSnapshots).not.toBeNull();
     });
 
     await act(async () => {
-      resolveTenantBMoments?.(
-        makeEdition({ clues_count: 0, dreaming_rules: [] }),
+      resolveTenantBStatus?.(
+        makeCurationStatus({
+          active_proactive_rules: 0,
+          clues_count: 0,
+          dreaming_rules: [],
+          shadow_proactive_rules: 0,
+        }),
       );
       resolveTenantBSnapshots?.(makeSnapshots({ items: [], total_count: 0 }));
     });
@@ -784,8 +893,8 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
     });
     runtime.server.on(
       "GET",
-      "/v0/tenants/{tenantId}/personal-pulse/moments",
-      () => makeEdition(),
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => makeCurationStatus(),
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () =>
       makeSnapshots(),
