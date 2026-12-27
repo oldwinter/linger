@@ -10,6 +10,7 @@ import type {
 export interface GlobalDictationClipboard {
   readText(): string | Promise<string>;
   writeText(text: string): void | Promise<void>;
+  availableFormats?(): readonly string[] | Promise<readonly string[]>;
 }
 
 export interface LastDictationMemoryMetadata {

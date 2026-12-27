@@ -89,6 +89,10 @@ export function wireGlobalDictation(
   const clipboardAdapter = {
     readText: () => clipboard.readText(),
     writeText: (text: string) => clipboard.writeText(text),
+    availableFormats: async () => {
+      const items = await clipboard.read();
+      return items.flatMap((item) => [...item.types]);
+    },
   };
 
   const controllerRef: { current?: GlobalDictationController } = {};

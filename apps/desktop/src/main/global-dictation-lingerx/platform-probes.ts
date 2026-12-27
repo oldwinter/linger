@@ -2,9 +2,15 @@
 // Global Dictation (Anarlog Wave 2 PR-W2-B2).
 // - Guard 3 (Fail-Closed): Detects password / secure input fields across macOS
 //   (IsSecureEventInputEnabled + AXSecureTextField), Windows (UI Automation
-//   IsPassword), and Linux (AT-SPI password role / honest capability check).
-//   Any secure detection OR ambiguous probe error fails closed so keystrokes
-//   and paste events are NEVER sent into password fields.
+//   IsPassword), and Linux (AT-SPI password-text role). Any secure detection
+//   OR ambiguous probe error fails closed so keystrokes and paste events are
+//   NEVER sent into password fields.
+// - Atomic TOCTOU defense: macOS JXA and Windows PowerShell paste scripts
+//   re-verify secure-input and editable focus inline immediately before
+//   emitting Cmd+V / Ctrl+V in the same execution.
+// - Clipboard safety: Inspects available formats and reads existing text BEFORE
+//   mutating the clipboard; refuses to clobber non-text/rich clipboard formats
+//   or unreadable clipboards and retries restore with explicit failure notice.
 // - Security hygiene: Never passes dictated text in CLI arguments (`argv`);
 //   all child spawns pass explicit `windowsHide: true`.
 
@@ -14,6 +20,8 @@ import type { GlobalDictationClipboard } from "./memory-buffer.js";
 
 const PROBE_TIMEOUT_MS = 1_500;
 const INJECT_TIMEOUT_MS = 2_500;
+const DEFAULT_RESTORE_RETRY_ATTEMPTS = 2;
+const DEFAULT_RESTORE_RETRY_DELAY_MS = 15;
 
 export type GlobalDictationFocusStatus =
   | "editable"
@@ -45,17 +53,20 @@ export type GlobalDictationInjectFailureReason =
   | "accessibility_permission_missing"
   | "focus_lost"
   | "no_editable_target"
+  | "clipboard_preserve_failed"
   | "injection_failed";
 
 export type GlobalDictationInjectResult =
   | {
       readonly ok: true;
       readonly method: "paste_restore" | "accessibility_insert";
+      readonly clipboardRestoreFailed?: boolean;
     }
   | {
       readonly ok: false;
       readonly reason: GlobalDictationInjectFailureReason;
       readonly message: string;
+      readonly clipboardRestoreFailed?: boolean;
     };
 
 export interface GlobalDictationTextInjector {
@@ -67,6 +78,13 @@ export interface GlobalDictationTextInjector {
     },
   ): Promise<GlobalDictationInjectResult>;
 }
+
+export type HiddenExecFileFn = (
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
 
 const MAC_SECURE_ROLES = new Set([
   "axsecuretextfield",
@@ -84,6 +102,7 @@ const MAC_EDITABLE_ROLES = new Set([
 
 const LINUX_SECURE_ROLES = new Set([
   "password-text",
+  "password text",
   "role_password_text",
   "password",
 ]);
@@ -93,9 +112,45 @@ const LINUX_EDITABLE_ROLES = new Set([
   "entry",
   "terminal",
   "document-web",
+  "document web",
+  "document-text",
+  "document text",
   "paragraph",
   "combo-box",
+  "combo box",
 ]);
+
+const PLAIN_TEXT_CLIPBOARD_FORMATS = new Set([
+  "text/plain",
+  "public.utf8-plain-text",
+  "public.utf16-plain-text",
+  "nsstringpboardtype",
+  "cf_unicodetext",
+  "cf_text",
+  "utf8_string",
+  "string",
+  "text",
+]);
+
+/**
+ * Returns true ONLY when every advertised clipboard format can be losslessly
+ * preserved and restored via `clipboard.readText()` / `clipboard.writeText()`.
+ * Images, files, HTML, RTF, and custom binary/app formats return false so
+ * injection fails closed into the RAM fallback instead of clobbering user data.
+ */
+export function isLosslessPlainTextClipboard(
+  formats: readonly string[],
+): boolean {
+  for (const rawFormat of formats) {
+    const normalized = rawFormat.trim().toLowerCase();
+    if (!normalized) continue;
+    const baseType = normalized.split(";")[0]?.trim() ?? "";
+    if (!PLAIN_TEXT_CLIPBOARD_FORMATS.has(baseType)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function runHiddenExecFile(
   file: string,
@@ -122,6 +177,14 @@ function runHiddenExecFile(
         resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
       },
     );
+  });
+}
+
+function delayMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
   });
 }
 
@@ -320,7 +383,7 @@ export function parseWindowsFocusProbeOutput(
 
 /**
  * Pure parser for Linux AT-SPI focused-element JSON output.
- * Fails closed on password roles or ambiguous responses.
+ * Fails closed on password roles, AT-SPI unavailability, or ambiguous responses.
  */
 export function parseLinuxFocusProbeOutput(
   rawStdout: string,
@@ -345,6 +408,15 @@ export function parseLinuxFocusProbeOutput(
       status: "probe_error",
       isSecureInput: true,
       detail: "Failed to parse Linux focus probe output.",
+    };
+  }
+
+  if (parsed.unavailable === true) {
+    return {
+      status: "probe_error",
+      isSecureInput: true,
+      detail:
+        "Linux AT-SPI focus inspection is unavailable; failing closed to memory-only fallback.",
     };
   }
 
@@ -400,6 +472,87 @@ export function parseLinuxFocusProbeOutput(
   };
 }
 
+export type AtomicPasteOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: GlobalDictationInjectFailureReason;
+      readonly message: string;
+    };
+
+/**
+ * Pure parser for the atomic inline re-check + paste output emitted by
+ * `MAC_ATOMIC_PASTE_JXA` and `WINDOWS_ATOMIC_PASTE_PS`. Fails closed to
+ * `"secure_text_field"` on malformed or unrecognized responses.
+ */
+export function parseAtomicPasteOutput(rawStdout: string): AtomicPasteOutcome {
+  let parsed: Record<string, unknown>;
+  try {
+    const candidate: unknown = JSON.parse(rawStdout.trim());
+    if (
+      !candidate ||
+      typeof candidate !== "object" ||
+      Array.isArray(candidate)
+    ) {
+      return {
+        ok: false,
+        reason: "secure_text_field",
+        message: "Atomic secure-field re-check returned an unexpected payload.",
+      };
+    }
+    parsed = candidate as Record<string, unknown>;
+  } catch {
+    return {
+      ok: false,
+      reason: "secure_text_field",
+      message: "Atomic secure-field re-check output could not be parsed.",
+    };
+  }
+
+  switch (parsed.status) {
+    case "injected":
+      return { ok: true };
+    case "blocked_secure_input":
+      return {
+        ok: false,
+        reason: "secure_text_field",
+        message:
+          "Password or secure input field became active before insertion; paste aborted.",
+      };
+    case "permission_denied":
+      return {
+        ok: false,
+        reason: "accessibility_permission_missing",
+        message:
+          "Accessibility permission is required to insert text directly.",
+      };
+    case "focus_lost":
+      return {
+        ok: false,
+        reason: "focus_lost",
+        message: "Target window lost focus before insertion.",
+      };
+    case "not_editable":
+      return {
+        ok: false,
+        reason: "no_editable_target",
+        message: "Focused element is no longer editable.",
+      };
+    case "injection_failed":
+      return {
+        ok: false,
+        reason: "injection_failed",
+        message: "Could not insert dictated text into the target app.",
+      };
+    default:
+      return {
+        ok: false,
+        reason: "secure_text_field",
+        message: "Atomic secure-field re-check returned an ambiguous state.",
+      };
+  }
+}
+
 const MAC_PROBE_JXA = `
 ObjC.import('Carbon');
 ObjC.import('AppKit');
@@ -451,6 +604,71 @@ if (secure) {
 }
 `.trim();
 
+/**
+ * Atomic macOS JXA paste script: re-verifies `IsSecureEventInputEnabled` and
+ * focused `AXFocusedUIElement` role/subrole in the SAME execution immediately
+ * before sending Cmd+V so focus switching into a password box between the
+ * initial probe and injection can never receive pasted text.
+ */
+const MAC_ATOMIC_PASTE_JXA = `
+ObjC.import('Carbon');
+ObjC.import('AppKit');
+(function () {
+  if (Boolean($.IsSecureEventInputEnabled())) {
+    return JSON.stringify({ status: 'blocked_secure_input' });
+  }
+  const front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!front) {
+    return JSON.stringify({ status: 'focus_lost' });
+  }
+  let se;
+  let role = '';
+  let subrole = '';
+  try {
+    se = Application('System Events');
+    const procs = se.applicationProcesses.whose({ frontmost: true })();
+    if (procs.length === 0) {
+      return JSON.stringify({ status: 'focus_lost' });
+    }
+    const ui = procs[0].attributes.byName('AXFocusedUIElement').value();
+    if (!ui) {
+      return JSON.stringify({ status: 'focus_lost' });
+    }
+    try { role = String(ui.role() || '').toLowerCase(); } catch (e) {}
+    try { subrole = String(ui.subrole() || '').toLowerCase(); } catch (e) {}
+  } catch (err) {
+    const msg = String(err || '');
+    if (msg.indexOf('not allowed assistive access') !== -1 || msg.indexOf('-1719') !== -1 || msg.indexOf('-25211') !== -1) {
+      return JSON.stringify({ status: 'permission_denied' });
+    }
+    return JSON.stringify({ status: 'blocked_secure_input' });
+  }
+  if (
+    role === 'axsecuretextfield' ||
+    role === 'axpasswordfield' ||
+    role === 'axpassword' ||
+    subrole === 'axsecuretextfield' ||
+    subrole === 'axpasswordfield' ||
+    subrole === 'axpassword'
+  ) {
+    return JSON.stringify({ status: 'blocked_secure_input' });
+  }
+  const editableRoles = ['axtextfield', 'axtextarea', 'axsearchfield', 'axcombobox', 'axwebarea'];
+  if (editableRoles.indexOf(role) === -1) {
+    return JSON.stringify({ status: 'not_editable' });
+  }
+  if (Boolean($.IsSecureEventInputEnabled())) {
+    return JSON.stringify({ status: 'blocked_secure_input' });
+  }
+  try {
+    se.keystroke('v', { using: 'command down' });
+    return JSON.stringify({ status: 'injected' });
+  } catch (e) {
+    return JSON.stringify({ status: 'injection_failed' });
+  }
+})();
+`.trim();
+
 const WINDOWS_UIA_PROBE_PS = `
 Add-Type -AssemblyName UIAutomationClient | Out-Null
 try {
@@ -484,9 +702,157 @@ try {
 }
 `.trim();
 
+/**
+ * Atomic Windows UIA + SendKeys paste script: re-verifies
+ * `AutomationElement.FocusedElement.Current.IsPassword` and editable pattern
+ * in the SAME process immediately prior to `SendWait('^v')`.
+ */
+const WINDOWS_ATOMIC_PASTE_PS = `
+Add-Type -AssemblyName UIAutomationClient | Out-Null
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+try {
+  $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+  if ($null -eq $el) {
+    @{ status = 'focus_lost' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  $cur = $el.Current
+  if ([bool]$cur.IsPassword) {
+    @{ status = 'blocked_secure_input' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  $ctrlType = $cur.ControlType.ProgrammaticName
+  $editable = $false
+  if ($cur.IsEnabled) {
+    $valPat = $null
+    $txtPat = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
+      $editable = -not [bool]$valPat.Current.IsReadOnly
+    } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$txtPat)) {
+      $editable = $ctrlType -like '*Edit*' -or $ctrlType -like '*Document*'
+    }
+  }
+  if (-not $editable) {
+    @{ status = 'not_editable' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  $recheck = [System.Windows.Automation.AutomationElement]::FocusedElement
+  if ($null -eq $recheck) {
+    @{ status = 'focus_lost' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  if ([bool]$recheck.Current.IsPassword) {
+    @{ status = 'blocked_secure_input' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  @{ status = 'injected' } | ConvertTo-Json -Compress
+} catch {
+  @{ status = 'blocked_secure_input' } | ConvertTo-Json -Compress
+}
+`.trim();
+
+/**
+ * Bounded read-only Linux AT-SPI2 focus & password-field probe via `pyatspi`.
+ * Visits at most a capped number of nodes inside active windows so it stays
+ * fast and deterministic; reports `unavailable: true` when AT-SPI or pyatspi
+ * is absent so callers fail closed cleanly to the RAM fallback.
+ */
+const LINUX_ATSPI_PROBE_PY = `
+import json
+import sys
+
+try:
+    import pyatspi
+except Exception:
+    print(json.dumps({"unavailable": True}))
+    sys.exit(0)
+
+MAX_NODES = 256
+
+def find_focused(root, budget):
+    stack = [root]
+    visited = 0
+    while stack and visited < budget:
+        node = stack.pop()
+        if node is None:
+            continue
+        visited += 1
+        try:
+            state = node.getState()
+            if state.contains(pyatspi.STATE_FOCUSED):
+                return node
+        except Exception:
+            continue
+        try:
+            count = min(node.childCount, 32)
+            for idx in range(count - 1, -1, -1):
+                stack.append(node.getChildAtIndex(idx))
+        except Exception:
+            pass
+    return None
+
+try:
+    desktop = pyatspi.Registry.getDesktop(0)
+    focused = None
+    app_name = ""
+    for app in desktop:
+        if app is None:
+            continue
+        try:
+            for win in app:
+                if win is None:
+                    continue
+                st = win.getState()
+                if st.contains(pyatspi.STATE_ACTIVE) or st.contains(pyatspi.STATE_FOCUSED):
+                    app_name = str(app.name or "")
+                    focused = find_focused(win, MAX_NODES)
+                    if focused is not None:
+                        break
+            if focused is not None:
+                break
+        except Exception:
+            continue
+    if focused is None:
+        print(json.dumps({"hasFocus": False, "isPassword": False, "editable": False}))
+        sys.exit(0)
+    role = str(focused.getRoleName() or "").strip().lower()
+    state = focused.getState()
+    is_password = role in ("password text", "password-text", "role_password_text", "password")
+    editable = (not is_password) and (
+        state.contains(pyatspi.STATE_EDITABLE)
+        or role in ("text", "entry", "terminal", "document web", "document-web", "document text", "document-text", "paragraph", "combo box", "combo-box")
+    )
+    print(json.dumps({
+        "hasFocus": True,
+        "isPassword": is_password,
+        "editable": editable,
+        "role": role,
+        "appName": app_name,
+    }))
+except Exception:
+    print(json.dumps({"unavailable": True}))
+`.trim();
+
+export interface DefaultPlatformProbeOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly execCommand?: HiddenExecFileFn;
+  readonly timeoutMs?: number;
+}
+
 export function createDefaultPlatformProbe(
-  platform: NodeJS.Platform = process.platform,
+  platformOrOptions:
+    | NodeJS.Platform
+    | DefaultPlatformProbeOptions = process.platform,
 ): GlobalDictationPlatformProbe {
+  const options: DefaultPlatformProbeOptions =
+    typeof platformOrOptions === "string"
+      ? { platform: platformOrOptions }
+      : platformOrOptions;
+  const platform = options.platform ?? process.platform;
+  const execCommand = options.execCommand ?? runHiddenExecFile;
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
+
   if (platform === "darwin") {
     return {
       platform,
@@ -494,10 +860,10 @@ export function createDefaultPlatformProbe(
       textInjectionSupported: true,
       async probeFocusTarget(signal) {
         try {
-          const { stdout } = await runHiddenExecFile(
+          const { stdout } = await execCommand(
             "/usr/bin/osascript",
             ["-l", "JavaScript", "-e", MAC_PROBE_JXA],
-            PROBE_TIMEOUT_MS,
+            timeoutMs,
             signal,
           );
           return parseMacFocusProbeOutput(stdout);
@@ -519,7 +885,7 @@ export function createDefaultPlatformProbe(
       textInjectionSupported: true,
       async probeFocusTarget(signal) {
         try {
-          const { stdout } = await runHiddenExecFile(
+          const { stdout } = await execCommand(
             "powershell.exe",
             [
               "-NoProfile",
@@ -529,7 +895,7 @@ export function createDefaultPlatformProbe(
               "-Command",
               WINDOWS_UIA_PROBE_PS,
             ],
-            PROBE_TIMEOUT_MS,
+            timeoutMs,
             signal,
           );
           return parseWindowsFocusProbeOutput(stdout);
@@ -544,35 +910,85 @@ export function createDefaultPlatformProbe(
     };
   }
 
-  // Linux: AT-SPI accessibility / Wayland secure-input probing is not
-  // guaranteed across compositors; report capability honestly and fail closed
-  // into the safe RAM-only copy fallback rather than injecting blindly.
+  // Linux: attempts bounded AT-SPI2 inspection for focused password / editable
+  // roles and fails closed if AT-SPI or python3/pyatspi is unavailable. Direct
+  // cross-app keystroke injection remains disabled (`textInjectionSupported:
+  // false`) so dictated text lands safely in RAM `copyLastDictation()`.
   return {
     platform,
-    secureInputProbeSupported: false,
+    secureInputProbeSupported: true,
     textInjectionSupported: false,
-    async probeFocusTarget() {
-      return {
-        status: "not_editable",
-        isSecureInput: false,
-        detail:
-          "Direct cross-app text injection is unavailable on this Linux desktop session; use Copy Last Dictation.",
-      };
+    async probeFocusTarget(signal) {
+      try {
+        const { stdout } = await execCommand(
+          "python3",
+          ["-c", LINUX_ATSPI_PROBE_PY],
+          timeoutMs,
+          signal,
+        );
+        return parseLinuxFocusProbeOutput(stdout);
+      } catch {
+        return {
+          status: "probe_error",
+          isSecureInput: true,
+          detail:
+            "Linux AT-SPI focus probe failed or timed out; failing closed to memory-only fallback.",
+        };
+      }
     },
   };
 }
 
-/**
- * Safe clipboard-preserving paste injector. Never passes dictated text through
- * command-line arguments (`argv`), restores the prior clipboard contents after
- * pasting, and fails gracefully into Guard 4 RAM fallback on any OS error.
- */
-export function createDefaultTextInjector(options: {
+export interface DefaultTextInjectorOptions {
   readonly platform?: NodeJS.Platform;
   readonly clipboard: GlobalDictationClipboard;
-}): GlobalDictationTextInjector {
+  readonly execCommand?: HiddenExecFileFn;
+  readonly timeoutMs?: number;
+  readonly restoreRetryAttempts?: number;
+  readonly restoreRetryDelayMs?: number;
+}
+
+/**
+ * Safe clipboard-preserving atomic paste injector:
+ * 1. Inspects available clipboard formats & reads existing plain text BEFORE
+ *    mutating the clipboard — fails closed into Guard 4 RAM fallback if reading
+ *    fails or if non-plain-text formats (images, files, HTML/RTF) would be lost.
+ * 2. Runs an inline secure-field + editable focus re-check inside the SAME OS
+ *    script immediately before emitting Cmd+V / Ctrl+V (eliminating probe-to-paste
+ *    TOCTOU races).
+ * 3. Restores the exact saved clipboard text with bounded retry and surfaces
+ *    an explicit warning flag if restore still fails (never overwriting a saved
+ *    value with `""`).
+ */
+export function createDefaultTextInjector(
+  options: DefaultTextInjectorOptions,
+): GlobalDictationTextInjector {
   const platform = options.platform ?? process.platform;
   const clipboard = options.clipboard;
+  const execCommand = options.execCommand ?? runHiddenExecFile;
+  const timeoutMs = options.timeoutMs ?? INJECT_TIMEOUT_MS;
+  const restoreRetryAttempts = Math.max(
+    0,
+    options.restoreRetryAttempts ?? DEFAULT_RESTORE_RETRY_ATTEMPTS,
+  );
+  const restoreRetryDelayMs = Math.max(
+    0,
+    options.restoreRetryDelayMs ?? DEFAULT_RESTORE_RETRY_DELAY_MS,
+  );
+
+  async function restoreClipboardBounded(savedText: string): Promise<boolean> {
+    for (let attempt = 0; attempt <= restoreRetryAttempts; attempt += 1) {
+      try {
+        await clipboard.writeText(savedText);
+        return true;
+      } catch {
+        if (attempt < restoreRetryAttempts) {
+          await delayMs(restoreRetryDelayMs);
+        }
+      }
+    }
+    return false;
+  }
 
   return {
     async injectText(text, injectOpts): Promise<GlobalDictationInjectResult> {
@@ -589,55 +1005,112 @@ export function createDefaultTextInjector(options: {
         };
       }
 
-      let previousClipboard: string;
-      try {
-        previousClipboard = await clipboard.readText();
-      } catch {
-        previousClipboard = "";
+      // P1-1: Verify clipboard formats BEFORE touching clipboard so images,
+      // files, or rich formats are never clobbered.
+      if (typeof clipboard.availableFormats === "function") {
+        let formats: readonly string[];
+        try {
+          formats = await clipboard.availableFormats();
+        } catch {
+          return {
+            ok: false,
+            reason: "clipboard_preserve_failed",
+            message:
+              "Could not inspect current clipboard formats; clipboard left untouched.",
+          };
+        }
+        if (!isLosslessPlainTextClipboard(formats)) {
+          return {
+            ok: false,
+            reason: "clipboard_preserve_failed",
+            message:
+              "Clipboard contains rich or non-text data; clipboard left untouched.",
+          };
+        }
       }
 
+      // P1-1: Fail closed if reading existing plain text throws; never fall
+      // back to "" and destroy user clipboard contents.
+      let previousClipboard: string;
       try {
-        await clipboard.writeText(text);
-        if (platform === "darwin") {
-          await runHiddenExecFile(
-            "/usr/bin/osascript",
-            [
-              "-e",
-              'tell application "System Events" to keystroke "v" using command down',
-            ],
-            INJECT_TIMEOUT_MS,
-            injectOpts?.signal,
-          );
-        } else {
-          await runHiddenExecFile(
-            "powershell.exe",
-            [
-              "-NoProfile",
-              "-NonInteractive",
-              "-Command",
-              "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')",
-            ],
-            INJECT_TIMEOUT_MS,
-            injectOpts?.signal,
-          );
+        const read = await clipboard.readText();
+        if (typeof read !== "string") {
+          return {
+            ok: false,
+            reason: "clipboard_preserve_failed",
+            message:
+              "Existing clipboard text could not be read safely; clipboard left untouched.",
+          };
         }
-        return { ok: true, method: "paste_restore" };
+        previousClipboard = read;
       } catch {
         return {
+          ok: false,
+          reason: "clipboard_preserve_failed",
+          message:
+            "Existing clipboard text could not be read safely; clipboard left untouched.",
+        };
+      }
+
+      let wroteDictationText = false;
+      let outcome: AtomicPasteOutcome;
+      try {
+        await clipboard.writeText(text);
+        wroteDictationText = true;
+        const { stdout } =
+          platform === "darwin"
+            ? await execCommand(
+                "/usr/bin/osascript",
+                ["-l", "JavaScript", "-e", MAC_ATOMIC_PASTE_JXA],
+                timeoutMs,
+                injectOpts?.signal,
+              )
+            : await execCommand(
+                "powershell.exe",
+                [
+                  "-NoProfile",
+                  "-NonInteractive",
+                  "-ExecutionPolicy",
+                  "Bypass",
+                  "-Command",
+                  WINDOWS_ATOMIC_PASTE_PS,
+                ],
+                timeoutMs,
+                injectOpts?.signal,
+              );
+        outcome = parseAtomicPasteOutput(stdout);
+      } catch {
+        outcome = {
           ok: false,
           reason: "injection_failed",
           message: "Could not insert dictated text into the target app.",
         };
-      } finally {
-        // Restore the user's previous clipboard contents best-effort.
-        try {
-          if (previousClipboard !== text) {
-            await clipboard.writeText(previousClipboard);
-          }
-        } catch {
-          // Best-effort restore.
+      }
+
+      let clipboardRestoreFailed = false;
+      if (wroteDictationText && previousClipboard !== text) {
+        const restored = await restoreClipboardBounded(previousClipboard);
+        if (!restored) {
+          clipboardRestoreFailed = true;
         }
       }
+
+      if (outcome.ok) {
+        return {
+          ok: true,
+          method: "paste_restore",
+          ...(clipboardRestoreFailed ? { clipboardRestoreFailed: true } : {}),
+        };
+      }
+
+      return {
+        ok: false,
+        reason: outcome.reason,
+        message: clipboardRestoreFailed
+          ? `${outcome.message} Previous clipboard could not be restored automatically.`
+          : outcome.message,
+        ...(clipboardRestoreFailed ? { clipboardRestoreFailed: true } : {}),
+      };
     },
   };
 }

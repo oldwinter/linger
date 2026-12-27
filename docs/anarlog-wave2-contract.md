@@ -125,6 +125,7 @@ export type GlobalDictationBlockedReason =
   | "microphone_permission_missing"
   | "focus_lost"
   | "no_editable_target"
+  | "clipboard_preserve_failed"
   | "injection_failed"
   | "max_duration_reached"
   | "shortcut_reserved"
@@ -236,6 +237,8 @@ transcribing
 injecting
   ├─(macOS accessibility != granted)──▶ fallback_memory_only (accessibility_permission_missing)
   ├─(secure field OR ambiguous probe error)──▶ fallback_memory_only (secure_text_field, NEVER injects)
+  ├─(clipboard unreadable OR non-text/rich format)──▶ fallback_memory_only (clipboard_preserve_failed, clipboard untouched)
+  ├─(atomic pre-paste re-check detects secure field)──▶ fallback_memory_only (secure_text_field, paste aborted, clipboard restored)
   ├─(no_focus | not_editable | injection_failed)──▶ fallback_memory_only
   └─(verified editable + inject ok)──▶ idle (RAM fallback cleared, capsule hidden)
 
@@ -247,14 +250,15 @@ fallback_memory_only
 
 ### B2.6 Mandatory Fail-Closed Security & Privacy Invariants
 
-1. **Guard 1 — 5-Minute Auto-Circuit-Breaker (`MAX_DICTATION_DURATION_MS = 300_000`)**: Every listening session arms a hard 300,000 ms timer that automatically stops microphone capture and finalizes cleanly (`stopReason: "max_duration_reached"`), preventing accidental open-mic capture.
+1. **Guard 1 — 5-Minute Auto-Circuit-Breaker (`MAX_DICTATION_DURATION_MS = 300_000`)**: Every listening session arms a hard 300,000 ms timer that automatically stops microphone capture and finalizes cleanly (`stopReason: "max_duration_reached"`), preventing accidental open-mic capture. Audio recorder child termination sends `SIGTERM` to the recorder process group, escalates to `SIGKILL` after a bounded grace period (`1500 ms` default) if the child ignores `SIGTERM`, and awaits bounded exit on stop/dispose so the microphone handle cannot stay pinned open.
 2. **Guard 2 — Mutual Exclusion with Active Meeting Recording**: Subscribed to `WindowManager`'s floating meeting recording window (`meeting-recording.changed`) and live recording monitor. Refuses to start when a meeting recording is active and immediately preempts mid-dictation without injecting partial text (`blockedReason: "meeting_recording_active"`).
-3. **Guard 3 — OS Password / Secure Input Field Hard Exclusion (Fail-Closed)**:
-   - macOS checks `IsSecureEventInputEnabled` and focused `AXSecureTextField` / `AXPasswordField` role & subrole.
-   - Windows checks UI Automation `AutomationElement.FocusedElement.Current.IsPassword`.
-   - Linux probes AT-SPI password roles and reports capability honestly (`textInjectionSupported: false` when safe probing is unavailable).
-   - **Fail-Closed Rule**: Any explicit secure/password detection OR probe timeout/exception/malformed output immediately blocks text injection (`blockedReason: "secure_text_field"`), never invokes the OS keystroke/paste injector, and routes the text to the RAM-only fallback.
-4. **Guard 4 — Focus-Loss / Injection-Failure RAM-Only Fallback & Zeroization**:
+3. **Guard 3 — OS Password / Secure Input Field Hard Exclusion (Fail-Closed + Atomic TOCTOU Guard)**:
+   - macOS checks `IsSecureEventInputEnabled` and focused `AXSecureTextField` / `AXPasswordField` role & subrole during pre-check **and** atomically re-verifies both inside the same JXA execution immediately prior to sending `Cmd+V`.
+   - Windows checks UI Automation `AutomationElement.FocusedElement.Current.IsPassword` and editable patterns during pre-check **and** atomically re-verifies both inside the same PowerShell execution immediately prior to `SendKeys("^v")`.
+   - Linux runs a bounded read-only AT-SPI2 (`pyatspi`) probe inspecting focused accessible roles (`password text` / `password-text` -> `secure_text_field`, editable roles -> `editable`, non-editable -> `not_editable`; fails closed to `probe_error` / `secure_text_field` whenever `pyatspi` or AT-SPI is unavailable, errors, or times out). Direct cross-app keystroke injection reports `textInjectionSupported: false` on Linux so dictated text safely lands in the RAM-only `copyLastDictation()` fallback.
+   - **Fail-Closed Rule**: Any explicit secure/password detection, atomic pre-paste abort, or probe timeout/exception/malformed output immediately blocks text injection (`blockedReason: "secure_text_field"`), never pastes into the password field, restores prior clipboard contents if mutated, and routes the text to the RAM-only fallback.
+4. **Guard 4 — Clipboard Preservation, Focus-Loss / Injection-Failure RAM-Only Fallback & Zeroization**:
+   - Before writing dictated text to the clipboard for paste injection, inspects `clipboard.availableFormats()` and reads existing text; refuses to mutate the clipboard (`blockedReason: "clipboard_preserve_failed"`) whenever reading throws or non-plain-text formats (images, files, HTML, RTF) would be lost, and retries clipboard restore with explicit warning (`clipboardRestoreFailed`) if post-paste restoration fails.
    - Retains only the single most recent dictated string in a process-RAM `Uint8Array` buffer (`LastDictationMemoryBuffer`).
    - Broadcast state snapshots (`getState()` / `subscribeState`) expose only `hasLastDictation: boolean` and `lastDictationCharCount: number`, with `previewText: ""` during fallback so raw fallback text never leaks over status broadcasts.
    - Immediately overwrites the backing `Uint8Array` with `0` bytes (`zeroize()`) when dictation is disabled (`enabled: false`), explicitly cleared (`clearLastDictation()`), replaced by a newer fallback or successful direct injection, or when the app quits (`before-quit`, `will-quit`, `ModuleHost.stop()`, `process.once("exit")`).

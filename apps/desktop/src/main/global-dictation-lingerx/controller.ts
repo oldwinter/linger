@@ -52,6 +52,8 @@ const ELAPSED_TICK_MS = 1_000;
 export interface GlobalDictationAudioCaptureSession {
   stop(): Promise<Buffer | null>;
   cancel(): void;
+  /** Optional bounded promise resolving once the recorder process has exited. */
+  waitForExit?(): Promise<void>;
 }
 
 export interface GlobalDictationAudioCapture {
@@ -247,7 +249,11 @@ export class GlobalDictationController implements Module {
   }
 
   async stop(): Promise<void> {
+    const capture = this.#activeSession?.capture;
     this.zeroizeAndDispose();
+    if (capture?.waitForExit) {
+      await capture.waitForExit().catch(() => undefined);
+    }
   }
 
   /**
@@ -1130,6 +1136,22 @@ export class GlobalDictationController implements Module {
     }
 
     if (!injectResult.ok) {
+      if (injectResult.reason === "secure_text_field") {
+        this.#ctx?.log.warn("global_dictation.secure_field_blocked", {
+          probe_status: "atomic_recheck_blocked",
+          clipboard_restore_failed: Boolean(
+            injectResult.clipboardRestoreFailed,
+          ),
+        });
+      } else if (injectResult.reason === "clipboard_preserve_failed") {
+        this.#ctx?.log.warn("global_dictation.clipboard_preserve_failed", {
+          reason: "clipboard_preserve_failed",
+        });
+      } else if (injectResult.clipboardRestoreFailed) {
+        this.#ctx?.log.warn("global_dictation.clipboard_restore_failed", {
+          reason: injectResult.reason,
+        });
+      }
       return this.#enterMemoryFallback(
         finalText,
         injectResult.reason,
@@ -1144,8 +1166,14 @@ export class GlobalDictationController implements Module {
     this.#state = this.#settings.enabled ? "idle" : "disabled";
     this.#blockedReason =
       reason === "max_duration_reached" ? "max_duration_reached" : null;
-    this.#noticeMessage =
-      reason === "max_duration_reached"
+    if (injectResult.clipboardRestoreFailed) {
+      this.#ctx?.log.warn("global_dictation.clipboard_restore_failed", {
+        reason: "post_paste_restore_failed",
+      });
+    }
+    this.#noticeMessage = injectResult.clipboardRestoreFailed
+      ? "Inserted text, but could not restore your previous clipboard contents."
+      : reason === "max_duration_reached"
         ? "Dictation stopped automatically after the 5-minute limit and inserted your text."
         : null;
     this.#capsuleView?.hide();

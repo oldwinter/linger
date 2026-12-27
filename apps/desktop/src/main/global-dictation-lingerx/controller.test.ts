@@ -1,5 +1,8 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +19,7 @@ import { EventBus, ModuleHost } from "../modules.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import { tempDirectory } from "../test-support.js";
 import type { GlobalDictationAsrClient } from "./asr-client.js";
+import { createDefaultAudioCapture } from "./audio-capture.js";
 import type {
   GlobalDictationCapsulePayload,
   GlobalDictationCapsuleView,
@@ -25,11 +29,12 @@ import {
   type GlobalDictationAudioCapture,
   type GlobalDictationEscapeHook,
 } from "./controller.js";
-import type {
-  GlobalDictationFocusProbeResult,
-  GlobalDictationInjectResult,
-  GlobalDictationPlatformProbe,
-  GlobalDictationTextInjector,
+import {
+  createDefaultTextInjector,
+  type GlobalDictationFocusProbeResult,
+  type GlobalDictationInjectResult,
+  type GlobalDictationPlatformProbe,
+  type GlobalDictationTextInjector,
 } from "./platform-probes.js";
 
 function readAllFilesRecursively(dir: string): string {
@@ -792,5 +797,252 @@ describe("GlobalDictationController", () => {
       ),
       { numRuns: 30 },
     );
+  });
+
+  it("R2 regression: P1-1 clipboard preservation & P1-2 TOCTOU focus switch into password field fall back cleanly to RAM without paste", async () => {
+    const userDataDir = tempDirectory();
+    const config = new ConfigStore(path.join(userDataDir, "config.json"));
+    const bus = new EventBus();
+    const logs: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    const log: Logger = {
+      info: (event, fields) => logs.push({ event, fields }),
+      warn: (event, fields) => logs.push({ event, fields }),
+      error: (event, fields) => logs.push({ event, fields }),
+    };
+
+    let clipboardText = "user-important-clipboard";
+    let clipboardFormats: readonly string[] = ["text/plain"];
+    let clipboardReadThrows = false;
+    const writeTextSpy = vi.fn((text: string) => {
+      clipboardText = text;
+    });
+    const clipboard = {
+      availableFormats: () => clipboardFormats,
+      readText: () => {
+        if (clipboardReadThrows) throw new Error("clipboard read failed");
+        return clipboardText;
+      },
+      writeText: writeTextSpy,
+    };
+
+    // Initial probe reports editable, but atomic paste detects focus switched to password box.
+    const execCommand = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "blocked_secure_input" }),
+      stderr: "",
+    }));
+    const injector = createDefaultTextInjector({
+      platform: "darwin",
+      clipboard,
+      execCommand,
+    });
+
+    const controller = new GlobalDictationController({
+      platform: "darwin",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR (SenseVoice)",
+        }),
+        transcribe: async () => ({
+          text: "toctou-protected-text",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR (SenseVoice)",
+        }),
+      },
+      platformProbe: {
+        platform: "darwin",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+          appName: "Notes",
+        }),
+      },
+      textInjector: injector,
+      clipboard,
+      audioCapture: {
+        start: async () => ({
+          stop: async () => Buffer.from("RIFF_WAV"),
+          cancel: () => undefined,
+        }),
+      },
+      permissions: {
+        permissions: {
+          status: () => [
+            {
+              id: "screen_recording",
+              state: "granted",
+              relaunch_required: false,
+            },
+            {
+              id: "accessibility",
+              state: "granted",
+              relaunch_required: false,
+            },
+            {
+              id: "microphone",
+              state: "granted",
+              relaunch_required: false,
+            },
+          ],
+          prompt: vi.fn(async () => []),
+          openSettings: vi.fn(async () => []),
+        },
+        openExternal: vi.fn(async () => undefined),
+        relaunch: vi.fn(),
+      },
+    });
+    const host = new ModuleHost([controller], { config, log, bus });
+    await host.start();
+    controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    // Case 1 (P1-2 TOCTOU): Initial probe was editable, focus jumped to password before paste.
+    await controller.handleShortcutPress();
+    const toctouRes = await controller.handleShortcutRelease();
+    expect(toctouRes.ok).toBe(false);
+    expect(toctouRes.blockedReason).toBe("secure_text_field");
+    expect(toctouRes.state.state).toBe("fallback_memory_only");
+    expect(toctouRes.state.hasLastDictation).toBe(true);
+    expect(clipboardText).toBe("user-important-clipboard");
+
+    // Case 2 (P1-1 image clipboard): Refuse to clobber image/png; never call writeText.
+    writeTextSpy.mockClear();
+    execCommand.mockClear();
+    clipboardFormats = ["image/png"];
+    await controller.handleShortcutPress();
+    const imageRes = await controller.handleShortcutRelease();
+    expect(imageRes.ok).toBe(false);
+    expect(imageRes.blockedReason).toBe("clipboard_preserve_failed");
+    expect(imageRes.state.state).toBe("fallback_memory_only");
+    expect(writeTextSpy).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+
+    // Case 3 (P1-1 readText throws): Refuse to mutate clipboard; never call writeText.
+    clipboardFormats = ["text/plain"];
+    clipboardReadThrows = true;
+    await controller.handleShortcutPress();
+    const readErrRes = await controller.handleShortcutRelease();
+    expect(readErrRes.ok).toBe(false);
+    expect(readErrRes.blockedReason).toBe("clipboard_preserve_failed");
+    expect(writeTextSpy).not.toHaveBeenCalled();
+
+    // Verify RAM fallback copy still works once clipboard is readable again.
+    clipboardReadThrows = false;
+    const copied = await controller.copyLastDictation();
+    expect(copied.ok).toBe(true);
+    expect(clipboardText).toBe("toctou-protected-text");
+
+    await host.stop("quit");
+  });
+
+  it("R2 regression: P1-3 escalates SIGTERM -> SIGKILL for hung recorder across circuit breaker, meeting preemption, and dispose", async () => {
+    vi.useFakeTimers();
+    const signalsByPid = new Map<number, NodeJS.Signals[]>();
+    let nextPid = 7000;
+
+    const audioCapture = createDefaultAudioCapture({
+      platform: "darwin",
+      sigkillGraceMs: 200,
+      exitWaitTimeoutMs: 1_000,
+      spawnImpl: () => {
+        const pid = ++nextPid;
+        const emitter = new EventEmitter();
+        const stdout = new PassThrough();
+        let exitCode: number | null = null;
+        let signalCode: NodeJS.Signals | null = null;
+        const child = Object.assign(emitter, {
+          pid,
+          stdout,
+          get exitCode() {
+            return exitCode;
+          },
+          get signalCode() {
+            return signalCode;
+          },
+          killed: false,
+          kill: vi.fn((sig?: NodeJS.Signals | number) => {
+            const resolved: NodeJS.Signals =
+              typeof sig === "string" ? sig : "SIGTERM";
+            const list = signalsByPid.get(pid) ?? [];
+            list.push(resolved);
+            signalsByPid.set(pid, list);
+            if (resolved === "SIGKILL") {
+              signalCode = "SIGKILL";
+              exitCode = null;
+              emitter.emit("exit", null, "SIGKILL");
+              emitter.emit("close", null, "SIGKILL");
+            }
+            return true;
+          }),
+        }) as unknown as ChildProcess;
+        queueMicrotask(() => emitter.emit("spawn"));
+        return child;
+      },
+      killProcessGroup: () => {
+        // Force fallback to child.kill so fake child emits exit on SIGKILL.
+        throw new Error("ESRCH");
+      },
+    });
+
+    const userDataDir = tempDirectory();
+    const config = new ConfigStore(path.join(userDataDir, "config.json"));
+    const bus = new EventBus();
+    const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const controller = new GlobalDictationController({
+      platform: "darwin",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "darwin",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+        }),
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard: { readText: () => "", writeText: () => undefined },
+      audioCapture,
+    });
+    const host = new ModuleHost([controller], { config, log, bus });
+    await host.start();
+    controller.updateSettings({ enabled: true, mode: "hands_free" });
+
+    // 1. 5-minute circuit breaker escalates hung child #1 to SIGKILL.
+    await controller.handleShortcutPress();
+    const pid1 = nextPid;
+    await vi.advanceTimersByTimeAsync(GLOBAL_DICTATION_MAX_DURATION_MS + 200);
+    expect(signalsByPid.get(pid1)).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // 2. Meeting recording preemption escalates hung child #2 to SIGKILL.
+    await controller.handleShortcutPress();
+    const pid2 = nextPid;
+    bus.emit("meeting-recording.changed", true);
+    expect(signalsByPid.get(pid2)).toEqual(["SIGTERM"]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(signalsByPid.get(pid2)).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // 3. App quit / host.stop() escalates hung child #3 to SIGKILL and waits for exit.
+    bus.emit("meeting-recording.changed", false);
+    await controller.handleShortcutPress();
+    const pid3 = nextPid;
+    const stopPromise = host.stop("quit");
+    expect(signalsByPid.get(pid3)).toEqual(["SIGTERM"]);
+    await vi.advanceTimersByTimeAsync(200);
+    await stopPromise;
+    expect(signalsByPid.get(pid3)).toEqual(["SIGTERM", "SIGKILL"]);
   });
 });

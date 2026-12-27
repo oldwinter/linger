@@ -31,6 +31,7 @@ export const GLOBAL_DICTATION_BLOCKED_REASONS = [
   "microphone_permission_missing",
   "focus_lost",
   "no_editable_target",
+  "clipboard_preserve_failed",
   "injection_failed",
   "max_duration_reached",
   "shortcut_reserved",
