@@ -918,4 +918,181 @@ describe("teamhub skills preflight governance command", () => {
     expect(allowedBody.required_max_tier).toBe("A");
     expect(allowedBody.missing_capabilities).toEqual([]);
   });
+
+  it("permits server-legacy external-taint actions (message send, task create, channel reply-prepare, apps execute) under allowed_tiers=[tier_a,legacy] while blocking genuine Tier B/C, manifest min_tier, and read_only_sweep (Round 3 P2)", async () => {
+    const legacyTaintedFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_ext_legacy",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: true,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 22,
+        restricted_reasons: ["external_taint"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: false,
+        network_mode: "outbound_allowed",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    // 1. Each of the 4 explicitly permitted Legacy actions reports ready while preserving CLI required_max_tier.
+    const expectedTiers: ReadonlyArray<readonly [string, "B" | "C"]> = [
+      ["message send", "B"],
+      ["task create", "B"],
+      ["channel reply-prepare", "B"],
+      ["apps execute", "C"],
+    ];
+    for (const [cmd, expectedTier] of expectedTiers) {
+      const res = await legacyTaintedFixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        cmd,
+        "--json",
+      ]);
+      expect(res.code, cmd).toBe(0);
+      const body = JSON.parse(res.stdout) as {
+        preflight_status: string;
+        required_max_tier: string | null;
+        missing_capabilities: string[];
+      };
+      expect(body.preflight_status, cmd).toBe("ready");
+      expect(body.required_max_tier, cmd).toBe(expectedTier);
+      expect(body.missing_capabilities, cmd).toEqual([]);
+    }
+
+    // Combined invocation with all 4 Legacy actions + a taint-allowed Tier A resource is ready.
+    const combinedRes = await legacyTaintedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "message send,task create,channel reply-prepare,apps execute",
+      "--mcp-tools",
+      "linger://whoami/capabilities",
+      "--json",
+    ]);
+    expect(combinedRes.code).toBe(0);
+    const combinedBody = JSON.parse(combinedRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(combinedBody.preflight_status).toBe("ready");
+    expect(combinedBody.required_max_tier).toBe("C");
+    expect(combinedBody.missing_capabilities).toEqual([]);
+
+    // 2. Genuine Tier B/C commands (room update, room delete) remain blocked under external_taint.
+    const tierBCRes = await legacyTaintedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "room update,room delete",
+      "--json",
+    ]);
+    expect(tierBCRes.code).toBe(0);
+    const tierBCBody = JSON.parse(tierBCRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(tierBCBody.preflight_status).toBe("blocked");
+    expect(tierBCBody.required_max_tier).toBe("C");
+    expect(tierBCBody.missing_capabilities).toEqual([
+      "policy:room update",
+      "policy:room delete",
+    ]);
+
+    // 3. Explicit manifest min_tier: "B" still blocks under external_taint even when only Legacy commands are listed.
+    const minTierManifest = path.join(
+      legacyTaintedFixture.cwd,
+      "legacy-min-tier.json",
+    );
+    writeFileSync(
+      minTierManifest,
+      JSON.stringify({
+        ai_native_requirements: {
+          cli_commands: ["message send"],
+          min_tier: "B",
+        },
+      }),
+    );
+    const minTierRes = await legacyTaintedFixture.run([
+      "skills",
+      "preflight",
+      "--manifest",
+      minTierManifest,
+      "--json",
+    ]);
+    expect(minTierRes.code).toBe(0);
+    const minTierBody = JSON.parse(minTierRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(minTierBody.preflight_status).toBe("blocked");
+    expect(minTierBody.required_max_tier).toBe("B");
+    expect(minTierBody.missing_capabilities).toEqual(["policy:tier_b"]);
+
+    // 4. read_only_sweep: true STILL blocks all 4 mutating Legacy actions even with allowed_tiers=["tier_a","legacy"].
+    const sweepLegacyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_sweep_legacy",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "read_only_sweep",
+        read_only_sweep: true,
+        external_taint: true,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 8,
+        restricted_reasons: ["read_only_sweep", "external_taint"],
+      },
+      sandbox_passport: {
+        backend: "seatbelt",
+        enforced: true,
+        read_only_sweep: true,
+        network_mode: "loopback_only",
+        writable_scope_labels: [],
+        denied_categories: [],
+        git_gateway_repos: [],
+      },
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const sweepRes = await sweepLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "message send,task create,channel reply-prepare,apps execute",
+      "--json",
+    ]);
+    expect(sweepRes.code).toBe(0);
+    const sweepBody = JSON.parse(sweepRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(sweepBody.preflight_status).toBe("blocked");
+    expect(sweepBody.missing_capabilities).toEqual([
+      "policy:message send",
+      "policy:task create",
+      "policy:channel reply-prepare",
+      "policy:apps execute",
+    ]);
+  });
 });

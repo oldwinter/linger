@@ -106,7 +106,30 @@ const EXTERNAL_TAINT_ALLOWED_COMMANDS = new Set([
   "skills preflight",
 ]);
 
+/**
+ * Commands whose TeamHub server `ActionPolicy` uses `ActionTierLegacy` with
+ * `ExternalNonOwnerAllowed: true` while their CLI risk tier is B or C.
+ * Under `whoami.policy.external_taint === true`, TeamHub grants
+ * `allowed_tiers: ["tier_a", "legacy"]` (blocking Tier B/C actions) while
+ * permitting these Legacy actions subject to `read_only_sweep`, actor kind,
+ * and Task Context checks.
+ */
+const LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS = new Set([
+  "apps execute",
+  "channel reply-prepare",
+  "docs comment reply",
+  "docs comment replace",
+  "docs create",
+  "docs update",
+  "message card",
+  "message emoji",
+  "message send",
+  "message sequence",
+  "task create",
+]);
+
 const ANOTHERME_ONLY_COMMANDS = new Set([
+  "message sequence",
   "pulse goals",
   "personal-profile show",
   "personal-profile build",
@@ -149,6 +172,13 @@ const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, string>> = {
   B: "tier_b",
   C: "tier_c",
 };
+
+function resolveLivePolicyKey(command: string, tier: CommandTier): string {
+  if (LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS.has(command)) {
+    return "legacy";
+  }
+  return TIER_TO_POLICY_KEY[tier];
+}
 
 function sanitizeSingleLine(value: unknown, maxLength = 240): string {
   const cleaned = displayText(value ?? "")
@@ -917,10 +947,12 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
         readonly command: string;
         readonly def: CommandDefinition;
         readonly tier: CommandTier;
+        readonly livePolicyKey: string;
         readonly isResource: boolean;
       }> = [];
 
       let requiredMaxTier: CommandTier | null = manifestReq.minTier ?? null;
+      let requiredLiveTier: CommandTier | null = manifestReq.minTier ?? null;
 
       // 1. CLI command checks (offline against registered CommandDefinitions).
       for (const rawCmd of cliCommandInputs) {
@@ -942,12 +974,17 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           continue;
         }
         const tier = resolveCommandTier(def, resolveCommandApproval(def));
+        const livePolicyKey = resolveLivePolicyKey(normalized, tier);
         requiredMaxTier = maxTier(requiredMaxTier, tier);
+        if (livePolicyKey !== "legacy") {
+          requiredLiveTier = maxTier(requiredLiveTier, tier);
+        }
         resolvedPolicyTargets.push({
           target: normalized,
           command: normalized,
           def,
           tier,
+          livePolicyKey,
           isResource: false,
         });
         checks.push({
@@ -973,12 +1010,17 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               backingDef,
               resolveCommandApproval(backingDef),
             );
+            const livePolicyKey = resolveLivePolicyKey(backingCommand, tier);
             requiredMaxTier = maxTier(requiredMaxTier, tier);
+            if (livePolicyKey !== "legacy") {
+              requiredLiveTier = maxTier(requiredLiveTier, tier);
+            }
             resolvedPolicyTargets.push({
               target: displayTarget,
               command: backingCommand,
               def: backingDef,
               tier,
+              livePolicyKey,
               isResource: true,
             });
             checks.push({
@@ -1146,7 +1188,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               const label = entry.isResource
                 ? `Resource "${entry.target}" (backed by "${entry.command}")`
                 : `Command "${entry.command}"`;
-              const policyKey = TIER_TO_POLICY_KEY[entry.tier];
+              const policyKey = entry.livePolicyKey;
               if (
                 (readOnlySweep && entry.tier !== "A") ||
                 (allowedTiers.size > 0 && !allowedTiers.has(policyKey))
@@ -1159,7 +1201,9 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                   reason: sanitizeSingleLine(
                     readOnlySweep
                       ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`
-                      : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
+                      : policyKey === "legacy"
+                        ? `Effective policy does not allow legacy action ${label.toLowerCase()}.`
+                        : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
                     MAX_CHECK_REASON_LEN,
                   ),
                   next_action: "check_capabilities",
@@ -1232,27 +1276,27 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             }
 
             if (
-              requiredMaxTier !== null &&
+              requiredLiveTier !== null &&
               policyBlockedCount === 0 &&
-              ((readOnlySweep && requiredMaxTier !== "A") ||
-                (externalTaint && requiredMaxTier !== "A") ||
+              ((readOnlySweep && requiredLiveTier !== "A") ||
+                (externalTaint && requiredLiveTier !== "A") ||
                 (allowedTiers.size > 0 &&
-                  !allowedTiers.has(TIER_TO_POLICY_KEY[requiredMaxTier])))
+                  !allowedTiers.has(TIER_TO_POLICY_KEY[requiredLiveTier])))
             ) {
               policyBlockedCount += 1;
               checks.push({
                 category: "live_policy",
-                target: `tier_${requiredMaxTier.toLowerCase()}`,
+                target: `tier_${requiredLiveTier.toLowerCase()}`,
                 status: "fail",
                 reason: readOnlySweep
-                  ? `Current policy mode read_only_sweep blocks required Tier ${requiredMaxTier}.`
-                  : externalTaint && requiredMaxTier !== "A"
-                    ? `External non-Owner taint (external_taint) blocks required Tier ${requiredMaxTier}.`
-                    : `Effective policy does not allow required Tier ${requiredMaxTier}.`,
+                  ? `Current policy mode read_only_sweep blocks required Tier ${requiredLiveTier}.`
+                  : externalTaint && requiredLiveTier !== "A"
+                    ? `External non-Owner taint (external_taint) blocks required Tier ${requiredLiveTier}.`
+                    : `Effective policy does not allow required Tier ${requiredLiveTier}.`,
                 next_action: "check_capabilities",
               });
               missingCapabilities.push(
-                `policy:tier_${requiredMaxTier.toLowerCase()}`,
+                `policy:tier_${requiredLiveTier.toLowerCase()}`,
               );
             }
 
