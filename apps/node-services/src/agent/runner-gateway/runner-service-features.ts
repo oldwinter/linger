@@ -71,6 +71,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "model_response_truncation",
     "model_response_prompt_cache",
     "system_telemetry_pinned_source",
+    "runtime_diagnostics_pending",
   ];
 
 export function buildWelcomeServiceFeatures(

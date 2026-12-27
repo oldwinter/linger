@@ -161,7 +161,9 @@ def web_fixture(task, out, stop, port_override=None):
     with ReusableThreadingHTTPServer(("127.0.0.1", bind_port), Page) as server:
         actual_port = server.server_port
         actual_url = f"http://127.0.0.1:{actual_port}{root}"
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         thread.start()
         announce(out, dict(ready=True, port=actual_port, url=actual_url, title=None), task)
         stop.wait()

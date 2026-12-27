@@ -328,7 +328,9 @@ class Tier3HardSuiteTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         origin = f"http://127.0.0.1:{server.server_address[1]}"
-        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         t.start()
         try:
             status, body = _http_get(origin + "/")
@@ -667,7 +669,9 @@ class RunnerAndWorkflowSafetyTest(unittest.TestCase):
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockLlamaHandler)
         upstream_base = f"http://127.0.0.1:{upstream.server_address[1]}/v1"
-        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         up_thread.start()
 
         node_bin = shutil.which("node")

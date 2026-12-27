@@ -11,6 +11,7 @@ import (
 )
 
 func TestUnparkedResidentProtectsDifferentOpDescendantOutsideRuntimeHome(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_010_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	var signaled []int
@@ -95,6 +96,7 @@ func TestUnparkedResidentProtectsDifferentOpDescendantOutsideRuntimeHome(t *test
 }
 
 func TestCommandSummaryShellOptionAndMultiArgScriptRedaction(t *testing.T) {
+	t.Parallel()
 	svc := NewService(Dependencies{StateDirectory: t.TempDir(), DaemonPID: 500})
 	cases := []struct {
 		name        string
@@ -192,6 +194,7 @@ func TestCommandSummaryShellOptionAndMultiArgScriptRedaction(t *testing.T) {
 }
 
 func TestKillTreeLiveRevalidationAbortsSIGKILLWhenExecChangesOwnership(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_011_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	execChanged := false
@@ -290,6 +293,7 @@ func TestKillTreeLiveRevalidationAbortsSIGKILLWhenExecChangesOwnership(t *testin
 }
 
 func TestReapOrphansNeverSIGKILLsTargetDiscoveredOnlyInRescan(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_012_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	termSent := false
@@ -355,6 +359,7 @@ func TestReapOrphansNeverSIGKILLsTargetDiscoveredOnlyInRescan(t *testing.T) {
 }
 
 func TestActionsNeverTreatRescanFailureDisqualificationOrProbeUnknownAsExited(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_013_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
 	const orphanStartToken = "1700012980.000000"

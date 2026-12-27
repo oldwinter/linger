@@ -15,6 +15,7 @@ import (
 )
 
 func TestConnectHostConcurrentSwitchTransientRecoveryAndMessageOutboxDrain(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -27,7 +28,7 @@ func TestConnectHostConcurrentSwitchTransientRecoveryAndMessageOutboxDrain(t *te
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	for _, id := range []string{"host_a", "host_b"} {
 		if err := cfgStore.UpsertHost(config.HostProfile{

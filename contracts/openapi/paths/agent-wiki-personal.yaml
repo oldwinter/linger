@@ -255,11 +255,11 @@ annotationsUpdate:
             $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationUpdateRequest"
     responses:
       "200":
-        description: Updated Personal Wiki annotation.
+        description: Updated Personal Wiki annotation or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotation"
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationUpdateResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":
@@ -268,6 +268,8 @@ annotationsUpdate:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
       default:
@@ -289,11 +291,11 @@ annotationsDelete:
             $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationDeleteRequest"
     responses:
       "200":
-        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        description: Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true.
         content:
           application/json:
             schema:
-              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+              $ref: "../components/agent-wiki-personal.yaml#/components/schemas/AgentWikiAnnotationDeleteResponse"
       "400":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":

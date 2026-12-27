@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { modeKey } from "@/features/rooms/interface-mode/discovery";
 import {
@@ -21,10 +21,6 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { writeHelperSidebarGrouping } from "./profile";
-
-vi.mock("@/features/rooms/room-mention-notifications", () => ({
-  useRoomMentionNotifications: () => {},
-}));
 
 describe("My Helpers + Live Center (#954) coexistence", () => {
   it("preserves middle chat draft, right sidebar, and 2nd-sidebar coexistence across Helper grouping, Live Center, and New Helper dialog", async () => {

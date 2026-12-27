@@ -49,6 +49,7 @@ func (r *recordingSelfUpdater) snapshot() ([]*protocol.TargetRelease, []error) {
 }
 
 func TestDaemonForwardsWelcomeTargetToSelfUpdater(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +85,7 @@ func TestDaemonForwardsWelcomeTargetToSelfUpdater(t *testing.T) {
 }
 
 func TestDaemonReportsProtocolRejectionBeforeWelcome(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +118,7 @@ func TestDaemonReportsProtocolRejectionBeforeWelcome(t *testing.T) {
 }
 
 func TestDaemonReportsCredentialCloseAsGatewayUnavailable(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +153,7 @@ func TestDaemonReportsCredentialCloseAsGatewayUnavailable(t *testing.T) {
 // A pending upgrade must not keep crediting an earlier Gateway outage while a
 // later connection attempt hangs, so every attempt is reported when it starts.
 func TestDaemonReportsEachConnectionStartBeforeItsFailure(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -183,6 +187,7 @@ func TestDaemonReportsEachConnectionStartBeforeItsFailure(t *testing.T) {
 }
 
 func TestResumeAdmissionReopensOnlyBeforeShutdown(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)

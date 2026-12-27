@@ -89,6 +89,7 @@ func TestCodexActivityKinds(t *testing.T) {
 }
 
 func TestCodexCommandActivityRules(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		actions string
 		kind    string

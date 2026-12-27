@@ -491,6 +491,7 @@ class ReadOnlyDisplayAndDialogTests(unittest.TestCase):
 
         for n in (name_entry, refresh_btn, action_area, cancel_btn, save_btn):
             n.app = app
+        fake_clock = {"t": 1000.0}
         with (
             mock.patch.dict(local_linux.__dict__, {"pyatspi": _HealthyAtspi}),
             mock.patch.object(local_linux, "Gio", None, create=True),
@@ -511,7 +512,11 @@ class ReadOnlyDisplayAndDialogTests(unittest.TestCase):
             mock.patch.object(local_linux, "_proc_is_cpu_busy", return_value=False),
             mock.patch.object(local_linux, "screen_locked", return_value=False),
             mock.patch.object(local_linux, "desktop_click", return_value=None),
-            mock.patch.object(local_linux.time, "sleep", return_value=None),
+            mock.patch.multiple(
+                local_linux.time,
+                monotonic=lambda: fake_clock["t"],
+                sleep=lambda dt: fake_clock.__setitem__("t", fake_clock["t"] + max(float(dt), 0.01)),
+            ),
         ):
             state = _invoke_semantic_ui({"kind": "state", "target": "atspi:active"})
             self.assertEqual([e["name"] for e in state["elements"]], ["Name", "Refresh", "Cancel", "Save"])
@@ -694,6 +699,7 @@ class ReadOnlyDisplayAndDialogTests(unittest.TestCase):
     def test_unverified_readback_open_dialog_and_geometry_timeout_fail_closed(self):
         key_calls = []
         dialog_open_holder = {"open": True}
+        fake_clock = {"t": 2000.0}
         with (
             mock.patch.dict(local_linux.__dict__, {"pyatspi": _FakeAtspiNamespace()}),
             mock.patch.object(local_linux, "Gio", None, create=True),
@@ -711,7 +717,11 @@ class ReadOnlyDisplayAndDialogTests(unittest.TestCase):
             mock.patch.object(local_linux, "stage_clipboard_text", return_value=None),
             mock.patch.object(local_linux, "read_clipboard_bytes", return_value=b"/tmp/report.txt"),
             mock.patch.object(local_linux, "desktop_key", side_effect=lambda *k, clear_modifiers=False: key_calls.append((k, clear_modifiers))),
-            mock.patch.object(local_linux.time, "sleep", return_value=None),
+            mock.patch.multiple(
+                local_linux.time,
+                monotonic=lambda: fake_clock["t"],
+                sleep=lambda dt: fake_clock.__setitem__("t", fake_clock["t"] + max(float(dt), 0.01)),
+            ),
         ):
             state = _invoke_semantic_ui({"kind": "state", "target": "atspi:active"})
             self.assertNotIn("value", state["elements"][0])

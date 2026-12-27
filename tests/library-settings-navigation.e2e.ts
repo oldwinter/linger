@@ -221,7 +221,8 @@ describe(
       await expect(
         screen.getByText("No rules yet.", { exact: false }),
       ).toBeVisible();
-      await expect(screen.getByText("No clues right now.")).toBeVisible();
+      await expect(screen.getByText("No clues right now.")).toBeHidden();
+      await expect(screen.getByRole("heading", "Clues")).toBeHidden();
 
       // Activate local quiet hold and prove persistence across reload.
       await screen.getByRole("button", "Quiet until morning").tap();

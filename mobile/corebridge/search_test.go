@@ -29,6 +29,7 @@ func (f *fakeSearchClient) SearchLibraryDocuments(_ context.Context, _ string, _
 }
 
 func TestLiveSearchMapsMessagesAndDocuments(t *testing.T) {
+	t.Parallel()
 	client := &fakeSearchClient{
 		msgs: api.MessageSearchPage{Items: []api.MessageSearchHit{{
 			Message: api.Message{ID: "m1", RawMessage: "ship the apk", Author: api.ActorRef{DisplayName: "Scout"}},
@@ -52,6 +53,7 @@ func TestLiveSearchMapsMessagesAndDocuments(t *testing.T) {
 }
 
 func TestLiveSearchSkipsMessagesWithoutTenantAndReportsTotalFailure(t *testing.T) {
+	t.Parallel()
 	client := &fakeSearchClient{docErr: errors.New("boom")}
 	hits, liveErr := liveSearch(t.Context(), client, "", "apk")
 	if len(client.tenants) != 0 {
@@ -72,6 +74,7 @@ func TestLiveSearchSkipsMessagesWithoutTenantAndReportsTotalFailure(t *testing.T
 }
 
 func TestMergeSearchHitsPrefersLiveAndCapsOffline(t *testing.T) {
+	t.Parallel()
 	live := []SearchHitDTO{{Kind: "message", EntityID: "m1", Source: searchSourceLive}}
 	offline := []SearchHitDTO{
 		{Kind: "message", EntityID: "m1", Source: searchSourceOffline},
@@ -105,6 +108,7 @@ func startDemoRuntime(t *testing.T) *Runtime {
 }
 
 func TestSearchQueryDemoReturnsRoomsAndMessages(t *testing.T) {
+	t.Parallel()
 	rt := startDemoRuntime(t)
 	raw, err := rt.Dispatch([]byte(`{"type":"search.query","payload":{"query":"  release ","limit":10}}`))
 	if err != nil {
@@ -140,6 +144,7 @@ func TestSearchQueryDemoReturnsRoomsAndMessages(t *testing.T) {
 }
 
 func TestSetParticipationDemoAndValidation(t *testing.T) {
+	t.Parallel()
 	rt := startDemoRuntime(t)
 	if _, err := rt.Dispatch([]byte(`{"type":"rooms.setParticipation","payload":{"room_id":"room_release","status":"left"}}`)); err != nil {
 		t.Fatalf("rooms.setParticipation: %v", err)

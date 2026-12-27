@@ -201,6 +201,7 @@ finally:
 }
 
 func TestONNXAdapterOCRLazyStartReloadAndIdleReclaim(t *testing.T) {
+	t.Parallel()
 	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, true, true)
 	adapter, err := NewONNXAdapter(ONNXConfig{
 		StateDirectory:  stateDir,
@@ -400,6 +401,7 @@ func writeValidPPOCRv6Manifest(t *testing.T, ocrDir string) {
 }
 
 func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
+	t.Parallel()
 	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, false, false)
 	adapter, err := NewONNXAdapter(ONNXConfig{
 		StateDirectory:  stateDir,
@@ -630,6 +632,7 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 }
 
 func TestONNXAdapterRetrievalProxyAuthAndInference(t *testing.T) {
+	t.Parallel()
 	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, false, true, true)
 	adapter, err := NewONNXAdapter(ONNXConfig{
 		StateDirectory:  stateDir,

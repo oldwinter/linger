@@ -12,6 +12,7 @@ import (
 // A pi.ps1 launcher must pass the stdin/stdout protocol through unchanged
 // under every installed PowerShell host.
 func TestPiPowerShellLauncherKeepsPromptExact(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

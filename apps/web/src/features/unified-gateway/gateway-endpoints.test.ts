@@ -47,6 +47,7 @@ describe("gateway-endpoints", () => {
       openaiEmbeddings: "http://127.0.0.1:24567/v1/embeddings",
       audioTranscriptions: "http://127.0.0.1:24567/v1/audio/transcriptions",
       audioSpeech: "http://127.0.0.1:24567/v1/audio/speech",
+      imagesGenerations: "http://127.0.0.1:24567/v1/images/generations",
     });
 
     expect(
@@ -56,6 +57,7 @@ describe("gateway-endpoints", () => {
         endpoints: {
           base: "   ",
           openaiChat: "http://127.0.0.1:23333/custom/chat",
+          imagesGenerations: "   ",
         },
       }),
     ).toEqual({
@@ -67,6 +69,17 @@ describe("gateway-endpoints", () => {
       openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
       audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
       audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+      imagesGenerations: "http://127.0.0.1:23333/v1/images/generations",
     });
+
+    expect(
+      resolveGatewayEndpoints({
+        port: 23333,
+        endpoints: {
+          base: "http://127.0.0.1:23333/v1",
+          imagesGenerations: "  http://127.0.0.1:23333/custom/images  ",
+        },
+      }).imagesGenerations,
+    ).toBe("http://127.0.0.1:23333/custom/images");
   });
 });

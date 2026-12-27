@@ -13,6 +13,7 @@ import (
 // timeouts; every deadline-bounded unload retry stays MODEL_BUSY until
 // confirmed settlement + corrective unload.
 func TestR4QueuedMissing202RetryStaysBusy(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "3"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
@@ -48,7 +49,7 @@ func TestR4QueuedMissing202RetryStaysBusy(t *testing.T) {
 
 	// Two deadline-bounded unload attempts while queued: both busy.
 	for attempt := 1; attempt <= 2; attempt++ {
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(150 * time.Millisecond)
 		refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: modelID}, deadline)
 		if !answered || refusal == nil || refusal.Code != CodeModelBusy {
 			t.Fatalf("attempt %d unanswered/busy mismatch: refusal=%+v answered=%v", attempt, refusal, answered)
@@ -76,6 +77,7 @@ func TestR4QueuedMissing202RetryStaysBusy(t *testing.T) {
 
 // P1-4: carried failed row (owning backend down, healthy peer) never launches.
 func TestR4CarriedFailedRowNoLaunch(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	owner := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -115,6 +117,7 @@ func TestR4CarriedFailedRowNoLaunch(t *testing.T) {
 
 // P1-4 strict success: provisional loaded + retryable load error is not success.
 func TestR4ProvisionalLoadedRetryableErrorNotSuccess(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -175,6 +178,7 @@ func TestR4ProvisionalLoadedRetryableErrorNotSuccess(t *testing.T) {
 // P1-7: external Stop during recovery's private stop always wins: no
 // replacement child is spawned for the recovery generation.
 func TestR4DeliberateStopDuringRecoveryStop(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_SIGINT_DELAY_MS": "550"})
 	backend.mu.Lock()
 	gen0 := backend.processGeneration
@@ -218,6 +222,7 @@ func TestR4DeliberateStopDuringRecoveryStop(t *testing.T) {
 // P1-8: reservation worker completion is retained across a busy unload;
 // fence/second-unload retries keep waiting until the worker exits.
 func TestR4BusyUnloadRetryWaitsForWorker(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))

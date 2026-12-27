@@ -30,6 +30,7 @@ func (f localToolBinderFunc) Bind(ctx context.Context, spec provider.OperationSp
 }
 
 func TestManagedToolCleanupCannotBecomeSuccessfulOrCancelledTerminal(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"", "user_cancelled"} {
 		t.Run(reason, func(t *testing.T) {
 			d, stream, prepared := prepareDaemonFixture(t, &prepareBackend{}, true)
@@ -88,6 +89,7 @@ func (p *prewarmingLocalTools) Prewarm(ctx context.Context) {
 }
 
 func TestWelcomePrewarmsLocalToolsOncePerProcess(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +137,7 @@ func (r *recordedUIReview) Request(_ string, payload map[string]any, respond fun
 func (*recordedUIReview) Forget(string) {}
 
 func TestOperationMCPPublishesScriptEntryAndKeepsBrowserReview(t *testing.T) {
+	t.Parallel()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Fatal(err)

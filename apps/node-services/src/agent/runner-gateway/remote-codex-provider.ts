@@ -814,6 +814,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
       onPermissionReview:
         reviewPermission && executionRunRef
           ? (request) => {
+              const requestId = displayText(request.request_id);
+              const approvalToken = humanInteractionApprovalToken(
+                operation.operationId,
+                requestId,
+                "permission_review",
+              );
+              run.pauseHumanApproval(approvalToken);
               // A failed review answers unavailable: the Daemon then refuses
               // the call instead of waiting out its own deadline.
               void reviewPermission(
@@ -832,11 +839,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                   }),
                 )
                 .then((result) =>
-                  run.respond(
-                    operation.operationId,
-                    displayText(request.request_id),
-                    result,
-                  ),
+                  run.respond(operation.operationId, requestId, result),
                 )
                 .catch((error: unknown) => {
                   this.#logger?.log(
@@ -845,7 +848,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                     {
                       execution_run_ref: executionRunRef,
                       operation_id: operation.operationId,
-                      request_id: displayText(request.request_id),
+                      request_id: requestId,
                       error:
                         error instanceof Error ? error.message : String(error),
                       ...(error instanceof RunnerOperationInputError
@@ -853,22 +856,46 @@ export class RemoteRuntimeProvider implements AgentProvider {
                         : {}),
                     },
                   );
+                })
+                .finally(() => {
+                  run.resumeHumanApproval(approvalToken);
                 });
             }
           : undefined,
       onHumanInteraction:
         this.#onHumanInteraction && spec.runContext?.executionRunRef
           ? async (request) => {
-              await this.#onHumanInteraction!(
-                {
-                  request,
-                  executionRunRef: spec.runContext!.executionRunRef,
-                  operationId: operation.operationId,
-                },
-                signal ?? this.#closed.signal,
+              const requestId = displayText(request.request_id);
+              const approvalToken = humanInteractionApprovalToken(
+                operation.operationId,
+                requestId,
+                "human_interaction",
               );
+              run.pauseHumanApproval(approvalToken);
+              try {
+                await this.#onHumanInteraction!(
+                  {
+                    request,
+                    executionRunRef: spec.runContext!.executionRunRef,
+                    operationId: operation.operationId,
+                  },
+                  signal ?? this.#closed.signal,
+                );
+              } catch (error) {
+                run.resumeHumanApproval(approvalToken);
+                throw error;
+              } finally {
+                // If there is no request_id to correlate a later respond() call,
+                // release the pause token once the interaction call settles.
+                if (!requestId) {
+                  run.resumeHumanApproval(approvalToken);
+                }
+              }
             }
           : undefined,
+      ...(spec.onHumanApprovalWaitChange
+        ? { onHumanApprovalWaitChange: spec.onHumanApprovalWaitChange }
+        : {}),
       operation,
       runtimeType: this.#runtime.type,
       iterator,
@@ -1290,6 +1317,8 @@ class RemoteAgentRun implements AgentRun {
   readonly #cancelOperation: (reason: string) => Promise<void>;
   readonly #inputContextViewRef: () => ContextViewRef;
   readonly #withContextView?: RemoteContextRunResourceResolver["withContextView"];
+  readonly #onHumanApprovalWaitChange?: ExecutionSpec["onHumanApprovalWaitChange"];
+  readonly #activeHumanApprovalTokens = new Set<string>();
   #result?: Promise<RunResult>;
 
   constructor(options: {
@@ -1298,6 +1327,7 @@ class RemoteAgentRun implements AgentRun {
     onHumanInteraction?: (request: OpaqueObject) => Promise<void>;
     onPermissionReview?: (request: OpaqueObject) => void;
     onStopHook?: (request: OpaqueObject) => void;
+    onHumanApprovalWaitChange?: ExecutionSpec["onHumanApprovalWaitChange"];
     iterator: AsyncIterator<RunnerOperationEvent>;
     turnId: string;
     processReused?: boolean;
@@ -1317,11 +1347,13 @@ class RemoteAgentRun implements AgentRun {
     this.#cancelOperation = options.cancel;
     this.#inputContextViewRef = options.inputContextViewRef;
     this.#withContextView = options.withContextView;
+    this.#onHumanApprovalWaitChange = options.onHumanApprovalWaitChange;
     this.steerTarget = { turnId: options.turnId };
     this.#streamAbortController = new AbortController();
     this.#streamAbortController.signal.addEventListener(
       "abort",
       () => {
+        this.releaseAllHumanApprovals();
         const { reason } = this.#streamAbortController.signal;
         void this.#cancelOperation(
           reason === "cancelled" ||
@@ -1339,11 +1371,32 @@ class RemoteAgentRun implements AgentRun {
         options.onHumanInteraction,
         options.onPermissionReview,
         options.onStopHook,
+        () => this.releaseAllHumanApprovals(),
       ),
       this.#streamAbortController,
       this.steerTarget,
     );
     this.events = this.#stream.events;
+  }
+
+  pauseHumanApproval(token: string): void {
+    if (!token || this.#activeHumanApprovalTokens.has(token)) return;
+    this.#activeHumanApprovalTokens.add(token);
+    this.#onHumanApprovalWaitChange?.({ token, waiting: true });
+  }
+
+  resumeHumanApproval(token: string): void {
+    if (!token || !this.#activeHumanApprovalTokens.delete(token)) return;
+    this.#onHumanApprovalWaitChange?.({ token, waiting: false });
+  }
+
+  releaseAllHumanApprovals(): void {
+    if (this.#activeHumanApprovalTokens.size === 0) return;
+    const tokens = [...this.#activeHumanApprovalTokens];
+    this.#activeHumanApprovalTokens.clear();
+    for (const token of tokens) {
+      this.#onHumanApprovalWaitChange?.({ token, waiting: false });
+    }
   }
 
   wait(): Promise<RunResult> {
@@ -1352,6 +1405,7 @@ class RemoteAgentRun implements AgentRun {
   }
 
   cancel(reason?: "user_stop" | "waiting_background_timeout"): void {
+    this.releaseAllHumanApprovals();
     this.#streamAbortController.abort(reason ?? "cancelled");
   }
 
@@ -1361,6 +1415,11 @@ class RemoteAgentRun implements AgentRun {
     payload: Record<string, unknown>,
   ): Promise<void> {
     if (operationId !== this.#operation.operationId) return;
+    const approvalToken = humanInteractionApprovalToken(
+      operationId,
+      requestId,
+      "human_interaction",
+    );
     try {
       await this.input({
         type: "text",
@@ -1378,6 +1437,8 @@ class RemoteAgentRun implements AgentRun {
       )
         return;
       throw error;
+    } finally {
+      this.resumeHumanApproval(approvalToken);
     }
   }
 
@@ -1425,8 +1486,19 @@ class RemoteAgentRun implements AgentRun {
           normalizeCompletedSession(this.#runtimeType, error.session),
         );
       throw localRunFailure(error, true, this.#runtimeType);
+    } finally {
+      this.releaseAllHumanApprovals();
     }
   }
+}
+
+function humanInteractionApprovalToken(
+  operationId: string,
+  requestId: string,
+  kind: "human_interaction" | "permission_review",
+): string {
+  const suffix = requestId || "anon";
+  return `remote:${kind}:${operationId}:${suffix}`;
 }
 
 const mapRunEvents = async function* (
@@ -1434,43 +1506,48 @@ const mapRunEvents = async function* (
   onHumanInteraction?: (request: OpaqueObject) => Promise<void>,
   onPermissionReview?: (request: OpaqueObject) => void,
   onStopHook?: (request: OpaqueObject) => void,
+  onStreamFinished?: () => void,
 ): AsyncIterable<RunEvent> {
-  yield { type: "run.started" };
-  for (;;) {
-    const next = await iterator.next();
-    if (next.done) {
-      return;
-    }
-    if (
-      next.value.type === "human_interaction.requested" &&
-      next.value.request.kind === "runtime_hook" &&
-      next.value.request.hook === "stop"
-    ) {
-      if (onStopHook) {
-        onStopHook(next.value.request);
+  try {
+    yield { type: "run.started" };
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) {
+        return;
       }
-      continue;
+      if (
+        next.value.type === "human_interaction.requested" &&
+        next.value.request.kind === "runtime_hook" &&
+        next.value.request.hook === "stop"
+      ) {
+        if (onStopHook) {
+          onStopHook(next.value.request);
+        }
+        continue;
+      }
+      if (
+        next.value.type === "human_interaction.requested" &&
+        next.value.request.kind === "permission_review"
+      ) {
+        if (!onPermissionReview)
+          throw new Error("Permission review is unavailable in this Context");
+        // The judge takes seconds; later Runtime events keep flowing meanwhile.
+        onPermissionReview(next.value.request);
+        continue;
+      }
+      if (next.value.type === "human_interaction.requested") {
+        if (!onHumanInteraction)
+          throw new Error("Runtime interaction is unavailable in this Context");
+        await onHumanInteraction(next.value.request);
+        continue;
+      }
+      const event = toRunEvent(next.value);
+      if (event) {
+        yield event;
+      }
     }
-    if (
-      next.value.type === "human_interaction.requested" &&
-      next.value.request.kind === "permission_review"
-    ) {
-      if (!onPermissionReview)
-        throw new Error("Permission review is unavailable in this Context");
-      // The judge takes seconds; later Runtime events keep flowing meanwhile.
-      onPermissionReview(next.value.request);
-      continue;
-    }
-    if (next.value.type === "human_interaction.requested") {
-      if (!onHumanInteraction)
-        throw new Error("Runtime interaction is unavailable in this Context");
-      await onHumanInteraction(next.value.request);
-      continue;
-    }
-    const event = toRunEvent(next.value);
-    if (event) {
-      yield event;
-    }
+  } finally {
+    onStreamFinished?.();
   }
 };
 

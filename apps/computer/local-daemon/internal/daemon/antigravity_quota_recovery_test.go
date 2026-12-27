@@ -16,6 +16,7 @@ import (
 )
 
 func TestAntigravityQuotaRecovery(t *testing.T) {
+	t.Parallel()
 	for _, route := range []string{"vault", "retry", "handshake"} {
 		t.Run(route, func(t *testing.T) {
 			now := time.Date(2026, 12, 25, 4, 2, 2, 0, time.UTC)

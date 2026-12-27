@@ -446,6 +446,7 @@ export const runnerGatewayEnvelopeSchema = {
         "model_response_truncation",
         "model_response_prompt_cache",
         "system_telemetry_pinned_source",
+        "runtime_diagnostics_pending",
       ],
     },
     ReasoningEffort: {
@@ -9457,6 +9458,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
+        },
+        runtime_diagnostics_pending: {
+          description:
+            "Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.",
+          type: "boolean",
         },
         windows_git_bash: {
           description:

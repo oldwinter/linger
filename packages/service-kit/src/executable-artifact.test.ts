@@ -31,6 +31,16 @@ describe("isBlockedExecutableFile", () => {
       "disk.vhdx",
       "runner.pyz",
       "runner.pyzw",
+      ".desktop",
+      ".sh",
+      ".AppImage",
+      " .desktop",
+      ".desktop.",
+      " .sh   ",
+      ".command",
+      ".app",
+      "/tmp/.desktop",
+      "/tmp/ .desktop",
     ]) {
       expect(isBlockedExecutableFile(name), name).toBe(true);
     }
@@ -58,6 +68,11 @@ describe("isBlockedExecutableFile", () => {
       "photo.png",
       "clip.mp4",
       "archive.zip",
+      ".gitignore",
+      ".env",
+      ".editorconfig",
+      ".",
+      "..",
     ]) {
       expect(isBlockedExecutableFile(name), name).toBe(false);
     }

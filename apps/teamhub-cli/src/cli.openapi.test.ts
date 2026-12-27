@@ -11,7 +11,7 @@ import {
   it,
   vi,
 } from "vitest";
-import { Ajv } from "ajv";
+import { Ajv, type ValidateFunction } from "ajv";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { runCli } from "./cli.js";
@@ -78,6 +78,8 @@ const ajvDraft2020 = new Ajv2020({
 });
 (addFormats as unknown as (instance: Ajv2020) => void)(ajvDraft2020);
 
+const compiledOutputValidators = new WeakMap<object, ValidateFunction>();
+
 function validateStdoutAgainstSchema(
   outputSchema: object,
   stdoutValue: unknown,
@@ -89,7 +91,11 @@ function validateStdoutAgainstSchema(
     schemaRecord.$schema.includes("2020-12")
       ? ajvDraft2020
       : ajvDraft07;
-  const check = validator.compile(outputSchema);
+  let check = compiledOutputValidators.get(outputSchema);
+  if (!check) {
+    check = validator.compile(outputSchema);
+    compiledOutputValidators.set(outputSchema, check);
+  }
   if (!check(stdoutValue)) {
     throw new Error(
       `${label} stdout failed output_schema Ajv validation: ${validator.errorsText(check.errors)}\n${JSON.stringify(check.errors)}`,
@@ -1825,6 +1831,7 @@ async function fixture(
   const errors: string[] = [];
   const stdout: string[] = [];
   const stderr: string[] = [];
+  let stdinProvider: AsyncIterable<Uint8Array | string> | undefined;
   const env = writeCliConfig(configDirectory, {
     url: "https://teamhub.test",
     token,
@@ -1833,6 +1840,9 @@ async function fixture(
   const dependencies = {
     cwd,
     env,
+    get stdin() {
+      return stdinProvider;
+    },
     stdout: (value: string) => {
       stdout.push(value);
     },
@@ -1863,6 +1873,9 @@ async function fixture(
     errors,
     stdout,
     stderr,
+    setStdin(input: AsyncIterable<Uint8Array | string> | undefined) {
+      stdinProvider = input;
+    },
     async run(args: string[]) {
       stdout.length = 0;
       stderr.length = 0;
@@ -1954,6 +1967,27 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
           await writeFile(path.join(f.cwd, "download.html"), "<p>Changed</p>");
           f.operations.length = 0;
           f.requests.length = 0;
+        }
+        if (descriptor.toolName === "mcp_serve") {
+          const initializeFrame =
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: {
+                  name: "openapi-contract-test",
+                  version: "1.0.0",
+                },
+              },
+            }) + "\n";
+          f.setStdin(
+            (async function* () {
+              yield initializeFrame;
+            })(),
+          );
         }
         await f.run([...descriptor.command, ...example!]);
         if (checkCategory(descriptor) === "offline") {

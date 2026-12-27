@@ -16,6 +16,7 @@ import (
 )
 
 func TestValidLocalTtsAction(t *testing.T) {
+	t.Parallel()
 	modelID := "kokoro-v1.0-int8"
 	badModel := "../bad"
 	voice := "zf_xiaoyi"
@@ -55,6 +56,7 @@ func TestValidLocalTtsAction(t *testing.T) {
 }
 
 func TestValidLocalTtsSynthesize(t *testing.T) {
+	t.Parallel()
 	modelID := "kokoro-v1.0-int8"
 	voice := "zf_xiaoyi"
 	speed := float32(1.0)
@@ -80,6 +82,7 @@ func TestValidLocalTtsSynthesize(t *testing.T) {
 }
 
 func TestSanitizeAndValidateLocalTtsSnapshot(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	badFallback := teamhubinternal.LocalTtsFallbackReason("unknown_future_reason")
 	badDevice := teamhubinternal.LocalSpeechEffectiveDevice("tpu")
@@ -129,6 +132,7 @@ func TestSanitizeAndValidateLocalTtsSnapshot(t *testing.T) {
 }
 
 func TestRecordAgentRuntimeLocalTtsAcceptsValidSnapshot(t *testing.T) {
+	t.Parallel()
 	var recorded agentruntimestate.RecordLocalTtsInput
 	application := &App{
 		agentRuntimeState: &agentruntimestate.Service{},
@@ -158,6 +162,7 @@ func TestRecordAgentRuntimeLocalTtsAcceptsValidSnapshot(t *testing.T) {
 }
 
 func TestRequireLocalTtsRespectsLocalSpeechFlag(t *testing.T) {
+	t.Parallel()
 	a := &App{voiceLocalSpeech: false}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "request") })
@@ -174,6 +179,7 @@ func TestRequireLocalTtsRespectsLocalSpeechFlag(t *testing.T) {
 }
 
 func TestLocalTtsViewRedactsHostStoragePathsForNonOwners(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 1, 10, 0, 30, 0, time.UTC)
 	seen := now.Add(-15 * time.Second)
 	const modelsDir = "/Users/alice/.simplexai/runtime/localmodels/models/models"
@@ -213,6 +219,7 @@ func TestLocalTtsViewRedactsHostStoragePathsForNonOwners(t *testing.T) {
 }
 
 func TestLocalTtsRefusalMapsVoiceUnknownAndValidatesBounds(t *testing.T) {
+	t.Parallel()
 	if got := localTtsRefusalCodes["VOICE_UNKNOWN"]; got != httpapi.LocalTtsErrorCodeVoiceUnknown {
 		t.Fatalf("VOICE_UNKNOWN mapped to %q, want %q", got, httpapi.LocalTtsErrorCodeVoiceUnknown)
 	}
