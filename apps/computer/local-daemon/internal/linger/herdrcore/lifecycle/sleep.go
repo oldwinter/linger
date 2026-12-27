@@ -146,19 +146,26 @@ type SleepManagerOptions struct {
 	HMACKey  []byte
 }
 
+type sleepAttempt struct {
+	aborted bool
+	typedAt time.Time
+	ops     SleepOps
+}
+
 // SleepManager coordinates opt-in Tier 1 graceful agent sleep, Tier 2 HMAC
 // rest-shell beacons, TypedInto exit classification (I11), and wake carry.
 type SleepManager struct {
-	mu           sync.Mutex
-	stateDir     string
-	settingsPath string
-	now          func() time.Time
-	ops          SleepOps
-	settings     SleepSettings
-	panes        map[string]*SleepPaneState
-	lastTypedAt  map[string]time.Time
-	hmacKey      []byte
-	seenNonces   map[string]map[string]time.Time
+	mu               sync.Mutex
+	stateDir         string
+	settingsPath     string
+	now              func() time.Time
+	ops              SleepOps
+	settings         SleepSettings
+	panes            map[string]*SleepPaneState
+	sleepingInFlight map[string]*sleepAttempt
+	lastTypedAt      map[string]time.Time
+	hmacKey          []byte
+	seenNonces       map[string]map[string]time.Time
 }
 
 // NewSleepManager constructs a SleepManager, loading persisted settings from
@@ -179,15 +186,16 @@ func NewSleepManager(opts SleepManagerOptions) *SleepManager {
 		settingsPath = filepath.Join(opts.StateDir, "sleep-settings.json")
 	}
 	m := &SleepManager{
-		stateDir:     opts.StateDir,
-		settingsPath: settingsPath,
-		now:          clock,
-		ops:          opts.Ops,
-		settings:     DefaultSleepSettings(),
-		panes:        make(map[string]*SleepPaneState),
-		lastTypedAt:  make(map[string]time.Time),
-		hmacKey:      key,
-		seenNonces:   make(map[string]map[string]time.Time),
+		stateDir:         opts.StateDir,
+		settingsPath:     settingsPath,
+		now:              clock,
+		ops:              opts.Ops,
+		settings:         DefaultSleepSettings(),
+		panes:            make(map[string]*SleepPaneState),
+		sleepingInFlight: make(map[string]*sleepAttempt),
+		lastTypedAt:      make(map[string]time.Time),
+		hmacKey:          key,
+		seenNonces:       make(map[string]map[string]time.Time),
 	}
 	m.loadSettingsLocked()
 	return m
@@ -253,6 +261,7 @@ func (m *SleepManager) RecordTypedInto(address string) {
 	m.mu.Lock()
 	now := m.now()
 	m.lastTypedAt[address] = now
+	m.abortInFlightSleepLocked(address)
 	if st := m.panes[address]; st != nil && (st.Sleeping || st.RestingShell) {
 		st.Sleeping = false
 		st.RestingShell = false
@@ -319,10 +328,20 @@ func (m *SleepManager) PaneState(address string) (SleepPaneState, bool) {
 }
 
 // SleepPane performs Tier 1 graceful idle Agent exit in 4 guarded steps:
-// 1. Verify active-child guard (never kills a running build/server).
-// 2. Verify Invariant I11 (never sleep a pane the user typed into within 60s).
-// 3. Send graceful exit to the agent (preserving tab + transcript).
-// 4. Record sleeping state + 60s wake-carry metadata.
+//  1. Claim per-pane in-flight singleflight ownership (Invariant I6) and verify
+//     pre-conditions (auto-sleep opt-in, active/viewed/child flags, wake carry,
+//     and Invariant I11 typing grace).
+//  2. Run unlocked viewer and active-child probes (never kills a running
+//     build/server and never blocks unrelated panes).
+//  3. Re-acquire state lock and re-verify cancellation, abort signals, typing
+//     grace, wake carry, auto-sleep setting, and viewer state BEFORE dispatching
+//     SendGracefulExit so concurrent typing/wake/prune/cancel aborts cleanly.
+//  4. Send graceful exit to the agent (preserving tab + transcript) and re-check
+//     all abort conditions under lock before committing sleeping state. Because
+//     SendGracefulExit executes unlocked over IPC, a narrow TOCTOU window
+//     remains once the exit signal is already on the wire; the post-exit check
+//     prevents committing stale sleeping state if concurrent activity arrives
+//     during that RPC.
 func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, force bool) (SleepPaneState, bool, error) {
 	if m == nil {
 		return SleepPaneState{}, false, errors.New("sleep manager is nil")
@@ -332,79 +351,181 @@ func (m *SleepManager) SleepPane(ctx context.Context, candidate SleepCandidate, 
 		return SleepPaneState{}, false, errors.New("address is required")
 	}
 
+	attempt, existing, err := m.beginSleepAttempt(ctx, addr, &candidate, force)
+	if err != nil || attempt == nil {
+		return existing, false, err
+	}
+	defer m.finishSleepAttempt(addr, attempt)
+
+	if attempt.ops.IsViewed != nil && attempt.ops.IsViewed(addr) {
+		return SleepPaneState{}, false, nil
+	}
+	if attempt.ops.HasActiveChildProcess != nil {
+		busy, checkErr := attempt.ops.HasActiveChildProcess(ctx, addr)
+		if checkErr != nil || busy {
+			return SleepPaneState{}, false, checkErr
+		}
+	}
+
+	if ok, preErr := m.canProceedSleep(ctx, addr, force, attempt); preErr != nil || !ok {
+		return SleepPaneState{}, false, preErr
+	}
+
+	if attempt.ops.SendGracefulExit != nil {
+		if exitErr := attempt.ops.SendGracefulExit(ctx, addr, candidate.Agent); exitErr != nil {
+			return SleepPaneState{}, false, exitErr
+		}
+	}
+
+	return m.commitSleepAttempt(ctx, addr, &candidate, force, attempt)
+}
+
+func (m *SleepManager) abortInFlightSleepLocked(addr string) bool {
+	attempt := m.sleepingInFlight[addr]
+	if attempt == nil {
+		return false
+	}
+	attempt.aborted = true
+	return true
+}
+
+func (m *SleepManager) beginSleepAttempt(
+	ctx context.Context,
+	addr string,
+	candidate *SleepCandidate,
+	force bool,
+) (*sleepAttempt, SleepPaneState, error) {
 	m.mu.Lock()
-	settings := m.settings
+	defer m.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, SleepPaneState{}, err
+	}
+	existing := m.panes[addr]
+	if existing != nil && (existing.Sleeping || existing.RestingShell) {
+		return nil, *existing, nil
+	}
+	if _, inFlight := m.sleepingInFlight[addr]; inFlight {
+		return nil, SleepPaneState{}, nil
+	}
+	if !force && !m.settings.AutoSleepEnabled {
+		return nil, SleepPaneState{}, nil
+	}
+	if candidate.IsWorking || candidate.IsViewed || candidate.HasChildProcess {
+		return nil, SleepPaneState{}, nil
+	}
 	now := m.now()
 	typedAt := m.lastTypedAt[addr]
-	existing := m.panes[addr]
-	if existing != nil && existing.Sleeping {
-		cp := *existing
-		m.mu.Unlock()
-		return cp, false, nil
-	}
-	if !force && !settings.AutoSleepEnabled {
-		m.mu.Unlock()
-		return SleepPaneState{}, false, nil
-	}
-	if candidate.IsWorking || candidate.IsViewed {
-		m.mu.Unlock()
-		return SleepPaneState{}, false, nil
-	}
-	if !typedAt.IsZero() {
-		if delta := now.Sub(typedAt); delta >= 0 && delta <= UserTypedGraceDuration {
-			m.mu.Unlock()
-			return SleepPaneState{}, false, nil
-		}
+	if isWithinTypedGrace(now, typedAt) {
+		return nil, SleepPaneState{}, nil
 	}
 	if existing != nil && !existing.WakeCarryEnds.IsZero() && now.Before(existing.WakeCarryEnds) {
-		m.mu.Unlock()
-		return SleepPaneState{}, false, nil
+		return nil, SleepPaneState{}, nil
 	}
-	checkChild := m.ops.HasActiveChildProcess
-	isViewed := m.ops.IsViewed
-	sendExit := m.ops.SendGracefulExit
+
+	attempt := &sleepAttempt{
+		typedAt: typedAt,
+		ops:     m.ops,
+	}
+	if m.sleepingInFlight == nil {
+		m.sleepingInFlight = make(map[string]*sleepAttempt)
+	}
+	m.sleepingInFlight[addr] = attempt
+	return attempt, SleepPaneState{}, nil
+}
+
+func (m *SleepManager) finishSleepAttempt(addr string, attempt *sleepAttempt) {
+	m.mu.Lock()
+	if m.sleepingInFlight[addr] == attempt {
+		delete(m.sleepingInFlight, addr)
+	}
 	m.mu.Unlock()
+}
 
-	if isViewed != nil && isViewed(addr) {
-		return SleepPaneState{}, false, nil
-	}
-	if candidate.HasChildProcess {
-		return SleepPaneState{}, false, nil
-	}
-	if checkChild != nil {
-		busy, err := checkChild(ctx, addr)
-		if err != nil || busy {
-			return SleepPaneState{}, false, err
-		}
-	}
-	if sendExit != nil {
-		if err := sendExit(ctx, addr, candidate.Agent); err != nil {
-			return SleepPaneState{}, false, err
-		}
-	}
+func (m *SleepManager) canProceedSleep(
+	ctx context.Context,
+	addr string,
+	force bool,
+	attempt *sleepAttempt,
+) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.canProceedSleepLocked(ctx, addr, force, attempt, m.now())
+}
 
+func (m *SleepManager) canProceedSleepLocked(
+	ctx context.Context,
+	addr string,
+	force bool,
+	attempt *sleepAttempt,
+	now time.Time,
+) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if attempt.aborted {
+		return false, nil
+	}
+	if !force && !m.settings.AutoSleepEnabled {
+		return false, nil
+	}
+	existing := m.panes[addr]
+	if existing != nil && (existing.Sleeping || existing.RestingShell) {
+		return false, nil
+	}
+	curTypedAt := m.lastTypedAt[addr]
+	if curTypedAt != attempt.typedAt || isWithinTypedGrace(now, curTypedAt) {
+		return false, nil
+	}
+	if existing != nil && !existing.WakeCarryEnds.IsZero() && now.Before(existing.WakeCarryEnds) {
+		return false, nil
+	}
+	if attempt.ops.IsViewed != nil && attempt.ops.IsViewed(addr) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (m *SleepManager) commitSleepAttempt(
+	ctx context.Context,
+	addr string,
+	candidate *SleepCandidate,
+	force bool,
+	attempt *sleepAttempt,
+) (SleepPaneState, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.now()
+	ok, err := m.canProceedSleepLocked(ctx, addr, force, attempt, now)
+	if err != nil || !ok {
+		return SleepPaneState{}, false, err
+	}
 	state := SleepPaneState{
 		Address:      addr,
 		Sleeping:     true,
 		Tier:         1,
-		SleptAt:      m.now(),
+		SleptAt:      now,
 		ResumeCmd:    candidate.ResumeCmd,
 		TranscriptID: candidate.TranscriptID,
 		Cwd:          candidate.Cwd,
 		Agent:        candidate.Agent,
 	}
-	m.mu.Lock()
-	if m.lastTypedAt[addr] != typedAt || ctx.Err() != nil || (isViewed != nil && isViewed(addr)) {
-		m.mu.Unlock()
-		return SleepPaneState{}, false, ctx.Err()
-	}
 	m.panes[addr] = &state
-	m.mu.Unlock()
 	return state, true, nil
 }
 
+func isWithinTypedGrace(now, typedAt time.Time) bool {
+	if typedAt.IsZero() {
+		return false
+	}
+	delta := now.Sub(typedAt)
+	return delta >= 0 && delta <= UserTypedGraceDuration
+}
+
 // WakePane wakes a sleeping pane on first message, establishing a 60s carry
-// window to prevent rapid sleep/wake flicker.
+// window to prevent rapid sleep/wake flicker. If a sleep attempt is currently
+// in flight for address, WakePane aborts it and establishes the carry window.
 func (m *SleepManager) WakePane(ctx context.Context, address, initialMessage string) (SleepPaneState, bool, error) {
 	if m == nil {
 		return SleepPaneState{}, false, nil
@@ -414,8 +535,17 @@ func (m *SleepManager) WakePane(ctx context.Context, address, initialMessage str
 		return SleepPaneState{}, false, nil
 	}
 	m.mu.Lock()
+	abortedInFlight := m.abortInFlightSleepLocked(addr)
 	existing, ok := m.panes[addr]
 	if !ok || (!existing.Sleeping && !existing.RestingShell) {
+		if abortedInFlight {
+			now := m.now()
+			if existing == nil {
+				existing = &SleepPaneState{Address: addr}
+				m.panes[addr] = existing
+			}
+			existing.WakeCarryEnds = now.Add(WakeCarryDuration)
+		}
 		m.mu.Unlock()
 		return SleepPaneState{}, false, nil
 	}
@@ -512,6 +642,11 @@ func (m *SleepManager) Prune(liveAddresses map[string]struct{}) {
 			delete(m.seenNonces, addr)
 		}
 	}
+	for addr, attempt := range m.sleepingInFlight {
+		if _, ok := liveAddresses[addr]; !ok {
+			attempt.aborted = true
+		}
+	}
 }
 
 // SignRestBeacon creates a per-pane HMAC-SHA256-authenticated OSC 7577 payload.
@@ -595,6 +730,7 @@ func (m *SleepManager) VerifyRestBeacon(expectedPane, rawOSC string) (state stri
 	}
 	nonces[nonce] = now
 
+	m.abortInFlightSleepLocked(beaconPane)
 	st := m.panes[beaconPane]
 	if st == nil {
 		st = &SleepPaneState{Address: beaconPane}
