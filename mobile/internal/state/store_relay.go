@@ -76,8 +76,14 @@ func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expec
 				saved.HostPublicKey == expectedHostPubKey &&
 				saved.AddedAt.Equal(expectedAddedAt) {
 				_ = s.cfg.ForgetWorkspaceProof(hostID)
-				if (s.identityHostID == hostID || s.client != nil || s.connectCancel != nil || s.workspaceScope != "") &&
-					s.profileAddedAt.Equal(expectedAddedAt) {
+				activeHost, hasActive := s.cfg.ActiveHost()
+				sameActivePairing := hasActive &&
+					activeHost.ID == hostID &&
+					activeHost.HostPublicKey == expectedHostPubKey &&
+					activeHost.AddedAt.Equal(expectedAddedAt) &&
+					s.profileAddedAt.Equal(expectedAddedAt) &&
+					(s.identityHostID == "" || s.identityHostID == hostID)
+				if sameActivePairing && (s.identityHostID == hostID || s.client != nil || s.connectCancel != nil || s.workspaceScope != "") {
 					s.invalidateRefreshLocked()
 					s.expireWorkspaceLocked()
 					s.relayPendingCode = ""
@@ -794,14 +800,22 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
 		return nil
 	}
-	if client != nil && update.PreferredRoute != nil {
-		client.SetPreferredRoute(h.EffectivePreferredRoute())
-		s.syncPreferredRouteLocked(client)
+	prefSeqBefore := s.preferredRouteSaveSeq
+	if update.PreferredRoute != nil {
+		s.preferredRouteSaveSeq++
+		if client != nil {
+			client.SetPreferredRoute(h.EffectivePreferredRoute())
+			s.syncPreferredRouteLocked(client)
+		}
 	}
+	afterWithdrawHook := s.testAfterRelayWithdraw
 	s.mu.Unlock()
 	if client != nil {
 		withdrew := update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs())
 		if withdrew {
+			if afterWithdrawHook != nil {
+				afterWithdrawHook()
+			}
 			// Closing a cached Noise session only clears route state when Relay was the
 			// active route; if a direct route (LAN/Tailscale/VPN) is still active, preserve
 			// and monotonically sync that direct route instead of blanking committed fields.
@@ -815,6 +829,19 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 						s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
 						s.relayEncrypted = false
 						s.routeDiag = relaytransport.RouteDiagnostics{}
+						if s.preferredRouteSaveSeq > prefSeqBefore {
+							curPref := snap.Diag.PreferredRoute
+							if curPref == "" && s.cfg != nil {
+								if ah, ok := s.cfg.ActiveHost(); ok &&
+									(s.identityHostID == "" || ah.ID == s.identityHostID) &&
+									(s.profileAddedAt.IsZero() || s.profileAddedAt.Equal(ah.AddedAt)) {
+									curPref = ah.EffectivePreferredRoute()
+								}
+							}
+							if curPref != "" {
+								s.routeDiag.PreferredRoute = relaytransport.NormalizePreferredRoute(curPref)
+							}
+						}
 						if snap.Seq > s.lastCommittedRouteSeq {
 							s.lastCommittedRouteSeq = snap.Seq
 						}
@@ -876,6 +903,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.preferredRouteSaveSeq++
 	session = sessionFor(ctx, s.outboxSessionLocked())
 	hasActive := false
 	if s.cfg != nil {

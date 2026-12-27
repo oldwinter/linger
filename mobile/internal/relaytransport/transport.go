@@ -105,6 +105,7 @@ type TransportConfig struct {
 	OnRouteChanged        func(tier, endpoint string)
 	OnRouteChangedSeq     func(tier, endpoint string, installSeq uint64)
 	OnRouteEvent          func(RouteEvent)
+	OnRouteEventSeq       func(ev RouteEvent, installSeq uint64)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
 	OnApproved            func()
@@ -127,6 +128,7 @@ type Transport struct {
 	onRouteChanged    func(tier, endpoint string)
 	onRouteChangedSeq func(tier, endpoint string, installSeq uint64)
 	onRouteEvent      func(RouteEvent)
+	onRouteEventSeq   func(ev RouteEvent, installSeq uint64)
 	onRTTUpdated      func(time.Duration)
 	onWelcome         func(WelcomePayload)
 	onApproved        func()
@@ -216,6 +218,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onRouteChanged:        cfg.OnRouteChanged,
 		onRouteChangedSeq:     cfg.OnRouteChangedSeq,
 		onRouteEvent:          cfg.OnRouteEvent,
+		onRouteEventSeq:       cfg.OnRouteEventSeq,
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
 		onApproved:            cfg.OnApproved,
@@ -514,21 +517,12 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 		t.mu.Unlock()
 		return false
 	}
-	removed := t.session
-	var (
-		revErr error
-		revCb  func(error)
-	)
-	if removed != nil && !t.closed {
-		if err := removed.Err(); IsPhoneRevokedError(err) && removed.claimRevocationNotified() {
-			revErr = err
-			revCb = t.onRevoked
-		}
+	removed, revCb, revErr := t.detachActiveSessionLocked(nil)
+	if removed == nil {
+		t.lastRTT = 0
+		t.routeSeq = t.routeSeqClock.Add(1)
 	}
-	t.session = nil
 	t.activeTier, t.activeEndpoint = "", ""
-	t.lastRTT = 0
-	t.routeSeq = t.routeSeqClock.Add(1)
 	t.routeInstallSeq = t.routeSeq
 	t.mu.Unlock()
 	if revCb != nil {
@@ -630,17 +624,24 @@ func (t *Transport) Candidates() []CandidateEndpoint {
 // Pair establishes a fresh Noise_XK session using a pairing invite and installs
 // it as the active session (even if pending desktop confirmation).
 func (t *Transport) Pair(ctx context.Context, invite, deviceName, platform string) (*Session, WelcomePayload, error) {
+	sess, welcome, _, err := t.PairWithSeq(ctx, invite, deviceName, platform)
+	return sess, welcome, err
+}
+
+// PairWithSeq is like Pair and also returns the exact routeInstallSeq assigned
+// to this session install.
+func (t *Transport) PairWithSeq(ctx context.Context, invite, deviceName, platform string) (*Session, WelcomePayload, uint64, error) {
 	hello := HelloPayload{
 		Type:     "pair",
 		Invite:   strings.TrimSpace(invite),
 		Name:     strings.TrimSpace(deviceName),
 		Platform: NormalizePlatform(platform),
 	}
-	sess, err := t.dialCandidates(ctx, hello, true, nil, "pair")
+	sess, installSeq, err := t.dialCandidates(ctx, hello, true, nil, "pair")
 	if err != nil {
-		return nil, WelcomePayload{}, err
+		return nil, WelcomePayload{}, 0, err
 	}
-	return sess, sess.Welcome(), nil
+	return sess, sess.Welcome(), installSeq, nil
 }
 
 // EnsureConnected returns the live session or dials the highest-priority
@@ -649,17 +650,25 @@ func (t *Transport) EnsureConnected(ctx context.Context) (*Session, error) {
 	if sess := t.Session(); sess != nil {
 		return sess, nil
 	}
-	return t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false, nil, "connect")
+	sess, _, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false, nil, "connect")
+	return sess, err
 }
 
 // ProbeAndSelect forces a fresh probe in preferred tier order (useful when
 // switching networks or checking if LAN became reachable again).
 func (t *Transport) ProbeAndSelect(ctx context.Context) (tier, endpoint string, err error) {
-	sess, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true, nil, "probe")
+	tier, endpoint, _, err = t.ProbeAndSelectWithSeq(ctx)
+	return tier, endpoint, err
+}
+
+// ProbeAndSelectWithSeq forces a fresh probe and returns the exact
+// routeInstallSeq assigned when the chosen session was installed.
+func (t *Transport) ProbeAndSelectWithSeq(ctx context.Context) (tier, endpoint string, installSeq uint64, err error) {
+	sess, installSeq, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true, nil, "probe")
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
-	return sess.RouteLabel(), sess.Endpoint(), nil
+	return sess.RouteLabel(), sess.Endpoint(), installSeq, nil
 }
 
 // TryLANUpgrade probes configured Tier-1 LAN endpoints when the transport is
@@ -675,7 +684,7 @@ func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, 
 // atomically under t.mu against a lock-free caller predicate (e.g. AppStore
 // resume epoch) and against suspension or context cancellation.
 func (t *Transport) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (bool, RouteDiagnostics, error) {
-	upgraded, diag, _, err := t.tryLANUpgrade(ctx, canInstall, false)
+	upgraded, diag, _, _, err := t.tryLANUpgrade(ctx, canInstall, false)
 	return upgraded, diag, err
 }
 
@@ -683,10 +692,17 @@ func (t *Transport) TryLANUpgradeIf(ctx context.Context, canInstall func() bool)
 // unguarded post-unlock OnRouteChanged/OnRouteEvent callbacks so callers such as
 // AppStore can publish the upgraded route atomically under their own epoch lock.
 func (t *Transport) TryLANUpgradeFenced(ctx context.Context, canInstall func() bool) (bool, RouteDiagnostics, *RouteEvent, error) {
-	return t.tryLANUpgrade(ctx, canInstall, true)
+	upgraded, diag, ev, _, err := t.tryLANUpgrade(ctx, canInstall, true)
+	return upgraded, diag, ev, err
 }
 
-func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, suppressRouteCallbacks bool) (bool, RouteDiagnostics, *RouteEvent, error) {
+// TryLANUpgradeWithSeq probes Tier-1 LAN like TryLANUpgradeIf/TryLANUpgradeFenced
+// and also returns the exact routeInstallSeq assigned to the upgraded session.
+func (t *Transport) TryLANUpgradeWithSeq(ctx context.Context, canInstall func() bool, suppressRouteCallbacks bool) (bool, RouteDiagnostics, *RouteEvent, uint64, error) {
+	return t.tryLANUpgrade(ctx, canInstall, suppressRouteCallbacks)
+}
+
+func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, suppressRouteCallbacks bool) (bool, RouteDiagnostics, *RouteEvent, uint64, error) {
 	var (
 		pendingCbs *sessionInstallCallbacks
 		revokedErr error
@@ -722,17 +738,17 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 	t.mu.RUnlock()
 
 	if closed {
-		return false, diag, nil, ErrSessionClosed
+		return false, diag, nil, 0, ErrSessionClosed
 	}
 	defer phoneKey.Zero()
 	if ctx.Err() != nil {
-		return false, diag, nil, context.Cause(ctx)
+		return false, diag, nil, 0, context.Cause(ctx)
 	}
 	if suspended || (canInstall != nil && !canInstall()) {
-		return false, diag, nil, context.Canceled
+		return false, diag, nil, 0, context.Canceled
 	}
 	if pref != RouteAuto || activeTier == RouteLAN || len(lan) == 0 {
-		return false, diag, nil, nil
+		return false, diag, nil, 0, nil
 	}
 
 	timeout := t.dialTimeout
@@ -743,13 +759,13 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 	var lastErr error
 	for _, ep := range lan {
 		if t.isClosed() {
-			return false, t.Diagnostics(), nil, ErrSessionClosed
+			return false, t.Diagnostics(), nil, 0, ErrSessionClosed
 		}
 		if ctx.Err() != nil {
-			return false, t.Diagnostics(), nil, context.Cause(ctx)
+			return false, t.Diagnostics(), nil, 0, context.Cause(ctx)
 		}
 		if t.Suspended() || (canInstall != nil && !canInstall()) {
-			return false, t.Diagnostics(), nil, context.Canceled
+			return false, t.Diagnostics(), nil, 0, context.Canceled
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		stopClose := context.AfterFunc(t.closeCtx, cancel)
@@ -757,38 +773,38 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 		stopClose()
 		cancel()
 		if err == nil {
-			installed, ev, cbs := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
+			installed, ev, installSeq, cbs := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
 			if !installed {
 				if ctx.Err() != nil {
-					return false, t.Diagnostics(), nil, context.Cause(ctx)
+					return false, t.Diagnostics(), nil, 0, context.Cause(ctx)
 				}
 				if t.isClosed() {
-					return false, t.Diagnostics(), nil, ErrSessionClosed
+					return false, t.Diagnostics(), nil, 0, ErrSessionClosed
 				}
 				if sessErr := sess.Err(); sessErr != nil && !t.Suspended() && (canInstall == nil || canInstall()) {
 					lastErr = sessErr
 					if IsPhoneRevokedError(sessErr) {
 						revokedErr = sessErr
-						return false, t.Diagnostics(), nil, sessErr
+						return false, t.Diagnostics(), nil, 0, sessErr
 					}
 					continue
 				}
-				return false, t.Diagnostics(), nil, context.Canceled
+				return false, t.Diagnostics(), nil, 0, context.Canceled
 			}
 			pendingCbs = cbs
-			return true, t.Diagnostics(), ev, nil
+			return true, t.Diagnostics(), ev, installSeq, nil
 		}
 		lastErr = err
 		if IsPhoneRevokedError(err) {
 			revokedErr = err
-			return false, t.Diagnostics(), nil, err
+			return false, t.Diagnostics(), nil, 0, err
 		}
 		var refused *RefusedError
 		if errors.As(err, &refused) {
-			return false, t.Diagnostics(), nil, err
+			return false, t.Diagnostics(), nil, 0, err
 		}
 	}
-	return false, t.Diagnostics(), nil, lastErr
+	return false, t.Diagnostics(), nil, 0, lastErr
 }
 
 func (t *Transport) dialOne(
@@ -844,26 +860,33 @@ func (t *Transport) dialOne(
 	return sess, nil
 }
 
+// detachActiveSessionLocked atomically detaches the active session (when
+// expected is nil or matches t.session), clears t.lastRTT, advances t.routeSeq,
+// and claims any pending phone revocation so the caller can deliver revCb(revErr)
+// strictly outside t.mu, t.dialMu, and Session.mu.
+func (t *Transport) detachActiveSessionLocked(expected *Session) (detached *Session, revCb func(error), revErr error) {
+	sess := t.session
+	if sess == nil || (expected != nil && sess != expected) {
+		return nil, nil, nil
+	}
+	t.session = nil
+	t.lastRTT = 0
+	t.routeSeq = t.routeSeqClock.Add(1)
+	if !t.closed {
+		if err := sess.Err(); IsPhoneRevokedError(err) && sess.claimRevocationNotified() {
+			revCb = t.onRevoked
+			revErr = err
+		}
+	}
+	return sess, revCb, revErr
+}
+
 func (t *Transport) onSessionClosed(sess *Session) {
 	if sess == nil {
 		return
 	}
-	var (
-		revErr error
-		revCb  func(error)
-	)
 	t.mu.Lock()
-	if t.session == sess {
-		t.session = nil
-		t.lastRTT = 0
-		t.routeSeq = t.routeSeqClock.Add(1)
-		if !t.closed {
-			if err := sess.Err(); IsPhoneRevokedError(err) && sess.claimRevocationNotified() {
-				revErr = err
-				revCb = t.onRevoked
-			}
-		}
-	}
+	_, revCb, revErr := t.detachActiveSessionLocked(sess)
 	t.mu.Unlock()
 	if revCb != nil {
 		revCb(revErr)
@@ -891,24 +914,22 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 		return
 	}
 	t.mu.Lock()
-	active := false
+	var revCb func(error)
 	if !t.closed {
-		switch {
-		case sess == nil:
-			active = true
-		case t.session == sess:
-			if sess.claimRevocationNotified() {
-				active = true
-				t.session = nil
-				t.lastRTT = 0
-				t.routeSeq = t.routeSeqClock.Add(1)
+		if sess == nil {
+			revCb = t.onRevoked
+		} else if t.session == sess {
+			_, claimedCb, _ := t.detachActiveSessionLocked(sess)
+			if claimedCb != nil {
+				revCb = claimedCb
+			} else if sess.claimRevocationNotified() {
+				revCb = t.onRevoked
 			}
 		}
 	}
-	cb := t.onRevoked
 	t.mu.Unlock()
-	if active && cb != nil {
-		cb(err)
+	if revCb != nil {
+		revCb(err)
 	}
 }
 
@@ -932,7 +953,7 @@ func (t *Transport) isClosed() bool {
 	return closed
 }
 
-func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session, reason string) (*Session, error) {
+func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session, reason string) (*Session, uint64, error) {
 	var (
 		pendingCbs *sessionInstallCallbacks
 		revokedErr error
@@ -954,6 +975,7 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	t.mu.RLock()
 	closed := t.closed
 	existing := t.session
+	existingSeq := t.routeInstallSeq
 	var phoneKey KeyPair
 	if !closed {
 		phoneKey = KeyPair{
@@ -963,16 +985,16 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	}
 	t.mu.RUnlock()
 	if closed {
-		return nil, ErrSessionClosed
+		return nil, 0, ErrSessionClosed
 	}
 	defer phoneKey.Zero()
 	if !forceNew && existing != nil && existing != replace && existing.Err() == nil {
-		return existing, nil
+		return existing, existingSeq, nil
 	}
 
 	candidates := t.Candidates()
 	if len(candidates) == 0 {
-		return nil, errors.New("no Noise_XK or relay endpoints configured")
+		return nil, 0, errors.New("no Noise_XK or relay endpoints configured")
 	}
 
 	var (
@@ -981,10 +1003,10 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	)
 	for _, cand := range candidates {
 		if t.isClosed() {
-			return nil, ErrSessionClosed
+			return nil, 0, ErrSessionClosed
 		}
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			return nil, 0, context.Cause(ctx)
 		}
 		if cand.Tier == RouteRelay {
 			t.mu.RLock()
@@ -1019,10 +1041,10 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			if hadHigherTierFailure {
 				installReason = "auto_failover"
 			}
-			installed, _, cbs := t.installSessionForCtx(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, false, false, nil)
+			installed, _, installSeq, cbs := t.installSessionForCtx(nil, sess, cand.Tier, cand.URL, installReason, hadHigherTierFailure, false, false, nil)
 			if !installed {
 				if t.isClosed() {
-					return nil, ErrSessionClosed
+					return nil, 0, ErrSessionClosed
 				}
 				if sessErr := sess.Err(); sessErr != nil {
 					lastErr = sessErr
@@ -1031,17 +1053,17 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 					}
 					if IsPhoneRevokedError(sessErr) {
 						revokedErr = sessErr
-						return nil, sessErr
+						return nil, 0, sessErr
 					}
 					continue
 				}
-				return nil, ErrSessionClosed
+				return nil, 0, ErrSessionClosed
 			}
 			pendingCbs = cbs
-			return sess, nil
+			return sess, installSeq, nil
 		}
 		if t.isClosed() {
-			return nil, ErrSessionClosed
+			return nil, 0, ErrSessionClosed
 		}
 		lastErr = err
 		if cand.Tier == RouteLAN || cand.Tier == RouteTailscale || cand.Tier == RouteVPN {
@@ -1051,17 +1073,17 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		// INVITE_INVALID) applies identically on every route; fail fast.
 		if IsPhoneRevokedError(err) {
 			revokedErr = err
-			return nil, err
+			return nil, 0, err
 		}
 		var refused *RefusedError
 		if errors.As(err, &refused) {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("failed to connect to any endpoint")
 	}
-	return nil, fmt.Errorf("all Noise_XK routes failed: %w", lastErr)
+	return nil, 0, fmt.Errorf("all Noise_XK routes failed: %w", lastErr)
 }
 
 func routeTierRank(tier string) int {
@@ -1088,6 +1110,7 @@ type sessionInstallCallbacks struct {
 	endpoint      string
 	installSeq    uint64
 	eventCb       func(RouteEvent)
+	eventSeqCb    func(ev RouteEvent, installSeq uint64)
 	shouldEmitEv  bool
 	ev            RouteEvent
 	welcomeCb     func(WelcomePayload)
@@ -1099,18 +1122,24 @@ func (c *sessionInstallCallbacks) emit() {
 		return
 	}
 	if !c.suppressRoute {
-		current := true
-		if c.transport != nil {
+		isCurrent := func() bool {
+			if c.transport == nil {
+				return true
+			}
 			liveTier, liveEp, liveInstallSeq := c.transport.ActiveRouteWithSeq()
-			current = liveTier == c.tier && liveEp == c.endpoint && c.installSeq >= liveInstallSeq
+			return liveTier == c.tier && liveEp == c.endpoint && c.installSeq == liveInstallSeq
 		}
-		if current {
+		if isCurrent() {
 			if c.routeSeqCb != nil {
 				c.routeSeqCb(c.tier, c.endpoint, c.installSeq)
 			} else if c.routeCb != nil {
 				c.routeCb(c.tier, c.endpoint)
 			}
-			if c.eventCb != nil && c.shouldEmitEv {
+		}
+		if c.shouldEmitEv && isCurrent() {
+			if c.eventSeqCb != nil {
+				c.eventSeqCb(c.ev, c.installSeq)
+			} else if c.eventCb != nil {
 				c.eventCb(c.ev)
 			}
 		}
@@ -1125,7 +1154,7 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 }
 
 func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reason string, hadHigherTierFailure bool) bool {
-	installed, _, cbs := t.installSessionForCtx(nil, sess, tier, endpoint, reason, hadHigherTierFailure, false, false, nil)
+	installed, _, _, cbs := t.installSessionForCtx(nil, sess, tier, endpoint, reason, hadHigherTierFailure, false, false, nil)
 	if installed && cbs != nil {
 		cbs.emit()
 	}
@@ -1140,9 +1169,9 @@ func (t *Transport) installSessionForCtx(
 	rejectIfSuspended bool,
 	suppressRouteCallbacks bool,
 	canInstall func() bool,
-) (bool, *RouteEvent, *sessionInstallCallbacks) {
+) (bool, *RouteEvent, uint64, *sessionInstallCallbacks) {
 	if sess == nil {
-		return false, nil, nil
+		return false, nil, 0, nil
 	}
 	welcome := sess.Welcome()
 	now := time.Now().UTC()
@@ -1158,7 +1187,7 @@ func (t *Transport) installSessionForCtx(
 		(tier == RouteRelay && !slices.Contains(t.relayEndpoints, endpoint)) {
 		t.mu.Unlock()
 		_ = sess.Close()
-		return false, nil, nil
+		return false, nil, 0, nil
 	}
 	old := t.session
 	prevTier := t.activeTier
@@ -1274,6 +1303,7 @@ func (t *Transport) installSessionForCtx(
 	routeCb := t.onRouteChanged
 	routeSeqCb := t.onRouteChangedSeq
 	eventCb := t.onRouteEvent
+	eventSeqCb := t.onRouteEventSeq
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
 
@@ -1294,12 +1324,13 @@ func (t *Transport) installSessionForCtx(
 		endpoint:      endpoint,
 		installSeq:    installSeq,
 		eventCb:       eventCb,
+		eventSeqCb:    eventSeqCb,
 		shouldEmitEv:  shouldEmitEvent,
 		ev:            ev,
 		welcomeCb:     welcomeCb,
 		welcome:       welcome,
 	}
-	return true, emittedEv, cbs
+	return true, emittedEv, installSeq, cbs
 }
 
 // RoundTrip executes req over the active Noise_XK session, reconnecting once
@@ -1337,7 +1368,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.Body = freshBody
 	}
-	reconnected, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, false, sess, "reconnect")
+	reconnected, _, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, false, sess, "reconnect")
 	if dialErr != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -1348,20 +1379,25 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // Close terminates any active session and wipes the phone's private key bytes
-// held by this Transport.
+// held by this Transport. Any pending phone revocation on the active session is
+// claimed atomically before closing and delivered outside t.mu.
 func (t *Transport) Close() error {
 	t.mu.Lock()
+	sess, revCb, revErr := t.detachActiveSessionLocked(nil)
 	t.closed = true
-	sess := t.session
-	t.session = nil
 	t.activeTier = ""
 	t.activeEndpoint = ""
 	t.lastRTT = 0
-	t.routeSeq = t.routeSeqClock.Add(1)
+	if sess == nil {
+		t.routeSeq = t.routeSeqClock.Add(1)
+	}
 	t.routeInstallSeq = t.routeSeq
 	t.phoneKey.Zero()
 	t.mu.Unlock()
 	t.closeCancel()
+	if revCb != nil {
+		revCb(revErr)
+	}
 	if sess != nil {
 		return sess.Close()
 	}

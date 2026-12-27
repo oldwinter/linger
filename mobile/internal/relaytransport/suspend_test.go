@@ -926,15 +926,31 @@ func TestR7CallbacksRunOutsideDialMuAndMu(t *testing.T) {
 		muHeld       atomic.Bool
 	)
 	checkUnlocked := func() {
-		if !tr.dialMu.TryLock() {
-			dialMuHeld.Store(true)
-		} else {
+		// Verify via a helper goroutine so a lock held by the callback goroutine
+		// itself (Lock or RLock) blocks until timeout, while 1µs contention from
+		// background old.Close() -> onSessionClosed does not cause a false positive.
+		dialDone := make(chan struct{})
+		go func() {
+			tr.dialMu.Lock()
 			tr.dialMu.Unlock()
+			close(dialDone)
+		}()
+		select {
+		case <-dialDone:
+		case <-time.After(2 * time.Second):
+			dialMuHeld.Store(true)
 		}
-		if !tr.mu.TryLock() {
-			muHeld.Store(true)
-		} else {
+
+		muDone := make(chan struct{})
+		go func() {
+			tr.mu.Lock()
 			tr.mu.Unlock()
+			close(muDone)
+		}()
+		select {
+		case <-muDone:
+		case <-time.After(2 * time.Second):
+			muHeld.Store(true)
 		}
 	}
 
@@ -1152,7 +1168,7 @@ func TestR10ClosedCandidateRejectedPreservesHealthyRelaySession(t *testing.T) {
 		t.Fatal("expected closedSess.Err() != nil")
 	}
 
-	installed, ev, cbs := tr.installSessionForCtx(
+	installed, ev, _, cbs := tr.installSessionForCtx(
 		context.Background(),
 		closedSess,
 		RouteLAN,
@@ -1539,13 +1555,13 @@ func TestR12DiagnosticsWithSeqReadOnlyDoesNotStealRevocationAndStaleEmitDropped(
 			defer cleanupB()
 
 			tr.SetRelayRoutes(relayA, []string{relayA, relayB})
-			installedA, _, cbsA := tr.installSessionForCtx(nil, sessA, RouteRelay, relayA, "connect", false, false, false, nil)
+			installedA, _, _, cbsA := tr.installSessionForCtx(nil, sessA, RouteRelay, relayA, "connect", false, false, false, nil)
 			if !installedA || cbsA == nil {
 				t.Fatal("failed to install sessA")
 			}
 			// Hold cbsA.emit(); withdraw A and install B!
 			tr.SetRelayRoutes(relayB, []string{relayB})
-			installedB, _, cbsB := tr.installSessionForCtx(nil, sessB, RouteRelay, relayB, "connect", false, false, false, nil)
+			installedB, _, _, cbsB := tr.installSessionForCtx(nil, sessB, RouteRelay, relayB, "connect", false, false, false, nil)
 			if !installedB || cbsB == nil {
 				t.Fatal("failed to install sessB")
 			}
@@ -1558,6 +1574,219 @@ func TestR12DiagnosticsWithSeqReadOnlyDoesNotStealRevocationAndStaleEmitDropped(
 			observedMu.Unlock()
 			if len(gotObs) != 1 || gotObs[0] != relayB {
 				t.Fatalf("expected only [%s] delivered, got %v", relayB, gotObs)
+			}
+		})
+	}
+}
+
+type r13CloseErrWire struct {
+	*inMemoryWire
+	peerErrMu sync.Mutex
+	peerErr   error
+	peerDone  chan struct{}
+	peerOnce  sync.Once
+}
+
+func (w *r13CloseErrWire) Read(ctx context.Context) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	select {
+	case msg := <-w.in:
+		return msg, nil
+	case <-w.peerDone:
+		w.peerErrMu.Lock()
+		err := w.peerErr
+		w.peerErrMu.Unlock()
+		return nil, err
+	case <-w.closed:
+		return nil, ErrSessionClosed
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+func (w *r13CloseErrWire) injectPeerClose(err error) {
+	w.peerOnce.Do(func() {
+		w.peerErrMu.Lock()
+		w.peerErr = err
+		w.peerErrMu.Unlock()
+		close(w.peerDone)
+	})
+}
+
+func TestR13TransportCloseClaimsPending4403BeforeOnClosed(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const relayURL = "wss://relay.example.invalid/ws"
+			var revokedCount atomic.Int32
+			revokedCh := make(chan struct{}, 1)
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RelayEndpoints:    []string{relayURL},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+					select {
+					case revokedCh <- struct{}{}:
+					default:
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+
+			// Build a real in-memory session whose OnClosed pauses AFTER Session.shutdown
+			// records 4403 and BEFORE tr.onSessionClosed runs.
+			rawClientWire, srvWire := newInMemoryWirePair()
+			clientWire := &r13CloseErrWire{
+				inMemoryWire: rawClientWire,
+				peerDone:     make(chan struct{}),
+			}
+			beforeOnClosed := make(chan struct{})
+			releaseOnClosed := make(chan struct{})
+			var pauseOnce sync.Once
+
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				hs, err := noise.NewHandshakeState(noise.Config{
+					CipherSuite: CipherSuite,
+					Pattern:     noise.HandshakeXK,
+					Initiator:   false,
+					Prologue:    Prologue(hostKey.Public),
+					StaticKeypair: noise.DHKey{
+						Private: hostKey.Private,
+						Public:  hostKey.Public,
+					},
+				})
+				if err != nil {
+					return
+				}
+				m1, err := srvWire.Read(context.Background())
+				if err != nil {
+					return
+				}
+				if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+					return
+				}
+				m2, _, _, err := hs.WriteMessage(nil, nil)
+				if err != nil {
+					return
+				}
+				if err := srvWire.Write(context.Background(), m2); err != nil {
+					return
+				}
+				m3, err := srvWire.Read(context.Background())
+				if err != nil {
+					return
+				}
+				_, _, sCipher, err := hs.ReadMessage(nil, m3)
+				if err != nil {
+					return
+				}
+				welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r13"})
+				welcomeCT, err := sCipher.Encrypt(nil, nil, welcomeRaw)
+				if err != nil {
+					return
+				}
+				_ = srvWire.Write(context.Background(), welcomeCT)
+			}()
+
+			var (
+				sessMu  sync.Mutex
+				sessRef *Session
+			)
+			sess, err := Dial(context.Background(), DialConfig{
+				Wire:              clientWire,
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RouteLabel:        RouteRelay,
+				EndpointURL:       relayURL,
+				KeepaliveInterval: -1,
+				OnClosed: func(s *Session) {
+					sessMu.Lock()
+					if sessRef == nil {
+						sessRef = s
+					}
+					sessMu.Unlock()
+					pauseOnce.Do(func() {
+						close(beforeOnClosed)
+						<-releaseOnClosed
+					})
+					tr.onSessionClosed(s)
+				},
+				OnRevoked: func(err error) {
+					sessMu.Lock()
+					s := sessRef
+					sessMu.Unlock()
+					tr.handleSessionRevoked(s, err)
+				},
+			})
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			sessMu.Lock()
+			sessRef = sess
+			sessMu.Unlock()
+			<-srvDone
+			if !tr.installSessionWithReason(sess, RouteRelay, relayURL, "connect", false) {
+				t.Fatal("installSessionWithReason failed")
+			}
+
+			// Close wire with 4403 PHONE_REMOVED / PHONE_UNKNOWN so Session.shutdown
+			// records closeErr and pauses right before tr.onSessionClosed.
+			clientWire.injectPeerClose(&CloseError{Code: CloseRefused, Reason: code})
+			select {
+			case <-beforeOnClosed:
+			case <-time.After(5 * time.Second):
+				close(releaseOnClosed)
+				t.Fatalf("%s: timed out waiting for shutdown to pause before onClosed", code)
+			}
+
+			// Step 1: Read DiagnosticsWithSeq — must be strictly read-only.
+			diag, _ := tr.DiagnosticsWithSeq()
+			if diag.EndToEndEncrypted || diag.RTTMs != 0 {
+				close(releaseOnClosed)
+				t.Fatalf("%s: expected disconnected read-only diagnostics, got %+v", code, diag)
+			}
+			if revokedCount.Load() != 0 {
+				close(releaseOnClosed)
+				t.Fatalf("%s: DiagnosticsWithSeq prematurely delivered OnRevoked", code)
+			}
+
+			// Step 2: Transport.Close() MUST claim pending 4403 and deliver OnRevoked synchronously
+			// BEFORE waiting on sess.Close()!
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- tr.Close()
+			}()
+			select {
+			case <-revokedCh:
+			case <-time.After(5 * time.Second):
+				close(releaseOnClosed)
+				t.Fatalf("%s: Transport.Close() did not claim and deliver pending 4403 revocation", code)
+			}
+
+			// Step 3: Release onClosed and verify zero duplicate revocation.
+			close(releaseOnClosed)
+			if err := <-closeDone; err != nil {
+				t.Fatalf("%s: tr.Close(): %v", code, err)
+			}
+			<-sess.Closed()
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected OnRevoked count=1, got %d", code, got)
 			}
 		})
 	}

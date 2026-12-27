@@ -266,6 +266,7 @@ type Client struct {
 	activeEndpoint  string
 	relayRoutesGen  uint64
 	routeInstallGen uint64
+	directRouteGen  uint64
 	routeSeqClock   *atomic.Uint64
 	routeSeq        uint64
 	mode            AuthMode

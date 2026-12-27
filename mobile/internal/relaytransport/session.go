@@ -858,7 +858,7 @@ func (s *Session) writeLoop() {
 			cancel()
 			s.pingWriteMu.Unlock()
 			if err != nil {
-				s.shutdown(fmt.Errorf("write frame: %w", err))
+				s.shutdownFromWriteErr(err)
 				return
 			}
 			continue
@@ -872,9 +872,23 @@ func (s *Session) writeLoop() {
 		err = s.wire.Write(ctx, ciphertext)
 		cancel()
 		if err != nil {
-			s.shutdown(fmt.Errorf("write frame: %w", err))
+			s.shutdownFromWriteErr(err)
 			return
 		}
+	}
+}
+
+func (s *Session) shutdownFromWriteErr(err error) {
+	// If the peer closed the WebSocket with a structured close frame (e.g. 4403
+	// PHONE_REMOVED / PHONE_UNKNOWN), give readLoop a brief window to read that
+	// buffered Close frame before canceling s.ctx with a local write error.
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-timer.C:
+		s.shutdown(fmt.Errorf("write frame: %w", err))
 	}
 }
 

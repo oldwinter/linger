@@ -164,12 +164,12 @@ func (w *WSWire) Read(ctx context.Context) ([]byte, error) {
 	for {
 		kind, msg, err := w.conn.ReadMessage()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, context.Cause(ctx)
-			}
 			var wsErr *websocket.CloseError
 			if errors.As(err, &wsErr) {
 				return nil, &CloseError{Code: wsErr.Code, Reason: wsErr.Text}
+			}
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
 			}
 			return nil, err
 		}

@@ -48,7 +48,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				c.mu.Lock()
 				if tr := c.relayTransport; tr != nil {
 					liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
-					if liveTier != tier || liveEp != endpoint || installSeq < liveInstallSeq {
+					if liveTier != tier || liveEp != endpoint || liveInstallSeq != installSeq {
 						c.mu.Unlock()
 						return
 					}
@@ -65,12 +65,12 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				}
 			}
 		},
-		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+		OnRouteEventSeq: func(ev relaytransport.RouteEvent, installSeq uint64) {
 			if c != nil {
 				c.mu.Lock()
 				if tr := c.relayTransport; tr != nil {
-					liveTier, liveEp := tr.ActiveRoute()
-					if liveTier != ev.ToTier || liveEp != ev.ToEndpoint {
+					liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
+					if liveTier != ev.ToTier || liveEp != ev.ToEndpoint || liveInstallSeq != installSeq {
 						c.mu.Unlock()
 						return
 					}
@@ -444,6 +444,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	relayTr := c.relayTransport
 	routesGen := c.relayRoutesGen
 	startInstallGen := c.routeInstallGen
+	startDirectGen := c.directRouteGen
 	suspended := c.suspended
 	onRouteChanged := c.onRouteChanged
 	onRouteEvent := c.onRouteEvent
@@ -462,24 +463,16 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 		if relayTr == nil {
 			return false, c.RouteDiagnostics(), nil, errors.New("api: relay transport is not configured")
 		}
-		var (
-			upgraded bool
-			diag     relaytransport.RouteDiagnostics
-			ev       *relaytransport.RouteEvent
-			err      error
-		)
-		if suppressRouteCallbacks {
-			upgraded, diag, ev, err = relayTr.TryLANUpgradeFenced(ctx, canInstall)
-		} else {
-			upgraded, diag, err = relayTr.TryLANUpgradeIf(ctx, canInstall)
-		}
+		upgraded, diag, ev, myInstallSeq, err := relayTr.TryLANUpgradeWithSeq(ctx, canInstall, suppressRouteCallbacks)
 		if upgraded {
 			c.mu.Lock()
-			liveTier, liveEp, _ := relayTr.ActiveRouteWithSeq()
+			liveTier, liveEp, liveInstallSeq := relayTr.ActiveRouteWithSeq()
 			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) ||
 				c.relayRoutesGen != routesGen ||
+				c.directRouteGen != startDirectGen ||
 				c.preferredRoute != relaytransport.RouteAuto ||
 				(suppressRouteCallbacks && c.routeInstallGen != startInstallGen) ||
+				liveInstallSeq != myInstallSeq ||
 				liveTier != relaytransport.RouteLAN ||
 				liveEp == "" ||
 				liveEp != diag.ActiveEndpoint {
@@ -555,6 +548,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.routeUpdatedAt = now
 	evCopy := ev
 	c.lastRouteEvent = &evCopy
+	c.directRouteGen++
 	c.routeInstallGen++
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
@@ -615,19 +609,22 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 	c.mu.RLock()
 	tr := c.relayTransport
 	routesGen := c.relayRoutesGen
+	startDirectGen := c.directRouteGen
 	c.mu.RUnlock()
 	if tr == nil {
 		return nil, relaytransport.WelcomePayload{}, errors.New("api: relay transport is not configured")
 	}
 	start := time.Now()
-	sess, welcome, err := tr.Pair(ctx, invite, deviceName, platform)
+	sess, welcome, myInstallSeq, err := tr.PairWithSeq(ctx, invite, deviceName, platform)
 	if err != nil {
 		return nil, relaytransport.WelcomePayload{}, err
 	}
 	rtt := time.Since(start)
 	c.mu.Lock()
-	trTier, trEp := tr.ActiveRoute()
-	if c.relayRoutesGen != routesGen || (trTier == "" && trEp == "") {
+	liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
+	if c.relayRoutesGen != routesGen || c.directRouteGen != startDirectGen ||
+		liveInstallSeq != myInstallSeq || liveTier != sess.RouteLabel() || liveEp != sess.Endpoint() ||
+		(liveTier == "" && liveEp == "") {
 		c.mu.Unlock()
 		return nil, relaytransport.WelcomePayload{}, context.Canceled
 	}
@@ -738,6 +735,8 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	pref := c.preferredRoute
 	relayTr := c.relayTransport
 	routesGen := c.relayRoutesGen
+	startInstallGen := c.routeInstallGen
+	startDirectGen := c.directRouteGen
 	onRouteChanged := c.onRouteChanged
 	c.mu.RUnlock()
 
@@ -748,14 +747,16 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 			return discovery.ReachableResult{}, errors.New("api: relay transport is not configured")
 		}
 		start := time.Now()
-		tier, ep, err := relayTr.ProbeAndSelect(ctx)
+		tier, ep, myInstallSeq, err := relayTr.ProbeAndSelectWithSeq(ctx)
 		if err != nil {
 			return discovery.ReachableResult{}, err
 		}
 		rtt := time.Since(start)
 		c.mu.Lock()
-		trDiag, _ := relayTr.DiagnosticsWithSeq()
-		if c.relayRoutesGen != routesGen || (trDiag.ActiveTier == "" && trDiag.ActiveEndpoint == "") {
+		liveTier, liveEp, liveInstallSeq := relayTr.ActiveRouteWithSeq()
+		if c.relayRoutesGen != routesGen || c.directRouteGen != startDirectGen ||
+			liveInstallSeq != myInstallSeq || liveTier != tier || liveEp != ep ||
+			(liveTier == "" && liveEp == "") {
 			c.mu.Unlock()
 			return discovery.ReachableResult{}, context.Canceled
 		}
@@ -836,7 +837,11 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
-	var noiseTier, noiseEndpoint string
+	var (
+		noiseTier       string
+		noiseEndpoint   string
+		noiseInstallSeq uint64
+	)
 
 	res, err := discovery.ResolveFourTierEndpoint(
 		ctx,
@@ -848,7 +853,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		func(pCtx context.Context, target discovery.EndpointTarget) error {
 			if target.Via == discovery.RouteRelay {
 				var probeErr error
-				noiseTier, noiseEndpoint, probeErr = relayTr.ProbeAndSelect(pCtx)
+				noiseTier, noiseEndpoint, noiseInstallSeq, probeErr = relayTr.ProbeAndSelectWithSeq(pCtx)
 				return probeErr
 			}
 			req, err := c.buildRequest(pCtx, http.MethodGet, target.URL+probePath, nil, nil)
@@ -877,15 +882,23 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	now := time.Now().UTC()
 	c.mu.Lock()
 	if res.Target.Via == discovery.RouteRelay {
-		trEmpty := relayTr == nil
-		if relayTr != nil {
-			trDiag, _ := relayTr.DiagnosticsWithSeq()
-			trEmpty = trDiag.ActiveTier == "" && trDiag.ActiveEndpoint == ""
-		}
-		if c.relayRoutesGen != routesGen || trEmpty {
+		if relayTr == nil {
 			c.mu.Unlock()
 			return discovery.ReachableResult{}, context.Canceled
 		}
+		liveTier, liveEp, liveInstallSeq := relayTr.ActiveRouteWithSeq()
+		if c.relayRoutesGen != routesGen || c.directRouteGen != startDirectGen ||
+			liveInstallSeq != noiseInstallSeq || liveTier != noiseTier || liveEp != noiseEndpoint ||
+			(liveTier == "" && liveEp == "") {
+			c.mu.Unlock()
+			return discovery.ReachableResult{}, context.Canceled
+		}
+	} else {
+		if c.relayRoutesGen != routesGen || c.routeInstallGen != startInstallGen {
+			c.mu.Unlock()
+			return discovery.ReachableResult{}, context.Canceled
+		}
+		c.directRouteGen++
 	}
 	prevTier := tierForDirectVia(c.activeVia)
 	prevEp := c.activeEndpoint

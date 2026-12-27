@@ -216,6 +216,7 @@ type AppStore struct {
 	suspendApplyMu            sync.Mutex
 	resumeCancel              context.CancelFunc
 	testBeforeLANRoutePublish func()
+	testAfterRelayWithdraw    func()
 	biometricLocked           bool
 	rttMs                     int
 	rttPinned                 bool
@@ -226,6 +227,7 @@ type AppStore struct {
 	relayPendingCode          string
 	routeDiag                 relaytransport.RouteDiagnostics
 	lastCommittedRouteSeq     uint64
+	preferredRouteSaveSeq     uint64
 	companionCloudStatus      *companion.ReadOnlySummary
 	pushStatus                pushbridge.Status
 	needsYouAvailable         bool
