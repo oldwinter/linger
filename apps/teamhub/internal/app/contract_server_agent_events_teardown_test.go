@@ -15,66 +15,104 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 )
 
-func TestSSEWriterPreDeadlineCutoffPreservesCleanChunkedEOF(t *testing.T) {
+func TestSSEWriterCloseAfterCommittedWritePreservesCleanChunkedEOF(t *testing.T) {
 	t.Parallel()
 
-	a := &App{}
-	var writerFailed atomic.Bool
-	handlerDone := make(chan struct{})
+	t.Run("healthy committed stream whose Close runs past lastHardDeadline flushes clean chunked EOF", func(t *testing.T) {
+		t.Parallel()
 
-	router := gin.New()
-	router.GET("/stream", func(c *gin.Context) {
-		defer close(handlerDone)
-		w, ok := a.newSSEWriter(c)
-		if !ok {
-			c.Status(http.StatusInternalServerError)
-			return
+		a := &App{}
+		var writerFailed atomic.Bool
+		handlerDone := make(chan struct{})
+
+		router := gin.New()
+		router.GET("/stream", func(c *gin.Context) {
+			defer close(handlerDone)
+			w, ok := a.newSSEWriter(c)
+			if !ok {
+				c.Status(http.StatusInternalServerError)
+				return
+			}
+			defer func() {
+				writerFailed.Store(w.isFailed())
+				w.Close()
+			}()
+
+			c.Header("Content-Type", "application/x-ndjson")
+			c.Status(http.StatusOK)
+
+			if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), time.Now().Add(time.Second)) {
+				t.Errorf("expected initial writeLineUntil before hardDeadline to succeed")
+				return
+			}
+			// Simulate scheduler/GC preemption pushing handler teardown past
+			// hardDeadline after the initial chunk was already flushed cleanly.
+			if w.writeLineUntil([]byte("{\"seq\":1,\"type\":\"late\"}\n"), time.Now().Add(-time.Millisecond)) {
+				t.Errorf("expected writeLineUntil past hardDeadline to decline cleanly")
+			}
+		})
+
+		srv := httptest.NewServer(router)
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/stream", nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		defer func() {
-			writerFailed.Store(w.isFailed())
-			w.Close()
-		}()
-
-		c.Header("Content-Type", "application/x-ndjson")
-		c.Status(http.StatusOK)
-
-		hardDeadline := time.Now().Add(80 * time.Millisecond)
-		if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), hardDeadline) {
-			t.Errorf("expected initial writeLineUntil before hardDeadline to succeed")
-			return
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		// Stopping before hardDeadline preserves a live trailer deadline inside
-		// hardDeadline so net/http flushes the chunked EOF cleanly.
+		defer resp.Body.Close()
+
+		var lines []string
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			lines = append(lines, scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("expected clean chunked EOF even when Close runs past lastHardDeadline, got scanner error: %v", err)
+		}
+		<-handlerDone
+		if len(lines) != 1 || lines[0] != `{"seq":0,"type":"heartbeat"}` {
+			t.Fatalf("unexpected lines=%v", lines)
+		}
+		if writerFailed.Load() {
+			t.Fatalf("expected sseWriter.isFailed() == false on normal timeout teardown")
+		}
 	})
 
-	srv := httptest.NewServer(router)
-	defer srv.Close()
+	t.Run("canceled client request does not extend Close past lastHardDeadline", func(t *testing.T) {
+		t.Parallel()
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/stream", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
+		rw := newPropSSEResponseWriter()
+		c, _ := gin.CreateTestContext(rw)
+		reqCtx, cancel := context.WithCancel(t.Context())
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream", nil).WithContext(reqCtx)
 
-	var lines []string
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("expected clean chunked EOF within hardDeadline, got scanner error: %v", err)
-	}
-	<-handlerDone
-	if len(lines) != 1 || lines[0] != `{"seq":0,"type":"heartbeat"}` {
-		t.Fatalf("unexpected lines=%v", lines)
-	}
-	if writerFailed.Load() {
-		t.Fatalf("expected sseWriter.isFailed() == false on normal pre-deadline exit")
-	}
+		a := &App{sseWriteTimeoutOverride: 10 * time.Second}
+		w, ok := a.newSSEWriter(c)
+		if !ok {
+			t.Fatal("newSSEWriter failed")
+		}
+
+		if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), time.Now().Add(time.Second)) {
+			t.Fatal("initial writeLineUntil failed")
+		}
+		expiredHardDeadline := time.Now().Add(-time.Millisecond)
+		if w.writeLineUntil([]byte("{\"seq\":1,\"type\":\"late\"}\n"), expiredHardDeadline) {
+			t.Fatal("expired writeLineUntil unexpectedly succeeded")
+		}
+		cancel()
+		w.Close()
+
+		rw.mu.Lock()
+		closeDeadline := rw.deadlines[len(rw.deadlines)-1]
+		rw.mu.Unlock()
+		if closeDeadline.After(expiredHardDeadline) {
+			t.Fatalf("Close extended past expiredHardDeadline on canceled request: close=%s hard=%s", closeDeadline, expiredHardDeadline)
+		}
+	})
 }
 
 func TestStreamAgentEventsHeartbeatCoincidingWithTimeoutExitsCleanly(t *testing.T) {
