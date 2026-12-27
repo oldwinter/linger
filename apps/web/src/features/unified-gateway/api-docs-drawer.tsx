@@ -202,7 +202,7 @@ export function ApiDocsDrawer({
     {
       id: "images",
       method: "POST",
-      url: status.endpoints.imagesGenerations ?? `${baseV1}/images/generations`,
+      url: endpoints.imagesGenerations,
     },
   ];
 
