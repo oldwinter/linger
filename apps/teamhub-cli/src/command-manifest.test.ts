@@ -177,6 +177,11 @@ describe("command manifest", () => {
       ["account-profile", "update"],
       ["proactive", "act"],
       ["apps", "auto-reminders", "set"],
+      ["apps", "connect"],
+      ["browser", "connect"],
+      ["browser", "secure-form"],
+      ["computer", "permissions", "request"],
+      ["web", "connect"],
     ];
     for (const cmd of mustBeJudged) {
       expect(

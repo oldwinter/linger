@@ -584,8 +584,9 @@ describe("source-triggered Sessionly", () => {
       roomId: "room_skipped",
     };
     const checkpointFile = sessionlyCheckpointPath(root, corrupt);
-    await fs.mkdir(path.dirname(checkpointFile), { recursive: true });
-    await fs.writeFile(checkpointFile, "{malformed json", "utf8");
+    // Replace the checkpoint with a directory so reads fail persistently with EISDIR
+    // (corrupt JSON files self-heal via quarantine instead of staying persistently broken).
+    await fs.mkdir(checkpointFile, { recursive: true });
 
     const skippedKey = sessionTriggerTargetKey(skipped);
     store.cursor = {
@@ -633,8 +634,9 @@ describe("source-triggered Sessionly", () => {
       roomId: "room_corrupt_slow",
     };
     const checkpointFile = sessionlyCheckpointPath(root, corrupt);
-    await fs.mkdir(path.dirname(checkpointFile), { recursive: true });
-    await fs.writeFile(checkpointFile, "{malformed json", "utf8");
+    // Replace the checkpoint with a directory so reads fail persistently with EISDIR
+    // (corrupt JSON files self-heal via quarantine instead of staying persistently broken).
+    await fs.mkdir(checkpointFile, { recursive: true });
 
     store.cursor = {
       activatedAt: at("08:00:00").toISOString(),
@@ -743,9 +745,10 @@ describe("source-triggered Sessionly", () => {
       roomId: "room_c",
     };
 
-    const corruptFile = sessionlyCheckpointPath(root, persistent);
-    await fs.mkdir(path.dirname(corruptFile), { recursive: true });
-    await fs.writeFile(corruptFile, "{corrupt", "utf8");
+    const unreadableFile = sessionlyCheckpointPath(root, persistent);
+    // Replace the checkpoint with a directory so reads fail persistently with EISDIR
+    // (truncated JSON self-heals via quarantine rather than blocking indefinitely).
+    await fs.mkdir(unreadableFile, { recursive: true });
 
     const transientFile = sessionlyCheckpointPath(root, transient);
     let failTransient = true;

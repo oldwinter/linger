@@ -101,14 +101,20 @@ describe("business command recovery options", () => {
       await rejectedBeforeIO(argv);
     },
   );
-  it.each(
-    businessCommandDefinitions.filter(
-      (item) =>
-        (item.command[0] === "tracking-items" ||
-          item.command[0] === "meetings") &&
-        !item.readOnly,
-    ),
-  )(
+  const nonReadOnlyWithoutOperationId = new Set([
+    "apps connect",
+    "browser connect",
+    "browser secure-form",
+    "computer permissions request",
+  ]);
+  const ignoresOperationId = (
+    item: (typeof businessCommandDefinitions)[number],
+  ) =>
+    !item.readOnly &&
+    (item.command[0] === "tracking-items" ||
+      item.command[0] === "meetings" ||
+      nonReadOnlyWithoutOperationId.has(item.command.join(" ")));
+  it.each(businessCommandDefinitions.filter(ignoresOperationId))(
     "does not offer an Operation ID TeamHub ignores for $command",
     (definition) => {
       expect(definition.operationId).toBe(false);
@@ -117,11 +123,7 @@ describe("business command recovery options", () => {
   );
   it.each(
     businessCommandDefinitions.filter(
-      (item) =>
-        !item.readOnly &&
-        !item.fileRoute &&
-        item.command[0] !== "tracking-items" &&
-        item.command[0] !== "meetings",
+      (item) => !item.readOnly && !item.fileRoute && !ignoresOperationId(item),
     ),
   )("retains operation identity for writing $command", async (definition) => {
     expect(definition.operationId).toBe(true);
