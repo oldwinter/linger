@@ -394,7 +394,7 @@ describe("LingerX release.yml lightweight control runner routing & hygiene", () 
   it("verifies tools and cleans infer-pack staging in publish-android-infer-pack, prepare, and prune-caches", () => {
     const { parsed } = readReleaseWorkflow();
 
-    // publish-android-infer-pack preflight + post-publish prune + always() cleanup
+    // publish-android-infer-pack preflight + always() local cleanup + success()-only remote prune
     const packSteps = parsed.jobs?.["publish-android-infer-pack"]?.steps ?? [];
     const packPreflightIdx = packSteps.findIndex(
       (step) => step.name === "Verify release runner tools and clean staging",
@@ -407,21 +407,22 @@ describe("LingerX release.yml lightweight control runner routing & hygiene", () 
         step.name ===
         "Publish signed infer_pack_base_arm64 Split APK to companion packs tag",
     );
+    const packCleanupIdx = packSteps.findIndex(
+      (step) => step.name === "Clean up infer-pack staging artifacts",
+    );
     const packPruneIdx = packSteps.findIndex(
       (step) =>
         step.name === "Prune published android-infer-pack staging artifact",
     );
-    const packCleanupIdx = packSteps.findIndex(
-      (step) => step.name === "Clean up infer-pack staging artifacts",
-    );
     expect(packPreflightIdx).toBe(0);
     expect(packDownloadIdx).toBeGreaterThan(packPreflightIdx);
     expect(packPublishIdx).toBeGreaterThan(packDownloadIdx);
-    expect(packPruneIdx).toBeGreaterThan(packPublishIdx);
-    expect(packSteps[packPruneIdx]?.if).toBeUndefined();
-    expect(packCleanupIdx).toBe(packSteps.length - 1);
-    expect(packCleanupIdx).toBeGreaterThan(packPruneIdx);
+    expect(packCleanupIdx).toBeGreaterThan(packPublishIdx);
     expect(packSteps[packCleanupIdx]?.if).toBe("always()");
+    expect(packPruneIdx).toBe(packSteps.length - 1);
+    expect(packPruneIdx).toBeGreaterThan(packCleanupIdx);
+    expect(packSteps[packPruneIdx]?.if).toBe("success()");
+    expect(packSteps[packPruneIdx]?.run ?? "").not.toContain("infer-pack/");
 
     const bashBin = existsSync("/bin/bash") ? "/bin/bash" : "bash";
     const packPreflightScript = packSteps[packPreflightIdx]?.run ?? "";
