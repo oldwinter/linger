@@ -625,3 +625,248 @@ func TestBrowserEnvConcurrentImportUpdateDeleteLockOrderRaceR2(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserEnvGlobalCookieJarClearPreventsRollbackResurrectionR3(t *testing.T) {
+	// [P1-1] Global cookie-jar removal must advance jar generations atomically
+	// under browserEnvMu so a late-failing import rollback never resurrects
+	// previously cleared "light" cookies (both for tracked and fresh/untracked
+	// manager instances).
+	runCase := func(t *testing.T, freshManager bool) {
+		t.Helper()
+		newMgr := func(dir string) *Manager {
+			mgr := &Manager{
+				options:              Options{StateDirectory: dir},
+				browsers:             map[string]*nativeBrowser{},
+				agentBrowserSessions: map[string]*agentBrowserSession{},
+			}
+			mgr.openKitchen = newOpenKitchenHub(mgr)
+			t.Cleanup(func() { mgr.openKitchen.Close() })
+			return mgr
+		}
+		stateDir := t.TempDir()
+		seedMgr := newMgr(stateDir)
+		env, _, err := seedMgr.CreateBrowserEnvironment("GlobalClear Env", "orange")
+		if err != nil {
+			t.Fatalf("create env: %v", err)
+		}
+		if _, err := seedMgr.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "theme=light"); err != nil {
+			t.Fatalf("seed light cookie: %v", err)
+		}
+		jarPath := seedMgr.browserEnvCookieJarPath(env.ID)
+		if _, statErr := os.Stat(jarPath); statErr != nil {
+			t.Fatalf("expected seeded jar file to exist: %v", statErr)
+		}
+
+		m := seedMgr
+		if freshManager {
+			// Fresh Manager starts with browserEnvJarGen == nil and browserEnvGlobalJarGen == 0,
+			// exercising pre-existing disk jars with generation 0 prior to global clear.
+			m = newMgr(stateDir)
+		}
+
+		clearConfirmed := false
+		m.afterBrowserEnvJarSavedHook = func(hookEnvID, _ string) {
+			if hookEnvID != env.ID {
+				return
+			}
+			if clearErr := m.ClearAllOpenKitchenBrowserSessions(t.Context()); clearErr != nil {
+				t.Errorf("ClearAllOpenKitchenBrowserSessions failed: %v", clearErr)
+				return
+			}
+			if _, statErr := os.Stat(jarPath); !os.IsNotExist(statErr) {
+				t.Errorf("expected jar file removed by global clear, statErr=%v", statErr)
+				return
+			}
+			clearConfirmed = true
+
+			// Publish a late unreachable browser to force Phase 4 failure and rollbackJar().
+			m.mu.Lock()
+			m.browsers[browserInstanceMapKey("agent-late-global-clear", hookEnvID)] = &nativeBrowser{
+				agentID:  "agent-late-global-clear",
+				envID:    hookEnvID,
+				endpoint: "http://127.0.0.1:1",
+				done:     make(chan struct{}),
+			}
+			m.mu.Unlock()
+		}
+		t.Cleanup(func() { m.afterBrowserEnvJarSavedHook = nil })
+
+		if _, impErr := m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "theme=dark"); impErr == nil {
+			t.Fatal("expected late-failing import to return error")
+		}
+		if !clearConfirmed {
+			t.Fatal("expected global clear confirmation inside hook")
+		}
+		if _, statErr := os.Stat(jarPath); !os.IsNotExist(statErr) {
+			t.Fatalf("global clear rollback resurrection detected: jar file %s exists after rollback (statErr=%v)", jarPath, statErr)
+		}
+		m.browserEnvMu.Lock()
+		jarAfter := m.loadBrowserEnvCookieJarLocked(env.ID)
+		globalGen := m.browserEnvGlobalJarGen
+		m.browserEnvMu.Unlock()
+		if len(jarAfter.Domains) != 0 {
+			t.Fatalf("expected empty jar after global clear + failed rollback, got %+v", jarAfter.Domains)
+		}
+		if globalGen == 0 {
+			t.Fatal("expected browserEnvGlobalJarGen to advance after global clear")
+		}
+	}
+
+	t.Run("tracked_env_generation", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("untracked_zero_generation_fresh_manager", func(t *testing.T) {
+		runCase(t, true)
+	})
+
+	t.Run("concurrent_import_and_global_clear_race", func(t *testing.T) {
+		m := newTestBrowserEnvManager(t)
+		env, _, err := m.CreateBrowserEnvironment("GlobalClear Race", "blue")
+		if err != nil {
+			t.Fatalf("create env: %v", err)
+		}
+		for iter := 0; iter < 15; iter++ {
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "theme=dark")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = m.ClearAllOpenKitchenBrowserSessions(t.Context())
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", "theme=light")
+			}()
+			close(start)
+			wg.Wait()
+		}
+	})
+}
+
+func TestBrowserEnvSetCookiePastExpiresNormalizationR3(t *testing.T) {
+	// [P2-1] Explicit historical past Expires (<= now) normalizes to deletion
+	// sentinel 1 both in parsed records and on the CDP wire, while future
+	// Expires, Max-Age precedence, and session cookies remain intact.
+	nowUnix := float64(time.Now().Unix())
+
+	for _, payload := range []string{
+		"Set-Cookie: sid=old; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+		"Set-Cookie: sid=old_dash; Expires=Wed, 21-Oct-2015 07:28:00 GMT; Path=/",
+		"Set-Cookie: sid=bad_maxage; Max-Age=notanumber; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+	} {
+		preview, cookies, err := ParseManualCookiesForDomain("github.com", payload)
+		if err != nil || !preview.CanImport || len(cookies) != 1 {
+			t.Fatalf("payload %q failed: preview=%+v err=%v", payload, preview, err)
+		}
+		if cookies[0].Expires != expiredCookieUnixTimestamp {
+			t.Fatalf("payload %q: expected normalized deletion sentinel %v, got %v", payload, expiredCookieUnixTimestamp, cookies[0].Expires)
+		}
+	}
+
+	// Future Expires stays verbatim.
+	futurePreview, futureCookies, err := ParseManualCookiesForDomain(
+		"github.com",
+		"Set-Cookie: sid=future; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/",
+	)
+	if err != nil || !futurePreview.CanImport || len(futureCookies) != 1 {
+		t.Fatalf("future Expires failed: preview=%+v err=%v", futurePreview, err)
+	}
+	if futureCookies[0].Expires != 4096250880 {
+		t.Fatalf("expected future Expires 4096250880 verbatim, got %v", futureCookies[0].Expires)
+	}
+
+	// Max-Age takes precedence over historical past Expires per RFC 6265.
+	maxAgePreview, maxAgeCookies, err := ParseManualCookiesForDomain(
+		"github.com",
+		"Set-Cookie: sid=maxage_wins; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+	)
+	if err != nil || !maxAgePreview.CanImport || len(maxAgeCookies) != 1 {
+		t.Fatalf("Max-Age precedence failed: preview=%+v err=%v", maxAgePreview, err)
+	}
+	if maxAgeCookies[0].Expires < nowUnix+3500 {
+		t.Fatalf("expected Max-Age=3600 to take precedence over past Expires, got %v (now=%v)", maxAgeCookies[0].Expires, nowUnix)
+	}
+
+	// Verify CDP wire payload transmits expires: 1 for historical past Expires and omits expires for session cookies.
+	var wireMu sync.Mutex
+	var wireBatch []map[string]any
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case "/json/version":
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/pastexp"
+			_ = json.NewEncoder(w).Encode(map[string]any{"webSocketDebuggerUrl": wsURL})
+		case "/devtools/browser/pastexp":
+			conn, uErr := upgrader.Upgrade(w, r, nil)
+			if uErr != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				var req struct {
+					ID     int            `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if rErr := conn.ReadJSON(&req); rErr != nil {
+					return
+				}
+				if req.Method == "Storage.setCookies" {
+					if rawList, ok := req.Params["cookies"].([]any); ok {
+						batch := make([]map[string]any, 0, len(rawList))
+						for _, item := range rawList {
+							if mItem, ok := item.(map[string]any); ok {
+								batch = append(batch, mItem)
+							}
+						}
+						wireMu.Lock()
+						wireBatch = batch
+						wireMu.Unlock()
+					}
+				}
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	m := newTestBrowserEnvManager(t)
+	env, _, err := m.CreateBrowserEnvironment("PastExpires Env", "teal")
+	if err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+	m.mu.Lock()
+	m.browsers[browserInstanceMapKey("agent-1", env.ID)] = &nativeBrowser{
+		agentID:  "agent-1",
+		envID:    env.ID,
+		endpoint: srv.URL,
+		done:     make(chan struct{}),
+	}
+	m.mu.Unlock()
+
+	payload := "Set-Cookie: sid=old; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/\nSet-Cookie: live=sess; Path=/"
+	if _, err := m.ImportBrowserEnvCookies(t.Context(), env.ID, "github.com", payload); err != nil {
+		t.Fatalf("ImportBrowserEnvCookies(past expires): %v", err)
+	}
+	wireMu.Lock()
+	defer wireMu.Unlock()
+	if len(wireBatch) != 2 {
+		t.Fatalf("expected 2 wire cookies, got %+v", wireBatch)
+	}
+	if wireBatch[0]["expires"] != expiredCookieUnixTimestamp {
+		t.Fatalf("expected historical past Expires to transmit expires=%v, got %+v", expiredCookieUnixTimestamp, wireBatch[0])
+	}
+	if _, hasExp := wireBatch[1]["expires"]; hasExp {
+		t.Fatalf("expected session cookie to omit expires, got %+v", wireBatch[1])
+	}
+}

@@ -422,13 +422,15 @@ describe("browser-environments-cookies-lingerx (#2683 hardening)", () => {
       Math.floor(Date.now() / 1000),
     );
 
-    // [P2-3] Max-Age=0, negative Max-Age, Max-Age=0 overriding future Expires, and epoch Expires preserve immediate expiry.
+    // [P2-3 / R3 P2-1] Max-Age<=0, epoch Expires, and historical past Expires (<= now) normalize to deletion sentinel 1.
     const nowSec = Math.floor(Date.now() / 1000);
     for (const immediateExpiryPayload of [
       "Set-Cookie: sid=gone; Max-Age=0; Path=/",
       "Set-Cookie: sid=gone; Max-Age=-10; Path=/",
       "Set-Cookie: sid=gone; Max-Age=0; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/",
       "Set-Cookie: sid=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+      "Set-Cookie: sid=old; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+      "Set-Cookie: sid=bad_maxage; Max-Age=notanumber; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
     ]) {
       const parsed = parseManualCookiesForDomain(
         "github.com",
@@ -448,6 +450,23 @@ describe("browser-environments-cookies-lingerx (#2683 hardening)", () => {
         expect.objectContaining({ name: "sid", expirationDate: 1 }),
       );
     }
+
+    // Future Expires keeps its timestamp verbatim, and Max-Age takes precedence over past Expires.
+    const futureExp = parseManualCookiesForDomain(
+      "github.com",
+      "Set-Cookie: sid=future; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/",
+    );
+    expect(futureExp.ok).toBe(true);
+    expect(futureExp.cookies[0]?.expirationDate).toBe(4096250880);
+
+    const maxAgeOverPastExp = parseManualCookiesForDomain(
+      "github.com",
+      "Set-Cookie: sid=maxage_wins; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Path=/",
+    );
+    expect(maxAgeOverPastExp.ok).toBe(true);
+    expect(maxAgeOverPastExp.cookies[0]?.expirationDate).toBeGreaterThanOrEqual(
+      nowSec + 3500,
+    );
 
     // Omitted Max-Age and Expires remains a session cookie (expirationDate omitted).
     const sessionCookie = parseManualCookiesForDomain(

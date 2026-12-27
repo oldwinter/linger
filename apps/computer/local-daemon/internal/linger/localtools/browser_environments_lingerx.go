@@ -363,17 +363,32 @@ func (m *Manager) browserEnvCookieImportLock(rawEnvID string) *sync.Mutex {
 	return lock
 }
 
+type browserEnvJarToken struct {
+	global uint64
+	env    uint64
+}
+
 func browserEnvJarGenKey(envID, domain string) string {
 	return envID + "\x00" + strings.ToLower(strings.TrimSpace(domain))
 }
 
-func (m *Manager) bumpBrowserEnvJarGenLocked(envID, domain string) uint64 {
+func (m *Manager) bumpBrowserEnvJarGenLocked(envID, domain string) browserEnvJarToken {
 	if m.browserEnvJarGen == nil {
 		m.browserEnvJarGen = map[string]uint64{}
 	}
 	key := browserEnvJarGenKey(envID, domain)
 	m.browserEnvJarGen[key]++
-	return m.browserEnvJarGen[key]
+	return browserEnvJarToken{
+		global: m.browserEnvGlobalJarGen,
+		env:    m.browserEnvJarGen[key],
+	}
+}
+
+func (m *Manager) matchesBrowserEnvJarGenLocked(envID, domain string, token browserEnvJarToken) bool {
+	if m.browserEnvGlobalJarGen != token.global {
+		return false
+	}
+	return m.browserEnvJarGen[browserEnvJarGenKey(envID, domain)] == token.env
 }
 
 func (m *Manager) invalidateBrowserEnvJarGensLocked(envID string) {
@@ -385,6 +400,13 @@ func (m *Manager) invalidateBrowserEnvJarGensLocked(envID string) {
 		if strings.HasPrefix(key, prefix) {
 			m.browserEnvJarGen[key]++
 		}
+	}
+}
+
+func (m *Manager) invalidateAllBrowserEnvJarGensLocked() {
+	m.browserEnvGlobalJarGen++
+	for key := range m.browserEnvJarGen {
+		m.browserEnvJarGen[key]++
 	}
 }
 
@@ -814,6 +836,7 @@ func (m *Manager) deleteImportedCookiesDomain(envID, domain string) error {
 		}
 	}
 	if !changed {
+		m.bumpBrowserEnvJarGenLocked(envID, domain)
 		return nil
 	}
 	return m.saveBrowserEnvCookieJarLocked(jar)
@@ -831,6 +854,27 @@ func (m *Manager) deleteImportedCookieJar(envID string) error {
 		return nil
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// deleteAllBrowserEnvCookieJars atomically invalidates cookie-jar commit
+// generations across all environments and removes the on-disk jar directory
+// under browserEnvMu so concurrent late-failing import rollbacks can never
+// resurrect cleared cookies.
+func (m *Manager) deleteAllBrowserEnvCookieJars() error {
+	if m == nil {
+		return nil
+	}
+	m.browserEnvMu.Lock()
+	defer m.browserEnvMu.Unlock()
+	m.invalidateAllBrowserEnvJarGensLocked()
+	if m.options.StateDirectory == "" {
+		return nil
+	}
+	jarRoot := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-env-cookies")
+	if err := os.RemoveAll(jarRoot); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -1050,13 +1094,13 @@ func isSetCookieAttrSegment(segment string) bool {
 	}
 }
 
-func parseSetCookieDate(raw string) (float64, bool) {
+func parseSetCookieDate(raw string, nowUnix int64) (float64, bool) {
 	val := strings.TrimSpace(raw)
 	if val == "" {
 		return 0, false
 	}
 	if t, err := http.ParseTime(val); err == nil {
-		if unix := t.Unix(); unix > 0 {
+		if unix := t.Unix(); unix > nowUnix {
 			return float64(unix), true
 		}
 		return expiredCookieUnixTimestamp, true
@@ -1073,7 +1117,7 @@ func parseSetCookieDate(raw string) (float64, bool) {
 		time.RFC850,
 	} {
 		if t, err := time.Parse(layout, val); err == nil {
-			if unix := t.Unix(); unix > 0 {
+			if unix := t.Unix(); unix > nowUnix {
 				return float64(unix), true
 			}
 			return expiredCookieUnixTimestamp, true
@@ -1181,7 +1225,7 @@ func parseSetCookieLine(line, targetDomain string, nowUnix int64) (rawCookieEdit
 			}
 		case "expires":
 			if hasEq {
-				if exp, ok := parseSetCookieDate(attrVal); ok {
+				if exp, ok := parseSetCookieDate(attrVal, nowUnix); ok {
 					expiresVal = exp
 				}
 			}
@@ -1718,7 +1762,6 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 	priorCookies, hadPrior := jar.Domains[preview.Domain]
 	priorCopy := append([]parsedBrowserCookie(nil), priorCookies...)
 	jar.Domains[preview.Domain] = cookies
-	genKey := browserEnvJarGenKey(env.ID, preview.Domain)
 	myGen := m.bumpBrowserEnvJarGenLocked(env.ID, preview.Domain)
 	saveErr := m.saveBrowserEnvCookieJarLocked(jar)
 	m.browserEnvMu.Unlock()
@@ -1740,7 +1783,7 @@ func (m *Manager) ImportBrowserEnvCookies(ctx context.Context, rawEnvID, targetD
 		if env.ID != DefaultBrowserEnvironmentID && m.isBrowserEnvDeletingLocked(env.ID) {
 			return nil
 		}
-		if m.browserEnvJarGen[genKey] != myGen {
+		if !m.matchesBrowserEnvJarGenLocked(env.ID, preview.Domain, myGen) {
 			return nil
 		}
 		current := m.loadBrowserEnvCookieJarLocked(env.ID)

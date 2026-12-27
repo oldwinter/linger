@@ -207,6 +207,7 @@ type Manager struct {
 	browserEnvLockMu            sync.Mutex
 	browserEnvLocks             map[string]*sync.RWMutex
 	browserEnvCookieImportLocks map[string]*sync.Mutex
+	browserEnvGlobalJarGen      uint64                    // guarded by browserEnvMu
 	browserEnvJarGen            map[string]uint64         // guarded by browserEnvMu
 	deletingBrowserEnvs         map[string]bool           // guarded by browserEnvMu
 	launchingBrowsers           map[*nativeBrowser]string // guarded by mu

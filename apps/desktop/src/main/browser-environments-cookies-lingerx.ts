@@ -286,13 +286,13 @@ function parseSetCookieBoolAttr(hasEq: boolean, rawVal: string): boolean {
   return true;
 }
 
-function parseSetCookieDate(raw: string): number | undefined {
+function parseSetCookieDate(raw: string, nowUnix: number): number | undefined {
   const val = raw.trim();
   if (!val) return undefined;
   const ms = Date.parse(val);
   if (!Number.isFinite(ms)) return undefined;
   const secs = Math.floor(ms / 1000);
-  return secs > 0 ? secs : EXPIRED_COOKIE_UNIX_TIMESTAMP;
+  return secs > nowUnix ? secs : EXPIRED_COOKIE_UNIX_TIMESTAMP;
 }
 
 function parseSetCookieLine(
@@ -383,7 +383,7 @@ function parseSetCookieLine(
         break;
       case "expires":
         if (hasEq) {
-          const parsedExp = parseSetCookieDate(attrVal);
+          const parsedExp = parseSetCookieDate(attrVal, nowUnix);
           if (parsedExp !== undefined) {
             expiresVal = parsedExp;
           }
