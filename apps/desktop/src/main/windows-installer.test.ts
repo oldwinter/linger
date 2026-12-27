@@ -640,3 +640,509 @@ it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ wit
     'SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment"',
   );
 });
+
+const tokenizeNsisLine = (line: string): string[] => {
+  const tokens: string[] = [];
+  let index = 0;
+  while (index < line.length) {
+    while (index < line.length && /\s/.test(line[index] ?? "")) {
+      index += 1;
+    }
+    if (index >= line.length) break;
+    const ch = line[index];
+    if (ch === ";") break;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const quote = ch;
+      index += 1;
+      const start = index;
+      while (index < line.length && line[index] !== quote) {
+        index += 1;
+      }
+      if (index >= line.length) {
+        throw new Error(`Unterminated NSIS string literal in line: ${line}`);
+      }
+      tokens.push(line.slice(start, index));
+      index += 1;
+    } else {
+      const start = index;
+      while (index < line.length && !/\s/.test(line[index] ?? "")) {
+        index += 1;
+      }
+      tokens.push(line.slice(start, index));
+    }
+  }
+  return tokens;
+};
+
+const expandNsisTemplate = (
+  template: string,
+  vars: ReadonlyMap<string, string>,
+): string => {
+  let out = "";
+  let index = 0;
+  while (index < template.length) {
+    const ch = template[index] ?? "";
+    if (ch !== "$") {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    const next = template[index + 1];
+    if (next === "$") {
+      out += "$";
+      index += 2;
+    } else if (next === "\\" && template[index + 2] === "r") {
+      out += "\r";
+      index += 3;
+    } else if (next === "\\" && template[index + 2] === "n") {
+      out += "\n";
+      index += 3;
+    } else if (template.startsWith("$INSTDIR", index)) {
+      out += vars.get("$INSTDIR") ?? "";
+      index += "$INSTDIR".length;
+    } else if (next !== undefined && /^[0-9]$/.test(next)) {
+      out += vars.get(`$${next}`) ?? "";
+      index += 2;
+    } else {
+      throw new Error(
+        `Unsupported NSIS variable/escape at offset ${index} in ${JSON.stringify(template)}`,
+      );
+    }
+  }
+  return out;
+};
+
+const runNsisEscapeFunction = (functionSource: string, input: string) => {
+  const instructions: string[][] = [];
+  const labels = new Map<string, number>();
+
+  for (const rawLine of functionSource.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith(";") ||
+      trimmed.startsWith("Function ") ||
+      trimmed === "FunctionEnd"
+    ) {
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(trimmed)) {
+      labels.set(trimmed.slice(0, -1), instructions.length);
+      continue;
+    }
+    const tokens = tokenizeNsisLine(trimmed);
+    if (tokens.length > 0) {
+      instructions.push(tokens);
+    }
+  }
+
+  const sentinelRegs = new Map<string, string>([
+    ["$0", "caller-$0"],
+    ["$1", "caller-$1"],
+    ["$2", "caller-$2"],
+    ["$3", "caller-$3"],
+    ["$4", "caller-$4"],
+  ]);
+  const vars = new Map<string, string>(sentinelRegs);
+  const stack: string[] = ["caller-stack-sentinel", input];
+
+  const resolveJump = (target: string | undefined, pc: number): number => {
+    if (target === undefined || target === "" || target === "0") {
+      return pc + 1;
+    }
+    if (/^[+-]\d+$/.test(target)) {
+      return pc + Number.parseInt(target, 10);
+    }
+    const labelTarget = labels.get(target);
+    if (labelTarget === undefined) {
+      throw new Error(`Unknown NSIS jump target: ${target}`);
+    }
+    return labelTarget;
+  };
+
+  let pc = 0;
+  let steps = 0;
+  const maxSteps = 50_000;
+  while (pc < instructions.length) {
+    steps += 1;
+    if (steps > maxSteps) {
+      throw new Error(
+        `NSIS EscapeCmdPercent exceeded ${maxSteps} steps (possible infinite loop)`,
+      );
+    }
+    const inst = instructions[pc];
+    if (!inst) break;
+    const [op, a1, a2, a3, a4] = inst;
+    switch (op) {
+      case "Exch": {
+        if (!a1) throw new Error("Exch requires register operand");
+        const top = stack.pop();
+        if (top === undefined) throw new Error("NSIS stack underflow on Exch");
+        const prev = vars.get(a1) ?? "";
+        vars.set(a1, top);
+        stack.push(prev);
+        pc += 1;
+        break;
+      }
+      case "Push": {
+        if (a1 === undefined) throw new Error("Push requires operand");
+        stack.push(expandNsisTemplate(a1, vars));
+        pc += 1;
+        break;
+      }
+      case "Pop": {
+        if (!a1) throw new Error("Pop requires register operand");
+        const top = stack.pop();
+        if (top === undefined) throw new Error("NSIS stack underflow on Pop");
+        vars.set(a1, top);
+        pc += 1;
+        break;
+      }
+      case "StrCpy": {
+        if (!a1 || a2 === undefined) {
+          throw new Error("StrCpy requires dest and src operands");
+        }
+        const value = expandNsisTemplate(a2, vars);
+        let start = 0;
+        if (a4 !== undefined && a4 !== "") {
+          const parsedOffset = Number.parseInt(
+            expandNsisTemplate(a4, vars),
+            10,
+          );
+          start =
+            parsedOffset < 0
+              ? Math.max(0, value.length + parsedOffset)
+              : parsedOffset;
+        }
+        let sliced = value.slice(start);
+        if (a3 !== undefined && a3 !== "") {
+          const parsedMaxLen = Number.parseInt(
+            expandNsisTemplate(a3, vars),
+            10,
+          );
+          sliced =
+            parsedMaxLen < 0
+              ? sliced.slice(0, Math.max(0, sliced.length + parsedMaxLen))
+              : sliced.slice(0, parsedMaxLen);
+        }
+        vars.set(a1, sliced);
+        pc += 1;
+        break;
+      }
+      case "StrLen": {
+        if (!a1 || a2 === undefined) {
+          throw new Error("StrLen requires dest and src operands");
+        }
+        vars.set(a1, String(expandNsisTemplate(a2, vars).length));
+        pc += 1;
+        break;
+      }
+      case "StrCmp":
+      case "StrCmpS": {
+        if (a1 === undefined || a2 === undefined) {
+          throw new Error(`${op} requires two string operands`);
+        }
+        const lhs = expandNsisTemplate(a1, vars);
+        const rhs = expandNsisTemplate(a2, vars);
+        const equal =
+          op === "StrCmpS"
+            ? lhs === rhs
+            : lhs.toLowerCase() === rhs.toLowerCase();
+        pc = resolveJump(equal ? a3 : a4, pc);
+        break;
+      }
+      case "IntCmp": {
+        if (a1 === undefined || a2 === undefined) {
+          throw new Error("IntCmp requires two integer operands");
+        }
+        const lhs = Number.parseInt(expandNsisTemplate(a1, vars), 10);
+        const rhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
+        const target = lhs === rhs ? a3 : lhs < rhs ? a4 : inst[5];
+        pc = resolveJump(target, pc);
+        break;
+      }
+      case "IntOp": {
+        if (!a1 || a2 === undefined || !a3 || a4 === undefined) {
+          throw new Error("IntOp requires dest, lhs, op, and rhs");
+        }
+        const lhs = Number.parseInt(expandNsisTemplate(a2, vars), 10);
+        const rhs = Number.parseInt(expandNsisTemplate(a4, vars), 10);
+        if (a3 === "+") {
+          vars.set(a1, String(Math.trunc(lhs + rhs)));
+        } else if (a3 === "-") {
+          vars.set(a1, String(Math.trunc(lhs - rhs)));
+        } else {
+          throw new Error(`Unsupported IntOp operator: ${a3}`);
+        }
+        pc += 1;
+        break;
+      }
+      case "Goto": {
+        pc = resolveJump(a1, pc);
+        break;
+      }
+      default:
+        throw new Error(
+          `Unsupported NSIS instruction in EscapeCmdPercent: ${op}`,
+        );
+    }
+  }
+
+  const output = stack.pop();
+  if (output === undefined) {
+    throw new Error("EscapeCmdPercent returned with an empty stack");
+  }
+  return {
+    output,
+    remainingStack: stack,
+    registers: vars,
+    sentinelRegs,
+  };
+};
+
+const extractBatchFileWrites = (nsisSource: string) => {
+  const wrappers: Array<{ targetPath: string; writes: string[] }> = [];
+  let current: { targetPath: string; writes: string[] } | null = null;
+
+  for (const rawLine of nsisSource.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith(";")) continue;
+    const tokens = tokenizeNsisLine(trimmed);
+    const [op, , arg2] = tokens;
+    if (op === "FileOpen" && arg2 && /\.(?:cmd|bat)$/i.test(arg2)) {
+      current = { targetPath: arg2, writes: [] };
+      wrappers.push(current);
+    } else if (op === "FileWrite" && current && arg2 !== undefined) {
+      current.writes.push(arg2);
+    } else if (op === "FileClose" && current) {
+      current = null;
+    }
+  }
+  return wrappers;
+};
+
+const expandCmdBatchLine = (
+  line: string,
+  env: Readonly<Record<string, string>>,
+  args: { readonly all: string; readonly positional: readonly string[] },
+): string => {
+  const upperEnv = new Map<string, string>();
+  for (const [key, value] of Object.entries(env)) {
+    upperEnv.set(key.toUpperCase(), value);
+  }
+  let out = "";
+  let index = 0;
+  while (index < line.length) {
+    if (line[index] !== "%") {
+      out += line[index] ?? "";
+      index += 1;
+      continue;
+    }
+    const next = line[index + 1];
+    if (next === "%") {
+      out += "%";
+      index += 2;
+    } else if (next === "*") {
+      out += args.all;
+      index += 2;
+    } else if (next !== undefined && /^[0-9]$/.test(next)) {
+      out += args.positional[Number.parseInt(next, 10)] ?? "";
+      index += 2;
+    } else {
+      const closing = line.indexOf("%", index + 1);
+      if (closing !== -1) {
+        const varName = line.slice(index + 1, closing).toUpperCase();
+        out += upperEnv.get(varName) ?? "";
+        index = closing + 1;
+      } else {
+        // cmd.exe strips a lone unclosed "%" in batch scripts.
+        index += 1;
+      }
+    }
+  }
+  return out;
+};
+
+it("escapes % in $INSTDIR via EscapeCmdPercent before writing linger.cmd and lingerx.cmd wrappers (#2827)", () => {
+  const escapeFn = block("Function EscapeCmdPercent", "FunctionEnd");
+  expect(script.indexOf("Function EscapeCmdPercent")).toBeLessThan(
+    script.indexOf('Section "LingerX"'),
+  );
+  order(
+    escapeFn,
+    "Exch $0",
+    "Push $1",
+    "Push $2",
+    "Push $3",
+    "Push $4",
+    'StrCpy $1 ""',
+    "StrLen $2 $0",
+    "StrCpy $3 0",
+    "IntCmp $3 $2 done 0 done",
+    "StrCpy $4 $0 1 $3",
+    'StrCmpS $4 "%" 0 copy_char',
+    'StrCpy $1 "$1%%"',
+    'StrCpy $1 "$1$4"',
+    "IntOp $3 $3 + 1",
+    "StrCpy $0 $1",
+    "Pop $4",
+    "Pop $3",
+    "Pop $2",
+    "Pop $1",
+    "Exch $0",
+  );
+
+  const installSection = block('Section "LingerX"', "SectionEnd");
+  order(
+    installSection,
+    'CreateDirectory "$INSTDIR\\bin"',
+    'Push "$INSTDIR"',
+    "Call EscapeCmdPercent",
+    "Pop $1",
+    'FileOpen $0 "$INSTDIR\\bin\\linger.cmd" w',
+    "FileWrite $0 '@echo off$\\r$\\n\"$1\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
+    "FileClose $0",
+    'FileOpen $0 "$INSTDIR\\bin\\lingerx.cmd" w',
+    "FileWrite $0 '@echo off$\\r$\\n\"$1\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
+    "FileClose $0",
+  );
+
+  const wrappers = extractBatchFileWrites(script);
+  expect(wrappers.map((wrapper) => wrapper.targetPath)).toEqual([
+    "$INSTDIR\\bin\\linger.cmd",
+    "$INSTDIR\\bin\\lingerx.cmd",
+  ]);
+  for (const wrapper of wrappers) {
+    expect(wrapper.writes.length).toBeGreaterThan(0);
+    const joined = wrapper.writes.join("");
+    expect(joined).not.toContain("$INSTDIR");
+    expect(joined).toContain("$1");
+    expect(joined).toContain(" cli %*$\\r$\\n");
+    expect(joined).not.toContain("%%*");
+  }
+});
+
+it("executes EscapeCmdPercent from installer.nsi across percent edge cases with clean stack hygiene and cmd.exe round-trip (#2827)", () => {
+  const escapeFn = block("Function EscapeCmdPercent", "FunctionEnd");
+  const wrappers = extractBatchFileWrites(script);
+  expect(wrappers).toHaveLength(2);
+
+  const longSegment = "nested_directory_segment_with_%OS%_token";
+  const longPath = `C:\\Users\\Alice\\${Array.from({ length: 7 }, () => longSegment).join("\\")}`;
+  expect(longPath.length).toBeGreaterThan(280);
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly instDir: string;
+    readonly escaped: string;
+  }> = [
+    {
+      label: "plain path without percent",
+      instDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX",
+      escaped: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX",
+    },
+    {
+      label: "single percent",
+      instDir: "C:\\dir_100%_test",
+      escaped: "C:\\dir_100%%_test",
+    },
+    {
+      label: "paired env var token %OS%",
+      instDir: "C:\\Users\\Alice\\dir_100%OS%_test",
+      escaped: "C:\\Users\\Alice\\dir_100%%OS%%_test",
+    },
+    {
+      label: "multiple percents and positional arg tokens",
+      instDir: "C:\\a%1%b%2%c",
+      escaped: "C:\\a%%1%%b%%2%%c",
+    },
+    {
+      label: "consecutive percents",
+      instDir: "C:\\dir%%test",
+      escaped: "C:\\dir%%%%test",
+    },
+    {
+      label: "only double percent",
+      instDir: "%%",
+      escaped: "%%%%",
+    },
+    {
+      label: "only single percent",
+      instDir: "%",
+      escaped: "%%",
+    },
+    {
+      label: "leading and trailing percents",
+      instDir: "%prefix\\LingerX%",
+      escaped: "%%prefix\\LingerX%%",
+    },
+    {
+      label: "empty string",
+      instDir: "",
+      escaped: "",
+    },
+    {
+      label: "spaces, parens, ampersand, bang, dollar, Unicode CJK, and %OS%",
+      instDir: "C:\\Program Files (x86)\\Acme&Co\\100%OS%!demo$0 \u4e2d\u6587",
+      escaped:
+        "C:\\Program Files (x86)\\Acme&Co\\100%%OS%%!demo$0 \u4e2d\u6587",
+    },
+    {
+      label: "long path with repeated %OS% tokens",
+      instDir: longPath,
+      escaped: longPath.replaceAll("%", "%%"),
+    },
+  ];
+
+  const env = { OS: "Windows_NT", USER: "Alice" };
+  const args = {
+    all: "status --json",
+    positional: ["linger.cmd", "status", "--json"],
+  };
+
+  // Sanity-check that the cmd.exe model reproduces the original bug without escaping.
+  expect(
+    expandCmdBatchLine(
+      '"dir_100%OS%_test\\resources\\computer\\linger-computer-daemon.exe" cli %*',
+      env,
+      args,
+    ),
+  ).toBe(
+    '"dir_100Windows_NT_test\\resources\\computer\\linger-computer-daemon.exe" cli status --json',
+  );
+
+  for (const testCase of cases) {
+    const result = runNsisEscapeFunction(escapeFn, testCase.instDir);
+    expect(result.output, testCase.label).toBe(testCase.escaped);
+    expect(result.remainingStack, `${testCase.label} stack hygiene`).toEqual([
+      "caller-stack-sentinel",
+    ]);
+    expect(result.registers, `${testCase.label} caller registers`).toEqual(
+      result.sentinelRegs,
+    );
+
+    const renderVars = new Map<string, string>([
+      ["$INSTDIR", testCase.instDir],
+      ["$1", result.output],
+    ]);
+    for (const wrapper of wrappers) {
+      const rendered = wrapper.writes
+        .map((template) => expandNsisTemplate(template, renderVars))
+        .join("");
+      const expectedContent = `@echo off\r\n"${testCase.escaped}\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n`;
+      expect(rendered, `${testCase.label} (${wrapper.targetPath})`).toBe(
+        expectedContent,
+      );
+
+      const lines = rendered.split("\r\n");
+      expect(lines[0]).toBe("@echo off");
+      const commandLine = lines[1] ?? "";
+      expect(
+        expandCmdBatchLine(commandLine, env, args),
+        `${testCase.label} cmd.exe expansion (${wrapper.targetPath})`,
+      ).toBe(
+        `"${testCase.instDir}\\resources\\computer\\linger-computer-daemon.exe" cli status --json`,
+      );
+    }
+  }
+});

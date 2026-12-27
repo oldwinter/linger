@@ -362,6 +362,38 @@ Function StopEarlierLinger
   done:
 FunctionEnd
 
+; Doubles every "%" in the string on top of the stack ("%" -> "%%") so cmd.exe
+; batch wrappers preserve literal "%" characters in $INSTDIR instead of
+; expanding %VAR% or stripping lone "%".
+Function EscapeCmdPercent
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $1 ""
+  StrLen $2 $0
+  StrCpy $3 0
+  loop:
+  IntCmp $3 $2 done 0 done
+  StrCpy $4 $0 1 $3
+  StrCmpS $4 "%" 0 copy_char
+  StrCpy $1 "$1%%"
+  Goto next_char
+  copy_char:
+  StrCpy $1 "$1$4"
+  next_char:
+  IntOp $3 $3 + 1
+  Goto loop
+  done:
+  StrCpy $0 $1
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
 Section "LingerX"
   AddSize ${PAYLOAD_UNPACKED_KB}
   SetOutPath "$INSTDIR"
@@ -418,12 +450,17 @@ Section "LingerX"
   WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
   WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
   ; Install lightweight CLI wrappers forwarding to linger-computer-daemon.exe multi-call CLI.
+  ; Escape "%" in $INSTDIR to "%%" so cmd.exe does not expand %VAR% or strip lone "%",
+  ; while keeping trailing "%*" intact for argument forwarding.
   CreateDirectory "$INSTDIR\bin"
+  Push "$INSTDIR"
+  Call EscapeCmdPercent
+  Pop $1
   FileOpen $0 "$INSTDIR\bin\linger.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  FileWrite $0 '@echo off$\r$\n"$1\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
   FileClose $0
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
-  FileWrite $0 '@echo off$\r$\n"$INSTDIR\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  FileWrite $0 '@echo off$\r$\n"$1\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
   FileClose $0
   ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
   ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.
