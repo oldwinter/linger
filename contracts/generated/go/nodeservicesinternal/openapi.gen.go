@@ -1202,6 +1202,9 @@ const (
 	CliToolsGetJob              LocalAiControlRequestAction = "cli_tools_get_job"
 	CliToolsStartJob            LocalAiControlRequestAction = "cli_tools_start_job"
 	CliToolsStatus              LocalAiControlRequestAction = "cli_tools_status"
+	CuaBlockedAppsGet           LocalAiControlRequestAction = "cua_blocked_apps_get"
+	CuaBlockedAppsListRunning   LocalAiControlRequestAction = "cua_blocked_apps_list_running"
+	CuaBlockedAppsSet           LocalAiControlRequestAction = "cua_blocked_apps_set"
 	DshExtensionsInstall        LocalAiControlRequestAction = "dsh_extensions_install"
 	DshExtensionsList           LocalAiControlRequestAction = "dsh_extensions_list"
 	DshExtensionsProbe          LocalAiControlRequestAction = "dsh_extensions_probe"
@@ -1284,6 +1287,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case CliToolsStartJob:
 		return true
 	case CliToolsStatus:
+		return true
+	case CuaBlockedAppsGet:
+		return true
+	case CuaBlockedAppsListRunning:
+		return true
+	case CuaBlockedAppsSet:
 		return true
 	case DshExtensionsInstall:
 		return true
