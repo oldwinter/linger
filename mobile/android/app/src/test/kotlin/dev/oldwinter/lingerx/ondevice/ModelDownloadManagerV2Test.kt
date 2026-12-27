@@ -117,7 +117,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-416").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val spec = OnDeviceModelSpec(
                     id = "spark-416-test",
                     displayName = "Spark 416",
@@ -190,7 +194,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-etag").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val spec = OnDeviceModelSpec(
                     id = "etag-test",
                     displayName = "ETag Model",
@@ -242,7 +250,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-failover").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val spec = OnDeviceModelSpec(
                     id = "failover-test",
                     displayName = "Failover Model",
@@ -298,7 +310,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-bundle").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val spec = OnDeviceModelSpec(
                     id = "minicpm-bundle-test",
                     displayName = "MiniCPM Bundle",
@@ -450,7 +466,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-tamper").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val spec = OnDeviceModelSpec(
                     id = "tamper-test",
                     displayName = "Tamper Test",
@@ -532,7 +552,11 @@ class ModelDownloadManagerV2Test {
         }.use { server ->
             val dir = Files.createTempDirectory("linger-dl-missing-sha").toFile()
             try {
-                val storage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
                 val invalidHashes = listOf("", "   ", "deadbeef", "g".repeat(64))
 
                 for ((idx, badHash) in invalidHashes.withIndex()) {
@@ -934,6 +958,202 @@ class ModelDownloadManagerV2Test {
             assertNull(storage2.resolveBundle(reloadedBundle))
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `validateDownloadUrl rejects plaintext HTTP prefix bypasses, userInfo tricks, and non-loopback HTTP`() {
+        // Valid HTTPS URLs pass regardless of allowLoopbackHttpForTest.
+        assertEquals(
+            "huggingface.co",
+            OnDeviceModelStorage.validateDownloadUrl("https://huggingface.co/org/model.gguf", allowLoopbackHttpForTest = false).host,
+        )
+        assertEquals(
+            "HUGGINGFACE.CO",
+            OnDeviceModelStorage.validateDownloadUrl("HTTPS://HUGGINGFACE.CO/org/model.gguf?download=true", allowLoopbackHttpForTest = false).host,
+        )
+
+        // Exact loopback 127.0.0.1 HTTP is allowed ONLY when allowLoopbackHttpForTest is enabled.
+        val loopbackBlocked = runCatching {
+            OnDeviceModelStorage.validateDownloadUrl("http://127.0.0.1:8080/model.gguf", allowLoopbackHttpForTest = false)
+        }.exceptionOrNull()
+        assertTrue("Production default must reject http://127.0.0.1", loopbackBlocked is IOException)
+        assertEquals(
+            "127.0.0.1",
+            OnDeviceModelStorage.validateDownloadUrl("http://127.0.0.1:8080/model.gguf", allowLoopbackHttpForTest = true).host,
+        )
+
+        // Prefix bypasses, userInfo confusion, other loopback aliases, and non-HTTPS schemes MUST fail closed.
+        val rejectedUrls = listOf(
+            "",
+            "   ",
+            "http://127.0.0.1.invalid/model.gguf",
+            "http://127.0.0.1.attacker.com/model.gguf",
+            "http://127.0.0.1@evil.invalid/model.gguf",
+            "http://127.0.0.1:pass@evil.invalid/model.gguf",
+            "https://user@huggingface.co/model.gguf",
+            "https://user:pass@huggingface.co/model.gguf",
+            "https://@huggingface.co/model.gguf",
+            "http://localhost:8080/model.gguf",
+            "http://[::1]:8080/model.gguf",
+            "http://127.0.0.2/model.gguf",
+            "http://127.0.0.1\\@evil.invalid/model.gguf",
+            "ftp://huggingface.co/model.gguf",
+            "file:///etc/passwd",
+            "https:///missing-host.gguf",
+            "https://huggingface.co/model.gguf\r\nX-Test: 1",
+        )
+        for (badUrl in rejectedUrls) {
+            for (allowLoopback in listOf(false, true)) {
+                val err = runCatching {
+                    OnDeviceModelStorage.validateDownloadUrl(badUrl, allowLoopbackHttpForTest = allowLoopback)
+                }.exceptionOrNull()
+                assertTrue(
+                    "URL '$badUrl' (allowLoopback=$allowLoopback) must be rejected with IOException, got $err",
+                    err is IOException,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `downloadModel enforces strict URL validation on initial URLs and every redirect hop without network dials`() = runBlocking {
+        val payload = ByteArray(2048) { i -> (i % 151).toByte() }
+        val expectedHash = sha256(payload)
+        val requestCount = AtomicInteger(0)
+
+        LocalHttpFixture { req, out ->
+            requestCount.incrementAndGet()
+            when (req.path) {
+                "/redirect-prefix-bypass" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "http://127.0.0.1.invalid/evil.gguf"),
+                )
+                "/redirect-userinfo-bypass" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "http://127.0.0.1@evil.invalid/evil.gguf"),
+                )
+                "/redirect-https-userinfo" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "https://user:pass@evil.invalid/evil.gguf"),
+                )
+                "/redirect-relative" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "/real-model.gguf"),
+                )
+                "/redirect-loop" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "/redirect-loop"),
+                )
+                "/real-model.gguf" -> respond(out, 200, payload, extraHeaders = mapOf("ETag" to "\"ok\""))
+                else -> respond(out, 404, ByteArray(0))
+            }
+        }.use { server ->
+            val dir = Files.createTempDirectory("linger-dl-url-guard").toFile()
+            try {
+                fun makeSpec(id: String) = OnDeviceModelSpec(
+                    id = id,
+                    displayName = "URL Guard $id",
+                    family = "Test",
+                    fileName = "$id.gguf",
+                    expectedSizeBytes = payload.size.toLong(),
+                    estimatedRamMb = 1024,
+                    defaultContextTokens = 4096,
+                    quantization = "Q4_K_M",
+                    tier = ModelTierBadge.ULTRA_FAST,
+                    sha256 = expectedHash,
+                )
+
+                // 1. Default production storage refuses http://127.0.0.1 before opening any socket.
+                val prodStorage = OnDeviceModelStorage(dir, availableStorageProvider = { Long.MAX_VALUE })
+                val prodErr = runCatching {
+                    prodStorage.downloadModel(
+                        spec = makeSpec("prod-http"),
+                        mirror = DownloadMirrorSource.HUGGINGFACE,
+                        onProgress = {},
+                        urlResolver = { m, _ ->
+                            if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}/real-model.gguf" else ""
+                        },
+                    )
+                }.exceptionOrNull()
+                assertTrue("Production storage must refuse plaintext loopback HTTP", prodErr is IOException)
+                assertEquals("Refused initial URL must open zero connections", 0, requestCount.get())
+
+                val testStorage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
+
+                // 2. Initial URL prefix bypass and userInfo bypass fail immediately without hitting network.
+                for (badInitial in listOf("http://127.0.0.1.invalid/m.gguf", "http://127.0.0.1@evil.invalid/m.gguf")) {
+                    val err = runCatching {
+                        testStorage.downloadModel(
+                            spec = makeSpec("bad-init-${badInitial.hashCode()}"),
+                            mirror = DownloadMirrorSource.HUGGINGFACE,
+                            onProgress = {},
+                            urlResolver = { m, _ -> if (m == DownloadMirrorSource.HUGGINGFACE) badInitial else "" },
+                        )
+                    }.exceptionOrNull()
+                    assertTrue("Initial URL '$badInitial' must fail closed", err is IOException)
+                }
+
+                // 3. 302 redirects to http://127.0.0.1.invalid, http://127.0.0.1@evil.invalid, and https://user:pass@... fail closed.
+                for (path in listOf("/redirect-prefix-bypass", "/redirect-userinfo-bypass", "/redirect-https-userinfo")) {
+                    val err = runCatching {
+                        testStorage.downloadModel(
+                            spec = makeSpec("redir-${path.hashCode()}"),
+                            mirror = DownloadMirrorSource.HUGGINGFACE,
+                            onProgress = {},
+                            urlResolver = { m, _ ->
+                                if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}$path" else ""
+                            },
+                        )
+                    }.exceptionOrNull()
+                    assertTrue("Redirect $path must throw IOException, got $err", err is IOException)
+                    assertTrue(
+                        "Redirect $path error must mention refusing insecure redirect, got ${err?.message}",
+                        err?.message.orEmpty().contains("Refusing insecure redirect"),
+                    )
+                }
+
+                // 4. Relative redirect within exact 127.0.0.1 loopback succeeds and verifies SHA-256.
+                val okFile = testStorage.downloadModel(
+                    spec = makeSpec("redir-relative-ok"),
+                    mirror = DownloadMirrorSource.HUGGINGFACE,
+                    onProgress = {},
+                    urlResolver = { m, _ ->
+                        if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}/redirect-relative" else ""
+                    },
+                )
+                assertEquals(expectedHash, OnDeviceModelStorage.computeFileSha256(okFile))
+
+                // 5. Redirect loop hits hop limit cleanly.
+                val loopErr = runCatching {
+                    testStorage.downloadModel(
+                        spec = makeSpec("redir-loop"),
+                        mirror = DownloadMirrorSource.HUGGINGFACE,
+                        onProgress = {},
+                        urlResolver = { m, _ ->
+                            if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}/redirect-loop" else ""
+                        },
+                    )
+                }.exceptionOrNull()
+                assertTrue("Redirect loop must throw IOException", loopErr is IOException)
+                assertTrue(loopErr?.message.orEmpty().contains("Too many redirects"))
+            } finally {
+                dir.deleteRecursively()
+            }
         }
     }
 }

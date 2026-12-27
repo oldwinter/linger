@@ -1855,4 +1855,152 @@ class OnDeviceUiProjectionsTest {
             )
         }
     }
+
+    @Test
+    fun `projectLiveHudExpert and projectHardwareHealth guard non-finite metrics and saturate token sums`() {
+        val badValues = listOf(
+            Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+            Double.NaN,
+            -12.5,
+        )
+        val pack = NativePackUiState.initial(NativePackSpec.INFER_PACK_BASE_ARM64)
+
+        for (bad in badValues) {
+            // 1. HardwareHealthProjection degrades non-finite/negative UFS read speed to 0.0 and UNTESTED.
+            val hw = DeviceHardwareProfile(
+                totalRamBytes = gib(12),
+                availableRamBytes = gib(6),
+                ufsSequentialReadMbPerSec = bad,
+            )
+            val hwProj = OnDeviceUiProjections.projectHardwareHealth(hw, pack)
+            assertEquals("ufsReadMbPerSec=$bad must degrade to 0.0", 0.0, hwProj.ufsReadMbPerSec, 0.0)
+            assertTrue("ufsReadMbPerSec must always be finite", hwProj.ufsReadMbPerSec.isFinite())
+            assertEquals(OnDeviceUiProjections.UfsSpeedTier.UNTESTED, hwProj.ufsTier)
+
+            // 2. LiveHudExpertProjection degrades non-finite/negative liveHud metrics to "--" / null.
+            val liveState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                liveHud = LiveInferenceHudSample(
+                    phase = HudSamplePhase.DECODE,
+                    ttftMs = 150L,
+                    prefillTokPerSec = bad,
+                    decodeTokPerSec = bad,
+                    promptTokens = Int.MAX_VALUE,
+                    generatedTokens = 100,
+                    contextCapacityTokens = 32768,
+                    rssMb = 4096,
+                    kvCacheMb = 256,
+                    flashMoeCacheHitRate = bad,
+                    ioStallMs = bad,
+                    residentExpertsMb = 1200,
+                    specAcceptRate = bad,
+                ),
+            )
+            val hud = OnDeviceUiProjections.projectLiveHudExpert(liveState)
+            assertEquals("prefill=$bad must format as --", "--", hud.prefillTokSecLabel)
+            assertEquals("decode=$bad must format as --", "--", hud.decodeTokSecLabel)
+            assertNull("flashMoeCacheHitRate=$bad must degrade to null", hud.flashMoeHitRatePct)
+            assertNull("ioStallMs=$bad must degrade to null", hud.ioStallMs)
+            assertNull("specAcceptRate=$bad must degrade to null", hud.specAcceptRatePct)
+            assertEquals(
+                "Int.MAX_VALUE + 100 must saturate to Int.MAX_VALUE instead of wrapping negative",
+                Int.MAX_VALUE,
+                hud.contextUsedTokens,
+            )
+
+            // 3. Fallback assistant metrics with Infinity / NaN / negative also degrade safely.
+            val fallbackSession = LocalChatSession(
+                id = "s_bad",
+                title = "Bad Metrics",
+                createdAtMs = 1L,
+                updatedAtMs = 2L,
+                messages = listOf(
+                    LocalChatMessage(
+                        id = "a_bad",
+                        role = "assistant",
+                        content = "ok",
+                        metrics = LocalInferenceMetrics(
+                            ttftMs = 100L,
+                            prefillTokensPerSecond = bad,
+                            tokensPerSecond = bad,
+                            promptTokens = -50,
+                            generatedTokens = -20,
+                            flashMoeCacheHitRate = bad,
+                            ioStallMs = bad,
+                            specAcceptRate = bad,
+                        ),
+                    ),
+                ),
+            )
+            val fallbackState = OnDeviceUiState(
+                hardware = hw,
+                loadedModelId = OnDeviceModelCatalog.QWEN4_35B_Q4_ID,
+                sessions = listOf(fallbackSession),
+                activeSessionId = fallbackSession.id,
+                liveHud = null,
+            )
+            val fbHud = OnDeviceUiProjections.projectLiveHudExpert(fallbackState)
+            assertEquals("--", fbHud.prefillTokSecLabel)
+            assertEquals("--", fbHud.decodeTokSecLabel)
+            assertEquals("Negative token counts must clamp to 0", 0, fbHud.contextUsedTokens)
+            assertNull(fbHud.flashMoeHitRatePct)
+            assertNull(fbHud.ioStallMs)
+            assertNull(fbHud.specAcceptRatePct)
+        }
+    }
+
+    @Test
+    fun `compareSemver implements SemVer 2_0_0 pre-release precedence and build metadata rules`() {
+        // Pre-release MUST be strictly less than matching release.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.1", "0.2.0") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0", "0.2.0-rc.1") > 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("v0.2.0-rc.1+build.9", "0.2.0") < 0)
+
+        // Build metadata (+...) MUST be ignored even if it contains hyphens.
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build.1", "0.2.0+build.2"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0+build-rc.1", "0.2.0"))
+        assertEquals(0, OnDeviceUiProjections.compareSemver("0.2.0-rc.1+sha.aaa", "0.2.0-rc.1+sha.bbb"))
+
+        // SemVer 2.0.0 section 11 canonical precedence chain.
+        val chain = listOf(
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        )
+        for (i in 0 until chain.size - 1) {
+            assertTrue(
+                "Expected ${chain[i]} < ${chain[i + 1]}",
+                OnDeviceUiProjections.compareSemver(chain[i], chain[i + 1]) < 0,
+            )
+            assertTrue(
+                "Expected ${chain[i + 1]} > ${chain[i]}",
+                OnDeviceUiProjections.compareSemver(chain[i + 1], chain[i]) > 0,
+            )
+        }
+
+        // Numeric vs numeric and numeric vs alphanumeric pre-release identifiers.
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-rc.2", "0.2.0-rc.10") < 0)
+        assertTrue(OnDeviceUiProjections.compareSemver("0.2.0-1", "0.2.0-alpha") < 0)
+
+        // projectInferPackGuidance MUST report UPGRADE_AVAILABLE when installed is 0.2.0-rc.1 and target is 0.2.0.
+        val hw = DeviceHardwareProfile(totalRamBytes = gib(12), androidApiLevel = 35, supportsFastGgmlEngine = true)
+        val rcPack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.2.0-rc.1",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, rcPack, targetEngineVersion = "0.2.0")
+        assertEquals(OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE, guidance.status)
+        assertTrue(guidance.needsUpgrade)
+    }
 }

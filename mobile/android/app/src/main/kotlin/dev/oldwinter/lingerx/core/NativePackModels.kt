@@ -7,12 +7,14 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /** Canonical Android split name for the GGML/Vulkan native inference engine pack. */
@@ -327,6 +329,18 @@ data class InstalledHostIdentity(
  */
 object NativePackCatalog {
     private val json = Json { ignoreUnknownKeys = true }
+    private const val ELF64_HEADER_SIZE: Int = 64
+    private const val ELF64_MIN_PHENTSIZE: Int = 56
+    private const val ELF64_MAX_PHENTSIZE: Int = 1024
+    private const val ELF64_MAX_PHNUM: Int = 4096
+    private const val ELF64_MAX_HEADER_WINDOW_BYTES: Long = 256L * 1024L
+
+    private data class Elf64ProgramHeaderMeta(
+        val order: ByteOrder,
+        val ePhoff: Long,
+        val ePhentsize: Int,
+        val ePhnum: Int,
+    )
 
     fun decodeManifest(raw: String): NativePackManifestDto = json.decodeFromString(raw)
 
@@ -556,7 +570,13 @@ object NativePackCatalog {
         }
         if (!checksumsContent.isNullOrBlank()) {
             val fromSums = VoicePackCatalog.parseSha256Sums(checksumsContent, manifest.apkFilename)
-            if (fromSums != null && fromSums != expectedSha) {
+            if (fromSums == null) {
+                throw NativePackException(
+                    NativePackErrorCode.CHECKSUM_MISMATCH,
+                    "SHA256SUMS.txt does not contain a valid unambiguous entry for ${manifest.apkFilename.trim()}.",
+                )
+            }
+            if (!VoicePackCatalog.digestsEqual(fromSums, expectedSha)) {
                 throw NativePackException(
                     NativePackErrorCode.CHECKSUM_MISMATCH,
                     "Native pack manifest SHA-256 disagrees with SHA256SUMS.txt.",
@@ -594,11 +614,56 @@ object NativePackCatalog {
         }
     }
 
+    private fun normalizeZipEntryName(rawName: String, isDirectory: Boolean): String {
+        if (rawName.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains an empty ZIP entry path.",
+            )
+        }
+        for (ch in rawName) {
+            if (ch.code < 0x20 || ch.code == 0x7f || ch == '\\') {
+                throw NativePackException(
+                    NativePackErrorCode.INVALID_APK,
+                    "Split APK contains an unsafe ZIP entry path: $rawName",
+                )
+            }
+        }
+        if (rawName.startsWith("/")) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains an absolute ZIP entry path: $rawName",
+            )
+        }
+        val stripped = if (isDirectory && rawName.endsWith("/")) {
+            rawName.dropLast(1)
+        } else {
+            rawName
+        }
+        if (stripped.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains a non-canonical ZIP entry path: $rawName",
+            )
+        }
+        val segments = stripped.split('/')
+        for (segment in segments) {
+            if (segment.isEmpty() || segment == "." || segment == "..") {
+                throw NativePackException(
+                    NativePackErrorCode.INVALID_APK,
+                    "Split APK contains a non-canonical ZIP entry path: $rawName",
+                )
+            }
+        }
+        return stripped
+    }
+
     /**
      * Pure JVM-testable verifier for a downloaded Split APK's native `.so` entries:
-     * ensures all required libraries for [expectedAbi] are present and every ELF64 `PT_LOAD`
-     * segment satisfies 16 KiB (`>= 16384` and multiple of `16384`) alignment so manifest-only
-     * metadata cannot bypass runtime page-alignment enforcement.
+     * ensures all required libraries for [expectedAbi] are present, rejects duplicate or
+     * non-canonical ZIP entries fail-closed, and validates every ELF64 `PT_LOAD` segment via a
+     * bounded header + program header table reader so manifest-only metadata cannot bypass
+     * 16 KiB runtime page-alignment enforcement or exhaust heap memory.
      */
     fun verifySplitApkElfAlignment(
         apkFile: File,
@@ -618,9 +683,28 @@ object NativePackCatalog {
         val requiredEntries = spec.requiredLibraryNames.map { "${prefix}lib$it.so" }
         try {
             ZipFile(apkFile).use { zip ->
-                val entriesByName = zip.entries().asSequence().associateBy { it.name }
+                val seenRawNames = HashSet<String>()
+                val entriesByNormalizedName = LinkedHashMap<String, ZipEntry>()
+                val entriesEnum = zip.entries()
+                while (entriesEnum.hasMoreElements()) {
+                    val entry = entriesEnum.nextElement()
+                    val rawName = entry.name
+                    if (!seenRawNames.add(rawName)) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK contains duplicate ZIP entry: $rawName",
+                        )
+                    }
+                    val normalizedName = normalizeZipEntryName(rawName, entry.isDirectory)
+                    if (entriesByNormalizedName.put(normalizedName, entry) != null) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK contains duplicate normalized ZIP entry: $rawName",
+                        )
+                    }
+                }
                 for (req in requiredEntries) {
-                    val entry = entriesByName[req]
+                    val entry = entriesByNormalizedName[req]
                     if (entry == null || entry.isDirectory || entry.size <= 0L) {
                         throw NativePackException(
                             NativePackErrorCode.INVALID_APK,
@@ -629,7 +713,9 @@ object NativePackCatalog {
                     }
                 }
                 if ((spec.id == NativePackId.INFER_PACK_BASE_ARM64 || spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) &&
-                    entriesByName.containsKey("${prefix}libomp.so")
+                    entriesByNormalizedName.keys.any { name ->
+                        name.startsWith(prefix) && name.substringAfter(prefix).equals("libomp.so", ignoreCase = true)
+                    }
                 ) {
                     throw NativePackException(
                         NativePackErrorCode.INVALID_APK,
@@ -637,7 +723,7 @@ object NativePackCatalog {
                     )
                 }
                 if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
-                    val misplacedSkels = entriesByName.keys
+                    val misplacedSkels = entriesByNormalizedName.keys
                         .filter { it.startsWith(prefix) && it.substringAfter(prefix).startsWith("libggml-htp-") }
                         .sorted()
                     if (misplacedSkels.isNotEmpty()) {
@@ -648,7 +734,7 @@ object NativePackCatalog {
                     }
                 }
                 for (reqAsset in spec.requiredAssetEntries) {
-                    val assetEntry = entriesByName[reqAsset]
+                    val assetEntry = entriesByNormalizedName[reqAsset]
                     if (assetEntry == null || assetEntry.isDirectory || assetEntry.size <= 0L) {
                         throw NativePackException(
                             NativePackErrorCode.INVALID_APK,
@@ -656,18 +742,19 @@ object NativePackCatalog {
                         )
                     }
                 }
-                val soEntries = entriesByName.values
-                    .filter { !it.isDirectory && it.name.startsWith(prefix) && it.name.endsWith(".so") }
-                    .sortedBy { it.name }
+                val soEntries = entriesByNormalizedName.entries
+                    .filter { (name, entry) -> !entry.isDirectory && name.startsWith(prefix) && name.endsWith(".so") }
+                    .sortedBy { it.key }
                 if (soEntries.isEmpty()) {
                     throw NativePackException(
                         NativePackErrorCode.INVALID_APK,
                         "Split APK contains no native libraries under $prefix.",
                     )
                 }
-                for (entry in soEntries) {
-                    val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                    verifyElf64PageAlignment(bytes, entry.name, minPageAlignBytes)
+                for ((name, entry) in soEntries) {
+                    zip.getInputStream(entry).use { input ->
+                        verifyElf64PageAlignment(input, name, minPageAlignBytes)
+                    }
                 }
             }
         } catch (err: NativePackException) {
@@ -681,29 +768,20 @@ object NativePackCatalog {
         }
     }
 
-    /**
-     * Parses ELF64 program headers and rejects any library with zero `PT_LOAD` segments or any
-     * `PT_LOAD` `p_align < minPageAlignBytes` (default 16 KiB) or non-multiple of 16 KiB.
-     */
-    fun verifyElf64PageAlignment(
-        elfBytes: ByteArray,
-        entryName: String,
-        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
-    ) {
-        requireValidMinPageAlignBytes(minPageAlignBytes)
-        if (elfBytes.size < 64 ||
-            elfBytes[0] != 0x7f.toByte() ||
-            elfBytes[1] != 'E'.code.toByte() ||
-            elfBytes[2] != 'L'.code.toByte() ||
-            elfBytes[3] != 'F'.code.toByte()
+    private fun parseElf64Header(headerBytes: ByteArray, entryName: String): Elf64ProgramHeaderMeta {
+        if (headerBytes.size < ELF64_HEADER_SIZE ||
+            headerBytes[0] != 0x7f.toByte() ||
+            headerBytes[1] != 'E'.code.toByte() ||
+            headerBytes[2] != 'L'.code.toByte() ||
+            headerBytes[3] != 'F'.code.toByte()
         ) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
                 "$entryName is not a valid ELF binary.",
             )
         }
-        val eiClass = elfBytes[4].toInt() and 0xff
-        val eiData = elfBytes[5].toInt() and 0xff
+        val eiClass = headerBytes[4].toInt() and 0xff
+        val eiData = headerBytes[5].toInt() and 0xff
         if (eiClass != 2) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
@@ -718,30 +796,41 @@ object NativePackCatalog {
                 "$entryName has invalid ELF endianness ($eiData).",
             )
         }
-        val buf = ByteBuffer.wrap(elfBytes).order(order)
+        val buf = ByteBuffer.wrap(headerBytes, 0, ELF64_HEADER_SIZE).order(order)
         val ePhoff = buf.getLong(32)
         val ePhentsize = buf.getShort(54).toInt() and 0xffff
         val ePhnum = buf.getShort(56).toInt() and 0xffff
-        if (ePhnum == 0 || ePhentsize < 56 || ePhoff < 0L) {
+        if (ePhnum !in 1..ELF64_MAX_PHNUM ||
+            ePhentsize !in ELF64_MIN_PHENTSIZE..ELF64_MAX_PHENTSIZE ||
+            ePhoff < ELF64_HEADER_SIZE.toLong()
+        ) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
-                "$entryName has invalid ELF64 program headers (phnum=$ePhnum, phentsize=$ePhentsize).",
+                "$entryName has invalid ELF64 program headers (phoff=$ePhoff, phnum=$ePhnum, phentsize=$ePhentsize).",
             )
         }
+        return Elf64ProgramHeaderMeta(
+            order = order,
+            ePhoff = ePhoff,
+            ePhentsize = ePhentsize,
+            ePhnum = ePhnum,
+        )
+    }
+
+    private fun verifyElf64ProgramHeaders(
+        phtBuf: ByteBuffer,
+        phtBaseOffset: Int,
+        meta: Elf64ProgramHeaderMeta,
+        entryName: String,
+        minPageAlignBytes: Int,
+    ) {
         var ptLoadCount = 0
-        for (i in 0 until ePhnum) {
-            val phOff = ePhoff + i.toLong() * ePhentsize.toLong()
-            if (phOff < 0L || phOff + 56L > elfBytes.size.toLong()) {
-                throw NativePackException(
-                    NativePackErrorCode.INVALID_APK,
-                    "$entryName has truncated ELF64 program header table.",
-                )
-            }
-            val off = phOff.toInt()
-            val pType = buf.getInt(off)
+        for (i in 0 until meta.ePhnum) {
+            val off = phtBaseOffset + i * meta.ePhentsize
+            val pType = phtBuf.getInt(off)
             if (pType == 1) { // PT_LOAD
                 ptLoadCount += 1
-                val pAlign = buf.getLong(off + 48)
+                val pAlign = phtBuf.getLong(off + 48)
                 if (pAlign < minPageAlignBytes.toLong() ||
                     (pAlign % NATIVE_PACK_MIN_PAGE_ALIGN_BYTES.toLong()) != 0L
                 ) {
@@ -758,6 +847,107 @@ object NativePackCatalog {
                 "$entryName contains zero PT_LOAD segments.",
             )
         }
+    }
+
+    private fun readFullyOrNull(input: InputStream, target: ByteArray): Boolean {
+        var offset = 0
+        while (offset < target.size) {
+            val read = input.read(target, offset, target.size - offset)
+            if (read < 0) return false
+            offset += read
+        }
+        return true
+    }
+
+    private fun discardFullyOrFalse(input: InputStream, bytesToDiscard: Long): Boolean {
+        if (bytesToDiscard <= 0L) return true
+        val scratch = ByteArray(4096)
+        var remaining = bytesToDiscard
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val read = input.read(scratch, 0, toRead)
+            if (read < 0) return false
+            remaining -= read.toLong()
+        }
+        return true
+    }
+
+    /**
+     * Parses ELF64 program headers from a stream within a bounded header + PHT window (at most
+     * 256 KiB total) without buffering the full shared library in memory.
+     */
+    fun verifyElf64PageAlignment(
+        input: InputStream,
+        entryName: String,
+        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
+    ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
+        val headerBytes = ByteArray(ELF64_HEADER_SIZE)
+        if (!readFullyOrNull(input, headerBytes)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName is not a valid ELF binary.",
+            )
+        }
+        val meta = parseElf64Header(headerBytes, entryName)
+        val phtBytes = meta.ePhnum.toLong() * meta.ePhentsize.toLong()
+        if (phtBytes > ELF64_MAX_HEADER_WINDOW_BYTES ||
+            meta.ePhoff > ELF64_MAX_HEADER_WINDOW_BYTES - phtBytes
+        ) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName ELF64 program header table exceeds bounded inspection window.",
+            )
+        }
+        val skipBytes = meta.ePhoff - ELF64_HEADER_SIZE.toLong()
+        if (!discardFullyOrFalse(input, skipBytes)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        val phtArray = ByteArray(phtBytes.toInt())
+        if (!readFullyOrNull(input, phtArray)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        verifyElf64ProgramHeaders(
+            phtBuf = ByteBuffer.wrap(phtArray).order(meta.order),
+            phtBaseOffset = 0,
+            meta = meta,
+            entryName = entryName,
+            minPageAlignBytes = minPageAlignBytes,
+        )
+    }
+
+    /**
+     * Parses ELF64 program headers and rejects any library with zero `PT_LOAD` segments or any
+     * `PT_LOAD` `p_align < minPageAlignBytes` (default 16 KiB) or non-multiple of 16 KiB.
+     */
+    fun verifyElf64PageAlignment(
+        elfBytes: ByteArray,
+        entryName: String,
+        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
+    ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
+        val meta = parseElf64Header(elfBytes, entryName)
+        val totalLen = elfBytes.size.toLong()
+        val phtBytes = meta.ePhnum.toLong() * meta.ePhentsize.toLong()
+        if (phtBytes > totalLen || meta.ePhoff > totalLen - phtBytes) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        verifyElf64ProgramHeaders(
+            phtBuf = ByteBuffer.wrap(elfBytes).order(meta.order),
+            phtBaseOffset = meta.ePhoff.toInt(),
+            meta = meta,
+            entryName = entryName,
+            minPageAlignBytes = minPageAlignBytes,
+        )
     }
 
     /**

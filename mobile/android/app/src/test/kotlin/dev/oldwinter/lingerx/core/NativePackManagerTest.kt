@@ -5,8 +5,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
@@ -16,6 +18,7 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -669,5 +672,246 @@ class NativePackManagerTest {
             deviceSdkInt = 35,
             isQualcommDevice = false,
         )
+    }
+
+    private fun writeZipWithDuplicateEntry(
+        file: File,
+        firstEntries: List<Pair<String, ByteArray>>,
+        duplicateTargetName: String,
+        duplicatePayload: ByteArray,
+    ) {
+        // Build a valid ZIP using a same-length placeholder for the duplicate entry, then
+        // rewrite both local header and central directory name bytes to duplicateTargetName.
+        val placeholderName = duplicateTargetName.dropLast(1) + if (duplicateTargetName.endsWith("X")) "Y" else "X"
+        require(placeholderName.toByteArray(StandardCharsets.UTF_8).size == duplicateTargetName.toByteArray(StandardCharsets.UTF_8).size)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            for ((name, data) in firstEntries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+            zos.putNextEntry(ZipEntry(placeholderName))
+            zos.write(duplicatePayload)
+            zos.closeEntry()
+        }
+        val raw = baos.toByteArray()
+        val needle = placeholderName.toByteArray(StandardCharsets.UTF_8)
+        val replacement = duplicateTargetName.toByteArray(StandardCharsets.UTF_8)
+        var replacements = 0
+        var i = 0
+        while (i <= raw.size - needle.size) {
+            var matched = true
+            for (j in needle.indices) {
+                if (raw[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                System.arraycopy(replacement, 0, raw, i, replacement.size)
+                replacements += 1
+                i += needle.size
+            } else {
+                i += 1
+            }
+        }
+        assertEquals("Expected placeholder replacement in local header and central directory", 2, replacements)
+        file.writeBytes(raw)
+    }
+
+    @Test
+    fun `verifySplitApkElfAlignment rejects exact duplicate ZIP entries, non-canonical paths, and uses bounded ELF reader`() {
+        val dir = Files.createTempDirectory("linger-split-dup-zip").toFile()
+        try {
+            val baseSpec = NativePackSpec.INFER_PACK_BASE_ARM64
+            val hexSpec = NativePackSpec.INFER_PACK_HEXAGON_ARM64
+            val elf16k = synthElf64(16384L)
+            val elf4k = synthElf64(4096L)
+
+            // 1. Exact duplicate entry: first entry is 4 KiB-aligned, second shadowing entry is 16 KiB-aligned -> MUST fail closed!
+            val dupSoApk = File(dir, "dup-4k-16k.apk")
+            writeZipWithDuplicateEntry(
+                file = dupSoApk,
+                firstEntries = listOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf4k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf16k,
+                ),
+                duplicateTargetName = "lib/arm64-v8a/liblinger_infer.so",
+                duplicatePayload = elf16k,
+            )
+            val dupSoErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(dupSoApk, baseSpec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, dupSoErr?.code)
+            assertTrue(dupSoErr?.message.orEmpty().contains("duplicate", ignoreCase = true))
+
+            // 2. Duplicate forbidden libomp.so or Hexagon asset entry -> MUST fail closed!
+            val dupHexApk = File(dir, "dup-hex-asset.apk")
+            val skelPayload = "QDSP6-SKEL".toByteArray(StandardCharsets.UTF_8)
+            writeZipWithDuplicateEntry(
+                file = dupHexApk,
+                firstEntries = listOf(
+                    "lib/arm64-v8a/libggml-hexagon.so" to elf16k,
+                    "assets/htp/libggml-htp-v73.so" to skelPayload,
+                    "assets/htp/libggml-htp-v75.so" to skelPayload,
+                    "assets/htp/libggml-htp-v79.so" to skelPayload,
+                    "assets/htp/libggml-htp-v81.so" to skelPayload,
+                    "assets/htp/libggml-htp-v85.so" to skelPayload,
+                    "assets/htp/manifest.json" to """{"abi_version":3}""".toByteArray(StandardCharsets.UTF_8),
+                ),
+                duplicateTargetName = "assets/htp/manifest.json",
+                duplicatePayload = """{"abi_version":3,"shadow":true}""".toByteArray(StandardCharsets.UTF_8),
+            )
+            val dupHexErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(dupHexApk, hexSpec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, dupHexErr?.code)
+
+            // 3. Non-canonical / normalized-duplicate path (e.g. ./lib/arm64-v8a/...) -> MUST fail closed!
+            val nonCanonicalApk = File(dir, "non-canonical.apk")
+            writeSplitApkZip(
+                nonCanonicalApk,
+                linkedMapOf(
+                    "lib/arm64-v8a/liblinger_infer.so" to elf16k,
+                    "./lib/arm64-v8a/liblinger_infer.so" to elf4k,
+                    "lib/arm64-v8a/liblinger_infer_jni.so" to elf16k,
+                ),
+            )
+            val nonCanonErr = runCatching {
+                NativePackCatalog.verifySplitApkElfAlignment(nonCanonicalApk, baseSpec, "arm64-v8a")
+            }.exceptionOrNull() as? NativePackException
+            assertEquals(NativePackErrorCode.INVALID_APK, nonCanonErr?.code)
+
+            // 4. Bounded stream reader verifies a huge virtual 64 MiB .so while reading only the 120-byte header + PHT!
+            val bytesRead = AtomicLong(0L)
+            val virtual64MiB = 64L * 1024L * 1024L
+            val countingStream = object : InputStream() {
+                private var pos = 0L
+                override fun read(): Int {
+                    if (pos >= virtual64MiB) return -1
+                    val b = if (pos < elf16k.size) elf16k[pos.toInt()].toInt() and 0xff else 0
+                    pos += 1
+                    bytesRead.incrementAndGet()
+                    return b
+                }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= virtual64MiB) return -1
+                    val avail = minOf(len.toLong(), virtual64MiB - pos).toInt()
+                    for (idx in 0 until avail) {
+                        val p = pos + idx
+                        b[off + idx] = if (p < elf16k.size) elf16k[p.toInt()] else 0
+                    }
+                    pos += avail
+                    bytesRead.addAndGet(avail.toLong())
+                    return avail
+                }
+            }
+            NativePackCatalog.verifyElf64PageAlignment(countingStream, "lib/arm64-v8a/liblinger_infer.so")
+            assertEquals("Bounded ELF reader must only read 64B header + 56B PHT", 120L, bytesRead.get())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `verifyElf64PageAlignment handles Long overflow e_phoff and invalid PHT bounds without IndexOutOfBoundsException`() {
+        fun craftElf(ePhoff: Long, ePhentsize: Int = 56, ePhnum: Int = 1): ByteArray {
+            val buf = ByteBuffer.allocate(64 + 56).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put(0, 0x7f.toByte())
+            buf.put(1, 'E'.code.toByte())
+            buf.put(2, 'L'.code.toByte())
+            buf.put(3, 'F'.code.toByte())
+            buf.put(4, 2.toByte())
+            buf.put(5, 1.toByte())
+            buf.putLong(32, ePhoff)
+            buf.putShort(54, ePhentsize.toShort())
+            buf.putShort(56, ePhnum.toShort())
+            buf.putInt(64, 1)
+            buf.putLong(64 + 48, 16384L)
+            return buf.array()
+        }
+
+        val malformedCases = listOf(
+            "e_phoff=Long.MAX_VALUE-55" to craftElf(ePhoff = Long.MAX_VALUE - 55L),
+            "e_phoff=Long.MAX_VALUE" to craftElf(ePhoff = Long.MAX_VALUE),
+            "e_phoff=Long.MIN_VALUE" to craftElf(ePhoff = Long.MIN_VALUE),
+            "e_phoff=-1" to craftElf(ePhoff = -1L),
+            "e_phoff=32_overlap_ehdr" to craftElf(ePhoff = 32L),
+            "e_phentsize=2048_too_large" to craftElf(ePhoff = 64L, ePhentsize = 2048),
+            "e_phentsize=55_too_small" to craftElf(ePhoff = 64L, ePhentsize = 55),
+            "e_phnum=0" to craftElf(ePhoff = 64L, ePhnum = 0),
+            "e_phnum=5000_too_large" to craftElf(ePhoff = 64L, ePhnum = 5000),
+            "e_phoff_beyond_window" to craftElf(ePhoff = 512L * 1024L),
+        )
+        for ((label, bytes) in malformedCases) {
+            val arrayErr = runCatching {
+                NativePackCatalog.verifyElf64PageAlignment(bytes, "lib/arm64-v8a/libtest.so")
+            }.exceptionOrNull()
+            assertTrue(
+                "$label (ByteArray) must throw NativePackException(INVALID_APK), got $arrayErr",
+                arrayErr is NativePackException && arrayErr.code == NativePackErrorCode.INVALID_APK,
+            )
+
+            val streamErr = runCatching {
+                NativePackCatalog.verifyElf64PageAlignment(bytes.inputStream(), "lib/arm64-v8a/libtest.so")
+            }.exceptionOrNull()
+            assertTrue(
+                "$label (InputStream) must throw NativePackException(INVALID_APK), got $streamErr",
+                streamErr is NativePackException && streamErr.code == NativePackErrorCode.INVALID_APK,
+            )
+        }
+    }
+
+    @Test
+    fun `validateManifest fails closed when non-empty SHA256SUMS omits target apkFilename or has conflicting duplicates`() {
+        val spec = NativePackSpec.INFER_PACK_BASE_ARM64
+        val manifest = sampleInferManifest()
+
+        // 1. Non-empty SHA256SUMS.txt listing only an unrelated file MUST fail closed with CHECKSUM_MISMATCH.
+        val missingEntrySums = "$validSha  some-other-unrelated.apk\n"
+        val missingErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = manifest,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+                checksumsContent = missingEntrySums,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, missingErr?.code)
+
+        // 2. Non-empty SHA256SUMS.txt with conflicting duplicate digests for manifest.apkFilename MUST fail closed.
+        val conflictingSums = "$validSha  ${manifest.apkFilename}\n$wrongCert  ${manifest.apkFilename}\n"
+        val conflictErr = runCatching {
+            NativePackCatalog.validateManifest(
+                spec = spec,
+                manifest = manifest,
+                expectedPackageName = "dev.oldwinter.lingerx.mobile",
+                expectedVersionCode = 1000100L,
+                expectedAbi = "arm64-v8a",
+                deviceSdkInt = 35,
+                installedCertSha256 = validCert,
+                checksumsContent = conflictingSums,
+            )
+        }.exceptionOrNull() as? NativePackException
+        assertEquals(NativePackErrorCode.CHECKSUM_MISMATCH, conflictErr?.code)
+
+        // 3. Omitting checksumsContent (null) still passes cleanly when optional checksums file is absent.
+        val withoutSums = NativePackCatalog.validateManifest(
+            spec = spec,
+            manifest = manifest,
+            expectedPackageName = "dev.oldwinter.lingerx.mobile",
+            expectedVersionCode = 1000100L,
+            expectedAbi = "arm64-v8a",
+            deviceSdkInt = 35,
+            installedCertSha256 = validCert,
+            checksumsContent = null,
+        )
+        assertEquals(validSha, withoutSums.apkSha256)
     }
 }

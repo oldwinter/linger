@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class OnDevicePhase2B4IntegrationTest {
 
@@ -994,6 +995,170 @@ class OnDevicePhase2B4IntegrationTest {
         } finally {
             scope.cancel()
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `computeParkTargetFreeMb avoids Long to Int wrap and rounds positive sub-MiB budgets up to 1 MiB`() {
+        val mib = 1024L * 1024L
+        // Non-positive budgets request aggressive full release (0).
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(0L, 2048, 3072))
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(-1L, 2048, 3072))
+        assertEquals(0, LingerFastEngineManager.computeParkTargetFreeMb(Long.MIN_VALUE, 2048, 3072))
+
+        // Huge budgets (Long.MAX_VALUE and 32-bit wrap boundary) saturate to Int.MAX_VALUE and return -1 (no eviction).
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(Long.MAX_VALUE, 2048, 3072))
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(Long.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals(
+            -1,
+            LingerFastEngineManager.computeParkTargetFreeMb((Int.MAX_VALUE.toLong() + 1L) * mib, 2048, 3072),
+        )
+
+        // Sub-MiB positive budgets (e.g. 512 KiB, 1 byte) round UP to 1 MiB instead of truncating to 0 (full eviction).
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 0, 0))
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(1L, 0, 0))
+        assertEquals(-1, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 1, 3072))
+        assertEquals(2047, LingerFastEngineManager.computeParkTargetFreeMb(512L * 1024L, 2048, 3072))
+        assertEquals(1, LingerFastEngineManager.computeParkTargetFreeMb(mib, 0, 0))
+        assertEquals(2, LingerFastEngineManager.computeParkTargetFreeMb(mib + 1L, 0, 0))
+        assertEquals(1024, LingerFastEngineManager.computeParkTargetFreeMb(1024L * mib, 2048, 3072))
+    }
+
+    @Test
+    fun `concurrent elastic trimMemory, parkExpertMemory, unload, and loadBundle never overlap on native handle`() = runBlocking {
+        val dir = Files.createTempDirectory("linger-b4-handle-race").toFile()
+        try {
+            val primaryA = File(dir, "qwen4-a.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
+            val primaryB = File(dir, "qwen4-b.gguf").apply { writeBytes(ByteArray(256) { 2 }) }
+            val expertsDir = File(dir, "experts").apply {
+                mkdirs()
+                File(this, "experts_manifest.json").writeText("""{"version":1}""")
+            }
+
+            val inFlightLifecycle = AtomicInteger(0)
+            val concurrentOverlap = AtomicBoolean(false)
+            val trimEnteredLatch = AtomicReference<CountDownLatch?>(null)
+            val parkEnteredLatch = AtomicReference<CountDownLatch?>(null)
+
+            val raceBridge = object : FakeV2NativeBridge() {
+                private inline fun <T> guardOverlap(block: () -> T): T {
+                    if (inFlightLifecycle.incrementAndGet() > 1) {
+                        concurrentOverlap.set(true)
+                    }
+                    try {
+                        return block()
+                    } finally {
+                        inFlightLifecycle.decrementAndGet()
+                    }
+                }
+
+                override fun trimMemory(handle: Long, level: Int): Int = guardOverlap {
+                    trimEnteredLatch.getAndSet(null)?.countDown()
+                    Thread.sleep(25L)
+                    super.trimMemory(handle, level)
+                }
+
+                override fun parkExpertMemory(handle: Long, targetFreeMb: Int): String = guardOverlap {
+                    parkEnteredLatch.getAndSet(null)?.countDown()
+                    Thread.sleep(25L)
+                    super.parkExpertMemory(handle, targetFreeMb)
+                }
+
+                override fun unload(handle: Long) = guardOverlap {
+                    Thread.sleep(15L)
+                    super.unload(handle)
+                }
+
+                override fun loadModelV2(
+                    handle: Long,
+                    model: String,
+                    mmproj: String?,
+                    engramPle: String?,
+                    draftModel: String?,
+                    expertsDir: String?,
+                    context: Int,
+                    threads: Int,
+                    accelerator: Int,
+                    kvQuant: Int,
+                    flashMoeRamBudgetMb: Int,
+                    useMmap: Boolean,
+                    speculativeMode: Int,
+                    htpRuntimeDir: String?,
+                    visionResolution: Int,
+                ): Int = guardOverlap {
+                    Thread.sleep(10L)
+                    super.loadModelV2(
+                        handle, model, mmproj, engramPle, draftModel, expertsDir,
+                        context, threads, accelerator, kvQuant, flashMoeRamBudgetMb,
+                        useMmap, speculativeMode, htpRuntimeDir, visionResolution,
+                    )
+                }
+            }
+
+            val mgr = LingerFastEngineManager(
+                kvCacheDir = File(dir, "kv"),
+                blacklistSentinelFile = File(dir, "blacklist.sentinel"),
+                hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12), thermalStatus = "nominal") },
+                bridge = raceBridge,
+                sdkIntProvider = { 35 },
+            )
+            val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+
+            // 1. Overlap detector: fire elastic handleTrimMemory and immediately race unload() while trimMemory holds native handle.
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val trimLatch1 = CountDownLatch(1)
+            trimEnteredLatch.set(trimLatch1)
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            assertTrue("Expected trimMemory to enter native bridge", trimLatch1.await(2, TimeUnit.SECONDS))
+            mgr.unload()
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.trimMemory and bridge.unload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 2. Overlap detector: fire elastic handleTrimMemory and immediately race loadBundle() switching models.
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val trimLatch2 = CountDownLatch(1)
+            trimEnteredLatch.set(trimLatch2)
+            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            assertTrue("Expected second trimMemory to enter native bridge", trimLatch2.await(2, TimeUnit.SECONDS))
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryB, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.trimMemory and loadBundle unload/reload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 3. Overlap detector: race parkExpertMemory(0L) on a worker thread against unload().
+            val parkLatch = CountDownLatch(1)
+            parkEnteredLatch.set(parkLatch)
+            val parkThread = Thread {
+                mgr.parkExpertMemory(0L)
+            }.apply { start() }
+            assertTrue("Expected parkExpertMemory to enter native bridge", parkLatch.await(2, TimeUnit.SECONDS))
+            mgr.unload()
+            parkThread.join(3000)
+            mgr.awaitPendingTasksForTesting()
+            assertFalse("bridge.parkExpertMemory and bridge.unload must NEVER overlap concurrently", concurrentOverlap.get())
+
+            // 4. parkExpertMemory(Long.MAX_VALUE) on loaded elastic model is an idempotent no-op (zero native eviction).
+            mgr.loadBundle(
+                bundle = EngineModelBundle(spec = qwen4, primaryFile = primaryA, expertsDir = expertsDir),
+                options = EngineLoadOptions(maxContextTokens = 8192, cpuThreads = 4),
+            )
+            val parkCountBefore = raceBridge.parkTargetFreeMbs.size
+            val maxBudgetPark = mgr.parkExpertMemory(Long.MAX_VALUE)
+            assertTrue(maxBudgetPark.ok)
+            assertEquals(0, maxBudgetPark.freedMb)
+            assertEquals("Long.MAX_VALUE budget must not trigger native eviction", parkCountBefore, raceBridge.parkTargetFreeMbs.size)
+
+            mgr.close()
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }
