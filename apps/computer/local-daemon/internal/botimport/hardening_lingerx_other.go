@@ -11,3 +11,7 @@ func openRootFileNonBlocking(root *os.Root, relSlash string) (*os.File, error) {
 func isSymlinkLoopErr(error) bool {
 	return false
 }
+
+func hasMultipleHardLinks(os.FileInfo) bool {
+	return false
+}

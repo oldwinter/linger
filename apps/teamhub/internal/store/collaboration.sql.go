@@ -1319,6 +1319,13 @@ func (q *Queries) ListRoomMembersForDeletion(ctx context.Context, roomID string)
 }
 
 const listRoomsForTenantAccount = `-- name: ListRoomsForTenantAccount :many
+WITH caller AS MATERIALIZED (
+  SELECT a.id, a.tenant_id
+  FROM actors a
+  WHERE a.tenant_id = $1::text
+    AND a.account_id = $4::text
+    AND a.kind = 'human'
+)
 SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce((
          SELECT max(visible_event.room_seq)
@@ -1340,15 +1347,25 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce(state.read_through_room_seq,0)::bigint AS read_through_room_seq,
        CASE
          WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
-           OR r.mute_notifications OR access_room.mute_notifications THEN 0::bigint
-         ELSE (SELECT count(*) FROM room_events message_event
-               JOIN messages unread_message
-                 ON unread_message.id=message_event.resource_id
-                AND unread_message.room_id=message_event.room_id
-               WHERE message_event.room_id=r.id AND message_event.event_type='message.created' AND participation.left_at IS NULL
-                 AND unread_message.message_kind='conversation'
-                 AND message_event.room_seq>coalesce(state.read_through_room_seq,0)
-                 AND message_event.actor_id<>caller.id)::bigint
+           OR r.mute_notifications OR access_room.mute_notifications
+           OR participation.left_at IS NOT NULL THEN 0::bigint
+         ELSE (
+           SELECT count(*)
+           FROM room_events message_event
+           JOIN LATERAL (
+             SELECT m.room_id, m.tenant_id, m.message_kind
+             FROM messages m
+             WHERE m.id = message_event.resource_id
+             LIMIT 1
+           ) unread_message ON true
+           WHERE message_event.room_id = r.id
+             AND message_event.event_type = 'message.created'
+             AND message_event.room_seq > coalesce(state.read_through_room_seq, 0)
+             AND message_event.actor_id <> caller.id
+             AND unread_message.room_id = message_event.room_id
+             AND unread_message.tenant_id = r.tenant_id
+             AND unread_message.message_kind = 'conversation'
+         )::bigint
        END AS unread_message_count,
        CASE
          WHEN r.archived_at IS NOT NULL OR access_room.archived_at IS NOT NULL
@@ -1368,9 +1385,9 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce(latest.message_room_seq,0)::bigint AS latest_message_room_seq,
        coalesce(latest.raw_message,'')::text AS latest_message_raw_message,
        latest.message_created_at AS latest_message_created_at,
-       coalesce(latest.author_id,'')::text AS latest_message_author_id,
-       coalesce(latest.author_kind,'')::text AS latest_message_author_kind,
-       coalesce(latest.author_display_name,'')::text AS latest_message_author_display_name,
+       coalesce(latest_author.id,'')::text AS latest_message_author_id,
+       coalesce(latest_author.kind,'')::text AS latest_message_author_kind,
+       coalesce(latest_author.display_name,'')::text AS latest_message_author_display_name,
        (r.direct_agent_actor_id IS NOT NULL)::boolean AS is_direct,
        coalesce(direct_peer.id,'')::text AS direct_peer_id,
        coalesce(direct_peer.kind,'')::text AS direct_peer_kind,
@@ -1386,48 +1403,81 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        coalesce(preview.ids,'{}')::text[] AS member_preview_ids,
        coalesce(preview.kinds,'{}')::text[] AS member_preview_kinds,
        coalesce(preview.names,'{}')::text[] AS member_preview_names
-FROM rooms r
-JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$1::text AND caller.kind='human'
+FROM caller
+JOIN rooms r
+  ON r.tenant_id = caller.tenant_id
 JOIN rooms access_room
-  ON access_room.id=COALESCE(r.parent_room_id, r.id)
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
  AND access_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id=access_room.id AND membership.actor_id=caller.id
-LEFT JOIN room_member_states participation ON participation.room_id=access_room.id AND participation.actor_id=caller.id AND participation.participation_epoch_id=membership.membership_epoch_id
+  ON membership.room_id = access_room.id
+ AND membership.actor_id = (SELECT c.id FROM caller c LIMIT 1)
+LEFT JOIN room_member_states participation
+  ON participation.room_id = access_room.id
+ AND participation.actor_id = (SELECT c.id FROM caller c LIMIT 1)
+ AND participation.participation_epoch_id = membership.membership_epoch_id
 LEFT JOIN room_member_states state ON state.room_id=r.id AND state.actor_id=caller.id
-LEFT JOIN actors direct_peer
-  ON direct_peer.id=r.direct_agent_actor_id AND direct_peer.tenant_id=r.tenant_id
-LEFT JOIN agent_registrations direct_registration
-  ON direct_registration.actor_id=r.direct_agent_actor_id AND direct_registration.tenant_id=r.tenant_id
+LEFT JOIN LATERAL (
+  SELECT a.id, a.kind, a.display_name
+  FROM actors a
+  WHERE r.direct_agent_actor_id IS NOT NULL
+    AND a.id=r.direct_agent_actor_id
+  LIMIT 1
+) direct_peer ON true
+LEFT JOIN LATERAL (
+  SELECT reg.status
+  FROM agent_registrations reg
+  WHERE r.direct_agent_actor_id IS NOT NULL
+    AND reg.actor_id=r.direct_agent_actor_id
+  LIMIT 1
+) direct_registration ON true
 LEFT JOIN LATERAL (
     SELECT message.id AS message_id,event.room_seq AS message_room_seq,
            message.body AS raw_message,message.created_at AS message_created_at,
-           author.id AS author_id,author.kind AS author_kind,author.display_name AS author_display_name
+           message.author_actor_id
     FROM room_events event
-    JOIN messages message ON message.id=event.resource_id AND message.room_id=event.room_id
-    JOIN actors author ON author.id=message.author_actor_id AND author.tenant_id=message.tenant_id
+    JOIN LATERAL (
+      SELECT m.id,m.room_id,m.tenant_id,m.body,m.created_at,
+             m.author_actor_id,m.message_kind,m.card_context_message_id
+      FROM messages m
+      WHERE m.id=event.resource_id
+      LIMIT 1
+    ) message ON true
     WHERE event.room_id=r.id AND event.event_type='message.created'
       AND (participation.left_at IS NULL OR event.room_seq<=participation.left_room_seq)
+      AND message.room_id=event.room_id
+      AND message.tenant_id=r.tenant_id
       AND message.message_kind='conversation'
       AND message.card_context_message_id IS NULL
     ORDER BY event.room_seq DESC
     LIMIT 1
 ) latest ON true
 LEFT JOIN LATERAL (
-    SELECT array_agg(first_member.id ORDER BY first_member.joined_at,first_member.id) AS ids,
-           array_agg(first_member.kind ORDER BY first_member.joined_at,first_member.id) AS kinds,
-           array_agg(first_member.display_name ORDER BY first_member.joined_at,first_member.id) AS names
+  SELECT a.id, a.kind, a.display_name
+  FROM actors a
+  WHERE latest.author_actor_id IS NOT NULL
+    AND a.id=latest.author_actor_id
+  LIMIT 1
+) latest_author ON true
+LEFT JOIN LATERAL (
+    SELECT array_agg(member_actor.id ORDER BY first_member.joined_at, member_actor.id) AS ids,
+           array_agg(member_actor.kind ORDER BY first_member.joined_at, member_actor.id) AS kinds,
+           array_agg(member_actor.display_name ORDER BY first_member.joined_at, member_actor.id) AS names
     FROM (
-        SELECT member_actor.id,member_actor.kind,member_actor.display_name,preview_member.joined_at
+        SELECT preview_member.actor_id, preview_member.joined_at
         FROM active_room_members preview_member
-        JOIN actors member_actor
-          ON member_actor.id=preview_member.actor_id AND member_actor.tenant_id=preview_member.tenant_id
         WHERE preview_member.room_id=access_room.id
-        ORDER BY preview_member.joined_at,preview_member.actor_id
+        ORDER BY preview_member.joined_at, preview_member.actor_id
         LIMIT 9
     ) first_member
+    JOIN LATERAL (
+        SELECT a.id, a.kind, a.display_name
+        FROM actors a
+        WHERE a.id=first_member.actor_id
+        LIMIT 1
+    ) member_actor ON true
 ) preview ON true
-WHERE r.tenant_id=$2::text
+WHERE r.tenant_id=$1::text
   AND r.deleted_at IS NULL
   AND r.side_chat_of_room_id IS NULL
   AND (r.parent_room_id IS NULL OR (participation.left_at IS NULL AND EXISTS (
@@ -1440,18 +1490,18 @@ WHERE r.tenant_id=$2::text
       AND work_room.room_id=r.id
       AND work_room.link_type='work'
   )
-  AND ($3::text = '' OR (r.created_at, r.id) > (
-      SELECT created_at, id FROM rooms WHERE id=$3::text AND tenant_id=$2::text
+  AND ($2::text = '' OR (r.created_at, r.id) > (
+      SELECT created_at, id FROM rooms WHERE id=$2::text AND tenant_id=$1::text
   ))
 ORDER BY r.created_at, r.id
-LIMIT $4::int
+LIMIT $3::int
 `
 
 type ListRoomsForTenantAccountParams struct {
-	AccountID string `json:"account_id"`
 	TenantID  string `json:"tenant_id"`
 	Cursor    string `json:"cursor"`
 	PageLimit int32  `json:"page_limit"`
+	AccountID string `json:"account_id"`
 }
 
 type ListRoomsForTenantAccountRow struct {
@@ -1497,10 +1547,10 @@ type ListRoomsForTenantAccountRow struct {
 // belongs to, Humans and Agents alike, in join order (room_members_room_joined_idx).
 func (q *Queries) ListRoomsForTenantAccount(ctx context.Context, arg ListRoomsForTenantAccountParams) ([]ListRoomsForTenantAccountRow, error) {
 	rows, err := q.db.Query(ctx, listRoomsForTenantAccount,
-		arg.AccountID,
 		arg.TenantID,
 		arg.Cursor,
 		arg.PageLimit,
+		arg.AccountID,
 	)
 	if err != nil {
 		return nil, err
