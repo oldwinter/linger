@@ -134,6 +134,7 @@ func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(),
 	for _, id := range unique {
 		l.unloading[id]++
 	}
+	l.cancelBackgroundPrefetchLocked()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -363,6 +364,17 @@ func (l *Library) CanWakeModel(piModel string) bool {
 	return false
 }
 
+func (l *Library) acquirePrefetchPreemptionLocked() {
+	l.prefetchUserPreempt++
+	l.cancelBackgroundPrefetchLocked()
+}
+
+func (l *Library) releasePrefetchPreemptionLocked() {
+	if l.prefetchUserPreempt > 0 {
+		l.prefetchUserPreempt--
+	}
+}
+
 // AcquireUse holds an active use lease for the local library model whose
 // pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
 // uses it. An empty piModel leases every loaded library model once no unload
@@ -380,9 +392,38 @@ func (l *Library) AcquireUse(piModel string) func() {
 // local Pi model ID together with its idempotent release function. It never
 // grants an active lease to an idle or otherwise non-loaded model row.
 func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
-	releasePrefetchPreemption := l.beginUserPrefetchPreemption()
+	if l == nil {
+		return "", func() {}, false
+	}
 	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return "", func() {}, false
+	}
+	l.acquirePrefetchPreemptionLocked()
+	transferred := false
+	muLocked := true
+	unlock := func() {
+		if muLocked {
+			muLocked = false
+			l.mu.Unlock()
+		}
+	}
+	lock := func() {
+		if !muLocked {
+			l.mu.Lock()
+			muLocked = true
+		}
+	}
+	defer func() {
+		if !transferred {
+			lock()
+			l.releasePrefetchPreemptionLocked()
+		}
+		unlock()
+	}()
+
 	var ids []string
 	leasedPiModel := ""
 	if isDefaultPiSelector(trimmed) {
@@ -390,7 +431,6 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
 		if l.hasPendingLifecycleTransitionLocked() {
-			l.mu.Unlock()
 			return "", func() {}, false
 		}
 		if l.current != nil && l.current.Available {
@@ -418,14 +458,17 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 				}
 			}
 		}
-	} else if l.current == nil {
+	} else {
 		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
 			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
 			// below. Only loaded disk records are eligible for an active lease.
 			stateDir := tool.StateDirectory
-			l.mu.Unlock()
+			unlock()
 			_, rec, found := findDiskModelByPiModel(stateDir, trimmed)
-			l.mu.Lock()
+			lock()
+			if l.closed {
+				return "", func() {}, false
+			}
 			if found && rec.State == "loaded" {
 				// Re-check against l.current in case a Refresh completed while unlocked.
 				stillLoaded := true
@@ -463,6 +506,9 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 				continue
 			}
 		}
+		if l.activity == nil {
+			l.activity = make(map[string]*modelActivity)
+		}
 		act := l.activity[id]
 		if act == nil {
 			act = &modelActivity{}
@@ -487,48 +533,56 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		}
 		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
 	}
-	l.mu.Unlock()
+	if len(leased) == 0 {
+		return "", func() {}, false
+	}
+	// Transfer ownership of the prefetch-preemption hold to the returned
+	// idempotent release closure before unlocking l.mu.
+	transferred = true
+	unlock()
 	for _, cancel := range preemptCancels {
 		cancel()
-	}
-	if len(leased) == 0 {
-		releasePrefetchPreemption()
-		return "", func() {}, false
 	}
 
 	var once sync.Once
 	return leasedPiModel, func() {
 		once.Do(func() {
-			releasePrefetchPreemption()
 			var deferred []deferredEngineUpgradeLaunch
 			var retrySnap *wire.LocalModelsSnapshot
 			var retryStopGen uint64
-			l.mu.Lock()
-			for _, id := range leased {
-				current := l.activity[id]
-				if current == nil {
-					continue
+			func() {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				defer l.releasePrefetchPreemptionLocked()
+				now := time.Now
+				if l.now != nil {
+					now = l.now
 				}
-				if current.activeLeases > 0 {
-					current.activeLeases--
-				}
-				if current.activeLeases == 0 {
-					current.lastUsedAt = l.now()
-					l.broadcastLeaseIdleLocked()
-					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-						delete(l.pendingEngineUpgrades, id)
-						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-							deferred = append(deferred, *launch)
+				for _, id := range leased {
+					current := l.activity[id]
+					if current == nil {
+						continue
+					}
+					if current.activeLeases > 0 {
+						current.activeLeases--
+					}
+					if current.activeLeases == 0 {
+						current.lastUsedAt = now()
+						l.broadcastLeaseIdleLocked()
+						if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+							delete(l.pendingEngineUpgrades, id)
+							if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+								deferred = append(deferred, *launch)
+							}
+						} else if retrySnap == nil && l.takeIdleDeferredPrefixWarmupRetryLocked(id) {
+							copied := cloneSnapshot(*l.current)
+							retrySnap = &copied
+							retryStopGen = l.stopGen
+							l.wg.Add(1)
 						}
-					} else if l.takeIdleDeferredPrefixWarmupRetryLocked(id) && retrySnap == nil {
-						copied := cloneSnapshot(*l.current)
-						retrySnap = &copied
-						retryStopGen = l.stopGen
-						l.wg.Add(1)
 					}
 				}
-			}
-			l.mu.Unlock()
+			}()
 			if retrySnap != nil {
 				go func(snap wire.LocalModelsSnapshot, stopGen uint64) {
 					defer l.wg.Done()
@@ -549,7 +603,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 // library model that is not currently loaded (for example idle on standby,
 // loading, or retryably failed). Models outside the catalog return false.
 func (l *Library) IsStandbyModel(piModel string) bool {
-	if piModel == "" {
+	if l == nil || piModel == "" {
 		return false
 	}
 	l.mu.Lock()
@@ -1092,12 +1146,15 @@ func (s *SpeechLibrary) trackActiveTranscribe() func() {
 	s.mu.Lock()
 	s.activeTranscribes++
 	s.mu.Unlock()
+	var once sync.Once
 	return func() {
-		s.mu.Lock()
-		if s.activeTranscribes > 0 {
-			s.activeTranscribes--
-		}
-		s.mu.Unlock()
+		once.Do(func() {
+			s.mu.Lock()
+			if s.activeTranscribes > 0 {
+				s.activeTranscribes--
+			}
+			s.mu.Unlock()
+		})
 	}
 }
 
@@ -1259,11 +1316,14 @@ func (t *TtsLibrary) trackActiveSynthesize() func() {
 	t.mu.Lock()
 	t.activeSynthesizes++
 	t.mu.Unlock()
+	var once sync.Once
 	return func() {
-		t.mu.Lock()
-		if t.activeSynthesizes > 0 {
-			t.activeSynthesizes--
-		}
-		t.mu.Unlock()
+		once.Do(func() {
+			t.mu.Lock()
+			if t.activeSynthesizes > 0 {
+				t.activeSynthesizes--
+			}
+			t.mu.Unlock()
+		})
 	}
 }
