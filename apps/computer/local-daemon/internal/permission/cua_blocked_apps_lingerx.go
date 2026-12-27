@@ -404,7 +404,12 @@ func ValidateAndNormalizeCuaBlockedAppEntries(entries []CuaBlockedAppEntry) ([]C
 
 // CuaBlockedAppsStore owns persisted and hot-reloaded user-blocked Computer Use
 // app rules with fail-closed protection on corrupt or unreadable files.
+//
+// Lock ordering invariant: saveMu (outer, serializing disk persistence and
+// reload/stateDir transitions) -> mu (inner, protecting in-memory state).
+// Read-only hot paths only acquire mu.RLock and never block on disk I/O.
 type CuaBlockedAppsStore struct {
+	saveMu           sync.Mutex
 	mu               sync.RWMutex
 	stateDir         string
 	updatedAt        string
@@ -413,6 +418,8 @@ type CuaBlockedAppsStore struct {
 	failClosedReason string
 	now              func() time.Time
 	onChange         func()
+	readFile         func(path string, maximum int64) ([]byte, error)
+	writeFile        func(path string, data []byte, exclusive bool) error
 }
 
 // NewCuaBlockedAppsStore initializes a store backed by <stateDir>/cua-blocked-apps.json.
@@ -428,7 +435,10 @@ func NewCuaBlockedAppsStore(stateDir string) *CuaBlockedAppsStore {
 	return s
 }
 
-// SetNow overrides the store clock for deterministic testing.
+// SetNow overrides the store clock for deterministic testing. The clock
+// callback is invoked during Save while saveMu is held (without mu) and must
+// be pure and non-reentrant into store methods that acquire saveMu (Save,
+// Load, SetStateDir).
 func (s *CuaBlockedAppsStore) SetNow(fn func() time.Time) {
 	if s == nil {
 		return
@@ -453,17 +463,32 @@ func (s *CuaBlockedAppsStore) SetOnChange(fn func()) {
 	s.mu.Unlock()
 }
 
-// SetStateDir binds a private state directory and loads any persisted file.
+// SetStateDir binds a private state directory and atomically publishes any
+// persisted file or fail-closed state for that directory.
 func (s *CuaBlockedAppsStore) SetStateDir(stateDir string) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	s.stateDir = strings.TrimSpace(stateDir)
-	s.mu.Unlock()
-	if strings.TrimSpace(stateDir) != "" {
-		s.Load()
+	trimmed := strings.TrimSpace(stateDir)
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if trimmed == "" {
+		s.mu.Lock()
+		s.stateDir = ""
+		s.mu.Unlock()
+		return
 	}
+	s.mu.RLock()
+	readFn := s.readFile
+	s.mu.RUnlock()
+	loaded := readCuaBlockedAppsState(trimmed, readFn)
+	s.mu.Lock()
+	s.stateDir = trimmed
+	s.entries = loaded.entries
+	s.updatedAt = loaded.updatedAt
+	s.failClosed = loaded.failClosed
+	s.failClosedReason = loaded.failClosedReason
+	s.mu.Unlock()
 }
 
 // FilePath returns the resolved <StateDir>/cua-blocked-apps.json path, or "".
@@ -487,64 +512,80 @@ func (s *CuaBlockedAppsStore) Load() {
 	if s == nil {
 		return
 	}
-	path := s.FilePath()
-	if path == "" {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	s.mu.RLock()
+	dir := s.stateDir
+	readFn := s.readFile
+	s.mu.RUnlock()
+	if dir == "" {
 		return
 	}
-	raw, err := privatefs.ReadFile(path, maxCuaBlockedAppsFileBytes)
+	loaded := readCuaBlockedAppsState(dir, readFn)
+	s.mu.Lock()
+	s.entries = loaded.entries
+	s.updatedAt = loaded.updatedAt
+	s.failClosed = loaded.failClosed
+	s.failClosedReason = loaded.failClosedReason
+	s.mu.Unlock()
+}
+
+type cuaBlockedAppsLoadedState struct {
+	entries          []CuaBlockedAppEntry
+	updatedAt        string
+	failClosed       bool
+	failClosedReason string
+}
+
+func readCuaBlockedAppsState(stateDir string, readFn func(path string, maximum int64) ([]byte, error)) cuaBlockedAppsLoadedState {
+	if readFn == nil {
+		readFn = privatefs.ReadFile
+	}
+	path := filepath.Join(stateDir, CuaBlockedAppsFileName)
+	raw, err := readFn(path, maxCuaBlockedAppsFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			s.mu.Lock()
-			s.entries = []CuaBlockedAppEntry{}
-			s.updatedAt = ""
-			s.failClosed = false
-			s.failClosedReason = ""
-			s.mu.Unlock()
-			return
+			return cuaBlockedAppsLoadedState{
+				entries: []CuaBlockedAppEntry{},
+			}
 		}
 		slog.Warn("cua_blocked_apps.load_failed", "reason", "unreadable_file")
-		s.mu.Lock()
-		s.entries = []CuaBlockedAppEntry{}
-		s.failClosed = true
-		s.failClosedReason = "store_unreadable"
-		s.mu.Unlock()
-		return
+		return cuaBlockedAppsLoadedState{
+			entries:          []CuaBlockedAppEntry{},
+			failClosed:       true,
+			failClosedReason: "store_unreadable",
+		}
 	}
 	var parsed CuaBlockedAppsFile
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		slog.Warn("cua_blocked_apps.load_failed", "reason", "corrupt_json")
-		s.mu.Lock()
-		s.entries = []CuaBlockedAppEntry{}
-		s.failClosed = true
-		s.failClosedReason = "store_corrupted"
-		s.mu.Unlock()
-		return
+		return cuaBlockedAppsLoadedState{
+			entries:          []CuaBlockedAppEntry{},
+			failClosed:       true,
+			failClosedReason: "store_corrupted",
+		}
 	}
 	if parsed.Version != CuaBlockedAppsSchemaVersion {
 		slog.Warn("cua_blocked_apps.load_failed", "reason", "unsupported_version", "version", parsed.Version)
-		s.mu.Lock()
-		s.entries = []CuaBlockedAppEntry{}
-		s.failClosed = true
-		s.failClosedReason = "store_unsupported_version"
-		s.mu.Unlock()
-		return
+		return cuaBlockedAppsLoadedState{
+			entries:          []CuaBlockedAppEntry{},
+			failClosed:       true,
+			failClosedReason: "store_unsupported_version",
+		}
 	}
 	normalized, err := ValidateAndNormalizeCuaBlockedAppEntries(parsed.Entries)
 	if err != nil {
 		slog.Warn("cua_blocked_apps.load_failed", "reason", "invalid_entries")
-		s.mu.Lock()
-		s.entries = []CuaBlockedAppEntry{}
-		s.failClosed = true
-		s.failClosedReason = "store_invalid_entries"
-		s.mu.Unlock()
-		return
+		return cuaBlockedAppsLoadedState{
+			entries:          []CuaBlockedAppEntry{},
+			failClosed:       true,
+			failClosedReason: "store_invalid_entries",
+		}
 	}
-	s.mu.Lock()
-	s.entries = normalized
-	s.updatedAt = strings.TrimSpace(parsed.UpdatedAt)
-	s.failClosed = false
-	s.failClosedReason = ""
-	s.mu.Unlock()
+	return cuaBlockedAppsLoadedState{
+		entries:   normalized,
+		updatedAt: strings.TrimSpace(parsed.UpdatedAt),
+	}
 }
 
 // Save validates, normalizes, atomically persists (0600 owner-only via
@@ -560,28 +601,52 @@ func (s *CuaBlockedAppsStore) Save(entries []CuaBlockedAppEntry) (CuaBlockedApps
 	if err != nil {
 		return CuaBlockedAppsSnapshot{}, err
 	}
+	snap, onChange, err := s.saveSerialized(normalized)
+	if err != nil {
+		return CuaBlockedAppsSnapshot{}, err
+	}
+	if onChange != nil {
+		onChange()
+	}
+	return snap, nil
+}
+
+func (s *CuaBlockedAppsStore) saveSerialized(normalized []CuaBlockedAppEntry) (CuaBlockedAppsSnapshot, func(), error) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.RLock()
 	stateDir := s.stateDir
 	nowFn := s.now
+	writeFn := s.writeFile
 	s.mu.RUnlock()
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	if writeFn == nil {
+		writeFn = privatefs.WriteFile
+	}
 	updatedAt := nowFn().UTC().Format(time.RFC3339)
+	payload := CuaBlockedAppsFile{
+		Version:   CuaBlockedAppsSchemaVersion,
+		UpdatedAt: updatedAt,
+		Entries:   normalized,
+	}
+	encoded, marshalErr := json.MarshalIndent(payload, "", "  ")
+	if marshalErr != nil {
+		return CuaBlockedAppsSnapshot{}, nil, marshalErr
+	}
+	encoded = append(encoded, '\n')
+	if len(encoded) > maxCuaBlockedAppsFileBytes {
+		return CuaBlockedAppsSnapshot{}, nil, &CuaBlockedAppsError{
+			Code:    "INVALID_REQUEST",
+			Message: fmt.Sprintf("Blocked apps list exceeds maximum persisted size of %d bytes.", maxCuaBlockedAppsFileBytes),
+		}
+	}
 	if stateDir != "" {
-		payload := CuaBlockedAppsFile{
-			Version:   CuaBlockedAppsSchemaVersion,
-			UpdatedAt: updatedAt,
-			Entries:   normalized,
-		}
-		encoded, marshalErr := json.MarshalIndent(payload, "", "  ")
-		if marshalErr != nil {
-			return CuaBlockedAppsSnapshot{}, marshalErr
-		}
-		encoded = append(encoded, '\n')
-		if writeErr := privatefs.WriteFile(filepath.Join(stateDir, CuaBlockedAppsFileName), encoded, false); writeErr != nil {
+		if writeErr := writeFn(filepath.Join(stateDir, CuaBlockedAppsFileName), encoded, false); writeErr != nil {
 			slog.Warn("cua_blocked_apps.persist_failed", "reason", "write_error")
-			return CuaBlockedAppsSnapshot{}, writeErr
+			return CuaBlockedAppsSnapshot{}, nil, writeErr
 		}
 	}
 	s.mu.Lock()
@@ -592,10 +657,7 @@ func (s *CuaBlockedAppsStore) Save(entries []CuaBlockedAppEntry) (CuaBlockedApps
 	onChange := s.onChange
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
-	if onChange != nil {
-		onChange()
-	}
-	return snap, nil
+	return snap, onChange, nil
 }
 
 // Snapshot returns a read-only view of immutable system baseline entries,
