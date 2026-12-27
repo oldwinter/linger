@@ -37,6 +37,8 @@ interface FakeElement {
   textContent: string;
   value: string;
   disabled: boolean;
+  isConnected: boolean;
+  parentElement: FakeElement | null;
   role: string;
   dataset: Record<string, string>;
   style: Record<string, string>;
@@ -60,10 +62,18 @@ interface FakeElement {
   dispatch: (event: string, payload?: unknown) => Promise<void>;
 }
 
+function setSubtreeConnected(node: FakeElement, connected: boolean): void {
+  node.isConnected = connected;
+  for (const child of node.children) {
+    setSubtreeConnected(child, connected);
+  }
+}
+
 function createFakeElement(
   tagName: string,
   id = "",
   onFocus?: (el: FakeElement) => void,
+  connected = false,
 ): FakeElement {
   const classes = new Set<string>();
   const attrs = new Map<string, string>();
@@ -83,6 +93,8 @@ function createFakeElement(
     textContent: "",
     value: "",
     disabled: false,
+    isConnected: connected,
+    parentElement: null,
     role: "",
     dataset: {},
     style: {},
@@ -114,12 +126,18 @@ function createFakeElement(
       attrs.delete(name);
     },
     focus() {
-      if (!this.disabled) {
+      if (!this.disabled && this.isConnected) {
         onFocus?.(this);
       }
     },
     appendChild(child) {
+      if (child.parentElement) {
+        const idx = child.parentElement.children.indexOf(child);
+        if (idx >= 0) child.parentElement.children.splice(idx, 1);
+      }
+      child.parentElement = this;
       this.children.push(child);
+      setSubtreeConnected(child, this.isConnected);
       return child;
     },
     append(...nodes) {
@@ -127,13 +145,19 @@ function createFakeElement(
         if (typeof n === "string") {
           this.textContent += n;
         } else {
-          this.children.push(n);
+          this.appendChild(n);
         }
       }
     },
     replaceChildren(...nodes) {
+      for (const prev of this.children) {
+        prev.parentElement = null;
+        setSubtreeConnected(prev, false);
+      }
       this.children.length = 0;
-      for (const n of nodes) this.children.push(n);
+      for (const n of nodes) {
+        this.appendChild(n);
+      }
     },
     addEventListener(event, fn) {
       const list = listeners.get(event) ?? [];
@@ -201,7 +225,7 @@ async function mountGatewayConsoleScript(options: {
   const getOrCreate = (id: string): FakeElement => {
     let el = byId.get(id);
     if (!el) {
-      el = createFakeElement("div", id, setActiveElement);
+      el = createFakeElement("div", id, setActiveElement, true);
       byId.set(id, el);
     }
     return el;
@@ -237,7 +261,12 @@ async function mountGatewayConsoleScript(options: {
     "resources",
     "settings",
   ].map((tab) => {
-    const btn = createFakeElement("button", `nav-${tab}`, setActiveElement);
+    const btn = createFakeElement(
+      "button",
+      `nav-${tab}`,
+      setActiveElement,
+      true,
+    );
     btn.classList.add("nav-item");
     btn.setAttribute("data-tab", tab);
     return btn;
@@ -251,6 +280,7 @@ async function mountGatewayConsoleScript(options: {
   ].map((tab) => {
     const panel = getOrCreate(`panel-${tab}`);
     panel.classList.add("section-panel");
+    if (tab === "gateway") panel.classList.add("active");
     return panel;
   });
   const powerAwakeModeButtons: FakeElement[] = [
@@ -262,6 +292,7 @@ async function mountGatewayConsoleScript(options: {
       "button",
       `power-awake-mode-${mode}`,
       setActiveElement,
+      true,
     );
     btn.classList.add("seg-btn");
     btn.setAttribute("role", "radio");
@@ -279,13 +310,14 @@ async function mountGatewayConsoleScript(options: {
       "button",
       `docs-preset-${preset}`,
       setActiveElement,
+      true,
     );
     btn.classList.add("seg-btn");
     btn.setAttribute("data-preset", preset);
     return btn;
   });
-  const documentElement = createFakeElement("html", "", setActiveElement);
-  const bodyElement = createFakeElement("body", "", setActiveElement);
+  const documentElement = createFakeElement("html", "", setActiveElement, true);
+  const bodyElement = createFakeElement("body", "", setActiveElement, true);
   const documentListeners = new Map<string, Array<(e?: unknown) => unknown>>();
   const document = {
     documentElement,
@@ -588,6 +620,7 @@ async function mountGatewayConsoleScript(options: {
     },
     Map,
     Set,
+    WeakSet,
     Array,
     Number,
     String,
@@ -2543,6 +2576,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(mounted.byId.get("docs-code")!.textContent).not.toContain(
       "sk-lx-live-secret",
     );
+    await docsModal.dispatch("pointerdown", { target: docsModal });
     await docsModal.dispatch("click", { target: docsModal });
     expect(docsModal.classList.contains("hidden")).toBe(true);
     expect(mounted.document.activeElement).toBe(openDocsBtn);
@@ -3124,5 +3158,353 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(cancelledText).toContain("Qwen 3.5 9B");
     expect(cancelledText).toContain(zhCN.gatewayConsole.actionInstallModel);
     expect(cancelledText).not.toContain(zhCN.gatewayConsole.catalogUnavailable);
+  });
+
+  it("restores modal focus to a connected control when replaceChildren() detaches the opener on Confirm Remove or background poll re-render (P2-1)", async () => {
+    let modelsList = [
+      {
+        id: "qwen3.5-9b:4bit",
+        name: "Qwen 3.5 9B",
+        kind: "chat",
+        capabilities: ["chat"],
+        state: "idle",
+        exposed: true,
+      },
+    ];
+    const removeModel = vi.fn(async () => {
+      modelsList = [];
+      return {
+        ok: true,
+        data: {
+          catalog: { available: true, airgapBlocked: false, models: [] },
+          models: [],
+          status: { running: true, port: 23333 },
+        },
+      };
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: {
+        listModels: async () => modelsList,
+      },
+      catalogSnapshot: async () => ({
+        available: true,
+        airgapBlocked: false,
+        models: [],
+      }),
+      removeModel,
+    });
+
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const modelsCard = mounted.byId.get("local-models-card")!;
+    const removeModal = mounted.byId.get("remove-model-modal")!;
+    const refreshModelsBtn = mounted.byId.get("btn-refresh-models")!;
+
+    await mounted.navItems.get("models")!.dispatch("click");
+
+    // 1. Background 5s poll detaches original Remove button while modal is open -> Escape restores focus to refreshed connected Remove button
+    const initialRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(initialRemoveBtn.isConnected).toBe(true);
+    initialRemoveBtn.focus();
+    await initialRemoveBtn.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(false);
+
+    await mounted.triggerPollTick();
+    expect(initialRemoveBtn.isConnected).toBe(false);
+    const refreshedRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(refreshedRemoveBtn).toBeDefined();
+    expect(refreshedRemoveBtn).not.toBe(initialRemoveBtn);
+    expect(refreshedRemoveBtn.isConnected).toBe(true);
+
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(refreshedRemoveBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 2. Background poll detaches original Remove button while modal is open -> Cancel also restores focus to connected Remove button
+    refreshedRemoveBtn.focus();
+    await refreshedRemoveBtn.dispatch("click");
+    await mounted.triggerPollTick();
+    expect(refreshedRemoveBtn.isConnected).toBe(false);
+    const thirdRemoveBtn = findButtonByText(modelsCard, "Remove")!;
+    expect(thirdRemoveBtn.isConnected).toBe(true);
+
+    await mounted.byId.get("btn-cancel-remove-model")!.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(thirdRemoveBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 3. Confirm Remove deletes model and detaches trigger via replaceChildren() -> focus lands on connected fallback (#btn-refresh-models)
+    thirdRemoveBtn.focus();
+    await thirdRemoveBtn.dispatch("click");
+    expect(removeModal.classList.contains("hidden")).toBe(false);
+    await mounted.byId.get("btn-confirm-remove-model")!.dispatch("click");
+    expect(removeModel).toHaveBeenCalledWith("qwen3.5-9b:4bit");
+    expect(thirdRemoveBtn.isConnected).toBe(false);
+    expect(removeModal.classList.contains("hidden")).toBe(true);
+    expect(mounted.document.activeElement).toBe(refreshModelsBtn);
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    // 4. Other modal close handlers (#docs-modal, #reset-key-modal, #upgrade-full-modal) guard detached triggers via isConnected
+    await mounted.navItems.get("gateway")!.dispatch("click");
+    const transientTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-gateway")!.appendChild(transientTrigger);
+    expect(transientTrigger.isConnected).toBe(true);
+
+    transientTrigger.focus();
+    await mounted.byId.get("btn-open-docs")!.dispatch("click");
+    mounted.byId.get("panel-gateway")!.replaceChildren();
+    expect(transientTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-close-docs")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-open-docs"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    const transientResetTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-gateway")!.appendChild(transientResetTrigger);
+    transientResetTrigger.focus();
+    await mounted.byId.get("btn-reset-key")!.dispatch("click");
+    mounted.byId.get("panel-gateway")!.replaceChildren();
+    expect(transientResetTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-cancel-reset-key")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-reset-key"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+
+    await mounted.navItems.get("resources")!.dispatch("click");
+    const transientUpgradeTrigger = mounted.document.createElement("button");
+    mounted.byId.get("panel-resources")!.appendChild(transientUpgradeTrigger);
+    transientUpgradeTrigger.focus();
+    await mounted.byId.get("btn-resources-upgrade-full")!.dispatch("click");
+    mounted.byId.get("panel-resources")!.replaceChildren();
+    expect(transientUpgradeTrigger.isConnected).toBe(false);
+    await mounted.byId.get("btn-cancel-upgrade-full")!.dispatch("click");
+    expect(mounted.document.activeElement).toBe(
+      mounted.byId.get("btn-return-full"),
+    );
+    expect(mounted.document.activeElement?.isConnected).toBe(true);
+  });
+
+  it("handles self-cyclic and mutual-cyclic process trees in renderResourcesSection() without throwing RangeError (P2-2)", async () => {
+    const selfCycle: Record<string, unknown> = {
+      name: "linger-daemon",
+      role: "daemon",
+      pid: 101,
+      memoryBytes: 200 * 1024 * 1024,
+      cpuPct: 3.2,
+    };
+    selfCycle.children = [selfCycle];
+
+    const mutualA: Record<string, unknown> = {
+      name: "omlx-worker-a",
+      role: "inference",
+      pid: 202,
+      memoryBytes: 512 * 1024 * 1024,
+      cpuPct: 14.5,
+    };
+    const leafChild: Record<string, unknown> = {
+      name: "omlx-leaf",
+      role: "inference",
+      pid: 204,
+      memoryBytes: 64 * 1024 * 1024,
+      cpuPct: 1.0,
+      children: [],
+    };
+    const mutualB: Record<string, unknown> = {
+      name: "omlx-worker-b",
+      role: "inference",
+      pid: 203,
+      memoryBytes: 256 * 1024 * 1024,
+      cpuPct: 8.1,
+      children: [mutualA, leafChild],
+    };
+    mutualA.children = [mutualB];
+
+    const mounted = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 12 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.1],
+          cpuCores: 10,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 1032 * 1024 * 1024,
+          totalProcessCount: 4,
+        },
+        coreServices: [],
+        processes: [selfCycle, mutualA],
+      }),
+    });
+
+    const tbody = mounted.byId.get("resources-tbody")!;
+    expect(tbody.children).toHaveLength(4);
+    const renderedText = collectText(tbody);
+    expect(renderedText).toContain("linger-daemon");
+    expect(renderedText).toContain("omlx-worker-a");
+    expect(renderedText).toContain("omlx-worker-b");
+    expect(renderedText).toContain("omlx-leaf");
+  });
+
+  it("ignores Escape keydown while IME composition is active (isComposing or keyCode 229) (P3-1)", async () => {
+    const mounted = await mountGatewayConsoleScript({});
+    const openDocsBtn = mounted.byId.get("btn-open-docs")!;
+    const docsModal = mounted.byId.get("docs-modal")!;
+
+    openDocsBtn.focus();
+    await openDocsBtn.dispatch("click");
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+
+    const preventComposing = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      keyCode: 27,
+      preventDefault: preventComposing,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(preventComposing).not.toHaveBeenCalled();
+
+    const preventIme229 = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+      preventDefault: preventIme229,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(false);
+    expect(preventIme229).not.toHaveBeenCalled();
+
+    const preventNormal = vi.fn();
+    await mounted.dispatchDocumentEvent("keydown", {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 27,
+      preventDefault: preventNormal,
+    });
+    expect(docsModal.classList.contains("hidden")).toBe(true);
+    expect(preventNormal).toHaveBeenCalledTimes(1);
+    expect(mounted.document.activeElement).toBe(openDocsBtn);
+  });
+
+  it("does not dismiss modals on drag-selection release onto backdrop, and closes only on genuine backdrop click (P3-2)", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      gatewayModeState: {
+        appMode: "gateway",
+        installKind: "standalone",
+        phase: "gateway",
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+      },
+      unifiedGatewayOverrides: {
+        listModels: async () => [
+          {
+            id: "qwen3.5-9b:4bit",
+            name: "Qwen 3.5 9B",
+            kind: "chat",
+            capabilities: ["chat"],
+            state: "idle",
+            exposed: true,
+          },
+        ],
+      },
+      removeModel: async () => ({ ok: true }),
+    });
+
+    const findButtonByText = (
+      root: FakeElement,
+      label: string,
+    ): FakeElement | undefined => {
+      if (root.tagName === "BUTTON" && root.textContent === label) return root;
+      for (const child of root.children) {
+        const found = findButtonByText(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    };
+
+    const modalCases: Array<{
+      modalId: string;
+      open: () => Promise<void>;
+      panelChild: FakeElement;
+    }> = [
+      {
+        modalId: "docs-modal",
+        open: async () => {
+          mounted.byId.get("btn-open-docs")!.focus();
+          await mounted.byId.get("btn-open-docs")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("docs-code")!,
+      },
+      {
+        modalId: "reset-key-modal",
+        open: async () => {
+          mounted.byId.get("btn-reset-key")!.focus();
+          await mounted.byId.get("btn-reset-key")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("reset-key-modal-title")!,
+      },
+      {
+        modalId: "upgrade-full-modal",
+        open: async () => {
+          mounted.byId.get("btn-return-full")!.focus();
+          await mounted.byId.get("btn-return-full")!.dispatch("click");
+        },
+        panelChild: mounted.byId.get("upgrade-full-modal-title")!,
+      },
+      {
+        modalId: "remove-model-modal",
+        open: async () => {
+          const rmBtn = findButtonByText(
+            mounted.byId.get("local-models-card")!,
+            "Remove",
+          )!;
+          rmBtn.focus();
+          await rmBtn.dispatch("click");
+        },
+        panelChild: mounted.byId.get("remove-model-body")!,
+      },
+    ];
+
+    for (const tc of modalCases) {
+      const modal = mounted.byId.get(tc.modalId)!;
+      await tc.open();
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Drag-selection release: press starts inside panel, mouse released on backdrop
+      await modal.dispatch("pointerdown", { target: tc.panelChild });
+      await modal.dispatch("mousedown", { target: tc.panelChild });
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Bare click without backdrop press also stays open
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(false);
+
+      // Genuine backdrop click: press starts on backdrop and clicks backdrop
+      await modal.dispatch("pointerdown", { target: modal });
+      await modal.dispatch("mousedown", { target: modal });
+      await modal.dispatch("click", { target: modal });
+      expect(modal.classList.contains("hidden")).toBe(true);
+      expect(mounted.document.activeElement?.isConnected).toBe(true);
+    }
   });
 });

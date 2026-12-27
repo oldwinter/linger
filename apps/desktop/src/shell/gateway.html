@@ -3201,6 +3201,7 @@
               rmBtn.className = "btn btn-sm";
               rmBtn.disabled = busy;
               rmBtn.textContent = t("actionRemoveModel");
+              rmBtn.setAttribute("data-remove-model-id", model.id);
               rmBtn.addEventListener("click", () => {
                 openRemoveModelModal(model.id, model.name, rmBtn);
               });
@@ -3788,10 +3789,13 @@
           const tbody = $("resources-tbody");
           tbody.replaceChildren();
           const procs = [];
+          const seen = new WeakSet();
           const walk = (nodes) => {
             if (!Array.isArray(nodes)) return;
             for (const n of nodes) {
               if (!n || typeof n !== "object") continue;
+              if (seen.has(n)) continue;
+              seen.add(n);
               procs.push(n);
               if (Array.isArray(n.children)) walk(n.children);
             }
@@ -4149,13 +4153,105 @@
           }
         }
 
+        function isElementVisible(el) {
+          let cur = el;
+          while (cur) {
+            if (
+              cur.hidden === true ||
+              cur.classList?.contains?.("hidden") ||
+              (cur.classList?.contains?.("section-panel") &&
+                !cur.classList?.contains?.("active")) ||
+              cur.style?.display === "none" ||
+              cur.style?.visibility === "hidden"
+            ) {
+              return false;
+            }
+            cur = cur.parentElement || null;
+          }
+          return true;
+        }
+
+        function isFocusableElement(el) {
+          if (!el || typeof el.focus !== "function") return false;
+          if (el.isConnected !== true) return false;
+          if (el.disabled) return false;
+          return isElementVisible(el);
+        }
+
+        function findLiveRemoveModelButton(modelId) {
+          if (!modelId) return null;
+          const card = $("local-models-card");
+          if (!card) return null;
+          const queue = [...(card.children || [])];
+          for (let i = 0; i < queue.length; i += 1) {
+            const node = queue[i];
+            if (!node) continue;
+            if (node.getAttribute?.("data-remove-model-id") === modelId) {
+              return node;
+            }
+            if (node.children?.length) {
+              for (const child of node.children) {
+                queue.push(child);
+              }
+            }
+          }
+          return null;
+        }
+
+        function getRemoveModelFocusFallbacks(modelId) {
+          return [
+            findLiveRemoveModelButton(modelId),
+            $("btn-refresh-models"),
+            $("btn-refresh-catalog"),
+            $("btn-return-full"),
+          ];
+        }
+
+        function restoreModalFocus(trigger, fallback) {
+          const candidates = [
+            trigger,
+            ...(Array.isArray(fallback) ? fallback : [fallback]),
+          ];
+          for (const candidate of candidates) {
+            if (isFocusableElement(candidate)) {
+              candidate.focus();
+              return candidate;
+            }
+          }
+          return null;
+        }
+
+        function bindModalBackdropClose(modal, onClose) {
+          if (!modal) return;
+          let pressedOnBackdrop = false;
+          const recordPress = (event) => {
+            if (typeof event?.button === "number" && event.button !== 0) {
+              pressedOnBackdrop = false;
+              return;
+            }
+            pressedOnBackdrop = event?.target === modal;
+          };
+          modal.addEventListener("pointerdown", recordPress);
+          modal.addEventListener("mousedown", recordPress);
+          modal.addEventListener("pointercancel", () => {
+            pressedOnBackdrop = false;
+          });
+          modal.addEventListener("click", (event) => {
+            const shouldClose = pressedOnBackdrop && event?.target === modal;
+            pressedOnBackdrop = false;
+            if (shouldClose) {
+              onClose();
+            }
+          });
+        }
+
         function getFocusableTrigger(fallbackEl) {
           const active = document.activeElement;
           if (
             active &&
-            typeof active.focus === "function" &&
             active !== document.body &&
-            active !== document.documentElement
+            active !== document.documentElement &&
+            isFocusableElement(active)
           ) {
             return active;
           }
@@ -4175,10 +4271,13 @@
           if (modal.classList.contains("hidden")) return;
           state.docsRevealedKey = null;
           modal.classList.add("hidden");
-          const trigger = state.docsModalTrigger || $("btn-open-docs");
+          const trigger = state.docsModalTrigger;
           state.docsModalTrigger = null;
           if (options.restoreFocus !== false) {
-            trigger?.focus?.();
+            restoreModalFocus(trigger, [
+              $("btn-open-docs"),
+              $("btn-return-full"),
+            ]);
           }
         }
 
@@ -4192,10 +4291,13 @@
           const modal = $("reset-key-modal");
           if (modal.classList.contains("hidden")) return;
           modal.classList.add("hidden");
-          const trigger = state.resetKeyModalTrigger || $("btn-reset-key");
+          const trigger = state.resetKeyModalTrigger;
           state.resetKeyModalTrigger = null;
           if (options.restoreFocus !== false) {
-            trigger?.focus?.();
+            restoreModalFocus(trigger, [
+              $("btn-reset-key"),
+              $("btn-return-full"),
+            ]);
           }
         }
 
@@ -4212,10 +4314,13 @@
           const modal = $("upgrade-full-modal");
           if (modal.classList.contains("hidden")) return;
           modal.classList.add("hidden");
-          const trigger = state.upgradeModalTrigger || $("btn-return-full");
+          const trigger = state.upgradeModalTrigger;
           state.upgradeModalTrigger = null;
           if (options.restoreFocus !== false) {
-            trigger?.focus?.();
+            restoreModalFocus(trigger, [
+              $("btn-return-full"),
+              $("btn-resources-upgrade-full"),
+            ]);
           }
         }
 
@@ -4232,13 +4337,14 @@
 
         function closeRemoveModelModal(options = {}) {
           const modal = $("remove-model-modal");
+          const modelId = state.pendingRemoveModelId;
           state.pendingRemoveModelId = null;
           if (modal.classList.contains("hidden")) return;
           modal.classList.add("hidden");
           const trigger = state.removeModelModalTrigger;
           state.removeModelModalTrigger = null;
           if (options.restoreFocus !== false) {
-            trigger?.focus?.();
+            restoreModalFocus(trigger, getRemoveModelFocusFallbacks(modelId));
           }
         }
 
@@ -4388,13 +4494,9 @@
         $("btn-cancel-reset-key").addEventListener("click", () => {
           closeResetKeyModal();
         });
-        $("reset-key-modal").addEventListener("click", (event) => {
-          if (event?.target === $("reset-key-modal")) {
-            closeResetKeyModal();
-          }
-        });
+        bindModalBackdropClose($("reset-key-modal"), closeResetKeyModal);
         $("btn-confirm-reset-key").addEventListener("click", async () => {
-          const trigger = state.resetKeyModalTrigger || $("btn-reset-key");
+          const trigger = state.resetKeyModalTrigger;
           await runLockedAction(
             "rotate-key",
             async () => {
@@ -4413,7 +4515,10 @@
               controls: [$("btn-confirm-reset-key"), $("btn-reset-key")],
               onSettled: () => {
                 if ($("reset-key-modal").classList.contains("hidden")) {
-                  trigger?.focus?.();
+                  restoreModalFocus(trigger, [
+                    $("btn-reset-key"),
+                    $("btn-return-full"),
+                  ]);
                 }
               },
             },
@@ -4474,13 +4579,15 @@
         $("btn-close-docs").addEventListener("click", () => {
           closeDocsModal();
         });
-        $("docs-modal").addEventListener("click", (event) => {
-          if (event?.target === $("docs-modal")) {
-            closeDocsModal();
-          }
-        });
+        bindModalBackdropClose($("docs-modal"), closeDocsModal);
         document.addEventListener?.("keydown", (event) => {
-          if (event?.key !== "Escape") return;
+          if (
+            event?.key !== "Escape" ||
+            event.isComposing ||
+            event.keyCode === 229
+          ) {
+            return;
+          }
           if (!$("remove-model-modal").classList.contains("hidden")) {
             event.preventDefault?.();
             closeRemoveModelModal();
@@ -4566,13 +4673,9 @@
         $("btn-cancel-upgrade-full").addEventListener("click", () => {
           closeUpgradeModal();
         });
-        $("upgrade-full-modal").addEventListener("click", (event) => {
-          if (event?.target === $("upgrade-full-modal")) {
-            closeUpgradeModal();
-          }
-        });
+        bindModalBackdropClose($("upgrade-full-modal"), closeUpgradeModal);
         $("btn-confirm-upgrade-full").addEventListener("click", async () => {
-          const trigger = state.upgradeModalTrigger || $("btn-return-full");
+          const trigger = state.upgradeModalTrigger;
           await runLockedAction(
             "upgrade-standalone",
             async () => {
@@ -4597,7 +4700,10 @@
               onSettled: () => {
                 renderTopBar();
                 if ($("upgrade-full-modal").classList.contains("hidden")) {
-                  trigger?.focus?.();
+                  restoreModalFocus(trigger, [
+                    $("btn-return-full"),
+                    $("btn-resources-upgrade-full"),
+                  ]);
                 }
               },
             },
@@ -4612,11 +4718,7 @@
         $("btn-cancel-remove-model").addEventListener("click", () => {
           closeRemoveModelModal();
         });
-        $("remove-model-modal").addEventListener("click", (event) => {
-          if (event?.target === $("remove-model-modal")) {
-            closeRemoveModelModal();
-          }
-        });
+        bindModalBackdropClose($("remove-model-modal"), closeRemoveModelModal);
         $("btn-confirm-remove-model").addEventListener("click", async () => {
           const id = state.pendingRemoveModelId;
           const trigger = state.removeModelModalTrigger;
@@ -4634,7 +4736,7 @@
               controls: [$("btn-confirm-remove-model")],
               onSettled: () => {
                 if ($("remove-model-modal").classList.contains("hidden")) {
-                  trigger?.focus?.();
+                  restoreModalFocus(trigger, getRemoveModelFocusFallbacks(id));
                 }
               },
             },
