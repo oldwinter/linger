@@ -227,6 +227,7 @@ type Session struct {
 	onClosed           func(*Session)
 	onClosedDone       chan struct{}
 	revocationNotified atomic.Bool
+	superseded         atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -459,6 +460,41 @@ func (s *Session) WaitApproved(ctx context.Context) error {
 // Closed returns a channel that closes when the session terminates.
 func (s *Session) Closed() <-chan struct{} { return s.closed }
 
+type peerCloseReporter interface {
+	PeerCloseErr() error
+}
+
+type peerCloseSignal interface {
+	PeerCloseSeen() <-chan struct{}
+}
+
+func wirePeerCloseErr(w Wire) error {
+	if r, ok := w.(peerCloseReporter); ok {
+		return r.PeerCloseErr()
+	}
+	return nil
+}
+
+func wirePeerCloseSeen(w Wire) <-chan struct{} {
+	if s, ok := w.(peerCloseSignal); ok {
+		return s.PeerCloseSeen()
+	}
+	return nil
+}
+
+func (s *Session) markSuperseded() {
+	if s != nil {
+		s.superseded.Store(true)
+	}
+}
+
+func (s *Session) isSuperseded() bool {
+	if s == nil {
+		return false
+	}
+	return s.superseded.Load()
+}
+
 func (s *Session) claimRevocationNotified() bool {
 	if s == nil {
 		return false
@@ -471,6 +507,14 @@ func (s *Session) Err() error {
 	s.mu.Lock()
 	err := s.closeErr
 	s.mu.Unlock()
+	if IsPhoneRevokedError(err) {
+		return err
+	}
+	if !s.isSuperseded() {
+		if pe := wirePeerCloseErr(s.wire); IsPhoneRevokedError(pe) {
+			return pe
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -777,8 +821,25 @@ func (s *Session) shutdown(cause error) {
 	if cause == nil {
 		cause = ErrSessionClosed
 	}
+	if !IsPhoneRevokedError(cause) && !s.isSuperseded() {
+		if pe := wirePeerCloseErr(s.wire); IsPhoneRevokedError(pe) {
+			cause = pe
+		}
+	}
 	s.mu.Lock()
 	if s.closing {
+		// If writeLoop locked a local write error while readLoop was still
+		// finishing a slow peer Close handler, preserve and deliver an
+		// authoritative peer 4403 revocation once readLoop returns it.
+		if IsPhoneRevokedError(cause) && !IsPhoneRevokedError(s.closeErr) && !s.isSuperseded() {
+			s.closeErr = cause
+			onRevoked := s.onRevoked
+			s.mu.Unlock()
+			if onRevoked != nil {
+				onRevoked(cause)
+			}
+			return
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -879,15 +940,33 @@ func (s *Session) writeLoop() {
 }
 
 func (s *Session) shutdownFromWriteErr(err error) {
-	// If the peer closed the WebSocket with a structured close frame (e.g. 4403
-	// PHONE_REMOVED / PHONE_UNKNOWN), give readLoop a brief window to read that
-	// buffered Close frame before canceling s.ctx with a local write error.
+	// Immediately honor a peer Close frame already recorded by WSWire's
+	// SetCloseHandler before waiting on any timer (0ms latency even if the
+	// Close-ack handler itself takes >50ms).
+	if pe := wirePeerCloseErr(s.wire); pe != nil {
+		s.shutdown(pe)
+		return
+	}
+	peerSeen := wirePeerCloseSeen(s.wire)
+	// Otherwise give readLoop a brief bounded window to observe a buffered peer
+	// Close frame (e.g. 4403 PHONE_REMOVED / PHONE_UNKNOWN) before canceling
+	// s.ctx with a local write error.
 	timer := time.NewTimer(50 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-s.ctx.Done():
 		return
+	case <-peerSeen:
+		if pe := wirePeerCloseErr(s.wire); pe != nil {
+			s.shutdown(pe)
+			return
+		}
+		s.shutdown(fmt.Errorf("write frame: %w", err))
 	case <-timer.C:
+		if pe := wirePeerCloseErr(s.wire); pe != nil {
+			s.shutdown(pe)
+			return
+		}
 		s.shutdown(fmt.Errorf("write frame: %w", err))
 	}
 }

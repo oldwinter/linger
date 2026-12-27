@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1058,4 +1059,243 @@ func TestR13ExactInstallSeqFencesAllRoutePublications(t *testing.T) {
 			t.Fatalf("expected active LAN endpoint %q preserved, got %q", urlB, got)
 		}
 	})
+}
+
+func TestR14MixedRelayToHTTPDirectTakeoverFencesRelayCallbacks(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	for _, scenario := range []string{"initial_LAN_503_to_Relay_A_paused_then_HTTP_LAN_B", "already_on_Relay_reprobe_A_paused_then_HTTP_LAN_B"} {
+		t.Run(scenario, func(t *testing.T) {
+			var failLAN atomic.Bool
+			failLAN.Store(true)
+			lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if failLAN.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"host_id":"host_mixed","protocol_version":1}`))
+			}))
+			defer lanSrv.Close()
+
+			relaySrv := startInlineNoiseServer(t, hostKey, okHandler)
+			relayWS := "ws" + relaySrv.URL[len("http"):]
+
+			var (
+				evMu          sync.Mutex
+				events        []relaytransport.RouteEvent
+				pauseRelayA   atomic.Bool
+				pausedAOnce   sync.Once
+				lateEventsRef atomic.Int32
+			)
+			pausedA := make(chan struct{})
+			releaseA := make(chan struct{})
+			var afterDirectTakeover atomic.Bool
+
+			client, err := NewClient(ClientConfig{
+				Mode:            AuthModeCompanion,
+				Token:           "comp_tok_r14",
+				BaseURL:         lanSrv.URL,
+				AllowPlainHTTP:  true,
+				RelayURL:        relayWS,
+				RelayURLs:       []string{relayWS},
+				HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+				PhonePrivateKey: phoneKey.Private,
+				PreferredRoute:  relaytransport.RouteAuto,
+				OnRouteChanged: func(via, endpoint string) {
+					if endpoint == relayWS && pauseRelayA.Load() {
+						pausedAOnce.Do(func() {
+							close(pausedA)
+							<-releaseA
+						})
+					}
+				},
+				OnRouteEvent: func(ev relaytransport.RouteEvent) {
+					evMu.Lock()
+					events = append(events, ev)
+					evMu.Unlock()
+					if afterDirectTakeover.Load() && ev.ToEndpoint == relayWS {
+						lateEventsRef.Add(1)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+
+			if scenario == "already_on_Relay_reprobe_A_paused_then_HTTP_LAN_B" {
+				// First fail over to Relay A so c.activeVia == "relay" (useRelay == true).
+				if _, err := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond); err != nil {
+					t.Fatalf("initial failover to Relay A: %v", err)
+				}
+				if !client.IsRelayEncrypted() || client.ActiveEndpoint() != relayWS {
+					t.Fatalf("expected active Relay A, got encrypted=%v ep=%q", client.IsRelayEncrypted(), client.ActiveEndpoint())
+				}
+			}
+
+			// Start Relay A probe and pause inside OnRouteChanged(A) before OnRouteEventSeq(A) runs.
+			pauseRelayA.Store(true)
+			probeADone := make(chan error, 1)
+			go func() {
+				_, pErr := client.ProbeAndSelectEndpoint(context.Background(), 150*time.Millisecond)
+				probeADone <- pErr
+			}()
+			select {
+			case <-pausedA:
+			case <-time.After(5 * time.Second):
+				close(releaseA)
+				t.Fatal("timed out waiting for Relay A probe to pause in OnRouteChanged")
+			}
+
+			// Recover direct HTTP LAN B (same Relay URLs -> cached Relay transport stays on A's installSeq!).
+			pauseRelayA.Store(false)
+			failLAN.Store(false)
+			if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+				close(releaseA)
+				t.Fatalf("direct HTTP LAN B probe failed: %v", err)
+			}
+			afterDirectTakeover.Store(true)
+
+			// Release paused Relay A callback.
+			close(releaseA)
+			<-probeADone
+
+			if got := lateEventsRef.Load(); got != 0 {
+				t.Fatalf("expected 0 late Relay A OnRouteEvents after direct HTTP takeover, got %d", got)
+			}
+			if got := client.ActiveEndpoint(); got != lanSrv.URL {
+				t.Fatalf("expected ActiveEndpoint == %q, got %q", lanSrv.URL, got)
+			}
+			if got := client.ActiveRouteTier(); got != relaytransport.RouteLAN {
+				t.Fatalf("expected ActiveRouteTier == lan, got %q", got)
+			}
+			if client.IsRelayEncrypted() {
+				t.Fatal("expected IsRelayEncrypted == false on direct HTTP LAN B")
+			}
+			snap := client.RouteStateSnapshot()
+			if snap.Endpoint != lanSrv.URL || snap.Tier != relaytransport.RouteLAN || snap.RelayEncrypted {
+				t.Fatalf("unexpected direct RouteStateSnapshot after releasing Relay A: %+v", snap)
+			}
+			if snap.Diag.LastTransition == nil || snap.Diag.LastTransition.ToEndpoint != lanSrv.URL || snap.Diag.LastTransition.ToTier != relaytransport.RouteLAN {
+				t.Fatalf("LastTransition regressed after releasing Relay A: %+v", snap.Diag.LastTransition)
+			}
+		})
+	}
+}
+
+func TestR14DirectHTTPLANReinstallRacingTryLANUpgradeReturnsCanceled(t *testing.T) {
+	var failPrimary atomic.Bool
+	failPrimary.Store(true)
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failPrimary.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"host_id":"host_direct_r14","protocol_version":1}`))
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"host_id":"host_direct_r14","protocol_version":1}`))
+	}))
+	defer fallbackSrv.Close()
+
+	var (
+		pausePrimary atomic.Bool
+		pausedOnce   sync.Once
+		afterReprobe atomic.Bool
+		lateEventCnt atomic.Int32
+	)
+	paused := make(chan struct{})
+	release := make(chan struct{})
+
+	client, err := NewClient(ClientConfig{
+		Mode:           AuthModeCompanion,
+		Token:          "comp_tok_direct_r14",
+		BaseURL:        primarySrv.URL,
+		FallbackURL:    fallbackSrv.URL,
+		AllowPlainHTTP: true,
+		PreferredRoute: relaytransport.RouteAuto,
+		OnRouteChanged: func(via, endpoint string) {
+			if via == "primary" && endpoint == primarySrv.URL && pausePrimary.Load() {
+				pausedOnce.Do(func() {
+					close(paused)
+					<-release
+				})
+			}
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			if afterReprobe.Load() {
+				lateEventCnt.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Fail over to fallback first.
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("initial failover probe: %v", err)
+	}
+	if client.ActiveVia() != "fallback" {
+		t.Fatalf("expected activeVia=fallback, got %q", client.ActiveVia())
+	}
+
+	// Bring primary LAN online and block TryLANUpgrade inside OnRouteChanged("primary", primarySrv.URL).
+	failPrimary.Store(false)
+	pausePrimary.Store(true)
+	type upRes struct {
+		upgraded bool
+		err      error
+	}
+	upCh := make(chan upRes, 1)
+	go func() {
+		up, _, uErr := client.TryLANUpgrade(context.Background())
+		upCh <- upRes{upgraded: up, err: uErr}
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for direct TryLANUpgrade to pause in OnRouteChanged")
+	}
+
+	// Concurrently re-probe and reinstall the SAME primary endpoint (bumping directRouteGen & routeInstallGen).
+	pausePrimary.Store(false)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 300*time.Millisecond); err != nil {
+		close(release)
+		t.Fatalf("concurrent direct primary re-probe failed: %v", err)
+	}
+	afterReprobe.Store(true)
+
+	// Release older TryLANUpgrade: MUST skip stale OnRouteEvent and return (false, context.Canceled).
+	close(release)
+	res := <-upCh
+	if res.upgraded || !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("expected superseded direct TryLANUpgrade to return (false, context.Canceled), got (upgraded=%v, err=%v)", res.upgraded, res.err)
+	}
+	if got := lateEventCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 stale OnRouteEvent emissions after supersession, got %d", got)
+	}
+	if got := client.ActiveEndpoint(); got != primarySrv.URL {
+		t.Fatalf("expected ActiveEndpoint == %q, got %q", primarySrv.URL, got)
+	}
 }

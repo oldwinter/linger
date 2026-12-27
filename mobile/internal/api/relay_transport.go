@@ -46,6 +46,10 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		OnRouteChangedSeq: func(tier, endpoint string, installSeq uint64) {
 			if c != nil {
 				c.mu.Lock()
+				if !c.useRelayTransportLocked() {
+					c.mu.Unlock()
+					return
+				}
 				if tr := c.relayTransport; tr != nil {
 					liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
 					if liveTier != tier || liveEp != endpoint || liveInstallSeq != installSeq {
@@ -53,9 +57,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 						return
 					}
 				}
-				if c.useRelayTransportLocked() {
-					c.activeEndpoint = endpoint
-				}
+				c.activeEndpoint = endpoint
 				c.routeInstallGen++
 				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRouteChanged
@@ -68,6 +70,10 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		OnRouteEventSeq: func(ev relaytransport.RouteEvent, installSeq uint64) {
 			if c != nil {
 				c.mu.Lock()
+				if !c.useRelayTransportLocked() {
+					c.mu.Unlock()
+					return
+				}
 				if tr := c.relayTransport; tr != nil {
 					liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
 					if liveTier != ev.ToTier || liveEp != ev.ToEndpoint || liveInstallSeq != installSeq {
@@ -92,6 +98,10 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		OnRTTUpdated: func(rtt time.Duration) {
 			if c != nil {
 				c.mu.Lock()
+				if !c.useRelayTransportLocked() {
+					c.mu.Unlock()
+					return
+				}
 				c.lastRTT = rtt
 				c.routeUpdatedAt = time.Now().UTC()
 				c.routeSeq = c.routeSeqClock.Add(1)
@@ -550,16 +560,30 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.lastRouteEvent = &evCopy
 	c.directRouteGen++
 	c.routeInstallGen++
+	myDirectGen := c.directRouteGen
+	myInstallGen := c.routeInstallGen
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 
+	isCurrentDirect := func() bool {
+		c.mu.RLock()
+		ok := c.directRouteGen == myDirectGen &&
+			c.routeInstallGen == myInstallGen &&
+			!c.useRelayTransportLocked()
+		c.mu.RUnlock()
+		return ok
+	}
+
 	if !suppressRouteCallbacks {
-		if via != "primary" && onRouteChanged != nil {
+		if via != "primary" && onRouteChanged != nil && isCurrentDirect() {
 			onRouteChanged("primary", primary)
 		}
-		if onRouteEvent != nil {
+		if onRouteEvent != nil && isCurrentDirect() {
 			onRouteEvent(ev)
 		}
+	}
+	if !isCurrentDirect() {
+		return false, c.RouteDiagnostics(), nil, context.Canceled
 	}
 	return true, c.RouteDiagnostics(), &evCopy, nil
 }
@@ -944,11 +968,23 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.lastRouteEvent = &ev
 	}
 	c.routeInstallGen++
+	myDirectGen := c.directRouteGen
+	myInstallGen := c.routeInstallGen
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 
-	if onRouteChanged != nil {
+	isCurrentProbe := func() bool {
+		c.mu.RLock()
+		ok := c.directRouteGen == myDirectGen && c.routeInstallGen == myInstallGen
+		c.mu.RUnlock()
+		return ok
+	}
+
+	if onRouteChanged != nil && isCurrentProbe() {
 		onRouteChanged(res.Target.Via, res.Target.URL)
+	}
+	if !isCurrentProbe() {
+		return discovery.ReachableResult{}, context.Canceled
 	}
 	return res, nil
 }

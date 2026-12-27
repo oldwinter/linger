@@ -3931,3 +3931,307 @@ func TestR13StoreCloseClaimsPending4403AndBlocksOfflineRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestR14PublicLANInstallDuringPending4403ClaimsRevocationAndBlocksOfflineRestart(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			relayGW := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			relaySrv := relayGW.start(t)
+			relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+			lanGW := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			lanSrv := lanGW.start(t)
+			lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+
+			profile := config.HostProfile{
+				ID:             "relay_r14_lan_4403_" + strings.ToLower(code),
+				Name:           "Studio Mac",
+				Mode:           config.HostModeRelay,
+				RelayURL:       relayWS,
+				ManualRelayURL: relayWS,
+				HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:    relaytransport.HostIDOf(hostKey.Public),
+				PreferredRoute: config.RoutePreferenceAuto,
+				AddedAt:        time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     dataDir,
+			})
+			defer store.Close()
+
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, ok := cfgStore.Host(profile.ID)
+			if !ok || !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof recorded after verified connect")
+			}
+
+			store.mu.RLock()
+			client := store.client
+			store.mu.RUnlock()
+			tr := client.RelayTransport()
+			relaySess := tr.Session()
+			if relaySess == nil {
+				t.Fatal("expected active Relay session")
+			}
+
+			// Advertise LAN endpoint so TryLANUpgradeIf dials lanWS and reaches
+			// installSessionForCtx's canInstall predicate under t.mu.Lock().
+			tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+
+			var predCalls atomic.Int32
+			installPaused := make(chan struct{})
+			resumeInstall := make(chan struct{})
+			canInstall := func() bool {
+				// Call 1: api.Client pre-check, Call 2: tr.tryLANUpgrade pre-loop,
+				// Call 3: tr.tryLANUpgrade pre-dial, Call 4: installSessionForCtx under t.mu.Lock().
+				if predCalls.Add(1) == 4 {
+					close(installPaused)
+					<-resumeInstall
+				}
+				return true
+			}
+
+			type upRes struct {
+				upgraded bool
+				err      error
+			}
+			upCh := make(chan upRes, 1)
+			go func() {
+				up, _, uErr := client.TryLANUpgradeIf(context.Background(), canInstall)
+				upCh <- upRes{upgraded: up, err: uErr}
+			}()
+
+			select {
+			case <-installPaused:
+			case <-time.After(5 * time.Second):
+				close(resumeInstall)
+				t.Fatalf("%s: timed out waiting for LAN upgrade to pause at installSessionForCtx predicate", code)
+			}
+
+			// Deliver 4403 on the active Relay session while LAN install is paused
+			// inside installSessionForCtx (t.mu is held so onSessionClosed cannot detach yet).
+			relayGW.rejectLive(code)
+			errDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(errDeadline) {
+				if relaytransport.IsPhoneRevokedError(relaySess.Err()) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if !relaytransport.IsPhoneRevokedError(relaySess.Err()) {
+				close(resumeInstall)
+				t.Fatalf("%s: active Relay session did not record 4403 while LAN install paused, got %v", code, relaySess.Err())
+			}
+
+			// Resume installation: MUST reject LAN candidate, claim 4403, purge proof, and return revocation error.
+			close(resumeInstall)
+			res := <-upCh
+			if res.upgraded {
+				t.Fatalf("%s: LAN upgrade succeeded despite pending 4403 on active Relay session", code)
+			}
+			if !relaytransport.IsPhoneRevokedError(res.err) || relaytransport.PhoneRevokedCode(res.err) != code {
+				t.Fatalf("%s: expected revocation error %q from TryLANUpgradeIf, got %v", code, code, res.err)
+			}
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("%s: workspace proof survived LAN install race with pending 4403", code)
+			}
+			if snap := store.Snapshot(); snap.Phase != PhaseExpired || len(snap.Rooms) != 0 || snap.WorkspaceScope != "" || store.Cache() != nil {
+				t.Fatalf("%s: expected expired empty workspace, got phase=%q rooms=%d scope=%q cache=%v",
+					code, snap.Phase, len(snap.Rooms), snap.WorkspaceScope, store.Cache() != nil)
+			}
+
+			// Offline restart MUST open 0 rooms, nil cache, empty workspace scope.
+			store.Close()
+			relaySrv.Close()
+			lanSrv.Close()
+
+			offlineCfg := config.NewStore(prefs, secrets)
+			offlineStore := NewAppStore(Options{
+				ConfigStore: offlineCfg,
+				DataDir:     dataDir,
+			})
+			defer offlineStore.Close()
+			offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer offlineCancel()
+			_ = offlineStore.ConnectHost(offlineCtx, profile.ID)
+			offlineSnap := offlineStore.Snapshot()
+			if offlineSnap.WorkspaceScope != "" || len(offlineSnap.Rooms) != 0 || offlineStore.Cache() != nil {
+				t.Fatalf("%s: offline restart reopened revoked workspace: scope=%q rooms=%d cache=%v",
+					code, offlineSnap.WorkspaceScope, len(offlineSnap.Rooms), offlineStore.Cache() != nil)
+			}
+		})
+	}
+}
+
+func TestR14OfflineWithdrawalOfHostAIgnoresConcurrentHostBPreferredRouteSave(t *testing.T) {
+	hostKeyA, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKeyA, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyB, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKeyB, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostAID = "host_r14_wd_a"
+	const hostBID = "host_r14_wd_b"
+	relaySrvA, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKeyA, newTestRelayAPIMux(hostAID), nil)
+	relayWSA := "ws" + strings.TrimPrefix(relaySrvA.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	hostA := config.HostProfile{
+		ID:             hostAID,
+		Name:           "Studio A",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWSA,
+		ManualRelayURL: relayWSA,
+		HostPublicKey:  relaytransport.EncodeKey(hostKeyA.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	hostB := config.HostProfile{
+		ID:             hostBID,
+		Name:           "Studio B",
+		Mode:           config.HostModeRelay,
+		RelayURL:       "wss://host-b.example.invalid/ws",
+		ManualRelayURL: "wss://host-b.example.invalid/ws",
+		HostPublicKey:  relaytransport.EncodeKey(hostKeyB.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(hostA); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.UpsertHost(hostB); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveSecret(hostA.ID, "tok_r14_a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(hostA.ID, phoneKeyA.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(hostB.ID, phoneKeyB.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SetActiveHost(hostA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+	if err := store.ConnectHost(context.Background(), hostA.ID); err != nil {
+		t.Fatalf("ConnectHost(A): %v", err)
+	}
+
+	store.SetOnline(false)
+
+	// Pause Host A's offline Relay withdrawal right after SetRelayRoutes withdraws the session.
+	withdrawPaused := make(chan struct{})
+	releaseWithdraw := make(chan struct{})
+	var pauseOnce sync.Once
+	store.mu.Lock()
+	store.testAfterRelayWithdraw = func() {
+		pauseOnce.Do(func() {
+			close(withdrawPaused)
+			<-releaseWithdraw
+		})
+	}
+	store.mu.Unlock()
+
+	empty := ""
+	withdrawDone := make(chan error, 1)
+	go func() {
+		withdrawDone <- store.UpdateSavedHostRelay(hostA.ID, config.HostRelayUpdate{
+			RelayURL: &empty,
+		})
+	}()
+
+	select {
+	case <-withdrawPaused:
+	case <-time.After(5 * time.Second):
+		close(releaseWithdraw)
+		t.Fatal("timed out waiting for Host A offline Relay withdrawal to pause")
+	}
+
+	// Concurrently save UNRELATED Host B's PreferredRoute via both SetHostPreferredRoute
+	// and UpdateSavedHostRelay while Host A's withdrawal is paused!
+	if err := store.SetHostPreferredRoute(context.Background(), hostB.ID, config.RoutePreferenceTailscale); err != nil {
+		close(releaseWithdraw)
+		t.Fatalf("SetHostPreferredRoute(B, tailscale): %v", err)
+	}
+	lanPref := config.RoutePreferenceLAN
+	if err := store.UpdateSavedHostRelay(hostB.ID, config.HostRelayUpdate{
+		PreferredRoute: &lanPref,
+	}); err != nil {
+		close(releaseWithdraw)
+		t.Fatalf("UpdateSavedHostRelay(B, lan): %v", err)
+	}
+
+	// Resume Host A's withdrawal cleanup.
+	close(releaseWithdraw)
+	if err := <-withdrawDone; err != nil {
+		t.Fatalf("UpdateSavedHostRelay(A, withdraw): %v", err)
+	}
+
+	// Host A's RouteDiagnostics MUST stay strictly zero (PreferredRoute == "", ActiveEndpoint == "").
+	pubFG := store.Snapshot()
+	store.SetSuspended(true)
+	pubSusp := store.Snapshot()
+	if pubFG.RouteDiagnostics != (relaytransport.RouteDiagnostics{}) || pubFG.ActiveEndpoint != "" || pubFG.ActiveRouteTier != "" || pubFG.RelayEncrypted {
+		t.Fatalf("unrelated Host B save polluted withdrawn Host A foreground diagnostics: diag=%+v ep=%q tier=%q e2ee=%v",
+			pubFG.RouteDiagnostics, pubFG.ActiveEndpoint, pubFG.ActiveRouteTier, pubFG.RelayEncrypted)
+	}
+	if pubSusp.RouteDiagnostics != (relaytransport.RouteDiagnostics{}) || pubSusp.ActiveEndpoint != "" || pubSusp.ActiveRouteTier != "" || pubSusp.RelayEncrypted {
+		t.Fatalf("unrelated Host B save polluted withdrawn Host A suspended diagnostics: diag=%+v ep=%q tier=%q e2ee=%v",
+			pubSusp.RouteDiagnostics, pubSusp.ActiveEndpoint, pubSusp.ActiveRouteTier, pubSusp.RelayEncrypted)
+	}
+	savedB, _ := cfgStore.Host(hostB.ID)
+	if savedB.EffectivePreferredRoute() != config.RoutePreferenceLAN {
+		t.Fatalf("expected Host B saved preference=lan, got %q", savedB.EffectivePreferredRoute())
+	}
+}

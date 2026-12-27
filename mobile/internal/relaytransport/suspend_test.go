@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/flynn/noise"
+	"github.com/gorilla/websocket"
 )
 
 func dialInMemorySessionWithKeepalive(
@@ -1168,7 +1169,7 @@ func TestR10ClosedCandidateRejectedPreservesHealthyRelaySession(t *testing.T) {
 		t.Fatal("expected closedSess.Err() != nil")
 	}
 
-	installed, ev, _, cbs := tr.installSessionForCtx(
+	installed, ev, _, cbs, oldRevErr := tr.installSessionForCtx(
 		context.Background(),
 		closedSess,
 		RouteLAN,
@@ -1179,8 +1180,8 @@ func TestR10ClosedCandidateRejectedPreservesHealthyRelaySession(t *testing.T) {
 		false,
 		nil,
 	)
-	if installed || ev != nil || cbs != nil {
-		t.Fatalf("expected closed LAN candidate to be rejected cleanly, got installed=%v ev=%+v cbs=%+v", installed, ev, cbs)
+	if installed || ev != nil || cbs != nil || oldRevErr != nil {
+		t.Fatalf("expected closed LAN candidate to be rejected cleanly, got installed=%v ev=%+v cbs=%+v oldRevErr=%v", installed, ev, cbs, oldRevErr)
 	}
 	if tr.Session() != relaySess || relaySess.Err() != nil {
 		t.Fatalf("closed LAN candidate disturbed healthy Relay session: cur=%p relayErr=%v", tr.Session(), relaySess.Err())
@@ -1555,13 +1556,13 @@ func TestR12DiagnosticsWithSeqReadOnlyDoesNotStealRevocationAndStaleEmitDropped(
 			defer cleanupB()
 
 			tr.SetRelayRoutes(relayA, []string{relayA, relayB})
-			installedA, _, _, cbsA := tr.installSessionForCtx(nil, sessA, RouteRelay, relayA, "connect", false, false, false, nil)
+			installedA, _, _, cbsA, _ := tr.installSessionForCtx(nil, sessA, RouteRelay, relayA, "connect", false, false, false, nil)
 			if !installedA || cbsA == nil {
 				t.Fatal("failed to install sessA")
 			}
 			// Hold cbsA.emit(); withdraw A and install B!
 			tr.SetRelayRoutes(relayB, []string{relayB})
-			installedB, _, _, cbsB := tr.installSessionForCtx(nil, sessB, RouteRelay, relayB, "connect", false, false, false, nil)
+			installedB, _, _, cbsB, _ := tr.installSessionForCtx(nil, sessB, RouteRelay, relayB, "connect", false, false, false, nil)
 			if !installedB || cbsB == nil {
 				t.Fatal("failed to install sessB")
 			}
@@ -1789,5 +1790,197 @@ func TestR13TransportCloseClaimsPending4403BeforeOnClosed(t *testing.T) {
 				t.Fatalf("%s: expected OnRevoked count=1, got %d", code, got)
 			}
 		})
+	}
+}
+
+func TestR14SlowCloseHandler100msAndConcurrentPingStillDelivers4403(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		for _, mode := range []string{"WSWire_SetCloseHandler", "raw_conn_SetCloseHandler"} {
+			t.Run(code+"_"+mode, func(t *testing.T) {
+				hostKey, err := GenerateKeyPair()
+				if err != nil {
+					t.Fatal(err)
+				}
+				phoneKey, err := GenerateKeyPair()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				rejectCh := make(chan struct{})
+				upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					wire := NewWSWire(conn)
+					hs, err := noise.NewHandshakeState(noise.Config{
+						CipherSuite: CipherSuite,
+						Pattern:     noise.HandshakeXK,
+						Initiator:   false,
+						Prologue:    Prologue(hostKey.Public),
+						StaticKeypair: noise.DHKey{
+							Private: hostKey.Private,
+							Public:  hostKey.Public,
+						},
+					})
+					if err != nil {
+						return
+					}
+					m1, err := wire.Read(r.Context())
+					if err != nil {
+						return
+					}
+					if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+						return
+					}
+					m2, _, _, err := hs.WriteMessage(nil, nil)
+					if err != nil {
+						return
+					}
+					if err := wire.Write(r.Context(), m2); err != nil {
+						return
+					}
+					m3, err := wire.Read(r.Context())
+					if err != nil {
+						return
+					}
+					_, _, sendCipher, err := hs.ReadMessage(nil, m3)
+					if err != nil {
+						return
+					}
+					welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r14_slow_close"})
+					welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+					if err != nil {
+						return
+					}
+					if err := wire.Write(r.Context(), welcomeCT); err != nil {
+						return
+					}
+					<-rejectCh
+					_ = conn.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(CloseRefused, code),
+						time.Now().Add(time.Second),
+					)
+					time.Sleep(300 * time.Millisecond)
+				}))
+				defer srv.Close()
+
+				wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+				var revokedCount atomic.Int32
+				var lastRevokedCode atomic.Value
+				tr, err := NewTransport(TransportConfig{
+					HostPublicKey:     hostKey.Public,
+					PhoneKey:          phoneKey,
+					RelayEndpoints:    []string{wsURL},
+					PreferredRoute:    RouteAuto,
+					KeepaliveInterval: -1,
+					OnRevoked: func(err error) {
+						revokedCount.Add(1)
+						lastRevokedCode.Store(PhoneRevokedCode(err))
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewTransport: %v", err)
+				}
+				defer func() { _ = tr.Close() }()
+
+				conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				if err != nil {
+					t.Fatalf("Dial ws: %v", err)
+				}
+				wire := NewWSWire(conn)
+				closeHandlerEntered := make(chan struct{})
+				var enteredOnce sync.Once
+				origHandler := conn.CloseHandler()
+				slowHandler := func(c int, text string) error {
+					// Send close-ack first so concurrent writeLoop ping immediately fails
+					// with websocket: close sent while this handler sleeps 100ms (>50ms).
+					_ = conn.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(c, ""),
+						time.Now().Add(time.Second),
+					)
+					enteredOnce.Do(func() { close(closeHandlerEntered) })
+					time.Sleep(100 * time.Millisecond)
+					if origHandler != nil {
+						return nil
+					}
+					return nil
+				}
+				if mode == "WSWire_SetCloseHandler" {
+					wire.SetCloseHandler(slowHandler)
+				} else {
+					conn.SetCloseHandler(slowHandler)
+				}
+
+				var (
+					sessMu  sync.Mutex
+					sessRef *Session
+				)
+				sess, err := Dial(context.Background(), DialConfig{
+					Wire:              wire,
+					HostPublicKey:     hostKey.Public,
+					PhoneKey:          phoneKey,
+					RouteLabel:        RouteRelay,
+					EndpointURL:       wsURL,
+					KeepaliveInterval: -1,
+					OnClosed: func(s *Session) {
+						sessMu.Lock()
+						if sessRef == nil {
+							sessRef = s
+						}
+						sessMu.Unlock()
+						tr.onSessionClosed(s)
+					},
+					OnRevoked: func(err error) {
+						sessMu.Lock()
+						s := sessRef
+						sessMu.Unlock()
+						tr.handleSessionRevoked(s, err)
+					},
+				})
+				if err != nil {
+					t.Fatalf("Dial Noise_XK: %v", err)
+				}
+				sessMu.Lock()
+				sessRef = sess
+				sessMu.Unlock()
+				if !tr.installSessionWithReason(sess, RouteRelay, wsURL, "connect", false) {
+					t.Fatal("installSessionWithReason failed")
+				}
+
+				// Trigger peer 4403 Close frame; the instant the 100ms close handler
+				// starts, fire a concurrent Ping so writeLoop fails with ErrCloseSent.
+				close(rejectCh)
+				select {
+				case <-closeHandlerEntered:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s/%s: timed out waiting for close handler entry", code, mode)
+				}
+				_ = sess.Ping(context.Background())
+
+				select {
+				case <-sess.Closed():
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s/%s: timed out waiting for session close", code, mode)
+				}
+
+				if !IsPhoneRevokedError(sess.Err()) || PhoneRevokedCode(sess.Err()) != code {
+					t.Fatalf("%s/%s: expected sess.Err() revoked %q, got %v", code, mode, code, sess.Err())
+				}
+				if got := revokedCount.Load(); got != 1 {
+					t.Fatalf("%s/%s: expected revocations == 1, got %d", code, mode, got)
+				}
+				if gotCode, _ := lastRevokedCode.Load().(string); gotCode != code {
+					t.Fatalf("%s/%s: expected delivered code %q, got %q", code, mode, code, gotCode)
+				}
+			})
+		}
 	}
 }

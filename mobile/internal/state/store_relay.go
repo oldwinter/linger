@@ -800,9 +800,9 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
 		return nil
 	}
-	prefSeqBefore := s.preferredRouteSaveSeq
+	prefSeqBefore := s.preferredRouteSaveSeqByHost[hostID]
 	if update.PreferredRoute != nil {
-		s.preferredRouteSaveSeq++
+		s.bumpPreferredRouteSaveSeqLocked(hostID)
 		if client != nil {
 			client.SetPreferredRoute(h.EffectivePreferredRoute())
 			s.syncPreferredRouteLocked(client)
@@ -829,10 +829,11 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 						s.activeVia, s.activeEndpoint, s.activeRouteTier = "", "", ""
 						s.relayEncrypted = false
 						s.routeDiag = relaytransport.RouteDiagnostics{}
-						if s.preferredRouteSaveSeq > prefSeqBefore {
+						if s.preferredRouteSaveSeqByHost[hostID] > prefSeqBefore {
 							curPref := snap.Diag.PreferredRoute
 							if curPref == "" && s.cfg != nil {
 								if ah, ok := s.cfg.ActiveHost(); ok &&
+									ah.ID == hostID &&
 									(s.identityHostID == "" || ah.ID == s.identityHostID) &&
 									(s.profileAddedAt.IsZero() || s.profileAddedAt.Equal(ah.AddedAt)) {
 									curPref = ah.EffectivePreferredRoute()
@@ -855,6 +856,16 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	}
 	s.notify()
 	return nil
+}
+
+func (s *AppStore) bumpPreferredRouteSaveSeqLocked(hostID string) {
+	if hostID == "" {
+		return
+	}
+	if s.preferredRouteSaveSeqByHost == nil {
+		s.preferredRouteSaveSeqByHost = make(map[string]uint64)
+	}
+	s.preferredRouteSaveSeqByHost[hostID]++
 }
 
 func (s *AppStore) syncPreferredRouteLocked(client *api.Client) {
@@ -903,7 +914,7 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	s.preferredRouteSaveSeq++
+	s.bumpPreferredRouteSaveSeqLocked(hostID)
 	session = sessionFor(ctx, s.outboxSessionLocked())
 	hasActive := false
 	if s.cfg != nil {

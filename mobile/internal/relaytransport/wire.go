@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -105,16 +106,79 @@ func ConnectURL(baseURL, hostID string) (string, error) {
 
 // WSWire adapts a gorilla/websocket connection to Wire.
 type WSWire struct {
-	conn      *websocket.Conn
-	writeMu   sync.Mutex
-	closeOnce sync.Once
+	conn          *websocket.Conn
+	writeMu       sync.Mutex
+	closeOnce     sync.Once
+	peerCloseErr  atomic.Pointer[CloseError]
+	peerCloseSeen chan struct{}
+	peerCloseOnce sync.Once
 }
 
 // NewWSWire wraps an open gorilla/websocket connection with RelayMaxMessage
-// enforced as its read limit.
+// enforced as its read limit and a CloseHandler wrapper that records peer
+// WebSocket Close frames (e.g. 4403 PHONE_REMOVED / PHONE_UNKNOWN) before any
+// Close-ack write runs.
 func NewWSWire(conn *websocket.Conn) *WSWire {
 	conn.SetReadLimit(RelayMaxMessage)
-	return &WSWire{conn: conn}
+	w := &WSWire{
+		conn:          conn,
+		peerCloseSeen: make(chan struct{}),
+	}
+	w.SetCloseHandler(conn.CloseHandler())
+	return w
+}
+
+// SetCloseHandler installs a WebSocket Close control frame handler on the
+// underlying connection while preserving immediate peer close-frame recording
+// before h executes.
+func (w *WSWire) SetCloseHandler(h func(code int, text string) error) {
+	if w == nil || w.conn == nil {
+		return
+	}
+	if h == nil {
+		h = func(code int, text string) error {
+			message := websocket.FormatCloseMessage(code, "")
+			_ = w.conn.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second))
+			return nil
+		}
+	}
+	w.conn.SetCloseHandler(func(code int, text string) error {
+		w.recordPeerClose(code, text)
+		return h(code, text)
+	})
+}
+
+func (w *WSWire) recordPeerClose(code int, text string) {
+	if w == nil {
+		return
+	}
+	w.peerCloseOnce.Do(func() {
+		w.peerCloseErr.Store(&CloseError{Code: code, Reason: text})
+		if w.peerCloseSeen != nil {
+			close(w.peerCloseSeen)
+		}
+	})
+}
+
+// PeerCloseErr returns the peer-initiated WebSocket CloseError as soon as the
+// Close control frame arrives (before any Close-ack handler finishes), or nil.
+func (w *WSWire) PeerCloseErr() error {
+	if w == nil {
+		return nil
+	}
+	if ce := w.peerCloseErr.Load(); ce != nil {
+		return ce
+	}
+	return nil
+}
+
+// PeerCloseSeen returns a channel that is closed the instant a peer WebSocket
+// Close control frame is recorded.
+func (w *WSWire) PeerCloseSeen() <-chan struct{} {
+	if w == nil {
+		return nil
+	}
+	return w.peerCloseSeen
 }
 
 // DialWS dials `/v1/connect/<host_id>` on baseURL with TLS >= 1.2 enforced
@@ -166,6 +230,7 @@ func (w *WSWire) Read(ctx context.Context) ([]byte, error) {
 		if err != nil {
 			var wsErr *websocket.CloseError
 			if errors.As(err, &wsErr) {
+				w.recordPeerClose(wsErr.Code, wsErr.Text)
 				return nil, &CloseError{Code: wsErr.Code, Reason: wsErr.Text}
 			}
 			if ctx.Err() != nil {
