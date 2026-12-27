@@ -182,7 +182,9 @@ func (g *Gateway) newSafeDefaultTransport() *http.Transport {
 	if ok && baseTransport != nil {
 		tr = baseTransport.Clone()
 	} else {
-		tr = &http.Transport{}
+		tr = &http.Transport{
+			ForceAttemptHTTP2: true,
+		}
 	}
 	tr.Proxy = nil
 	tr.Dial = nil
@@ -194,13 +196,27 @@ func (g *Gateway) newSafeDefaultTransport() *http.Transport {
 	return tr
 }
 
-func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) *http.Client {
+func (g *Gateway) wrapTestRoundTripper(rt http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: &guardedRoundTripper{
+			gw:   g,
+			base: rt,
+		},
+		Timeout:       g.downloadTimeout,
+		CheckRedirect: g.checkUpstreamRedirect,
+	}
+}
+
+func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) (*http.Client, error) {
 	cloned := *client
 	var baseRT http.RoundTripper
 	switch tr := cloned.Transport.(type) {
 	case nil:
 		baseRT = g.newSafeDefaultTransport()
 	case *http.Transport:
+		if tr == nil {
+			return nil, errors.New("atlas videos gateway HTTPClient.Transport must be nil or a non-nil *http.Transport")
+		}
 		trCopy := tr.Clone()
 		trCopy.Proxy = nil
 		trCopy.Dial = nil
@@ -209,7 +225,7 @@ func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) *http.Client {
 		trCopy.DialContext = g.dialContext()
 		baseRT = trCopy
 	default:
-		baseRT = tr
+		return nil, fmt.Errorf("atlas videos gateway requires nil or *http.Transport HTTPClient.Transport, got %T", tr)
 	}
 	cloned.Transport = &guardedRoundTripper{
 		gw:   g,
@@ -225,7 +241,7 @@ func (g *Gateway) wrapInjectedHTTPClient(client *http.Client) *http.Client {
 		}
 		return nil
 	}
-	return &cloned
+	return &cloned, nil
 }
 
 func (g *Gateway) loopbackOnlyDialControl() func(string, string, syscall.RawConn) error {

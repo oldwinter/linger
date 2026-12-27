@@ -106,6 +106,11 @@ type GatewayOptions struct {
 	DownloadTimeout time.Duration
 	Now             func() time.Time
 	Getenv          func(string) string
+
+	// testRoundTripper is a package-internal test seam so unit tests can
+	// verify guardedRoundTripper and simulate response faults without relaxing
+	// public HTTPClient.Transport validation.
+	testRoundTripper http.RoundTripper
 }
 
 // VersionCacheStatus reports local cache availability for one allowlisted version.
@@ -301,8 +306,14 @@ func NewGateway(opts GatewayOptions) (*Gateway, error) {
 		getenv:          getenv,
 	}
 
-	if opts.HTTPClient != nil {
-		gw.httpClient = gw.wrapInjectedHTTPClient(opts.HTTPClient)
+	if opts.testRoundTripper != nil {
+		gw.httpClient = gw.wrapTestRoundTripper(opts.testRoundTripper)
+	} else if opts.HTTPClient != nil {
+		wrapped, err := gw.wrapInjectedHTTPClient(opts.HTTPClient)
+		if err != nil {
+			return nil, err
+		}
+		gw.httpClient = wrapped
 	} else {
 		gw.httpClient = gw.buildUpstreamHTTPClient()
 		gw.ownHTTPClient = true
@@ -456,7 +467,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 // CORS, constant-time Bearer token auth, and the Atlas Videos endpoints.
 func (g *Gateway) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimSpace(r.Host) == "" || !isLoopbackRequestHost(r.Host) {
+		if !isLoopbackRequestHost(r.Host) {
 			writeJSONError(w, http.StatusForbidden, "forbidden_host", "Atlas Videos gateway accepts loopback Host headers only.")
 			return
 		}
@@ -1189,25 +1200,77 @@ func parseCanonicalHTTPOrigin(raw string) (string, bool) {
 	return canonical, true
 }
 
-func isLoopbackHost(host string) bool {
-	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if trimmed == "localhost" {
-		return true
+func isValidRequestPort(portStr string) bool {
+	if portStr == "" || portStr[0] == '0' {
+		return false
 	}
-	ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "["))
-	return ip != nil && ip.IsLoopback()
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
 }
 
-func isLoopbackRequestHost(requestHost string) bool {
-	trimmed := strings.TrimSpace(requestHost)
+func isLoopbackHost(host string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(host))
 	if trimmed == "" {
 		return false
 	}
-	host, _, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		host = trimmed
+	if trimmed == "localhost" || trimmed == "localhost." {
+		return true
 	}
-	return isLoopbackHost(host)
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+			return false
+		}
+		trimmed = trimmed[1 : len(trimmed)-1]
+		if !strings.Contains(trimmed, ":") {
+			return false
+		}
+	}
+	ip, err := netip.ParseAddr(trimmed)
+	return err == nil && ip.Zone() == "" && ip.IsLoopback()
+}
+
+func isLoopbackRequestHost(requestHost string) bool {
+	if requestHost == "" {
+		return false
+	}
+	for i := 0; i < len(requestHost); i++ {
+		if requestHost[i] <= 0x20 || requestHost[i] == 0x7f {
+			return false
+		}
+	}
+	host, portStr, err := net.SplitHostPort(requestHost)
+	if err == nil {
+		if !isValidRequestPort(portStr) {
+			return false
+		}
+		if strings.HasPrefix(requestHost, "[") && !strings.Contains(host, ":") {
+			return false
+		}
+		if !strings.HasPrefix(requestHost, "[") && strings.Contains(host, ":") {
+			return false
+		}
+		return isLoopbackHost(host)
+	}
+	if strings.HasPrefix(requestHost, "[") {
+		if !strings.HasSuffix(requestHost, "]") {
+			return false
+		}
+		inner := requestHost[1 : len(requestHost)-1]
+		if !strings.Contains(inner, ":") || strings.ContainsAny(inner, "[]") {
+			return false
+		}
+		ip, parseErr := netip.ParseAddr(inner)
+		return parseErr == nil && ip.Is6() && ip.Zone() == "" && ip.IsLoopback()
+	}
+	if strings.ContainsAny(requestHost, ":[]") {
+		return false
+	}
+	return isLoopbackHost(requestHost)
 }
 
 func validateLoopbackBindAddr(addr string) error {
