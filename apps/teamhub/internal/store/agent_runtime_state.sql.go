@@ -3608,6 +3608,70 @@ func (q *Queries) ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx context.Context
 	return items, nil
 }
 
+const listLocalComputerModelSnapshotsByComputerIDs = `-- name: ListLocalComputerModelSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_model_snapshots
+WHERE computer_id = ANY($1::text[])
+ORDER BY computer_id
+`
+
+type ListLocalComputerModelSnapshotsByComputerIDsRow struct {
+	ComputerID string `json:"computer_id"`
+	Snapshot   []byte `json:"snapshot"`
+}
+
+func (q *Queries) ListLocalComputerModelSnapshotsByComputerIDs(ctx context.Context, computerIds []string) ([]ListLocalComputerModelSnapshotsByComputerIDsRow, error) {
+	rows, err := q.db.Query(ctx, listLocalComputerModelSnapshotsByComputerIDs, computerIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLocalComputerModelSnapshotsByComputerIDsRow{}
+	for rows.Next() {
+		var i ListLocalComputerModelSnapshotsByComputerIDsRow
+		if err := rows.Scan(&i.ComputerID, &i.Snapshot); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLocalComputerTtsSnapshotsByComputerIDs = `-- name: ListLocalComputerTtsSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_tts_snapshots
+WHERE computer_id = ANY($1::text[])
+ORDER BY computer_id
+`
+
+type ListLocalComputerTtsSnapshotsByComputerIDsRow struct {
+	ComputerID string `json:"computer_id"`
+	Snapshot   []byte `json:"snapshot"`
+}
+
+func (q *Queries) ListLocalComputerTtsSnapshotsByComputerIDs(ctx context.Context, computerIds []string) ([]ListLocalComputerTtsSnapshotsByComputerIDsRow, error) {
+	rows, err := q.db.Query(ctx, listLocalComputerTtsSnapshotsByComputerIDs, computerIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLocalComputerTtsSnapshotsByComputerIDsRow{}
+	for rows.Next() {
+		var i ListLocalComputerTtsSnapshotsByComputerIDsRow
+		if err := rows.Scan(&i.ComputerID, &i.Snapshot); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLocalModelUsersOnComputer = `-- name: ListLocalModelUsersOnComputer :many
 SELECT registration.agent_management_id::text AS agent_id,
        agent.display_name,registration.runtime_model

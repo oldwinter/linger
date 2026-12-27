@@ -646,6 +646,56 @@ func (q *Queries) ListAgentActiveRunBlockers(ctx context.Context, arg ListAgentA
 	return items, nil
 }
 
+const listAgentKnowledgeSourceTitlesByAgents = `-- name: ListAgentKnowledgeSourceTitlesByAgents :many
+SELECT ranked.agent_actor_id, ranked.title
+FROM (
+    SELECT agent_actor_id,
+           title,
+           ROW_NUMBER() OVER (
+               PARTITION BY agent_actor_id
+               ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
+                        created_at DESC,
+                        id DESC
+           ) AS rn
+    FROM agent_knowledge_sources
+    WHERE tenant_id = $1::text
+      AND agent_actor_id = ANY($2::text[])
+) ranked
+WHERE ranked.rn <= $3::int
+ORDER BY ranked.agent_actor_id, ranked.rn
+`
+
+type ListAgentKnowledgeSourceTitlesByAgentsParams struct {
+	TenantID      string   `json:"tenant_id"`
+	AgentActorIds []string `json:"agent_actor_ids"`
+	PerAgentLimit int32    `json:"per_agent_limit"`
+}
+
+type ListAgentKnowledgeSourceTitlesByAgentsRow struct {
+	AgentActorID string `json:"agent_actor_id"`
+	Title        string `json:"title"`
+}
+
+func (q *Queries) ListAgentKnowledgeSourceTitlesByAgents(ctx context.Context, arg ListAgentKnowledgeSourceTitlesByAgentsParams) ([]ListAgentKnowledgeSourceTitlesByAgentsRow, error) {
+	rows, err := q.db.Query(ctx, listAgentKnowledgeSourceTitlesByAgents, arg.TenantID, arg.AgentActorIds, arg.PerAgentLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentKnowledgeSourceTitlesByAgentsRow{}
+	for rows.Next() {
+		var i ListAgentKnowledgeSourceTitlesByAgentsRow
+		if err := rows.Scan(&i.AgentActorID, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentKnowledgeSources = `-- name: ListAgentKnowledgeSources :many
 SELECT id,
        tenant_id,

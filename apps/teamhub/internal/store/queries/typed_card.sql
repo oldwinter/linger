@@ -103,6 +103,23 @@ SELECT EXISTS (
       AND decision.status='pending'
 )::boolean AS pending;
 
+-- name: HasAnyPendingTypedCardDecisionForRoomMembers :one
+SELECT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT unnest(sqlc.arg(room_ids)::text[]) AS room_id,
+               unnest(sqlc.arg(actor_ids)::text[]) AS actor_id
+    ) pair
+    JOIN decisions decision
+      ON decision.kind='room_creation'
+     AND decision.room_id=pair.room_id
+     AND (
+         decision.decider_actor_id=pair.actor_id OR
+         decision.requested_by_actor_id=pair.actor_id
+     )
+     AND decision.status='pending'
+)::boolean AS pending;
+
 -- name: ResolveCreationApprovalAgentSource :one
 SELECT room.tenant_id,agent.id AS agent_actor_id,agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,agent.account_id AS agent_account_id,

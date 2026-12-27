@@ -444,6 +444,24 @@ ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.m
          created_at DESC, id DESC
 LIMIT sqlc.arg(row_limit)::int;
 
+-- name: ListAgentKnowledgeSourceTitlesByAgents :many
+SELECT ranked.agent_actor_id, ranked.title
+FROM (
+    SELECT agent_actor_id,
+           title,
+           ROW_NUMBER() OVER (
+               PARTITION BY agent_actor_id
+               ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
+                        created_at DESC,
+                        id DESC
+           ) AS rn
+    FROM agent_knowledge_sources
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = ANY(sqlc.arg(agent_actor_ids)::text[])
+) ranked
+WHERE ranked.rn <= sqlc.arg(per_agent_limit)::int
+ORDER BY ranked.agent_actor_id, ranked.rn;
+
 -- name: GetAgentKnowledgeSource :one
 SELECT id,
        tenant_id,

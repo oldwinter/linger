@@ -845,6 +845,20 @@ func (q *Queries) GetRoomTenantID(ctx context.Context, id string) (string, error
 	return tenant_id, err
 }
 
+const hasAnyWorkRoomLinkForRooms = `-- name: HasAnyWorkRoomLinkForRooms :one
+SELECT EXISTS(
+    SELECT 1 FROM work_item_room_links
+    WHERE room_id = ANY($1::text[]) AND link_type='work'
+)
+`
+
+func (q *Queries) HasAnyWorkRoomLinkForRooms(ctx context.Context, roomIds []string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAnyWorkRoomLinkForRooms, roomIds)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasMessageByID = `-- name: HasMessageByID :one
 SELECT EXISTS(
     SELECT 1
@@ -1308,6 +1322,113 @@ func (q *Queries) ListRoomMembersForDeletion(ctx context.Context, roomID string)
 	for rows.Next() {
 		var i ListRoomMembersForDeletionRow
 		if err := rows.Scan(&i.ActorID, &i.ActorKind); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomMembersForDeletionByRooms = `-- name: ListRoomMembersForDeletionByRooms :many
+SELECT membership.room_id, membership.actor_id, actor.kind AS actor_kind
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id=membership.actor_id
+ AND actor.tenant_id=membership.tenant_id
+WHERE membership.room_id = ANY($1::text[])
+ORDER BY membership.room_id, membership.actor_id
+`
+
+type ListRoomMembersForDeletionByRoomsRow struct {
+	RoomID    string `json:"room_id"`
+	ActorID   string `json:"actor_id"`
+	ActorKind string `json:"actor_kind"`
+}
+
+func (q *Queries) ListRoomMembersForDeletionByRooms(ctx context.Context, roomIds []string) ([]ListRoomMembersForDeletionByRoomsRow, error) {
+	rows, err := q.db.Query(ctx, listRoomMembersForDeletionByRooms, roomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomMembersForDeletionByRoomsRow{}
+	for rows.Next() {
+		var i ListRoomMembersForDeletionByRoomsRow
+		if err := rows.Scan(&i.RoomID, &i.ActorID, &i.ActorKind); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomMembersForUpdateByPairs = `-- name: ListRoomMembersForUpdateByPairs :many
+SELECT membership.room_id,membership.tenant_id,membership.actor_id,membership.role,
+       membership.added_by_actor_id,membership.joined_at,membership.updated_at,
+       membership.membership_epoch_id,
+       member.kind AS actor_kind,member.display_name AS actor_display_name,
+       adder.kind AS adder_kind,adder.display_name AS adder_display_name
+FROM (
+    SELECT unnest($1::text[]) AS room_id,
+           unnest($2::text[]) AS actor_id
+) pair
+JOIN room_members membership
+  ON membership.room_id=pair.room_id AND membership.actor_id=pair.actor_id
+JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
+JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
+ORDER BY membership.room_id, membership.actor_id
+FOR UPDATE OF membership
+`
+
+type ListRoomMembersForUpdateByPairsParams struct {
+	RoomIds  []string `json:"room_ids"`
+	ActorIds []string `json:"actor_ids"`
+}
+
+type ListRoomMembersForUpdateByPairsRow struct {
+	RoomID            string             `json:"room_id"`
+	TenantID          string             `json:"tenant_id"`
+	ActorID           string             `json:"actor_id"`
+	Role              string             `json:"role"`
+	AddedByActorID    string             `json:"added_by_actor_id"`
+	JoinedAt          pgtype.Timestamptz `json:"joined_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	MembershipEpochID string             `json:"membership_epoch_id"`
+	ActorKind         string             `json:"actor_kind"`
+	ActorDisplayName  string             `json:"actor_display_name"`
+	AdderKind         string             `json:"adder_kind"`
+	AdderDisplayName  string             `json:"adder_display_name"`
+}
+
+func (q *Queries) ListRoomMembersForUpdateByPairs(ctx context.Context, arg ListRoomMembersForUpdateByPairsParams) ([]ListRoomMembersForUpdateByPairsRow, error) {
+	rows, err := q.db.Query(ctx, listRoomMembersForUpdateByPairs, arg.RoomIds, arg.ActorIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomMembersForUpdateByPairsRow{}
+	for rows.Next() {
+		var i ListRoomMembersForUpdateByPairsRow
+		if err := rows.Scan(
+			&i.RoomID,
+			&i.TenantID,
+			&i.ActorID,
+			&i.Role,
+			&i.AddedByActorID,
+			&i.JoinedAt,
+			&i.UpdatedAt,
+			&i.MembershipEpochID,
+			&i.ActorKind,
+			&i.ActorDisplayName,
+			&i.AdderKind,
+			&i.AdderDisplayName,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

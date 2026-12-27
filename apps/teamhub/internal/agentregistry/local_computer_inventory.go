@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -103,6 +102,41 @@ type storedWorkspaceGrant struct {
 	Mode     string  `json:"mode"`
 }
 
+const localComputerModelSnapshotBatchSize = 500
+
+func loadLocalComputerModelSnapshots(ctx context.Context, queries *store.Queries, computerIDs []string) (map[string][]byte, error) {
+	if len(computerIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(computerIDs))
+	unique := make([]string, 0, len(computerIDs))
+	for _, id := range computerIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	snapshots := make(map[string][]byte, len(unique))
+	for start := 0; start < len(unique); start += localComputerModelSnapshotBatchSize {
+		end := min(start+localComputerModelSnapshotBatchSize, len(unique))
+		rows, err := queries.ListLocalComputerModelSnapshotsByComputerIDs(ctx, unique[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			snapshots[row.ComputerID] = row.Snapshot
+		}
+	}
+	return snapshots, nil
+}
+
 // listOwnedLocalComputers projects the owner's Computers from what the Runner
 // Gateway recorded at hello and heartbeat. An offline Computer keeps its last
 // reported Runtimes and models so an Agent can be placed on it. A Computer
@@ -112,15 +146,20 @@ func listOwnedLocalComputers(ctx context.Context, queries *store.Queries, tenant
 	if err != nil {
 		return nil, err
 	}
+	if len(rows) == 0 {
+		return []httpapi.LocalComputer{}, nil
+	}
+	computerIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		computerIDs = append(computerIDs, row.ComputerID)
+	}
+	snapshotsByComputer, err := loadLocalComputerModelSnapshots(ctx, queries, computerIDs)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]httpapi.LocalComputer, 0, len(rows))
 	for _, row := range rows {
-		var localSnapshot []byte
-		if snap, snapErr := queries.GetLocalComputerModelSnapshot(ctx, row.ComputerID); snapErr == nil {
-			localSnapshot = snap.Snapshot
-		} else if !errors.Is(snapErr, pgx.ErrNoRows) {
-			return nil, snapErr
-		}
-		item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, localSnapshot)
+		item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, snapshotsByComputer[row.ComputerID])
 		if err != nil {
 			return nil, err
 		}
