@@ -4,11 +4,15 @@ import {
   RefreshIcon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import type {
+  TeamHubRunStatus,
+  TeamHubRuntimePresentationEventRecord,
+} from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -17,6 +21,7 @@ import { cn } from "@/lib/cn";
 import { mcpDiagnosisMessages as m } from "./mcp-diagnosis.messages";
 import {
   resolveSafeMcpSettingsRoute,
+  selectActiveRoomMcpDiagnosis,
   type ActiveRoomMcpDiagnosis,
   type McpFailureReason,
 } from "./mcp-diagnosis-state";
@@ -30,6 +35,49 @@ const reasonMessages: Record<McpFailureReason, Message<string>> = {
 
 function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
   return t(reasonMessages[reason] ?? m.reasonStartFailed);
+}
+
+export interface McpMissingDiagnosisHostProps {
+  readonly redeliverRoomRun?: (runId: string) => Promise<unknown> | void;
+  readonly runStatuses: readonly TeamHubRunStatus[];
+  readonly runtimePresentationEventsByRunStatusId: Readonly<
+    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+  >;
+  readonly tenantId: string;
+}
+
+/**
+ * Lazy-loadable room host that projects active MCP diagnosis state off the
+ * static Room Chat bundle and renders 0px when all bound servers are healthy.
+ */
+export function McpMissingDiagnosisHost({
+  redeliverRoomRun,
+  runStatuses,
+  runtimePresentationEventsByRunStatusId,
+  tenantId,
+}: McpMissingDiagnosisHostProps) {
+  const diagnosis = useMemo(
+    () =>
+      selectActiveRoomMcpDiagnosis({
+        runStatuses,
+        runtimePresentationEventsByRunStatusId,
+      }),
+    [runStatuses, runtimePresentationEventsByRunStatusId],
+  );
+  if (!diagnosis) return null;
+  return (
+    <McpMissingDiagnosisBar
+      diagnosis={diagnosis}
+      onRetry={
+        diagnosis.retryable && diagnosis.retryRunId && redeliverRoomRun
+          ? async () => {
+              await redeliverRoomRun(diagnosis.retryRunId!);
+            }
+          : undefined
+      }
+      tenantId={tenantId}
+    />
+  );
 }
 
 export interface McpMissingDiagnosisBarProps {

@@ -1,5 +1,5 @@
 import "@/app/room-chat-surface.css";
-import { lazy, Suspense, useEffect, useMemo, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -10,7 +10,6 @@ import { useT } from "@/i18n/use-translation";
 
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
-import { selectActiveRoomMcpDiagnosis } from "./mcp-diagnosis-lingerx/mcp-diagnosis-state";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { useOptionalVoiceMaterials as readVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
@@ -98,9 +97,9 @@ const LazySimpleChatActionStrip = lazy(() =>
   })),
 );
 
-const LazyMcpMissingDiagnosisBar = lazy(async () => ({
+const LazyMcpMissingDiagnosisHost = lazy(async () => ({
   default: (await import("./mcp-diagnosis-lingerx/mcp-missing-diagnosis-bar"))
-    .McpMissingDiagnosisBar,
+    .McpMissingDiagnosisHost,
 }));
 
 export function RoomChatImpl() {
@@ -129,18 +128,10 @@ export function RoomChatImpl() {
     onboarding,
     timeline,
   } = state;
-  const mcpDiagnosis = useMemo(
-    () =>
-      selectActiveRoomMcpDiagnosis({
-        runStatuses: conversation.streamingRunStatuses,
-        runtimePresentationEventsByRunStatusId:
-          agentStreaming.runtimePresentationEventsByRunStatusId,
-      }),
-    [
-      agentStreaming.runtimePresentationEventsByRunStatusId,
-      conversation.streamingRunStatuses,
-    ],
-  );
+  const hasRuntimeEventsForMcpDiagnosis =
+    conversation.streamingRunStatuses.length > 0 &&
+    Object.keys(agentStreaming.runtimePresentationEventsByRunStatusId).length >
+      0;
   const {
     onSaveHelperSnippet,
     registerComposerDraftInserter,
@@ -359,20 +350,13 @@ export function RoomChatImpl() {
               </Suspense>
             ) : null}
             <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
-            {mcpDiagnosis ? (
+            {hasRuntimeEventsForMcpDiagnosis ? (
               <Suspense fallback={null}>
-                <LazyMcpMissingDiagnosisBar
-                  diagnosis={mcpDiagnosis}
-                  onRetry={
-                    mcpDiagnosis.retryable &&
-                    mcpDiagnosis.retryRunId &&
-                    dock.redeliverRoomRun
-                      ? async () => {
-                          await dock.redeliverRoomRun?.(
-                            mcpDiagnosis.retryRunId!,
-                          );
-                        }
-                      : undefined
+                <LazyMcpMissingDiagnosisHost
+                  redeliverRoomRun={dock.redeliverRoomRun}
+                  runStatuses={conversation.streamingRunStatuses}
+                  runtimePresentationEventsByRunStatusId={
+                    agentStreaming.runtimePresentationEventsByRunStatusId
                   }
                   tenantId={tenantId}
                 />
