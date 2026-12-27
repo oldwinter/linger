@@ -398,13 +398,12 @@ export function StudioApprovalDrawer({
         (current) => {
           if (!current) return current;
           if (!Array.isArray(current.agents)) return { ...current, agents: [] };
-          const agents: LiveStudioAgentEntry[] = [];
-          let changed = false;
-          for (const entry of current.agents) {
-            if (!entry || typeof entry !== "object") {
-              changed = true;
-              continue;
-            }
+          const agents = current.agents.filter(
+            (entry): entry is NonNullable<typeof entry> =>
+              Boolean(entry) && typeof entry === "object",
+          );
+          let changed = agents.length !== current.agents.length;
+          for (const [index, entry] of agents.entries()) {
             if (
               entry.actor_id === targetActorId &&
               entry.state === "needs_you" &&
@@ -413,15 +412,13 @@ export function StudioApprovalDrawer({
               entry.room_id === agent.room_id &&
               entry.work_item_id === agent.work_item_id
             ) {
-              agents.push({
+              agents[index] = {
                 ...entry,
                 decision_id: undefined,
                 state: decision === "approve" ? "working" : "idle",
                 updated_at: new Date().toISOString(),
-              });
+              };
               changed = true;
-            } else {
-              agents.push(entry);
             }
           }
           // Skip the cache write (including its freshness timestamp) on a miss.
