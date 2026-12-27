@@ -3,7 +3,7 @@ package collaboration
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +19,16 @@ type AgentRoomEventScope struct {
 	AgentActorID   string
 	SponsorActorID string
 	AlterEgoTaskID string
+}
+
+// AgentRoomEventBaseline captures the committed room_seq watermark, the
+// exclusive lower-bound sequence snapshotted when the caller's current
+// membership epoch started, and the active membership epoch identifier for one
+// Room actively authorized to an Agent.
+type AgentRoomEventBaseline struct {
+	Watermark          int64
+	MembershipFloorSeq int64
+	MembershipEpochID  string
 }
 
 // AgentStreamRoomEvent is one persisted Room Event row visible to an active
@@ -99,24 +109,44 @@ func isAgentAuthorizedEventRoom(ctx context.Context, q agentEventQuerier, tenant
 	return allowed, nil
 }
 
-// AgentRoomEventWatermark returns the latest committed room_seq for roomID when
-// agentActorID is authorized to read that Room in tenantID.
-func (s *Service) AgentRoomEventWatermark(ctx context.Context, tenantID, agentActorID, roomID string) (int64, error) {
+// AgentRoomEventBaselines returns committed room_seq baselines for the subset
+// of roomIDs inside tenantID that agentActorID is actively authorized to read.
+// Unauthorized, deleted, or cross-tenant Rooms are omitted from the returned map.
+func (s *Service) AgentRoomEventBaselines(ctx context.Context, tenantID, agentActorID string, roomIDs []string) (map[string]AgentRoomEventBaseline, error) {
 	if s == nil || s.pool == nil {
-		return 0, pgx.ErrNoRows
+		return map[string]AgentRoomEventBaseline{}, nil
 	}
-	return agentRoomEventWatermark(ctx, s.pool, tenantID, agentActorID, roomID)
+	return agentRoomEventBaselines(ctx, s.pool, tenantID, agentActorID, roomIDs)
 }
 
-func agentRoomEventWatermark(ctx context.Context, q agentEventQuerier, tenantID, agentActorID, roomID string) (int64, error) {
+func agentRoomEventBaselines(ctx context.Context, q agentEventQuerier, tenantID, agentActorID string, roomIDs []string) (map[string]AgentRoomEventBaseline, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	agentActorID = strings.TrimSpace(agentActorID)
-	roomID = strings.TrimSpace(roomID)
-	if q == nil || tenantID == "" || agentActorID == "" || roomID == "" {
-		return 0, pgx.ErrNoRows
+	if q == nil || tenantID == "" || agentActorID == "" || len(roomIDs) == 0 {
+		return map[string]AgentRoomEventBaseline{}, nil
 	}
-	var seq int64
-	err := q.QueryRow(ctx, `SELECT coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint
+	normalized := make([]string, 0, len(roomIDs))
+	for _, id := range roomIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed != "" {
+			normalized = append(normalized, trimmed)
+		}
+	}
+	if len(normalized) == 0 {
+		return map[string]AgentRoomEventBaseline{}, nil
+	}
+	slices.Sort(normalized)
+	normalized = slices.Compact(normalized)
+
+	rows, err := q.Query(ctx, `SELECT r.id,
+       coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
+       coalesce((
+         SELECT f.floor_room_seq
+           FROM room_membership_event_floors f
+          WHERE f.membership_epoch_id = membership.membership_epoch_id
+            AND f.room_id = r.id
+       ), 0)::bigint AS membership_floor_seq,
+       membership.membership_epoch_id
   FROM rooms r
   JOIN rooms parent
     ON parent.id = collaboration_membership_room_id(r.id)
@@ -125,24 +155,130 @@ func agentRoomEventWatermark(ctx context.Context, q agentEventQuerier, tenantID,
     ON membership.room_id = parent.id
    AND membership.tenant_id = r.tenant_id
    AND membership.actor_id = $2
- WHERE r.id = $3
-   AND r.tenant_id = $1
+ WHERE r.tenant_id = $1
+   AND r.id = ANY($3::text[])
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`, tenantID, agentActorID, roomID).Scan(&seq)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, pgx.ErrNoRows
-	}
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+ ORDER BY r.id`, tenantID, agentActorID, normalized)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return seq, nil
+	defer rows.Close()
+
+	baselines := make(map[string]AgentRoomEventBaseline, len(normalized))
+	for rows.Next() {
+		var (
+			roomID   string
+			baseline AgentRoomEventBaseline
+		)
+		if scanErr := rows.Scan(&roomID, &baseline.Watermark, &baseline.MembershipFloorSeq, &baseline.MembershipEpochID); scanErr != nil {
+			return nil, scanErr
+		}
+		baselines[roomID] = baseline
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return baselines, nil
+}
+
+// AgentAuthorizedRoomEventWatermarks returns the committed room_seq baseline
+// for every live, non-deleted Room inside tenantID that agentActorID is
+// actively authorized to read (matching IsAgentAuthorizedEventRoom's membership
+// and /btw cabin visibility rules).
+func (s *Service) AgentAuthorizedRoomEventWatermarks(ctx context.Context, tenantID, agentActorID string) (map[string]AgentRoomEventBaseline, error) {
+	if s == nil || s.pool == nil {
+		return map[string]AgentRoomEventBaseline{}, nil
+	}
+	return agentAuthorizedRoomEventWatermarks(ctx, s.pool, tenantID, agentActorID)
+}
+
+func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier, tenantID, agentActorID string) (map[string]AgentRoomEventBaseline, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	agentActorID = strings.TrimSpace(agentActorID)
+	if q == nil || tenantID == "" || agentActorID == "" {
+		return map[string]AgentRoomEventBaseline{}, nil
+	}
+	rows, err := q.Query(ctx, `WITH authorized_rooms AS (
+  SELECT r.id,
+         r.tenant_id,
+         membership.membership_epoch_id
+    FROM active_room_members membership
+    JOIN rooms r
+      ON r.id = membership.room_id
+     AND r.tenant_id = membership.tenant_id
+   WHERE membership.tenant_id = $1
+     AND membership.actor_id = $2
+     AND r.deleted_at IS NULL
+     AND r.deletion_started_at IS NULL
+     AND (
+       r.parent_room_id IS NULL
+       OR NOT EXISTS (
+         SELECT 1
+           FROM rooms parent
+          WHERE parent.id = r.parent_room_id
+            AND parent.tenant_id = r.tenant_id
+            AND parent.deleted_at IS NULL
+       )
+     )
+  UNION
+  SELECT child.id,
+         child.tenant_id,
+         membership.membership_epoch_id
+    FROM active_room_members membership
+    JOIN rooms parent
+      ON parent.id = membership.room_id
+     AND parent.tenant_id = membership.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = parent.id
+     AND child.tenant_id = parent.tenant_id
+   WHERE membership.tenant_id = $1
+     AND membership.actor_id = $2
+     AND parent.deleted_at IS NULL
+     AND parent.deletion_started_at IS NULL
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND child.side_chat_kind <> 'btw'
+)
+SELECT r.id,
+       coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
+       coalesce((
+         SELECT f.floor_room_seq
+           FROM room_membership_event_floors f
+          WHERE f.membership_epoch_id = r.membership_epoch_id
+            AND f.room_id = r.id
+       ), 0)::bigint AS membership_floor_seq,
+       r.membership_epoch_id
+  FROM authorized_rooms r
+ ORDER BY r.id`, tenantID, agentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	baselines := make(map[string]AgentRoomEventBaseline)
+	for rows.Next() {
+		var (
+			roomID   string
+			baseline AgentRoomEventBaseline
+		)
+		if scanErr := rows.Scan(&roomID, &baseline.Watermark, &baseline.MembershipFloorSeq, &baseline.MembershipEpochID); scanErr != nil {
+			return nil, scanErr
+		}
+		baselines[roomID] = baseline
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return baselines, nil
 }
 
 // ReadAgentRoomEventsThrough reads committed Room Events strictly within
-// (afterSeq, throughSeq] for a live Room the Agent is actively authorized to
+// (afterSeq, throughSeq] and strictly above the caller's lock-serialized
+// membership epoch floor for a live Room the Agent is actively authorized to
 // read in scope.TenantID, joining strictly scoped decision-card and Work Item
 // metadata without exposing raw request parameters or cross-actor cards.
 func (s *Service) ReadAgentRoomEventsThrough(
@@ -232,6 +368,12 @@ func readAgentRoomEventsThrough(
    AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
    AND e.room_seq > $4
    AND e.room_seq <= $5
+   AND e.room_seq > coalesce((
+     SELECT f.floor_room_seq
+       FROM room_membership_event_floors f
+      WHERE f.membership_epoch_id = membership.membership_epoch_id
+        AND f.room_id = r.id
+   ), 0)
  ORDER BY e.room_seq
  LIMIT $6`, tenantID, agentActorID, roomID, afterSeq, throughSeq, limit, sponsorActorID, alterEgoTaskID)
 	if err != nil {

@@ -386,4 +386,102 @@ describe("GlobalShortcut module", () => {
 
     await host.stop("quit");
   });
+
+  it("keeps Global Dictation disabled by default, rejects reserved shortcuts fail-closed, and registers cleanly when enabled", async () => {
+    const handleShortcutTriggered = vi.fn();
+    const setShortcutRegistrationStatus = vi.fn();
+    const globalDictation: Module & {
+      handleShortcutTriggered: typeof handleShortcutTriggered;
+      setShortcutRegistrationStatus: typeof setShortcutRegistrationStatus;
+    } = {
+      name: "GlobalDictation",
+      dependsOn: [],
+      start: async () => {},
+      stop: async () => {},
+      handleShortcutTriggered,
+      setShortcutRegistrationStatus,
+    };
+    const quickNote: Module & {
+      show: (mode?: string) => void;
+      toggle: (mode?: string) => void;
+    } = {
+      name: "QuickNote",
+      dependsOn: [],
+      start: async () => {},
+      stop: async () => {},
+      show: vi.fn(),
+      toggle: vi.fn(),
+    };
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+    const bus = new EventBus();
+    const log: Logger = {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+    const module = new GlobalShortcutModule();
+    const host = new ModuleHost([quickNote, globalDictation, module], {
+      config,
+      log,
+      bus,
+    });
+
+    await host.start();
+
+    // Default disabled: zero global dictation key grabs, existing shortcuts untouched.
+    expect(module.globalDictationShortcutState().enabled).toBe(false);
+    expect(module.globalDictationShortcutState().registered).toBe(false);
+    expect(fake.callbacks.has(QUICK_NOTE_ACCELERATOR)).toBe(true);
+    expect(fake.callbacks.has(QUICK_PANEL_ACCELERATOR)).toBe(true);
+
+    // Hand-edited reserved shortcut in config.json must NEVER be registered.
+    config.update({
+      globalDictation: {
+        enabled: true,
+        mode: "hold_to_talk",
+        shortcut: "Cmd+Space",
+        livePreviewEnabled: true,
+        autoInject: true,
+      },
+    });
+    module.syncGlobalDictationShortcut();
+    expect(fake.callbacks.has("Cmd+Space")).toBe(false);
+    expect(module.globalDictationShortcutState().registered).toBe(false);
+    expect(module.globalDictationShortcutState().conflict).toBe(true);
+
+    // Valid custom shortcut registers cleanly and invokes dictation trigger.
+    config.update({
+      globalDictation: {
+        enabled: true,
+        mode: "hands_free",
+        shortcut: "CommandOrControl+Shift+Space",
+        livePreviewEnabled: true,
+        autoInject: true,
+      },
+    });
+    module.syncGlobalDictationShortcut();
+    expect(fake.callbacks.has("CommandOrControl+Shift+Space")).toBe(true);
+    expect(module.globalDictationShortcutState().registered).toBe(true);
+    expect(module.globalDictationShortcutState().conflict).toBe(false);
+    fake.callbacks.get("CommandOrControl+Shift+Space")!();
+    expect(handleShortcutTriggered).toHaveBeenCalledTimes(1);
+
+    // Disabling unregisters immediately without touching Quick Note or Quick Panel.
+    config.update({
+      globalDictation: {
+        enabled: false,
+        mode: "hands_free",
+        shortcut: "CommandOrControl+Shift+Space",
+        livePreviewEnabled: true,
+        autoInject: true,
+      },
+    });
+    module.syncGlobalDictationShortcut();
+    expect(fake.callbacks.has("CommandOrControl+Shift+Space")).toBe(false);
+    expect(fake.callbacks.has(QUICK_NOTE_ACCELERATOR)).toBe(true);
+    expect(fake.callbacks.has(QUICK_PANEL_ACCELERATOR)).toBe(true);
+
+    await host.stop("quit");
+  });
 });

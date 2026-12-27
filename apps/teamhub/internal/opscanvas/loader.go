@@ -152,33 +152,16 @@ WHERE tenant_id = $1 AND id = $2`, tenantID, rawID).Scan(&state, &resolution)
 		}
 		return state == "resolved" && !strings.EqualFold(resolution, "failed"), nil
 	case NodeKindAgent:
-		var activeCount int64
+		var hasActive bool
 		var latestStatus string
-		err := r.pool.QueryRow(ctx, `
-SELECT (
-    SELECT count(*)
-    FROM agent_local_runs run
-    JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-    WHERE ctx.tenant_id = $1
-      AND ctx.agent_actor_id = $2
-      AND run.status IN ('running', 'queued')
-)::bigint,
-coalesce((
-    SELECT run.status
-    FROM agent_local_runs run
-    JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-    WHERE ctx.tenant_id = $1
-      AND ctx.agent_actor_id = $2
-    ORDER BY coalesce(run.finished_at, run.updated_at, run.created_at) DESC, run.run_id DESC
-    LIMIT 1
-), '')::text`, tenantID, rawID).Scan(&activeCount, &latestStatus)
+		err := r.pool.QueryRow(ctx, nodeSucceededAgentQuery, tenantID, rawID).Scan(&hasActive, &latestStatus)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
-		return activeCount == 0 && latestStatus == "succeeded", nil
+		return !hasActive && latestStatus == "succeeded", nil
 	case NodeKindAutomation:
 		var status string
 		err := r.pool.QueryRow(ctx, `
@@ -208,71 +191,14 @@ func (r *postgresReader) LatestSettledAgentRun(ctx context.Context, tenantID, ag
 	if r == nil || r.pool == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
 		return SettledAgentRun{}, nil
 	}
-	var (
-		out         SettledAgentRun
-		agentActive int64
-		roomActive  int64
-	)
-	err := r.pool.QueryRow(ctx, `
-WITH latest AS (
-    SELECT run.run_id,
-           run.context_key,
-           coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '')::text AS room_id,
-           coalesce(ctx.task_id, '')::text AS task_id,
-           run.status
-    FROM agent_local_runs run
-    JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-    WHERE ctx.tenant_id = $1
-      AND ctx.agent_actor_id = $2
-    ORDER BY coalesce(run.finished_at, run.updated_at, run.created_at) DESC, run.run_id DESC
-    LIMIT 1
-)
-SELECT coalesce((SELECT run_id FROM latest), '')::text,
-       coalesce((SELECT room_id FROM latest), '')::text,
-       coalesce((SELECT task_id FROM latest), '')::text,
-       coalesce((SELECT status FROM latest), '')::text,
-       (
-           SELECT count(*)
-           FROM agent_local_runs run
-           JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-           WHERE ctx.tenant_id = $1
-             AND ctx.agent_actor_id = $2
-             AND run.status IN ('running', 'queued')
-       )::bigint,
-       CASE
-           WHEN coalesce((SELECT room_id FROM latest), '') = '' THEN 0::bigint
-           ELSE (
-               SELECT count(*)
-               FROM agent_local_runs run
-               JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-               WHERE ctx.tenant_id = $1
-                 AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = (SELECT room_id FROM latest)
-                 AND run.status IN ('running', 'queued')
-           )::bigint
-       END,
-       coalesce((
-           SELECT array_agg(DISTINCT inp.source_message_id)
-           FROM agent_runtime_inputs inp
-           WHERE inp.context_key = (SELECT context_key FROM latest)
-             AND inp.source_message_id IS NOT NULL
-             AND inp.source_message_id <> ''
-             AND (
-                 inp.local_run_id = (SELECT run_id FROM latest)
-                 OR EXISTS (
-                     SELECT 1
-                     FROM agent_local_run_inputs link
-                     WHERE link.run_id = (SELECT run_id FROM latest)
-                       AND link.context_key = inp.context_key
-                       AND link.input_id = inp.input_id
-                 )
-             )
-       ), '{}'::text[])`, tenantID, agentActorID).Scan(
+	var out SettledAgentRun
+	err := r.pool.QueryRow(ctx, latestSettledAgentRunQuery, tenantID, agentActorID).Scan(
 		&out.RunID,
 		&out.RoomID,
 		&out.TaskID,
 		&out.Status,
-		&agentActive,
-		&roomActive,
+		&out.AgentHasActiveRuns,
+		&out.RoomHasActiveRuns,
 		&out.SourceMessageIDs,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -281,8 +207,6 @@ SELECT coalesce((SELECT run_id FROM latest), '')::text,
 	if err != nil {
 		return SettledAgentRun{}, err
 	}
-	out.AgentHasActiveRuns = agentActive > 0
-	out.RoomHasActiveRuns = roomActive > 0
 	out.InputsObserved = true
 	return out, nil
 }
@@ -298,24 +222,10 @@ func (r *postgresReader) CountLiveRunningOnTarget(ctx context.Context, tenantID 
 	var count int64
 	switch norm.Kind {
 	case HandoffEndpointKindRoom:
-		err := r.pool.QueryRow(ctx, `
-SELECT count(*)::bigint
-FROM agent_local_runs run
-JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-WHERE ctx.tenant_id = $1
-  AND run.status = 'running'
-  AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''), '') = $2`,
-			tenantID, norm.ID).Scan(&count)
+		err := r.pool.QueryRow(ctx, countLiveRunningOnRoomQuery, tenantID, norm.ID).Scan(&count)
 		return int(count), err
 	case HandoffEndpointKindAgent:
-		err := r.pool.QueryRow(ctx, `
-SELECT count(*)::bigint
-FROM agent_local_runs run
-JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
-WHERE ctx.tenant_id = $1
-  AND ctx.agent_actor_id = $2
-  AND run.status = 'running'`,
-			tenantID, norm.ID).Scan(&count)
+		err := r.pool.QueryRow(ctx, countLiveRunningOnAgentQuery, tenantID, norm.ID).Scan(&count)
 		return int(count), err
 	default:
 		return 0, nil
@@ -621,54 +531,7 @@ func (r *postgresReader) loadRecentRuns(
 		return nil, nil
 	}
 	cutoff := now.Add(-24 * time.Hour)
-	query := `
-WITH visible_contexts AS (
-    SELECT context.context_key,
-           context.agent_actor_id,
-           context.room_id,
-           context.task_id
-    FROM agent_execution_contexts context
-    WHERE context.tenant_id = $1
-      AND context.agent_actor_id = ANY($2::text[])
-)
-SELECT run.run_id,
-       context.agent_actor_id,
-       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
-       coalesce(context.task_id, '')::text AS task_id,
-       run.status,
-       coalesce(run.visibility_title, '')::text AS visibility_title,
-       run.terminal,
-       coalesce(run.finished_at, run.updated_at, run.created_at) AS event_at
-FROM visible_contexts context
-JOIN agent_local_runs run
-  ON run.context_key = context.context_key
-WHERE (
-    run.status IN ('running', 'queued')
-    OR (run.finished_at IS NOT NULL AND run.finished_at >= $5)
-)
-  AND (
-    (coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
-     AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ANY($3::text[]))
-    OR (
-        coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ''
-        AND (
-            (coalesce(context.task_id, '') = '' AND context.agent_actor_id = ANY($6::text[]))
-            OR (
-                coalesce(context.task_id, '') <> ''
-                AND EXISTS (
-                    SELECT 1
-                    FROM work_items wi
-                    WHERE wi.id = context.task_id
-                      AND wi.tenant_id = $1
-                      AND wi.archived_at IS NULL
-                      AND ` + taskVisibilitySQL("wi", "$4", "$6") + `
-                )
-            )
-        )
-    )
-)
-ORDER BY event_at DESC, run.run_id DESC
-LIMIT 400`
+	query := loadRecentRunsQuery()
 
 	rows, err := r.pool.Query(
 		ctx,

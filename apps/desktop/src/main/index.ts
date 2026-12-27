@@ -148,6 +148,7 @@ import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { wireTeachTask } from "./teach-task/wire.js";
+import { wireGlobalDictation } from "./global-dictation-lingerx/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import {
@@ -1464,9 +1465,20 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       };
     },
   });
+  const globalDictation = wireGlobalDictation({
+    here,
+    config,
+    daemonDirectory,
+    sessionCookie: webSessionCookie,
+    isMeetingRecordingActive: () => windows.hasActiveMeetingRecording(),
+    ...(desktopPermissions ? { permissions: desktopPermissions } : {}),
+    fetchImpl: outboundFetch,
+    log,
+  });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
     haptics.disposeSync();
+    globalDictation.zeroizeAndDispose();
   });
   const modules: Module[] = [
     {
@@ -1516,6 +1528,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       permissions: desktopPermissions,
     }),
     wireTeachTask({ here }),
+    globalDictation,
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
@@ -1705,6 +1718,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
       dockVisibility.prepareQuit();
       haptics.prepareQuit();
+      globalDictation.zeroizeAndDispose();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1786,7 +1800,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   requestQuit = () => quitGuard.requestQuit();
   app.on("before-quit", (event) => {
+    // Immediately wipe any RAM-only dictation buffer on before-quit without
+    // permanently disposing the controller if busy-quit confirmation is cancelled.
+    globalDictation.clearLastDictation();
     quitGuard.handleBeforeQuit(event);
+  });
+  app.on("will-quit", () => {
+    globalDictation.zeroizeAndDispose();
   });
   try {
     await host.start();

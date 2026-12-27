@@ -19,6 +19,10 @@ caller_memberships AS MATERIALIZED (
   JOIN active_room_members m
     ON m.actor_id = caller.id
 ),
+caller_room_ids AS MATERIALIZED (
+  SELECT coalesce(array_agg(room_id), '{}'::text[]) AS ids
+  FROM caller_memberships
+),
 caller_left_rooms AS MATERIALIZED (
   SELECT state.room_id
   FROM caller
@@ -29,7 +33,7 @@ caller_left_rooms AS MATERIALIZED (
    AND state.participation_epoch_id = m.membership_epoch_id
   WHERE state.left_at IS NOT NULL
 ),
-active_meta_runs AS (
+active_meta_runs AS MATERIALIZED (
   SELECT run.run_id, run.context_key, run.status, run.status_room_id
   FROM agent_local_runs run
   WHERE run.status = 'running'
@@ -39,38 +43,128 @@ active_meta_runs AS (
   FROM agent_local_runs run
   WHERE run.status = 'queued'
     AND run.status_room_id IS NOT NULL
+),
+tenant_active_meta_runs AS MATERIALIZED (
+  SELECT run.run_id,
+         run.status,
+         run.status_room_id,
+         context.room_id,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.membership_epoch_id
+  FROM active_meta_runs run
+  JOIN LATERAL (
+    SELECT c.room_id, c.tenant_id, c.agent_actor_id, c.membership_epoch_id
+    FROM agent_execution_contexts c
+    WHERE c.context_key = run.context_key
+      AND c.context_kind = 'meta'
+      AND c.tenant_id = sqlc.arg(tenant_id)::text
+    LIMIT 1
+  ) context ON true
+  WHERE run.status <> 'running' OR NOT agent_local_run_replied(run.run_id)
+),
+active_running_tasks AS MATERIALIZED (
+  SELECT item.id AS item_id,
+         item.tenant_id,
+         task_link.room_id AS task_room_id
+  FROM work_items item
+  JOIN caller ON caller.tenant_id = item.tenant_id
+  JOIN LATERAL (
+    SELECT g.result_agent_actor_id
+    FROM task_execution_generations g
+    WHERE g.task_id = item.id
+      AND g.tenant_id = item.tenant_id
+      AND g.generation = item.task_execution_generation
+    LIMIT 1
+  ) generation ON true
+  JOIN LATERAL (
+    SELECT reg.computer_id
+    FROM agent_registrations reg
+    WHERE reg.actor_id = generation.result_agent_actor_id
+      AND reg.tenant_id = item.tenant_id
+      AND reg.status = 'active'
+    LIMIT 1
+  ) registration ON true
+  LEFT JOIN LATERAL (
+    SELECT c.status
+    FROM local_computers c
+    WHERE c.computer_id = registration.computer_id
+      AND c.removed_at IS NULL
+    LIMIT 1
+  ) computer ON registration.computer_id IS NOT NULL
+  CROSS JOIN LATERAL (
+    SELECT origin.room_id
+    FROM work_item_room_links origin
+    WHERE origin.work_item_id = item.id
+      AND origin.tenant_id = item.tenant_id
+      AND origin.link_type = 'origin'
+    UNION
+    SELECT live.home_room_id AS room_id
+    FROM voice_live_tasks live
+    WHERE live.work_item_id = item.id
+  ) task_link
+  WHERE item.tenant_id = sqlc.arg(tenant_id)::text
+    AND item.kind = 'task'
+    AND item.archived_at IS NULL
+    AND NOT item.quiet
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status = 'running'
+    AND (
+      coalesce(registration.computer_id, '') = ''
+      OR computer.status = 'online'
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT alter_ego_context.context_key
+          FROM agent_execution_contexts alter_ego_context
+          WHERE alter_ego_context.tenant_id = item.tenant_id
+            AND alter_ego_context.context_kind = 'alter_ego'
+            AND alter_ego_context.agent_actor_id = generation.result_agent_actor_id
+            AND alter_ego_context.task_id = item.id
+          LIMIT 1
+        ) ae
+        JOIN agent_local_runs alter_ego_run
+          ON alter_ego_run.context_key = ae.context_key
+         AND alter_ego_run.status = 'running'
+      )
+    )
 )
 SELECT room.id
-FROM active_meta_runs run
-JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
- AND context.context_kind = 'meta'
- AND context.tenant_id = sqlc.arg(tenant_id)::text
-JOIN caller ON caller.tenant_id = context.tenant_id
-JOIN caller_memberships membership
-  ON membership.room_id = context.room_id
+FROM tenant_active_meta_runs run
+JOIN caller ON caller.tenant_id = run.tenant_id
+CROSS JOIN caller_room_ids
 JOIN active_room_members agent_member
-  ON agent_member.room_id = context.room_id
- AND agent_member.actor_id = context.agent_actor_id
- AND agent_member.membership_epoch_id = context.membership_epoch_id
-JOIN rooms room
-  ON room.id = context.room_id
- AND room.tenant_id = context.tenant_id
- AND room.deleted_at IS NULL
- AND room.deletion_started_at IS NULL
- AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
-JOIN rooms status_room
-  ON status_room.id = run.status_room_id
- AND status_room.tenant_id = context.tenant_id
- AND status_room.deleted_at IS NULL
- AND status_room.deletion_started_at IS NULL
+  ON agent_member.room_id = run.room_id
+ AND agent_member.actor_id = run.agent_actor_id
+ AND agent_member.membership_epoch_id = run.membership_epoch_id
+JOIN LATERAL (
+  SELECT r.id, r.parent_room_id
+  FROM rooms r
+  WHERE r.id = run.room_id
+    AND r.tenant_id = run.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+    AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+  LIMIT 1
+) room ON true
+JOIN LATERAL (
+  SELECT r.id, r.parent_room_id
+  FROM rooms r
+  WHERE r.id = run.status_room_id
+    AND r.tenant_id = run.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+  LIMIT 1
+) status_room ON true
 LEFT JOIN agent_registrations registration
-  ON registration.actor_id = context.agent_actor_id
- AND registration.tenant_id = context.tenant_id
+  ON run.status = 'queued'
+ AND registration.actor_id = run.agent_actor_id
 LEFT JOIN local_computers computer
-  ON computer.computer_id = registration.computer_id
+  ON run.status = 'queued'
+ AND computer.computer_id = registration.computer_id
  AND computer.removed_at IS NULL
-WHERE (
+WHERE run.room_id = ANY(caller_room_ids.ids)
+  AND (
     run.status = 'running'
     OR (
       run.status = 'queued'
@@ -113,66 +207,29 @@ WHERE (
       END
     )
   )
-  AND (run.status <> 'running' OR NOT agent_local_run_replied(run.run_id))
 UNION
 SELECT room.id
-FROM work_items item
-JOIN caller ON caller.tenant_id = item.tenant_id
-JOIN task_execution_generations generation
-  ON generation.task_id = item.id
- AND generation.tenant_id = item.tenant_id
- AND generation.generation = item.task_execution_generation
-JOIN agent_registrations registration
-  ON registration.actor_id = generation.result_agent_actor_id
- AND registration.tenant_id = item.tenant_id
- AND registration.status = 'active'
-LEFT JOIN local_computers computer
-  ON computer.computer_id = registration.computer_id
- AND computer.removed_at IS NULL
-CROSS JOIN LATERAL (
-  SELECT origin.room_id
-  FROM work_item_room_links origin
-  WHERE origin.work_item_id = item.id
-    AND origin.tenant_id = item.tenant_id
-    AND origin.link_type = 'origin'
-  UNION
-  SELECT live.home_room_id AS room_id
-  FROM voice_live_tasks live
-  WHERE live.work_item_id = item.id
-) task_link
-JOIN rooms task_room
-  ON task_room.id = task_link.room_id
- AND task_room.tenant_id = item.tenant_id
- AND task_room.deleted_at IS NULL
- AND task_room.deletion_started_at IS NULL
-JOIN rooms room
-  ON room.id = COALESCE(task_room.parent_room_id, task_room.id)
- AND room.tenant_id = item.tenant_id
- AND room.deleted_at IS NULL
- AND room.deletion_started_at IS NULL
-JOIN caller_memberships membership
-  ON membership.room_id = room.id
-WHERE item.tenant_id = sqlc.arg(tenant_id)::text
-  AND item.kind = 'task'
-  AND item.archived_at IS NULL
-  AND NOT item.quiet
-  AND item.task_execution_generation IS NOT NULL
-  AND item.task_execution_status = 'running'
-  AND (
-    coalesce(registration.computer_id, '') = ''
-    OR computer.status = 'online'
-    OR EXISTS (
-      SELECT 1
-      FROM agent_execution_contexts alter_ego_context
-      JOIN agent_local_runs alter_ego_run
-        ON alter_ego_run.context_key = alter_ego_context.context_key
-      WHERE alter_ego_context.tenant_id = item.tenant_id
-        AND alter_ego_context.context_kind = 'alter_ego'
-        AND alter_ego_context.agent_actor_id = generation.result_agent_actor_id
-        AND alter_ego_context.task_id = item.id
-        AND alter_ego_run.status = 'running'
-    )
-  )
+FROM active_running_tasks task
+CROSS JOIN caller_room_ids
+JOIN LATERAL (
+  SELECT r.id, r.parent_room_id
+  FROM rooms r
+  WHERE r.id = task.task_room_id
+    AND r.tenant_id = task.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+  LIMIT 1
+) task_room ON true
+JOIN LATERAL (
+  SELECT r.id, r.parent_room_id
+  FROM rooms r
+  WHERE r.id = COALESCE(task_room.parent_room_id, task_room.id)
+    AND r.tenant_id = task.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+  LIMIT 1
+) room ON true
+WHERE room.id = ANY(caller_room_ids.ids)
   AND NOT EXISTS (
     SELECT 1
     FROM caller_left_rooms left_room
@@ -279,13 +336,17 @@ context_latest AS (
   FROM eligible_rooms er
   JOIN active_room_members agent_member
     ON agent_member.room_id = er.room_id
-  JOIN agent_execution_contexts context
-    ON context.agent_actor_id = agent_member.actor_id
-   AND context.room_id = agent_member.room_id
-   AND context.context_kind = 'meta'
-   AND context.room_id IS NOT NULL
-   AND context.tenant_id = er.tenant_id
-   AND context.membership_epoch_id = agent_member.membership_epoch_id
+  JOIN LATERAL (
+    SELECT c.context_key, c.agent_actor_id
+    FROM agent_execution_contexts c
+    WHERE c.agent_actor_id = agent_member.actor_id
+      AND c.room_id = agent_member.room_id
+      AND c.context_kind = 'meta'
+      AND c.room_id IS NOT NULL
+      AND c.tenant_id = er.tenant_id
+      AND c.membership_epoch_id = agent_member.membership_epoch_id
+    LIMIT 1
+  ) context ON true
   CROSS JOIN LATERAL (
     SELECT run.run_id,
            run.status,
@@ -298,14 +359,21 @@ context_latest AS (
            coalesce(run.visibility_title, '')::text AS visibility_title,
            run.terminal
     FROM agent_local_runs run
-    LEFT JOIN rooms status_room
-      ON status_room.id = CASE
-           WHEN run.status_room_id IS NOT NULL AND run.status_room_id <> er.room_id
-             THEN run.status_room_id
-         END
-     AND status_room.tenant_id = er.tenant_id
-     AND status_room.deleted_at IS NULL
-     AND status_room.deletion_started_at IS NULL
+    LEFT JOIN LATERAL (
+      SELECT sr.id,
+             sr.name,
+             sr.parent_room_id,
+             sr.side_chat_kind,
+             sr.owner_human_actor_id
+      FROM rooms sr
+      WHERE run.status_room_id IS NOT NULL
+        AND run.status_room_id <> er.room_id
+        AND sr.id = run.status_room_id
+        AND sr.tenant_id = er.tenant_id
+        AND sr.deleted_at IS NULL
+        AND sr.deletion_started_at IS NULL
+      LIMIT 1
+    ) status_room ON true
     WHERE run.context_key = context.context_key
       AND run.created_at > now() - interval '7 days'
       AND (
@@ -368,7 +436,12 @@ SELECT latest.room_id,
        latest.terminal,
        coalesce(latest_event.summary, '')::text AS latest_activity
 FROM latest
-JOIN actors agent ON agent.id = latest.agent_actor_id AND agent.tenant_id = latest.tenant_id
+JOIN LATERAL (
+  SELECT a.display_name
+  FROM actors a
+  WHERE a.id = latest.agent_actor_id
+  LIMIT 1
+) agent ON true
 LEFT JOIN LATERAL (
   SELECT left(summary_eval.summary, 300)::text AS summary
   FROM agent_runtime_status_events event
@@ -504,6 +577,10 @@ caller_memberships AS MATERIALIZED (
   JOIN active_room_members m
     ON m.actor_id = caller.id
 ),
+caller_room_ids AS MATERIALIZED (
+  SELECT coalesce(array_agg(room_id), '{}'::text[]) AS ids
+  FROM caller_memberships
+),
 caller_left_rooms AS MATERIALIZED (
   SELECT state.room_id
   FROM caller
@@ -513,6 +590,33 @@ caller_left_rooms AS MATERIALIZED (
    AND state.actor_id = caller.id
    AND state.participation_epoch_id = m.membership_epoch_id
   WHERE state.left_at IS NOT NULL
+),
+running_items AS MATERIALIZED (
+  SELECT item.id,
+         item.tenant_id,
+         item.title,
+         item.created_at,
+         item.task_execution_generation,
+         item.task_execution_status,
+         item.quiet,
+         COALESCE(origin_link.room_id, voice_task.home_room_id) AS origin_room_id
+  FROM work_items item
+  JOIN caller ON caller.tenant_id = item.tenant_id
+  LEFT JOIN LATERAL (
+    SELECT l.room_id
+    FROM work_item_room_links l
+    WHERE l.work_item_id = item.id
+      AND l.tenant_id = item.tenant_id
+      AND l.link_type = 'origin'
+    LIMIT 1
+  ) origin_link ON true
+  LEFT JOIN voice_live_tasks voice_task
+    ON voice_task.work_item_id = item.id
+  WHERE item.tenant_id = sqlc.arg(tenant_id)::text
+    AND item.kind = 'task'
+    AND item.archived_at IS NULL
+    AND NOT item.quiet
+    AND item.task_execution_status IN ('running', 'waiting_for_approval')
 )
 SELECT item.id AS task_id,
        item.id AS work_item_id,
@@ -525,64 +629,71 @@ SELECT item.id AS task_id,
        coalesce(latest_event.summary, '')::text AS latest_summary,
        coalesce(item.task_execution_status, 'running')::text AS status,
        item.quiet
-FROM work_items item
-JOIN caller ON caller.tenant_id = item.tenant_id
-LEFT JOIN work_item_room_links origin_link
-  ON origin_link.work_item_id = item.id
- AND origin_link.tenant_id = item.tenant_id
- AND origin_link.link_type = 'origin'
-LEFT JOIN voice_live_tasks voice_task
-  ON voice_task.work_item_id = item.id
-JOIN rooms origin_room
-  ON origin_room.id = COALESCE(origin_link.room_id, voice_task.home_room_id)
- AND origin_room.tenant_id = item.tenant_id
- AND origin_room.deleted_at IS NULL
- AND origin_room.deletion_started_at IS NULL
-JOIN rooms access_room
-  ON access_room.id = COALESCE(origin_room.parent_room_id, origin_room.id)
- AND access_room.tenant_id = item.tenant_id
- AND access_room.deleted_at IS NULL
- AND access_room.deletion_started_at IS NULL
-JOIN caller_memberships membership
-  ON membership.room_id = access_room.id
+FROM running_items item
+CROSS JOIN caller
+CROSS JOIN caller_room_ids
+JOIN LATERAL (
+  SELECT r.id, r.parent_room_id
+  FROM rooms r
+  WHERE r.id = item.origin_room_id
+    AND r.tenant_id = item.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+  LIMIT 1
+) origin_room ON item.origin_room_id IS NOT NULL
+JOIN LATERAL (
+  SELECT r.id
+  FROM rooms r
+  WHERE r.id = COALESCE(origin_room.parent_room_id, origin_room.id)
+    AND r.tenant_id = item.tenant_id
+    AND r.deleted_at IS NULL
+    AND r.deletion_started_at IS NULL
+  LIMIT 1
+) access_room ON access_room.id = ANY(caller_room_ids.ids)
 LEFT JOIN task_execution_generations generation
   ON generation.task_id = item.id
  AND generation.tenant_id = item.tenant_id
  AND generation.generation = item.task_execution_generation
-LEFT JOIN actors assignee
-  ON assignee.id = generation.result_agent_actor_id
- AND assignee.tenant_id = item.tenant_id
-LEFT JOIN rooms assignee_room
-  ON assignee_room.tenant_id = item.tenant_id
- AND assignee_room.direct_human_actor_id = caller.id
- AND assignee_room.direct_agent_actor_id = generation.result_agent_actor_id
- AND assignee_room.deleted_at IS NULL
- AND assignee_room.deletion_started_at IS NULL
- AND EXISTS (
-   SELECT 1
-   FROM caller_memberships direct_member
-   WHERE direct_member.room_id = assignee_room.id
-     AND direct_member.tenant_id = assignee_room.tenant_id
- )
- AND NOT EXISTS (
-   SELECT 1
-   FROM caller_left_rooms left_room
-   WHERE left_room.room_id = CASE
-     WHEN assignee_room.parent_room_id IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM rooms parent_room
-        WHERE parent_room.id = assignee_room.parent_room_id
-          AND parent_room.deleted_at IS NULL
-      )
-     THEN assignee_room.parent_room_id
-     ELSE assignee_room.id
-   END
- )
-LEFT JOIN agent_execution_contexts task_ctx
-  ON task_ctx.context_kind = 'alter_ego'
- AND task_ctx.agent_actor_id = generation.result_agent_actor_id
- AND task_ctx.task_id = item.id
+LEFT JOIN LATERAL (
+  SELECT a.display_name
+  FROM actors a
+  WHERE a.id = generation.result_agent_actor_id
+  LIMIT 1
+) assignee ON generation.result_agent_actor_id IS NOT NULL
+LEFT JOIN LATERAL (
+  SELECT dr.id
+  FROM rooms dr
+  WHERE dr.tenant_id = item.tenant_id
+    AND dr.direct_human_actor_id = caller.id
+    AND dr.direct_agent_actor_id = generation.result_agent_actor_id
+    AND dr.deleted_at IS NULL
+    AND dr.deletion_started_at IS NULL
+    AND dr.id = ANY(caller_room_ids.ids)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN dr.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = dr.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN dr.parent_room_id
+        ELSE dr.id
+      END
+    )
+  LIMIT 1
+) assignee_room ON generation.result_agent_actor_id IS NOT NULL
+LEFT JOIN LATERAL (
+  SELECT task_ctx.context_key
+  FROM agent_execution_contexts task_ctx
+  WHERE task_ctx.context_kind = 'alter_ego'
+    AND task_ctx.agent_actor_id = generation.result_agent_actor_id
+    AND task_ctx.task_id = item.id
+  LIMIT 1
+) task_ctx ON generation.result_agent_actor_id IS NOT NULL
 LEFT JOIN LATERAL (
   SELECT task_run.run_id
   FROM agent_local_runs task_run
@@ -620,12 +731,7 @@ LEFT JOIN LATERAL (
   ORDER BY event.event_ordinal DESC
   LIMIT 1
 ) latest_event ON latest_run.run_id IS NOT NULL
-WHERE item.tenant_id = sqlc.arg(tenant_id)::text
-  AND item.kind = 'task'
-  AND item.archived_at IS NULL
-  AND NOT item.quiet
-  AND item.task_execution_status IN ('running', 'waiting_for_approval')
-  AND NOT EXISTS (
+WHERE NOT EXISTS (
     SELECT 1
     FROM caller_left_rooms left_room
     WHERE left_room.room_id = CASE

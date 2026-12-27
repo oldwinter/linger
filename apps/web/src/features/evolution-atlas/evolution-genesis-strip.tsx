@@ -28,6 +28,7 @@ import {
   evolutionAtlasMessages as m,
 } from "./evolution-atlas.messages";
 import {
+  READY_ATLAS_RELEASE_VIDEOS,
   formatReleaseDuration,
   resolveAtlasReleaseVideo,
   resolveAtlasReleaseVideoAvailability,
@@ -81,6 +82,37 @@ export function buildSpineTicks(
     ...item,
     x: Math.round(startX + step * index),
   }));
+}
+
+/**
+ * Extends `buildSpineTicks` with any published ready release film whose minor
+ * series is not yet represented in `formalReleases`, so newly published release
+ * films remain directly discoverable on the Genesis spine even in pure Web mode.
+ */
+export function buildSpineTicksWithPublishedFilms(
+  currentVersionTag: string = GENESIS_TELEMETRY.latestReleaseTag,
+  formalReleases: readonly FormalSpineRelease[] = deriveFormalSpineReleases(),
+): readonly MilestoneTick[] {
+  const mergedReleases: FormalSpineRelease[] = [...formalReleases];
+  const seenMinorKeys = new Set(
+    mergedReleases
+      .map((entry) => formatVersionMinorKey(entry.versionMatch ?? entry.label))
+      .filter((key): key is string => Boolean(key)),
+  );
+  for (const video of READY_ATLAS_RELEASE_VIDEOS) {
+    const minorKey = formatVersionMinorKey(video.version);
+    if (!minorKey || seenMinorKeys.has(minorKey)) continue;
+    seenMinorKeys.add(minorKey);
+    mergedReleases.push({
+      label: video.version,
+      epochId: "craft",
+      versionMatch: minorKey,
+    });
+  }
+  mergedReleases.sort((left, right) =>
+    compareReleaseLabels(left.label, right.label),
+  );
+  return buildSpineTicks(currentVersionTag, mergedReleases);
 }
 
 const UPSTREAM_SYNC_TICK_X = [
@@ -137,7 +169,7 @@ export function EvolutionGenesisStrip({
   onSelectSpineTick,
 }: EvolutionGenesisStripProps) {
   const t = useT();
-  const spineTicks = buildSpineTicks(currentVersionTag);
+  const spineTicks = buildSpineTicksWithPublishedFilms(currentVersionTag);
   const lastSpineX = spineTicks[spineTicks.length - 1]?.x ?? 838;
   const progressPercent =
     totalLandedCount > 0

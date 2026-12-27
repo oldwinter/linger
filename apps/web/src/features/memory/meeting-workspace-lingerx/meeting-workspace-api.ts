@@ -4,27 +4,32 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import type {
-  CreateMeetingSummaryTemplateRequest,
-  MeetingMemo,
-  MeetingSeriesTemplateDefault,
-  MeetingShareRequest,
-  MeetingShareResult,
-  MeetingSummaryRegenerateOptionsRequest,
-  MeetingSummaryRegenerateResponse,
-  MeetingSummaryTemplate,
-  MeetingSummaryTemplateListResponse,
-  MeetingTranscriptEditRequest,
-  MeetingTranscriptWorkspace,
-  MeetingWorkspaceErrorCode,
-  MeetingWorkspacePreferences,
-  PutMeetingSeriesTemplateDefaultRequest,
-  SetMeetingSummaryTemplateFavoriteRequest,
-  UpdateMeetingMemoRequest,
-  UpdateMeetingSummaryTemplateRequest,
-  UpdateMeetingWorkspacePreferencesRequest,
-  UpsertMeetingSpeakerRequest,
-  UpsertMeetingSpeakerResponse,
+import {
+  normalizeMeetingMemo,
+  normalizeMeetingSummaryTemplate,
+  normalizeMeetingTemplateListResponse,
+  normalizeMeetingTranscriptWorkspace,
+  normalizeMeetingWorkspacePreferences,
+  type CreateMeetingSummaryTemplateRequest,
+  type MeetingMemo,
+  type MeetingSeriesTemplateDefault,
+  type MeetingShareRequest,
+  type MeetingShareResult,
+  type MeetingSummaryRegenerateOptionsRequest,
+  type MeetingSummaryRegenerateResponse,
+  type MeetingSummaryTemplate,
+  type MeetingSummaryTemplateListResponse,
+  type MeetingTranscriptEditRequest,
+  type MeetingTranscriptWorkspace,
+  type MeetingWorkspaceErrorCode,
+  type MeetingWorkspacePreferences,
+  type PutMeetingSeriesTemplateDefaultRequest,
+  type SetMeetingSummaryTemplateFavoriteRequest,
+  type UpdateMeetingMemoRequest,
+  type UpdateMeetingSummaryTemplateRequest,
+  type UpdateMeetingWorkspacePreferencesRequest,
+  type UpsertMeetingSpeakerRequest,
+  type UpsertMeetingSpeakerResponse,
 } from "./meeting-workspace-contract";
 import { meetingWorkspaceMessages as m } from "./meeting-workspace.messages";
 
@@ -134,32 +139,34 @@ export function formatMeetingWorkspaceError(
   return t(m.errorUnknown);
 }
 
-export function getMeetingMemo(
+export async function getMeetingMemo(
   client: TeamHubClient,
   tenantId: string,
   captureSessionId: string,
   signal?: AbortSignal,
 ): Promise<MeetingMemo> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).GET<MeetingMemo>(
       "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
       { params: { path: { tenantId, captureSessionId } }, signal },
     ),
   );
+  return normalizeMeetingMemo(data);
 }
 
-export function putMeetingMemo(
+export async function putMeetingMemo(
   client: TeamHubClient,
   tenantId: string,
   captureSessionId: string,
   body: UpdateMeetingMemoRequest,
 ): Promise<MeetingMemo> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).PUT<MeetingMemo>(
       "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
       { params: { path: { tenantId, captureSessionId } }, body },
     ),
   );
+  return normalizeMeetingMemo(data);
 }
 
 export function shareMeetingSummary(
@@ -176,32 +183,34 @@ export function shareMeetingSummary(
   );
 }
 
-export function getMeetingTranscript(
+export async function getMeetingTranscript(
   client: TeamHubClient,
   tenantId: string,
   captureSessionId: string,
   signal?: AbortSignal,
 ): Promise<MeetingTranscriptWorkspace> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).GET<MeetingTranscriptWorkspace>(
       "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
       { params: { path: { tenantId, captureSessionId } }, signal },
     ),
   );
+  return normalizeMeetingTranscriptWorkspace(data);
 }
 
-export function applyMeetingTranscriptEdit(
+export async function applyMeetingTranscriptEdit(
   client: TeamHubClient,
   tenantId: string,
   captureSessionId: string,
   body: MeetingTranscriptEditRequest,
 ): Promise<MeetingTranscriptWorkspace> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).POST<MeetingTranscriptWorkspace>(
       "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits",
       { params: { path: { tenantId, captureSessionId } }, body },
     ),
   );
+  return normalizeMeetingTranscriptWorkspace(data);
 }
 
 export function upsertMeetingSpeaker(
@@ -233,44 +242,47 @@ export function deleteMeetingSpeaker(
   );
 }
 
-export function listMeetingSummaryTemplates(
+export async function listMeetingSummaryTemplates(
   client: TeamHubClient,
   tenantId: string,
   signal?: AbortSignal,
 ): Promise<MeetingSummaryTemplateListResponse> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).GET<MeetingSummaryTemplateListResponse>(
       "/v0/tenants/{tenantId}/me/meetings/templates",
       { params: { path: { tenantId } }, signal },
     ),
   );
+  return normalizeMeetingTemplateListResponse(data);
 }
 
-export function createMeetingSummaryTemplate(
+export async function createMeetingSummaryTemplate(
   client: TeamHubClient,
   tenantId: string,
   body: CreateMeetingSummaryTemplateRequest,
 ): Promise<MeetingSummaryTemplate> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).POST<MeetingSummaryTemplate>(
       "/v0/tenants/{tenantId}/me/meetings/templates",
       { params: { path: { tenantId } }, body },
     ),
   );
+  return normalizeMeetingSummaryTemplate(data);
 }
 
-export function updateMeetingSummaryTemplate(
+export async function updateMeetingSummaryTemplate(
   client: TeamHubClient,
   tenantId: string,
   templateId: string,
   body: UpdateMeetingSummaryTemplateRequest,
 ): Promise<MeetingSummaryTemplate> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).PATCH<MeetingSummaryTemplate>(
       "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}",
       { params: { path: { tenantId, templateId } }, body },
     ),
   );
+  return normalizeMeetingSummaryTemplate(data);
 }
 
 export function deleteMeetingSummaryTemplate(
@@ -286,18 +298,19 @@ export function deleteMeetingSummaryTemplate(
   );
 }
 
-export function setMeetingSummaryTemplateFavorite(
+export async function setMeetingSummaryTemplateFavorite(
   client: TeamHubClient,
   tenantId: string,
   templateId: string,
   body: SetMeetingSummaryTemplateFavoriteRequest,
 ): Promise<MeetingSummaryTemplate> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).PUT<MeetingSummaryTemplate>(
       "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite",
       { params: { path: { tenantId, templateId } }, body },
     ),
   );
+  return normalizeMeetingSummaryTemplate(data);
 }
 
 export function putMeetingSeriesTemplateDefault(
@@ -327,30 +340,32 @@ export function deleteMeetingSeriesTemplateDefault(
   );
 }
 
-export function getMeetingWorkspacePreferences(
+export async function getMeetingWorkspacePreferences(
   client: TeamHubClient,
   tenantId: string,
   signal?: AbortSignal,
 ): Promise<MeetingWorkspacePreferences> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).GET<MeetingWorkspacePreferences>(
       "/v0/tenants/{tenantId}/me/meetings/preferences",
       { params: { path: { tenantId } }, signal },
     ),
   );
+  return normalizeMeetingWorkspacePreferences(data);
 }
 
-export function updateMeetingWorkspacePreferences(
+export async function updateMeetingWorkspacePreferences(
   client: TeamHubClient,
   tenantId: string,
   body: UpdateMeetingWorkspacePreferencesRequest,
 ): Promise<MeetingWorkspacePreferences> {
-  return teamHubData(
+  const data = await teamHubData(
     workspaceApi(client).PUT<MeetingWorkspacePreferences>(
       "/v0/tenants/{tenantId}/me/meetings/preferences",
       { params: { path: { tenantId } }, body },
     ),
   );
+  return normalizeMeetingWorkspacePreferences(data);
 }
 
 export function regenerateMeetingSummaryWithOptions(

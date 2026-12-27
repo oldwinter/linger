@@ -378,7 +378,6 @@ func TestCodexTransportBlockedWriteTimesOut(t *testing.T) {
 }
 
 func TestCodexLateTurnStartAckFeedsCleanup(t *testing.T) {
-	t.Parallel()
 	transport, requests, replies := codexPipeTransport(t)
 	proc := &codexProcess{transport: transport}
 	proc.trackTurnStart("thread-1")
@@ -431,7 +430,6 @@ func TestCodexLateTurnStartAckFeedsCleanup(t *testing.T) {
 }
 
 func TestCodexCleanupTerminatesOnlyCurrentTurnTerminals(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		rejection  *codexRPCError

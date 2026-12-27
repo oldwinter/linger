@@ -40,6 +40,10 @@ type ListenerStatus struct {
 	InvalidNotifications uint64 `json:"invalid_notifications"`
 }
 
+type listenerReconnectGate struct {
+	fn func(context.Context)
+}
+
 type Listener struct {
 	connectionConfig *pgx.ConnConfig
 	broker           *Broker
@@ -54,6 +58,7 @@ type Listener struct {
 	done    chan struct{}
 	started bool
 
+	reconnectGate        atomic.Pointer[listenerReconnectGate]
 	connected            atomic.Bool
 	reconnects           atomic.Uint64
 	notifications        atomic.Uint64
@@ -183,6 +188,12 @@ func (listener *Listener) run(ctx context.Context, connection listenerConnection
 				return
 			case <-timer.C:
 			}
+			if gate := listener.reconnectGate.Load(); gate != nil {
+				gate.fn(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+			}
 			connectCtx, connectCancel := context.WithTimeout(ctx, listener.reconnectConnectTimeout())
 			current, reconnectErr = listener.connect(connectCtx)
 			connectCancel()
@@ -210,6 +221,17 @@ func (listener *Listener) Status() ListenerStatus {
 		Connected: listener.connected.Load(), Reconnects: listener.reconnects.Load(),
 		Notifications: listener.notifications.Load(), InvalidNotifications: listener.invalidNotifications.Load(),
 	}
+}
+
+// SetReconnectGate installs an optional callback invoked before each reconnect
+// attempt after a LISTEN disconnect (nil clears it) so tests can hold reconnect
+// deterministically until post-disconnect database writes commit.
+func (listener *Listener) SetReconnectGate(gate func(context.Context)) {
+	if gate == nil {
+		listener.reconnectGate.Store(nil)
+		return
+	}
+	listener.reconnectGate.Store(&listenerReconnectGate{fn: gate})
 }
 
 func (listener *Listener) Close() {

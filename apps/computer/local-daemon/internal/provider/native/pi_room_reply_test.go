@@ -430,7 +430,7 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 			}
 			profile := Profile{
 				Program:         program,
-				Env:             env,
+				Env:             withFakeGoRace(env),
 				TeamHubCLIBin:   cliDir,
 				ExecutionRunRef: "run-1",
 				TempBase:        t.TempDir(),
@@ -707,12 +707,12 @@ func TestPiDriveTruncatedRoomReplyDeliversPartialWithoutContinuation(t *testing.
 			commandsLog := filepath.Join(base, "commands.log")
 			profile := Profile{
 				Program: program,
-				Env: map[string]string{
+				Env: withFakeGoRace(map[string]string{
 					piFakeEnv:        "length-after-tool",
 					piSessionRootKey: sessionRoot,
 					piFakeLogEnv:     commandsLog,
 					"TEAMHUB_CONFIG": "config",
-				},
+				}),
 				TeamHubCLIBin:   cliDir,
 				ExecutionRunRef: "run-trunc-drive",
 				TempBase:        t.TempDir(),

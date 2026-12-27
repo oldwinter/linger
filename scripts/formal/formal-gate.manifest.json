@@ -42,6 +42,11 @@
       "config": ".agents/skills/document-durability/DocumentDurability.cfg",
       "mutations": ".agents/skills/document-durability/mutations.json",
       "runMutationsInDefaultGate": true,
+      "crosscheck": {
+        "script": ".agents/skills/document-durability/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/document-durability/crosscheck/manifest.json",
+        "minTraces": 30
+      },
       "expectedChecks": [
         "NoDeadlock",
         "CommittedEditsPreserved",
@@ -82,6 +87,11 @@
       "config": ".agents/skills/runner-operation-lifecycle/RunnerOperationLifecycle.cfg",
       "mutations": ".agents/skills/runner-operation-lifecycle/mutations.json",
       "runMutationsInDefaultGate": false,
+      "crosscheck": {
+        "script": ".agents/skills/runner-operation-lifecycle/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/runner-operation-lifecycle/crosscheck/manifest.json",
+        "minTraces": 30
+      },
       "expectedChecks": [
         "NoDeadlock",
         "LeaseCountersConsistent",
