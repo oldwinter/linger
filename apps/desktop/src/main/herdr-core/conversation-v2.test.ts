@@ -5,7 +5,7 @@ import http, {
   type OutgoingHttpHeaders,
   type ServerResponse,
 } from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -162,43 +162,50 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
     const bridge = new HerdrCoreLocalBridge({
       requestDaemon,
       conversationStreamIntervalMs: 50,
+      uxTickIntervalMs: 60_000,
       log: silentLog,
     });
+    await bridge.start();
+    const baseTimers = vi.getTimerCount();
 
-    const { req, res } = createMockSsePair();
-    await bridge.handleDelegatedHttpRequest(
-      req as unknown as IncomingMessage,
-      res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t1&from=0",
-    );
+    try {
+      const { req, res } = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        req as unknown as IncomingMessage,
+        res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1&from=0",
+      );
 
-    expect(res.statusCode).toBe(200);
-    expect(res.chunks.join("")).toContain("Delegated Hello");
-    expect(requestDaemon).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(1);
+      expect(res.statusCode).toBe(200);
+      expect(res.chunks.join("")).toContain("Delegated Hello");
+      expect(requestDaemon).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(baseTimers + 1);
 
-    await vi.advanceTimersByTimeAsync(50);
-    expect(requestDaemon).toHaveBeenCalledTimes(2);
-    expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(requestDaemon).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(baseTimers + 1);
 
-    // Bridge was never started, so stop() has no bridge HTTP server to close;
-    // teardown must happen directly through #closeAllSseStreams().
-    await bridge.stop();
+      // The delegated req/res pair is independent of the bridge HTTP server;
+      // teardown must happen directly through #closeAllSseStreams().
+      await bridge.stop();
 
-    expect(res.end).toHaveBeenCalledTimes(1);
-    expect(res.writableEnded).toBe(true);
-    expect(vi.getTimerCount()).toBe(0);
-    expect(res.listenerCount("close")).toBe(0);
-    expect(res.listenerCount("error")).toBe(0);
+      expect(res.end).toHaveBeenCalledTimes(1);
+      expect(res.writableEnded).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(res.listenerCount("close")).toBe(0);
+      expect(res.listenerCount("error")).toBe(0);
 
-    await vi.advanceTimersByTimeAsync(500);
-    expect(requestDaemon).toHaveBeenCalledTimes(2);
-    expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(requestDaemon).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
 
-    // Idempotent second stop.
-    await bridge.stop();
-    expect(res.end).toHaveBeenCalledTimes(1);
+      // Idempotent second stop.
+      await bridge.stop();
+      expect(res.end).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+    }
   });
 
   it("aborts and prevents post-teardown polling when bridge.stop() runs during a mid-flight daemon poll", async () => {
@@ -239,54 +246,61 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
     const bridge = new HerdrCoreLocalBridge({
       requestDaemon,
       conversationStreamIntervalMs: 50,
+      uxTickIntervalMs: 60_000,
       log: silentLog,
     });
+    await bridge.start();
+    const baseTimers = vi.getTimerCount();
 
-    const { req, res } = createMockSsePair();
-    await bridge.handleDelegatedHttpRequest(
-      req as unknown as IncomingMessage,
-      res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t1&from=0",
-    );
-    expect(callCount).toBe(1);
+    try {
+      const { req, res } = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        req as unknown as IncomingMessage,
+        res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1&from=0",
+      );
+      expect(callCount).toBe(1);
 
-    // Trigger the incremental poll and leave it mid-flight.
-    vi.advanceTimersByTime(50);
-    await flushMicrotasks();
-    expect(callCount).toBe(2);
-    expect(capturedSignal).toBeDefined();
-    expect(capturedSignal?.aborted).toBe(false);
-    expect(vi.getTimerCount()).toBe(0);
+      // Trigger the incremental poll and leave it mid-flight.
+      vi.advanceTimersByTime(50);
+      await flushMicrotasks();
+      expect(callCount).toBe(2);
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(baseTimers);
 
-    await bridge.stop();
+      await bridge.stop();
 
-    expect(capturedSignal?.aborted).toBe(true);
-    expect(res.end).toHaveBeenCalledTimes(1);
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(res.end).toHaveBeenCalledTimes(1);
 
-    const chunkCountAtStop = res.chunks.length;
-    // Simulate a daemon requester that ignores AbortSignal and resolves late.
-    resolveInflight?.({
-      status: 200,
-      body: {
-        ok: true,
-        data: {
-          supported: true,
-          agent: "claude",
-          session_id: "sess-1",
-          start: 10,
-          end: 20,
-          has_more: false,
-          items: [{ id: "10.0", kind: "assistant", text: "Late reply" }],
+      const chunkCountAtStop = res.chunks.length;
+      // Simulate a daemon requester that ignores AbortSignal and resolves late.
+      resolveInflight?.({
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            supported: true,
+            agent: "claude",
+            session_id: "sess-1",
+            start: 10,
+            end: 20,
+            has_more: false,
+            items: [{ id: "10.0", kind: "assistant", text: "Late reply" }],
+          },
         },
-      },
-    });
-    await flushMicrotasks();
-    await vi.advanceTimersByTimeAsync(500);
+      });
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(500);
 
-    expect(res.chunks.length).toBe(chunkCountAtStop);
-    expect(callCount).toBe(2);
-    expect(vi.getTimerCount()).toBe(0);
+      expect(res.chunks.length).toBe(chunkCountAtStop);
+      expect(callCount).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await bridge.stop();
+    }
   });
 
   it("rejects late delegated stream registrations after or racing with bridge.stop()", async () => {
@@ -295,47 +309,54 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
     const bridge = new HerdrCoreLocalBridge({
       requestDaemon,
       conversationStreamIntervalMs: 50,
+      uxTickIntervalMs: 60_000,
       log: silentLog,
     });
+    await bridge.start();
 
-    // Race stop() while delegated /terminal/conversation/stream is suspended
-    // across the async #dispatchUxV3Http check.
-    const racingPair = createMockSsePair();
-    const racingPromise = bridge.handleDelegatedHttpRequest(
-      racingPair.req as unknown as IncomingMessage,
-      racingPair.res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t1",
-    );
-    await bridge.stop();
-    await racingPromise;
+    try {
+      // Race stop() while delegated /terminal/conversation/stream is suspended
+      // across the async #dispatchUxV3Http check.
+      const racingPair = createMockSsePair();
+      const racingPromise = bridge.handleDelegatedHttpRequest(
+        racingPair.req as unknown as IncomingMessage,
+        racingPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1",
+      );
+      await bridge.stop();
+      await racingPromise;
 
-    expect(racingPair.res.statusCode).toBe(503);
-    expect(JSON.parse(racingPair.res.chunks.join(""))).toEqual({
-      error: {
-        code: "HERDR_CORE_UNAVAILABLE",
-        message: "Local herdr-core bridge is stopped.",
-      },
-    });
-    expect(requestDaemon).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
+      expect(racingPair.res.statusCode).toBe(503);
+      expect(JSON.parse(racingPair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "Local herdr-core bridge is stopped.",
+        },
+      });
+      expect(requestDaemon).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
 
-    // Request arriving strictly after stop() is also rejected.
-    const afterPair = createMockSsePair();
-    await bridge.handleDelegatedHttpRequest(
-      afterPair.req as unknown as IncomingMessage,
-      afterPair.res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t1",
-    );
-    expect(afterPair.res.statusCode).toBe(503);
-    expect(requestDaemon).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
+      // Request arriving strictly after stop() is also rejected.
+      const afterPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        afterPair.req as unknown as IncomingMessage,
+        afterPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1",
+      );
+      expect(afterPair.res.statusCode).toBe(503);
+      expect(requestDaemon).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await bridge.stop();
+    }
 
     // Race stop() while delegated /events awaits #resolveDialTarget().
     let resolveDetect: (() => void) | undefined;
     const connectSpy = vi.spyOn(HerdrCoreFramedSession, "connect");
     const slowBridge = new HerdrCoreLocalBridge({
+      uxTickIntervalMs: 60_000,
       detectorDeps: {
         platform: "darwin",
         env: {},
@@ -348,23 +369,28 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
       },
       log: silentLog,
     });
+    await slowBridge.start();
 
-    const eventsPair = createMockSsePair({
-      req: { url: "/herdr-core/events" },
-    });
-    const eventsPromise = slowBridge.handleDelegatedHttpRequest(
-      eventsPair.req as unknown as IncomingMessage,
-      eventsPair.res as unknown as ServerResponse,
-      "/events",
-      "",
-    );
-    await flushMicrotasks();
-    await slowBridge.stop();
-    resolveDetect?.();
-    await eventsPromise;
+    try {
+      const eventsPair = createMockSsePair({
+        req: { url: "/herdr-core/events" },
+      });
+      const eventsPromise = slowBridge.handleDelegatedHttpRequest(
+        eventsPair.req as unknown as IncomingMessage,
+        eventsPair.res as unknown as ServerResponse,
+        "/events",
+        "",
+      );
+      await flushMicrotasks();
+      await slowBridge.stop();
+      resolveDetect?.();
+      await eventsPromise;
 
-    expect(eventsPair.res.statusCode).toBe(503);
-    expect(connectSpy).not.toHaveBeenCalled();
+      expect(eventsPair.res.statusCode).toBe(503);
+      expect(connectSpy).not.toHaveBeenCalled();
+    } finally {
+      await slowBridge.stop();
+    }
   });
 
   it("enforces MAX_ACTIVE_SSE_STREAMS cap with exact 503 TOO_MANY_STREAMS shape and frees slot on close", async () => {
@@ -484,107 +510,114 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
     const bridge = new HerdrCoreLocalBridge({
       requestDaemon,
       conversationStreamIntervalMs: 1_000,
+      uxTickIntervalMs: 60_000,
       dialTargetOverride: () => ({}),
       log: silentLog,
     });
+    await bridge.start();
+    const baseTimers = vi.getTimerCount();
 
-    const eventPairs: {
-      readonly req: MockSseRequest;
-      readonly res: MockSseResponse;
-    }[] = [];
-    const convPairs: {
-      readonly req: MockSseRequest;
-      readonly res: MockSseResponse;
-    }[] = [];
+    try {
+      const eventPairs: {
+        readonly req: MockSseRequest;
+        readonly res: MockSseResponse;
+      }[] = [];
+      const convPairs: {
+        readonly req: MockSseRequest;
+        readonly res: MockSseResponse;
+      }[] = [];
 
-    // Open 10 /events streams + 6 /terminal/conversation/stream streams = 16 total.
-    const eventsCount = 10;
-    const convCount = MAX_ACTIVE_SSE_STREAMS - eventsCount;
+      // Open 10 /events streams + 6 /terminal/conversation/stream streams = 16 total.
+      const eventsCount = 10;
+      const convCount = MAX_ACTIVE_SSE_STREAMS - eventsCount;
 
-    for (let i = 0; i < eventsCount; i += 1) {
-      const pair = createMockSsePair({ req: { url: "/herdr-core/events" } });
-      eventPairs.push(pair);
+      for (let i = 0; i < eventsCount; i += 1) {
+        const pair = createMockSsePair({ req: { url: "/herdr-core/events" } });
+        eventPairs.push(pair);
+        await bridge.handleDelegatedHttpRequest(
+          pair.req as unknown as IncomingMessage,
+          pair.res as unknown as ServerResponse,
+          "/events",
+          "",
+        );
+        expect(pair.res.statusCode).toBe(200);
+      }
+
+      for (let i = 0; i < convCount; i += 1) {
+        const pair = createMockSsePair();
+        convPairs.push(pair);
+        await bridge.handleDelegatedHttpRequest(
+          pair.req as unknown as IncomingMessage,
+          pair.res as unknown as ServerResponse,
+          "/terminal/conversation/stream",
+          `?address=t-${i}`,
+        );
+        expect(pair.res.statusCode).toBe(200);
+      }
+
+      expect(requestDaemon).toHaveBeenCalledTimes(convCount);
+      expect(vi.getTimerCount()).toBe(baseTimers + convCount);
+
+      // 17th /terminal/conversation/stream returns 503 TOO_MANY_STREAMS.
+      const overflowConv = createMockSsePair();
       await bridge.handleDelegatedHttpRequest(
-        pair.req as unknown as IncomingMessage,
-        pair.res as unknown as ServerResponse,
+        overflowConv.req as unknown as IncomingMessage,
+        overflowConv.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-17",
+      );
+      expect(overflowConv.res.statusCode).toBe(503);
+      expect(JSON.parse(overflowConv.res.chunks.join(""))).toEqual({
+        error: {
+          code: "TOO_MANY_STREAMS",
+          message: "Too many active herdr-core event streams.",
+        },
+      });
+      expect(requestDaemon).toHaveBeenCalledTimes(convCount);
+      expect(vi.getTimerCount()).toBe(baseTimers + convCount);
+
+      // 17th /events also sees the shared cap and returns 503 TOO_MANY_STREAMS.
+      const overflowEvents = createMockSsePair({
+        req: { url: "/herdr-core/events" },
+      });
+      await bridge.handleDelegatedHttpRequest(
+        overflowEvents.req as unknown as IncomingMessage,
+        overflowEvents.res as unknown as ServerResponse,
         "/events",
         "",
       );
-      expect(pair.res.statusCode).toBe(200);
-    }
+      expect(overflowEvents.res.statusCode).toBe(503);
+      expect(JSON.parse(overflowEvents.res.chunks.join(""))).toEqual({
+        error: {
+          code: "TOO_MANY_STREAMS",
+          message: "Too many active herdr-core event streams.",
+        },
+      });
 
-    for (let i = 0; i < convCount; i += 1) {
-      const pair = createMockSsePair();
-      convPairs.push(pair);
+      // Closing one /events stream frees a slot for /terminal/conversation/stream.
+      eventPairs[0]!.res.emit("close");
+      const nextConv = createMockSsePair();
       await bridge.handleDelegatedHttpRequest(
-        pair.req as unknown as IncomingMessage,
-        pair.res as unknown as ServerResponse,
+        nextConv.req as unknown as IncomingMessage,
+        nextConv.res as unknown as ServerResponse,
         "/terminal/conversation/stream",
-        `?address=t-${i}`,
+        "?address=t-after-close",
       );
-      expect(pair.res.statusCode).toBe(200);
-    }
+      expect(nextConv.res.statusCode).toBe(200);
+      expect(requestDaemon).toHaveBeenCalledTimes(convCount + 1);
 
-    expect(requestDaemon).toHaveBeenCalledTimes(convCount);
-    expect(vi.getTimerCount()).toBe(convCount);
-
-    // 17th /terminal/conversation/stream returns 503 TOO_MANY_STREAMS.
-    const overflowConv = createMockSsePair();
-    await bridge.handleDelegatedHttpRequest(
-      overflowConv.req as unknown as IncomingMessage,
-      overflowConv.res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t-17",
-    );
-    expect(overflowConv.res.statusCode).toBe(503);
-    expect(JSON.parse(overflowConv.res.chunks.join(""))).toEqual({
-      error: {
-        code: "TOO_MANY_STREAMS",
-        message: "Too many active herdr-core event streams.",
-      },
-    });
-    expect(requestDaemon).toHaveBeenCalledTimes(convCount);
-    expect(vi.getTimerCount()).toBe(convCount);
-
-    // 17th /events also sees the shared cap and returns 503 TOO_MANY_STREAMS.
-    const overflowEvents = createMockSsePair({
-      req: { url: "/herdr-core/events" },
-    });
-    await bridge.handleDelegatedHttpRequest(
-      overflowEvents.req as unknown as IncomingMessage,
-      overflowEvents.res as unknown as ServerResponse,
-      "/events",
-      "",
-    );
-    expect(overflowEvents.res.statusCode).toBe(503);
-    expect(JSON.parse(overflowEvents.res.chunks.join(""))).toEqual({
-      error: {
-        code: "TOO_MANY_STREAMS",
-        message: "Too many active herdr-core event streams.",
-      },
-    });
-
-    // Closing one /events stream frees a slot for /terminal/conversation/stream.
-    eventPairs[0]!.res.emit("close");
-    const nextConv = createMockSsePair();
-    await bridge.handleDelegatedHttpRequest(
-      nextConv.req as unknown as IncomingMessage,
-      nextConv.res as unknown as ServerResponse,
-      "/terminal/conversation/stream",
-      "?address=t-after-close",
-    );
-    expect(nextConv.res.statusCode).toBe(200);
-    expect(requestDaemon).toHaveBeenCalledTimes(convCount + 1);
-
-    // Stopping the bridge cleanly closes every remaining delegated stream.
-    await bridge.stop();
-    expect(vi.getTimerCount()).toBe(0);
-    expect(closedSessions.length).toBe(eventsCount);
-    for (const pair of [...convPairs, nextConv]) {
-      expect(pair.res.writableEnded).toBe(true);
-    }
-    for (const pair of eventPairs.slice(1)) {
-      expect(pair.res.writableEnded).toBe(true);
+      // Stopping the bridge cleanly closes every remaining delegated stream.
+      await bridge.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(closedSessions.length).toBe(eventsCount);
+      for (const pair of [...convPairs, nextConv]) {
+        expect(pair.res.writableEnded).toBe(true);
+      }
+      for (const pair of eventPairs.slice(1)) {
+        expect(pair.res.writableEnded).toBe(true);
+      }
+    } finally {
+      await bridge.stop();
     }
   });
 
@@ -868,32 +901,38 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
 
     const bridge = new HerdrCoreLocalBridge({
       dialTargetOverride: () => ({}),
+      uxTickIntervalMs: 60_000,
       log: silentLog,
     });
+    await bridge.start();
 
-    const pair = createMockSsePair({ req: { url: "/herdr-core/events" } });
-    const eventsPromise = bridge.handleDelegatedHttpRequest(
-      pair.req as unknown as IncomingMessage,
-      pair.res as unknown as ServerResponse,
-      "/events",
-      "",
-    );
-    await flushMicrotasks();
-    expect(connectSignal?.aborted).toBe(false);
+    try {
+      const pair = createMockSsePair({ req: { url: "/herdr-core/events" } });
+      const eventsPromise = bridge.handleDelegatedHttpRequest(
+        pair.req as unknown as IncomingMessage,
+        pair.res as unknown as ServerResponse,
+        "/events",
+        "",
+      );
+      await flushMicrotasks();
+      expect(connectSignal?.aborted).toBe(false);
 
-    await bridge.stop();
-    await eventsPromise;
+      await bridge.stop();
+      await eventsPromise;
 
-    expect(connectSignal?.aborted).toBe(true);
-    expect(pair.res.statusCode).toBe(503);
-    expect(pair.res.writeHead).toHaveBeenCalledTimes(1);
-    expect(pair.res.end).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(pair.res.chunks.join(""))).toEqual({
-      error: {
-        code: "HERDR_CORE_RECONNECTING",
-        message: "herdr-core event stream closed for reconnect.",
-      },
-    });
+      expect(connectSignal?.aborted).toBe(true);
+      expect(pair.res.statusCode).toBe(503);
+      expect(pair.res.writeHead).toHaveBeenCalledTimes(1);
+      expect(pair.res.end).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(pair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_RECONNECTING",
+          message: "herdr-core event stream closed for reconnect.",
+        },
+      });
+    } finally {
+      await bridge.stop();
+    }
   });
 
   it("closes active SSE streams on OS resume via shared #closeAllSseStreams() while keeping the bridge usable", async () => {
@@ -1237,6 +1276,224 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
     } finally {
       await bridge.stop();
       rmSync(uxStateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes delayed server.listen across concurrent start1() -> stop() -> start2() on a fixed port without EADDRINUSE", async () => {
+    // Reserve an available port, then close the probe server so the bridge can bind it.
+    const probe = net.createServer();
+    const fixedPort = await new Promise<number>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        probe.off("error", reject);
+        resolve((probe.address() as AddressInfo).port);
+      });
+    });
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const requestDaemon = createStaticConversationDaemon("Lifecycle 2 stream");
+    const bridge = new HerdrCoreLocalBridge({
+      port: fixedPort,
+      requestDaemon,
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    const originalListen = http.Server.prototype.listen;
+    let delayedFirstListen = false;
+    let releaseFirstListen: (() => void) | undefined;
+    const listenSpy = vi
+      .spyOn(http.Server.prototype, "listen")
+      .mockImplementation(function (this: http.Server, ...args: unknown[]) {
+        if (!delayedFirstListen) {
+          delayedFirstListen = true;
+          releaseFirstListen = () => {
+            (originalListen as (...a: unknown[]) => http.Server).apply(
+              this,
+              args,
+            );
+          };
+          return this;
+        }
+        return (originalListen as (...a: unknown[]) => http.Server).apply(
+          this,
+          args,
+        );
+      });
+
+    try {
+      const start1Promise = bridge.start();
+      await flushMicrotasks();
+      expect(releaseFirstListen).toBeDefined();
+
+      // Stop cancels start1 and must await start1 teardown before completing.
+      const stopPromise = bridge.stop();
+
+      // Concurrently start2 on the same fixed port; it must wait until stop (and start1) finish.
+      let start2Settled = false;
+      const start2Promise = bridge.start().then((port) => {
+        start2Settled = true;
+        return port;
+      });
+      await flushMicrotasks();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(start2Settled).toBe(false);
+
+      // Release start1's delayed listen; start1 must close its server and abort cleanly,
+      // then stop resolves, then start2 binds the exact same fixedPort without EADDRINUSE.
+      releaseFirstListen?.();
+
+      await expect(start1Promise).rejects.toThrow(
+        "HerdrCoreLocalBridge stopped during start",
+      );
+      await stopPromise;
+      const boundPort = await start2Promise;
+      expect(boundPort).toBe(fixedPort);
+      expect(bridge.running()).toBe(true);
+
+      // Lifecycle-2 delegated SSE stream opens and stays alive after stopPromise settled.
+      const pair2 = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        pair2.req as unknown as IncomingMessage,
+        pair2.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-fixed-port",
+      );
+      expect(pair2.res.statusCode).toBe(200);
+      expect(pair2.res.writableEnded).toBe(false);
+      expect(pair2.res.chunks.join("")).toContain("Lifecycle 2 stream");
+
+      const callsAfterOpen = requestDaemon.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 80));
+      expect(pair2.res.writableEnded).toBe(false);
+      expect(requestDaemon.mock.calls.length).toBeGreaterThan(callsAfterOpen);
+    } finally {
+      listenSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("completes chained concurrent start1() -> stop1() -> start2() -> stop2() without deadlock", async () => {
+    const bridge = new HerdrCoreLocalBridge({
+      log: silentLog,
+    });
+
+    const originalListen = http.Server.prototype.listen;
+    let delayedFirstListen = false;
+    let releaseFirstListen: (() => void) | undefined;
+    const listenSpy = vi
+      .spyOn(http.Server.prototype, "listen")
+      .mockImplementation(function (this: http.Server, ...args: unknown[]) {
+        if (!delayedFirstListen) {
+          delayedFirstListen = true;
+          releaseFirstListen = () => {
+            (originalListen as (...a: unknown[]) => http.Server).apply(
+              this,
+              args,
+            );
+          };
+          return this;
+        }
+        return (originalListen as (...a: unknown[]) => http.Server).apply(
+          this,
+          args,
+        );
+      });
+
+    try {
+      const start1 = bridge.start();
+      await flushMicrotasks();
+      const stop1 = bridge.stop();
+      const start2 = bridge.start();
+      const stop2 = bridge.stop();
+
+      releaseFirstListen?.();
+
+      await expect(start1).rejects.toThrow(
+        "HerdrCoreLocalBridge stopped during start",
+      );
+      await stop1;
+      await expect(start2).rejects.toThrow(
+        "HerdrCoreLocalBridge stopped during start",
+      );
+      await stop2;
+      expect(bridge.running()).toBe(false);
+    } finally {
+      listenSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("rejects delegated SSE with 503 and leaves bridge non-running after a failed initial start()", async () => {
+    const blocker = net.createServer();
+    const occupiedPort = await new Promise<number>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, "127.0.0.1", () => {
+        blocker.off("error", reject);
+        resolve((blocker.address() as AddressInfo).port);
+      });
+    });
+
+    const requestDaemon = createStaticConversationDaemon("Should never stream");
+    const connectSpy = vi.spyOn(HerdrCoreFramedSession, "connect");
+    const bridge = new HerdrCoreLocalBridge({
+      port: occupiedPort,
+      requestDaemon,
+      dialTargetOverride: () => ({}),
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    try {
+      expect(bridge.running()).toBe(false);
+
+      // Pre-start delegated request must also be rejected consistently with running() === false.
+      const preStartPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        preStartPair.req as unknown as IncomingMessage,
+        preStartPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-pre-start",
+      );
+      expect(preStartPair.res.statusCode).toBe(503);
+      expect(requestDaemon).not.toHaveBeenCalled();
+
+      // Initial start() fails with EADDRINUSE against occupiedPort.
+      await expect(bridge.start()).rejects.toThrow();
+      expect(bridge.running()).toBe(false);
+
+      // Delegated /terminal/conversation/stream MUST return 503 (never 200) and not leak timers or streams.
+      const convPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        convPair.req as unknown as IncomingMessage,
+        convPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-after-fail",
+      );
+      expect(convPair.res.statusCode).toBe(503);
+      expect(JSON.parse(convPair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "Local herdr-core bridge is stopped.",
+        },
+      });
+      expect(requestDaemon).not.toHaveBeenCalled();
+
+      // Delegated /events MUST also return 503 without dialing herdr-core.
+      const eventsPair = createMockSsePair({
+        req: { url: "/herdr-core/events" },
+      });
+      await bridge.handleDelegatedHttpRequest(
+        eventsPair.req as unknown as IncomingMessage,
+        eventsPair.res as unknown as ServerResponse,
+        "/events",
+        "",
+      );
+      expect(eventsPair.res.statusCode).toBe(503);
+      expect(connectSpy).not.toHaveBeenCalled();
+    } finally {
+      await bridge.stop();
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
     }
   });
 });

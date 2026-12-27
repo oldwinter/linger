@@ -783,7 +783,7 @@ export class HerdrCoreLocalBridge {
   #uxTickTimer: ReturnType<typeof setInterval> | undefined;
   #uxTickRunning = false;
   #lifecycleEpoch = 0;
-  #running = true;
+  #running = false;
   #startPromise: Promise<number> | undefined;
   #stopPromise: Promise<void> | undefined;
 
@@ -813,7 +813,11 @@ export class HerdrCoreLocalBridge {
   }
 
   running(): boolean {
-    return this.#server !== undefined && this.#listenPort !== undefined;
+    return (
+      this.#running &&
+      this.#server !== undefined &&
+      this.#listenPort !== undefined
+    );
   }
 
   port(): number | undefined {
@@ -954,6 +958,31 @@ export class HerdrCoreLocalBridge {
     };
   }
 
+  async #closeHttpServer(
+    server: http.Server,
+    sockets: Iterable<Duplex>,
+  ): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      try {
+        server.close(() => finish());
+      } catch {
+        finish();
+      }
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+      for (const socket of sockets) {
+        if (!socket.destroyed) socket.destroy();
+      }
+    });
+  }
+
   async start(): Promise<number> {
     if (this.#startPromise) {
       return this.#startPromise;
@@ -962,19 +991,19 @@ export class HerdrCoreLocalBridge {
       return this.#listenPort;
     }
 
-    const requestedEpoch = this.#lifecycleEpoch;
+    const prevStop = this.#stopPromise;
+    const startEpoch = ++this.#lifecycleEpoch;
     const runStart = (async (): Promise<number> => {
-      while (this.#stopPromise) {
-        await this.#stopPromise;
+      if (prevStop) {
+        await prevStop;
       }
-      if (this.#lifecycleEpoch !== requestedEpoch) {
+      if (this.#lifecycleEpoch !== startEpoch) {
         throw new Error("HerdrCoreLocalBridge stopped during start");
       }
       if (this.#server && this.#listenPort !== undefined && this.#running) {
         return this.#listenPort;
       }
 
-      const startEpoch = ++this.#lifecycleEpoch;
       const server = http.createServer((req, res) => {
         void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
           this.#options.log?.warn("herdr_core.http_error", {
@@ -990,9 +1019,14 @@ export class HerdrCoreLocalBridge {
       server.maxHeadersCount = 100;
       server.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
 
+      const serverSockets = new Set<Duplex>();
       server.on("connection", (socket) => {
+        serverSockets.add(socket);
         this.#sockets.add(socket);
-        socket.once("close", () => this.#sockets.delete(socket));
+        socket.once("close", () => {
+          serverSockets.delete(socket);
+          this.#sockets.delete(socket);
+        });
       });
 
       server.on("upgrade", (req, socket, head) => {
@@ -1000,26 +1034,42 @@ export class HerdrCoreLocalBridge {
       });
 
       const listenPort = this.#options.port ?? 0;
-      const boundPort = await new Promise<number>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(listenPort, "127.0.0.1", () => {
-          server.off("error", reject);
-          const addr = server.address() as AddressInfo | null;
-          if (!addr) {
-            reject(new Error("HerdrCoreLocalBridge bound without address"));
-            return;
-          }
-          resolve(addr.port);
+      let boundPort: number;
+      try {
+        boundPort = await new Promise<number>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(listenPort, "127.0.0.1", () => {
+            server.off("error", reject);
+            const addr = server.address() as AddressInfo | null;
+            if (!addr) {
+              reject(new Error("HerdrCoreLocalBridge bound without address"));
+              return;
+            }
+            resolve(addr.port);
+          });
         });
-      });
+      } catch (error) {
+        if (server.listening) {
+          await this.#closeHttpServer(server, serverSockets);
+        }
+        for (const socket of serverSockets) {
+          this.#sockets.delete(socket);
+          if (!socket.destroyed) socket.destroy();
+        }
+        if (this.#lifecycleEpoch === startEpoch) {
+          this.#running = false;
+          this.#lifecycleEpoch += 1;
+          this.#closeAllSseStreams();
+          this.#closeAllActiveSessions();
+        }
+        throw error;
+      }
 
       if (this.#lifecycleEpoch !== startEpoch) {
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-          if (typeof server.closeAllConnections === "function") {
-            server.closeAllConnections();
-          }
-        });
+        await this.#closeHttpServer(server, serverSockets);
+        for (const socket of serverSockets) {
+          this.#sockets.delete(socket);
+        }
         throw new Error("HerdrCoreLocalBridge stopped during start");
       }
 
@@ -1027,9 +1077,9 @@ export class HerdrCoreLocalBridge {
         this.#uxV3 = this.#createUxV3Service();
         this.#uxV3Disposed = false;
       }
-      this.#running = true;
       this.#server = server;
       this.#listenPort = boundPort;
+      this.#running = true;
       const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
       if (!this.#uxTickTimer) {
         this.#uxTickTimer = setInterval(() => {
@@ -1094,6 +1144,7 @@ export class HerdrCoreLocalBridge {
   async stop(): Promise<void> {
     this.#running = false;
     const stopEpoch = ++this.#lifecycleEpoch;
+    const pendingStart = this.#startPromise;
     this.#startPromise = undefined;
     if (this.#resumeListener && this.#options.powerMonitor) {
       const listener = this.#resumeListener;
@@ -1128,22 +1179,19 @@ export class HerdrCoreLocalBridge {
       if (prevStop) {
         await prevStop;
       }
-      if (!server) return;
-
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        if (typeof server.closeAllConnections === "function") {
-          server.closeAllConnections();
-        }
-        for (const socket of sockets) {
-          if (!socket.destroyed) socket.destroy();
-        }
-      });
+      if (pendingStart) {
+        await pendingStart.catch(() => undefined);
+      }
+      if (server) {
+        await this.#closeHttpServer(server, sockets);
+      }
       if (this.#lifecycleEpoch === stopEpoch) {
         this.#closeAllSseStreams();
         this.#closeAllActiveSessions();
       }
-      this.#options.log?.info("herdr_core.bridge_stopped", {});
+      if (server) {
+        this.#options.log?.info("herdr_core.bridge_stopped", {});
+      }
     })();
 
     this.#stopPromise = runStop;
