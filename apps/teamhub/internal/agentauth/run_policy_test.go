@@ -669,3 +669,244 @@ func TestLegacySpoofedUntaintedRoomCannotBypassActiveTaintedRun1371(t *testing.T
 		})
 	}
 }
+
+func TestReadOnlySweepRouteDeniedContextEnforcesRouteParity(t *testing.T) {
+	t.Parallel()
+
+	baseCtx := context.Background()
+	deniedCtx := WithReadOnlySweepRouteDenied(baseCtx)
+	if ReadOnlySweepRouteDeniedFromContext(baseCtx) {
+		t.Fatal("ReadOnlySweepRouteDeniedFromContext(background) = true, want false")
+	}
+	if !ReadOnlySweepRouteDeniedFromContext(deniedCtx) {
+		t.Fatal("ReadOnlySweepRouteDeniedFromContext(deniedCtx) = false, want true")
+	}
+
+	sweepAuth := Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			SponsorActorID: "actor_sponsor_1",
+		},
+		PolicyMode: agentcredential.PolicyModeReadOnlySweep,
+	}
+	defaultAuth := sweepAuth
+	defaultAuth.PolicyMode = agentcredential.PolicyModeDefault
+
+	for _, action := range []string{"list_connected_apps", "web_search"} {
+		policy, ok := LookupActionPolicy(action)
+		if !ok {
+			t.Fatalf("missing policy for %q", action)
+		}
+		if !ReadOnlySweepAllowedAction(baseCtx, action) {
+			t.Fatalf("expected %q to remain allowed on non-denied routes during read_only_sweep", action)
+		}
+		if ReadOnlySweepAllowedAction(deniedCtx, action) {
+			t.Fatalf("expected %q to be denied when route policy forbids read_only_sweep", action)
+		}
+		if err := enforceActionPolicy(baseCtx, sweepAuth, action, policy); err != nil {
+			t.Fatalf("enforceActionPolicy(baseCtx, sweep, %q) = %v, want nil", action, err)
+		}
+		if err := enforceActionPolicy(deniedCtx, sweepAuth, action, policy); !errors.Is(err, ErrReadOnlySweepForbidden) {
+			t.Fatalf("enforceActionPolicy(deniedCtx, sweep, %q) = %v, want ErrReadOnlySweepForbidden", action, err)
+		}
+		if err := enforceActionPolicy(deniedCtx, defaultAuth, action, policy); err != nil {
+			t.Fatalf("enforceActionPolicy(deniedCtx, default, %q) = %v, want nil", action, err)
+		}
+	}
+}
+
+func TestResolveLegacyReadOnlySweepInTxParity2688(t *testing.T) {
+	t.Parallel()
+
+	t.Run("service nil and non-legacy edge cases", func(t *testing.T) {
+		t.Parallel()
+		var nilSvc *Service
+		if inSweep, err := nilSvc.IsLegacyReadOnlySweep(context.Background(), "th_run_signed"); inSweep || err != nil {
+			t.Fatalf("nil service non-legacy = (%v, %v), want (false, nil)", inSweep, err)
+		}
+		if inSweep, err := nilSvc.IsLegacyReadOnlySweep(context.Background(), "th_agent_legacy"); inSweep || !errors.Is(err, ErrCredentialInvalid) {
+			t.Fatalf("nil service legacy = (%v, %v), want (false, ErrCredentialInvalid)", inSweep, err)
+		}
+		if inSweep, err := New(nil).IsLegacyReadOnlySweep(context.Background(), "th_agent_legacy"); inSweep || !errors.Is(err, ErrCredentialInvalid) {
+			t.Fatalf("nil pool legacy = (%v, %v), want (false, ErrCredentialInvalid)", inSweep, err)
+		}
+	})
+
+	type sweepFixture struct {
+		name               string
+		target             Target
+		runClaim           string
+		claimStatus        string
+		claimPolicyMode    string
+		claimExecKind      string
+		claimRoomID        string
+		lookAroundStatus   string
+		hasDefaultRoomRun  bool
+		activeSweepLocalID string
+		wantInSweep        bool
+	}
+
+	cases := []sweepFixture{
+		{
+			name:             "active look around sweep with omitted headers",
+			lookAroundStatus: "running",
+			wantInSweep:      true,
+		},
+		{
+			name:              "active look around sweep blocks spoofed room header without active default run",
+			target:            Target{Kind: "room", ID: "room_spoofed"},
+			lookAroundStatus:  "running",
+			hasDefaultRoomRun: false,
+			wantInSweep:       true,
+		},
+		{
+			name:              "active look around sweep permits concurrent room run backed by active default run",
+			target:            Target{Kind: "room", ID: "room_live"},
+			lookAroundStatus:  "running",
+			hasDefaultRoomRun: true,
+			wantInSweep:       false,
+		},
+		{
+			name:             "active look around sweep permits matched active default run claim",
+			target:           Target{Kind: "room", ID: "room_live"},
+			runClaim:         "run_live_default",
+			claimStatus:      "running",
+			claimPolicyMode:  agentcredential.PolicyModeDefault,
+			claimExecKind:    "meta",
+			claimRoomID:      "room_live",
+			lookAroundStatus: "running",
+			wantInSweep:      false,
+		},
+		{
+			name:             "claimed read_only_sweep local run activates sweep mode",
+			target:           Target{Kind: "room", ID: "room_1"},
+			runClaim:         "run_sweep_1",
+			claimStatus:      "running",
+			claimPolicyMode:  agentcredential.PolicyModeReadOnlySweep,
+			claimExecKind:    "meta",
+			claimRoomID:      "room_1",
+			lookAroundStatus: "idle",
+			wantInSweep:      true,
+		},
+		{
+			name:               "active read_only_sweep local run without run claim activates sweep mode",
+			target:             Target{Kind: "room", ID: "room_1"},
+			lookAroundStatus:   "idle",
+			activeSweepLocalID: "run_sweep_local_1",
+			wantInSweep:        true,
+		},
+		{
+			name:             "inactive look around and no sweep run stays in default mode",
+			target:           Target{Kind: "room", ID: "room_1"},
+			lookAroundStatus: "succeeded",
+			wantInSweep:      false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+					switch {
+					case strings.Contains(sql, "WHERE run.run_id = $1"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							if tc.claimStatus == "" {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.claimStatus
+							*(dest[1].(*string)) = tc.claimPolicyMode
+							*(dest[2].(*string)) = tc.claimExecKind
+							*(dest[3].(*pgtype.Text)) = pgtype.Text{String: tc.claimRoomID, Valid: tc.claimRoomID != ""}
+							*(dest[4].(*pgtype.Text)) = pgtype.Text{}
+							*(dest[5].(*pgtype.Text)) = pgtype.Text{}
+							*(dest[6].(*[]byte)) = nil
+							return nil
+						}}
+					case strings.Contains(sql, "FROM agent_look_around_configs"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							if tc.lookAroundStatus == "" {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.lookAroundStatus
+							return nil
+						}}
+					case strings.Contains(sql, "AND run.policy_mode = 'default'"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							*(dest[0].(*bool)) = tc.hasDefaultRoomRun
+							return nil
+						}}
+					case strings.Contains(sql, "AND run.policy_mode = 'read_only_sweep'"):
+						return stubRunPolicyRow{scanFn: func(dest ...any) error {
+							if tc.activeSweepLocalID == "" {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.activeSweepLocalID
+							return nil
+						}}
+					default:
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					}
+				},
+			}
+
+			ctx := context.Background()
+			if tc.runClaim != "" {
+				ctx = messagecreation.WithRunClaim(ctx, tc.runClaim)
+			}
+			auth := Authorization{
+				Target:     tc.target,
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:       "tenant_1",
+					AgentID:        "agent_1",
+					AgentActorID:   "actor_agent_1",
+					AgentType:      "anotherme",
+					SponsorActorID: "actor_sponsor_1",
+				},
+			}
+			if tc.target.Kind == "room" {
+				auth.RoomID = tc.target.ID
+			}
+
+			gotInSweep, err := resolveLegacyReadOnlySweepInTx(ctx, tx, &auth)
+			if err != nil {
+				t.Fatalf("resolveLegacyReadOnlySweepInTx err=%v", err)
+			}
+			if gotInSweep != tc.wantInSweep {
+				t.Fatalf("resolveLegacyReadOnlySweepInTx = %v, want %v", gotInSweep, tc.wantInSweep)
+			}
+
+			// Verify enforceStage1LegacyRunBinding + enforceActionPolicy agree
+			// for route-denied sweep actions (list_connected_apps and web_search).
+			for _, action := range []string{"list_connected_apps", "web_search"} {
+				policy, ok := LookupActionPolicy(action)
+				if !ok {
+					t.Fatalf("missing action policy for %q", action)
+				}
+				authCopy := Authorization{
+					Target:     tc.target,
+					PolicyMode: agentcredential.PolicyModeDefault,
+					Principal:  auth.Principal,
+				}
+				if tc.target.Kind == "room" {
+					authCopy.RoomID = tc.target.ID
+				}
+				deniedCtx := WithReadOnlySweepRouteDenied(ctx)
+				if err := enforceStage1LegacyRunBinding(deniedCtx, tx, &authCopy, action, policy); err != nil {
+					t.Fatalf("enforceStage1LegacyRunBinding(%q) err=%v", action, err)
+				}
+				err := enforceActionPolicy(deniedCtx, authCopy, action, policy)
+				if tc.wantInSweep && !errors.Is(err, ErrReadOnlySweepForbidden) {
+					t.Fatalf("enforceActionPolicy(%q) = %v, want ErrReadOnlySweepForbidden", action, err)
+				}
+				if !tc.wantInSweep && err != nil {
+					t.Fatalf("enforceActionPolicy(%q) = %v, want nil", action, err)
+				}
+			}
+		})
+	}
+}
