@@ -70,6 +70,19 @@ data class BriefingNotificationPresentation(
     val redactedForLockScreen: Boolean,
 )
 
+/** Primary Play/Pause control action surfaced in notification and [BriefingScreen] (P2-5). */
+enum class BriefingPrimaryControlAction {
+    PLAY,
+    PAUSE,
+}
+
+/** Resolved UI state for [BriefingScreen]'s primary Play/Pause transport button (P2-5). */
+data class BriefingPrimaryControlState(
+    val enabled: Boolean,
+    val action: BriefingPrimaryControlAction,
+    val showSpinner: Boolean,
+)
+
 /** Background track synchronization command computed by [BriefingTrackSyncCoordinator]. */
 enum class BriefingTrackSyncCommand {
     NO_OP,
@@ -362,9 +375,10 @@ object BriefingPlaybackPolicy {
     /**
      * Pure background core-continuity predicate driven by combined
      * `(BriefingPlaybackBridge.runtime.phase, companion.briefing.{audioLoading, autoPlayRequested})`
-     * (D3):
-     * - Returns `true` while audio is actively `PLAYING`, OR while a chapter intended to play
-     *   (`audioLoading && autoPlayRequested`) is being fetched (including background `NEXT`/`PREV`).
+     * (D3 + P1-2):
+     * - Returns `true` while audio is actively `PLAYING`, while `runtimePhase == LOADING && autoPlayRequested`
+     *   (covering player prepare right after fetch completes), OR while `audioLoading && autoPlayRequested`
+     *   (actively fetching a chapter intended to play, including background `NEXT`/`PREV`).
      * - Immediately returns `false` on `PAUSED`/`STOPPED`/`IDLE` once `!(audioLoading && autoPlayRequested)`
      *   so background suspension preserves idle battery hygiene even when pausing mid-load.
      */
@@ -373,7 +387,72 @@ object BriefingPlaybackPolicy {
         audioLoading: Boolean,
         autoPlayRequested: Boolean,
     ): Boolean = runtimePhase == BriefingPlaybackPhase.PLAYING ||
+        (runtimePhase == BriefingPlaybackPhase.LOADING && autoPlayRequested) ||
         (audioLoading && autoPlayRequested)
+
+    /**
+     * Epoch-fenced completion guard (P2-4): drops stale `OnCompletion` callbacks from an outgoing
+     * chapter player after `NEXT`/`PREVIOUS` has already detached it and entered `LOADING`.
+     */
+    fun shouldHandlePlaybackCompletion(
+        callbackEpoch: Long,
+        activeEpoch: Long,
+        currentPhase: BriefingPlaybackPhase,
+    ): Boolean = callbackEpoch > 0L &&
+        callbackEpoch == activeEpoch &&
+        currentPhase == BriefingPlaybackPhase.PLAYING
+
+    /**
+     * Returns `true` when the playback notification should expose a `PAUSE` action (playing OR
+     * loading a chapter with `autoPlayRequested == true`, P2-5).
+     */
+    fun shouldShowPauseInNotification(
+        phase: BriefingPlaybackPhase,
+        autoPlayRequested: Boolean,
+    ): Boolean = phase == BriefingPlaybackPhase.PLAYING ||
+        (phase == BriefingPlaybackPhase.LOADING && autoPlayRequested)
+
+    /** Resolves notification primary toggle action (`ACTION_PAUSE` vs `ACTION_PLAY`, P2-5). */
+    fun resolveNotificationToggleAction(
+        phase: BriefingPlaybackPhase,
+        autoPlayRequested: Boolean,
+    ): String = if (shouldShowPauseInNotification(phase, autoPlayRequested)) {
+        ACTION_PAUSE
+    } else {
+        ACTION_PLAY
+    }
+
+    /**
+     * Resolves [BriefingScreen]'s primary Play/Pause button state (P2-5): while
+     * `audioLoading && autoPlayRequested`, keeps the button ENABLED as `PAUSE` so users can
+     * immediately cancel pending auto-play instead of being disabled or re-triggering load.
+     */
+    fun resolveScreenPrimaryControl(
+        isPlaying: Boolean,
+        audioLoading: Boolean,
+        autoPlayRequested: Boolean,
+    ): BriefingPrimaryControlState = when {
+        isPlaying -> BriefingPrimaryControlState(
+            enabled = true,
+            action = BriefingPrimaryControlAction.PAUSE,
+            showSpinner = false,
+        )
+        audioLoading && autoPlayRequested -> BriefingPrimaryControlState(
+            enabled = true,
+            action = BriefingPrimaryControlAction.PAUSE,
+            showSpinner = true,
+        )
+        audioLoading -> BriefingPrimaryControlState(
+            enabled = false,
+            action = BriefingPrimaryControlAction.PLAY,
+            showSpinner = true,
+        )
+        else -> BriefingPrimaryControlState(
+            enabled = true,
+            action = BriefingPrimaryControlAction.PLAY,
+            showSpinner = false,
+        )
+    }
 
     /**
      * Determines whether a background/notification chapter navigation (`NEXT`/`PREV`) should

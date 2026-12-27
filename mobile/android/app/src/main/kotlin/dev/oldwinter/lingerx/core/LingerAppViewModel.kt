@@ -100,7 +100,35 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             AttachmentImageLoader.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         }
     }
-    private val drafts = ScopedDrafts.encrypted(application, viewModelScope)
+    private val draftTouchRegistry = DraftEditorTouchRegistry()
+    private val draftStoreReader by lazy {
+        KeystoreSecretStore(
+            context = application.applicationContext,
+            prefsFile = KeystoreSecretStore.DRAFTS_PREFS_FILE,
+            keyAlias = KeystoreSecretStore.DRAFTS_KEY_ALIAS,
+            syncCommit = false,
+        )
+    }
+    private val legacyDraftStore by lazy { KeystoreSecretStore(application.applicationContext) }
+    // P2-3: Wrap ScopedDrafts persistence adapter directly in LingerAppViewModel (0 bytes diff
+    // on ScopedDrafts.kt) so completed disk writes/deletes retire pending entries in draftTouchRegistry!
+    private val drafts = ScopedDrafts(
+        scope = viewModelScope,
+        read = { key -> draftStoreReader.get(key)?.decodeToString() },
+        write = { key, text ->
+            if (text.isEmpty()) {
+                draftStoreReader.delete(key)
+            } else {
+                draftStoreReader.set(key, text.encodeToByteArray())
+            }
+            draftTouchRegistry.onPersisted(key, text)
+        },
+        deletePrefix = { prefix -> draftStoreReader.deleteByPrefix(prefix) },
+        clearStorage = {
+            draftStoreReader.clearAll()
+            legacyDraftStore.deleteByPrefix("draft.")
+        },
+    )
 
     fun beginAction(action: AdvancedAction): ActionReceipt? {
         val session = modes.current ?: return null
@@ -905,15 +933,6 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     // In-memory-only hold for external ACTION_SEND shares arriving while biometric-locked or booting.
     @Volatile private var stashedSystemShare: PendingSystemShare? = null
     private val shareConfirmInFlight = AtomicBoolean(false)
-    private val draftTouchRegistry = DraftEditorTouchRegistry()
-    private val draftStoreReader by lazy {
-        KeystoreSecretStore(
-            context = application.applicationContext,
-            prefsFile = KeystoreSecretStore.DRAFTS_PREFS_FILE,
-            keyAlias = KeystoreSecretStore.DRAFTS_KEY_ALIAS,
-            syncCommit = false,
-        )
-    }
     private val _briefingForcePrivate = MutableStateFlow(false)
     private val briefingTrackSyncCoordinator = BriefingTrackSyncCoordinator()
     private val workspaceEntrySeq = java.util.concurrent.atomic.AtomicLong(0L)
@@ -937,6 +956,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.value.core.prefs.biometricLock
 
         override fun isBriefingForcePrivate(): Boolean = _briefingForcePrivate.value
+
+        override fun isBriefingAutoPlayRequested(): Boolean = companion.briefing.value.autoPlayRequested
 
         override fun onBriefingPlayingChangedFromService(playing: Boolean) {
             companion.setBriefingPlaying(playing)
@@ -3019,7 +3040,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (!origin.canWriteRoom(roomId)) return
         draftId(roomId, origin)?.let { key ->
             drafts.edit(key, text)
-            draftTouchRegistry.recordWrite(key, drafts.open(key), text)
+            val editor = drafts.open(key)
+            draftTouchRegistry.recordWrite(key, editor, editor.value)
         }
         roomDetailsCache[roomId]?.let { cached ->
             roomDetailsCache[roomId] = cached.copy(draft = text)
@@ -3136,10 +3158,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val draftKeyForRoom = if (clearComposerDraft) draftId(roomId, origin) else null
         val editorAtSend = draftKeyForRoom?.let(drafts::open)
+        var sendDraftVersion: Long? = null
         val onResult = draftKeyForRoom?.let { key ->
             val handler = drafts.sending(key)
             val editor = editorAtSend ?: drafts.open(key)
-            draftTouchRegistry.recordWrite(key, editor, "")
+            sendDraftVersion = draftTouchRegistry.recordWrite(key, editor, "")
             handler
         }
         val cleanClientMsgId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
@@ -3155,11 +3178,36 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }, scopes = listOf("rooms", "room:$roomId"), allowed = {
             it.identityKey() == origin.identityKey() && it.canWriteRoom(roomId)
         }, observe = { result ->
-            onResult?.invoke(result)
-            if (!result.ok && draftKeyForRoom != null && editorAtSend != null &&
-                draftTouchRegistry.isTouched(draftKeyForRoom, editorAtSend)
-            ) {
-                draftTouchRegistry.recordWrite(draftKeyForRoom, editorAtSend, editorAtSend.value)
+            if (draftKeyForRoom != null) {
+                val expectedVer = sendDraftVersion
+                if (result.ok && expectedVer != null) {
+                    val stillUnmodified = draftTouchRegistry.recordClearIfVersion(
+                        key = draftKeyForRoom,
+                        expectedVersion = expectedVer,
+                    )
+                    if (stillUnmodified) {
+                        onResult?.invoke(result)
+                        val liveEditor = drafts.open(draftKeyForRoom)
+                        if (liveEditor !== editorAtSend) {
+                            // Evicted editor was reopened before send finished; bump revision so
+                            // any pending stale disk hydration cannot overwrite it back to "sent".
+                            drafts.edit(draftKeyForRoom, "")
+                            draftTouchRegistry.markTouched(draftKeyForRoom, drafts.open(draftKeyForRoom))
+                        }
+                    }
+                } else if (!result.ok && expectedVer != null) {
+                    if (draftTouchRegistry.isCurrentVersion(draftKeyForRoom, expectedVer)) {
+                        onResult?.invoke(result)
+                        val liveEditor = drafts.open(draftKeyForRoom)
+                        if (liveEditor !== editorAtSend && editorAtSend != null) {
+                            drafts.edit(draftKeyForRoom, editorAtSend.value)
+                        }
+                        val restoredEditor = drafts.open(draftKeyForRoom)
+                        draftTouchRegistry.recordWrite(draftKeyForRoom, restoredEditor, restoredEditor.value)
+                    }
+                }
+            } else {
+                onResult?.invoke(result)
             }
             observe?.invoke(result)
         }, observeAlways = { result, dispatchedToCore ->
@@ -4398,9 +4446,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             is SystemShareParseResult.Accepted -> {
-                val payload = parsed.payload
                 val state = _uiState.value
-                when (evaluateSystemShareGate(state)) {
+                val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+                val payload = SystemShareIntentPolicy.pinExpectedHost(parsed.payload, candidateHostId) ?: parsed.payload
+                when (evaluateSystemShareGate(state, pendingShare = payload)) {
                     SystemShareGateDecision.HOLD_PENDING_LOCKED,
                     SystemShareGateDecision.HOLD_PENDING_RECONNECT,
                     -> {
@@ -4410,7 +4459,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
 
-                    SystemShareGateDecision.REJECT_SIGNED_OUT -> {
+                    SystemShareGateDecision.REJECT_SIGNED_OUT,
+                    SystemShareGateDecision.REJECT_HOST_MISMATCH,
+                    -> {
                         stashedSystemShare = null
                         if (state.pendingSystemShare != null || state.pendingShareOverflow != null) {
                             _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
@@ -4640,12 +4691,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
         )
 
-    private fun evaluateSystemShareGate(state: LingerUiState): SystemShareGateDecision =
+    private fun evaluateSystemShareGate(
+        state: LingerUiState,
+        pendingShare: PendingSystemShare? = null,
+    ): SystemShareGateDecision =
         evaluateSystemShareGate(
             state = state,
             startupHostCandidate = startupHost.get(),
             reconnectInFlight = startupReconnectInFlight.get(),
             reconnectTargetHost = startupReconnectHost.get(),
+            pendingShare = pendingShare,
         )
 
     private fun reconcilePendingSystemShare(state: LingerUiState) {
@@ -4664,20 +4719,39 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        // P2-8: Pin expectedHostId as soon as active/verifying host becomes known; reject host mismatch!
+        val candidateHostId = if (state.core.demoMode) "demo" else (state.core.activeHost?.id ?: state.verifyingHost?.id)
+        val pinnedHeld = stashedSystemShare?.let { current ->
+            SystemShareIntentPolicy.pinExpectedHost(current, candidateHostId)
+        }
+        if (stashedSystemShare != null && pinnedHeld == null) {
+            stashedSystemShare = null
+            if (visible != null || state.pendingShareOverflow != null) {
+                _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
+            }
+            return
+        }
+        if (pinnedHeld != null && pinnedHeld != stashedSystemShare) {
+            stashedSystemShare = pinnedHeld
+        }
+
         val activeHeld = stashedSystemShare
         if (activeHeld == null && visible == null) return
 
-        when (evaluateSystemShareGate(state)) {
+        when (evaluateSystemShareGate(state, pendingShare = visible ?: activeHeld)) {
             SystemShareGateDecision.HOLD_PENDING_LOCKED,
             SystemShareGateDecision.HOLD_PENDING_RECONNECT,
             -> {
                 if (visible != null) {
-                    stashedSystemShare = visible
+                    val pinned = SystemShareIntentPolicy.pinExpectedHost(visible, candidateHostId)
+                    stashedSystemShare = pinned
                     _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
                 }
             }
 
-            SystemShareGateDecision.REJECT_SIGNED_OUT -> {
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            SystemShareGateDecision.REJECT_HOST_MISMATCH,
+            -> {
                 stashedSystemShare = null
                 if (visible != null || state.pendingShareOverflow != null) {
                     _uiState.update { it.copy(pendingSystemShare = null, pendingShareOverflow = null) }
@@ -5698,8 +5772,21 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ) {
                 return false
             }
-            if (!state.nativeCoreActive) return true
             if (state.core.phase == "expired") return false
+            if (!state.nativeCoreActive) {
+                // P2-7: Reject known locked/hydrated unpaired disconnected snapshots immediately even
+                // before nativeCoreActive flips true, while still holding pre-snapshot boot placeholders.
+                val hasSavedReconnect = state.verifyingHost != null ||
+                    state.core.activeHost != null ||
+                    reconnectInFlight ||
+                    startupHostCandidate != null ||
+                    reconnectTargetHost != null ||
+                    state.settingsScope.hosts.isNotEmpty()
+                val knownDisconnectedNoHost = state.core.phase == "disconnected" &&
+                    !hasSavedReconnect &&
+                    (state.lastRev > 0L || state.core.biometricLocked)
+                return !knownDisconnectedNoHost
+            }
             if (state.core.activeHost != null && state.core.hasWorkspaceOwner()) return false
             val targetHost = reconnectTargetHost ?: startupHostCandidate
             if (state.core.biometricLocked) {
@@ -5821,29 +5908,45 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         /**
-         * Pure share-gate evaluator (D8):
+         * Pure share-gate evaluator (D8 + P2-7 + P2-8):
          * - Preserves a valid same-host cold-start `verifyingHost` across lock (`HOLD_PENDING_LOCKED`)
          *   AND immediately upon biometric unlock (`HOLD_PENDING_RECONNECT`) until hydration settles.
-         * - Immediately rejects locked `expired` or `unpaired` sessions without a valid `verifyingHost`
-         *   (`REJECT_SIGNED_OUT`) instead of holding stale shares behind the lock screen.
+         * - Immediately rejects known terminal `expired` or `unpaired` snapshots even when
+         *   `nativeCoreActive == false` or `biometricLocked == true` (`REJECT_SIGNED_OUT`).
+         * - Rejects fail-closed (`REJECT_HOST_MISMATCH`) if a share pinned to `expectedHostId` A
+         *   reconciles against a different ready/verifying host B!
          */
         internal fun evaluateSystemShareGate(
             state: LingerUiState,
             startupHostCandidate: HostProfileDto?,
             reconnectInFlight: Boolean,
             reconnectTargetHost: HostProfileDto? = startupHostCandidate,
+            pendingShare: PendingSystemShare? = null,
         ): SystemShareGateDecision {
-            val reconnectPending = !state.core.demoMode && isStartupReconnectPending(
+            val activeNonExpiredHost = state.core.activeHost != null &&
+                !state.core.pairingEnded &&
+                state.core.phase != "expired"
+            val hasSavedReconnect = state.verifyingHost != null ||
+                activeNonExpiredHost ||
+                (reconnectInFlight && (reconnectTargetHost != null || startupHostCandidate != null)) ||
+                (startupHostCandidate != null && state.settingsScope.hosts.any {
+                    it.id == startupHostCandidate.id && it.hydratesTo(startupHostCandidate)
+                }) ||
+                (!state.nativeCoreActive && state.settingsScope.hosts.isNotEmpty())
+            val isKnownTerminalSignedOut = !state.core.demoMode && (
+                state.core.phase == "expired" ||
+                    (state.core.phase == "disconnected" &&
+                        !hasSavedReconnect &&
+                        (state.nativeCoreActive || state.lastRev > 0L || state.core.biometricLocked))
+                )
+            val reconnectPending = !state.core.demoMode && !isKnownTerminalSignedOut && isStartupReconnectPending(
                 state = state,
                 startupHostCandidate = startupHostCandidate,
                 reconnectInFlight = reconnectInFlight,
                 reconnectTargetHost = reconnectTargetHost,
                 allowWhileBiometricLocked = true,
             )
-            val activeNonExpiredHost = state.core.activeHost != null &&
-                !state.core.pairingEnded &&
-                state.core.phase != "expired"
-            val startupPending = !state.core.demoMode && (
+            val startupPending = !state.core.demoMode && !isKnownTerminalSignedOut && (
                 reconnectPending || (
                     state.nativeCoreActive &&
                         activeNonExpiredHost &&
@@ -5856,6 +5959,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         state.core.biometricLocked
                     )
                 )
+            val readyHostId = if (state.core.demoMode) {
+                "demo"
+            } else {
+                (state.core.activeHost?.id ?: state.verifyingHost?.id)?.trim()?.takeIf { it.isNotEmpty() }
+            }
             return SystemShareIntentPolicy.resolveGateDecision(
                 biometricLocked = state.core.biometricLocked,
                 restricted = state.restricted,
@@ -5863,6 +5971,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 isSignedIn = signedIn,
                 isStartupPending = startupPending,
                 isStartupReconnectPending = reconnectPending,
+                isKnownTerminalSignedOut = isKnownTerminalSignedOut,
+                expectedHostId = pendingShare?.expectedHostId,
+                readyHostId = readyHostId,
             )
         }
 

@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1007,5 +1008,433 @@ class SystemShareIntentPolicyTest {
             remainingChildren.size,
         )
         parentJob.cancel()
+    }
+
+    @Test
+    fun p1_1_r5_sentDraftNeverResurfacesAfter64EditorEvictionAndReopen(): Unit = runBlocking {
+        // Exact R4 schedule: flush room A's "sent" to disk -> start send -> before send callback
+        // returns, open 64 other rooms (evicting A), reopen A and hydrate stale disk "sent" into
+        // untouched editor2 -> send succeeds -> share "share" MUST yield "share" (NOT "sent\n\nshare")!
+        val disk = LinkedHashMap<String, String>()
+        val keyA = "draft.h.host1.roomA"
+        disk[keyA] = "sent"
+
+        val registry = DraftEditorTouchRegistry()
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val drafts = ScopedDrafts(
+            scope = scope,
+            read = { key -> disk[key] },
+            write = { key, text ->
+                if (text.isEmpty()) disk.remove(key) else disk[key] = text
+                registry.onPersisted(key, text)
+            },
+            io = Dispatchers.Unconfined,
+            debounceMs = 0L,
+            maxEditors = 64,
+        )
+
+        val editorAtSend = drafts.open(keyA)
+        assertEquals("sent", editorAtSend.value)
+        // Start send (ScopedDrafts.sending clears memory, disk still holds "sent" until callback)
+        val onSendResult = drafts.sending(keyA)
+        val sendVer = registry.recordWrite(keyA, editorAtSend, "")
+        assertEquals("sent", disk[keyA])
+
+        // Open 64 other rooms -> evicts room A from ScopedDrafts LRU
+        for (i in 1..64) {
+            drafts.open("draft.h.host1.other_$i")
+        }
+        // Reopen room A -> hydrates stale "sent" from disk into brand-new untouched editor2
+        val reopenedUntouched = drafts.open(keyA)
+        assertTrue(reopenedUntouched !== editorAtSend)
+        assertEquals("sent", reopenedUntouched.value)
+        assertFalse(registry.isTouched(keyA, reopenedUntouched))
+
+        // Send callback succeeds: recordClearIfVersion updates authoritative "" BEFORE disk retires
+        assertTrue(registry.recordClearIfVersion(keyA, sendVer))
+        // Even while reopenedUntouched STILL holds stale "sent" and is untouched, Priority 2
+        // (authoritative latestKnownDraft == "") MUST beat untouched liveEditorValue ("sent")!
+        val baseBeforeEditorSync = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { reopenedUntouched },
+            touchRegistry = registry,
+            readPersisted = { key -> disk[key] },
+        )
+        assertEquals("", baseBeforeEditorSync)
+        assertEquals("share", SystemShareIntentPolicy.mergeSharedTextIntoDraft(baseBeforeEditorSync, "share"))
+
+        // Also verify full ViewModel send-success flow: onSendResult deletes disk & bumps reopened editor
+        onSendResult(ActionResponseDto(ok = true))
+        drafts.edit(keyA, "")
+        registry.markTouched(keyA, drafts.open(keyA))
+        val baseAfterFullClear = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyA,
+            openCurrentEditor = { drafts.open(keyA) },
+            touchRegistry = registry,
+            readPersisted = { key -> disk[key] },
+        )
+        assertEquals("", baseAfterFullClear)
+        assertEquals("share", SystemShareIntentPolicy.mergeSharedTextIntoDraft(baseAfterFullClear, "share"))
+
+        // Second check: user types "fresh" AFTER send starts (and even after "fresh" flushes to disk
+        // and retires from latestKnownDrafts!) -> delayed send completion MUST NOT wipe "fresh"!
+        val keyB = "draft.h.host1.roomB"
+        disk[keyB] = "old"
+        val editorB1 = drafts.open(keyB)
+        drafts.sending(keyB)
+        val sendVerB = registry.recordWrite(keyB, editorB1, "")
+        for (i in 1..64) {
+            drafts.open("draft.h.host1.evictB_$i")
+        }
+        val editorB2 = drafts.open(keyB)
+        drafts.edit(keyB, "fresh")
+        registry.recordWrite(keyB, editorB2, "fresh")
+        registry.onPersisted(keyB, "fresh") // retires latestKnownDrafts[keyB], version stays bumped!
+        assertFalse(
+            "Delayed send completion MUST NOT clear newer user typing 'fresh'",
+            registry.recordClearIfVersion(keyB, sendVerB, liveEditorState = editorB2),
+        )
+        assertEquals("fresh", editorB2.value)
+        val baseB = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = keyB,
+            openCurrentEditor = { editorB2 },
+            touchRegistry = registry,
+            readPersisted = { key -> disk[key] },
+        )
+        assertEquals("fresh", baseB)
+        assertEquals("fresh\n\nshare", SystemShareIntentPolicy.mergeSharedTextIntoDraft(baseB, "share"))
+    }
+
+    @Test
+    fun p2_3_r5_draftRegistryClamps32kRetiresOnPersistAndEnforcesHardMemoryCap(): Unit = runBlocking {
+        val registry = DraftEditorTouchRegistry()
+
+        // 1. 40,000-char write is clamped safely to <= 32,768 chars (including high-surrogate boundary)
+        val oversized = "a".repeat(32_767) + "\uD83D\uDE80" + "b".repeat(8_000)
+        assertTrue(oversized.length > 40_000)
+        val editor = mutableStateOf("")
+        registry.recordWrite("draft.oversized", editor, oversized)
+        val stored = registry.latestKnownDraft("draft.oversized")
+        assertNotNull(stored)
+        assertTrue("Expected clamped length <= 32768, got ${stored!!.length}", stored.length <= 32_768)
+        assertEquals(32_767, stored.length) // cleanly drops dangling high surrogate at index 32767
+
+        // Merged base after eviction is strictly <= 32,768 chars
+        val evictedEditor = mutableStateOf("")
+        val resolvedOversized = SystemShareIntentPolicy.resolveHydratedShareDraft(
+            draftKey = "draft.oversized",
+            openCurrentEditor = { evictedEditor },
+            touchRegistry = registry,
+            readPersisted = { null },
+        )
+        assertEquals(32_767, resolvedOversized.length)
+        registry.clear()
+
+        // 2. Writing 1,024 distinct 32,768-char keys WITHOUT disk drain stays strictly under hard cap!
+        val fullDraft = "x".repeat(32_768)
+        for (i in 0 until 1_024) {
+            registry.recordWrite("draft.unflushed.$i", fullDraft)
+        }
+        assertTrue(
+            "Retained entries ${registry.retainedEntryCount()} must stay <= 128",
+            registry.retainedEntryCount() <= 128,
+        )
+        assertTrue(
+            "Retained chars ${registry.retainedCharCount()} must stay <= 2 MiB",
+            registry.retainedCharCount() <= 2L * 1024 * 1024,
+        )
+        registry.clear()
+
+        // 3. Writing 1,024 distinct 32,768-char keys WITH disk flush retirement drops retention to 0!
+        for (i in 0 until 1_024) {
+            val k = "draft.flushed.$i"
+            registry.recordWrite(k, fullDraft)
+            registry.onPersisted(k, fullDraft)
+        }
+        assertEquals(0, registry.retainedEntryCount())
+        assertEquals(0L, registry.retainedCharCount())
+
+        // 4. Stale disk persist callback MUST NOT retire a newer in-process write
+        registry.recordWrite("draft.race", "v1")
+        registry.recordWrite("draft.race", "v2")
+        registry.onPersisted("draft.race", "v1")
+        assertEquals("v2", registry.latestKnownDraft("draft.race"))
+        registry.onPersisted("draft.race", "v2")
+        assertNull(registry.latestKnownDraft("draft.race"))
+    }
+
+    @Test
+    fun p2_7_r5_rejectsKnownLockedTerminalExpiredAndUnpairedSnapshotsBeforeNativeCoreActive() {
+        val hostA = HostProfileDto(id = "host_a", name = "Studio A", accountId = "acc_a", tenantId = "ten_a")
+
+        // 1. Exact R4 schedule: nativeCoreActive == false + locked EXPIRED snapshot -> REJECT_SIGNED_OUT!
+        val lockedExpiredPreCore = LingerUiState(
+            nativeCoreActive = false,
+            lastRev = 1L,
+            verifyingHost = null,
+            core = CoreScopeDto(
+                phase = "expired",
+                biometricLocked = true,
+                activeHost = null,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = emptyList()),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedExpiredPreCore,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 2. Exact R4 schedule: nativeCoreActive == false + locked DISCONNECTED (no host, no saved candidate) -> REJECT_SIGNED_OUT!
+        val lockedUnpairedPreCore = LingerUiState(
+            nativeCoreActive = false,
+            lastRev = 1L,
+            verifyingHost = null,
+            core = CoreScopeDto(
+                phase = "disconnected",
+                biometricLocked = true,
+                activeHost = null,
+                demoMode = false,
+            ),
+            settingsScope = SettingsScopeDto(hosts = emptyList()),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedUnpairedPreCore,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+        // Even with lastRev == 0L, a locked disconnected snapshot with no saved candidate rejects immediately
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedUnpairedPreCore.copy(lastRev = 0L),
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 3. Pre-snapshot cold-boot placeholder (nativeCoreActive=false, lastRev=0, unlocked, disconnected) -> HOLD_PENDING_RECONNECT!
+        val bootPlaceholder = LingerUiState(
+            nativeCoreActive = false,
+            lastRev = 0L,
+            core = CoreScopeDto(phase = "disconnected", biometricLocked = false, activeHost = null, demoMode = false),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = bootPlaceholder,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 4. Locked cold snapshot WITH valid verifyingHost=A (even while nativeCoreActive=false) -> HOLD_PENDING_LOCKED!
+        val lockedWithVerifyingPreCore = LingerUiState(
+            nativeCoreActive = false,
+            lastRev = 1L,
+            verifyingHost = hostA.copy(accountId = null),
+            core = CoreScopeDto(phase = "connecting", biometricLocked = true, activeHost = null, demoMode = false),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedWithVerifyingPreCore,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        // 5. Exercise real WorkspaceSnapshot.merge injecting locked expired & locked disconnected (no host)
+        //    onto a cold boot placeholder while nativeCoreActive == false -> BOTH MUST return REJECT_SIGNED_OUT!
+        val mergedExpired = WorkspaceSnapshot(
+            resp = SnapshotResponseDto(
+                ok = true,
+                rev = 1L,
+                data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(
+                        CoreScopeDto(phase = "expired", biometricLocked = true, activeHost = null, demoMode = false),
+                    ),
+                ),
+            ),
+            requested = bootPlaceholder.identityKey(),
+        ).merge(bootPlaceholder)
+        assertNotNull(mergedExpired)
+        assertFalse(mergedExpired!!.nativeCoreActive)
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = mergedExpired,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+
+        val mergedDisconnected = WorkspaceSnapshot(
+            resp = SnapshotResponseDto(
+                ok = true,
+                rev = 1L,
+                data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(
+                        CoreScopeDto(phase = "disconnected", biometricLocked = true, activeHost = null, demoMode = false),
+                    ),
+                ),
+            ),
+            requested = bootPlaceholder.identityKey(),
+        ).merge(bootPlaceholder)
+        assertNotNull(mergedDisconnected)
+        assertFalse(mergedDisconnected!!.nativeCoreActive)
+        assertEquals(
+            SystemShareGateDecision.REJECT_SIGNED_OUT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = mergedDisconnected,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+            ),
+        )
+    }
+
+    @Test
+    fun p2_8_r5_pinsPendingShareToVerifyingHostAndRejectsHostMismatchOnUnlock() {
+        val hostA = HostProfileDto(id = "host_a", name = "Studio A", accountId = "acc_a", tenantId = "ten_a")
+        val hostB = HostProfileDto(id = "host_b", name = "Studio B", accountId = "acc_b", tenantId = "ten_b")
+        val idA = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_a", tenantId = "ten_a", kind = "human")),
+            account = AccountRefDto(id = "acc_a"),
+        )
+        val idB = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "act_b", tenantId = "ten_b", kind = "human")),
+            account = AccountRefDto(id = "acc_b"),
+        )
+
+        // 1. Stage share while locked on verifyingHost = A (startupReconnectInFlight = false)
+        val rawShare = PendingSystemShare(id = "share_pin_1", text = "Confidential brief")
+        val pinnedToA = SystemShareIntentPolicy.pinExpectedHost(rawShare, "host_a")
+        assertNotNull(pinnedToA)
+        assertEquals("host_a", pinnedToA!!.expectedHostId)
+
+        val lockedA = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = hostA.copy(accountId = null),
+            core = CoreScopeDto(phase = "connecting", biometricLocked = true, activeHost = null, demoMode = false),
+            settingsScope = SettingsScopeDto(hosts = emptyList()),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = lockedA,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+                pendingShare = pinnedToA,
+            ),
+        )
+
+        // 2. Unlock and reconcile directly against unblocked ready B -> MUST return REJECT_HOST_MISMATCH!
+        val readyB = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = null,
+            roomsHydratedForAlerts = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                biometricLocked = false,
+                activeHost = hostB,
+                tenantId = "ten_b",
+                identity = idB,
+                workspaceVerified = true,
+                workspaceScope = "scope_b",
+                workspaceGeneration = 1uL,
+            ),
+            settingsScope = SettingsScopeDto(hosts = listOf(hostB), activeHost = hostB),
+        )
+        assertNull("pinExpectedHost MUST fail closed on A -> B mismatch", SystemShareIntentPolicy.pinExpectedHost(pinnedToA, "host_b"))
+        assertEquals(
+            SystemShareGateDecision.REJECT_HOST_MISMATCH,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = readyB,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+                pendingShare = pinnedToA,
+            ),
+        )
+        // Reconciling pinned host A share onto Demo Mode also rejects fail-closed!
+        val demoState = LingerUiState(
+            nativeCoreActive = false,
+            roomsHydratedForAlerts = true,
+            core = CoreScopeDto(phase = "connected", demoMode = true, biometricLocked = false),
+        )
+        assertEquals(
+            SystemShareGateDecision.REJECT_HOST_MISMATCH,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = demoState,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+                pendingShare = pinnedToA,
+            ),
+        )
+
+        // 3. Unlock and reconcile against same host A with freshly hydrated accountId -> SHOW_PICKER bound to A!
+        val unlockedVerifyingA = lockedA.copy(core = lockedA.core.copy(biometricLocked = false))
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = unlockedVerifyingA,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+                pendingShare = pinnedToA,
+            ),
+        )
+        val readyA = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = null,
+            roomsHydratedForAlerts = true,
+            core = CoreScopeDto(
+                phase = "connected",
+                biometricLocked = false,
+                activeHost = hostA,
+                tenantId = "ten_a",
+                identity = idA,
+                workspaceVerified = true,
+                workspaceScope = "scope_a",
+                workspaceGeneration = 1uL,
+            ),
+            settingsScope = SettingsScopeDto(hosts = listOf(hostA), activeHost = hostA),
+        )
+        assertEquals(
+            SystemShareGateDecision.SHOW_PICKER,
+            LingerAppViewModel.evaluateSystemShareGate(
+                state = readyA,
+                startupHostCandidate = null,
+                reconnectInFlight = false,
+                reconnectTargetHost = null,
+                pendingShare = pinnedToA,
+            ),
+        )
+        val ownerKeyA = SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = false,
+            hostId = hostA.id,
+            nativeWorkspaceScope = "scope_a",
+            tenantId = "ten_a",
+            accountId = "acc_a",
+        )
+        val boundA = SystemShareIntentPolicy.bindOrValidateOwner(pinnedToA, ownerKeyA)
+        assertNotNull(boundA)
+        assertEquals(ownerKeyA, boundA!!.boundOwnerKey)
     }
 }

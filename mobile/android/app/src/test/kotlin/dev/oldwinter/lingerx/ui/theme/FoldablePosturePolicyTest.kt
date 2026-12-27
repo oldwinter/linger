@@ -507,4 +507,79 @@ class FoldablePosturePolicyTest {
         assertTrue(controller.state.value.workspacesLoaded)
         assertEquals("ws_a", controller.state.value.selectedWorkspaceId)
     }
+
+    @Test
+    fun p2_6_r5_newPositiveEntryTokenWithoutCwdAlwaysRefreshesWorkspaceList(): Unit = runBlocking {
+        val listCalls = AtomicInteger(0)
+        val firstListStarted = CompletableDeferred<Unit>()
+        val releaseFirstList = CompletableDeferred<Unit>()
+        var currentWorkspaces = listOf(
+            WorkspaceSummaryDto(id = "ws_alpha", name = "Alpha", displayPath = "/repo/alpha"),
+        )
+        val gateway = object : WorkspaceGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "workspace.list" -> {
+                    val callNum = listCalls.incrementAndGet()
+                    if (callNum == 1) {
+                        firstListStarted.complete(Unit)
+                        runBlocking { releaseFirstList.await() }
+                    }
+                    ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            WorkspaceListResponseDto(workspaces = currentWorkspaces),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkspaceController(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Default,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // 1. entryToken=1 called twice during in-flight + once after completion -> strictly 1 call (READY/ws_alpha)
+        controller.ensureWorkspacesLoaded(initialCwd = null, entryToken = 1L)
+        firstListStarted.await()
+        controller.ensureWorkspacesLoaded(initialCwd = null, entryToken = 1L)
+        assertEquals(1, listCalls.get())
+
+        releaseFirstList.complete(Unit)
+        var attempts = 0
+        while (controller.state.value.loadingWorkspaces && attempts++ < 100) Thread.sleep(10)
+        assertEquals(1, listCalls.get())
+        assertEquals(WorkspaceAccessState.READY, controller.state.value.accessState)
+        assertEquals("ws_alpha", controller.state.value.selectedWorkspaceId)
+
+        // Same entryToken=1 after completion still deduplicates (0 extra calls)
+        controller.ensureWorkspacesLoaded(initialCwd = null, entryToken = 1L)
+        assertEquals(1, listCalls.get())
+
+        // 2. Gateway changes to [ws_beta]; NEW positive entryToken=2 with initialCwd=null MUST refresh!
+        currentWorkspaces = listOf(
+            WorkspaceSummaryDto(id = "ws_beta", name = "Beta", displayPath = "/repo/beta"),
+        )
+        controller.ensureWorkspacesLoaded(initialCwd = null, entryToken = 2L)
+        attempts = 0
+        while (controller.state.value.loadingWorkspaces && attempts++ < 100) Thread.sleep(10)
+        assertEquals("New positive entryToken=2 without cwd MUST trigger 2nd workspace.list", 2, listCalls.get())
+        assertEquals(WorkspaceAccessState.READY, controller.state.value.accessState)
+        assertEquals("ws_beta", controller.state.value.selectedWorkspaceId)
+
+        // 3. Gateway returns [ws_gamma, ws_beta]; NEW entryToken=3 with initialCwd=null refreshes AND preserves ws_beta!
+        currentWorkspaces = listOf(
+            WorkspaceSummaryDto(id = "ws_gamma", name = "Gamma", displayPath = "/repo/gamma"),
+            WorkspaceSummaryDto(id = "ws_beta", name = "Beta", displayPath = "/repo/beta"),
+        )
+        controller.ensureWorkspacesLoaded(initialCwd = null, entryToken = 3L)
+        attempts = 0
+        while (controller.state.value.loadingWorkspaces && attempts++ < 100) Thread.sleep(10)
+        assertEquals(3, listCalls.get())
+        assertEquals(2, controller.state.value.workspaces.size)
+        assertEquals("Existing selection ws_beta MUST be preserved when still present", "ws_beta", controller.state.value.selectedWorkspaceId)
+    }
 }

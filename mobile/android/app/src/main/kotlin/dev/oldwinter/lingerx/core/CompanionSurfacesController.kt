@@ -266,8 +266,13 @@ class CompanionSurfacesController(
                 } ?: BriefingLatestResponseDto()
                 val session = parsed.session
                 val chapterCount = session?.manifest?.chapters?.size ?: 0
-                val prevId = _briefing.value.manifest?.id
-                val sameManifest = prevId != null && prevId == session?.manifest?.id
+                val prevManifest = _briefing.value.manifest
+                val nextManifest = session?.manifest
+                val sameManifest = prevManifest != null &&
+                    nextManifest != null &&
+                    prevManifest.id == nextManifest.id &&
+                    prevManifest.createdAt == nextManifest.createdAt &&
+                    prevManifest.chapters.map { it.index to it.title } == nextManifest.chapters.map { it.index to it.title }
                 val nextChapterIdx = when {
                     chapterCount == 0 -> 0
                     sameManifest -> _briefing.value.chapterIndex.coerceIn(0, chapterCount - 1)
@@ -277,25 +282,44 @@ class CompanionSurfacesController(
                     (session?.playback?.playbackRate ?: _briefing.value.playbackRate.toDouble()).toFloat(),
                 )
                 if (!sameManifest) {
+                    // P1-2: Different manifest invalidates any in-flight old-manifest chapter audio request!
+                    audioGen.incrementAndGet()
                     clearPrefetchedAudioCache()
                 }
                 _briefing.update { cur ->
-                    cur.copy(
-                        loading = false,
-                        loaded = true,
-                        demo = parsed.demo,
-                        hostOffline = parsed.hostOffline,
-                        error = null,
-                        context = parsed.context ?: cur.context,
-                        session = session,
-                        chapterIndex = nextChapterIdx,
-                        playbackRate = rate,
-                        audioPath = if (sameManifest) cur.audioPath else null,
-                        audioError = if (sameManifest) cur.audioError else null,
-                        isPlaying = if (sameManifest) cur.isPlaying else false,
-                        autoPlayRequested = false,
-                        controllerEpoch = epoch,
-                    )
+                    if (sameManifest) {
+                        // P1-2: Same-manifest refresh is metadata-only — preserve active chapter,
+                        // audioLoading, autoPlayRequested, audioPath, and isPlaying!
+                        cur.copy(
+                            loading = false,
+                            loaded = true,
+                            demo = parsed.demo,
+                            hostOffline = parsed.hostOffline,
+                            error = null,
+                            context = parsed.context ?: cur.context,
+                            session = session,
+                            chapterIndex = nextChapterIdx,
+                            controllerEpoch = epoch,
+                        )
+                    } else {
+                        cur.copy(
+                            loading = false,
+                            loaded = true,
+                            demo = parsed.demo,
+                            hostOffline = parsed.hostOffline,
+                            error = null,
+                            context = parsed.context ?: cur.context,
+                            session = session,
+                            chapterIndex = nextChapterIdx,
+                            playbackRate = rate,
+                            audioLoading = false,
+                            audioPath = null,
+                            audioError = null,
+                            isPlaying = false,
+                            autoPlayRequested = false,
+                            controllerEpoch = epoch,
+                        )
+                    }
                 }
             }
         }
@@ -497,49 +521,64 @@ class CompanionSurfacesController(
             put("force_refresh", forceRefresh)
         }
         scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("briefing.chapterAudio", payload)
-            withContext(mainDispatcher) {
-                if (hostEpoch.get() != epoch || audioGen.get() != gen) return@withContext
-                if (!resp.ok) {
+            var settled = false
+            try {
+                val resp = gateway.dispatch("briefing.chapterAudio", payload)
+                withContext(mainDispatcher) {
+                    if (hostEpoch.get() != epoch || audioGen.get() != gen) {
+                        settled = true
+                        return@withContext
+                    }
+                    if (!resp.ok) {
+                        _briefing.update {
+                            it.copy(
+                                audioLoading = false,
+                                audioPath = null,
+                                isPlaying = false,
+                                autoPlayRequested = false,
+                                audioError = resp.message ?: strings(R.string.companion_briefing_err_audio),
+                            )
+                        }
+                        settled = true
+                        return@withContext
+                    }
+                    val parsed = resp.data?.let {
+                        runCatching { CoreBridgeJson.decodeFromJsonElement<BriefingChapterAudioDto>(it) }.getOrNull()
+                    }
+                    if (parsed == null || parsed.path.isBlank()) {
+                        _briefing.update {
+                            it.copy(
+                                audioLoading = false,
+                                audioPath = null,
+                                isPlaying = false,
+                                autoPlayRequested = false,
+                                audioError = strings(R.string.companion_briefing_err_audio),
+                            )
+                        }
+                        settled = true
+                        return@withContext
+                    }
+                    val mime = parsed.mime.ifBlank { "audio/wav" }
+                    cachePrefetchedAudio(manifest.id, targetIdx, epoch, parsed.path, mime)
                     _briefing.update {
                         it.copy(
                             audioLoading = false,
-                            audioPath = null,
-                            isPlaying = false,
-                            autoPlayRequested = false,
-                            audioError = resp.message ?: strings(R.string.companion_briefing_err_audio),
+                            audioPath = parsed.path,
+                            audioMime = mime,
+                            audioError = null,
+                            audioReloadToken = it.audioReloadToken + 1L,
+                            controllerEpoch = epoch,
                         )
                     }
-                    return@withContext
+                    settled = true
+                    prefetchNextBriefingChapter(manifest, targetIdx, epoch)
                 }
-                val parsed = resp.data?.let {
-                    runCatching { CoreBridgeJson.decodeFromJsonElement<BriefingChapterAudioDto>(it) }.getOrNull()
-                }
-                if (parsed == null || parsed.path.isBlank()) {
-                    _briefing.update {
-                        it.copy(
-                            audioLoading = false,
-                            audioPath = null,
-                            isPlaying = false,
-                            autoPlayRequested = false,
-                            audioError = strings(R.string.companion_briefing_err_audio),
-                        )
+            } finally {
+                if (!settled && hostEpoch.get() == epoch && audioGen.get() == gen) {
+                    _briefing.update { cur ->
+                        if (cur.audioLoading) cur.copy(audioLoading = false, autoPlayRequested = false) else cur
                     }
-                    return@withContext
                 }
-                val mime = parsed.mime.ifBlank { "audio/wav" }
-                cachePrefetchedAudio(manifest.id, targetIdx, epoch, parsed.path, mime)
-                _briefing.update {
-                    it.copy(
-                        audioLoading = false,
-                        audioPath = parsed.path,
-                        audioMime = mime,
-                        audioError = null,
-                        audioReloadToken = it.audioReloadToken + 1L,
-                        controllerEpoch = epoch,
-                    )
-                }
-                prefetchNextBriefingChapter(manifest, targetIdx, epoch)
             }
         }
     }

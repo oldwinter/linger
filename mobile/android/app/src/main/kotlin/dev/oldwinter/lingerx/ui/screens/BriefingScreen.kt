@@ -123,15 +123,25 @@ fun BriefingScreen(
 
     fun togglePlayPause() {
         haptics?.tick()
+        val primaryControl = BriefingPlaybackPolicy.resolveScreenPrimaryControl(
+            isPlaying = effectiveIsPlaying,
+            audioLoading = state.audioLoading,
+            autoPlayRequested = state.autoPlayRequested,
+        )
+        if (!primaryControl.enabled) return
+        if (primaryControl.action == dev.oldwinter.lingerx.core.BriefingPrimaryControlAction.PAUSE) {
+            // P2-5: Tapping Pause during loading clears autoPlayRequested immediately and pauses
+            // service (never re-triggering chapter fetch or starting stale audio).
+            controller.setBriefingPlaying(false)
+            if (playbackRuntime.snapshot.isActive) {
+                BriefingPlaybackService.sendControlAction(context, BriefingPlaybackPolicy.ACTION_PAUSE)
+            }
+            return
+        }
         val path = state.audioPath
         val manifest = state.manifest
         if (!path.isNullOrBlank() && manifest != null && sameSourceActive && prepared) {
-            val action = if (effectiveIsPlaying) {
-                BriefingPlaybackPolicy.ACTION_PAUSE
-            } else {
-                BriefingPlaybackPolicy.ACTION_PLAY
-            }
-            BriefingPlaybackService.sendControlAction(context, action)
+            BriefingPlaybackService.sendControlAction(context, BriefingPlaybackPolicy.ACTION_PLAY)
         } else if (!path.isNullOrBlank() && manifest != null) {
             val started = BriefingPlaybackService.startOrUpdate(
                 context = context,
@@ -371,6 +381,7 @@ fun BriefingScreen(
                         durationMs = effectiveDuration,
                         isPlaying = effectiveIsPlaying,
                         audioLoading = state.audioLoading,
+                        autoPlayRequested = state.autoPlayRequested,
                         playbackRate = state.playbackRate,
                         audioError = state.audioError ?: localPlaybackError ?: playbackRuntime.errorMessage,
                         canSeek = prepared && !state.audioPath.isNullOrBlank(),
@@ -636,6 +647,7 @@ private fun BriefingNowPlayingCard(
     durationMs: Long,
     isPlaying: Boolean,
     audioLoading: Boolean,
+    autoPlayRequested: Boolean,
     playbackRate: Float,
     audioError: String?,
     canSeek: Boolean,
@@ -863,27 +875,39 @@ private fun BriefingNowPlayingCard(
                     )
                 }
 
+                val primaryControl = BriefingPlaybackPolicy.resolveScreenPrimaryControl(
+                    isPlaying = isPlaying,
+                    audioLoading = audioLoading,
+                    autoPlayRequested = autoPlayRequested,
+                )
+                val showPauseAction =
+                    primaryControl.action == dev.oldwinter.lingerx.core.BriefingPrimaryControlAction.PAUSE
                 Box(
                     modifier = Modifier
                         .size(54.dp)
                         .clip(CircleShape)
                         .background(colors.ink)
-                        .clickable(enabled = !audioLoading, role = Role.Button, onClick = onTogglePlayPause),
+                        .clickable(
+                            enabled = primaryControl.enabled,
+                            role = Role.Button,
+                            onClick = onTogglePlayPause,
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (audioLoading) {
+                    if (primaryControl.showSpinner) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(if (showPauseAction) 42.dp else 20.dp),
                             strokeWidth = 2.dp,
-                            color = colors.onPrimary,
+                            color = colors.onPrimary.copy(alpha = if (showPauseAction) 0.55f else 1f),
                         )
-                    } else {
+                    }
+                    if (!primaryControl.showSpinner || showPauseAction) {
                         TownIcon(
-                            resId = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play,
+                            resId = if (showPauseAction) R.drawable.ic_town_pause else R.drawable.ic_town_play,
                             contentDescription = stringResource(
-                                if (isPlaying) R.string.companion_briefing_pause_a11y else R.string.companion_briefing_play_a11y,
+                                if (showPauseAction) R.string.companion_briefing_pause_a11y else R.string.companion_briefing_play_a11y,
                             ),
-                            size = 22.dp,
+                            size = if (primaryControl.showSpinner) 18.dp else 22.dp,
                             tint = colors.onPrimary,
                         )
                     }

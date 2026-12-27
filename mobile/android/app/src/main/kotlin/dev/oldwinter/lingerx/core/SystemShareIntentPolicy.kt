@@ -51,6 +51,8 @@ data class PendingSystemShare(
     val droppedAttachmentCount: Int = 0,
     /** Canonical `(hostId, nativeWorkspaceScope)` owner key bound once shown in an authenticated workspace. */
     val boundOwnerKey: String? = null,
+    /** Host ID pinned when staged on a locked/reconnecting host so unlock can NEVER bind a different host (P2-8). */
+    val expectedHostId: String? = null,
 ) {
     val hasText: Boolean get() = subject.isNotBlank() || text.isNotBlank()
     val hasAttachments: Boolean get() = attachments.isNotEmpty()
@@ -122,18 +124,78 @@ enum class SystemShareGateDecision {
 
     /** Signed out, restricted (outside startup reconnect), or workspace-blocked: reject and discard cleanly. */
     REJECT_SIGNED_OUT,
+
+    /** Unlock/reconciliation settled onto a different host than the pinned verifying/active host (P2-8). */
+    REJECT_HOST_MISMATCH,
 }
 
 /**
  * Tracks explicit user edits strictly by live [MutableState] editor instance identity (`===`)
- * AND maintains an authoritative in-process map of the latest written draft per canonical key
- * (D1). If [ScopedDrafts] evicts a room from its 64-entry LRU before its queued IO flush hits
- * disk, [latestKnownDraft] returns the authoritative in-process draft without racing the flush.
+ * AND maintains a bounded, persist-retired authoritative in-process map of the latest written
+ * draft per canonical key (D1 + P1-1 + P2-3).
+ *
+ * - Every recorded draft is clamped safely to [MAX_DRAFT_CHARS] (`32,768`, surrogate-safe).
+ * - Monotonic per-key versions guard send-completion clears (`recordClearIfVersion`) so a
+ *   delayed send callback clears the sent draft without wiping newer user typing.
+ * - `onPersisted(key, text)` retires shadow entries once disk catches up to the latest write,
+ *   and hard LRU bounds ([maxEntries], [maxTotalChars]) cap peak in-memory retention even if
+ *   disk flushes lag.
  */
-class DraftEditorTouchRegistry {
+class DraftEditorTouchRegistry(
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val maxTotalChars: Long = DEFAULT_MAX_TOTAL_CHARS,
+    private val maxDraftChars: Int = MAX_DRAFT_CHARS,
+) {
+    private data class TrackedDraft(
+        val text: String,
+        val version: Long,
+    )
+
     private val lock = Any()
     private val refs = HashMap<String, WeakReference<MutableState<String>>>()
-    private val latestKnownDrafts = HashMap<String, String>()
+    private val latestKnownDrafts = LinkedHashMap<String, TrackedDraft>(16, 0.75f, true)
+    private val latestVersionByKey = LinkedHashMap<String, Long>(16, 0.75f, true)
+    private val maxVersionEntries: Int = maxOf(maxEntries * 4, 512)
+    private var totalChars: Long = 0L
+    private var nextVersion: Long = 0L
+
+    private fun clampDraft(text: String): String {
+        if (maxDraftChars <= 0 || text.length <= maxDraftChars) return text
+        var end = maxDraftChars
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        return text.substring(0, end)
+    }
+
+    private fun putEntryLocked(key: String, text: String): Long {
+        val bounded = clampDraft(text)
+        latestKnownDrafts.remove(key)?.let { old ->
+            totalChars = (totalChars - old.text.length).coerceAtLeast(0L)
+        }
+        val ver = ++nextVersion
+        latestKnownDrafts[key] = TrackedDraft(text = bounded, version = ver)
+        latestVersionByKey[key] = ver
+        totalChars += bounded.length
+        enforceCapLocked()
+        return ver
+    }
+
+    private fun enforceCapLocked() {
+        val iter = latestKnownDrafts.entries.iterator()
+        while (latestKnownDrafts.size > 1 &&
+            ((maxEntries > 0 && latestKnownDrafts.size > maxEntries) ||
+                (maxTotalChars > 0L && totalChars > maxTotalChars)) &&
+            iter.hasNext()
+        ) {
+            val oldest = iter.next()
+            totalChars = (totalChars - oldest.value.text.length).coerceAtLeast(0L)
+            iter.remove()
+        }
+        val verIter = latestVersionByKey.entries.iterator()
+        while (latestVersionByKey.size > maxVersionEntries && verIter.hasNext()) {
+            verIter.next()
+            verIter.remove()
+        }
+    }
 
     fun markTouched(key: String, editorState: MutableState<String>) {
         if (key.isBlank()) return
@@ -142,18 +204,82 @@ class DraftEditorTouchRegistry {
         }
     }
 
-    fun recordWrite(key: String, editorState: MutableState<String>, text: String) {
-        if (key.isBlank()) return
+    fun recordWrite(key: String, editorState: MutableState<String>, text: String): Long {
+        if (key.isBlank()) return 0L
         synchronized(lock) {
             refs[key] = WeakReference(editorState)
-            latestKnownDrafts[key] = text
+            return putEntryLocked(key, text)
+        }
+    }
+
+    fun recordWrite(key: String, text: String): Long {
+        if (key.isBlank()) return 0L
+        synchronized(lock) {
+            return putEntryLocked(key, text)
+        }
+    }
+
+    fun isCurrentVersion(key: String, expectedVersion: Long): Boolean {
+        if (key.isBlank() || expectedVersion <= 0L) return false
+        synchronized(lock) {
+            return latestVersionByKey[key] == expectedVersion
+        }
+    }
+
+    /**
+     * Clears [key] to `""` ONLY when no newer write has advanced its version past [expectedVersion]
+     * (P1-1), even if an intervening write was already retired from [latestKnownDrafts] by [onPersisted].
+     * If [liveEditorState] is supplied and was NOT explicitly touched since [expectedVersion]
+     * (e.g., an LRU-evicted editor reopened and hydrated stale disk text before send finished),
+     * clears that editor's value to `""` and marks it touched so stale text never resurfaces.
+     */
+    fun recordClearIfVersion(
+        key: String,
+        expectedVersion: Long,
+        liveEditorState: MutableState<String>? = null,
+    ): Boolean {
+        if (key.isBlank() || expectedVersion <= 0L) return false
+        var shouldClearUntouchedEditor = false
+        synchronized(lock) {
+            val curVersion = latestVersionByKey[key]
+            if (curVersion != expectedVersion) {
+                return false
+            }
+            putEntryLocked(key, "")
+            if (liveEditorState != null) {
+                val trackedLive = refs[key]?.get()
+                if (trackedLive !== liveEditorState) {
+                    shouldClearUntouchedEditor = true
+                    refs[key] = WeakReference(liveEditorState)
+                }
+            }
+        }
+        if (shouldClearUntouchedEditor && liveEditorState != null) {
+            liveEditorState.value = ""
+        }
+        return true
+    }
+
+    /**
+     * Retires the shadow entry for [key] once disk persistence finishes writing [persistedText],
+     * IF AND ONLY IF no newer write changed the in-process value in the meantime (P2-3).
+     */
+    fun onPersisted(key: String, persistedText: String) {
+        if (key.isBlank()) return
+        val bounded = clampDraft(persistedText)
+        synchronized(lock) {
+            val cur = latestKnownDrafts[key] ?: return
+            if (cur.text == bounded) {
+                latestKnownDrafts.remove(key)
+                totalChars = (totalChars - cur.text.length).coerceAtLeast(0L)
+            }
         }
     }
 
     fun latestKnownDraft(key: String): String? {
         if (key.isBlank()) return null
         synchronized(lock) {
-            return latestKnownDrafts[key]
+            return latestKnownDrafts[key]?.text
         }
     }
 
@@ -169,7 +295,15 @@ class DraftEditorTouchRegistry {
         if (prefix.isBlank()) return
         synchronized(lock) {
             refs.keys.removeAll { it.startsWith(prefix) }
-            latestKnownDrafts.keys.removeAll { it.startsWith(prefix) }
+            latestVersionByKey.keys.removeAll { it.startsWith(prefix) }
+            val iter = latestKnownDrafts.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.key.startsWith(prefix)) {
+                    totalChars = (totalChars - entry.value.text.length).coerceAtLeast(0L)
+                    iter.remove()
+                }
+            }
         }
     }
 
@@ -177,7 +311,18 @@ class DraftEditorTouchRegistry {
         synchronized(lock) {
             refs.clear()
             latestKnownDrafts.clear()
+            latestVersionByKey.clear()
+            totalChars = 0L
         }
+    }
+
+    internal fun retainedEntryCount(): Int = synchronized(lock) { latestKnownDrafts.size }
+    internal fun retainedCharCount(): Long = synchronized(lock) { totalChars }
+
+    companion object {
+        const val MAX_DRAFT_CHARS: Int = ScopedDrafts.DEFAULT_MAX_DRAFT_CHARS
+        const val DEFAULT_MAX_ENTRIES: Int = 128
+        const val DEFAULT_MAX_TOTAL_CHARS: Long = 2L * 1024L * 1024L
     }
 }
 
@@ -417,9 +562,22 @@ object SystemShareIntentPolicy {
         isSignedIn: Boolean,
         isStartupPending: Boolean = false,
         isStartupReconnectPending: Boolean = false,
+        isKnownTerminalSignedOut: Boolean = false,
+        expectedHostId: String? = null,
+        readyHostId: String? = null,
     ): SystemShareGateDecision {
         if (workspaceBlocked) {
             return SystemShareGateDecision.REJECT_SIGNED_OUT
+        }
+        // P2-7: Known terminal expired / unpaired snapshot rejects immediately even before nativeCoreActive == true.
+        if (isKnownTerminalSignedOut) {
+            return SystemShareGateDecision.REJECT_SIGNED_OUT
+        }
+        // P2-8: Reject fail-closed if a pending share pinned to verifying/active host A reconciles onto host B.
+        val cleanExpected = expectedHostId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanReady = readyHostId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanExpected != null && cleanReady != null && cleanExpected != cleanReady) {
+            return SystemShareGateDecision.REJECT_HOST_MISMATCH
         }
         if (isStartupReconnectPending) {
             return if (biometricLocked) {
@@ -443,6 +601,23 @@ object SystemShareIntentPolicy {
             return SystemShareGateDecision.HOLD_PENDING_RECONNECT
         }
         return SystemShareGateDecision.SHOW_PICKER
+    }
+
+    /**
+     * Pins [PendingSystemShare.expectedHostId] to [candidateHostId] when first known (e.g. locked
+     * `verifyingHost` or active host), and returns `null` (fail-closed mismatch) if [candidateHostId]
+     * differs from an already-pinned host ID (P2-8).
+     */
+    fun pinExpectedHost(
+        share: PendingSystemShare,
+        candidateHostId: String?,
+    ): PendingSystemShare? {
+        val cleanCandidate = candidateHostId?.trim()?.takeIf { it.isNotEmpty() } ?: return share
+        val existing = share.expectedHostId?.trim()?.takeIf { it.isNotEmpty() }
+        if (existing == null) {
+            return share.copy(expectedHostId = cleanCandidate)
+        }
+        return if (existing == cleanCandidate) share else null
     }
 
     /**
@@ -574,14 +749,13 @@ object SystemShareIntentPolicy {
     }
 
     /**
-     * Hydrates the target room's persisted draft before merging a system share whenever the live
-     * editor instance has NOT been explicitly touched in this session (including freshly reopened
-     * editors evicted from [ScopedDrafts]'s 64-entry LRU, D1):
-     * 1. First consults [touchRegistry]'s authoritative in-process latest-written map so an evicted
-     *    editor NEVER races [ScopedDrafts]'s queued LRU flush on disk.
-     * 2. Falls back to [readPersisted] on IO only for cold-process keys with no in-process write.
-     * 3. After IO completes, re-opens and re-checks the CURRENT live editor (`openCurrentEditor`)
-     *    and [touchRegistry] so concurrent edits or replaced editor instances always win over stale disk data.
+     * Hydrates the target room's persisted draft before merging a system share (D1 + P1-1):
+     * - Priority 1: If the current live editor was explicitly touched by the user, return its value.
+     * - Priority 2: Otherwise, if [touchRegistry] holds an authoritative in-process `latestKnownDraft`
+     *   (INCLUDING empty string `""` after send completion!), return it — never letting an untouched
+     *   stale hydrated editor override `""` or letting disk reads overtake a queued LRU flush.
+     * - Priority 3: Otherwise use non-empty untouched `liveEditorValue`, or fall back to cold IO read
+     *   with post-IO re-verification against live editor touches, authoritative writes, and replacement editors.
      */
     suspend fun resolveHydratedShareDraft(
         draftKey: String?,
@@ -593,30 +767,34 @@ object SystemShareIntentPolicy {
         val initialEditor = openCurrentEditor()
         val beforeIoValue = initialEditor?.value.orEmpty()
         val touchedBeforeIo = draftKey != null && initialEditor != null && touchRegistry.isTouched(draftKey, initialEditor)
-        if (beforeIoValue.isNotEmpty() || touchedBeforeIo) {
+        if (touchedBeforeIo) {
+            return beforeIoValue
+        }
+        if (draftKey != null) {
+            val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
+            if (knownBeforeIo != null) {
+                return knownBeforeIo
+            }
+        }
+        if (beforeIoValue.isNotEmpty()) {
             return beforeIoValue
         }
         if (draftKey == null) {
             return cachedFallback
         }
-        // D1: Authoritative in-process latest-written draft beats queued ScopedDrafts LRU flush!
-        val knownBeforeIo = touchRegistry.latestKnownDraft(draftKey)
-        if (knownBeforeIo != null) {
-            return knownBeforeIo
-        }
 
         val persisted = runCatching { readPersisted(draftKey) }.getOrNull().orEmpty()
 
-        // D1: Re-check authoritative writes AND current live editor instance after IO completes.
+        // Post-IO recheck: touched live editor -> authoritative in-process write -> concurrent typing.
+        val currentEditor = openCurrentEditor()
+        if (currentEditor != null && touchRegistry.isTouched(draftKey, currentEditor)) {
+            return currentEditor.value
+        }
         val knownAfterIo = touchRegistry.latestKnownDraft(draftKey)
         if (knownAfterIo != null) {
             return knownAfterIo
         }
-        val currentEditor = openCurrentEditor()
         if (currentEditor != null) {
-            if (touchRegistry.isTouched(draftKey, currentEditor)) {
-                return currentEditor.value
-            }
             val afterIoValue = currentEditor.value
             if (currentEditor !== initialEditor) {
                 if (afterIoValue.isNotEmpty()) {

@@ -45,6 +45,7 @@ interface BriefingPlaybackBridgeCallbacks {
     fun isBriefingBiometricLocked(): Boolean
     fun isBriefingBiometricLockEnabled(): Boolean
     fun isBriefingForcePrivate(): Boolean = false
+    fun isBriefingAutoPlayRequested(): Boolean = false
     fun onBriefingPlayingChangedFromService(playing: Boolean)
     fun onBriefingNextChapterFromService(): Boolean
     fun onBriefingPreviousChapterFromService(currentPositionMs: Long)
@@ -183,6 +184,7 @@ class BriefingPlaybackService : Service() {
     private var currentSnapshot: BriefingPlaybackSnapshot = BriefingPlaybackSnapshot()
     private var inForeground: Boolean = false
     private var lastPositionPollScheduled: Boolean = false
+    private var playbackEpoch: Long = 0L
 
     private val positionPollRunnable = object : Runnable {
         override fun run() {
@@ -403,6 +405,7 @@ class BriefingPlaybackService : Service() {
 
         val mp = MediaPlayer()
         mediaPlayer = mp
+        val sourceEpoch = ++playbackEpoch
         val fg = focusGuard
         val initResult = runCatching {
             if (fg != null) {
@@ -410,7 +413,7 @@ class BriefingPlaybackService : Service() {
             }
             mp.setDataSource(path)
             mp.setOnPreparedListener { ready ->
-                if (mediaPlayer !== ready) return@setOnPreparedListener
+                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnPreparedListener
                 prepared = true
                 val dur = ready.duration.coerceAtLeast(0)
                 // P1-4: NEVER invoke ready.playbackParams before verifying shouldPlay && audio focus!
@@ -422,9 +425,11 @@ class BriefingPlaybackService : Service() {
                         errorMessage = null,
                     )
                 }
-                if (autoPlay && currentSnapshot.phase != BriefingPlaybackPhase.PAUSED &&
-                    currentSnapshot.phase != BriefingPlaybackPhase.STOPPED
-                ) {
+                val stillAutoPlay = autoPlay &&
+                    currentSnapshot.phase != BriefingPlaybackPhase.PAUSED &&
+                    currentSnapshot.phase != BriefingPlaybackPhase.STOPPED &&
+                    (BriefingPlaybackBridge.currentCallbacks()?.isBriefingAutoPlayRequested() != false)
+                if (stillAutoPlay) {
                     startMediaPlayerWithFocus(ready)
                 } else {
                     runCatching { if (ready.isPlaying) ready.pause() }
@@ -437,10 +442,19 @@ class BriefingPlaybackService : Service() {
                 }
             }
             mp.setOnCompletionListener { ready ->
-                if (mediaPlayer !== ready) return@setOnCompletionListener
-                stopPositionPolling()
+                if (mediaPlayer !== ready ||
+                    !BriefingPlaybackPolicy.shouldHandlePlaybackCompletion(
+                        callbackEpoch = sourceEpoch,
+                        activeEpoch = playbackEpoch,
+                        currentPhase = currentSnapshot.phase,
+                    )
+                ) {
+                    return@setOnCompletionListener
+                }
                 val dur = runCatching { ready.duration.coerceAtLeast(0) }.getOrDefault(0)
                 BriefingPlaybackBridge.updateRuntime { it.copy(positionMs = dur) }
+                // P2-4: Detach outgoing player and bump playbackEpoch BEFORE advancing chapter.
+                detachOutgoingPlayerForChapterSwitch()
                 val cb = BriefingPlaybackBridge.currentCallbacks()
                 val advanced = cb?.onBriefingNextChapterFromService() ?: false
                 if (!advanced) {
@@ -455,7 +469,7 @@ class BriefingPlaybackService : Service() {
                 }
             }
             mp.setOnErrorListener { ready, _, _ ->
-                if (mediaPlayer !== ready) return@setOnErrorListener true
+                if (mediaPlayer !== ready || sourceEpoch != playbackEpoch) return@setOnErrorListener true
                 prepared = false
                 hasAudioFocus = false
                 stopPositionPolling()
@@ -603,15 +617,19 @@ class BriefingPlaybackService : Service() {
             }
 
             BriefingTransitionEffect.ADVANCE_NEXT_CHAPTER -> {
-                // D3: Invoke controller chapter advance BEFORE transitioning runtime PLAYING -> LOADING
-                // so companion.briefing atomically publishes (audioLoading=true, autoPlayRequested=true)
-                // and background core suspension NEVER fires prematurely before the fetch starts!
+                // P2-4 + D3: Immediately stop & detach outgoing player and bump playbackEpoch
+                // BEFORE invoking controller chapter advance (while runtime phase is still PLAYING)
+                // so outgoing OnCompletion can NEVER double-advance chapters AND companion.briefing
+                // atomically publishes (audioLoading=true, autoPlayRequested=true) before LOADING!
+                detachOutgoingPlayerForChapterSwitch()
                 val advanced = BriefingPlaybackBridge.currentCallbacks()?.onBriefingNextChapterFromService() ?: false
                 if (!advanced) {
                     pauseMediaPlayer(abandonFocus = true)
                 } else {
                     currentSnapshot = transition.next
-                    BriefingPlaybackBridge.updateRuntime { it.copy(snapshot = currentSnapshot) }
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
+                    }
                     if (!publishOrUpdateForegroundNotification()) {
                         stopPlaybackService(startId, notifyController = true)
                     }
@@ -620,8 +638,26 @@ class BriefingPlaybackService : Service() {
 
             BriefingTransitionEffect.REWIND_OR_PREVIOUS_CHAPTER -> {
                 val posMs = runCatching { mediaPlayer?.currentPosition?.toLong() ?: 0L }.getOrDefault(0L)
+                val switchingChapter = posMs <= 3_000L && currentSnapshot.chapterIndex > 0
+                if (switchingChapter) {
+                    detachOutgoingPlayerForChapterSwitch()
+                }
                 BriefingPlaybackBridge.currentCallbacks()?.let { cb ->
                     runCatching { cb.onBriefingPreviousChapterFromService(posMs) }
+                }
+                if (switchingChapter) {
+                    val nextPhase = if (currentSnapshot.phase == BriefingPlaybackPhase.PAUSED) {
+                        BriefingPlaybackPhase.PAUSED
+                    } else {
+                        BriefingPlaybackPhase.LOADING
+                    }
+                    currentSnapshot = transition.next.copy(phase = nextPhase)
+                    BriefingPlaybackBridge.updateRuntime {
+                        it.copy(snapshot = currentSnapshot, audioPath = null, prepared = false, positionMs = 0, durationMs = 0)
+                    }
+                    if (!publishOrUpdateForegroundNotification()) {
+                        stopPlaybackService(startId, notifyController = true)
+                    }
                 }
             }
 
@@ -704,11 +740,19 @@ class BriefingPlaybackService : Service() {
             loadingStatusLabel = getString(R.string.companion_briefing_status_loading),
         )
 
-        val isPlaying = currentSnapshot.phase == BriefingPlaybackPhase.PLAYING
-        val toggleAction = if (isPlaying) BriefingPlaybackPolicy.ACTION_PAUSE else BriefingPlaybackPolicy.ACTION_PLAY
-        val toggleIcon = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play
+        // P2-5: Expose working PAUSE control both while PLAYING and while LOADING with autoPlayRequested.
+        val autoPlayRequested = BriefingPlaybackBridge.currentCallbacks()?.isBriefingAutoPlayRequested() ?: false
+        val showPause = BriefingPlaybackPolicy.shouldShowPauseInNotification(
+            phase = currentSnapshot.phase,
+            autoPlayRequested = autoPlayRequested,
+        )
+        val toggleAction = BriefingPlaybackPolicy.resolveNotificationToggleAction(
+            phase = currentSnapshot.phase,
+            autoPlayRequested = autoPlayRequested,
+        )
+        val toggleIcon = if (showPause) R.drawable.ic_town_pause else R.drawable.ic_town_play
         val toggleLabel = getString(
-            if (isPlaying) R.string.briefing_notif_action_pause else R.string.briefing_notif_action_play,
+            if (showPause) R.string.briefing_notif_action_pause else R.string.briefing_notif_action_play,
         )
 
         val togglePi = buildControlPendingIntent(toggleAction, REQ_TOGGLE)
@@ -723,7 +767,7 @@ class BriefingPlaybackService : Service() {
             .setContentIntent(contentPi)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(presentation.visibility)
-            .setOngoing(isPlaying)
+            .setOngoing(showPause)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .addAction(toggleIcon, toggleLabel, togglePi)
@@ -737,7 +781,7 @@ class BriefingPlaybackService : Service() {
                 .setContentText(presentation.publicBody)
                 .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setOngoing(isPlaying)
+                .setOngoing(showPause)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)
                 .build()
@@ -812,11 +856,26 @@ class BriefingPlaybackService : Service() {
         }
     }
 
+    /**
+     * Immediately detaches and releases the outgoing chapter's [MediaPlayer] and bumps
+     * [playbackEpoch] so no late `OnCompletion` callback can double-advance chapters (P2-4).
+     */
+    private fun detachOutgoingPlayerForChapterSwitch() {
+        stopPositionPolling()
+        currentAudioPath = null
+        releaseMediaPlayer()
+    }
+
     private fun releaseMediaPlayer() {
+        playbackEpoch += 1L
         val mp = mediaPlayer ?: return
         mediaPlayer = null
         prepared = false
-        runCatching { if (mp.isPlaying) mp.stop() }
+        runCatching { mp.setOnCompletionListener(null) }
+        runCatching { mp.setOnPreparedListener(null) }
+        runCatching { mp.setOnErrorListener(null) }
+        runCatching { if (mp.isPlaying) mp.pause() }
+        runCatching { mp.stop() }
         runCatching { mp.reset() }
         runCatching { mp.release() }
     }
