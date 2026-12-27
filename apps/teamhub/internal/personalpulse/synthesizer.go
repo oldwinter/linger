@@ -336,15 +336,15 @@ func ideaRefinementSchema() map[string]any {
 				"items": map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
-					"required":             []string{"source_key", "title", "summary", "why_now", "suggested_first_step", "tags"},
+					"required":             []string{"source_key", "title", "summary", "why_now", "suggested_first_step", "suggestion_category", "run_prompt", "tags"},
 					"properties": map[string]any{
 						"source_key":           map[string]any{"type": "string"},
 						"title":                map[string]any{"type": "string"},
 						"summary":              map[string]any{"type": "string"},
 						"why_now":              map[string]any{"type": "string"},
 						"suggested_first_step": map[string]any{"type": "string"},
-						"suggestion_category":  map[string]any{"type": "string"},
-						"run_prompt":           map[string]any{"type": "string"},
+						"suggestion_category":  map[string]any{"type": []string{"string", "null"}},
+						"run_prompt":           map[string]any{"type": []string{"string", "null"}},
 						"tags":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					},
 				},

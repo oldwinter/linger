@@ -98,14 +98,14 @@ func fullEditionSchema() map[string]any {
 				"items": map[string]any{
 					"type":                 "object",
 					"additionalProperties": false,
-					"required":             []string{"card_key", "title", "summary", "action_label", "action_kind", "evidence_ids"},
+					"required":             []string{"card_key", "title", "summary", "action_label", "action_kind", "run_prompt", "evidence_ids"},
 					"properties": map[string]any{
 						"card_key":     map[string]any{"type": "string"},
 						"title":        map[string]any{"type": "string"},
 						"summary":      map[string]any{"type": "string"},
 						"action_label": map[string]any{"type": "string"},
 						"action_kind":  map[string]any{"type": "string"},
-						"run_prompt":   map[string]any{"type": "string"},
+						"run_prompt":   map[string]any{"type": []string{"string", "null"}},
 						"evidence_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					},
 				},
