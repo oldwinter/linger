@@ -306,11 +306,9 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		s.phase = PhaseConnecting
 		s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": s.relayPendingCode})
 	}
-	suspended := s.suspended
+	s.suspendSeq++
 	s.mu.Unlock()
-	if suspended {
-		client.SetSuspended(true)
-	}
+	s.syncSuspendTargets()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 	s.notify()
 

@@ -189,13 +189,16 @@ class GravityLowPassFilter(
  * Pure monotonic state machine for in-call Flip-to-Mute detection.
  *
  * Key invariants:
- * - Starts **disarmed** and only arms after observing upright/non-face-down orientation (`z > -3.0f`),
- *   so starting a call while the phone is already lying face-down never spuriously mutes.
+ * - Starts **disarmed** and only arms after observing upright/non-face-down orientation (`z > -3.0f`)
+ *   while unmuted, so starting a call while the phone is already lying face-down never spuriously mutes.
+ * - While `currentlyMuted` is `true`, immediately disarms (`armed = false`, `faceDownSinceMs = null`)
+ *   so unmuting remotely (e.g. via notification or BT headset) while still face-down NEVER auto-mutes
+ *   350 ms later without a fresh upright -> face-down flip.
  * - Requires sustained face-down posture (`z < -8.0f` and `hypot(x, y) < 3.5f`) continuously
  *   for at least [sustainedDurationMs] (default 350 ms) using monotonic timestamps while
  *   `armed && !currentlyMuted`, ignoring backward/jittery timestamps.
  * - Emits [FlipToMuteEvent.TRIGGER_MUTE] at most once per flip and immediately disarms until
- *   the phone returns upright (`z > -3.0f`).
+ *   the phone returns upright (`z > -3.0f`) while unmuted.
  * - Privacy invariant: picking the phone back up NEVER auto-unmutes.
  */
 class FlipToMuteDetector(
@@ -208,6 +211,11 @@ class FlipToMuteDetector(
 
     val isArmed: Boolean
         get() = armed
+
+    fun disarm() {
+        armed = false
+        faceDownSinceMs = null
+    }
 
     fun onGravitySample(
         x: Float,
@@ -225,6 +233,12 @@ class FlipToMuteDetector(
         hasTimestamp = true
         lastElapsedMs = elapsedMs
 
+        if (currentlyMuted) {
+            armed = false
+            faceDownSinceMs = null
+            return FlipToMuteEvent.NONE
+        }
+
         if (z > UPRIGHT_Z_THRESHOLD) {
             armed = true
             faceDownSinceMs = null
@@ -234,7 +248,7 @@ class FlipToMuteDetector(
         val xyMagnitude = hypot(x.toDouble(), y.toDouble()).toFloat()
         val isFaceDown = z < FACE_DOWN_Z_THRESHOLD && xyMagnitude < MAX_HORIZONTAL_XY
 
-        if (!armed || currentlyMuted || !isFaceDown) {
+        if (!armed || !isFaceDown) {
             faceDownSinceMs = null
             return FlipToMuteEvent.NONE
         }

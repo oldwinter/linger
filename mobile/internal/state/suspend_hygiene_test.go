@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -140,4 +141,94 @@ func TestAppStoreSetSuspendedPropagatesToRelayTransport(t *testing.T) {
 	store.mu.Unlock()
 	store.SetSuspended(true)
 	store.SetSuspended(false)
+}
+
+func TestAppStoreConcurrentSetSuspendedAndClientAttachConverges(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	const clientSwaps = 80
+	clients := make([]*api.Client, 0, clientSwaps)
+	for range clientSwaps {
+		c, cErr := api.NewClient(api.ClientConfig{
+			Mode:            api.AuthModeRelay,
+			HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+			PhonePrivateKey: phoneKey.Private,
+			RelayURLs:       []string{"wss://relay.example.invalid"},
+		})
+		if cErr != nil {
+			t.Fatalf("NewClient: %v", cErr)
+		}
+		clients = append(clients, c)
+	}
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	}()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Goroutine 1: simulates connectHost / PairWithRelayURI installing fresh clients
+	// and syncing suspend targets concurrently with SetSuspended edges.
+	go func() {
+		defer wg.Done()
+		<-start
+		for _, c := range clients {
+			store.mu.Lock()
+			store.client = c
+			store.suspendSeq++
+			store.mu.Unlock()
+			store.syncSuspendTargets()
+		}
+	}()
+
+	// Goroutines 2 & 3: rapid concurrent SetSuspended(true/false) storms.
+	for worker := range 2 {
+		go func(offset int) {
+			defer wg.Done()
+			<-start
+			for i := range clientSwaps * 2 {
+				store.SetSuspended((i+offset)%2 == 0)
+			}
+		}(worker)
+	}
+
+	close(start)
+	wg.Wait()
+
+	store.mu.RLock()
+	activeClient := store.client
+	store.mu.RUnlock()
+	if activeClient == nil {
+		t.Fatal("expected non-nil active client after concurrent swaps")
+	}
+	if store.Suspended() != activeClient.RelaySuspended() {
+		t.Fatalf("store/client suspend state diverged after storm: store=%v client.RelaySuspended()=%v",
+			store.Suspended(), activeClient.RelaySuspended())
+	}
+
+	// Verify explicit final resume AND explicit final suspend both converge identically.
+	store.SetSuspended(false)
+	if store.Suspended() || activeClient.RelaySuspended() {
+		t.Fatalf("expected foreground convergence: store=%v client=%v", store.Suspended(), activeClient.RelaySuspended())
+	}
+	store.SetSuspended(true)
+	if !store.Suspended() || !activeClient.RelaySuspended() {
+		t.Fatalf("expected suspended convergence: store=%v client=%v", store.Suspended(), activeClient.RelaySuspended())
+	}
 }

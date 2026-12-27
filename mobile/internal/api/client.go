@@ -279,6 +279,7 @@ type Client struct {
 
 	transport      *http.Transport
 	relayTransport *relaytransport.Transport
+	suspendMu      sync.Mutex
 	http           *http.Client
 	sseHTTP        *http.Client
 }
@@ -541,12 +542,32 @@ func (c *Client) SetSuspended(suspended bool) {
 	if c == nil {
 		return
 	}
-	if c.relayTransport != nil {
-		c.relayTransport.SetSuspended(suspended)
+	c.suspendMu.Lock()
+	defer c.suspendMu.Unlock()
+	c.mu.RLock()
+	relayTr := c.relayTransport
+	httpTr := c.transport
+	c.mu.RUnlock()
+	if relayTr != nil {
+		relayTr.SetSuspended(suspended)
 	}
-	if suspended && c.transport != nil {
-		c.transport.CloseIdleConnections()
+	if suspended && httpTr != nil {
+		httpTr.CloseIdleConnections()
 	}
+}
+
+// RelaySuspended reports whether the underlying Noise_XK relay transport is currently suspended.
+func (c *Client) RelaySuspended() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	relayTr := c.relayTransport
+	c.mu.RUnlock()
+	if relayTr == nil {
+		return false
+	}
+	return relayTr.Suspended()
 }
 
 // Close releases idle HTTP connections and terminates any live Noise_XK Relay session.

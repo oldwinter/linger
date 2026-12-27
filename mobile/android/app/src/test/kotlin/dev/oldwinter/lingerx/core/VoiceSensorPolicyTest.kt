@@ -187,12 +187,12 @@ class VoiceSensorPolicyTest {
         )
         assertFalse(detector.isArmed)
 
-        // 6. Picking phone back up upright (z > -3.0) re-arms but NEVER auto-unmutes (returns NONE)
+        // 6. Picking phone back up upright while muted NEVER auto-unmutes and stays disarmed until unmuted
         assertEquals(
             FlipToMuteEvent.NONE,
             detector.onGravitySample(x = 0.0f, y = 6.0f, z = 7.5f, elapsedMs = 4_000L, currentlyMuted = true),
         )
-        assertTrue(detector.isArmed)
+        assertFalse(detector.isArmed)
 
         // 7. Flipping face-down while already muted does NOT emit TRIGGER_MUTE
         assertEquals(
@@ -202,6 +202,71 @@ class VoiceSensorPolicyTest {
         assertEquals(
             FlipToMuteEvent.NONE,
             detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = 5_500L, currentlyMuted = true),
+        )
+
+        // 8. Unmuting upright re-arms cleanly for a subsequent intentional flip
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 6.0f, z = 7.5f, elapsedMs = 6_000L, currentlyMuted = false),
+        )
+        assertTrue(detector.isArmed)
+    }
+
+    @Test
+    fun `flip to mute disarms while muted face-down so remote unmute never auto-mutes without a fresh flip`() {
+        val detector = FlipToMuteDetector(sustainedDurationMs = 350L)
+
+        // 1. Upright while unmuted -> arms detector
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 2.0f, z = 9.5f, elapsedMs = 1_000L, currentlyMuted = false),
+        )
+        assertTrue(detector.isArmed)
+
+        // 2. User manually mutes and places phone face-down -> MUST disarm immediately
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.1f, y = 0.1f, z = -9.7f, elapsedMs = 1_500L, currentlyMuted = true),
+        )
+        assertFalse(detector.isArmed)
+
+        // 3. User taps Unmute remotely (notification / BT) while phone is still face-down for >= 500ms -> MUST stay NONE
+        for (t in 2_000L..2_700L step 100L) {
+            assertEquals(
+                FlipToMuteEvent.NONE,
+                detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = t, currentlyMuted = false),
+            )
+            assertFalse(detector.isArmed)
+        }
+
+        // 4. Returning upright while unmuted arms again, and a fresh >= 350ms flip face-down triggers mute
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 3.0f, z = 9.0f, elapsedMs = 3_000L, currentlyMuted = false),
+        )
+        assertTrue(detector.isArmed)
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = 3_200L, currentlyMuted = false),
+        )
+        assertEquals(
+            FlipToMuteEvent.TRIGGER_MUTE,
+            detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = 3_550L, currentlyMuted = false),
+        )
+        assertFalse(detector.isArmed)
+
+        // 5. Explicit disarm() handles zero-sample mute transitions cleanly
+        detector.onGravitySample(x = 0.0f, y = 0.0f, z = 9.8f, elapsedMs = 4_000L, currentlyMuted = false)
+        assertTrue(detector.isArmed)
+        detector.disarm()
+        assertFalse(detector.isArmed)
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = 4_100L, currentlyMuted = false),
+        )
+        assertEquals(
+            FlipToMuteEvent.NONE,
+            detector.onGravitySample(x = 0.0f, y = 0.0f, z = -9.8f, elapsedMs = 4_600L, currentlyMuted = false),
         )
     }
 
@@ -300,5 +365,76 @@ class VoiceSensorPolicyTest {
         )
         assertFalse(reloaded.state.value.proximityEarpieceEnabled)
         assertFalse(reloaded.state.value.flipToMuteEnabled)
+    }
+
+    // --- VoiceAudioRoutingGuard (P2-4: defer AudioManager mutation until Room + pre-call snapshot) ---
+
+    @Test
+    fun `audio routing guard defers proximity override during connecting and leaks nothing on failed connect`() {
+        val guard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+
+        // Before room attaches (CONNECTING): proximity override records preference but MUST NOT mutate AudioManager
+        assertNull(guard.onProximityOverrideChanged(forceEarpiece = true))
+        assertTrue(guard.proximityForceEarpiece)
+        assertFalse(guard.effectiveSpeakerOn())
+        assertFalse(guard.audioRoutingMutated)
+        assertFalse(guard.canMutateAudioManager())
+
+        // User speaker toggle before room attaches also defers safely
+        assertNull(guard.onUserSpeakerChanged(enabled = false))
+        assertFalse(guard.audioRoutingMutated)
+
+        // Connect fails/cancels before room creation -> zero AudioManager mutations occurred, teardown needs no restore
+        assertFalse(guard.onTeardown())
+        assertFalse(guard.proximityForceEarpiece)
+        assertFalse(guard.audioRoutingMutated)
+    }
+
+    @Test
+    fun `audio routing guard applies deferred proximity override once room attaches and restores on teardown`() {
+        val guard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+
+        // Proximity goes near during CONNECTING -> deferred
+        assertNull(guard.onProximityOverrideChanged(forceEarpiece = true))
+        assertFalse(guard.audioRoutingMutated)
+
+        // Room attaches after pre-call AudioManager snapshot is captured
+        guard.onRoomAttached(capturedPreCallState = true)
+        assertTrue(guard.canMutateAudioManager())
+
+        // Room finishes connecting -> applies deferred earpiece override (speakerOn = false)
+        assertEquals(false, guard.onRoomConnected())
+        assertTrue(guard.audioRoutingMutated)
+
+        // Moving away from ear -> immediately restores user speakerOn = true
+        assertEquals(true, guard.onProximityOverrideChanged(forceEarpiece = false))
+
+        // Duplicate override is a no-op
+        assertNull(guard.onProximityOverrideChanged(forceEarpiece = false))
+
+        // Teardown signals AudioManager restore and clears state cleanly
+        assertTrue(guard.onTeardown())
+        assertFalse(guard.roomAttached)
+        assertFalse(guard.preCallStateCaptured)
+        assertFalse(guard.audioRoutingMutated)
+        assertFalse(guard.proximityForceEarpiece)
+    }
+
+    @Test
+    fun `LiveKitVoiceMediaController defers proximity override cleanly when no room is attached`() {
+        val controller = LiveKitVoiceMediaController(
+            appContext = null,
+            hasMicPermission = { false },
+        )
+        // Proximity override while IDLE / CONNECTING before room creation must record state without mutating audio
+        controller.setProximityEarpieceOverride(true)
+        assertTrue(controller.audioRoutingGuard.proximityForceEarpiece)
+        assertFalse(controller.audioRoutingGuard.audioRoutingMutated)
+        assertFalse(controller.audioRoutingGuard.effectiveSpeakerOn())
+
+        // Disconnect clears override cleanly
+        controller.disconnect()
+        assertFalse(controller.audioRoutingGuard.proximityForceEarpiece)
+        assertFalse(controller.audioRoutingGuard.audioRoutingMutated)
     }
 }

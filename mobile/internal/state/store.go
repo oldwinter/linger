@@ -208,6 +208,8 @@ type AppStore struct {
 	recheckIdentity      bool
 	rechecking           chan struct{}
 	suspended            bool
+	suspendSeq           uint64
+	suspendApplyMu       sync.Mutex
 	biometricLocked      bool
 	rttMs                int
 	rttPinned            bool
@@ -1136,6 +1138,44 @@ func (s *AppStore) SetOnline(online bool) {
 	s.notify()
 }
 
+// Suspended reports whether the store is currently in OS background/suspended state.
+func (s *AppStore) Suspended() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.suspended
+}
+
+// syncSuspendTargets serializes delivery of the latest suspend state to the
+// active SSE stream and API/Relay client outside s.mu, re-reading until
+// suspendSeq converges so concurrent SetSuspended / connectHost / startStream
+// edges can never overwrite a newer resume with a stale suspend.
+func (s *AppStore) syncSuspendTargets() {
+	s.suspendApplyMu.Lock()
+	defer s.suspendApplyMu.Unlock()
+	for {
+		s.mu.RLock()
+		seq := s.suspendSeq
+		suspended := s.suspended
+		stream := s.stream
+		client := s.client
+		s.mu.RUnlock()
+
+		if stream != nil {
+			stream.SetSuspended(suspended)
+		}
+		if client != nil {
+			client.SetSuspended(suspended)
+		}
+
+		s.mu.RLock()
+		done := s.suspendSeq == seq
+		s.mu.RUnlock()
+		if done {
+			return
+		}
+	}
+}
+
 // SetSuspended propagates OS background/sleep transitions to the SSE engine,
 // Noise_XK relay transport keepalives, mDNS discovery browser, and biometric lock.
 func (s *AppStore) SetSuspended(suspended bool) {
@@ -1146,7 +1186,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	)
 	s.mu.Lock()
 	s.suspended = suspended
-	stream := s.stream
+	s.suspendSeq++
 	client := s.client
 	sessCtx := s.connSessionCtx
 	if suspended {
@@ -1173,15 +1213,13 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	}
 	if restartBrowser != nil {
 		go func() {
+			if restartBrowserCtx.Err() != nil {
+				return
+			}
 			_ = restartBrowser.Run(restartBrowserCtx)
 		}()
 	}
-	if stream != nil {
-		stream.SetSuspended(suspended)
-	}
-	if client != nil {
-		client.SetSuspended(suspended)
-	}
+	s.syncSuspendTargets()
 	if !suspended && client != nil {
 		if sessCtx == nil {
 			sessCtx = s.closeContext()
@@ -1469,11 +1507,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.phase = PhaseConnecting
 				s.transientError = ""
 				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": pendingCode})
-				suspended := s.suspended
+				s.suspendSeq++
 				s.mu.Unlock()
-				if suspended {
-					client.SetSuspended(true)
-				}
+				s.syncSuspendTargets()
 				s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 				s.notify()
 				connCancel()
@@ -1492,11 +1528,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.client = client
 	s.syncClientRouteLocked(client)
-	suspended := s.suspended
+	s.suspendSeq++
 	s.mu.Unlock()
-	if suspended {
-		client.SetSuspended(true)
-	}
+	s.syncSuspendTargets()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if asyncAfterPair {
@@ -2006,16 +2040,16 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		mgr.SetRoomCursor(id, s.roomBodies.applied[id])
 	}
 	online := s.online
-	suspended := s.suspended
 	s.stream = mgr
 	s.streamCancel = cancel
+	s.suspendSeq++
 	s.mu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
 
 	mgr.SetOnline(online)
-	mgr.SetSuspended(suspended)
+	s.syncSuspendTargets()
 	s.bgWG.Go(func() {
 		_ = mgr.Run(ctx)
 	})

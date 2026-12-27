@@ -449,6 +449,76 @@ internal fun computeTokenRefreshDelayMs(
 }
 
 /**
+ * Pure guard ensuring Android `AudioManager` communication routing is never mutated
+ * before an active LiveKit room attaches and pre-call audio state has been captured,
+ * and guaranteeing teardown restores audio routing whenever any mutation occurred.
+ */
+internal class VoiceAudioRoutingGuard(
+    initialSpeakerOn: Boolean = true,
+) {
+    var userSpeakerOn: Boolean = initialSpeakerOn
+        private set
+    var proximityForceEarpiece: Boolean = false
+        private set
+    var roomAttached: Boolean = false
+        private set
+    var preCallStateCaptured: Boolean = false
+        private set
+    var audioRoutingMutated: Boolean = false
+        private set
+
+    fun effectiveSpeakerOn(): Boolean =
+        if (proximityForceEarpiece) false else userSpeakerOn
+
+    fun canMutateAudioManager(): Boolean = roomAttached && preCallStateCaptured
+
+    fun onUserSpeakerChanged(enabled: Boolean): Boolean? {
+        userSpeakerOn = enabled
+        if (!canMutateAudioManager()) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onProximityOverrideChanged(forceEarpiece: Boolean): Boolean? {
+        if (proximityForceEarpiece == forceEarpiece) return null
+        proximityForceEarpiece = forceEarpiece
+        if (!canMutateAudioManager()) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onRoomAttached(capturedPreCallState: Boolean) {
+        roomAttached = true
+        if (capturedPreCallState) {
+            preCallStateCaptured = true
+        }
+    }
+
+    fun onPreCallStateCaptured() {
+        preCallStateCaptured = true
+    }
+
+    fun markAudioRoutingMutated() {
+        audioRoutingMutated = true
+    }
+
+    fun onRoomConnected(): Boolean? {
+        if (!roomAttached) return null
+        audioRoutingMutated = true
+        return effectiveSpeakerOn()
+    }
+
+    fun onTeardown(): Boolean {
+        val shouldRestore = audioRoutingMutated || preCallStateCaptured
+        roomAttached = false
+        preCallStateCaptured = false
+        audioRoutingMutated = false
+        proximityForceEarpiece = false
+        return shouldRestore
+    }
+}
+
+/**
  * Production LiveKit Android WebRTC [VoiceMediaController].
  *
  * - Demo sessions delegate seamlessly to [PreviewVoiceMediaController] so offline/demo
@@ -523,7 +593,7 @@ class LiveKitVoiceMediaController(
     private var refreshJob: Job? = null
     private var microphoneJob: Job? = null
     private var meterActive: Boolean = true
-    private var proximityForceEarpiece: Boolean = false
+    internal val audioRoutingGuard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
 
     private var savedAudioMode: Int? = null
     private var savedSpeakerphoneOn: Boolean? = null
@@ -737,19 +807,20 @@ class LiveKitVoiceMediaController(
             demoController.setSpeakerOn(enabled)
             return
         }
-        applySpeakerRouting(activeRoom, effectiveSpeakerOn())
+        val targetSpeaker = audioRoutingGuard.onUserSpeakerChanged(enabled) ?: return
+        val room = activeRoom ?: return
+        applySpeakerRouting(room, targetSpeaker)
     }
 
     override fun setProximityEarpieceOverride(forceEarpiece: Boolean) {
         checkMediaThread()
-        if (proximityForceEarpiece == forceEarpiece) return
-        proximityForceEarpiece = forceEarpiece
+        val targetSpeaker = audioRoutingGuard.onProximityOverrideChanged(forceEarpiece) ?: return
         if (usingDemo) return
-        applySpeakerRouting(activeRoom, effectiveSpeakerOn())
+        val room = activeRoom ?: return
+        applySpeakerRouting(room, targetSpeaker)
     }
 
-    private fun effectiveSpeakerOn(): Boolean =
-        if (proximityForceEarpiece) false else _state.value.speakerOn
+    private fun effectiveSpeakerOn(): Boolean = audioRoutingGuard.effectiveSpeakerOn()
 
     override fun setCaptionsVisible(visible: Boolean) {
         checkMediaThread()
@@ -875,7 +946,8 @@ class LiveKitVoiceMediaController(
                 return
             }
             activeRoom = room
-            captureAudioManagerState()
+            val captured = captureAudioManagerState()
+            audioRoutingGuard.onRoomAttached(captured)
 
             // Signals true when a recoverable disconnect requests a fresh-token reconnect,
             // or false when the session terminated cleanly/fatally.
@@ -914,7 +986,9 @@ class LiveKitVoiceMediaController(
                 }
 
                 if (generationCounter.get() != gen || activeRoom !== room) return
-                applySpeakerRouting(room, effectiveSpeakerOn())
+                audioRoutingGuard.onRoomConnected()?.let { targetSpeaker ->
+                    applySpeakerRouting(room, targetSpeaker)
+                }
                 val enabled = room.localParticipant.setMicrophoneEnabled(!_state.value.muted)
                 if (generationCounter.get() != gen || activeRoom !== room) return
                 if (!enabled && !_state.value.muted) {
@@ -1029,7 +1103,9 @@ class LiveKitVoiceMediaController(
             }
 
             is RoomEvent.Reconnected -> {
-                applySpeakerRouting(room, effectiveSpeakerOn())
+                audioRoutingGuard.onRoomConnected()?.let { targetSpeaker ->
+                    applySpeakerRouting(room, targetSpeaker)
+                }
                 _state.update { st ->
                     st.copy(
                         connected = true,
@@ -1373,8 +1449,8 @@ class LiveKitVoiceMediaController(
         }
         cancelRealJobsOnly()
         releaseActiveRoom()
-        proximityForceEarpiece = false
-        restoreAudioManagerState()
+        val shouldRestoreAudio = audioRoutingGuard.onTeardown()
+        restoreAudioManagerState(forceClearCommunicationDevice = shouldRestoreAudio)
         activeSession = null
         activeRoute = null
         activeSessionKey = null
@@ -1442,16 +1518,27 @@ class LiveKitVoiceMediaController(
         runCatching { room.release() }
     }
 
-    private fun captureAudioManagerState() {
-        if (savedAudioMode != null) return
-        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+    private fun captureAudioManagerState(): Boolean {
+        if (savedAudioMode != null || savedSpeakerphoneOn != null) {
+            audioRoutingGuard.onPreCallStateCaptured()
+            return true
+        }
+        val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
         savedAudioMode = runCatching { audioManager.mode }.getOrNull()
         @Suppress("DEPRECATION")
         savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
+        val captured = savedAudioMode != null || savedSpeakerphoneOn != null
+        if (captured) {
+            audioRoutingGuard.onPreCallStateCaptured()
+        }
+        return captured
     }
 
     private fun applySpeakerRouting(room: Room?, speakerOn: Boolean) {
-        val switchHandler = room?.audioHandler as? AudioSwitchHandler
+        if (room == null) return
+        captureAudioManagerState()
+        audioRoutingGuard.markAudioRoutingMutated()
+        val switchHandler = room.audioHandler as? AudioSwitchHandler
         if (switchHandler != null) {
             runCatching {
                 val devices = switchHandler.availableAudioDevices
@@ -1491,10 +1578,10 @@ class LiveKitVoiceMediaController(
         }
     }
 
-    private fun restoreAudioManagerState() {
+    private fun restoreAudioManagerState(forceClearCommunicationDevice: Boolean = false) {
         val mode = savedAudioMode
         val speaker = savedSpeakerphoneOn
-        if (mode == null && speaker == null) return
+        if (mode == null && speaker == null && !forceClearCommunicationDevice) return
         savedAudioMode = null
         savedSpeakerphoneOn = null
         val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return

@@ -352,18 +352,18 @@ func (t *Transport) Session() *Session {
 }
 
 // SetSuspended pauses or resumes keepalive pings on the active Noise_XK session
-// and propagates the state to any session installed while suspended.
+// and propagates the state atomically under t.mu so concurrent session installs
+// and suspend/resume edges never overwrite each other out of order.
 func (t *Transport) SetSuspended(suspended bool) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	t.suspended = suspended
-	sess := t.session
-	t.mu.Unlock()
-	if sess != nil {
-		sess.SetSuspended(suspended)
+	if t.session != nil {
+		t.session.SetSuspended(suspended)
 	}
+	t.mu.Unlock()
 }
 
 // Suspended reports whether this transport is currently suspended.
@@ -1015,15 +1015,15 @@ func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reas
 		t.lastTransition = &evCopy
 	}
 
-	suspended := t.suspended
+	// Apply current suspend state atomically under t.mu (Session.SetSuspended
+	// only acquires s.mu and never calls back into Transport) so a concurrent
+	// SetSuspended(false) cannot be overwritten by a stale post-unlock call.
+	sess.SetSuspended(t.suspended)
 	routeCb := t.onRouteChanged
 	eventCb := t.onRouteEvent
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
 
-	if suspended {
-		sess.SetSuspended(true)
-	}
 	if old != nil && old != sess {
 		go func() { _ = old.Close() }()
 	}

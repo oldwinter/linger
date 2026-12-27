@@ -163,6 +163,8 @@ class VoiceSensorController(
             if (callTransitioned || !callActive || !flipToMuteEnabled) {
                 flipDetector.reset()
                 accelLowPass.reset()
+            } else if (currentlyMuted) {
+                flipDetector.disarm()
             }
 
             wantProximity = callActive && proximityEnabled

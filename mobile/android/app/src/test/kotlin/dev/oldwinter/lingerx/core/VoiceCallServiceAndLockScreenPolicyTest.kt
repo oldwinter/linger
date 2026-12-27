@@ -3,6 +3,7 @@ package dev.oldwinter.lingerx.core
 import android.view.KeyEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -283,6 +284,385 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         VoiceCallControlBridge.unregister(cbA)
         VoiceCallControlBridge.dispatchEndCall(immediate)
         assertEquals(4, events.size)
+
+        // Foreground-failed callback dispatches cleanly
+        var fgFailedCount = 0
+        val cbFail = object : VoiceCallControlCallbacks {
+            override fun onToggleMuteFromService() = Unit
+            override fun onToggleSpeakerFromService() = Unit
+            override fun onEndCallFromService() = Unit
+            override fun onServiceForegroundFailed() { fgFailedCount += 1 }
+        }
+        VoiceCallControlBridge.register(cbFail)
+        VoiceCallControlBridge.dispatchForegroundFailed(immediate)
+        assertEquals(1, fgFailedCount)
         VoiceCallControlBridge.clearForTests()
+    }
+
+    // --- P1: Biometric App Lock decoupled from core suspension during active voice call ---
+
+    @Test
+    fun `biometric lock engages on background even with active voice call while keeping audio awake and keyguard closed`() {
+        val host = HostProfileDto(id = "h1", name = "Studio", accountId = "acc_1", tenantId = "ten_1")
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "vs_bio_1",
+            roomId = "room_1",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val liveCore = CoreScopeDto(
+            activeHost = host,
+            phase = "connected",
+            online = true,
+            workspaceVerified = true,
+            workspaceScope = "scope_1",
+            workspaceGeneration = 3uL,
+            tenantId = "ten_1",
+            identity = CurrentIdentityDto(account = AccountRefDto(id = "acc_1")),
+            prefs = AppPreferencesDto(biometricLock = true),
+        )
+        val unlockedCallUi = LingerUiState(
+            nativeCoreActive = true,
+            route = AppRoute.Voice("room_1", "Private Room", "agent_1"),
+            core = liveCore,
+            roomsScope = RoomsScopeDto(rooms = listOf(RoomListItemDto(id = "room_1", name = "Private Room"))),
+            activeRoomDetail = RoomDetailScopeDto(roomId = "room_1"),
+            activeVoiceSession = session,
+        )
+        val connectedMedia = VoiceLiveState(sessionId = "vs_bio_1", phase = VoiceSessionPhase.CONNECTED)
+
+        // 1. Backgrounding with biometricLock=true and active call MUST engage biometric lock immediately
+        assertTrue(
+            AppSuspendPolicy.shouldEngageBiometricLockOnBackground(
+                appInBackground = true,
+                biometricLockEnabled = unlockedCallUi.core.prefs.biometricLock,
+                alreadyLocked = unlockedCallUi.core.biometricLocked,
+            ),
+        )
+        // Not engaged when foreground, disabled, or already locked
+        assertFalse(AppSuspendPolicy.shouldEngageBiometricLockOnBackground(false, true, false))
+        assertFalse(AppSuspendPolicy.shouldEngageBiometricLockOnBackground(true, false, false))
+        assertFalse(AppSuspendPolicy.shouldEngageBiometricLockOnBackground(true, true, true))
+
+        // 2. Workspace is immediately scrubbed and biometricLocked=true
+        val lockedUi = unlockedCallUi.withBiometricWorkspaceLock()
+        assertTrue(lockedUi.core.biometricLocked)
+        assertFalse(lockedUi.core.hasWorkspaceOwner())
+        assertTrue(lockedUi.roomsScope.rooms.isEmpty())
+        assertNull(lockedUi.activeRoomDetail)
+        assertNull(lockedUi.activeVoiceSession)
+
+        // 3. Continuity recognizes ongoing locked audio call -> core stays awake, keyguard exposure is strictly FALSE
+        val callStillActive = VoiceCallServicePolicy.isCallActive(
+            uiState = lockedUi,
+            voiceState = connectedMedia,
+            lockedSession = session,
+        )
+        assertTrue(callStillActive)
+        assertFalse(AppSuspendPolicy.shouldSuspendCore(appInBackground = true, hasActiveVoiceCall = callStillActive))
+        assertFalse(
+            LockScreenVoicePolicy.shouldShowOverLockScreen(
+                hasActiveVoiceCall = callStillActive,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = lockedUi.core.biometricLocked,
+            ),
+        )
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = callStillActive,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = lockedUi.core.biometricLocked,
+                activityStopped = true,
+            ),
+        )
+
+        // 4. Ending the call while still backgrounded immediately flips shouldSuspendCore=true and preserves biometricLocked=true
+        val afterCallEnded = VoiceCallServicePolicy.isCallActive(
+            uiState = lockedUi,
+            voiceState = VoiceLiveState(phase = VoiceSessionPhase.IDLE),
+            lockedSession = null,
+        )
+        assertFalse(afterCallEnded)
+        assertTrue(AppSuspendPolicy.shouldSuspendCore(appInBackground = true, hasActiveVoiceCall = afterCallEnded))
+        val suspendedLocked = lockedUi.suspendForBackground(true)
+        assertTrue(suspendedLocked.core.suspended)
+        assertTrue(suspendedLocked.core.biometricLocked)
+        assertFalse(suspendedLocked.core.hasWorkspaceOwner())
+    }
+
+    // --- P2-3: Synchronous lock-screen window flags across onStop, call-end, minimize, and biometric lock ---
+
+    @Test
+    fun `resolveWindowFlags clears turnScreenOn on stop and clears showWhenLocked on call-end, minimize, or lock`() {
+        // Active VoiceScreen in foreground -> both showWhenLocked and turnScreenOn enabled
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = true, turnScreenOn = true),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = false,
+            ),
+        )
+        // onStop with active VoiceScreen (no biometric lock) -> keeps showWhenLocked, clears turnScreenOn
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = true, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = true,
+            ),
+        )
+        // Call ends while Activity is stopped -> immediately clears both flags
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = false,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = true,
+            ),
+        )
+        // Minimized to chat/approvals while locked -> immediately clears both flags
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = false,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = true,
+            ),
+        )
+        // Biometric locked -> immediately clears both flags even on VoiceScreen
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = true,
+                isRestricted = false,
+                activityStopped = false,
+            ),
+        )
+    }
+
+    // --- P3-1: Notification coordinator keeps state uncommitted on failed start and retries START ---
+
+    @Test
+    fun `notification coordinator retries START after failed initial start or async foreground failure`() {
+        val coordinator = VoiceCallNotificationCoordinator()
+        val calls = mutableListOf<String>()
+        val activeState = VoiceCallNotificationState(
+            active = true,
+            callerName = "Studio Voice",
+            muted = false,
+            speakerOn = true,
+            connected = true,
+        )
+
+        // 1. Initial START fails (e.g. RECORD_AUDIO not yet granted or background FGS blocked)
+        val first = coordinator.reconcile(
+            next = activeState,
+            onStart = { calls += "start:fail"; false },
+            onUpdate = { calls += "update"; true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.START, first)
+        assertNull(coordinator.lastCommittedState)
+
+        // 2. Subsequent retry on foreground return / permission grant MUST emit START (not UPDATE)
+        val second = coordinator.reconcile(
+            next = activeState.copy(muted = true),
+            onStart = { calls += "start:ok"; true },
+            onUpdate = { calls += "update"; true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.START, second)
+        assertEquals(activeState.copy(muted = true), coordinator.lastCommittedState)
+
+        // 3. Same state -> NO_OP
+        val third = coordinator.reconcile(
+            next = activeState.copy(muted = true),
+            onStart = { calls += "start:dup"; true },
+            onUpdate = { calls += "update:dup"; true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.NO_OP, third)
+
+        // 4. Async foreground failure from service resets committed state so next reconcile retries START
+        coordinator.onServiceForegroundFailed()
+        assertNull(coordinator.lastCommittedState)
+        val fourth = coordinator.reconcile(
+            next = activeState.copy(muted = true),
+            onStart = { calls += "start:retry_after_async_fail"; true },
+            onUpdate = { calls += "update"; true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.START, fourth)
+
+        // 5. Failed UPDATE resets committed state so subsequent reconcile retries START
+        val fifth = coordinator.reconcile(
+            next = activeState.copy(muted = false),
+            onStart = { calls += "start"; true },
+            onUpdate = { calls += "update:fail"; false },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.UPDATE, fifth)
+        assertNull(coordinator.lastCommittedState)
+
+        val sixth = coordinator.reconcile(
+            next = activeState.copy(muted = false),
+            onStart = { calls += "start:after_update_fail"; true },
+            onUpdate = { calls += "update"; true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.START, sixth)
+
+        // 6. Ending call emits STOP and clears state
+        val seventh = coordinator.reconcile(
+            next = VoiceCallNotificationState(active = false),
+            onStart = { true },
+            onUpdate = { true },
+            onStop = { calls += "stop" },
+        )
+        assertEquals(VoiceCallServiceTransition.STOP, seventh)
+        assertNull(coordinator.lastCommittedState)
+
+        assertEquals(
+            listOf(
+                "start:fail",
+                "start:ok",
+                "start:retry_after_async_fail",
+                "update:fail",
+                "start:after_update_fail",
+                "stop",
+            ),
+            calls,
+        )
+    }
+
+    @Test
+    fun `locked voice continuation survives mid-lock and post-unlock verifyingHost snapshots then restores or tears down`() {
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "sess-locked-1",
+            roomId = "room-1",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Design Standup",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+        )
+        val liveConnected = VoiceLiveState(
+            sessionId = "sess-locked-1",
+            phase = VoiceSessionPhase.CONNECTED,
+        )
+        val host = HostProfileDto(
+            id = "host-1",
+            name = "Home",
+            tenantId = "tenant-1",
+            accountId = "acct-1",
+        )
+        val identity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-1", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-1"),
+        )
+
+        // 1. Mid-lock snapshot keeps waiting (does NOT kill live background voice call)
+        val lockedState = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = true,
+                workspaceVerified = false,
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, lockedState, liveConnected),
+        )
+
+        // 2. Post-unlock snapshot while Go resumeWorkspace is still running:
+        // WorkspaceSnapshot.merge clears activeHost and populates verifyingHost.
+        val verifyingAfterUnlock = LingerUiState(
+            nativeCoreActive = true,
+            verifyingHost = host,
+            core = CoreScopeDto(
+                biometricLocked = false,
+                workspaceVerified = false,
+                activeHost = null,
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, verifyingAfterUnlock, liveConnected),
+        )
+
+        // 3. Post-unlock verified snapshot with room write access restores Voice UI cleanly
+        val verifiedWithRoom = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = false,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+                activeHost = host,
+                identity = identity,
+                tenantId = "tenant-1",
+                phase = "connected",
+            ),
+            roomsScope = RoomsScopeDto(
+                rooms = listOf(RoomListItemDto(id = "room-1", tenantId = "tenant-1", name = "Design Standup")),
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.RESTORE,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, verifiedWithRoom, liveConnected),
+        )
+
+        // 4. Verified snapshot without write access to that room (e.g., different account) tears down
+        val verifiedDifferentRooms = verifiedWithRoom.copy(roomsScope = RoomsScopeDto(rooms = emptyList()))
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, verifiedDifferentRooms, liveConnected),
+        )
+
+        // 5. Blocked workspace or disconnected host (activeHost == null && verifyingHost == null) tears down
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation,
+                lockedState.copy(workspaceBlocked = true),
+                liveConnected,
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation,
+                verifyingAfterUnlock.copy(verifyingHost = null),
+                liveConnected,
+            ),
+        )
+
+        // 6. Ended live voice tears down even while locked
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation,
+                lockedState,
+                VoiceLiveState(sessionId = "", phase = VoiceSessionPhase.IDLE),
+            ),
+        )
     }
 }

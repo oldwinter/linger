@@ -2,14 +2,20 @@ package dev.oldwinter.lingerx.core
 
 import android.view.KeyEvent
 
+/** Window-level lock-screen exposure flags derived by [LockScreenVoicePolicy]. */
+data class LockScreenWindowFlags(
+    val showWhenLocked: Boolean,
+    val turnScreenOn: Boolean,
+)
+
 /**
  * Pure lock-screen activity window policy.
  *
  * Returns `true` ONLY while BOTH an active voice call is running AND the dedicated
  * `VoiceScreen` is currently displayed (and neither biometric lock nor restricted account
- * checks are active). Leaving `VoiceScreen` (e.g. minimizing to chat or approvals) or
- * ending the call immediately reverts to `false` so private chats and approvals are NEVER
- * shown over the lock screen.
+ * checks are active). Leaving `VoiceScreen` (e.g. minimizing to chat or approvals),
+ * engaging biometric lock, or ending the call immediately reverts to `false` so private
+ * chats, approvals, and captions are NEVER shown over the lock screen.
  */
 object LockScreenVoicePolicy {
     fun shouldShowOverLockScreen(
@@ -18,18 +24,108 @@ object LockScreenVoicePolicy {
         isBiometricLocked: Boolean = false,
         isRestricted: Boolean = false,
     ): Boolean = hasActiveVoiceCall && isVoiceScreenVisible && !isBiometricLocked && !isRestricted
+
+    fun resolveWindowFlags(
+        hasActiveVoiceCall: Boolean,
+        isVoiceScreenVisible: Boolean,
+        isBiometricLocked: Boolean = false,
+        isRestricted: Boolean = false,
+        activityStopped: Boolean = false,
+    ): LockScreenWindowFlags {
+        val show = shouldShowOverLockScreen(
+            hasActiveVoiceCall = hasActiveVoiceCall,
+            isVoiceScreenVisible = isVoiceScreenVisible,
+            isBiometricLocked = isBiometricLocked,
+            isRestricted = isRestricted,
+        )
+        return LockScreenWindowFlags(
+            showWhenLocked = show,
+            turnScreenOn = show && !activityStopped,
+        )
+    }
 }
 
 /**
- * Pure core-suspension policy preventing `MainActivity.onStop()` from killing active voice
- * calls when locking the screen or switching apps, while ensuring battery sleep engages
- * immediately once the call ends in the background.
+ * Pure core-suspension and background biometric-lock policy.
+ *
+ * Decouples biometric workspace locking from core network/media suspension:
+ * - [shouldEngageBiometricLockOnBackground] ALWAYS returns `true` when backgrounding with
+ *   Biometric App Lock enabled and not yet locked, EVEN when a voice call is active, so
+ *   workspace data and live captions are scrubbed immediately and returning from launcher or
+ *   recents always requires biometric authentication.
+ * - [shouldSuspendCore] keeps the Go/media core awake while a voice call is active in the
+ *   background and immediately suspends once the call ends while still backgrounded.
  */
 object AppSuspendPolicy {
     fun shouldSuspendCore(
         appInBackground: Boolean,
         hasActiveVoiceCall: Boolean,
     ): Boolean = appInBackground && !hasActiveVoiceCall
+
+    fun shouldEngageBiometricLockOnBackground(
+        appInBackground: Boolean,
+        biometricLockEnabled: Boolean,
+        alreadyLocked: Boolean,
+    ): Boolean = appInBackground && biometricLockEnabled && !alreadyLocked
+}
+
+/**
+ * Non-UI voice call metadata preserved across a background biometric workspace lock so
+ * ongoing audio, sensors, and [VoiceCallForegroundService] (non-sensitive caller label only,
+ * zero chat/transcript text) continue seamlessly while workspace UI stays scrubbed and locked.
+ */
+internal data class LockedVoiceCallContinuation(
+    val session: VoicePreparedSessionDto,
+    val roomId: String,
+    val callerName: String,
+    val agentId: String,
+    val returnChat: AppRoute.RoomChat?,
+)
+
+/** Action to take on a preserved background-locked voice call after a workspace snapshot merges. */
+internal enum class LockedVoiceContinuationDecision {
+    /** Still biometric-locked or waiting for post-unlock workspace re-verification. */
+    KEEP_WAITING,
+
+    /** Workspace unlocked and re-verified with matching live voice and room write access. */
+    RESTORE,
+
+    /** Continuation cannot safely survive (blocked, demo, disconnected, revoked, or call ended). */
+    TEARDOWN,
+}
+
+internal object LockedVoiceContinuationPolicy {
+    fun evaluateSnapshot(
+        continuation: LockedVoiceCallContinuation,
+        next: LingerUiState,
+        liveVoice: VoiceLiveState,
+    ): LockedVoiceContinuationDecision {
+        if (next.workspaceBlocked || next.core.demoMode) {
+            return LockedVoiceContinuationDecision.TEARDOWN
+        }
+        val liveMatches = liveVoice.sessionId == continuation.session.sessionId &&
+            liveVoice.phase in VoiceCallServicePolicy.ACTIVE_VOICE_PHASES
+        if (!liveMatches) {
+            return LockedVoiceContinuationDecision.TEARDOWN
+        }
+        if (next.core.biometricLocked) {
+            return LockedVoiceContinuationDecision.KEEP_WAITING
+        }
+        if (!next.core.hasWorkspaceOwner()) {
+            // WorkspaceSnapshot.merge clears core.activeHost and populates verifyingHost while
+            // Go resumeWorkspace is still re-verifying the owner after biometric unlock.
+            return if (next.core.activeHost != null || next.verifyingHost != null) {
+                LockedVoiceContinuationDecision.KEEP_WAITING
+            } else {
+                LockedVoiceContinuationDecision.TEARDOWN
+            }
+        }
+        return if (next.canWriteRoom(continuation.roomId)) {
+            LockedVoiceContinuationDecision.RESTORE
+        } else {
+            LockedVoiceContinuationDecision.TEARDOWN
+        }
+    }
 }
 
 /** Deduplicated lifecycle command for [VoiceCallForegroundService]. */
@@ -70,6 +166,60 @@ data class VoiceCallNotificationState(
 )
 
 /**
+ * Stateful notification dispatch coordinator that commits [lastCommittedState] ONLY when
+ * [VoiceCallForegroundService.startOrUpdate] succeeds, and resets on foreground failure so
+ * subsequent foreground/permission retries issue [VoiceCallServiceTransition.START] instead
+ * of [VoiceCallServiceTransition.UPDATE].
+ */
+class VoiceCallNotificationCoordinator {
+    var lastCommittedState: VoiceCallNotificationState? = null
+        private set
+
+    fun reconcile(
+        next: VoiceCallNotificationState,
+        fallbackCallerName: String = VoiceCallServicePolicy.DEFAULT_CALLER_FALLBACK,
+        onStart: (VoiceCallNotificationState) -> Boolean,
+        onUpdate: (VoiceCallNotificationState) -> Boolean,
+        onStop: () -> Unit,
+    ): VoiceCallServiceTransition {
+        val normalized = VoiceCallServicePolicy.normalize(next, fallbackCallerName)
+        val transition = VoiceCallServicePolicy.resolveTransition(
+            previous = lastCommittedState,
+            next = normalized,
+            fallbackCallerName = fallbackCallerName,
+        )
+        when (transition) {
+            VoiceCallServiceTransition.START -> {
+                if (onStart(normalized)) {
+                    lastCommittedState = normalized
+                }
+            }
+            VoiceCallServiceTransition.UPDATE -> {
+                if (onUpdate(normalized)) {
+                    lastCommittedState = normalized
+                } else {
+                    lastCommittedState = null
+                }
+            }
+            VoiceCallServiceTransition.STOP -> {
+                lastCommittedState = null
+                onStop()
+            }
+            VoiceCallServiceTransition.NO_OP -> Unit
+        }
+        return transition
+    }
+
+    fun onServiceForegroundFailed() {
+        lastCommittedState = null
+    }
+
+    fun reset() {
+        lastCommittedState = null
+    }
+}
+
+/**
  * Pure policy helpers for [VoiceCallForegroundService]: caller-name sanitization,
  * idempotent start/update/stop transition planning, action formatting, internal intent
  * validation, and Bluetooth headset media-button mute handling.
@@ -92,13 +242,35 @@ object VoiceCallServicePolicy {
         VoiceCallForegroundService.ACTION_STOP,
     )
 
-    fun isCallActive(uiState: LingerUiState, voiceState: VoiceLiveState): Boolean {
-        val session = uiState.activeVoiceSession ?: return false
-        if (!session.allowed || uiState.core.biometricLocked || uiState.restricted) return false
-        if (voiceState.sessionId != session.sessionId) return false
-        if (voiceState.phase !in ACTIVE_VOICE_PHASES) return false
-        return (uiState.route as? AppRoute.Voice)?.roomId == session.roomId ||
-            uiState.minimizedVoice?.roomId == session.roomId
+    /**
+     * Reports whether a live voice call is active for audio/sensor/FGS/suspension continuity.
+     *
+     * When [lockedSession] is provided (an ongoing call preserved across background biometric
+     * workspace lock), continuity stays active even while `uiState.core.biometricLocked` is
+     * `true` and `uiState.activeVoiceSession` has been scrubbed from UI state, whereas
+     * [LockScreenVoicePolicy.shouldShowOverLockScreen] strictly returns `false` whenever
+     * `isBiometricLocked` is `true`.
+     */
+    fun isCallActive(
+        uiState: LingerUiState,
+        voiceState: VoiceLiveState,
+        lockedSession: VoicePreparedSessionDto? = null,
+    ): Boolean {
+        if (uiState.restricted) return false
+        val activeUiSession = uiState.activeVoiceSession
+        if (activeUiSession != null) {
+            if (!activeUiSession.allowed || uiState.core.biometricLocked) return false
+            if (voiceState.sessionId != activeUiSession.sessionId) return false
+            if (voiceState.phase !in ACTIVE_VOICE_PHASES) return false
+            return (uiState.route as? AppRoute.Voice)?.roomId == activeUiSession.roomId ||
+                uiState.minimizedVoice?.roomId == activeUiSession.roomId
+        }
+        if (lockedSession != null) {
+            if (!lockedSession.allowed) return false
+            if (voiceState.sessionId != lockedSession.sessionId) return false
+            return voiceState.phase in ACTIVE_VOICE_PHASES
+        }
+        return false
     }
 
     /**

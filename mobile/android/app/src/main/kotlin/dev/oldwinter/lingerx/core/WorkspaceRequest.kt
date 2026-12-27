@@ -87,7 +87,11 @@ internal fun LingerUiState.withBiometricWorkspaceLock(): LingerUiState {
 
 internal fun LingerUiState.suspendForBackground(suspended: Boolean): LingerUiState {
     val next = copy(core = core.copy(suspended = suspended))
-    return if (suspended && next.core.prefs.biometricLock) next.withBiometricWorkspaceLock() else next
+    return if (suspended && next.core.prefs.biometricLock && (!core.biometricLocked || core.hasWorkspaceOwner())) {
+        next.withBiometricWorkspaceLock()
+    } else {
+        next
+    }
 }
 
 internal fun LingerUiState.canTeardownVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {

@@ -348,3 +348,85 @@ func TestTransportSetSuspendedPropagatesToActiveAndNewSessions(t *testing.T) {
 		t.Fatal("expected active session to become suspended when Transport.SetSuspended(true) is called")
 	}
 }
+
+func TestTransportInstallSessionConcurrentSetSuspendedNeverDiverges(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		LANEndpoints:      []string{"ws://127.0.0.1:1"},
+		KeepaliveInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	// Pre-create in-memory sessions and race installSessionWithReason against rapid
+	// SetSuspended(true/false) flips across 200 iterations under -race.
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+	const rounds = 200
+	sessions := make([]*Session, 0, rounds)
+	cleanups := make([]func(), 0, rounds)
+	for i := range rounds {
+		sess, cleanup := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+		sessions = append(sessions, sess)
+		cleanups = append(cleanups, cleanup)
+		_ = i
+	}
+	defer func() {
+		for _, c := range cleanups {
+			c()
+		}
+	}()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i, sess := range sessions {
+			tr.installSessionWithReason(sess, RouteLAN, "ws://127.0.0.1:1", "race_test", false)
+			if i%7 == 0 {
+				time.Sleep(time.Microsecond)
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range rounds * 3 {
+			tr.SetSuspended(i%2 == 0)
+		}
+		// End with an explicit foreground resume and verify convergence.
+		tr.SetSuspended(false)
+	}()
+
+	close(start)
+	wg.Wait()
+
+	active := tr.Session()
+	if active == nil {
+		t.Fatal("expected active session after concurrent installs")
+	}
+	if tr.Suspended() != active.Suspended() {
+		t.Fatalf("suspend state diverged after quiescence: tr.Suspended()=%v sess.Suspended()=%v", tr.Suspended(), active.Suspended())
+	}
+
+	// Repeat ending with suspended=true to verify both polarities converge.
+	tr.SetSuspended(true)
+	if !tr.Suspended() || !active.Suspended() {
+		t.Fatalf("expected both suspended after SetSuspended(true), got tr=%v sess=%v", tr.Suspended(), active.Suspended())
+	}
+}

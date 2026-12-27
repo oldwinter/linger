@@ -38,6 +38,7 @@ interface VoiceCallControlCallbacks {
     fun onToggleMuteFromService()
     fun onToggleSpeakerFromService()
     fun onEndCallFromService()
+    fun onServiceForegroundFailed() {}
 }
 
 /**
@@ -73,6 +74,10 @@ object VoiceCallControlBridge {
 
     internal fun dispatchEndCall(dispatcher: ((() -> Unit) -> Unit)? = null) {
         invokeOnMain(dispatcher) { it.onEndCallFromService() }
+    }
+
+    internal fun dispatchForegroundFailed(dispatcher: ((() -> Unit) -> Unit)? = null) {
+        invokeOnMain(dispatcher) { it.onServiceForegroundFailed() }
     }
 
     private fun invokeOnMain(
@@ -143,6 +148,7 @@ class VoiceCallForegroundService : Service() {
                 ensureNotificationChannel(this)
                 val notification = buildCallNotification(incoming)
                 if (!enterOrUpdateForeground(notification)) {
+                    VoiceCallControlBridge.dispatchForegroundFailed()
                     stopCallService(startId)
                     return START_NOT_STICKY
                 }
@@ -178,9 +184,13 @@ class VoiceCallForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        val wasForeground = inForeground
         releaseMediaSession()
         inForeground = false
         lastState = VoiceCallNotificationState(active = false)
+        if (wasForeground) {
+            VoiceCallControlBridge.dispatchForegroundFailed()
+        }
         super.onDestroy()
     }
 
@@ -396,20 +406,22 @@ class VoiceCallForegroundService : Service() {
         /**
          * Starts or updates the ongoing voice call foreground service safely.
          * On Android 14+ (API 34+), requires `RECORD_AUDIO` before launching a
-         * `microphone` FGS (gracefully no-ops in Demo preview without mic permission).
+         * `microphone` FGS (gracefully returns `false` in Demo preview without mic permission
+         * or if Android refuses foreground start, so callers keep notification state uncommitted
+         * and retry cleanly on foreground return or permission grant).
          */
         fun startOrUpdate(
             context: Context,
             state: VoiceCallNotificationState,
             isInitialStart: Boolean,
-        ) {
+        ): Boolean {
             val app = context.applicationContext
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val micGranted = ContextCompat.checkSelfPermission(
                     app,
                     Manifest.permission.RECORD_AUDIO,
                 ) == PackageManager.PERMISSION_GRANTED
-                if (!micGranted) return
+                if (!micGranted) return false
             }
             val intent = Intent(app, VoiceCallForegroundService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
@@ -420,13 +432,14 @@ class VoiceCallForegroundService : Service() {
                 putExtra(EXTRA_CONNECTED, state.connected)
                 putExtra(EXTRA_RECONNECTING, state.reconnecting)
             }
-            runCatching {
+            return runCatching {
                 if (isInitialStart) {
                     ContextCompat.startForegroundService(app, intent)
                 } else {
                     app.startService(intent)
                 }
-            }
+                true
+            }.getOrDefault(false)
         }
 
         /** Stops the foreground service safely from both foreground and background contexts. */

@@ -85,6 +85,11 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -197,6 +202,9 @@ class MainActivity : FragmentActivity() {
     private var biometricAvailable by mutableStateOf(false)
     private var biometricError by mutableStateOf<String?>(null)
     private var unlocking = false
+    private var activityStopped = false
+    private var windowShowWhenLockedActive = false
+    private var windowTurnScreenOnActive = false
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -217,6 +225,28 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         PushBridgeHost.ensureChannels(this)
         handleIncomingIntent(intent)
+        syncLockScreenVoiceWindowFlags()
+
+        // Observe voice/route/lock changes continuously (even while stopped / screen-off)
+        // so showWhenLocked / turnScreenOn clear immediately if a call ends or locks in background.
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
+            combine(viewModel.uiState, viewModel.voiceController.state) { ui, voice ->
+                LockScreenVoicePolicy.resolveWindowFlags(
+                    hasActiveVoiceCall = viewModel.isVoiceCallActive(ui, voice),
+                    isVoiceScreenVisible = ui.route is AppRoute.Voice,
+                    isBiometricLocked = ui.core.biometricLocked,
+                    isRestricted = ui.restricted,
+                    activityStopped = activityStopped,
+                )
+            }
+                .distinctUntilChanged()
+                .collect { flags ->
+                    applyLockScreenVoiceWindowFlags(
+                        allowOverLockScreen = flags.showWhenLocked,
+                        allowTurnScreenOn = flags.turnScreenOn,
+                    )
+                }
+        }
 
         setContent {
             val osDark = isSystemInDarkTheme()
@@ -226,16 +256,19 @@ class MainActivity : FragmentActivity() {
             val uxPrefs by viewModel.uxPrefs.state.collectAsState()
             val isDark = state.resolveDarkTheme(osDark)
             val isConnectCamera = !state.core.biometricLocked && !state.restricted && state.route is AppRoute.Connect
-            val hasActiveVoiceCall = VoiceCallServicePolicy.isCallActive(state, voiceState)
             val allowOverLockScreen = LockScreenVoicePolicy.shouldShowOverLockScreen(
-                hasActiveVoiceCall = hasActiveVoiceCall,
+                hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
                 isVoiceScreenVisible = state.route is AppRoute.Voice,
                 isBiometricLocked = state.core.biometricLocked,
                 isRestricted = state.restricted,
             )
 
-            LaunchedEffect(allowOverLockScreen) {
-                applyLockScreenVoiceExposure(allowOverLockScreen)
+            // Defense-in-depth synchronous enforcement before any non-Voice frame renders.
+            SideEffect {
+                applyLockScreenVoiceWindowFlags(
+                    allowOverLockScreen = allowOverLockScreen,
+                    allowTurnScreenOn = allowOverLockScreen && !activityStopped,
+                )
             }
 
             LaunchedEffect(osDark) {
@@ -537,18 +570,48 @@ class MainActivity : FragmentActivity() {
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
-    private fun applyLockScreenVoiceExposure(allow: Boolean) {
+    private fun syncLockScreenVoiceWindowFlags() {
+        val state = viewModel.uiState.value
+        val voiceState = viewModel.voiceController.state.value
+        val flags = LockScreenVoicePolicy.resolveWindowFlags(
+            hasActiveVoiceCall = viewModel.isVoiceCallActive(state, voiceState),
+            isVoiceScreenVisible = state.route is AppRoute.Voice,
+            isBiometricLocked = state.core.biometricLocked,
+            isRestricted = state.restricted,
+            activityStopped = activityStopped,
+        )
+        applyLockScreenVoiceWindowFlags(
+            allowOverLockScreen = flags.showWhenLocked,
+            allowTurnScreenOn = flags.turnScreenOn,
+        )
+    }
+
+    private fun applyLockScreenVoiceWindowFlags(
+        allowOverLockScreen: Boolean,
+        allowTurnScreenOn: Boolean = allowOverLockScreen,
+    ) {
+        if (windowShowWhenLockedActive == allowOverLockScreen &&
+            windowTurnScreenOnActive == allowTurnScreenOn
+        ) {
+            return
+        }
+        windowShowWhenLockedActive = allowOverLockScreen
+        windowTurnScreenOnActive = allowTurnScreenOn
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(allow)
-            setTurnScreenOn(allow)
+            setShowWhenLocked(allowOverLockScreen)
+            setTurnScreenOn(allowTurnScreenOn)
         } else {
             @Suppress("DEPRECATION")
-            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-            if (allow) {
-                window.addFlags(flags)
+            if (allowOverLockScreen) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
             } else {
-                window.clearFlags(flags)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+            @Suppress("DEPRECATION")
+            if (allowTurnScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
             }
         }
     }
@@ -560,8 +623,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityStopped = false
         biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setSuspended(false)
+        syncLockScreenVoiceWindowFlags()
     }
 
     private fun promptUnlock(title: String, subtitle: String) {
@@ -600,6 +665,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setVoiceForeground(true)
+        syncLockScreenVoiceWindowFlags()
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
     }
@@ -610,7 +676,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        activityStopped = true
         viewModel.setSuspended(true)
+        syncLockScreenVoiceWindowFlags()
         super.onStop()
     }
 
