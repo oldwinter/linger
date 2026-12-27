@@ -1,0 +1,344 @@
+import { describe, expect, it } from "vitest";
+import type { LiveStudioAgentEntry } from "../live-studio/types";
+import { normalizeNeedsYouInbox } from "../rooms/action-center/normalize-needs-you-inbox";
+import type { TenantRunningTask } from "../rooms/use-room-activity";
+import type { TeamHubActorRef } from "../teamhub/teamhub-types";
+import { plan, type Signal } from "./plan";
+import { deskIdentity, findDesk, pendingFor } from "./pocket/return";
+import { adapt } from "./tower-data-adapter";
+
+const time = "2026-12-27T02:00:00Z";
+const actor: TeamHubActorRef = {
+  id: "a",
+  kind: "agent",
+  display_name: "Ada",
+  tenant_id: "t",
+};
+const running: TenantRunningTask = {
+  task_id: "W",
+  work_item_id: "W",
+  origin_room_id: "origin",
+  assignee_room_id: "direct",
+  assignee_agent_id: actor.id,
+  assignee_name: actor.display_name,
+  status: "running",
+  started_at: time,
+  title: "Draft",
+};
+const studio: LiveStudioAgentEntry = {
+  actor_id: actor.id,
+  display_name: actor.display_name,
+  avatar_key: "",
+  state: "needs_you",
+  room_id: "origin",
+  work_item_id: "W",
+  decision_id: "D1",
+  compacting: false,
+  error_streak: 0,
+  updated_at: time,
+};
+function decision(id: string, room = "origin", task = "W") {
+  return {
+    decision_id: id,
+    room_id: room,
+    alter_ego_task_id: task,
+    card: { status: "pending", requester: actor },
+  };
+}
+function waiting(
+  id: string,
+  pending: string[] = [],
+  origin: string | null = "origin",
+) {
+  return {
+    work_item: {
+      id,
+      kind: pending.length ? "task" : "issue",
+      state: "waiting",
+      origin_room_id: origin ?? undefined,
+      work_room_id: "work",
+      assignees: [{ actor }],
+    },
+    pending_decision_ids: pending,
+  };
+}
+function source({
+  tasks = [],
+  cards = [],
+  items = [],
+  entry,
+  generated = time,
+  bothRooms = false,
+}: {
+  tasks?: TenantRunningTask[];
+  cards?: unknown[];
+  items?: ReturnType<typeof waiting>[];
+  entry?: LiveStudioAgentEntry;
+  generated?: string;
+  bothRooms?: boolean;
+} = {}) {
+  const inbox = normalizeNeedsYouInbox({
+    decisions: cards,
+    waiting_work_items: items,
+  });
+  return adapt({
+    agents: [],
+    rooms: ["origin", "work"].map((id) => ({
+      id,
+      name: id,
+      kind: "room",
+      tenant_id: "t",
+      created_by: actor,
+      created_at: time,
+      updated_at: time,
+      latest_room_seq: 0,
+      read_through_room_seq: 0,
+      unread_message_count: 0,
+      unread_mention_count: 0,
+      member_preview: bothRooms || id === "origin" ? [actor] : [],
+    })),
+    snapshot: entry && {
+      agents: [entry],
+      generated_at: generated,
+      studio_lighting: "day",
+      handoff_edges: [],
+    },
+    activity: {
+      runningTasks: tasks,
+      runningRoomIds: [],
+      failedRoomIds: [],
+      failedRooms: [],
+    },
+    inbox,
+    home: "Studio",
+    fallback: "Assistant",
+    untitled: "Room",
+    simple: true,
+    clothes: {},
+  });
+}
+const build = (data: Parameters<typeof source>[0]) =>
+  plan(source(data), "auto");
+
+describe("Tower work and approval identities", () => {
+  it("returns to neither approval when two cards arrive for the departing task in either order", () => {
+    const tasks = [running];
+    const origin = deskIdentity(build({ tasks }).slots[0]!);
+    const cards = [decision("D1"), decision("D2")];
+    const first = build({ tasks, cards });
+    const reversed = build({ tasks, cards: [...cards].reverse() });
+    expect([first, reversed].map((p) => findDesk(p, origin)?.decision)).toEqual(
+      [undefined, undefined],
+    );
+    for (const next of [first, reversed]) {
+      expect(next.slots).toMatchObject([
+        { task: "W", work: "W", decision: "D1" },
+        { task: "W", work: "W", decision: "D2" },
+      ]);
+      expect(findDesk(next, { ...origin, decision: "D2" })).toBe(next.slots[1]);
+    }
+    expect(reversed).toEqual(first);
+  });
+
+  it("keeps both Room memberships and stable sibling labels when Studio follows the first pending card", () => {
+    const data = { tasks: [running], bothRooms: true };
+    const before = build({
+      ...data,
+      entry: { ...studio, state: "working", decision_id: undefined },
+    });
+    expect(before.slots).toHaveLength(2);
+    const origin = deskIdentity(before.slots.find((s) => s.task === "W")!);
+    const pair = (first: string, second: string) =>
+      build({
+        ...data,
+        cards: [decision(first), decision(second)],
+        entry: { ...studio, decision_id: first },
+      });
+    const forward = pair("D1", "D2");
+    const reverse = pair("D2", "D1");
+    for (const next of [forward, reverse]) {
+      expect(findDesk(next, origin)).toBeUndefined();
+      expect(next.slots).toMatchObject([
+        { room: "origin", decision: "D1", task: "W", work: "W" },
+        { room: "origin", decision: "D2", task: "W", work: "W" },
+        { room: "work", state: "idle", decision: undefined },
+      ]);
+    }
+    expect(reverse).toEqual(forward);
+  });
+
+  it("merges complementary copies after activity disappears and retains the work Room for approval", () => {
+    const origin = deskIdentity(build({ tasks: [running] }).slots[0]!);
+    const cards = [decision("D1", "work")];
+    const items = [waiting("W", ["D1"])];
+    for (const room_id of ["origin", "work"]) {
+      const next = build({ entry: { ...studio, room_id }, items, cards });
+      expect(next.slots).toHaveLength(1);
+      const seat = findDesk(next, origin)!;
+      expect(seat).toMatchObject({
+        room: "origin",
+        target: "origin",
+        work: "W",
+        task: "W",
+        decision: "D1",
+      });
+      expect(
+        pendingFor(seat, normalizeNeedsYouInbox({ decisions: cards }).decisions)
+          ?.room_id,
+      ).toBe("work");
+    }
+  });
+
+  it("keeps task and work evidence from different copies even with no running task", () => {
+    const input = source();
+    const copy: Signal = {
+      actor: "a",
+      room: "origin",
+      state: "needs_you",
+      decision: "D1",
+      work: "W",
+      active: true,
+    };
+    const card = { ...copy, active: false, work: undefined, task: "task" };
+    const other = { ...card, decision: "D2" };
+    for (const signals of [
+      [copy, card, other],
+      [other, card, copy],
+    ]) {
+      expect(plan({ ...input, signals }, "tower").slots).toMatchObject([
+        { task: "task", work: "W", decision: "D1" },
+        { task: "task", work: "W", decision: "D2" },
+      ]);
+    }
+  });
+
+  it("uses every linked, loaded decision even without a requester, without turning a page of IDs into desks", () => {
+    const ids = Array.from({ length: 50 }, (_, i) => "D" + i);
+    const cards = ["D2", "D1"].map((id) => ({
+      ...decision(id, "work"),
+      card: { status: "pending" },
+    }));
+    const next = build({ cards, items: [waiting("W", ids)] });
+    expect(next.slots).toMatchObject([
+      { id: "a", room: "origin", task: "W", work: "W", decision: "D1" },
+      { id: "a", room: "origin", task: "W", work: "W", decision: "D2" },
+    ]);
+    expect(build({ cards, items: [waiting("W", ids.reverse())] })).toEqual(
+      next,
+    );
+    expect(build({ items: [waiting("W", ids)] }).slots).toHaveLength(1);
+  });
+
+  it("never attributes another requester's approval to the waiting assignee", () => {
+    const card = decision("D1", "work");
+    const cards = [
+      { ...card, card: { ...card.card, requester: { ...actor, id: "b" } } },
+    ];
+    const next = build({ cards, items: [waiting("W", ["D1"])], entry: studio });
+    expect(next.slots.filter((s) => s.decision)).toMatchObject([
+      { id: "b", decision: "D1" },
+    ]);
+    expect(next.slots.find((s) => s.id === "a")).toMatchObject({
+      state: "needs_you",
+      work: "W",
+    });
+  });
+
+  it("does not guess a requester among several assignees or reuse a conflicting work link", () => {
+    const shared = waiting("W", ["D1"]);
+    const other = { ...actor, id: "b" };
+    const item = {
+      ...shared,
+      work_item: {
+        ...shared.work_item,
+        assignees: [{ actor }, { actor: other }],
+      },
+    };
+    const noRequester = {
+      ...decision("D1", "work"),
+      card: { status: "pending" },
+    };
+    const next = build({ cards: [noRequester], items: [item] });
+    expect(next.slots).toHaveLength(2);
+    expect(next.slots.some((s) => s.decision)).toBe(false);
+    const conflict = build({
+      entry: studio,
+      cards: [decision("D1", "work", "X")],
+      items: [shared],
+    });
+    expect(conflict.slots.some((s) => s.work === "W" && s.decision)).toBe(
+      false,
+    );
+    expect(conflict.slots.some((s) => s.task === "X" && s.work === "W")).toBe(
+      false,
+    );
+  });
+
+  it("bridges only linked cards to a running task even with no waiting origin", () => {
+    const next = build({
+      tasks: [running],
+      items: [waiting("W", ["D1"], null)],
+      cards: [decision("D1", "work"), decision("D2", "work")],
+    });
+    expect(next.slots).toMatchObject([
+      { room: "origin", task: "W", work: "W", decision: "D1" },
+      { room: "origin", task: "W", work: "W", decision: "D2" },
+    ]);
+  });
+
+  it("keeps distinct work independent in both directions and never borrows an unrelated Room", () => {
+    const tasks = [running],
+      items = [waiting("X")];
+    const w = deskIdentity(build({ tasks }).slots[0]!);
+    const x = deskIdentity(build({ items }).slots[0]!);
+    const next = build({ tasks, items });
+    expect(next.slots).toHaveLength(2);
+    expect(findDesk(next, w)).toMatchObject({
+      task: "W",
+      work: "W",
+      state: "working",
+    });
+    expect(findDesk(next, x)).toMatchObject({
+      task: undefined,
+      work: "X",
+      state: "needs_you",
+    });
+    const other = build({ tasks, cards: [decision("D2", "work", "X")] });
+    expect(findDesk(other, w)?.decision).toBeUndefined();
+    expect(other.slots.filter((s) => s.decision)).toMatchObject([
+      { room: "work", decision: "D2" },
+    ]);
+  });
+
+  it("gives different work-only seats unique stable keys and collapses copies of the same work", () => {
+    const items = [waiting("X"), waiting("Y"), waiting("X")];
+    const entry = { ...studio, work_item_id: "Y", decision_id: undefined };
+    const next = build({ items, entry });
+    expect(next.slots).toHaveLength(2);
+    expect(new Set(next.slots.map((s) => s.key)).size).toBe(2);
+    expect(build({ items: items.reverse(), entry })).toEqual(next);
+    expect(
+      build({ tasks: [running], items: [waiting("W")] }).slots,
+    ).toMatchObject([{ task: "W", work: "W", state: "needs_you" }]);
+  });
+});
+
+it("carries snapshot and completion times only on the relevant projection, outside layout identity", () => {
+  const entry = { ...studio, state: "done" as const, decision_id: undefined };
+  const later = "2026-12-27T02:00:04Z";
+  const input = source({ entry, generated: later, items: [waiting("X")] });
+  expect(input.snapshotAt).toBe(later);
+  expect(input.signals.find((s) => s.work === "W")?.completedAt).toBe(time);
+  const next = plan(input, "auto");
+  expect(next.snapshotAt).toBe(later);
+  expect(next.slots.find((s) => s.work === "W")?.completedAt).toBe(time);
+  expect(next.slots.find((s) => s.work === "X")?.completedAt).toBeUndefined();
+  expect(build({ entry: studio }).slots[0]?.completedAt).toBeUndefined();
+  expect(
+    build({ entry, tasks: [running] }).slots[0]?.completedAt,
+  ).toBeUndefined();
+  expect(
+    build({ entry: { ...entry, updated_at: later }, items: [waiting("X")] })
+      .structureSignature,
+  ).toBe(next.structureSignature);
+});
