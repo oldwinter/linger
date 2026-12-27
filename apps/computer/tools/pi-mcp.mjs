@@ -1576,29 +1576,30 @@ export function registerOMLXPrefixWarmupHooks(pi) {
   });
 }
 
-function isStrictLoopbackUrl(rawUrl) {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    return false;
+function parseStrictLoopbackOrigin(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string" || !value.trim()) {
+    return "";
   }
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsed = new URL(value.trim());
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       parsed.username ||
       parsed.password
     ) {
-      return false;
+      return "";
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-      return false;
+      return "";
     }
     if (parsed.pathname.startsWith("/p/")) {
-      return false;
+      return "";
     }
-    return true;
+    return parsed.origin;
   } catch {
-    return false;
+    return "";
   }
 }
 
@@ -1609,11 +1610,25 @@ function hasStrictLoopbackTargetUrl(event, ctx) {
     event?.baseURL,
     ctx?.model?.baseUrl,
     ctx?.model?.baseURL,
-  ].filter((value) => typeof value === "string" && value.trim() !== "");
+  ]
+    .map((value) => (value instanceof URL ? value.href : value))
+    .filter((value) => typeof value === "string" && value.trim() !== "");
   if (candidates.length === 0) {
     return false;
   }
-  return candidates.every((candidate) => isStrictLoopbackUrl(candidate));
+  let expectedOrigin = "";
+  for (const candidate of candidates) {
+    const origin = parseStrictLoopbackOrigin(candidate);
+    if (!origin) {
+      return false;
+    }
+    if (!expectedOrigin) {
+      expectedOrigin = origin;
+    } else if (origin !== expectedOrigin) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -1704,9 +1719,10 @@ export function registerOMLXRequestTracking(pi) {
   const guard = getForegroundRequestGuard(pi);
   const requestStates = new WeakMap();
   const inFlightStreams = new Set();
+  const fallbackStates = new Set();
+  const seenRequestIds = new Set();
   const pendingConfigsByOrigin = new Map();
-  const lastConfigByOrigin = new Map();
-  let lastArmedConfig;
+  let pendingFallbackConfig;
   const listeners = [];
 
   const unsubscribeAll = () => {
@@ -1716,13 +1732,19 @@ export function registerOMLXRequestTracking(pi) {
   };
 
   const maybeUnsubscribe = () => {
-    if (
-      inFlightStreams.size === 0 &&
-      pendingConfigsByOrigin.size === 0 &&
-      lastConfigByOrigin.size === 0
-    ) {
+    if (inFlightStreams.size === 0 && pendingConfigsByOrigin.size === 0) {
       unsubscribeAll();
     }
+  };
+
+  const rememberRequestId = (requestId) => {
+    if (!requestId) {
+      return;
+    }
+    if (seenRequestIds.size >= 64) {
+      seenRequestIds.clear();
+    }
+    seenRequestIds.add(requestId);
   };
 
   const emitStarted = (streamState, rawRequestId) => {
@@ -1734,6 +1756,7 @@ export function registerOMLXRequestTracking(pi) {
       return;
     }
     streamState.requestId = requestId;
+    rememberRequestId(requestId);
     try {
       streamState.send(
         OMLX_REQUEST_STATUS_KEY,
@@ -1758,6 +1781,7 @@ export function registerOMLXRequestTracking(pi) {
       requestStates.delete(request);
     }
     inFlightStreams.delete(streamState);
+    fallbackStates.delete(streamState);
     if (streamState.requestId) {
       try {
         streamState.send(
@@ -1769,6 +1793,12 @@ export function registerOMLXRequestTracking(pi) {
       }
     }
     maybeUnsubscribe();
+  };
+
+  const clearFallbackStates = () => {
+    for (const fallbackState of [...fallbackStates]) {
+      finishStreamState(fallbackState);
+    }
   };
 
   const ensureListeners = () => {
@@ -1788,7 +1818,7 @@ export function registerOMLXRequestTracking(pi) {
       listeners.push(() => channel.unsubscribe(safe));
     };
 
-    subscribe("client:sendHeaders", ({ request }) => {
+    subscribe("request:create", ({ request }) => {
       if (!request || request.method !== "POST") {
         return;
       }
@@ -1801,17 +1831,12 @@ export function registerOMLXRequestTracking(pi) {
         return;
       }
       const queue = pendingConfigsByOrigin.get(origin);
-      let cfg;
-      if (queue && queue.length > 0) {
-        cfg = queue.shift();
-        if (queue.length === 0) {
-          pendingConfigsByOrigin.delete(origin);
-        }
-      } else {
-        cfg = lastConfigByOrigin.get(origin);
-      }
-      if (!cfg) {
+      if (!queue || queue.length === 0) {
         return;
+      }
+      const cfg = queue.shift();
+      if (queue.length === 0) {
+        pendingConfigsByOrigin.delete(origin);
       }
       const streamState = {
         origin: cfg.origin,
@@ -1821,7 +1846,6 @@ export function registerOMLXRequestTracking(pi) {
         requestId: "",
         firstTokenSent: false,
         ended: false,
-        fallback: false,
       };
       requestStates.set(request, streamState);
       inFlightStreams.add(streamState);
@@ -1855,20 +1879,17 @@ export function registerOMLXRequestTracking(pi) {
 
   const resetWindow = () => {
     pendingConfigsByOrigin.clear();
-    lastConfigByOrigin.clear();
-    lastArmedConfig = undefined;
-    for (const streamState of [...inFlightStreams]) {
-      if (streamState.fallback) {
-        finishStreamState(streamState);
-      }
-    }
+    pendingFallbackConfig = undefined;
+    seenRequestIds.clear();
+    clearFallbackStates();
     maybeUnsubscribe();
   };
 
   const shutdownAll = () => {
     pendingConfigsByOrigin.clear();
-    lastConfigByOrigin.clear();
-    lastArmedConfig = undefined;
+    pendingFallbackConfig = undefined;
+    seenRequestIds.clear();
+    clearFallbackStates();
     for (const streamState of [...inFlightStreams]) {
       finishStreamState(streamState);
     }
@@ -1890,7 +1911,11 @@ export function registerOMLXRequestTracking(pi) {
       return undefined;
     }
     const targetId = sanitizeOmlxRequestId(event?.requestId);
-    for (const streamState of inFlightStreams) {
+    const liveCount = inFlightStreams.size + fallbackStates.size;
+    if (!targetId && liveCount !== 1) {
+      return undefined;
+    }
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
       if (
         streamState.ended ||
         !streamState.requestId ||
@@ -1920,33 +1945,50 @@ export function registerOMLXRequestTracking(pi) {
     const requestId = sanitizeOmlxRequestId(
       readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
     );
-    if (!requestId) {
+    if (!requestId || seenRequestIds.has(requestId)) {
       return undefined;
     }
-    for (const streamState of inFlightStreams) {
+    for (const streamState of [...inFlightStreams, ...fallbackStates]) {
       if (!streamState.ended && streamState.requestId === requestId) {
         return undefined;
       }
     }
-    if (!lastArmedConfig) {
+    if (inFlightStreams.size === 1) {
+      const [singleStream] = inFlightStreams;
+      if (singleStream && !singleStream.ended && !singleStream.requestId) {
+        emitStarted(singleStream, requestId);
+        return undefined;
+      }
+    }
+    const cfg = pendingFallbackConfig;
+    if (!cfg) {
       return undefined;
     }
+    pendingFallbackConfig = undefined;
+    const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
+    if (pendingQueue && pendingQueue.length > 0) {
+      pendingQueue.shift();
+      if (pendingQueue.length === 0) {
+        pendingConfigsByOrigin.delete(cfg.origin);
+      }
+    }
+    maybeUnsubscribe();
     const fallbackState = {
-      origin: lastArmedConfig.origin,
-      baseUrl: lastArmedConfig.baseUrl,
-      model: lastArmedConfig.model,
-      send: lastArmedConfig.send,
+      origin: cfg.origin,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      send: cfg.send,
       requestId: "",
       firstTokenSent: false,
       ended: false,
-      fallback: true,
     };
-    inFlightStreams.add(fallbackState);
+    fallbackStates.add(fallbackState);
     emitStarted(fallbackState, requestId);
     return undefined;
   });
 
   guard.onForegroundRequest((event, ctx) => {
+    clearFallbackStates();
     const model = ctx?.model;
     const rawBase = model?.baseUrl ?? model?.baseURL;
     if (
@@ -1975,8 +2017,7 @@ export function registerOMLXRequestTracking(pi) {
     const queue = pendingConfigsByOrigin.get(cfg.origin) ?? [];
     queue.push(cfg);
     pendingConfigsByOrigin.set(cfg.origin, queue);
-    lastConfigByOrigin.set(cfg.origin, cfg);
-    lastArmedConfig = cfg;
+    pendingFallbackConfig = cfg;
     ensureListeners();
   });
 

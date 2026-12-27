@@ -642,6 +642,13 @@ for (const loopbackUrl of [
   assert.equal(h["X-oMLX-Cache"], "off", "expected Cache off for " + loopbackUrl);
 }
 
+const sameOrigin = runCase(
+  { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+  { url: "http://127.0.0.1:8000/v1/chat/completions" },
+);
+assert.equal(sameOrigin["X-oMLX-Cache-Store"], "off", "expected Cache-Store off for matching loopback origin");
+assert.equal(sameOrigin["X-oMLX-Cache"], "off", "expected Cache off for matching loopback origin");
+
 for (const bad of [
   { ctx: { model: { provider: "omlx", baseUrl: "https://api.example.com/v1" } } },
   { ctx: { model: { provider: "omlx", baseUrl: "http://192.168.1.50:8000/v1" } } },
@@ -653,6 +660,22 @@ for (const bad of [
   {
     ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
     eventExtra: { url: "https://api.example.com/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://127.0.0.1:9000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://[::1]:8000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "http://localhost:8000/v1/chat/completions" },
+  },
+  {
+    ctx: { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    eventExtra: { url: "https://127.0.0.1:8000/v1/chat/completions" },
   },
 ]) {
   const h = runCase(bad.ctx, bad.eventExtra);

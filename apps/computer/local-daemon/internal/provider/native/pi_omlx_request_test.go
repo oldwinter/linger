@@ -419,3 +419,89 @@ func TestPiTurnOMLXAbortCancelRaceWithAgentEndAndSettled(t *testing.T) {
 		}
 	})
 }
+
+func TestPiTurnOMLXStaleEndedDoesNotStopNewerPrefillPoll(t *testing.T) {
+	origInterval := omlxPrefillPollInterval
+	origTimeout := omlxPrefillPollRequestTimeout
+	omlxPrefillPollInterval = 10 * time.Millisecond
+	omlxPrefillPollRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() {
+		omlxPrefillPollInterval = origInterval
+		omlxPrefillPollRequestTimeout = origTimeout
+	})
+
+	ctrl := &fakeOMLXController{
+		samples: []OMLXPrefillSample{
+			{RequestID: "req-new", Processed: 300, Total: 1000, Speed: 800, Phase: "prefill"},
+			{RequestID: "req-new", Processed: 700, Total: 1000, Speed: 850, Phase: "prefill"},
+		},
+	}
+
+	turn := newTestPiTurn(t)
+	turn.localEngine = "omlx"
+	turn.omlxController = ctrl
+	turn.omlxPrefillEnabled = true
+	turn.mu.Lock()
+	turn.active = true
+	turn.prefillPending = true
+	turn.mu.Unlock()
+
+	oldStart, _ := json.Marshal(piOMLXRequestMeta{
+		State:     "started",
+		RequestID: "req-old",
+		Model:     "Qwen3.5-9B-MLX-4bit",
+		BaseURL:   "http://127.0.0.1:8000",
+	})
+	newStart, _ := json.Marshal(piOMLXRequestMeta{
+		State:     "started",
+		RequestID: "req-new",
+		Model:     "Qwen3.5-9B-MLX-4bit",
+		BaseURL:   "http://127.0.0.1:8000",
+	})
+	oldEnded, _ := json.Marshal(piOMLXRequestMeta{
+		State:     "ended",
+		RequestID: "req-old",
+	})
+	oldFirstTok, _ := json.Marshal(piOMLXRequestMeta{
+		State:     "first_token",
+		RequestID: "req-old",
+	})
+
+	turn.observeOMLXRequest(string(oldStart))
+	turn.observeOMLXRequest(string(newStart))
+
+	// Feed out-of-order stale ended + first_token frames for req-old immediately
+	// while req-new is active and polling.
+	turn.observeOMLXRequest(string(oldEnded))
+	turn.observeOMLXRequest(string(oldFirstTok))
+
+	turn.mu.Lock()
+	activeID := ""
+	if turn.activeOMLXReq != nil {
+		activeID = turn.activeOMLXReq.requestID
+	}
+	turn.mu.Unlock()
+	if activeID != "req-new" {
+		t.Fatalf("activeOMLXReq = %q, want req-new to remain active after stale req-old ended", activeID)
+	}
+
+	// req-new's prefill poller MUST continue running and emit both progress samples.
+	var collected []*PrefillProgress
+	deadline := time.After(2 * time.Second)
+	for len(collected) < 2 {
+		select {
+		case ev := <-turn.events:
+			if ev.Kind == EventPrefillProgress && ev.PrefillProgress != nil {
+				collected = append(collected, ev.PrefillProgress)
+			}
+		case <-deadline:
+			t.Fatalf("stale req-old ended killed req-new prefill poller; got only %d progress events", len(collected))
+		}
+	}
+	if collected[0].Done != 300 || collected[1].Done != 700 {
+		t.Fatalf("unexpected req-new prefill samples: %+v, %+v", collected[0], collected[1])
+	}
+
+	turn.clearActiveOMLXRequest()
+	turn.stopAndWaitOMLXPrefillPoll()
+}

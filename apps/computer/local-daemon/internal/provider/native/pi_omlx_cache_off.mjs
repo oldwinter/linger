@@ -5,24 +5,28 @@ delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 
 const OMLX_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
 
-function isStrictLoopbackUrl(rawUrl) {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+function parseStrictLoopbackOrigin(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string" || !value.trim()) return "";
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsed = new URL(value.trim());
     if (
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       parsed.username ||
       parsed.password
     ) {
-      return false;
+      return "";
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-      return false;
+      return "";
     }
-    return !parsed.pathname.startsWith("/p/");
+    if (parsed.pathname.startsWith("/p/")) {
+      return "";
+    }
+    return parsed.origin;
   } catch {
-    return false;
+    return "";
   }
 }
 
@@ -33,10 +37,21 @@ function hasStrictLoopbackTarget(event, ctx) {
     event?.baseURL,
     ctx?.model?.baseUrl,
     ctx?.model?.baseURL,
-  ].filter((v) => typeof v === "string" && v.trim() !== "");
-  return (
-    candidates.length > 0 && candidates.every((c) => isStrictLoopbackUrl(c))
-  );
+  ]
+    .map((v) => (v instanceof URL ? v.href : v))
+    .filter((v) => typeof v === "string" && v.trim() !== "");
+  if (candidates.length === 0) return false;
+  let expectedOrigin = "";
+  for (const candidate of candidates) {
+    const origin = parseStrictLoopbackOrigin(candidate);
+    if (!origin) return false;
+    if (!expectedOrigin) {
+      expectedOrigin = origin;
+    } else if (origin !== expectedOrigin) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isLoopbackHttpBase(rawUrl) {
@@ -124,18 +139,13 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
   const requestStates = new WeakMap();
   const inFlight = new Set();
   const pendingByOrigin = new Map();
-  const lastByOrigin = new Map();
   const listeners = [];
 
   const unsubscribeAll = () => {
     for (const remove of listeners.splice(0)) remove();
   };
   const maybeUnsubscribe = () => {
-    if (
-      inFlight.size === 0 &&
-      pendingByOrigin.size === 0 &&
-      lastByOrigin.size === 0
-    ) {
+    if (inFlight.size === 0 && pendingByOrigin.size === 0) {
       unsubscribeAll();
     }
   };
@@ -170,20 +180,15 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
       ch.subscribe(safe);
       listeners.push(() => ch.unsubscribe(safe));
     };
-    listen("client:sendHeaders", ({ request }) => {
+    listen("request:create", ({ request }) => {
       if (!request || request.method !== "POST") return;
       const path = String(request.path ?? "").split("?", 1)[0];
       if (!/\/(chat\/completions|messages|responses)$/.test(path)) return;
       const origin = String(request.origin ?? "");
       const queue = pendingByOrigin.get(origin);
-      let cfg;
-      if (queue && queue.length > 0) {
-        cfg = queue.shift();
-        if (queue.length === 0) pendingByOrigin.delete(origin);
-      } else {
-        cfg = lastByOrigin.get(origin);
-      }
-      if (!cfg) return;
+      if (!queue || queue.length === 0) return;
+      const cfg = queue.shift();
+      if (queue.length === 0) pendingByOrigin.delete(origin);
       const state = {
         origin: cfg.origin,
         baseUrl: cfg.baseUrl,
@@ -224,12 +229,10 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
   };
   const resetConfigs = () => {
     pendingByOrigin.clear();
-    lastByOrigin.clear();
     maybeUnsubscribe();
   };
   const shutdownAll = () => {
     pendingByOrigin.clear();
-    lastByOrigin.clear();
     for (const state of [...inFlight]) finishStream(state);
     unsubscribeAll();
   };
@@ -252,7 +255,6 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
     const queue = pendingByOrigin.get(cfg.origin) ?? [];
     queue.push(cfg);
     pendingByOrigin.set(cfg.origin, queue);
-    lastByOrigin.set(cfg.origin, cfg);
     ensureListeners();
   });
 }

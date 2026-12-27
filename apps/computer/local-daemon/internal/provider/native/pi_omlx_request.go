@@ -190,7 +190,7 @@ func (t *piTurn) observeOMLXRequest(payload string) {
 			go t.runOMLXPrefillPoll(pollCtx, ctrl, baseURL, reqID)
 		}
 	case "first_token":
-		t.stopOMLXPrefillPoll()
+		t.stopOMLXPrefillPollIfMatch(reqID)
 	case "ended":
 		t.clearActiveOMLXRequestIfMatch(reqID)
 	}
@@ -288,6 +288,23 @@ func (t *piTurn) stopAndWaitOMLXPrefillPoll() {
 	t.omlxPollWG.Wait()
 }
 
+func (t *piTurn) stopOMLXPrefillPollIfMatch(reqID string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if reqID != "" && (t.activeOMLXReq == nil || t.activeOMLXReq.requestID != reqID) {
+		t.mu.Unlock()
+		return
+	}
+	cancel := t.omlxPollCancel
+	t.omlxPollCancel = nil
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (t *piTurn) clearActiveOMLXRequest() {
 	t.clearActiveOMLXRequestIfMatch("")
 }
@@ -296,18 +313,31 @@ func (t *piTurn) clearActiveOMLXRequestIfMatch(reqID string) {
 	if t == nil {
 		return
 	}
-	t.stopOMLXPrefillPoll()
 	t.mu.Lock()
 	req := t.activeOMLXReq
-	if req != nil && (reqID == "" || req.requestID == reqID) {
+	matched := req != nil && (reqID == "" || req.requestID == reqID)
+	var pollCancel context.CancelFunc
+	if matched {
 		t.activeOMLXReq = nil
-	} else {
+		pollCancel = t.omlxPollCancel
+		t.omlxPollCancel = nil
+	} else if reqID == "" {
+		pollCancel = t.omlxPollCancel
+		t.omlxPollCancel = nil
 		req = nil
+	} else {
+		// Stale out-of-order "ended" for an older request ID: leave the newer
+		// active request and its prefill poller completely undisturbed.
+		t.mu.Unlock()
+		return
 	}
 	ctrl := t.omlxController
 	logger := t.logger
 	runCtx := t.runCtx
 	t.mu.Unlock()
+	if pollCancel != nil {
+		pollCancel()
+	}
 	if req == nil {
 		return
 	}
