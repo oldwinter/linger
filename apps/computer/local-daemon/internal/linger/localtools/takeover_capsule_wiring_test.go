@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1158,5 +1159,147 @@ func TestTakeoverCapsule_ObservedAXParserPreservesPrivacyBeyondLimits(t *testing
 	}
 	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&snap, nil); !d.Sensitive {
 		t.Fatalf("expected parsed AX elements beyond index 20 to trip privacy fuse, got %+v (len=%d, secure=%v)", d, len(rows), secure)
+	}
+}
+
+func TestTakeoverCapsule_SinglePassCaptureBoundedAndPrivacyPreserved(t *testing.T) {
+	t.Parallel()
+
+	var providerCalls atomic.Int32
+	m, err := New(Options{
+		StateDirectory:       t.TempDir(),
+		HumanTakeoverMonitor: noopTakeoverMonitor{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	ht := uiruntime.NewHumanTakeoverController(uiruntime.HumanTakeoverOptions{
+		Monitor: noopTakeoverMonitor{},
+		PrivacyExclusionsProvider: func() []uiruntime.PrivacyExclusionRule {
+			providerCalls.Add(1)
+			return []uiruntime.PrivacyExclusionRule{
+				{ID: "excl-payroll", Pattern: "AcmePayroll", Policy: uiruntime.PrivacyExclusionBlockAll},
+			}
+		},
+	})
+	defer ht.Close()
+	m.humanTakeover.Close()
+	m.humanTakeover = ht
+
+	op := &operation{manager: m, htOpID: "op-single-pass"}
+	_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+		OperationID: op.humanTakeoverOpID(),
+		RoomID:      "room-single-pass",
+		AgentID:     "agent-single-pass",
+	})
+	defer release()
+
+	u := &uiExecution{
+		manager:         m,
+		humanTakeover:   ht,
+		humanTakeoverOp: op,
+		goos:            "darwin",
+	}
+	callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","app_name":"BI Studio","window_title":"Quarterly Operations Dashboard"}`)
+
+	// 1. Benign 1000-row AX payload: single-pass capture retains <=20 display elements,
+	// attaches a precomputed verdict, and invokes PrivacyExclusionsProvider only ONCE
+	// (recordObservedTakeoverBoundary + idle CompleteTakeoverCapsuleWithObservation do not re-scan).
+	benignPayload := makeBenignAXObservationPayload(t, 1000)
+	u.observeAppHint(context.Background(), callArgs, benignPayload)
+	if got := providerCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 PrivacyExclusionsProvider call for single-pass idle observeAppHint, got %d", got)
+	}
+	m.takeoverBoundaryMu.Lock()
+	cached := m.takeoverBoundaries[op.humanTakeoverOpID()]
+	m.takeoverBoundaryMu.Unlock()
+	if len(cached.Elements) != uiruntime.MaxTakeoverBoundaryElements {
+		t.Fatalf("expected bounded %d cached elements, got %d", uiruntime.MaxTakeoverBoundaryElements, len(cached.Elements))
+	}
+	if cached.PrivacyVerdict == nil || cached.PrivacyVerdict.Sensitive {
+		t.Fatalf("expected precomputed non-sensitive verdict on cached boundary, got %+v", cached.PrivacyVerdict)
+	}
+
+	// 2. Sensitive user-excluded row at line 1000 must still trip hard privacy and drop elements.
+	var exclTree strings.Builder
+	exclTree.WriteString("Window \"Quarterly Operations Dashboard\"\n")
+	for i := 0; i < 999; i++ {
+		exclTree.WriteString("  - [1] AXButton \"Toolbar Item\" [enabled]\n")
+	}
+	exclTree.WriteString("  - [1000] AXStaticText \"AcmePayroll Export\"\n")
+	exclPayload, err := json.Marshal(map[string]any{"text": exclTree.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.observeAppHint(context.Background(), callArgs, exclPayload)
+
+	m.takeoverBoundaryMu.Lock()
+	cachedExcl := m.takeoverBoundaries[op.humanTakeoverOpID()]
+	m.takeoverBoundaryMu.Unlock()
+	if !cachedExcl.IsSecureFocused || len(cachedExcl.Elements) != 0 {
+		t.Fatalf("expected 1000th-row exclusion to fail closed and clear Elements, got %+v", cachedExcl)
+	}
+	if d := uiruntime.EvaluateTakeoverSnapshotPrivacy(&cachedExcl, nil); !d.Sensitive {
+		t.Fatalf("expected cached boundary to stay sensitive downstream, got %+v", d)
+	}
+}
+
+func makeBenignAXObservationPayload(tb testing.TB, rowCount int) json.RawMessage {
+	tb.Helper()
+	var b strings.Builder
+	b.WriteString("Window \"Quarterly Operations Dashboard\"\n")
+	for i := 0; i < rowCount; i++ {
+		b.WriteString("  - [")
+		b.WriteString(strings.Repeat("1", 1))
+		b.WriteString("] AXButton \"Toolbar Item ")
+		b.WriteString(string(rune('A' + (i % 26))))
+		b.WriteString("\" [enabled]\n")
+	}
+	payload, err := json.Marshal(map[string]any{"text": b.String()})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return payload
+}
+
+func BenchmarkObserveAppHintTakeoverBoundary(b *testing.B) {
+	for _, rowCount := range []int{200, 1000} {
+		b.Run(fmt.Sprintf("rows_%d", rowCount), func(b *testing.B) {
+			stateDir := b.TempDir()
+			m, err := New(Options{
+				StateDirectory:       stateDir,
+				HumanTakeoverMonitor: noopTakeoverMonitor{},
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer m.Close()
+
+			ht := m.HumanTakeover()
+			op := &operation{manager: m, htOpID: "op-bench-observe"}
+			_, release := ht.AcquireOperationLease(uiruntime.HumanTakeoverOperation{
+				OperationID: op.humanTakeoverOpID(),
+				RoomID:      "room-bench-observe",
+				AgentID:     "agent-bench-observe",
+			})
+			defer release()
+
+			u := &uiExecution{
+				manager:         m,
+				humanTakeover:   ht,
+				humanTakeoverOp: op,
+				goos:            "darwin",
+			}
+			callArgs := json.RawMessage(`{"bundle_id":"com.acme.bi","app_name":"BI Studio","window_title":"Quarterly Operations Dashboard"}`)
+			obsResult := makeBenignAXObservationPayload(b, rowCount)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				u.observeAppHint(context.Background(), callArgs, obsResult)
+			}
+		})
 	}
 }

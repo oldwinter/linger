@@ -365,8 +365,6 @@ type HumanTakeoverController struct {
 	// Co-driving takeover demonstration capsule state (guarded by mu).
 	privacyExclusions     []PrivacyExclusionRule
 	privacyFailClosed     bool
-	privacyGeneration     uint64
-	capsuleDismissGen     uint64
 	awaitingFreshObs      map[string]*awaitingFreshObsSlot
 	pendingCapsule        *pendingCapsuleRecord
 	roomPendingCapsules   map[string]*pendingCapsuleRecord
