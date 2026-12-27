@@ -356,9 +356,21 @@ func canFallbackToCustomerID(event *WebhookEvent) bool {
 	if strings.TrimSpace(event.OrderID) != "" {
 		return false
 	}
-	// Paddle transaction.refunded without subscription_id represents a one-off
-	// transaction unless its transaction ID directly matches latest_charge_id.
-	if event.Provider == "paddle" && strings.EqualFold(strings.TrimSpace(event.EventType), "transaction.refunded") {
+	evLower := strings.ToLower(strings.TrimSpace(event.EventType))
+	// Paddle transaction.refunded and adjustment.created/updated without
+	// subscription_id represent one-off or transaction-scoped refunds unless
+	// their transaction ID directly matches latest_charge_id.
+	if event.Provider == "paddle" {
+		switch evLower {
+		case "transaction.refunded", "adjustment.created", "adjustment.updated":
+			return false
+		}
+	}
+	// Refuse customer fallback when an explicit charge/transaction ID failed to
+	// match latest_charge_id, except for Stripe charge.refunded where a
+	// customer-only fallback is still used for subscriptions without stored
+	// invoice/charge linkage (guarded by hasConflictingCustomerFallbackLinkage).
+	if strings.TrimSpace(event.ChargeID) != "" && !(event.Provider == "stripe" && evLower == "charge.refunded") {
 		return false
 	}
 	return true
@@ -382,9 +394,11 @@ func hasConflictingCustomerFallbackLinkage(event *WebhookEvent, sub *existingSub
 	}
 	// Stripe subscription charges carry an invoice ID whereas one-off charges
 	// do not. Refuse customer-only fallback for a non-invoice charge.refunded
-	// when the matched subscription has explicit invoice linkage.
+	// or charge.dispute.created when the matched subscription has explicit
+	// invoice linkage.
+	evLower := strings.ToLower(strings.TrimSpace(event.EventType))
 	if event.Provider == "stripe" &&
-		strings.EqualFold(strings.TrimSpace(event.EventType), "charge.refunded") &&
+		(evLower == "charge.refunded" || evLower == "charge.dispute.created") &&
 		strings.TrimSpace(event.InvoiceID) == "" &&
 		sub.LatestInvoiceID != "" {
 		return true
@@ -500,6 +514,10 @@ func (s *Service) recordRevocationTombstone(ctx context.Context, tomb revocation
 
 func isTerminalSubscriptionStatus(status string) bool {
 	return status == "refunded" || status == "expired"
+}
+
+func isDowngradeSubscriptionStatus(status string) bool {
+	return status == "canceled" || status == "cancelled" || status == "paused" || status == "past_due"
 }
 
 func isTombstoneStatus(status string) bool {

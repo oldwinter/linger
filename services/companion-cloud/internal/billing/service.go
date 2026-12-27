@@ -292,21 +292,27 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				}
 
 				// Reject stale/out-of-order events whose provider timestamp is older
-				// than the last applied event on this subscription. Always allow
-				// fail-closed refund/dispute revocations through.
-				if existing.LastEventAt != nil && event.EventTime != nil {
-					if event.EventTime.Before(*existing.LastEventAt) {
+				// than the last applied event on this subscription. Fall back to
+				// updated_at for legacy rows created before last_event_at existed.
+				// Always allow fail-closed refund/dispute revocations through.
+				lastEventAt := existing.LastEventAt
+				if lastEventAt == nil {
+					lastEventAt = existing.UpdatedAt
+				}
+				if lastEventAt != nil && event.EventTime != nil {
+					if event.EventTime.Before(*lastEventAt) {
 						if event.Status != "refunded" && event.Status != "disputed" {
 							ignored = true
 							event.Ignored = true
 							return nil
 						}
 					} else if event.Status == "active" &&
-						(existing.Status == "canceled" || existing.Status == "cancelled" || existing.Status == "paused") &&
-						!event.EventTime.After(*existing.LastEventAt) {
-						// Fail closed on same-timestamp reactivation of a canceled
-						// or paused subscription so out-of-order active updates
-						// sharing a provider timestamp never resurrect it.
+						isDowngradeSubscriptionStatus(existing.Status) &&
+						!event.EventTime.After(*lastEventAt) {
+						// Fail closed on same-timestamp reactivation of any
+						// non-active downgrade state (canceled, paused, past_due)
+						// so out-of-order active updates sharing a provider
+						// timestamp never resurrect or extend it.
 						ignored = true
 						event.Ignored = true
 						return nil
