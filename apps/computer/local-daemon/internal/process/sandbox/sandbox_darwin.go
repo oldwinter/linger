@@ -90,7 +90,8 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	// The explicit file-read and file-write path rules above still decide which
 	// objects can be accessed.
 	b.WriteString("(allow file-ioctl file-search file-read-metadata file-map-executable)\n")
-	for _, p := range expandDarwinPaths(policy.WritablePaths) {
+	expandedWritable := expandDarwinPaths(policy.WritablePaths)
+	for _, p := range expandedWritable {
 		fmt.Fprintf(&b, "(allow file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
 
@@ -132,9 +133,17 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	}
 
 	// Read-only paths are writable-denied even when they are also ancestors of
-	// an explicitly writable directory. Sensitive paths are denied last so a
-	// credential subtree can never inherit a parent read grant.
-	for _, p := range expandDarwinPaths(policy.ReadOnlyPaths) {
+	// an explicitly writable directory. Pin any writable ancestor directory of a
+	// read-only entry against rename, unlink, rmdir, or swap so a child cannot
+	// move a parent directory aside and symlink a controlled directory in its
+	// place while still permitting normal sibling writes inside that directory.
+	// Sensitive paths are denied last so a credential subtree can never inherit
+	// a parent read grant.
+	expandedReadOnly := expandDarwinPaths(policy.ReadOnlyPaths)
+	for _, anc := range readOnlyWritableAncestors(expandedWritable, expandedReadOnly) {
+		fmt.Fprintf(&b, "(deny file-write-unlink file-write-create (literal %q))\n", sbplEscape(anc))
+	}
+	for _, p := range expandedReadOnly {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
 	// Codex opens installation_id with O_RDWR|O_CREAT even for a valid ID.
@@ -215,6 +224,42 @@ func expandDarwinPaths(paths []string) []string {
 		}
 	}
 	return out
+}
+
+func readOnlyWritableAncestors(writablePaths, readOnlyPaths []string) []string {
+	if len(writablePaths) == 0 || len(readOnlyPaths) == 0 {
+		return nil
+	}
+	isWithinWritable := func(candidate string) bool {
+		for _, w := range writablePaths {
+			if w == "" || w == "/" {
+				continue
+			}
+			if candidate == w || strings.HasPrefix(candidate, w+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	seen := make(map[string]struct{})
+	var ancestors []string
+	for _, ro := range readOnlyPaths {
+		cur := filepath.Dir(filepath.Clean(ro))
+		for cur != "" && cur != "/" {
+			if isWithinWritable(cur) {
+				if _, exists := seen[cur]; !exists {
+					seen[cur] = struct{}{}
+					ancestors = append(ancestors, cur)
+				}
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	return ancestors
 }
 
 func applyPlatform(cmd *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) {

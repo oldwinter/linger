@@ -321,10 +321,6 @@ func buildOperationSandboxPolicy(
 						readOnlyPaths = append(readOnlyPaths, candidate)
 					}
 				}
-			} else if spec.Provider == "claude" {
-				if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
-					readOnlyPaths = append(readOnlyPaths, settings)
-				}
 			}
 		case "pi":
 			if readOnlySweep {
@@ -332,6 +328,15 @@ func buildOperationSandboxPolicy(
 			}
 		case "gemini", "cursor", "opencode", "hermes", "dsh":
 			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
+		}
+	}
+	if spec.Provider == "claude" {
+		if !readOnlySweep {
+			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, runtimeHomePath, spec.Environment)
+		} else {
+			// runtimeHomePath is already read-only in sweep mode; still seal any
+			// explicit CLAUDE_CONFIG_DIR override configured in the environment.
+			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, "", spec.Environment)
 		}
 	}
 	var writablePaths []string
