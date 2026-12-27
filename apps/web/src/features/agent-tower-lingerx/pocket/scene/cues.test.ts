@@ -69,6 +69,28 @@ function snapshot(second: number, ...seats: Seat[]) {
 }
 
 describe("Studio completion versions", () => {
+  it("keeps a missing live clock distinct from a legacy plan without a clock field", () => {
+    const live = plan(
+      {
+        home: "Studio",
+        people: [],
+        rooms: [],
+        signals: [],
+        snapshotAt: undefined,
+      },
+      "tower",
+    );
+    expect(building).not.toHaveProperty("snapshotAt");
+    expect(live).toHaveProperty("snapshotAt", undefined);
+    const { cues, tick } = actor();
+    const next = frame([done]);
+    cues.observe(
+      frame([running]),
+      { ...next, plan: { ...live, slots: [done] } },
+      0,
+    );
+    expect(tick(340)).toBe(0);
+  });
   it("uses the first Studio snapshot as a baseline after membership and running activity", () => {
     const idle = {
       ...running,

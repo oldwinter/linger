@@ -4,8 +4,6 @@ import { homeId, type Plan, type Slot } from "../../plan";
 import type { SceneInput } from "../../stage-controller";
 import { elevation } from "../../tower-builder";
 
-type Seat = Slot & { task?: string; completedAt?: string };
-type Snapshot = Plan & { snapshotAt?: string };
 // Mirrors Studio's DoneTTL. Never compare a server instant with local time.
 const completionWindow = 15_000;
 
@@ -18,8 +16,8 @@ function timestamp(value?: string) {
 
 // A completion snapshot can drop the task but keep the work item. Only match
 // that projection when it identifies exactly one seat in both snapshots.
-function previousSeat(s: Seat, before: Seat[], after: Seat[]) {
-  const same = (p: Seat) =>
+function previousSeat(s: Slot, before: Slot[], after: Slot[]) {
+  const same = (p: Slot) =>
     p.id === s.id && p.room === s.room && p.target === s.target;
   const exact = before.find(
     (p) =>
@@ -33,7 +31,7 @@ function previousSeat(s: Seat, before: Seat[], after: Seat[]) {
   if (exact)
     return exact.work && s.work && exact.work !== s.work ? undefined : exact;
   if (!s.work) return;
-  const matches = (p: Seat) => same(p) && p.work === s.work;
+  const matches = (p: Slot) => same(p) && p.work === s.work;
   const previous = before.filter(matches);
   if (previous.length !== 1 || after.filter(matches).length !== 1) return;
   const old = previous[0]!;
@@ -71,7 +69,7 @@ export class DeskCues {
   }
   // A completion can first be masked by running activity, then appear
   // within the same snapshot. Only initial or muted snapshots set a baseline.
-  private advance(previous: Snapshot | undefined, next: Snapshot, now: number) {
+  private advance(previous: Plan | undefined, next: Plan, now: number) {
     const before = timestamp(previous?.snapshotAt);
     const current = timestamp(next.snapshotAt);
     if (this.latest === undefined && before !== undefined) {
@@ -90,7 +88,7 @@ export class DeskCues {
       if (time < oldest) this.completed.delete(key);
     return current === undefined || before !== undefined;
   }
-  private fresh(old: Seat, seat: Seat, now: number) {
+  private fresh(old: Slot, seat: Slot, now: number) {
     const time = timestamp(seat.completedAt);
     if (this.latest !== undefined) {
       if (
@@ -143,7 +141,7 @@ export class DeskCues {
     }
     if (previous.plan !== next.plan) {
       const pending = new Map<string, number>();
-      const seats: Seat[] = next.plan.slots;
+      const seats = next.plan.slots;
       for (const s of seats) {
         if (s.state !== "done") continue;
         const old = previousSeat(s, previous.plan.slots, seats);

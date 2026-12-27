@@ -283,7 +283,9 @@ export function plan(input: Input, layout: Layout): Plan {
     width,
     depth,
     roof,
-    snapshotAt: input.snapshotAt,
+    // Live inputs explicitly carry an empty clock before their first poll.
+    // A legacy projection lacks the field altogether.
+    ...("snapshotAt" in input ? { snapshotAt: input.snapshotAt } : {}),
     structureSignature: JSON.stringify([
       width,
       depth,
