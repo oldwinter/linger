@@ -152,6 +152,11 @@ import {
 export * from "./power-awake-api.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
+import {
+  GLOBAL_DICTATION_IPC,
+  type DesktopGlobalDictationApi,
+} from "./global-dictation-api.js";
+export * from "./global-dictation-api.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -694,6 +699,19 @@ export interface DownloadArtifactFileRequest extends ArtifactFileRequest {
   readonly saveCopy?: boolean;
 }
 
+export type ArtifactExportFormat = "md" | "docx" | "pptx" | "pdf" | "png";
+
+export interface SaveExportedArtifactRequest {
+  readonly filename: string;
+  readonly bytes: Uint8Array;
+  readonly format: ArtifactExportFormat;
+}
+
+export interface ExportArtifactHtmlToPdfRequest {
+  readonly filename: string;
+  readonly html: string;
+}
+
 export type ArtifactFileActionResult =
   | {
       readonly ok: true;
@@ -1107,6 +1125,13 @@ export interface LingerDesktopApi {
     revealInFolder(
       request: ArtifactFileRequest,
     ): Promise<ArtifactFileActionResult>;
+    saveExportedFile?(
+      request: SaveExportedArtifactRequest,
+    ): Promise<ArtifactFileActionResult>;
+    exportHtmlToPdf?(
+      request: ExportArtifactHtmlToPdfRequest,
+    ): Promise<ArtifactFileActionResult>;
+    revealExportedFile?(savedPath: string): Promise<ArtifactFileActionResult>;
   };
   // Native Save As dialog & session-scoped Reveal in Finder / Explorer for
   // exported Agent packages (.linger-agent.zip / .linger-backup.enc).
@@ -1162,6 +1187,7 @@ export interface LingerDesktopApi {
   readonly haptics?: DesktopHapticsApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
   readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
+  readonly globalDictation?: DesktopGlobalDictationApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1464,6 +1490,9 @@ export const IPC = {
   artifactFilesOpenDefault: "artifact-files.open-default",
   artifactFilesDownload: "artifact-files.download",
   artifactFilesReveal: "artifact-files.reveal",
+  artifactFilesSaveExport: "artifact-files.save-export",
+  artifactFilesExportPdf: "artifact-files.export-pdf",
+  artifactFilesRevealExport: "artifact-files.reveal-export",
   agentPackageSave: "agent-package.save",
   agentPackageReveal: "agent-package.reveal",
   piRuntimePrewarm: "pi-runtime.prewarm",
@@ -1614,6 +1643,7 @@ export const IPC = {
   ...DOCK_VISIBILITY_IPC,
   ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
+  ...GLOBAL_DICTATION_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",
 } as const;

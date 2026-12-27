@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -30,6 +31,9 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	if err := roomcreation.LockMembership(ctx, queries, parentRoomID); err != nil {
+		return httpapi.ThreadRoom{}, false, err
+	}
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "thread-root|"+parentRoomID+"|"+rootMessageID); err != nil {
 		return httpapi.ThreadRoom{}, false, err
 	}
@@ -80,6 +84,11 @@ func (s *Service) CreateOrGetMessageThread(ctx context.Context, accountID, paren
 	}
 	if parent.ArchivedAt.Valid {
 		return httpapi.ThreadRoom{}, false, ErrRoomArchived
+	}
+	if _, err := queries.LockParentRoomForThreadCreation(ctx, store.LockParentRoomForThreadCreationParams{
+		ID: parent.ID, TenantID: parent.TenantID,
+	}); err != nil {
+		return httpapi.ThreadRoom{}, false, err
 	}
 	room, err := queries.CreateRoom(ctx, store.CreateRoomParams{
 		ID: idgen.New("room"), TenantID: parent.TenantID, Name: threadRoomName(parent.Name),

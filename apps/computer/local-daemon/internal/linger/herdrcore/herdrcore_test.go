@@ -1108,22 +1108,68 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 		t.Fatal("expected regular file to be rejected as socket")
 	}
 
-	// Group- and world-writable Unix sockets must be rejected even under a 0700 directory.
-	for _, perm := range []os.FileMode{0o666, 0o660, 0o777, 0o775} {
+	parentDir := filepath.Dir(srv.socket)
+
+	// World-writable Unix sockets must ALWAYS be rejected even under a 0700 directory
+	// and even when the socket belongs to a verified single-member Linux UPG.
+	for _, perm := range []os.FileMode{0o666, 0o777, 0o606, 0o602} {
 		if err := os.Chmod(srv.socket, perm); err != nil {
 			t.Fatal(err)
 		}
 		if err := validateUnixSocket(srv.socket); err == nil {
-			t.Fatalf("expected socket with perm %04o to be rejected", perm)
+			t.Fatalf("expected world-writable socket with perm %04o to be rejected", perm)
+		}
+		if err := testValidateUnixSocketWithUPG(srv.socket, func(uint32, uint32) bool { return true }); err == nil {
+			t.Fatalf("expected world-writable socket with perm %04o to be rejected even with UPG", perm)
 		}
 		if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
-			t.Fatalf("socket with perm %04o must not report Running()", perm)
+			t.Fatalf("world-writable socket with perm %04o must not report Running()", perm)
+		}
+	}
+
+	// Group-writable (non-world-writable) sockets such as 0660 and 0775 (created by
+	// real bind(2) under Linux default UPG umask 0002) must be rejected whenever the
+	// socket does NOT belong to a verified single-member Linux UPG, and on a Linux UPG
+	// host must be accepted ONLY when protected by a 0700 owner-only parent directory.
+	hostUPG := testSocketUsesVerifiedLinuxUPG(t, srv.socket)
+	for _, perm := range []os.FileMode{0o660, 0o775} {
+		if err := os.Chmod(srv.socket, perm); err != nil {
+			t.Fatal(err)
+		}
+		// Non-UPG / shared-group 0660 and 0775 sockets must ALWAYS be rejected on both Linux and macOS.
+		if err := testValidateUnixSocketWithUPG(srv.socket, func(uint32, uint32) bool { return false }); err == nil {
+			t.Fatalf("expected non-UPG socket with perm %04o to be rejected", perm)
+		}
+		// Even under Linux UPG, a non-owner-only parent directory must reject the socket.
+		if err := os.Chmod(parentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := testValidateUnixSocketWithUPG(srv.socket, func(uint32, uint32) bool { return true }); err == nil {
+			t.Fatalf("expected socket with perm %04o under 0755 directory to be rejected", perm)
+		}
+		if err := os.Chmod(parentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if hostUPG {
+			if err := validateUnixSocket(srv.socket); err != nil {
+				t.Fatalf("expected verified Linux UPG socket with perm %04o under 0700 directory to pass, got %v", perm, err)
+			}
+			if !(Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
+				t.Fatalf("verified Linux UPG socket with perm %04o under 0700 directory should report Running()", perm)
+			}
+		} else {
+			if err := validateUnixSocket(srv.socket); err == nil {
+				t.Fatalf("expected non-UPG socket with perm %04o to be rejected", perm)
+			}
+			if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
+				t.Fatalf("non-UPG socket with perm %04o must not report Running()", perm)
+			}
 		}
 	}
 
 	// Non-group/world-writable sockets (such as 0755 created by real macOS hc under
 	// default umask 022) must be accepted ONLY when protected by a 0700 owner-only parent dir.
-	parentDir := filepath.Dir(srv.socket)
 	for _, perm := range []os.FileMode{0o755, 0o644} {
 		if err := os.Chmod(srv.socket, perm); err != nil {
 			t.Fatal(err)

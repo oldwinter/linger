@@ -68,6 +68,7 @@ import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerRearviewIpcHandlers } from "./desktop-ipc-rearview-lingerx.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
+import { registerGlobalDictationIpc } from "./global-dictation-lingerx/ipc.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -481,6 +482,43 @@ const artifactFileDownloadInput = artifactFileInput
     saveCopy: z.boolean().optional(),
   })
   .strict();
+
+const artifactExportFormatInput = z.enum(["md", "docx", "pptx", "pdf", "png"]);
+
+const artifactFileSaveExportInput = z
+  .object({
+    filename: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .refine((value) => !value.includes("\0")),
+    bytes: z.instanceof(Uint8Array),
+    format: artifactExportFormatInput,
+  })
+  .strict();
+
+const artifactFileExportPdfInput = z
+  .object({
+    filename: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .refine((value) => !value.includes("\0")),
+    html: z
+      .string()
+      .min(1)
+      .max(10 * 1024 * 1024),
+  })
+  .strict();
+
+const artifactFileRevealExportInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(4096)
+  .refine((value) => !value.includes("\0"));
 
 const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
 const setupTelemetryDecisionInput = z.enum(["share", "dismiss"]);
@@ -1580,6 +1618,33 @@ export class DesktopIpcModule implements Module {
       handleParsed(IPC.artifactFilesReveal, artifactFileInput, (data) =>
         artifactFiles.revealInFolder(data),
       );
+      if (artifactFiles.saveExportedFile) {
+        const saveExportedFile =
+          artifactFiles.saveExportedFile.bind(artifactFiles);
+        handleParsed(
+          IPC.artifactFilesSaveExport,
+          artifactFileSaveExportInput,
+          saveExportedFile,
+        );
+      }
+      if (artifactFiles.exportHtmlToPdf) {
+        const exportHtmlToPdf =
+          artifactFiles.exportHtmlToPdf.bind(artifactFiles);
+        handleParsed(
+          IPC.artifactFilesExportPdf,
+          artifactFileExportPdfInput,
+          exportHtmlToPdf,
+        );
+      }
+      if (artifactFiles.revealExportedFile) {
+        const revealExportedFile =
+          artifactFiles.revealExportedFile.bind(artifactFiles);
+        handleParsed(
+          IPC.artifactFilesRevealExport,
+          artifactFileRevealExportInput,
+          revealExportedFile,
+        );
+      }
     }
 
     const refreshVirtualNetModules = async (): Promise<void> => {
@@ -2102,6 +2167,12 @@ export class DesktopIpcModule implements Module {
           : undefined,
       ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
+      registerGlobalDictationIpc({
+        handle: handleMainFrame,
+        sendToWindow,
+        ctx,
+        ...(this.#permissions ? { permissions: this.#permissions } : {}),
+      }),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
       registerAtlasVideosIpc({ handle: handleMainFrame, ctx }),
       registerDeveloperModeIpc(

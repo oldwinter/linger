@@ -21,6 +21,10 @@ import {
   COMPANION_LOCAL_TTS_PATH,
   handleCompanionLocalTtsRequest,
 } from "../../src/voice/companion-tts-relay.js";
+import {
+  resolveCompanionLocalTtsEnv,
+  sanitizeAsciiHeaderValue,
+} from "../../src/voice/voice-hardening-lingerx.js";
 
 const tempDirs: string[] = [];
 
@@ -348,6 +352,56 @@ describe("handleCompanionLocalTtsRequest", () => {
     expect(unsupportedRes.status).toBe(501);
     expect(unsupportedRes.headers.get("x-tts-error-code")).toBe(
       "voice_clone_unsupported",
+    );
+  });
+
+  it("blocks percent-encoded and double-slash TTS self-recursion bypasses and handles lone UTF-16 surrogates in headers (#2522)", async () => {
+    for (const bypassUrl of [
+      "http://127.0.0.1:48210/%69nternal/v1/voice-companion/local-tts/v1/audio/speech",
+      "http://127.0.0.1:48210//internal/v1/voice-companion/local-tts/v1/audio/speech",
+      "http://127.0.0.1:48210/%2569nternal/v1/voice-companion/local-tts/v1/audio/speech",
+    ]) {
+      expect(
+        resolveCompanionLocalTtsEnv({
+          httpUrl: "http://127.0.0.1:48210",
+          token: "tts-token-fresh",
+          environment: { VOICE_LOCAL_TTS_URL: bypassUrl },
+          relayPath: COMPANION_LOCAL_TTS_PATH,
+        }),
+      ).toEqual({
+        VOICE_LOCAL_TTS_URL: `http://127.0.0.1:48210${COMPANION_LOCAL_TTS_PATH}`,
+        VOICE_LOCAL_TTS_TOKEN: "tts-token-fresh",
+      });
+    }
+
+    // Lone UTF-16 surrogates must not throw URIError in sanitizeAsciiHeaderValue.
+    expect(() => sanitizeAsciiHeaderValue("kokoro-\uD800-zh")).not.toThrow();
+    expect(sanitizeAsciiHeaderValue("kokoro-\uD800-zh")).toBe(
+      "kokoro-%EF%BF%BD-zh",
+    );
+    expect(sanitizeAsciiHeaderValue("voice-\uDC00-end")).toBe(
+      "voice-%EF%BF%BD-end",
+    );
+
+    const wavBytes = makeMinimalWav();
+    const response = await handleCompanionLocalTtsRequest({
+      request: makeRequest({ input: "Hello world" }),
+      token: "secret-token",
+      synthesize: () => async () => ({
+        audioWavBase64: wavBytes.toString("base64"),
+        contentType: "audio/wav",
+        sampleRate: 24_000,
+        durationSeconds: 1.0,
+        model: "kokoro-\uD800-zh",
+        voice: "speaker-\uDFFF",
+      }),
+      logger: silentLogger(),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-tts-model")).toBe("kokoro-%EF%BF%BD-zh");
+    expect(response.headers.get("x-tts-voice")).toBe("speaker-%EF%BF%BD");
+    expect(Buffer.from(await response.arrayBuffer()).equals(wavBytes)).toBe(
+      true,
     );
   });
 });

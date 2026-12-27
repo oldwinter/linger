@@ -7,6 +7,8 @@ export interface Person {
   id: string;
   name: string;
   outfit: Outfit;
+  avatarKey?: string;
+  figure?: string;
   lead?: boolean;
   direct?: string;
   engine?: string;
@@ -25,12 +27,16 @@ export interface Signal {
   task?: string;
   work?: string;
   active?: boolean;
+  completedAt?: string;
 }
 export interface Input {
   people: Person[];
   rooms: Room[];
   signals: Signal[];
   home: string;
+  snapshotAt?: string;
+  multiDecisionWorkIds?: ReadonlySet<string>;
+  unverifiedDecisionIds?: ReadonlySet<string>;
 }
 export type Slot = Person & {
   key: string;
@@ -39,7 +45,9 @@ export type Slot = Person & {
   label: string;
   state: State;
   decision?: string;
+  task?: string;
   work?: string;
+  completedAt?: string;
   siblings: string[];
   floor: number;
   x: number;
@@ -61,6 +69,9 @@ export interface Plan {
   depth: number;
   roof: number;
   structureSignature: string;
+  snapshotAt?: string;
+  multiDecisionWorkIds?: ReadonlySet<string>;
+  unverifiedDecisionIds?: ReadonlySet<string>;
 }
 export const rise = 4.65;
 export const homeId = "@studio";
@@ -80,47 +91,85 @@ function priority(a: Signal, b: Signal) {
     rank[b.state] - rank[a.state] ||
     Number(!!b.active) - Number(!!a.active) ||
     compare(a.room ?? "", b.room ?? "") ||
-    compare(a.task ?? a.decision ?? "", b.task ?? b.decision ?? "")
+    compare(a.task ?? a.decision ?? "", b.task ?? b.decision ?? "") ||
+    compare(a.decision ?? "", b.decision ?? "") ||
+    compare(a.work ?? "", b.work ?? "")
   );
 }
 
 // A membership and a snapshot describe the same seat. Distinct simultaneous
 // task or decision identities within that seat still need their own bodies.
 function instances(signals: Signal[]): Signal[] {
-  const jobs = [
-    ...new Map(
-      signals
-        .filter((s) => s.task)
-        .sort(priority)
-        .reverse()
-        .map((s) => [s.task, s]),
-    ).values(),
-  ].sort(priority);
-  const pending = signals.filter((s) => s.decision).sort(priority);
-  const assigned = new Set<string>();
-  const result = jobs.map((job) => {
-    const card = pending.find(
-      (s) =>
-        !assigned.has(s.decision!) &&
-        ((s.task && s.task === job.task) || (s.work && s.work === job.work)),
-    );
-    if (!card) return job;
-    assigned.add(card.decision!);
-    return { ...job, ...card, work: card.work ?? job.work, task: job.task };
-  });
-  for (const card of pending)
-    if (!assigned.has(card.decision!)) {
-      result.push(card);
-      assigned.add(card.decision!);
+  const cards = new Map<string, Signal>();
+  const tasks = new Map<string, Signal>();
+  const works = new Map<string, Signal>();
+  let general: Signal | undefined;
+  for (const s of signals.sort(priority)) {
+    if (s.decision) {
+      // Studio can supply work while only the inbox names the task.
+      const card = cards.get(s.decision);
+      if (!card) cards.set(s.decision, { ...s });
+      else {
+        card.task ??= s.task;
+        card.work ??= s.work;
+      }
+    } else if (s.task) {
+      const task = tasks.get(s.task);
+      if (!task) tasks.set(s.task, { ...s });
+      else task.work ??= s.work;
+    } else if (s.work) {
+      if (!works.has(s.work)) works.set(s.work, s);
+    } else general ??= s;
+  }
+
+  // One task may have many cards. A work-only card can identify a task
+  // only when the reverse link is unique.
+  const workByTask = new Map<string, string>();
+  const taskByWork = new Map<string, string | undefined>();
+  for (const { task, work } of [...tasks.values(), ...cards.values()]) {
+    if (!task || !work) continue;
+    if (!workByTask.has(task)) workByTask.set(task, work);
+    if (!taskByWork.has(work)) taskByWork.set(work, task);
+    else if (taskByWork.get(work) !== task) taskByWork.set(work, undefined);
+  }
+  const result = [...cards.values()];
+  const activeTasks = new Set<string>();
+  for (const card of result) {
+    card.task ??= card.work && taskByWork.get(card.work);
+    card.work ??= card.task && workByTask.get(card.task);
+    if (card.task) {
+      tasks.delete(card.task);
+      if (card.active) activeTasks.add(card.task);
     }
-  const first = signals.sort(priority)[0];
-  if (!result.length) return first ? [first] : [];
-  if (first && rank[first.state] > rank[result[0]!.state] && !first.decision)
+    if (card.work) works.delete(card.work);
+  }
+  // Studio reports one of the pending decisions. Highlight the task as a
+  // whole so a different representative cannot renumber its siblings.
+  for (const card of result)
+    if (card.task && activeTasks.has(card.task)) card.active = true;
+  for (const [task, job] of tasks) {
+    const status =
+      job.work && taskByWork.get(job.work) === task && works.get(job.work);
+    result.push(
+      status && rank[status.state] > rank[job.state]
+        ? { ...status, task }
+        : job,
+    );
+    if (job.work) works.delete(job.work);
+  }
+  result.push(...works.values());
+  if (!result.length) return general ? [general] : [];
+  if (
+    general &&
+    result.length === 1 &&
+    rank[general.state] > rank[result[0]!.state]
+  ) {
     result[0] = {
       ...result[0]!,
-      ...first,
-      work: first.work ?? result[0]!.work,
+      state: general.state,
+      completedAt: undefined,
     };
+  }
   return result.sort(priority);
 }
 
@@ -150,17 +199,24 @@ export function plan(input: Input, layout: Layout): Plan {
     (a, b) => Number(!!b.lead) - Number(!!a.lead) || compare(a.id, b.id),
   )) {
     if (!grouped.has(person.id)) add({ actor: person.id, state: "idle" });
-    const all = Array.from(grouped.get(person.id)!, ([room, signals]) =>
-      instances(signals).map((signal) => ({ signal, room })),
-    )
+    const all = Array.from(grouped.get(person.id)!, ([room, signals]) => {
+      const seats = instances(signals);
+      return seats.map((signal) => ({
+        signal,
+        room,
+        shared: seats.length > 1,
+      }));
+    })
       .flat()
       .sort((a, b) => priority(a.signal, b.signal));
-    const keys = all.map(({ room, signal }) =>
+    const keys = all.map(({ room, signal, shared }) =>
       JSON.stringify([
         person.id,
         room,
-        all.filter((a) => a.room === room).length > 1
-          ? (signal.task ?? signal.decision)
+        shared
+          ? signal.task || signal.decision
+            ? [signal.task, signal.decision]
+            : [null, null, signal.work]
           : "",
       ]),
     );
@@ -177,7 +233,9 @@ export function plan(input: Input, layout: Layout): Plan {
             : signal.state,
         target: signal.room ?? person.direct,
         decision: signal.decision,
+        task: signal.task,
         work: signal.work,
+        completedAt: signal.completedAt,
         siblings: keys,
         x: 0,
         z: 0,
@@ -229,6 +287,11 @@ export function plan(input: Input, layout: Layout): Plan {
     width,
     depth,
     roof,
+    // Live inputs explicitly carry an empty clock before their first poll.
+    // A legacy projection lacks the field altogether.
+    ...("snapshotAt" in input ? { snapshotAt: input.snapshotAt } : {}),
+    multiDecisionWorkIds: input.multiDecisionWorkIds,
+    unverifiedDecisionIds: input.unverifiedDecisionIds,
     structureSignature: JSON.stringify([
       width,
       depth,

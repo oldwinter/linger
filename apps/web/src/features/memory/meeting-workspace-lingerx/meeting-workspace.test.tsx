@@ -31,6 +31,7 @@ import {
   canMergeAdjacentSegments,
   formatOffsetTimestamp,
   isValidTemplateSlug,
+  resolveLocalizedWorkspaceText,
   validateTemplateVariables,
   type MeetingMemo,
   type MeetingSummaryTemplate,
@@ -1538,5 +1539,815 @@ describe("Gate Round 1 StrictMode regressions (P0-1, P1-1, P1-2, P1-3)", () => {
         screen.getByRole("button", { name: /Template:.*Auto/ }),
       ).toBeVisible(),
     );
+  });
+});
+
+describe("StrictMode null / Go nil slice & non-finite timestamp resilience", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetLanguageForTest();
+  });
+
+  it("guards buildSpeakerMap, buildTemplateMap, formatOffsetTimestamp, and resolveLocalizedWorkspaceText against null and non-finite inputs", () => {
+    const validSpeaker = createSampleTranscript().speakers[0]!;
+    const speakerMap = buildSpeakerMap([
+      null,
+      undefined,
+      { ...validSpeaker, speaker_id: "" },
+      validSpeaker,
+    ]);
+    expect(speakerMap.size).toBe(1);
+    expect(speakerMap.get("spk_1")?.display_name).toBe("Speaker 1");
+    expect(buildSpeakerMap(null).size).toBe(0);
+
+    const validTemplate = createBuiltinTemplates()[0]!;
+    const templateMap = buildTemplateMap([
+      null,
+      undefined,
+      { ...validTemplate, id: "" },
+      validTemplate,
+    ]);
+    expect(templateMap.size).toBe(1);
+    expect(templateMap.get("auto")?.slug).toBe("auto");
+    expect(buildTemplateMap(null).size).toBe(0);
+
+    expect(formatOffsetTimestamp(Number.NaN)).toBe("00:00");
+    expect(formatOffsetTimestamp(Number.POSITIVE_INFINITY)).toBe("00:00");
+    expect(formatOffsetTimestamp(Number.NEGATIVE_INFINITY)).toBe("00:00");
+    expect(formatOffsetTimestamp(-1000)).toBe("00:00");
+    expect(formatOffsetTimestamp(null as unknown as number)).toBe("00:00");
+
+    expect(
+      resolveLocalizedWorkspaceText(
+        { en: "Weekly", zh_cn: null as unknown as string },
+        "zh-CN",
+        "tpl_weekly",
+      ),
+    ).toBe("Weekly");
+    expect(resolveLocalizedWorkspaceText(null, "zh-CN", "tpl_fallback")).toBe(
+      "tpl_fallback",
+    );
+  });
+
+  it("renders MeetingTranscriptCorrector cleanly with Go nil slices, null elements, and non-finite timestamps", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const onSeek = vi.fn();
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
+      () => ({
+        capture_session_id: CAPTURE_ID,
+        revision_version: 1,
+        base_offset_ms: 0,
+        has_edits: false,
+        segments: null,
+        original_segments: null,
+        speakers: null,
+        rendered_markdown: "",
+        original_markdown: "",
+      }),
+    );
+
+    const firstRender = renderWithRuntime(
+      runtime,
+      <MeetingTranscriptCorrector
+        captureId={CAPTURE_ID}
+        mode="correcting"
+        onModeChange={vi.fn()}
+        onSeek={onSeek}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    expect(
+      await screen.findByText("No transcript segments available yet."),
+    ).toBeVisible();
+    firstRender.unmount();
+
+    // Seed direct unnormalized cache payload (null element + non-finite start_offset_ms + original_segments: null).
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const malformedWorkspace = {
+      capture_session_id: CAPTURE_ID,
+      revision_version: 2,
+      base_offset_ms: 0,
+      has_edits: false,
+      segments: [
+        null,
+        {
+          id: "seg_nan",
+          source_segment_ids: ["asr_1"],
+          start_offset_ms: Number.NaN,
+          end_offset_ms: Number.POSITIVE_INFINITY,
+          speaker_id: "spk_1",
+          speaker_name: "Speaker 1",
+          speaker_is_self: false,
+          text: "Resilient segment text.",
+          edited: false,
+        },
+      ],
+      original_segments: null,
+      speakers: [null],
+      rendered_markdown: "",
+      original_markdown: "",
+    } as unknown as MeetingTranscriptWorkspace;
+    queryClient.setQueryData(
+      ["teamhub", TENANT_ID, "meeting-workspace", "transcript", CAPTURE_ID],
+      malformedWorkspace,
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MeetingTranscriptCorrector
+              captureId={CAPTURE_ID}
+              mode="correcting"
+              onModeChange={vi.fn()}
+              onSeek={onSeek}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Resilient segment text.")).toBeVisible();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+    const zeroTimestampBtn = screen.getByRole("button", {
+      name: "Jump recording to 00:00",
+    });
+    expect(zeroTimestampBtn).toHaveTextContent("[00:00]");
+    fireEvent.click(zeroTimestampBtn);
+    expect(onSeek).toHaveBeenCalledWith(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Compare original" }));
+    expect(
+      screen.getByRole("complementary", {
+        name: "Original transcript (read-only)",
+      }),
+    ).toBeVisible();
+  });
+
+  it("renders MeetingSummaryControls and MeetingTemplateManagerDialog in zh-CN with null zh_cn, auto_format_preference, and sections", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/templates",
+      () => ({
+        items: [
+          null,
+          {
+            id: "tpl_weekly",
+            slug: "weekly",
+            is_builtin: false,
+            is_favorite: false,
+            name: { en: "Weekly", zh_cn: null },
+            description: { en: "Weekly sync summary", zh_cn: null },
+            sections: null,
+            prompt_instructions: null,
+            allowed_variables: null,
+            default_length_mode: "standard",
+          },
+          {
+            id: "tpl_id_only",
+            slug: "id-only",
+            is_builtin: false,
+            is_favorite: false,
+            name: null,
+            description: null,
+            sections: [null],
+            prompt_instructions: "",
+            allowed_variables: [],
+            default_length_mode: "standard",
+          },
+        ],
+        series_defaults: null,
+        allowed_template_variables: null,
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/preferences",
+      () => ({
+        auto_summarize_meetings: true,
+        default_template_id: "tpl_weekly",
+        default_length_mode: "standard",
+        auto_format_preference: null,
+        allowed_template_variables: null,
+      }),
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingSummaryControls
+        captureId={CAPTURE_ID}
+        entryId="entry_1"
+        summaryReady
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const pickerBtn = await screen.findByRole("button", { name: /Weekly/ });
+    expect(pickerBtn).toBeVisible();
+
+    fireEvent.click(pickerBtn);
+    expect(
+      screen.getByRole("menuitemradio", { name: "tpl_id_only" }),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: /\u81ea\u5b9a\u4e49\u6a21\u677f/ }),
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Weekly")).toBeVisible();
+    expect(within(dialog).getByText("Weekly sync summary")).toBeVisible();
+
+    // Open edit form on template with sections: null and name.zh_cn: null.
+    const customizeButtons = within(dialog).getAllByRole("button", {
+      name: "\u81ea\u5b9a\u4e49",
+    });
+    fireEvent.click(customizeButtons[0]!);
+    expect(
+      within(dialog).getByRole("textbox", {
+        name: "\u82f1\u6587\u540d\u79f0",
+      }),
+    ).toHaveValue("Weekly");
+
+    // Switch to Auto format tab with auto_format_preference: null.
+    fireEvent.click(
+      within(dialog).getByRole("tab", {
+        name: "Auto \u683c\u5f0f\u504f\u597d",
+      }),
+    );
+    expect(
+      within(dialog).getByRole("textbox", {
+        name: "Auto \u683c\u5f0f\u8bf4\u660e",
+      }),
+    ).toHaveValue("");
+  });
+
+  it("coerces null memo_markdown safely in MeetingMemoPanel on hydration and conflict preview", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let fetchCount = 0;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      () => {
+        fetchCount += 1;
+        return {
+          capture_session_id: CAPTURE_ID,
+          memo_markdown: null,
+          version: fetchCount === 1 ? 1 : 2,
+        };
+      },
+    );
+    onWorkspaceRoute(
+      runtime,
+      "PUT",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      () =>
+        teamHubErrorResponse(
+          409,
+          "MEETING_MEMO_CONFLICT",
+          "Memo changed on server",
+        ),
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingMemoPanel captureId={CAPTURE_ID} tenantId={TENANT_ID} />,
+    );
+
+    const textarea = await screen.findByRole("textbox", {
+      name: "Private meeting memo",
+    });
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    expect(screen.getByText(/0 \/ 100,000/)).toBeVisible();
+
+    fireEvent.change(textarea, { target: { value: "Local note" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save memo" }));
+    expect(
+      await screen.findByText(/This memo changed in another tab or device/),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "View server latest" }));
+    expect(
+      await screen.findByText("The server copy is currently empty."),
+    ).toBeVisible();
+  });
+});
+
+describe("StrictMode synchronous double-click in-flight write locks", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetLanguageForTest();
+  });
+
+  it("deduplicates synchronous double-click on summary Regenerate and releases lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let regenCount = 0;
+    let shouldFail = true;
+    let resolvePending!: () => void;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/templates",
+      () => ({
+        items: createBuiltinTemplates(),
+        series_defaults: [],
+        allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/preferences",
+      () => ({
+        auto_summarize_meetings: true,
+        default_template_id: "auto",
+        default_length_mode: "standard",
+        auto_format_preference: { instructions: "", variables: [] },
+        allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate",
+      () => {
+        regenCount += 1;
+        return new Promise((resolve) => {
+          resolvePending = () => {
+            if (shouldFail) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            resolve({
+              capture_id: CAPTURE_ID,
+              summary_status: "pending",
+              template_id: "auto",
+              length_mode: "standard",
+              memo_fused: false,
+            });
+          };
+        });
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingSummaryControls
+        captureId={CAPTURE_ID}
+        entryId="entry_1"
+        summaryReady
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const regenBtn = await screen.findByRole("button", { name: "Regenerate" });
+    regenBtn.click();
+    regenBtn.click();
+
+    await waitFor(() => expect(regenCount).toBe(1));
+
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    // Retry after failure must work because lock released in finally.
+    shouldFail = false;
+    regenBtn.click();
+    regenBtn.click();
+    await waitFor(() => expect(regenCount).toBe(2));
+    await act(async () => {
+      resolvePending();
+    });
+  });
+
+  it("deduplicates synchronous double-click on privacy share Send to Room and releases lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let shareCount = 0;
+    let shouldFail = true;
+    let resolvePending!: () => void;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [
+        {
+          id: "room_eng",
+          tenant_id: TENANT_ID,
+          name: "Engineering",
+          kind: "group",
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T00:00:00Z",
+        },
+      ],
+    }));
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share",
+      () => {
+        shareCount += 1;
+        return new Promise((resolve) => {
+          resolvePending = () => {
+            if (shouldFail) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            resolve({
+              capture_session_id: CAPTURE_ID,
+              title: "Launch Sync",
+              summary_markdown: "Safe summary",
+              memo_included: false,
+              exported_markdown: "# Launch Sync\n\nSafe summary",
+              format: "markdown",
+              shared_message_id: "msg_1",
+            });
+          };
+        });
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingPrivacyShareDialog
+        captureId={CAPTURE_ID}
+        onClose={vi.fn()}
+        summaryMarkdown="Safe summary"
+        tenantId={TENANT_ID}
+        title="Launch Sync"
+      />,
+    );
+
+    const roomSelect = await screen.findByRole("combobox", {
+      name: "Send to a Room",
+    });
+    await waitFor(() => expect(roomSelect).toBeEnabled());
+    fireEvent.click(roomSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Engineering" }));
+
+    const sendBtn = screen.getByRole("button", { name: "Send to Room" });
+    sendBtn.click();
+    sendBtn.click();
+
+    await waitFor(() => expect(shareCount).toBe(1));
+
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    shouldFail = false;
+    sendBtn.click();
+    sendBtn.click();
+    await waitFor(() => expect(shareCount).toBe(2));
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByText(/Shared to Engineering/)).toBeVisible();
+  });
+
+  it("deduplicates synchronous double-click on Save memo without self-conflict and releases lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let putCount = 0;
+    let shouldFail = true;
+    let serverVersion = 1;
+    let resolvePending!: () => void;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      () => ({
+        capture_session_id: CAPTURE_ID,
+        memo_markdown: "Initial memo",
+        version: serverVersion,
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "PUT",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      ({ body }) => {
+        const req = body as { memo_markdown: string; expected_version: number };
+        putCount += 1;
+        return new Promise((resolve) => {
+          resolvePending = () => {
+            if (shouldFail) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            serverVersion += 1;
+            resolve({
+              capture_session_id: CAPTURE_ID,
+              memo_markdown: req.memo_markdown,
+              version: serverVersion,
+            });
+          };
+        });
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingMemoPanel captureId={CAPTURE_ID} tenantId={TENANT_ID} />,
+    );
+
+    const textarea = await screen.findByRole("textbox", {
+      name: "Private meeting memo",
+    });
+    await waitFor(() => expect(textarea).toHaveValue("Initial memo"));
+    fireEvent.change(textarea, { target: { value: "Updated private memo" } });
+
+    const saveBtn = screen.getByRole("button", { name: "Save memo" });
+    saveBtn.click();
+    saveBtn.click();
+
+    await waitFor(() => expect(putCount).toBe(1));
+
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    shouldFail = false;
+    saveBtn.click();
+    saveBtn.click();
+    await waitFor(() => expect(putCount).toBe(2));
+    await act(async () => {
+      resolvePending();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Saved"),
+    );
+  });
+
+  it("deduplicates synchronous double-click on transcript Save line and releases lock after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let transcript = createSampleTranscript();
+    let editCount = 0;
+    let shouldFail = true;
+    let resolvePending!: () => void;
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
+      () => transcript,
+    );
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits",
+      ({ body }) => {
+        const req = body as { text?: string; segment_id?: string };
+        editCount += 1;
+        return new Promise((resolve) => {
+          resolvePending = () => {
+            if (shouldFail) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            transcript = {
+              ...transcript,
+              revision_version: transcript.revision_version + 1,
+              has_edits: true,
+              segments: transcript.segments.map((seg) =>
+                seg.id === req.segment_id
+                  ? { ...seg, text: String(req.text), edited: true }
+                  : seg,
+              ),
+            };
+            resolve(transcript);
+          };
+        });
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingTranscriptCorrector
+        captureId={CAPTURE_ID}
+        mode="correcting"
+        onModeChange={vi.fn()}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    const editBtns = await screen.findAllByRole("button", {
+      name: "Edit text",
+    });
+    fireEvent.click(editBtns[0]!);
+    fireEvent.change(screen.getByRole("textbox", { name: "Edit text" }), {
+      target: { value: "Corrected once cleanly." },
+    });
+
+    const saveLineBtn = screen.getByRole("button", { name: "Save line" });
+    saveLineBtn.click();
+    saveLineBtn.click();
+
+    await waitFor(() => expect(editCount).toBe(1));
+
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    shouldFail = false;
+    saveLineBtn.click();
+    saveLineBtn.click();
+    await waitFor(() => expect(editCount).toBe(2));
+    await act(async () => {
+      resolvePending();
+    });
+    expect(await screen.findByText("Corrected once cleanly.")).toBeVisible();
+  });
+
+  it("deduplicates synchronous double-click on Save template and per-template favorite toggle with retry after failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let templates = createBuiltinTemplates();
+    let createCount = 0;
+    let shouldFailCreate = true;
+    let resolveCreate!: () => void;
+
+    const favoriteCalls: string[] = [];
+    const shouldFailFavorite = new Set<string>(["auto"]);
+    const pendingFavorites = new Map<string, () => void>();
+
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/templates",
+      () => ({
+        items: templates,
+        series_defaults: [],
+        allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "GET",
+      "/v0/tenants/{tenantId}/me/meetings/preferences",
+      () => ({
+        auto_summarize_meetings: true,
+        default_template_id: "auto",
+        default_length_mode: "standard",
+        auto_format_preference: { instructions: "", variables: [] },
+        allowed_template_variables: [...ALLOWED_TEMPLATE_VARIABLES],
+      }),
+    );
+    onWorkspaceRoute(
+      runtime,
+      "POST",
+      "/v0/tenants/{tenantId}/me/meetings/templates",
+      ({ body }) => {
+        const req = body as { slug: string; name_en: string };
+        createCount += 1;
+        return new Promise((resolve) => {
+          resolveCreate = () => {
+            if (shouldFailCreate) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            const created: MeetingSummaryTemplate = {
+              id: `tpl_${req.slug}`,
+              slug: req.slug,
+              is_builtin: false,
+              is_favorite: false,
+              name: { en: req.name_en, zh_cn: "" },
+              description: { en: "", zh_cn: "" },
+              sections: [],
+              prompt_instructions: "",
+              allowed_variables: [],
+              default_length_mode: "standard",
+            };
+            templates = [...templates, created];
+            resolve(created);
+          };
+        });
+      },
+    );
+    onWorkspaceRoute(
+      runtime,
+      "PUT",
+      "/v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite",
+      ({ body, params }) => {
+        const templateId = params.templateId ?? "";
+        const req = body as { is_favorite: boolean };
+        favoriteCalls.push(templateId);
+        return new Promise((resolve) => {
+          pendingFavorites.set(templateId, () => {
+            if (shouldFailFavorite.has(templateId)) {
+              resolve(
+                teamHubErrorResponse(503, "MEMORY_UNAVAILABLE", "Unavailable"),
+              );
+              return;
+            }
+            templates = templates.map((item) =>
+              item.id === templateId
+                ? { ...item, is_favorite: req.is_favorite }
+                : item,
+            );
+            resolve(templates.find((item) => item.id === templateId));
+          });
+        });
+      },
+    );
+
+    renderWithRuntime(
+      runtime,
+      <MeetingTemplateManagerDialog onClose={vi.fn()} tenantId={TENANT_ID} />,
+    );
+
+    // 1) Test Save template synchronous double-click lock + retry after error.
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New template" }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Slug" }), {
+      target: { value: "weekly-sync" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "English name" }), {
+      target: { value: "Weekly Sync" },
+    });
+
+    const saveTemplateBtn = screen.getByRole("button", {
+      name: "Save template",
+    });
+    saveTemplateBtn.click();
+    saveTemplateBtn.click();
+
+    await waitFor(() => expect(createCount).toBe(1));
+
+    await act(async () => {
+      resolveCreate();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    shouldFailCreate = false;
+    saveTemplateBtn.click();
+    saveTemplateBtn.click();
+    await waitFor(() => expect(createCount).toBe(2));
+    await act(async () => {
+      resolveCreate();
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Save template" }),
+      ).toBeNull(),
+    );
+
+    // 2) Test per-template-id favorite toggle ref lock:
+    // double-clicking same star sends 1 request while clicking a different star runs independently.
+    const pinButtons = screen.getAllByRole("button", {
+      name: "Pin favorite",
+    });
+    const autoStarBtn = pinButtons[0]!;
+    const oneOnOneStarBtn = pinButtons[1]!;
+
+    autoStarBtn.click();
+    autoStarBtn.click();
+    oneOnOneStarBtn.click();
+    oneOnOneStarBtn.click();
+
+    await waitFor(() => expect(favoriteCalls).toEqual(["auto", "one_on_one"]));
+
+    // Settle auto with failure and one_on_one with success.
+    await act(async () => {
+      pendingFavorites.get("auto")?.();
+      pendingFavorites.get("one_on_one")?.();
+    });
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    // Retry auto after failure succeeds because its id was removed in finally.
+    shouldFailFavorite.delete("auto");
+    autoStarBtn.click();
+    await waitFor(() =>
+      expect(favoriteCalls).toEqual(["auto", "one_on_one", "auto"]),
+    );
+    await act(async () => {
+      pendingFavorites.get("auto")?.();
+    });
   });
 });

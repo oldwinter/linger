@@ -4771,7 +4771,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
 Examples:
-teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+teamhub models custom import /opt/models/my-onnx --category embedding --json
 ",
     "schema": "exit 0
 {"command":["models","custom","import"],"description":"Register an existing local weights directory in non-destructive read-only reference mode (removing never deletes your files).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["local_path"],"properties":{"local_path":{"type":"string","minLength":1,"maxLength":4096},"category":{"enum":["llm","vlm","embedding","reranker","asr","tts","ocr","image","video","other"]},"name":{"type":"string","maxLength":128},"model_id":{"type":"string","maxLength":80}}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","accepted","model"],"properties":{"computer_id":{"type":"string"},"accepted":{"type":"boolean"},"model":{"type":"object"}}},"cli":{"usage":["<dir> [--category <cat>] [--name <label>] [--model-id <custom-id>]"],"arguments":["<dir>  Absolute path to an existing local weights directory."],"options":{"--category":{"description":"Override category: llm, vlm, embedding, reranker, asr, tts, ocr, image, video, or other."},"--name":{"description":"Optional display name."},"--model-id":{"description":"Optional custom ID matching ^custom-[a-z0-9][a-z0-9._-]{1,62}$."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory."]}}
@@ -11797,7 +11797,7 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Non-destructive reference import: removing this model only deletes its registry entry and never touches your directory.
 Examples:
-teamhub models custom import /Users/demo/models/my-onnx --category embedding --json
+teamhub models custom import /opt/models/my-onnx --category embedding --json
 
 teamhub models custom remove <custom-model-id> [--reason <text>]
 Request Sponsor confirmation (exit 6) to remove a managed custom model or unregister a local directory import.

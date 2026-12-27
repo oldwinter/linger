@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 )
 
 const (
@@ -404,6 +405,9 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if readonlygit.ForbiddenFlag(inv.Subcommand, arg) {
+				return fmt.Errorf("git flag %q is forbidden in read-only prechecks", arg)
+			}
 			if reason := permission.CheckBannedReadOnlyGitSubcommandFlag(inv.Subcommand, arg); reason != "" {
 				return errors.New(reason)
 			}

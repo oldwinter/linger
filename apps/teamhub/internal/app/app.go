@@ -1071,6 +1071,23 @@ func (a *App) startRealtimeListener(ctx context.Context) error {
 	return nil
 }
 
+// SetRealtimeReconnectGate installs an optional gate on the App's realtime
+// Listener reconnect loop for deterministic disconnect/reconcile tests.
+func (a *App) SetRealtimeReconnectGate(gate func(context.Context)) {
+	if a != nil && a.realtimeListener != nil {
+		a.realtimeListener.SetReconnectGate(gate)
+	}
+}
+
+// RealtimeListenerStatus reports the current status of the App's realtime
+// Listener for tests and diagnostics.
+func (a *App) RealtimeListenerStatus() realtime.ListenerStatus {
+	if a == nil || a.realtimeListener == nil {
+		return realtime.ListenerStatus{}
+	}
+	return a.realtimeListener.Status()
+}
+
 // retentionRules are the core rules plus voice's when voice media is on.
 func (a *App) retentionRules() []retention.Rule {
 	rules := slices.Clone(retention.Core)

@@ -2,9 +2,13 @@ package workspace
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -754,5 +758,697 @@ func TestAntigravityAuthFingerprintStabilizesRoutineRefreshAndRecyclesOnIdentity
 	if AntigravityAuthFingerprint(map[string]string{"HOME": userHome, "ANTIGRAVITY_HOME": isoA}) ==
 		AntigravityAuthFingerprint(map[string]string{"HOME": userHome, "ANTIGRAVITY_HOME": isoB}) {
 		t.Fatal("distinct empty ANTIGRAVITY_HOME directories produced identical AntigravityAuthFingerprint")
+	}
+}
+
+func TestDecodeAntigravityKeychainSecretPayload(t *testing.T) {
+	legacyJSON := `{"auth_method":"consumer","token":{"access_token":"test-access-legacy","refresh_token":"test-refresh-legacy","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}`
+	unifiedJSON := `{"auth_method":"consumer","unified":true,"id_token_email":"alice@example.com","scopes":["openid","email"],"token":{"access_token":"test-access-unified","refresh_token":"test-refresh-unified","token_type":"Bearer","expiry":"2099-01-01T00:00:00.123456Z","expires_in":3600}}`
+	scopesNullJSON := `{"auth_method":"consumer","scopes":null,"token":{"access_token":"test-access-null-scopes"}}`
+	accessOnlyJSON := `{"auth_method":"consumer","token":{"access_token":"test-access-only"}}`
+	refreshOnlyJSON := `{"auth_method":"consumer","token":{"refresh_token":"test-refresh-only"}}`
+
+	wrapGoKeyring := func(s string) string {
+		return antigravityGoKeyringBase64Prefix + base64.StdEncoding.EncodeToString([]byte(s))
+	}
+
+	validCases := []struct {
+		name        string
+		raw         []byte
+		wantJSON    string
+		wantUnified bool
+	}{
+		{
+			name:        "plain_legacy_json",
+			raw:         []byte("  " + legacyJSON + "\n"),
+			wantJSON:    legacyJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "plain_unified_json",
+			raw:         []byte(unifiedJSON + "\n"),
+			wantJSON:    unifiedJSON,
+			wantUnified: true,
+		},
+		{
+			name:        "go_keyring_base64_legacy",
+			raw:         []byte(wrapGoKeyring(legacyJSON) + "\n"),
+			wantJSON:    legacyJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "go_keyring_base64_unified",
+			raw:         []byte(wrapGoKeyring(unifiedJSON) + "\n"),
+			wantJSON:    unifiedJSON,
+			wantUnified: true,
+		},
+		{
+			name:        "hex_encoded_plain_legacy_json",
+			raw:         []byte(hex.EncodeToString([]byte(legacyJSON+"\n")) + "\n"),
+			wantJSON:    legacyJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "hex_encoded_go_keyring_base64_legacy",
+			raw:         []byte(hex.EncodeToString([]byte(wrapGoKeyring(legacyJSON))) + "\n"),
+			wantJSON:    legacyJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "hex_encoded_go_keyring_base64_unified",
+			raw:         []byte(hex.EncodeToString([]byte(wrapGoKeyring(unifiedJSON))) + "\n"),
+			wantJSON:    unifiedJSON,
+			wantUnified: true,
+		},
+		{
+			name:        "scopes_null",
+			raw:         []byte(scopesNullJSON),
+			wantJSON:    scopesNullJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "access_token_only",
+			raw:         []byte(accessOnlyJSON),
+			wantJSON:    accessOnlyJSON,
+			wantUnified: false,
+		},
+		{
+			name:        "refresh_token_only",
+			raw:         []byte(refreshOnlyJSON),
+			wantJSON:    refreshOnlyJSON,
+			wantUnified: false,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeAntigravityKeychainSecretPayload(tc.raw)
+			if err != nil {
+				t.Fatalf("decodeAntigravityKeychainSecretPayload(%s): %v", tc.name, err)
+			}
+			if got.Unified != tc.wantUnified {
+				t.Fatalf("Unified = %v, want %v", got.Unified, tc.wantUnified)
+			}
+			if string(got.RawJSON) != tc.wantJSON {
+				t.Fatalf("RawJSON = %q, want %q", string(got.RawJSON), tc.wantJSON)
+			}
+		})
+	}
+
+	// Build a non-canonical Base64 encoding of a valid JSON payload whose
+	// length mod 3 == 1 (two '=' padding chars) by setting a non-zero unused
+	// pad bit in the character immediately preceding "==".
+	paddedValidJSON := `{"auth_method":"consumer","token":{"access_token":"test-pad-check"}}`
+	for len(paddedValidJSON)%3 != 1 {
+		paddedValidJSON += " "
+	}
+	canonB64 := base64.StdEncoding.EncodeToString([]byte(paddedValidJSON))
+	if !strings.HasSuffix(canonB64, "==") {
+		t.Fatalf("expected == padding on %q", canonB64)
+	}
+	nonCanonBytes := []byte(canonB64)
+	// Flip lowest bit (unused pad bit) of the character before "==".
+	alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	idx := strings.IndexByte(alphabet, nonCanonBytes[len(nonCanonBytes)-3])
+	nonCanonBytes[len(nonCanonBytes)-3] = alphabet[idx^1]
+	nonCanonB64 := string(nonCanonBytes)
+	unpaddedB64 := strings.TrimRight(canonB64, "=")
+
+	const leakMarker = "test-secret-must-never-leak-in-error"
+	invalidCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "empty", raw: nil},
+		{name: "whitespace_only", raw: []byte("   \n\t  ")},
+		{name: "hex_non_json", raw: []byte("deadbeef")},
+		{name: "invalid_base64_prefix_only", raw: []byte(antigravityGoKeyringBase64Prefix)},
+		{name: "invalid_base64_chars", raw: []byte(antigravityGoKeyringBase64Prefix + "!!!not-base64!!!" + leakMarker)},
+		{name: "non_canonical_base64_pad_bits", raw: []byte(antigravityGoKeyringBase64Prefix + nonCanonB64)},
+		{name: "non_canonical_base64_missing_padding", raw: []byte(antigravityGoKeyringBase64Prefix + unpaddedB64)},
+		{name: "non_canonical_base64_embedded_newline", raw: []byte(antigravityGoKeyringBase64Prefix + canonB64[:8] + "\n" + canonB64[8:])},
+		{name: "non_object_json_array", raw: []byte(`["` + leakMarker + `"]`)},
+		{name: "truncated_json", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker)},
+		{name: "trailing_json_garbage", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `"}} {"extra":1}`)},
+		{name: "duplicate_json_key", raw: []byte(`{"auth_method":"consumer","unified":"yes","unified":true,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "missing_auth_method", raw: []byte(`{"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "empty_auth_method", raw: []byte(`{"auth_method":"   ","token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "non_string_auth_method", raw: []byte(`{"auth_method":123,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "missing_token_object", raw: []byte(`{"auth_method":"consumer","access_token":"` + leakMarker + `"}`)},
+		{name: "null_token_object", raw: []byte(`{"auth_method":"consumer","token":null}`)},
+		{name: "empty_token_fields", raw: []byte(`{"auth_method":"consumer","token":{"access_token":" ","refresh_token":""}}`)},
+		{name: "mistyped_unified_string", raw: []byte(`{"auth_method":"consumer","unified":"yes","token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_unified_number", raw: []byte(`{"auth_method":"consumer","unified":1,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_unified_null", raw: []byte(`{"auth_method":"consumer","unified":null,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_id_token_email", raw: []byte(`{"auth_method":"consumer","id_token_email":123,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_expiry_number", raw: []byte(`{"auth_method":"consumer","expiry":456,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_expiry_invalid_rfc3339", raw: []byte(`{"auth_method":"consumer","expiry":"not-a-timestamp","token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_token_type_bool", raw: []byte(`{"auth_method":"consumer","token_type":true,"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_expires_in_string", raw: []byte(`{"auth_method":"consumer","expires_in":"3600","token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_scopes_non_array", raw: []byte(`{"auth_method":"consumer","scopes":"openid","token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_root_scopes_non_string_element", raw: []byte(`{"auth_method":"consumer","scopes":["openid",123],"token":{"access_token":"` + leakMarker + `"}}`)},
+		{name: "mistyped_token_refresh_number", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","refresh_token":123}}`)},
+		{name: "mistyped_token_access_bool", raw: []byte(`{"auth_method":"consumer","token":{"access_token":false,"refresh_token":"test-ref-` + leakMarker + `"}}`)},
+		{name: "mistyped_token_type_bool", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","token_type":true}}`)},
+		{name: "mistyped_token_expiry_number", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","expiry":456}}`)},
+		{name: "mistyped_token_expiry_invalid_rfc3339", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","expiry":"tomorrow"}}`)},
+		{name: "mistyped_token_id_token_email_number", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","id_token_email":123}}`)},
+		{name: "mistyped_token_expires_in_null", raw: []byte(`{"auth_method":"consumer","token":{"access_token":"` + leakMarker + `","expires_in":null}}`)},
+		{name: "oversized_payload", raw: make([]byte, antigravitySeedFileLimit+1)},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			if _, err := decodeAntigravityKeychainSecretPayload(tc.raw); err == nil {
+				t.Fatalf("expected invalid payload %s to fail closed", tc.name)
+			} else {
+				if !errors.Is(err, ErrAntigravityKeychainSecretMalformed) || !errors.Is(err, ErrAntigravityKeychainSecretUnavailable) {
+					t.Fatalf("err = %v, want ErrAntigravityKeychainSecretMalformed / Unavailable", err)
+				}
+				if strings.Contains(err.Error(), leakMarker) {
+					t.Fatalf("error leaked secret payload: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravityRuntimeHomeKeychainProjectionLifecycle(t *testing.T) {
+	withAntigravityKeychainHooks(t, "darwin", nil, func() bool { return false })
+
+	root := filepath.Join(t.TempDir(), "runtime-homes")
+	userHome := t.TempDir()
+	sourceDir := filepath.Join(userHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleHostToken := `{"auth_method":"consumer","token":{"access_token":"test-access-stale-host","refresh_token":"test-refresh-stale-host"}}`
+	for _, name := range antigravityOAuthFiles {
+		if err := os.WriteFile(filepath.Join(sourceDir, name), []byte(staleHostToken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	accountALegacy := `{"auth_method":"consumer","token":{"access_token":"test-access-a-v1","refresh_token":"test-refresh-a","email":"alice@example.com"}}`
+	accountARefreshed := `{"auth_method":"consumer","token":{"access_token":"test-access-a-v2","refresh_token":"test-refresh-a","email":"alice@example.com"}}`
+	accountBUnified := `{"auth_method":"consumer","unified":true,"token":{"access_token":"test-access-b","refresh_token":"test-refresh-b","email":"bob@example.com"}}`
+	accountCLegacy := `{"auth_method":"consumer","token":{"access_token":"test-access-c","refresh_token":"test-refresh-c","email":"carol@example.com"}}`
+
+	wrapGoKeyring := func(s string) []byte {
+		return []byte(antigravityGoKeyringBase64Prefix + base64.StdEncoding.EncodeToString([]byte(s)) + "\n")
+	}
+
+	var currentSecret []byte
+	var currentErr error
+	restoreSecret := SetAntigravityKeychainLaunchSecretReaderForTest(func(context.Context) ([]byte, error) {
+		if currentErr != nil {
+			return nil, currentErr
+		}
+		return currentSecret, nil
+	})
+	t.Cleanup(restoreSecret)
+
+	env := map[string]string{"HOME": userHome}
+	identity := antigravityTestIdentity()
+
+	retires := 0
+	retire := func(string) error {
+		retires++
+		return nil
+	}
+
+	// Seed initial file-mode home first to verify stale file-mode tokens can never survive Keychain mode.
+	fileHome, err := PrepareAntigravityRuntimeHome(t.Context(), root, env, identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fileHome.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy Keychain token replaces stale file-mode tokens, cleans unified siblings, and retires resident once.
+	currentSecret = wrapGoKeyring(accountALegacy)
+	retires = 0
+	home, err := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("legacy Keychain prepare: %v", err)
+	}
+	destAppData := AntigravityAppDataDir(home.Path)
+	if retires != 1 {
+		t.Fatalf("file->keychain retires = %d, want 1", retires)
+	}
+	if !AntigravityRuntimeHomeKeychainProjected(home.Path) {
+		t.Fatal("expected AntigravityRuntimeHomeKeychainProjected=true")
+	}
+	gotLegacy, err := os.ReadFile(filepath.Join(destAppData, antigravityOAuthTokenFile))
+	if err != nil || string(gotLegacy) != accountALegacy {
+		t.Fatalf("projected legacy token = %q err=%v", string(gotLegacy), err)
+	}
+	if info, statErr := os.Lstat(filepath.Join(destAppData, antigravityOAuthTokenFile)); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("projected token mode = %v err=%v, want 0600", info, statErr)
+	}
+	for _, sibling := range []string{antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
+		if _, statErr := os.Lstat(filepath.Join(destAppData, sibling)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("stale sibling %s survived legacy Keychain projection: err=%v", sibling, statErr)
+		}
+	}
+	markerBytes, err := os.ReadFile(filepath.Join(destAppData, antigravityAuthSourceFile))
+	if err != nil || !strings.HasPrefix(string(markerBytes), AntigravityKeychainProjectedDigestPrefix) {
+		t.Fatalf("marker = %q err=%v, want prefix %q", string(markerBytes), err, AntigravityKeychainProjectedDigestPrefix)
+	}
+
+	// Simulate in-home access_token refresh by agy + Keychain access_token refresh for same account/refresh_token.
+	if err := os.WriteFile(filepath.Join(destAppData, antigravityOAuthTokenFile), []byte(accountARefreshed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Steady-state repeat launch keeps in-home refreshed token without retiring parked resident,
+	// and re-enforces 0600 permissions if the file mode drifted (P3-2).
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(filepath.Join(destAppData, antigravityOAuthTokenFile), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	currentSecret = wrapGoKeyring(accountARefreshed)
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("steady Keychain prepare: %v", err)
+	}
+	if retires != 0 {
+		t.Fatalf("steady same-account Keychain retires = %d, want 0", retires)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(destAppData, antigravityOAuthTokenFile)); readErr != nil || string(got) != accountARefreshed {
+		t.Fatalf("in-home refreshed token = %q err=%v", string(got), readErr)
+	}
+	if runtime.GOOS != "windows" {
+		if info, statErr := os.Lstat(filepath.Join(destAppData, antigravityOAuthTokenFile)); statErr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("steady reuse failed to tighten drifted mode back to 0600: info=%v err=%v", info, statErr)
+		}
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2b. P3-2: UseHostKeychain=true must ignore IndependentWrapper+ConfirmedIndependent and still project Keychain account.
+	currentSecret = wrapGoKeyring(accountBUnified)
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{
+		UseHostKeychain:      true,
+		IndependentWrapper:   true,
+		ConfirmedIndependent: &AntigravityFileLogin{AccountKeyHash: "stale-wrapper-hash", Independent: true},
+		ConfirmedEmail:       "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("UseHostKeychain with IndependentWrapper guard: %v", err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(destAppData, antigravityUnifiedOAuthTokenFile)); readErr != nil || string(got) != accountBUnified {
+		t.Fatalf("UseHostKeychain retained wrapper login instead of projecting Keychain: %q err=%v", string(got), readErr)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore legacy A before testing legacy -> unified hex switch below.
+	currentSecret = wrapGoKeyring(accountALegacy)
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("restore legacy A: %v", err)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Account switch to hex-encoded go-keyring-base64 unified JSON retires resident, cleans legacy file, writes unified + session marker "1".
+	currentSecret = []byte(hex.EncodeToString(wrapGoKeyring(accountBUnified)))
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("unified Keychain switch: %v", err)
+	}
+	if retires != 1 {
+		t.Fatalf("account switch retires = %d, want 1", retires)
+	}
+	if _, statErr := os.Lstat(filepath.Join(destAppData, antigravityOAuthTokenFile)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("old legacy token survived unified switch: err=%v", statErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(destAppData, antigravityUnifiedOAuthTokenFile)); readErr != nil || string(got) != accountBUnified {
+		t.Fatalf("unified token = %q err=%v", string(got), readErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(destAppData, antigravityUnifiedOAuthSessionFile)); readErr != nil || string(got) != "1" {
+		t.Fatalf("unified session marker = %q err=%v, want \"1\"", string(got), readErr)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Logout (exit 44 -> ErrAntigravityKeychainItemNotFound) retires resident and deletes ALL 3 OAuth files without host fallback.
+	currentSecret = nil
+	currentErr = ErrAntigravityKeychainItemNotFound
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+	if err != nil {
+		t.Fatalf("Keychain logout prepare: %v", err)
+	}
+	if retires != 1 {
+		t.Fatalf("Keychain logout retires = %d, want 1", retires)
+	}
+	for _, name := range antigravityOAuthFiles {
+		if _, statErr := os.Lstat(filepath.Join(destAppData, name)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("logout left stale %s in isolated home: err=%v", name, statErr)
+		}
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Re-project account C, then simulate non-44 error and malformed payload: BOTH must fail closed, wipe stale files, and never leak secrets.
+	for _, tc := range []struct {
+		name      string
+		secret    []byte
+		secretErr error
+		wantErr   error
+	}{
+		{
+			name:      "non_44_locked_error",
+			secretErr: errors.New("raw stderr with test-must-never-leak-locked"),
+			wantErr:   ErrAntigravityKeychainSecretUnavailable,
+		},
+		{
+			name:    "malformed_payload",
+			secret:  []byte(`{"bad":"test-must-never-leak-malformed"}`),
+			wantErr: ErrAntigravityKeychainSecretMalformed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			currentErr = nil
+			currentSecret = wrapGoKeyring(accountCLegacy)
+			seeded, seedErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if seedErr != nil {
+				t.Fatalf("seed account C: %v", seedErr)
+			}
+			if err := seeded.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			currentSecret = tc.secret
+			currentErr = tc.secretErr
+			retires = 0
+			_, failErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, retire, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if !errors.Is(failErr, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", failErr, tc.wantErr)
+			}
+			if strings.Contains(failErr.Error(), "must-never-leak") {
+				t.Fatalf("error leaked secret: %v", failErr)
+			}
+			if retires != 1 {
+				t.Fatalf("fail-closed wipe retires = %d, want 1", retires)
+			}
+			for _, name := range antigravityOAuthFiles {
+				if _, statErr := os.Lstat(filepath.Join(destAppData, name)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("fail-closed left stale %s in isolated home: err=%v", name, statErr)
+				}
+			}
+		})
+	}
+
+	// 6. Symlink guard: replacing a symlinked target in RuntimeHome replaces only the link itself without touching outside target.
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "outside-target")
+		if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		targetLink := filepath.Join(destAppData, antigravityOAuthTokenFile)
+		if err := os.Symlink(outside, targetLink); err != nil {
+			t.Fatal(err)
+		}
+		currentErr = nil
+		currentSecret = wrapGoKeyring(accountCLegacy)
+		home, err = PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, identity, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+		if err != nil {
+			t.Fatalf("symlink replace prepare: %v", err)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if info, lstatErr := os.Lstat(targetLink); lstatErr != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			t.Fatalf("projected file after symlink replace: info=%v err=%v", info, lstatErr)
+		}
+		if gotOutside, readErr := os.ReadFile(outside); readErr != nil || string(gotOutside) != "untouched" {
+			t.Fatalf("outside symlink target was modified: %q err=%v", string(gotOutside), readErr)
+		}
+	}
+
+	// Verify host stale files were never modified.
+	for _, name := range antigravityOAuthFiles {
+		if got, readErr := os.ReadFile(filepath.Join(sourceDir, name)); readErr != nil || string(got) != staleHostToken {
+			t.Fatalf("host file %s was altered: %q err=%v", name, string(got), readErr)
+		}
+	}
+}
+
+func TestAntigravityFingerprintsNeverReadHostOAuthFileInKeychainMode(t *testing.T) {
+	status := AntigravityKeychainFound
+	meta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/alice/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261208192500Z",
+		ModifiedAt:   "20261208192500Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			return meta, status, nil
+		},
+		func() bool { return false },
+	)
+
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	sourceDir := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(sourceDir, antigravityOAuthTokenFile)
+
+	authAbsent, acctAbsent := AntigravitySessionFingerprintsForMode(env, true)
+	if authAbsent == "" || acctAbsent == "" {
+		t.Fatalf("expected non-empty fingerprints: auth=%q acct=%q", authAbsent, acctAbsent)
+	}
+
+	// Present host OAuth token file with poisoned/changing contents must NOT affect Keychain-mode fingerprints.
+	for _, body := range []string{
+		`{"access_token":"test-access-host-a","refresh_token":"test-refresh-host-a","id_token_email":"host-a@example.com"}`,
+		`{"access_token":"test-access-host-b","refresh_token":"test-refresh-host-b","id_token_email":"host-b@example.com"}`,
+	} {
+		if err := os.WriteFile(tokenPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		authGot, acctGot := AntigravitySessionFingerprintsForMode(env, true)
+		if authGot != authAbsent || acctGot != acctAbsent {
+			t.Fatalf("Keychain-mode fingerprints depended on host OAuth file: got (%q,%q), want (%q,%q)", authGot, acctGot, authAbsent, acctAbsent)
+		}
+		if gotAuth := AntigravityAuthFingerprintForMode(env, true); gotAuth != authAbsent {
+			t.Fatalf("AntigravityAuthFingerprintForMode(true) = %q, want %q", gotAuth, authAbsent)
+		}
+		if wrapperAuth := AntigravityAuthFingerprintForMode(env, false); wrapperAuth == authAbsent {
+			t.Fatal("custom file-wrapper mode failed to track host OAuth file")
+		}
+	}
+
+	// Even a non-regular directory or dangling symlink at antigravity-oauth-token (which would cause readAntigravityOAuthTokenSeed to error) must NOT affect Keychain-mode fingerprints.
+	if err := os.Remove(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(tokenPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authDir, acctDir := AntigravitySessionFingerprintsForMode(env, true)
+	if authDir != authAbsent || acctDir != acctAbsent {
+		t.Fatalf("Keychain-mode fingerprints read directory at host OAuth path: got (%q,%q), want (%q,%q)", authDir, acctDir, authAbsent, acctAbsent)
+	}
+	if err := os.Remove(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(tokenPath, []byte("unreadable-sentinel"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(tokenPath, 0o600) })
+		authChmod, acctChmod := AntigravitySessionFingerprintsForMode(env, true)
+		if authChmod != authAbsent || acctChmod != acctAbsent {
+			t.Fatalf("Keychain-mode fingerprints read chmod 0000 host OAuth file: got (%q,%q), want (%q,%q)", authChmod, acctChmod, authAbsent, acctAbsent)
+		}
+		if err := os.Chmod(tokenPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exit 44 (AntigravityKeychainNotFound) MUST fall back to file mode and track the host OAuth file.
+	status = AntigravityKeychainNotFound
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"test-access-fb-a","refresh_token":"test-refresh-fb-a","id_token_email":"fb-a@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authFB1, acctFB1 := AntigravitySessionFingerprintsForMode(env, true)
+	if err := os.WriteFile(tokenPath, []byte(`{"access_token":"test-access-fb-b","refresh_token":"test-refresh-fb-b","id_token_email":"fb-b@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authFB2, acctFB2 := AntigravitySessionFingerprintsForMode(env, true)
+	if authFB2 == authFB1 || acctFB2 == acctFB1 {
+		t.Fatal("exit 44 fallback failed to track host OAuth file changes")
+	}
+}
+
+func TestAntigravityKeychainProjectionPurgeFailureFailsClosed(t *testing.T) {
+	withAntigravityKeychainHooks(t, "darwin", nil, func() bool { return false })
+
+	const validUnified = `{"auth_method":"consumer","unified":true,"token":{"access_token":"test-access-unified","refresh_token":"test-refresh-unified"}}`
+	const leakPathMarker = "purge-secret-path-marker"
+
+	var currentSecret []byte
+	var currentErr error
+	restore := SetAntigravityKeychainLaunchSecretReaderForTest(func(context.Context) ([]byte, error) {
+		if currentErr != nil {
+			return nil, currentErr
+		}
+		return currentSecret, nil
+	})
+	t.Cleanup(restore)
+
+	cases := []struct {
+		name      string
+		secret    []byte
+		secretErr error
+		wantExtra error
+	}{
+		{
+			name:      "logout_exit_44",
+			secretErr: ErrAntigravityKeychainItemNotFound,
+		},
+		{
+			name:      "non_44_error",
+			secretErr: errors.New("raw error test-purge-leak"),
+			wantExtra: ErrAntigravityKeychainSecretUnavailable,
+		},
+		{
+			name:      "malformed_payload",
+			secret:    []byte(`{"bad":"test-purge-leak"}`),
+			wantExtra: ErrAntigravityKeychainSecretMalformed,
+		},
+		{
+			name:   "rotation_legacy_to_unified",
+			secret: []byte(validUnified),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("runtime_home_"+tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), leakPathMarker)
+			env := map[string]string{"HOME": t.TempDir()}
+			id := antigravityTestIdentity()
+			homePath, err := RuntimeHomePath(root, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			appData := AntigravityAppDataDir(homePath)
+			// Place a non-empty directory at antigravity-oauth-token so os.Root.Remove fails with ENOTEMPTY.
+			blockerDir := filepath.Join(appData, antigravityOAuthTokenFile)
+			if err := os.MkdirAll(blockerDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(blockerDir, "sticky"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Also place a stale sibling unified file to verify best-effort wipe still removes remaining files on purge.
+			staleSibling := filepath.Join(appData, antigravityUnifiedOAuthTokenFile)
+			if err := os.WriteFile(staleSibling, []byte("stale-sibling"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			currentSecret = tc.secret
+			currentErr = tc.secretErr
+			_, gotErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, env, id, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if !errors.Is(gotErr, ErrAntigravityKeychainPurgeFailed) {
+				t.Fatalf("PrepareAntigravityRuntimeHomeWithOptions(%s) err = %v, want ErrAntigravityKeychainPurgeFailed", tc.name, gotErr)
+			}
+			if tc.wantExtra != nil && !errors.Is(gotErr, tc.wantExtra) {
+				t.Fatalf("PrepareAntigravityRuntimeHomeWithOptions(%s) err = %v, want %v", tc.name, gotErr, tc.wantExtra)
+			}
+			if strings.Contains(gotErr.Error(), leakPathMarker) || strings.Contains(gotErr.Error(), "purge-leak") {
+				t.Fatalf("purge error leaked path or secret: %v", gotErr)
+			}
+			if tc.name != "rotation_legacy_to_unified" {
+				if _, statErr := os.Lstat(staleSibling); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("best-effort purge failed to remove sibling %s: err=%v", staleSibling, statErr)
+				}
+			}
+		})
+
+		t.Run("direct_app_data_"+tc.name, func(t *testing.T) {
+			appData := filepath.Join(t.TempDir(), leakPathMarker)
+			blockerDir := filepath.Join(appData, antigravityOAuthTokenFile)
+			if err := os.MkdirAll(blockerDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(blockerDir, "sticky"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			currentSecret = tc.secret
+			currentErr = tc.secretErr
+			_, gotErr := ProjectAntigravityKeychainTokenIntoAppDataDir(t.Context(), appData, map[string]string{"HOME": t.TempDir()})
+			if !errors.Is(gotErr, ErrAntigravityKeychainPurgeFailed) {
+				t.Fatalf("ProjectAntigravityKeychainTokenIntoAppDataDir(%s) err = %v, want ErrAntigravityKeychainPurgeFailed", tc.name, gotErr)
+			}
+			if tc.wantExtra != nil && !errors.Is(gotErr, tc.wantExtra) {
+				t.Fatalf("ProjectAntigravityKeychainTokenIntoAppDataDir(%s) err = %v, want %v", tc.name, gotErr, tc.wantExtra)
+			}
+			if strings.Contains(gotErr.Error(), leakPathMarker) || strings.Contains(gotErr.Error(), "purge-leak") {
+				t.Fatalf("direct purge error leaked path or secret: %v", gotErr)
+			}
+		})
+	}
+
+	// Read-only parent directory after EnsureDir also fails closed on purge (non-root Unix).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("readonly_parent_dir_logout_exit_44", func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), leakPathMarker)
+			id := antigravityTestIdentity()
+			homePath, err := RuntimeHomePath(root, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			appData := AntigravityAppDataDir(homePath)
+			if err := os.MkdirAll(appData, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(appData, antigravityOAuthTokenFile), []byte("stale"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(appData, 0o700) })
+
+			restoreRO := SetAntigravityKeychainLaunchSecretReaderForTest(func(context.Context) ([]byte, error) {
+				if err := os.Chmod(appData, 0o500); err != nil {
+					return nil, err
+				}
+				return nil, ErrAntigravityKeychainItemNotFound
+			})
+			t.Cleanup(restoreRO)
+
+			_, gotErr := PrepareAntigravityRuntimeHomeWithOptions(t.Context(), root, map[string]string{"HOME": t.TempDir()}, id, nil, AntigravityRuntimeHomeOptions{UseHostKeychain: true})
+			if !errors.Is(gotErr, ErrAntigravityKeychainPurgeFailed) {
+				t.Fatalf("read-only parent purge err = %v, want ErrAntigravityKeychainPurgeFailed", gotErr)
+			}
+			if strings.Contains(gotErr.Error(), leakPathMarker) {
+				t.Fatalf("read-only parent purge error leaked path: %v", gotErr)
+			}
+		})
 	}
 }
