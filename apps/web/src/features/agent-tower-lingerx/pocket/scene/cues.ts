@@ -58,44 +58,50 @@ export class DeskCues {
   readonly rings = [pulse(), pulse()];
   private pair?: { keys: string[]; start: number };
   private bows = new Map<string, number>();
-  private latest?: number;
+  private latest?: { time: number; slots: Slot[] };
   private baseline = -Infinity;
   private completed = new Map<string, number>();
   private fallbacks = new Set<T.Group>();
   clear() {
     this.bows.clear();
     this.pair = undefined;
-    if (this.latest !== undefined) this.baseline = this.latest;
+    if (this.latest) this.baseline = this.latest.time;
   }
   // A completion can first be masked by running activity, then appear
   // within the same snapshot. Only initial or muted snapshots set a baseline.
   private advance(previous: Plan | undefined, next: Plan, now: number) {
     const before = timestamp(previous?.snapshotAt);
     const current = timestamp(next.snapshotAt);
-    if (this.latest === undefined && before !== undefined) {
-      this.latest = before;
-      this.baseline = before;
+    // A late response must neither rearm a completed job nor hide a rerun.
+    if (
+      previous &&
+      before !== undefined &&
+      (!this.latest || before >= this.latest.time)
+    ) {
+      if (!this.latest) this.baseline = before;
+      this.latest = { time: before, slots: previous.slots };
     }
+    const prior = this.latest?.slots ?? previous?.slots;
     if (current === undefined) {
-      if (this.latest !== undefined || "snapshotAt" in next) return false;
+      if (this.latest || "snapshotAt" in next) return;
     } else {
-      if (this.latest !== undefined && current < this.latest) return false;
+      if (this.latest && current < this.latest.time) return;
       if (before === undefined) this.baseline = current;
-      this.latest = current;
+      this.latest = { time: current, slots: next.slots };
     }
     const oldest = (current ?? now) - completionWindow;
     for (const [key, time] of this.completed)
       if (time < oldest) this.completed.delete(key);
-    return current === undefined || before !== undefined;
+    if (current === undefined || before !== undefined) return prior;
   }
-  private fresh(old: Slot, seat: Slot, now: number) {
+  private recordCompletion(old: Slot, seat: Slot, now: number) {
     const time = timestamp(seat.completedAt);
     if (this.latest !== undefined) {
       if (
         time === undefined ||
         time <= this.baseline ||
-        time > this.latest ||
-        this.latest - time > completionWindow
+        time > this.latest.time ||
+        this.latest.time - time > completionWindow
       )
         return false;
       if (
@@ -126,10 +132,12 @@ export class DeskCues {
     if (last !== undefined && (time === undefined || time <= last))
       return false;
     this.completed.set(key, time ?? now);
-    return true;
+    // Studio also advances updated_at for title edits. Remember the new
+    // version across task refreshes, but only nod on entry into done.
+    return old.state !== "done";
   }
   observe(previous: SceneInput | undefined, next: SceneInput, now: number) {
-    const active = this.advance(previous?.plan, next.plan, now);
+    const prior = this.advance(previous?.plan, next.plan, now);
     if (
       !previous ||
       next.reduce ||
@@ -144,14 +152,13 @@ export class DeskCues {
       const seats = next.plan.slots;
       for (const s of seats) {
         if (s.state !== "done") continue;
-        const old = previousSeat(s, previous.plan.slots, seats);
+        const old = prior && previousSeat(s, prior, seats);
         if (!old) continue;
-        const start =
-          old.state === "done" && old.completedAt === s.completedAt
+        const start = this.recordCompletion(old, s, now)
+          ? now
+          : old.state === "done"
             ? this.bows.get(old.key)
-            : active && this.fresh(old, s, now)
-              ? now
-              : undefined;
+            : undefined;
         if (start !== undefined) pending.set(s.key, start);
       }
       this.bows = pending;
