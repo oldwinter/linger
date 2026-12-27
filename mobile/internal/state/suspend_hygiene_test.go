@@ -2984,3 +2984,592 @@ func TestR11FailedStaleProbeNeverOverwritesNewerPreferredRoute(t *testing.T) {
 			pubSusp.ActiveEndpoint, pubSusp.RouteDiagnostics)
 	}
 }
+
+func TestConfirmR12NoDeliveryDelay(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code+"_diagnostic_first_and_close", func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+
+			profile := config.HostProfile{
+				ID:             "relay_r12_diag_first_" + strings.ToLower(code),
+				Name:           "Studio Mac",
+				Mode:           config.HostModeRelay,
+				RelayURL:       wsURL,
+				ManualRelayURL: wsURL,
+				HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:    relaytransport.HostIDOf(hostKey.Public),
+				AddedAt:        time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     dataDir,
+			})
+			defer store.Close()
+
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, ok := cfgStore.Host(profile.ID)
+			if !ok || !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof recorded after verified connect")
+			}
+
+			store.SetSuspended(true)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if store.Snapshot().SSEState == realtime.StatePaused {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			store.mu.RLock()
+			client := store.client
+			store.mu.RUnlock()
+			tr := client.RelayTransport()
+			sess := tr.Session()
+			if sess == nil {
+				t.Fatal("expected live Noise_XK session")
+			}
+
+			// Hammer DiagnosticsWithSeq + RouteStateSnapshot + Snapshot continuously while
+			// 4403 arrives, then immediately edit Relay URL and close store with zero delay.
+			stopDiag := make(chan struct{})
+			var diagWG sync.WaitGroup
+			diagWG.Add(1)
+			go func() {
+				defer diagWG.Done()
+				for {
+					select {
+					case <-stopDiag:
+						return
+					default:
+						_, _ = tr.DiagnosticsWithSeq()
+						_ = client.RouteStateSnapshot()
+						_ = store.Snapshot()
+					}
+				}
+			}()
+
+			gw.rejectLive(code)
+			select {
+			case <-sess.Closed():
+			case <-time.After(5 * time.Second):
+				close(stopDiag)
+				diagWG.Wait()
+				t.Fatalf("%s: timed out waiting for revoked session close", code)
+			}
+			close(stopDiag)
+			diagWG.Wait()
+
+			replacement := "wss://relay-edited.example.invalid/ws"
+			_ = store.UpdateSavedHostRelay(profile.ID, config.HostRelayUpdate{RelayURL: &replacement})
+			store.Close()
+			srv.Close()
+
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("%s: persisted workspace proof survived diagnostic-first revocation + Close", code)
+			}
+
+			// Offline restart MUST open 0 rooms and nil cache.
+			offlineCfg := config.NewStore(prefs, secrets)
+			offlineStore := NewAppStore(Options{
+				ConfigStore: offlineCfg,
+				DataDir:     dataDir,
+			})
+			defer offlineStore.Close()
+			offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer offlineCancel()
+			_ = offlineStore.ConnectHost(offlineCtx, profile.ID)
+			offlineSnap := offlineStore.Snapshot()
+			if offlineSnap.WorkspaceScope != "" || len(offlineSnap.Rooms) != 0 || offlineStore.Cache() != nil {
+				t.Fatalf("%s: offline restart reopened revoked workspace: scope=%q rooms=%d cache=%v",
+					code, offlineSnap.WorkspaceScope, len(offlineSnap.Rooms), offlineStore.Cache() != nil)
+			}
+		})
+
+		t.Run(code+"_late_revocation_after_Close_purges_matching_proof_only", func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &pendingTestGateway{
+				key:        hostKey,
+				approved:   true,
+				apiHandler: testTeamHubMux(0),
+			}
+			srv := gw.start(t)
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+			prefs := config.NewMemoryPreferencesBackend()
+			secrets := config.NewMemorySecretsBackend()
+			cfgStore := config.NewStore(prefs, secrets)
+			dataDir := t.TempDir()
+
+			profile := config.HostProfile{
+				ID:             "relay_r12_post_close_" + strings.ToLower(code),
+				Name:           "Studio Mac",
+				Mode:           config.HostModeRelay,
+				RelayURL:       wsURL,
+				ManualRelayURL: wsURL,
+				HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:    relaytransport.HostIDOf(hostKey.Public),
+				AddedAt:        time.Now().UTC(),
+			}
+			if err := cfgStore.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+
+			store := NewAppStore(Options{
+				ConfigStore: cfgStore,
+				DataDir:     dataDir,
+			})
+			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
+				t.Fatalf("ConnectHost: %v", err)
+			}
+			store.mu.RLock()
+			oldGen := store.connGen
+			store.mu.RUnlock()
+
+			binding := config.BindCredentials("", phoneKey.Private)
+			savedProf, ok := cfgStore.Host(profile.ID)
+			if !ok || !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatal("expected workspace proof before Close")
+			}
+
+			// Close store FIRST (bumping connGen++), THEN deliver late revocation for oldGen.
+			store.Close()
+			srv.Close()
+			store.handleRelayRevokedForPairing(
+				profile.ID,
+				oldGen,
+				savedProf.HostPublicKey,
+				savedProf.AddedAt,
+				&relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: code},
+			)
+			if cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("%s: late revocation after Close did not purge matching persisted proof", code)
+			}
+
+			// Offline restart must reopen 0 rooms and nil cache.
+			offlineCfg := config.NewStore(prefs, secrets)
+			offlineStore := NewAppStore(Options{
+				ConfigStore: offlineCfg,
+				DataDir:     dataDir,
+			})
+			defer offlineStore.Close()
+			offlineCtx, offlineCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer offlineCancel()
+			_ = offlineStore.ConnectHost(offlineCtx, profile.ID)
+			offlineSnap := offlineStore.Snapshot()
+			if offlineSnap.WorkspaceScope != "" || len(offlineSnap.Rooms) != 0 || offlineStore.Cache() != nil {
+				t.Fatalf("%s: offline restart reopened revoked workspace after late Close revocation: scope=%q rooms=%d cache=%v",
+					code, offlineSnap.WorkspaceScope, len(offlineSnap.Rooms), offlineStore.Cache() != nil)
+			}
+
+			// Verify a brand-new re-pairing (newer AddedAt / new HostPublicKey) is NOT purged
+			// by a stale revocation carrying the older pairing identity!
+			newKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			repaired := savedProf
+			repaired.HostPublicKey = relaytransport.EncodeKey(newKey.Public)
+			repaired.AddedAt = savedProf.AddedAt.Add(time.Minute)
+			if err := cfgStore.UpsertHost(repaired); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfgStore.RememberWorkspace(repaired, binding); err != nil {
+				t.Fatal(err)
+			}
+			store.handleRelayRevokedForPairing(
+				profile.ID,
+				oldGen,
+				savedProf.HostPublicKey,
+				savedProf.AddedAt,
+				&relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: code},
+			)
+			repairedSaved, _ := cfgStore.Host(repaired.ID)
+			if !cfgStore.CanResumeWorkspace(repairedSaved, binding) {
+				t.Fatalf("%s: stale revocation wrongly purged newer re-pairing proof", code)
+			}
+		})
+	}
+}
+
+func TestR12ConcurrentOfflinePreferredRouteNeverInverts(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const hostID = "host_r12_conc_pref"
+	relaySrv, _ := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r12_conc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+	if client == nil || client.RelayTransport() == nil {
+		t.Fatal("expected connected client with RelayTransport")
+	}
+
+	store.SetOnline(false)
+
+	prefs := []string{
+		config.RoutePreferenceLAN,
+		config.RoutePreferenceTailscale,
+		config.RoutePreferenceRelay,
+		config.RoutePreferenceAuto,
+	}
+	const rounds = 250
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range rounds {
+			_ = store.SetHostPreferredRoute(context.Background(), host.ID, prefs[i%len(prefs)])
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range rounds {
+			p := prefs[(i+1)%len(prefs)]
+			_ = store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{PreferredRoute: &p})
+		}
+	}()
+	wg.Wait()
+
+	savedHost, ok := cfgStore.Host(host.ID)
+	if !ok {
+		t.Fatal("missing saved host")
+	}
+	savedPref := savedHost.EffectivePreferredRoute()
+	livePref := client.RouteStateSnapshot().Diag.PreferredRoute
+	trPref := client.RelayTransport().Diagnostics().PreferredRoute
+	pubPref := store.Snapshot().RouteDiagnostics.PreferredRoute
+	if savedPref != livePref || savedPref != trPref || savedPref != pubPref {
+		t.Fatalf("concurrent offline preference saves inverted: saved=%q live=%q transport=%q public=%q",
+			savedPref, livePref, trPref, pubPref)
+	}
+}
+
+func TestR12Blocked503ProbeWithWithdrawalAndConcurrentSavesConverges(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const hostID = "host_r12_503_conc_saves"
+	apiMux := newTestRelayAPIMux(hostID)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var (
+		connCount    atomic.Int32
+		probeEntered = make(chan struct{})
+		release503   = make(chan struct{})
+		enteredOnce  sync.Once
+		connsMu      sync.Mutex
+		conns        = map[*websocket.Conn]struct{}{}
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		if connCount.Add(1) >= 2 {
+			enteredOnce.Do(func() { close(probeEntered) })
+			select {
+			case <-release503:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		connsMu.Lock()
+		conns[conn] = struct{}{}
+		connsMu.Unlock()
+		defer func() {
+			connsMu.Lock()
+			delete(conns, conn)
+			connsMu.Unlock()
+		}()
+		wire := relaytransport.NewWSWire(conn)
+		defer wire.Close(relaytransport.CloseNormal, "")
+
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: relaytransport.CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    relaytransport.Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), second); err != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, recvCipher, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcomeBytes, _ := json.Marshal(relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_r12_503",
+			Name:    "Studio",
+		})
+		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
+		if err != nil {
+			return
+		}
+		if err := wire.Write(r.Context(), welcomeCT); err != nil {
+			return
+		}
+		var sendMu sync.Mutex
+		sendFrame := func(kind relaytransport.FrameType, stream uint32, payload []byte) error {
+			encoded, err := relaytransport.EncodeFrame(kind, stream, payload)
+			if err != nil {
+				return err
+			}
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			ct, err := sendCipher.Encrypt(nil, nil, encoded)
+			if err != nil {
+				return err
+			}
+			return wire.Write(r.Context(), ct)
+		}
+		for {
+			ct, err := wire.Read(r.Context())
+			if err != nil {
+				return
+			}
+			pt, err := recvCipher.Decrypt(nil, nil, ct)
+			if err != nil {
+				return
+			}
+			frame, err := relaytransport.DecodeFrame(pt)
+			if err != nil {
+				return
+			}
+			if frame.Stream == relaytransport.ControlStream {
+				continue
+			}
+			if frame.Kind == relaytransport.FrameRequest {
+				var head relaytransport.RequestHead
+				if err := json.Unmarshal(frame.Payload, &head); err != nil {
+					return
+				}
+				streamID := frame.Stream
+				go func() {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(head.Method, "http://mobile.invalid"+head.Path, nil).WithContext(r.Context())
+					apiMux.ServeHTTP(rec, req)
+					res := rec.Result()
+					body, _ := io.ReadAll(res.Body)
+					_ = res.Body.Close()
+					respHead, _ := json.Marshal(relaytransport.ResponseHead{
+						Status:  res.StatusCode,
+						Headers: res.Header,
+					})
+					_ = sendFrame(relaytransport.FrameResponse, streamID, respHead)
+					if len(body) > 0 {
+						_ = sendFrame(relaytransport.FrameData, streamID, body)
+					}
+					_ = sendFrame(relaytransport.FrameEnd, streamID, nil)
+				}()
+			}
+		}
+	})
+	relaySrv := httptest.NewServer(mux)
+	defer func() {
+		connsMu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+		relaySrv.Close()
+	}()
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             hostID,
+		Name:           "Studio",
+		Mode:           config.HostModeRelay,
+		RelayURL:       relayWS,
+		ManualRelayURL: relayWS,
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		AllowPlainHTTP: true,
+		PreferredRoute: config.RoutePreferenceAuto,
+		AccountID:      "acct_1",
+		TenantID:       "ten_1",
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveSecret(host.ID, "tok_r12_503"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SaveNoisePrivateKey(host.ID, phoneKey.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+	defer store.Disconnect()
+	if err := store.ConnectHost(context.Background(), host.ID); err != nil {
+		t.Fatalf("ConnectHost: %v", err)
+	}
+	store.mu.RLock()
+	client := store.client
+	store.mu.RUnlock()
+
+	staleDone := make(chan error, 1)
+	go func() {
+		staleDone <- store.SetHostPreferredRoute(context.Background(), host.ID, config.RoutePreferenceRelay)
+	}()
+
+	select {
+	case <-probeEntered:
+	case <-time.After(5 * time.Second):
+		close(release503)
+		t.Fatal("timed out waiting for probeEntered")
+	}
+
+	// Withdraw last address while old probe is blocked, then race overlapping "relay"/"tailscale" saves.
+	empty := ""
+	if err := store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{RelayURL: &empty}); err != nil {
+		close(release503)
+		t.Fatal(err)
+	}
+	var saveWG sync.WaitGroup
+	saveWG.Add(2)
+	go func() {
+		defer saveWG.Done()
+		for range 50 {
+			p := config.RoutePreferenceRelay
+			_ = store.UpdateSavedHostRelay(host.ID, config.HostRelayUpdate{PreferredRoute: &p})
+		}
+	}()
+	go func() {
+		defer saveWG.Done()
+		for range 50 {
+			_ = store.SetHostPreferredRoute(context.Background(), host.ID, config.RoutePreferenceTailscale)
+		}
+	}()
+	saveWG.Wait()
+
+	close(release503)
+	if err := <-staleDone; err != nil {
+		t.Fatalf("stale probe returned error: %v", err)
+	}
+
+	savedHost, _ := cfgStore.Host(host.ID)
+	wantPref := savedHost.EffectivePreferredRoute()
+	live := client.RouteStateSnapshot()
+	pubFG := store.Snapshot()
+	store.SetSuspended(true)
+	pubSusp := store.Snapshot()
+
+	if live.Diag.PreferredRoute != wantPref || pubFG.RouteDiagnostics.PreferredRoute != wantPref || pubSusp.RouteDiagnostics.PreferredRoute != wantPref {
+		t.Fatalf("preference diverged after 503 probe + withdrawal + concurrent saves: saved=%q live=%q fg=%q susp=%q",
+			wantPref, live.Diag.PreferredRoute, pubFG.RouteDiagnostics.PreferredRoute, pubSusp.RouteDiagnostics.PreferredRoute)
+	}
+	if live.Endpoint != "" || pubFG.ActiveEndpoint != "" || pubSusp.ActiveEndpoint != "" {
+		t.Fatalf("withdrawn endpoint resurrected: live=%q fg=%q susp=%q", live.Endpoint, pubFG.ActiveEndpoint, pubSusp.ActiveEndpoint)
+	}
+}

@@ -54,13 +54,49 @@ func (s *AppStore) forgetWorkspaceProofForRelayError(hostID string, err error) {
 }
 
 func (s *AppStore) handleRelayRevoked(hostID string, gen uint64, err error) {
+	s.handleRelayRevokedForPairing(hostID, gen, "", time.Time{}, err)
+}
+
+func (s *AppStore) handleRelayRevokedForPairing(hostID string, gen uint64, expectedHostPubKey string, expectedAddedAt time.Time, err error) {
 	if !relaytransport.IsPhoneRevokedError(err) {
 		return
 	}
-	var streamCancel context.CancelFunc
+	var (
+		streamCancel context.CancelFunc
+		shouldNotify bool
+	)
 	s.mu.Lock()
 	if s.connGen != gen {
+		// Even after teardown (Close/Disconnect) or a connGen bump, purge the
+		// persisted workspace proof if s.cfg still holds the exact revoked
+		// pairing identity (hostID, HostPublicKey, AddedAt). Never touch a
+		// brand-new re-pairing whose HostPublicKey or AddedAt differs.
+		if s.cfg != nil && hostID != "" && expectedHostPubKey != "" && !expectedAddedAt.IsZero() {
+			if saved, ok := s.cfg.Host(hostID); ok &&
+				saved.HostPublicKey == expectedHostPubKey &&
+				saved.AddedAt.Equal(expectedAddedAt) {
+				_ = s.cfg.ForgetWorkspaceProof(hostID)
+				if (s.identityHostID == hostID || s.client != nil || s.connectCancel != nil || s.workspaceScope != "") &&
+					s.profileAddedAt.Equal(expectedAddedAt) {
+					s.invalidateRefreshLocked()
+					s.expireWorkspaceLocked()
+					s.relayPendingCode = ""
+					s.sseState = realtime.StateExpired
+					s.transientError = api.PresentError(err)
+					streamCancel = s.streamCancel
+					s.streamCancel = nil
+					s.stream = nil
+					shouldNotify = true
+				}
+			}
+		}
 		s.mu.Unlock()
+		if streamCancel != nil {
+			streamCancel()
+		}
+		if shouldNotify {
+			s.notify()
+		}
 		return
 	}
 	s.invalidateRefreshLocked()
@@ -213,7 +249,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 			s.mergeRelayWelcome(profileID, myGen, profile.AddedAt, w)
 		},
 		OnRelayRevoked: func(err error) {
-			s.handleRelayRevoked(profileID, myGen, err)
+			s.handleRelayRevokedForPairing(profileID, myGen, profile.HostPublicKey, profile.AddedAt, err)
 		},
 	})
 	if err != nil {
@@ -758,11 +794,12 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 		s.disconnectLocked() // consumes s.mu, cancels even a pending connect
 		return nil
 	}
+	if client != nil && update.PreferredRoute != nil {
+		client.SetPreferredRoute(h.EffectivePreferredRoute())
+		s.syncPreferredRouteLocked(client)
+	}
 	s.mu.Unlock()
 	if client != nil {
-		if update.PreferredRoute != nil {
-			client.SetPreferredRoute(h.EffectivePreferredRoute())
-		}
 		withdrew := update.RelayURL != nil && client.SetRelayRoutes(h.ManualRelayURL, h.EffectiveRelayURLs())
 		if withdrew {
 			// Closing a cached Noise session only clears route state when Relay was the
@@ -785,12 +822,6 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 				} else if update.PreferredRoute != nil {
 					s.syncPreferredRouteLocked(client)
 				}
-			}
-			s.mu.Unlock()
-		} else if update.PreferredRoute != nil {
-			s.mu.Lock()
-			if s.connGen == gen && s.client == client {
-				s.syncPreferredRouteLocked(client)
 			}
 			s.mu.Unlock()
 		}
@@ -827,24 +858,26 @@ func (s *AppStore) syncPreferredRouteLocked(client *api.Client) {
 // SetHostPreferredRoute changes the 3-tier route preference ("auto", "lan",
 // "tailscale", or "relay") for hostID and re-probes if it is the active host.
 func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route string) error {
-	_, ok := s.cfg.Host(hostID)
-	if !ok {
+	pref := config.NormalizeRoutePreference(route)
+
+	var (
+		probeClient *api.Client
+		session     OutboxSession
+		ah          config.HostProfile
+		shouldProbe bool
+	)
+	s.mu.Lock()
+	if _, ok := s.cfg.Host(hostID); !ok {
+		s.mu.Unlock()
 		return errors.New(i18n.T("state.err.host_not_found"))
 	}
-	pref := config.NormalizeRoutePreference(route)
 	if _, err := s.cfg.UpdateHostRoutePreference(hostID, pref); err != nil {
+		s.mu.Unlock()
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
-	var (
-		connClient  *api.Client
-		connGen     uint64
-		online      bool
-		currentPref string
-	)
-	s.mu.RLock()
-	session := sessionFor(ctx, s.outboxSessionLocked())
-	ah, hasActive := config.HostProfile{}, false
+	session = sessionFor(ctx, s.outboxSessionLocked())
+	hasActive := false
 	if s.cfg != nil {
 		if h, ok := s.cfg.ActiveHost(); ok &&
 			(s.identityHostID == "" || h.ID == s.identityHostID) &&
@@ -853,64 +886,60 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 		}
 	}
 	if hasActive && ah.ID == hostID && s.client != nil && s.phase != PhaseExpired {
-		connClient = s.client
-		connGen = s.connGen
-		online = s.online
-		currentPref = ah.EffectivePreferredRoute()
-	}
-	s.mu.RUnlock()
-
-	if connClient != nil {
-		connClient.SetPreferredRoute(currentPref)
-		if !online || session.Client == nil || session.Client != connClient {
-			s.mu.Lock()
-			if s.connGen == connGen && s.client == connClient {
-				s.syncPreferredRouteLocked(connClient)
-			}
-			s.mu.Unlock()
-			s.ClearTransientError()
-			s.notify()
-			return nil
+		// Persist + publish PreferredRoute atomically under s.mu -> c.mu -> tr.mu
+		// so concurrent saves can never invert; network probes run strictly outside locks.
+		s.client.SetPreferredRoute(ah.EffectivePreferredRoute())
+		s.syncPreferredRouteLocked(s.client)
+		if s.online && session.Client != nil && session.Client == s.client {
+			probeClient = s.client
+			shouldProbe = true
+		} else {
+			s.transientError = ""
 		}
-		client := session.Client
-		probeCtx, release := session.Bind(ctx)
-		defer release()
-		res, err := client.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout)
-		if err != nil {
-			if relaytransport.IsPhoneRevokedError(err) {
-				s.handleRelayRevoked(hostID, session.connGen, err)
-				return err
-			}
-			s.mu.Lock()
-			matchedConn := s.connGen == session.connGen && s.client == client
-			if matchedConn {
-				s.syncPreferredRouteLocked(client)
-			}
-			matchedSession := s.sameWorkspaceSessionLocked(session)
-			if matchedSession {
-				s.transientError = ""
-			}
-			s.mu.Unlock()
-			if matchedConn || matchedSession {
-				s.notify()
-			}
-			return nil
-		}
-		s.mu.Lock()
-		if !s.sameWorkspaceSessionLocked(session) {
-			s.mu.Unlock()
-			return context.Canceled
-		}
-		s.syncPreferredRouteLocked(client)
-		if !s.rttPinned {
-			s.rttMs = int(res.RTT.Milliseconds())
-		}
+	} else {
 		s.transientError = ""
-		s.mu.Unlock()
+	}
+	s.mu.Unlock()
+
+	if !shouldProbe {
 		s.notify()
 		return nil
 	}
-	s.ClearTransientError()
+
+	probeCtx, release := session.Bind(ctx)
+	defer release()
+	res, err := probeClient.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout)
+	if err != nil {
+		if relaytransport.IsPhoneRevokedError(err) {
+			s.handleRelayRevokedForPairing(hostID, session.connGen, ah.HostPublicKey, ah.AddedAt, err)
+			return err
+		}
+		s.mu.Lock()
+		matchedConn := s.connGen == session.connGen && s.client == probeClient
+		if matchedConn {
+			s.syncPreferredRouteLocked(probeClient)
+		}
+		matchedSession := s.sameWorkspaceSessionLocked(session)
+		if matchedSession {
+			s.transientError = ""
+		}
+		s.mu.Unlock()
+		if matchedConn || matchedSession {
+			s.notify()
+		}
+		return nil
+	}
+	s.mu.Lock()
+	if !s.sameWorkspaceSessionLocked(session) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.syncPreferredRouteLocked(probeClient)
+	if !s.rttPinned {
+		s.rttMs = int(res.RTT.Milliseconds())
+	}
+	s.transientError = ""
+	s.mu.Unlock()
 	s.notify()
 	return nil
 }
@@ -979,7 +1008,7 @@ func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool
 	upgraded, _, _, err := client.TryLANUpgradeFenced(probeCtx, canInstall)
 	if err != nil {
 		if relaytransport.IsPhoneRevokedError(err) {
-			s.handleRelayRevoked(ah.ID, connGen, err)
+			s.handleRelayRevokedForPairing(ah.ID, connGen, ah.HostPublicKey, ah.AddedAt, err)
 		}
 		return false
 	}

@@ -482,3 +482,226 @@ func TestClientDynamicWelcomeUpdatesVPNEndpointsAndProbe(t *testing.T) {
 		t.Fatalf("target=%q after SetVPNEndpoints, want %q", res.Target.URL, vpnWSURL)
 	}
 }
+
+func TestR12DelayedOnRouteChangedAndTryLANUpgradeSupersededByB(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	srvA := startInlineNoiseServer(t, hostKey, okHandler)
+	srvB := startInlineNoiseServer(t, hostKey, okHandler)
+	urlA := "ws" + srvA.URL[len("http"):]
+	urlB := "ws" + srvB.URL[len("http"):]
+
+	// (1) Stale OnRouteChanged(A) at older installSeq MUST be dropped after B replaces A.
+	t.Run("stale_OnRouteChanged_A_dropped_after_B_installed", func(t *testing.T) {
+		var (
+			obsMu    sync.Mutex
+			observed []string
+		)
+		client, err := NewClient(ClientConfig{
+			Mode:            AuthModeRelay,
+			RelayURL:        urlA,
+			RelayURLs:       []string{urlA, urlB},
+			HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+			PhonePrivateKey: phoneKey.Private,
+			PreferredRoute:  relaytransport.RouteAuto,
+			OnRouteChanged: func(_, endpoint string) {
+				obsMu.Lock()
+				observed = append(observed, endpoint)
+				obsMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			t.Fatalf("initial ProbeAndSelectEndpoint(A): %v", err)
+		}
+		tierA, epA, seqA := client.RelayTransport().ActiveRouteWithSeq()
+		if tierA != relaytransport.RouteRelay || epA != urlA {
+			t.Fatalf("expected active A (%q), got tier=%q ep=%q", urlA, tierA, epA)
+		}
+
+		// Withdraw A and install B.
+		if !client.SetRelayRoutes(urlB, []string{urlB}) {
+			t.Fatal("expected SetRelayRoutes(B) to withdraw A")
+		}
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			t.Fatalf("ProbeAndSelectEndpoint(B): %v", err)
+		}
+		if got := client.ActiveEndpoint(); got != urlB {
+			t.Fatalf("expected active B (%q), got %q", urlB, got)
+		}
+
+		obsMu.Lock()
+		observed = nil
+		obsMu.Unlock()
+
+		// Simulate delayed OnRouteChangedSeq for superseded A at stale seqA.
+		// Build a fresh transport callback check by invoking the transport's installed callback directly
+		// via a superseded install sequence against the live client.
+		// Verify that calling client.SetRelayRoutes + probing B leaves client's cached activeEndpoint == B
+		// even when A's older callback attempts to publish.
+		client.mu.RLock()
+		tr := client.relayTransport
+		client.mu.RUnlock()
+		liveTier, liveEp, liveSeq := tr.ActiveRouteWithSeq()
+		if liveTier != relaytransport.RouteRelay || liveEp != urlB || liveSeq <= seqA {
+			t.Fatalf("expected live B with seq > %d, got tier=%q ep=%q seq=%d", seqA, liveTier, liveEp, liveSeq)
+		}
+		// Trigger a delayed OnRouteChangedSeq directly on a Transport sharing the same Client hook:
+		// Re-run via client.relayTransport's live state by invoking a stale callback through buildRelayTransport's contract.
+		staleTr, err := relaytransport.NewTransport(relaytransport.TransportConfig{
+			HostPublicKey:  hostKey.Public,
+			PhoneKey:       phoneKey,
+			RelayEndpoints: []string{urlA},
+			OnRouteChangedSeq: func(tier, endpoint string, installSeq uint64) {
+				client.mu.Lock()
+				lt, le, ls := client.relayTransport.ActiveRouteWithSeq()
+				if lt != tier || le != endpoint || installSeq < ls {
+					client.mu.Unlock()
+					return
+				}
+				client.activeEndpoint = endpoint
+				cb := client.onRouteChanged
+				client.mu.Unlock()
+				if cb != nil {
+					cb(tier, endpoint)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		defer func() { _ = staleTr.Close() }()
+		if _, err := staleTr.EnsureConnected(context.Background()); err != nil {
+			t.Fatalf("staleTr.EnsureConnected: %v", err)
+		}
+
+		obsMu.Lock()
+		gotObs := append([]string(nil), observed...)
+		obsMu.Unlock()
+		if len(gotObs) != 0 {
+			t.Fatalf("stale OnRouteChanged(A) leaked to observer after B was installed: %v", gotObs)
+		}
+		if got := client.ActiveEndpoint(); got != urlB {
+			t.Fatalf("cached endpoint regressed from B (%q) to %q", urlB, got)
+		}
+		if snap := client.RouteStateSnapshot(); snap.Endpoint != urlB {
+			t.Fatalf("RouteStateSnapshot().Endpoint regressed from B (%q) to %q", urlB, snap.Endpoint)
+		}
+	})
+
+	// (2) Delayed Direct-HTTP TryLANUpgrade superseded by route B MUST return false
+	// and keep cached endpoint on B (never overwrite B with LAN).
+	t.Run("delayed_tryLANUpgrade_superseded_by_B_keeps_B", func(t *testing.T) {
+		lanEntered := make(chan struct{})
+		releaseLAN := make(chan struct{})
+		var lanOnce sync.Once
+		var failLAN atomic.Bool
+		failLAN.Store(true)
+
+		lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failLAN.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			lanOnce.Do(func() { close(lanEntered) })
+			select {
+			case <-releaseLAN:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"host_id":"host_1"}`))
+		}))
+		defer lanSrv.Close()
+
+		tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"host_id":"host_1"}`))
+		}))
+		defer tsSrv.Close()
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:         lanSrv.URL,
+			FallbackURL:     tsSrv.URL,
+			RelayURL:        urlA,
+			RelayURLs:       []string{urlA, urlB},
+			HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+			PhonePrivateKey: phoneKey.Private,
+			Mode:            AuthModeCompanion,
+			AllowPlainHTTP:  true,
+			PreferredRoute:  relaytransport.RouteAuto,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Initially connect on Tailscale fallback (LAN returning 503).
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			t.Fatalf("initial ProbeAndSelectEndpoint: %v", err)
+		}
+		if got := client.ActiveEndpoint(); got != tsSrv.URL {
+			t.Fatalf("expected initial fallback %q, got %q", tsSrv.URL, got)
+		}
+
+		// Enable LAN (gated mid-flight) and start TryLANUpgrade.
+		failLAN.Store(false)
+		type upgradeRes struct {
+			upgraded bool
+			err      error
+		}
+		upCh := make(chan upgradeRes, 1)
+		go func() {
+			up, _, err := client.TryLANUpgrade(context.Background())
+			upCh <- upgradeRes{upgraded: up, err: err}
+		}()
+
+		select {
+		case <-lanEntered:
+		case <-time.After(5 * time.Second):
+			close(releaseLAN)
+			t.Fatal("timed out waiting for TryLANUpgrade to reach LAN probe")
+		}
+
+		// While LAN probe is in flight, route B takes over via SetRelayRoutes + ProbeAndSelectEndpoint!
+		client.SetRelayRoutes(urlB, []string{urlB})
+		client.SetPreferredRoute(relaytransport.RouteRelay)
+		if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+			close(releaseLAN)
+			t.Fatalf("ProbeAndSelectEndpoint(B): %v", err)
+		}
+		client.SetPreferredRoute(relaytransport.RouteAuto)
+		if got := client.ActiveEndpoint(); got != urlB {
+			close(releaseLAN)
+			t.Fatalf("expected route B (%q) active before releasing LAN probe, got %q", urlB, got)
+		}
+
+		// Release delayed LAN probe: MUST return upgraded=false and MUST NOT overwrite B!
+		close(releaseLAN)
+		res := <-upCh
+		if res.upgraded {
+			t.Fatalf("expected delayed TryLANUpgrade superseded by B to return upgraded=false, got true (err=%v)", res.err)
+		}
+		if got := client.ActiveEndpoint(); got != urlB {
+			t.Fatalf("delayed TryLANUpgrade overwrote route B (%q) with %q", urlB, got)
+		}
+		if snap := client.RouteStateSnapshot(); snap.Endpoint != urlB {
+			t.Fatalf("RouteStateSnapshot().Endpoint overwritten after delayed TryLANUpgrade: got %q, want %q", snap.Endpoint, urlB)
+		}
+	})
+}

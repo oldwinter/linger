@@ -103,6 +103,7 @@ type TransportConfig struct {
 	KeepaliveTimeout      time.Duration
 	Dialer                *websocket.Dialer
 	OnRouteChanged        func(tier, endpoint string)
+	OnRouteChangedSeq     func(tier, endpoint string, installSeq uint64)
 	OnRouteEvent          func(RouteEvent)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
@@ -124,6 +125,7 @@ type Transport struct {
 	keepaliveTimeout  time.Duration
 	dialer            *websocket.Dialer
 	onRouteChanged    func(tier, endpoint string)
+	onRouteChangedSeq func(tier, endpoint string, installSeq uint64)
 	onRouteEvent      func(RouteEvent)
 	onRTTUpdated      func(time.Duration)
 	onWelcome         func(WelcomePayload)
@@ -146,6 +148,7 @@ type Transport struct {
 	session               *Session
 	activeTier            string
 	activeEndpoint        string
+	routeInstallSeq       uint64
 	routeSeqClock         *atomic.Uint64
 	routeSeq              uint64
 	lastRTT               time.Duration
@@ -211,6 +214,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		keepaliveTimeout:      cfg.KeepaliveTimeout,
 		dialer:                cfg.Dialer,
 		onRouteChanged:        cfg.OnRouteChanged,
+		onRouteChangedSeq:     cfg.OnRouteChangedSeq,
 		onRouteEvent:          cfg.OnRouteEvent,
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
@@ -264,6 +268,14 @@ func (t *Transport) ActiveRoute() (tier, endpoint string) {
 	return t.activeTier, t.activeEndpoint
 }
 
+// ActiveRouteWithSeq reports the current active tier, endpoint, and the
+// monotonic routeInstallSeq of the last session install / route withdrawal.
+func (t *Transport) ActiveRouteWithSeq() (tier, endpoint string, installSeq uint64) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.activeTier, t.activeEndpoint, t.routeInstallSeq
+}
+
 // RTT returns the most recently measured round-trip latency of the active
 // Noise_XK session (from handshake or control ping/pong), published atomically
 // alongside routeSeq under t.mu.
@@ -283,52 +295,28 @@ func (t *Transport) Diagnostics() RouteDiagnostics {
 }
 
 // DiagnosticsWithSeq returns Diagnostics together with the transport's monotonic
-// routeSeq under a single t.mu.RLock(). If the cached session has already closed
-// before its close callback ran, it upgrades to a write lock to clear t.session
-// and advance routeSeq atomically.
+// routeSeq under a single t.mu.RLock(). It is strictly read-only: it never clears
+// t.session, never claims revocationNotified, and never spawns async revocation
+// callbacks (leaving lifecycle transitions to onSessionClosed, SetRelayRoutes,
+// and handleSessionRevoked).
 func (t *Transport) DiagnosticsWithSeq() (RouteDiagnostics, uint64) {
 	t.mu.RLock()
-	if t.session == nil || t.session.Err() == nil {
-		diag, seq := t.diagnosticsLocked(), t.routeSeq
-		t.mu.RUnlock()
-		return diag, seq
-	}
-	t.mu.RUnlock()
-
-	var (
-		revErr error
-		revCb  func(error)
-	)
-	t.mu.Lock()
-	if t.session != nil {
-		if err := t.session.Err(); err != nil {
-			closedSess := t.session
-			t.session = nil
-			t.lastRTT = 0
-			t.routeSeq = t.routeSeqClock.Add(1)
-			if !t.closed && IsPhoneRevokedError(err) && closedSess.claimRevocationNotified() {
-				revErr = err
-				revCb = t.onRevoked
-			}
-		}
-	}
-	diag, seq := t.diagnosticsLocked(), t.routeSeq
-	t.mu.Unlock()
-	if revCb != nil {
-		// Deliver asynchronously from read-side DiagnosticsWithSeq (which may be
-		// called under api.Client.mu / AppStore.mu) to keep lock order acyclic.
-		go revCb(revErr)
-	}
-	return diag, seq
+	defer t.mu.RUnlock()
+	return t.diagnosticsLocked(), t.routeSeq
 }
 
 func (t *Transport) diagnosticsLocked() RouteDiagnostics {
+	live := t.session != nil && t.session.Err() == nil
+	rttMs := int64(0)
+	if live {
+		rttMs = t.lastRTT.Milliseconds()
+	}
 	diag := RouteDiagnostics{
 		ActiveTier:        t.activeTier,
 		ActiveEndpoint:    t.activeEndpoint,
 		PreferredRoute:    t.preferredRoute,
-		EndToEndEncrypted: t.activeTier != "" && t.session != nil && t.session.Err() == nil,
-		RTTMs:             t.lastRTT.Milliseconds(),
+		EndToEndEncrypted: t.activeTier != "" && live,
+		RTTMs:             rttMs,
 		UpgradeCount:      t.upgradeCount,
 		DowngradeCount:    t.downgradeCount,
 		UpdatedAt:         t.updatedAt,
@@ -541,6 +529,7 @@ func (t *Transport) SetRelayRoutes(manual string, urls []string) bool {
 	t.activeTier, t.activeEndpoint = "", ""
 	t.lastRTT = 0
 	t.routeSeq = t.routeSeqClock.Add(1)
+	t.routeInstallSeq = t.routeSeq
 	t.mu.Unlock()
 	if revCb != nil {
 		revCb(revErr)
@@ -1091,10 +1080,13 @@ func routeTierRank(tier string) int {
 }
 
 type sessionInstallCallbacks struct {
+	transport     *Transport
 	suppressRoute bool
 	routeCb       func(tier, endpoint string)
+	routeSeqCb    func(tier, endpoint string, installSeq uint64)
 	tier          string
 	endpoint      string
+	installSeq    uint64
 	eventCb       func(RouteEvent)
 	shouldEmitEv  bool
 	ev            RouteEvent
@@ -1107,11 +1099,20 @@ func (c *sessionInstallCallbacks) emit() {
 		return
 	}
 	if !c.suppressRoute {
-		if c.routeCb != nil {
-			c.routeCb(c.tier, c.endpoint)
+		current := true
+		if c.transport != nil {
+			liveTier, liveEp, liveInstallSeq := c.transport.ActiveRouteWithSeq()
+			current = liveTier == c.tier && liveEp == c.endpoint && c.installSeq >= liveInstallSeq
 		}
-		if c.eventCb != nil && c.shouldEmitEv {
-			c.eventCb(c.ev)
+		if current {
+			if c.routeSeqCb != nil {
+				c.routeSeqCb(c.tier, c.endpoint, c.installSeq)
+			} else if c.routeCb != nil {
+				c.routeCb(c.tier, c.endpoint)
+			}
+			if c.eventCb != nil && c.shouldEmitEv {
+				c.eventCb(c.ev)
+			}
 		}
 	}
 	if c.welcomeCb != nil {
@@ -1166,6 +1167,8 @@ func (t *Transport) installSessionForCtx(
 	t.activeTier = tier
 	t.activeEndpoint = endpoint
 	t.routeSeq = t.routeSeqClock.Add(1)
+	installSeq := t.routeSeq
+	t.routeInstallSeq = installSeq
 	if srtt := sess.RTT(); srtt > 0 {
 		t.lastRTT = srtt
 	} else {
@@ -1269,6 +1272,7 @@ func (t *Transport) installSessionForCtx(
 	// SetSuspended(false) cannot be overwritten by a stale post-unlock call.
 	sess.SetSuspended(t.suspended)
 	routeCb := t.onRouteChanged
+	routeSeqCb := t.onRouteChangedSeq
 	eventCb := t.onRouteEvent
 	welcomeCb := t.onWelcome
 	t.mu.Unlock()
@@ -1282,10 +1286,13 @@ func (t *Transport) installSessionForCtx(
 		go func() { _ = old.Close() }()
 	}
 	cbs := &sessionInstallCallbacks{
+		transport:     t,
 		suppressRoute: suppressRouteCallbacks,
 		routeCb:       routeCb,
+		routeSeqCb:    routeSeqCb,
 		tier:          tier,
 		endpoint:      endpoint,
+		installSeq:    installSeq,
 		eventCb:       eventCb,
 		shouldEmitEv:  shouldEmitEvent,
 		ev:            ev,
@@ -1351,6 +1358,7 @@ func (t *Transport) Close() error {
 	t.activeEndpoint = ""
 	t.lastRTT = 0
 	t.routeSeq = t.routeSeqClock.Add(1)
+	t.routeInstallSeq = t.routeSeq
 	t.phoneKey.Zero()
 	t.mu.Unlock()
 	t.closeCancel()

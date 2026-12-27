@@ -177,37 +177,37 @@ type AppStore struct {
 
 	platformFields
 
-	mu                   sync.RWMutex
-	sessionTheme         *config.ThemePreference
-	sessionLang          *config.LanguagePreference
-	connGen              uint64
-	selection            uint64
-	workspaceMu          sync.Mutex
-	workspaceScope       string
-	profileAddedAt       time.Time
-	workspaceGen         uint64
-	workspaceKey         config.CredentialBinding
-	workspaceCtx         context.Context
-	workspaceCancel      context.CancelFunc
-	workspaceDrafts      map[string]map[string]string
-	connectCancel        context.CancelFunc
-	connSessionCtx       context.Context
-	connSessionCancel    context.CancelFunc
-	refreshRunning       bool
-	refreshPending       bool
-	refreshSeq           uint64
-	appliedRefreshSeq    uint64
-	pendingRoutines      routineRooms
-	routineSession       *routineSession
-	streamSeen           bool
-	uiPending            []func()
-	activeTab            int
-	phase                ConnectionPhase
-	sseState             realtime.StreamState
-	online               bool
-	offlineGen           uint64
-	recheckIdentity      bool
-	rechecking           chan struct{}
+	mu                        sync.RWMutex
+	sessionTheme              *config.ThemePreference
+	sessionLang               *config.LanguagePreference
+	connGen                   uint64
+	selection                 uint64
+	workspaceMu               sync.Mutex
+	workspaceScope            string
+	profileAddedAt            time.Time
+	workspaceGen              uint64
+	workspaceKey              config.CredentialBinding
+	workspaceCtx              context.Context
+	workspaceCancel           context.CancelFunc
+	workspaceDrafts           map[string]map[string]string
+	connectCancel             context.CancelFunc
+	connSessionCtx            context.Context
+	connSessionCancel         context.CancelFunc
+	refreshRunning            bool
+	refreshPending            bool
+	refreshSeq                uint64
+	appliedRefreshSeq         uint64
+	pendingRoutines           routineRooms
+	routineSession            *routineSession
+	streamSeen                bool
+	uiPending                 []func()
+	activeTab                 int
+	phase                     ConnectionPhase
+	sseState                  realtime.StreamState
+	online                    bool
+	offlineGen                uint64
+	recheckIdentity           bool
+	rechecking                chan struct{}
 	suspended                 bool
 	suspendedAtomic           atomic.Bool
 	suspendSeq                uint64
@@ -216,38 +216,38 @@ type AppStore struct {
 	suspendApplyMu            sync.Mutex
 	resumeCancel              context.CancelFunc
 	testBeforeLANRoutePublish func()
-	biometricLocked      bool
-	rttMs                int
-	rttPinned            bool
-	activeVia             string
-	activeRouteTier       string
-	activeEndpoint        string
-	relayEncrypted        bool
-	relayPendingCode      string
-	routeDiag             relaytransport.RouteDiagnostics
-	lastCommittedRouteSeq uint64
-	companionCloudStatus *companion.ReadOnlySummary
-	pushStatus           pushbridge.Status
-	needsYouAvailable    bool
-	needsYouCounts       api.NeedsYouInboxCounts
-	blockedTerminals     []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems     []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions    []PendingDecisionItem
-	snoozedDecisions     []PendingDecisionItem
-	snoozedWorkItems     []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals     []api.NeedsYouInboxHerdrTerminalItem
-	lastHB               time.Time
-	statusMessage        string
-	transientError       string
-	pendingPairURI       string
-	pendingDeepLink      string
-	liveHandoff          *pushbridge.LiveHandoffState
-	pendingQuickAsks     int
-	memQuickAsks         []quickAskMemJob
-	onQuickAskFlushed    func(count int)
-	messageDrainMu       sync.Mutex
-	edgeHandoffDrainMu   sync.Mutex
-	quickAskDrainMu      sync.Mutex
+	biometricLocked           bool
+	rttMs                     int
+	rttPinned                 bool
+	activeVia                 string
+	activeRouteTier           string
+	activeEndpoint            string
+	relayEncrypted            bool
+	relayPendingCode          string
+	routeDiag                 relaytransport.RouteDiagnostics
+	lastCommittedRouteSeq     uint64
+	companionCloudStatus      *companion.ReadOnlySummary
+	pushStatus                pushbridge.Status
+	needsYouAvailable         bool
+	needsYouCounts            api.NeedsYouInboxCounts
+	blockedTerminals          []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems          []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions         []PendingDecisionItem
+	snoozedDecisions          []PendingDecisionItem
+	snoozedWorkItems          []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals          []api.NeedsYouInboxHerdrTerminalItem
+	lastHB                    time.Time
+	statusMessage             string
+	transientError            string
+	pendingPairURI            string
+	pendingDeepLink           string
+	liveHandoff               *pushbridge.LiveHandoffState
+	pendingQuickAsks          int
+	memQuickAsks              []quickAskMemJob
+	onQuickAskFlushed         func(count int)
+	messageDrainMu            sync.Mutex
+	edgeHandoffDrainMu        sync.Mutex
+	quickAskDrainMu           sync.Mutex
 
 	client               *api.Client
 	stream               *realtime.StreamManager
@@ -1522,7 +1522,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.mergeRelayWelcome(hostID, myGen, profile.AddedAt, w)
 		},
 		OnRelayRevoked: func(err error) {
-			s.handleRelayRevoked(hostID, myGen, err)
+			s.handleRelayRevokedForPairing(hostID, myGen, profile.HostPublicKey, profile.AddedAt, err)
 		},
 	})
 	if err != nil {

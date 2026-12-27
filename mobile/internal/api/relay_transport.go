@@ -43,18 +43,20 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		RelayStaticPublicKeys: cfg.RelayStaticPublicKeys,
 		PreferredRoute:        cfg.PreferredRoute,
 		RouteSeqClock:         c.routeSeqClock,
-		OnRouteChanged: func(tier, endpoint string) {
+		OnRouteChangedSeq: func(tier, endpoint string, installSeq uint64) {
 			if c != nil {
 				c.mu.Lock()
-				if c.useRelayTransportLocked() {
-					if tr := c.relayTransport; tr != nil {
-						if activeTier, activeEp := tr.ActiveRoute(); activeTier == "" && activeEp == "" {
-							c.mu.Unlock()
-							return
-						}
+				if tr := c.relayTransport; tr != nil {
+					liveTier, liveEp, liveInstallSeq := tr.ActiveRouteWithSeq()
+					if liveTier != tier || liveEp != endpoint || installSeq < liveInstallSeq {
+						c.mu.Unlock()
+						return
 					}
+				}
+				if c.useRelayTransportLocked() {
 					c.activeEndpoint = endpoint
 				}
+				c.routeInstallGen++
 				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRouteChanged
 				c.mu.Unlock()
@@ -66,6 +68,13 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 		OnRouteEvent: func(ev relaytransport.RouteEvent) {
 			if c != nil {
 				c.mu.Lock()
+				if tr := c.relayTransport; tr != nil {
+					liveTier, liveEp := tr.ActiveRoute()
+					if liveTier != ev.ToTier || liveEp != ev.ToEndpoint {
+						c.mu.Unlock()
+						return
+					}
+				}
 				evCopy := ev
 				c.lastRouteEvent = &evCopy
 				c.routeUpdatedAt = ev.Timestamp
@@ -433,6 +442,8 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	via := c.activeVia
 	prevEp := c.activeEndpoint
 	relayTr := c.relayTransport
+	routesGen := c.relayRoutesGen
+	startInstallGen := c.routeInstallGen
 	suspended := c.suspended
 	onRouteChanged := c.onRouteChanged
 	onRouteEvent := c.onRouteEvent
@@ -464,8 +475,14 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 		}
 		if upgraded {
 			c.mu.Lock()
-			trTier, trEp := relayTr.ActiveRoute()
-			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) || (trTier == "" && trEp == "") {
+			liveTier, liveEp, _ := relayTr.ActiveRouteWithSeq()
+			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) ||
+				c.relayRoutesGen != routesGen ||
+				c.preferredRoute != relaytransport.RouteAuto ||
+				(suppressRouteCallbacks && c.routeInstallGen != startInstallGen) ||
+				liveTier != relaytransport.RouteLAN ||
+				liveEp == "" ||
+				liveEp != diag.ActiveEndpoint {
 				c.mu.Unlock()
 				return false, c.RouteDiagnostics(), nil, context.Canceled
 			}
@@ -479,6 +496,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 				c.lastRouteEvent = &evCopy
 				c.routeUpdatedAt = ev.Timestamp
 			}
+			c.routeInstallGen++
 			c.routeSeq = c.routeSeqClock.Add(1)
 			c.mu.Unlock()
 		}
@@ -522,7 +540,10 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 		Timestamp:    now,
 	}
 	c.mu.Lock()
-	if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
+	if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) ||
+		c.relayRoutesGen != routesGen ||
+		c.routeInstallGen != startInstallGen ||
+		c.preferredRoute != relaytransport.RouteAuto {
 		c.mu.Unlock()
 		return false, c.RouteDiagnostics(), nil, context.Canceled
 	}
@@ -534,6 +555,7 @@ func (c *Client) tryLANUpgrade(ctx context.Context, canInstall func() bool, supp
 	c.routeUpdatedAt = now
 	evCopy := ev
 	c.lastRouteEvent = &evCopy
+	c.routeInstallGen++
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 
@@ -563,6 +585,7 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 	}
 	c.mu.Lock()
 	c.relayRoutesGen++
+	c.routeInstallGen++
 	if _, ep := tr.ActiveRoute(); ep == "" && c.useRelayTransportLocked() {
 		c.activeEndpoint = ""
 		c.lastRTT = 0
@@ -573,17 +596,17 @@ func (c *Client) SetRelayRoutes(manual string, urls []string) bool {
 }
 
 // SetPreferredRoute updates the 3-tier route preference ("auto", "lan",
-// "tailscale", or "relay").
+// "tailscale", or "relay") atomically across Client and its Noise_XK
+// Transport under c.mu -> tr.mu so concurrent saves can never invert.
 func (c *Client) SetPreferredRoute(route string) {
 	norm := relaytransport.NormalizePreferredRoute(route)
 	c.mu.Lock()
 	c.preferredRoute = norm
-	c.routeSeq = c.routeSeqClock.Add(1)
-	tr := c.relayTransport
-	c.mu.Unlock()
-	if tr != nil {
-		tr.SetPreferredRoute(norm)
+	if c.relayTransport != nil {
+		c.relayTransport.SetPreferredRoute(norm)
 	}
+	c.routeSeq = c.routeSeqClock.Add(1)
+	c.mu.Unlock()
 }
 
 // PairViaRelay runs the Noise_XK pairing handshake using invite and returns
@@ -614,6 +637,7 @@ func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform 
 		c.baseURL = "https://mobile.invalid"
 	}
 	c.lastRTT = rtt
+	c.routeInstallGen++
 	c.routeSeq = c.routeSeqClock.Add(1)
 	cb := c.onRouteChanged
 	c.mu.Unlock()
@@ -738,6 +762,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		c.activeVia = "relay"
 		c.activeEndpoint = ep
 		c.lastRTT = rtt
+		c.routeInstallGen++
 		c.routeSeq = c.routeSeqClock.Add(1)
 		c.mu.Unlock()
 		if onRouteChanged != nil {
@@ -905,6 +930,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		}
 		c.lastRouteEvent = &ev
 	}
+	c.routeInstallGen++
 	c.routeSeq = c.routeSeqClock.Add(1)
 	c.mu.Unlock()
 

@@ -255,31 +255,32 @@ type ClientConfig struct {
 // Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,
 // and Noise_XK E2EE Relay Mobile Gateway sessions.
 type Client struct {
-	mu             sync.RWMutex
-	baseURL        string
-	primaryURL     string
-	fallbackURL    string
-	vpnURLs        []string
-	relayURL       string
-	preferredRoute string
-	activeVia      string
-	activeEndpoint string
-	relayRoutesGen uint64
-	routeSeqClock  *atomic.Uint64
-	routeSeq       uint64
-	mode           AuthMode
-	token          string
-	tlsFingerprint string
-	allowPlainHTTP bool
-	onTokenChanged func(string)
-	onRouteChanged func(via, endpoint string)
-	onRouteEvent   func(relaytransport.RouteEvent)
-	onRTTUpdated   func(time.Duration)
-	lastRTT        time.Duration
-	lastRouteEvent *relaytransport.RouteEvent
-	upgradeCount   int
-	downgradeCount int
-	routeUpdatedAt time.Time
+	mu              sync.RWMutex
+	baseURL         string
+	primaryURL      string
+	fallbackURL     string
+	vpnURLs         []string
+	relayURL        string
+	preferredRoute  string
+	activeVia       string
+	activeEndpoint  string
+	relayRoutesGen  uint64
+	routeInstallGen uint64
+	routeSeqClock   *atomic.Uint64
+	routeSeq        uint64
+	mode            AuthMode
+	token           string
+	tlsFingerprint  string
+	allowPlainHTTP  bool
+	onTokenChanged  func(string)
+	onRouteChanged  func(via, endpoint string)
+	onRouteEvent    func(relaytransport.RouteEvent)
+	onRTTUpdated    func(time.Duration)
+	lastRTT         time.Duration
+	lastRouteEvent  *relaytransport.RouteEvent
+	upgradeCount    int
+	downgradeCount  int
+	routeUpdatedAt  time.Time
 
 	transport      *http.Transport
 	relayTransport *relaytransport.Transport

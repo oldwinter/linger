@@ -1078,15 +1078,28 @@ func TestR9OnSessionClosedAndDiagnosticsMutatorsAdvanceRouteSeq(t *testing.T) {
 		t.Fatalf("onSessionClosed(newSess) did not advance seq / clear E2EE: seq %d->%d diag=%+v", seq5, seq6, diag6)
 	}
 
-	// 4. Lazy cleanup in DiagnosticsWithSeq clears a closed session even if injected
-	// without an OnClosed callback and advances routeSeq once.
+	// 4. DiagnosticsWithSeq is strictly read-only: when t.session has already closed
+	// before onSessionClosed runs, it reports disconnected diagnostics without
+	// clearing t.session, claiming revocation, or bumping routeSeq.
 	closedSess := &Session{closing: true, closeErr: ErrSessionClosed}
 	tr.mu.Lock()
 	tr.session = closedSess
+	tr.lastRTT = 33 * time.Millisecond
 	tr.mu.Unlock()
 	diag7, seq7 := tr.DiagnosticsWithSeq()
-	if seq7 <= seq6 || diag7.EndToEndEncrypted || tr.Session() != nil {
-		t.Fatalf("DiagnosticsWithSeq lazy cleanup failed: seq %d->%d diag=%+v", seq6, seq7, diag7)
+	if seq7 != seq6 || diag7.EndToEndEncrypted || diag7.RTTMs != 0 {
+		t.Fatalf("DiagnosticsWithSeq must be strictly read-only on closed session: seq %d->%d diag=%+v", seq6, seq7, diag7)
+	}
+	tr.mu.RLock()
+	stillStored := tr.session == closedSess
+	tr.mu.RUnlock()
+	if !stillStored {
+		t.Fatal("DiagnosticsWithSeq unexpectedly mutated t.session")
+	}
+	tr.onSessionClosed(closedSess)
+	diag8, seq8 := tr.DiagnosticsWithSeq()
+	if seq8 <= seq7 || diag8.EndToEndEncrypted || tr.Session() != nil {
+		t.Fatalf("onSessionClosed did not clear closed session and advance seq: seq %d->%d diag=%+v", seq7, seq8, diag8)
 	}
 }
 
@@ -1433,6 +1446,118 @@ func TestR11RevocationNotStolenBySetRelayRoutesAndNoCloseDeadlock(t *testing.T) 
 			tr.handleSessionRevoked(activeSess, revErr)
 			if got := revokedCount.Load(); got != 1 {
 				t.Fatalf("%s: expected OnRevoked count=1 after onSessionClosed + SetRelayRoutes, got %d", code, got)
+			}
+		})
+	}
+}
+
+func TestR12DiagnosticsWithSeqReadOnlyDoesNotStealRevocationAndStaleEmitDropped(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code+"_diagnostics_first_never_steals_revocation", func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			const relayA = "wss://relay-a.example.invalid/ws"
+			const relayB = "wss://relay-b.example.invalid/ws"
+			var revokedCount atomic.Int32
+			var observedMu sync.Mutex
+			var observed []string
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RelayEndpoints:    []string{relayA, relayB},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRouteChanged: func(_, endpoint string) {
+					observedMu.Lock()
+					observed = append(observed, endpoint)
+					observedMu.Unlock()
+				},
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+			defer func() { _ = tr.Close() }()
+
+			closedCh := make(chan struct{})
+			close(closedCh)
+			revErr := &CloseError{Code: CloseRefused, Reason: code}
+			revSess := &Session{
+				wire:     noopTestWire{},
+				closing:  true,
+				closeErr: revErr,
+				closed:   closedCh,
+				cancel:   func(error) {},
+			}
+			tr.mu.Lock()
+			tr.session = revSess
+			tr.activeTier = RouteRelay
+			tr.activeEndpoint = relayA
+			tr.lastRTT = 20 * time.Millisecond
+			tr.routeSeq = tr.routeSeqClock.Add(1)
+			tr.routeInstallSeq = tr.routeSeq
+			tr.mu.Unlock()
+
+			// Step 1: Call DiagnosticsWithSeq BEFORE onSessionClosed/SetRelayRoutes.
+			// It MUST report disconnected state WITHOUT clearing t.session or claiming revocation!
+			diag, _ := tr.DiagnosticsWithSeq()
+			if diag.EndToEndEncrypted || diag.RTTMs != 0 {
+				t.Fatalf("%s: expected EndToEndEncrypted=false and RTTMs=0, got %+v", code, diag)
+			}
+			if revokedCount.Load() != 0 || revSess.revocationNotified.Load() {
+				t.Fatalf("%s: DiagnosticsWithSeq stole revocation claim/delivery", code)
+			}
+
+			// Step 2: SetRelayRoutes withdraws relayA -> synchronously claims and delivers OnRevoked ONCE.
+			if !tr.SetRelayRoutes(relayB, []string{relayB}) {
+				t.Fatalf("%s: expected SetRelayRoutes to withdraw relayA", code)
+			}
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected synchronous OnRevoked count=1 from SetRelayRoutes after DiagnosticsWithSeq, got %d", code, got)
+			}
+			// Step 3: Late onSessionClosed + handleSessionRevoked must not double-deliver.
+			tr.onSessionClosed(revSess)
+			tr.handleSessionRevoked(revSess, revErr)
+			if got := revokedCount.Load(); got != 1 {
+				t.Fatalf("%s: expected OnRevoked count=1 after late close hooks, got %d", code, got)
+			}
+
+			// Step 4: Verify stale sessionInstallCallbacks for A are dropped once B is installed.
+			var replyPongs atomic.Bool
+			replyPongs.Store(true)
+			sessA, cleanupA := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+			defer cleanupA()
+			sessB, cleanupB := dialInMemorySessionWithKeepalive(t, -1, 0, &replyPongs, nil, nil)
+			defer cleanupB()
+
+			tr.SetRelayRoutes(relayA, []string{relayA, relayB})
+			installedA, _, cbsA := tr.installSessionForCtx(nil, sessA, RouteRelay, relayA, "connect", false, false, false, nil)
+			if !installedA || cbsA == nil {
+				t.Fatal("failed to install sessA")
+			}
+			// Hold cbsA.emit(); withdraw A and install B!
+			tr.SetRelayRoutes(relayB, []string{relayB})
+			installedB, _, cbsB := tr.installSessionForCtx(nil, sessB, RouteRelay, relayB, "connect", false, false, false, nil)
+			if !installedB || cbsB == nil {
+				t.Fatal("failed to install sessB")
+			}
+			cbsB.emit()
+			// Now release stale cbsA.emit() — MUST be dropped!
+			cbsA.emit()
+
+			observedMu.Lock()
+			gotObs := append([]string(nil), observed...)
+			observedMu.Unlock()
+			if len(gotObs) != 1 || gotObs[0] != relayB {
+				t.Fatalf("expected only [%s] delivered, got %v", relayB, gotObs)
 			}
 		})
 	}
