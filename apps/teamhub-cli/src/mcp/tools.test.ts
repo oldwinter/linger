@@ -1513,6 +1513,11 @@ describe("MCP progressive discovery and governed invocation", () => {
     expect(missingUpdateField.isError).toBe(true);
     expect(missingUpdateField.parsed.code).toBe("invalid_input");
     expect(String(missingUpdateField.parsed.message)).toContain("--name");
+    expect(getReceipt(missingUpdateField.raw)).toMatchObject({
+      dry_run: false,
+      outcome: "failed",
+      exit_code: 2,
+    });
 
     // 9. Dangling `--name` with `dry_run: true` must fail cleanly without swallowing `--dry-run`.
     const danglingOption = await callTool("invoke_capability", {
@@ -1523,6 +1528,51 @@ describe("MCP progressive discovery and governed invocation", () => {
     expect(danglingOption.isError).toBe(true);
     expect(danglingOption.parsed.code).toBe("usage");
     expect(String(danglingOption.parsed.message)).toContain("--name");
+    expect(getReceipt(danglingOption.raw)).toMatchObject({
+      dry_run: false,
+      outcome: "failed",
+      exit_code: 2,
+    });
+
+    // 9b. Duplicate `--dry-run` (whether both in `args`, split across `args` + top-level `dry_run: true`,
+    // or all three) MUST behave identically: exit code 2, `action_receipt.dry_run: false`, zero POSTs (P2-1).
+    for (const dupCase of [
+      {
+        label: "two_in_args",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run", "--dry-run"],
+        },
+      },
+      {
+        label: "args_plus_top_level",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run"],
+          dry_run: true,
+        },
+      },
+      {
+        label: "two_in_args_plus_top_level",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run", "--dry-run"],
+          dry_run: true,
+        },
+      },
+    ]) {
+      const dupRes = await callTool("invoke_capability", dupCase.toolArgs);
+      expect(dupRes.isError, dupCase.label).toBe(true);
+      expect(dupRes.parsed.code, dupCase.label).toBe("usage");
+      expect(dupRes.parsed.exit_code, dupCase.label).toBe(2);
+      expect(getReceipt(dupRes.raw), dupCase.label).toMatchObject({
+        command: "room update",
+        tier: "B",
+        dry_run: false,
+        outcome: "failed",
+        exit_code: 2,
+      });
+    }
 
     // 10. Unsupported `--dry-run` command must keep `action_receipt.dry_run: false`.
     const unsupportedDryRunParam = await callTool("invoke_capability", {
@@ -1699,5 +1749,93 @@ describe("MCP progressive discovery and governed invocation", () => {
       outcome: "approval_required",
       exit_code: 6,
     });
+  });
+
+  it("shares confirmation request_id validation with wait approval (accepts dec.v1:42, rejects _test) (P2-2)", async () => {
+    let requestIdToReturn = "dec.v1:42";
+    const { callTool } = createConfiguredServer(async (url) => {
+      const urlText = requestUrlText(url);
+      if (urlText.endsWith("/api/agent/v1/rooms/delete")) {
+        return Response.json({
+          status: "pending_confirmation",
+          approval_request_id: requestIdToReturn,
+          room_id: "room_one",
+          message_id: "msg_confirm_p22",
+          expires_at: "2026-12-27T08:00:00Z",
+          action_code: "room.delete",
+          action_summary: "Delete room_one",
+        });
+      }
+      if (urlText.includes("/api/agent/v1/confirmations/")) {
+        return Response.json({
+          request_id: "dec.v1:42",
+          action: "room.delete",
+          status: "approved",
+          created_at: "2026-12-27T07:55:00Z",
+          decided_at: "2026-12-27T07:56:00Z",
+          execution_status: "succeeded",
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // 1. Valid wait-approval ID containing `.` and `:` (dec.v1:42) emits suggested_tool,
+    //    and executing that exact suggested_tool succeeds via wait approval.
+    const validRes = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+    });
+    expect(validRes.isError).toBe(false);
+    expect(validRes.parsed.request_id).toBe("dec.v1:42");
+    expect(validRes.parsed.suggested_tool).toEqual({
+      name: "invoke_capability",
+      arguments: {
+        command: "wait approval",
+        args: ["dec.v1:42", "--timeout", "10m"],
+      },
+    });
+
+    const suggested = validRes.parsed.suggested_tool as {
+      name: string;
+      arguments: Record<string, unknown>;
+    };
+    const waited = await callTool(suggested.name, suggested.arguments);
+    expect(waited.isError).toBe(false);
+    expect(waited.parsed).toMatchObject({
+      request_id: "dec.v1:42",
+      status: "approved",
+      execution_status: "succeeded",
+    });
+
+    // 2. IDs rejected by `teamhub wait approval` (such as `_test` or leading `-`/`.`/`:`)
+    //    must NOT emit a suggested_tool from MCP.
+    for (const badId of [
+      "_test",
+      "-leading-dash",
+      ".dotstart",
+      ":colonstart",
+      " dec.v1:42 ",
+      "dec_1234; rm -rf /",
+      "../etc/passwd",
+      "a".repeat(129),
+    ]) {
+      requestIdToReturn = badId;
+      const res = await callTool("invoke_capability", {
+        command: "room delete",
+        args: ["room_one"],
+      });
+      expect(res.isError, badId).toBe(false);
+      expect(res.parsed.status, badId).toBe("approval_required");
+      expect(res.parsed.request_id, badId).toBeNull();
+      expect(res.parsed, badId).not.toHaveProperty("suggested_tool");
+    }
+
+    // Confirm `wait approval` itself rejects `_test` with exit code 2.
+    const waitBadRes = await callTool("invoke_capability", {
+      command: "wait approval",
+      args: ["_test", "--timeout", "10m"],
+    });
+    expect(waitBadRes.isError).toBe(true);
+    expect(waitBadRes.parsed.exit_code).toBe(2);
   });
 });

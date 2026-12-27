@@ -57,6 +57,8 @@ export interface CliDependencies {
   readonly lookupHost?: HostLookupFn;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
+  /** Invoked with the validated normalized input immediately before command execution begins. */
+  readonly onExecute?: (input: Record<string, unknown>) => void;
   /** Invoked with the projected structured payload before output-budget trimming. */
   readonly onResult?: (projected: Record<string, unknown>) => void;
 }
@@ -240,6 +242,7 @@ export async function runCli(
         );
       }
       const input = { ...(command.body.input as Record<string, unknown>) };
+      dependencies.onExecute?.(input);
       const result = await selected.offlineExecute(input, {
         cwd: dependencies.cwd,
         env: dependencies.env,
@@ -397,6 +400,7 @@ export async function runCli(
       if (selected!.fileRoute) {
         const { executeFileCommand } = await import("./file-executor.js");
         let fileExitCode = 0;
+        dependencies.onExecute?.(input);
         await executeFileCommand(
           { route: selected!.fileRoute, body: input },
           client,
@@ -476,6 +480,7 @@ export async function runCli(
           false;
       let result: Record<string, unknown>;
       dispatched = operationId;
+      dependencies.onExecute?.(input);
       try {
         result = await execute();
       } catch (error) {

@@ -13,6 +13,7 @@ import {
   EXIT_CODE_PENDING_CONFIRMATION,
   LEGACY_CONFIRM_STATUSES,
   PENDING_CONFIRMATION_STATUS,
+  isValidConfirmationRequestId,
 } from "../confirmation-contract.js";
 import {
   commandDefinitions,
@@ -183,7 +184,6 @@ export const MCP_META_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const SAFE_CONFIRMATION_REQUEST_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/u;
 const COMMAND_TOKEN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const MAX_ARGS_ITEMS = 128;
 const MAX_MCP_EVENTS_TAIL_EVENTS = 50;
@@ -1374,11 +1374,9 @@ function buildApprovalRequiredPayload(
       : typeof parsed.request_id === "string"
         ? parsed.request_id
         : undefined;
-  const validatedRequestId =
-    rawRequestId !== undefined &&
-    SAFE_CONFIRMATION_REQUEST_ID_RE.test(rawRequestId)
-      ? rawRequestId
-      : null;
+  const validatedRequestId = isValidConfirmationRequestId(rawRequestId)
+    ? rawRequestId
+    : null;
 
   const rawAction =
     typeof parsed.action_code === "string"
@@ -1700,23 +1698,15 @@ async function handleInvokeCapability(
           makeReceipt("failed", 2),
         );
       }
-      if (userDryRunFlags.length === 0) {
-        managedFlags.push("--dry-run");
-      }
-      dryRun = true;
+      // Always pass `--dry-run` so duplicate specification in both `args` and
+      // top-level `dry_run: true` fails identically to `--dry-run --dry-run`.
+      managedFlags.push("--dry-run");
     } else if (userDryRunFlags.length > 0) {
       throw new McpProtocolError(
         JSONRPC_ERROR.INVALID_PARAMS,
         'invoke_capability: conflicting arguments: args includes "--dry-run" while dry_run is false.',
       );
     }
-  } else if (
-    supportsDryRun &&
-    scannedArgs.firstSyntaxErrorIndex === -1 &&
-    userDryRunFlags.length === 1 &&
-    !userDryRunFlags[0]!.hasInlineValue
-  ) {
-    dryRun = true;
   }
   if (args.expected_version !== undefined) {
     if (
@@ -1872,6 +1862,9 @@ async function handleInvokeCapability(
     },
     stderr: (chunk) => {
       stderrChunks.push(chunk);
+    },
+    onExecute: (input) => {
+      dryRun = supportsDryRun && input.dry_run === true;
     },
     onResult: (projected) => {
       lastRawProjected = projected;

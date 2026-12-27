@@ -63,9 +63,16 @@ const MCP_META_TOOL_NAMES = new Set([
 
 const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
   "agent avatar list",
+  "agent package export",
+  "briefing audio",
+  "briefing context",
+  "briefing latest",
   "inbox list",
   "inbox snooze",
   "inbox unsnooze",
+  "models byok list",
+  "models byok test",
+  "wiki export-garden",
   "wiki preview",
   "wiki graph",
   "wiki annotations list",
@@ -128,6 +135,42 @@ const LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS = new Set([
   "task create",
 ]);
 
+/**
+ * CLI Tier A commands whose TeamHub server `ActionPolicy` or route policy uses
+ * `ActionTierLegacy` with `ReadOnlySweepAllowed: false` (see
+ * `apps/teamhub/internal/agentauth/action_policy.go` and
+ * `apps/teamhub/internal/app/agent_api_route_policy.go`). They require `"legacy"`
+ * in `whoami.policy.allowed_tiers` rather than `"tier_a"` alone and are blocked
+ * under `read_only_sweep: true` even when `"legacy"` is present.
+ */
+const LEGACY_NON_SWEEP_CLI_TIER_A_COMMANDS = new Set([
+  "task check",
+  "browser connect",
+  "browser secure-form",
+  "computer permissions request",
+  "apps auto-reminders list",
+  "apps connect",
+  "web connect",
+  "agent package export",
+  "wiki export-garden",
+]);
+
+/**
+ * CLI Tier A commands whose TeamHub server `ActionPolicy` uses `ActionTierA`
+ * with `ReadOnlySweepAllowed: false` (see
+ * `apps/teamhub/internal/agentauth/action_policy.go`). They require `"tier_a"`
+ * in `whoami.policy.allowed_tiers`, but are blocked under `read_only_sweep: true`.
+ */
+const TIER_A_NON_SWEEP_COMMANDS = new Set([
+  "models byok list",
+  "models byok test",
+  "briefing asr refresh",
+  "briefing tts refresh",
+  "briefing context",
+  "briefing latest",
+  "briefing audio",
+]);
+
 const ANOTHERME_ONLY_COMMANDS = new Set([
   "message sequence",
   "pulse goals",
@@ -139,6 +182,8 @@ const ANOTHERME_ONLY_COMMANDS = new Set([
   "inbox list",
   "inbox snooze",
   "inbox unsnooze",
+  "models byok list",
+  "models byok test",
   "wiki preview",
   "wiki graph",
   "wiki annotations list",
@@ -167,7 +212,9 @@ const TIER_RANK: Readonly<Record<CommandTier, number>> = {
   C: 3,
 };
 
-const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, string>> = {
+type LivePolicyKey = "tier_a" | "tier_b" | "tier_c" | "legacy";
+
+const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, LivePolicyKey>> = {
   A: "tier_a",
   B: "tier_b",
   C: "tier_c",
@@ -180,11 +227,36 @@ const VALID_LIVE_POLICY_KEYS = new Set<string>([
   "legacy",
 ]);
 
-function resolveLivePolicyKey(command: string, tier: CommandTier): string {
-  if (LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS.has(command)) {
-    return "legacy";
+interface ServerCommandPolicy {
+  readonly policyKey: LivePolicyKey;
+  readonly readOnlySweepAllowed: boolean;
+}
+
+function resolveServerCommandPolicy(
+  command: string,
+  def: CommandDefinition,
+  tier: CommandTier,
+): ServerCommandPolicy {
+  if (
+    LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS.has(command) ||
+    LEGACY_NON_SWEEP_CLI_TIER_A_COMMANDS.has(command) ||
+    def.toolName.startsWith("connector_")
+  ) {
+    return {
+      policyKey: "legacy",
+      readOnlySweepAllowed: false,
+    };
   }
-  return TIER_TO_POLICY_KEY[tier];
+  if (TIER_A_NON_SWEEP_COMMANDS.has(command)) {
+    return {
+      policyKey: "tier_a",
+      readOnlySweepAllowed: false,
+    };
+  }
+  return {
+    policyKey: TIER_TO_POLICY_KEY[tier],
+    readOnlySweepAllowed: tier === "A",
+  };
 }
 
 function sanitizeSingleLine(value: unknown, maxLength = 240): string {
@@ -954,7 +1026,8 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
         readonly command: string;
         readonly def: CommandDefinition;
         readonly tier: CommandTier;
-        readonly livePolicyKey: string;
+        readonly livePolicyKey: LivePolicyKey;
+        readonly readOnlySweepAllowed: boolean;
         readonly isResource: boolean;
       }> = [];
 
@@ -981,9 +1054,9 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           continue;
         }
         const tier = resolveCommandTier(def, resolveCommandApproval(def));
-        const livePolicyKey = resolveLivePolicyKey(normalized, tier);
+        const serverPolicy = resolveServerCommandPolicy(normalized, def, tier);
         requiredMaxTier = maxTier(requiredMaxTier, tier);
-        if (livePolicyKey !== "legacy") {
+        if (serverPolicy.policyKey !== "legacy") {
           requiredLiveTier = maxTier(requiredLiveTier, tier);
         }
         resolvedPolicyTargets.push({
@@ -991,7 +1064,8 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           command: normalized,
           def,
           tier,
-          livePolicyKey,
+          livePolicyKey: serverPolicy.policyKey,
+          readOnlySweepAllowed: serverPolicy.readOnlySweepAllowed,
           isResource: false,
         });
         checks.push({
@@ -1017,9 +1091,13 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               backingDef,
               resolveCommandApproval(backingDef),
             );
-            const livePolicyKey = resolveLivePolicyKey(backingCommand, tier);
+            const serverPolicy = resolveServerCommandPolicy(
+              backingCommand,
+              backingDef,
+              tier,
+            );
             requiredMaxTier = maxTier(requiredMaxTier, tier);
-            if (livePolicyKey !== "legacy") {
+            if (serverPolicy.policyKey !== "legacy") {
               requiredLiveTier = maxTier(requiredLiveTier, tier);
             }
             resolvedPolicyTargets.push({
@@ -1027,7 +1105,8 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               command: backingCommand,
               def: backingDef,
               tier,
-              livePolicyKey,
+              livePolicyKey: serverPolicy.policyKey,
+              readOnlySweepAllowed: serverPolicy.readOnlySweepAllowed,
               isResource: true,
             });
             checks.push({
@@ -1225,7 +1304,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               const policyKey = entry.livePolicyKey;
               const blockedByLockedMode = isLockedMode;
               const blockedByReadOnlySweep =
-                readOnlySweep && entry.tier !== "A";
+                readOnlySweep && !entry.readOnlySweepAllowed;
               const blockedByAllowedTiers =
                 hasExplicitAllowedTiers && !allowedTiers.has(policyKey);
               if (
@@ -1241,7 +1320,10 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                       ? `Live policy mode "locked" with empty allowed_tiers blocks ${label.toLowerCase()}.`
                       : `Live policy mode "locked" blocks ${label.toLowerCase()}.`;
                 } else if (blockedByReadOnlySweep) {
-                  reason = `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`;
+                  reason =
+                    entry.tier === "A"
+                      ? `Current policy mode read_only_sweep does not allow ${label.toLowerCase()}.`
+                      : `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`;
                 } else if (hasExplicitAllowedTiers && allowedTiers.size === 0) {
                   reason = `Effective policy allowed_tiers permits no capabilities and blocks ${label.toLowerCase()}.`;
                 } else if (policyKey === "legacy") {

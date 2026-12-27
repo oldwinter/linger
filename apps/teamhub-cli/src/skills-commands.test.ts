@@ -1357,4 +1357,293 @@ describe("teamhub skills preflight governance command", () => {
     expect(legacyUnlockedBody.preflight_status).toBe("ready");
     expect(legacyUnlockedBody.missing_capabilities).toEqual([]);
   });
+
+  it("enforces server Legacy tier and read_only_sweep eligibility independently of CLI Tier A metadata for task check and siblings (P2-3)", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    const legacyNonSweepCommands = [
+      "task check",
+      "browser connect",
+      "browser secure-form",
+      "computer permissions request",
+      "apps auto-reminders list",
+      "apps connect",
+      "web connect",
+      "agent package export",
+      "wiki export-garden",
+      "gmail list",
+      "github read",
+    ];
+
+    const tierANonSweepCommands = [
+      "models byok list",
+      "models byok test",
+      "briefing asr refresh",
+      "briefing tts refresh",
+      "briefing context",
+      "briefing latest",
+      "briefing audio",
+    ];
+
+    // 1. allowed_tiers: ["tier_a"] alone (non-sweep) MUST block task check and all
+    //    Legacy non-sweep CLI Tier A siblings while allowing Tier A non-sweep commands.
+    const tierAOnlyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_tier_a",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a"],
+        allowed_action_count: 35,
+        restricted_reasons: [],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const taskCheckTierAOnly = await tierAOnlyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "task check",
+      "--json",
+    ]);
+    expect(taskCheckTierAOnly.code).toBe(0);
+    const taskCheckTierAOnlyBody = JSON.parse(taskCheckTierAOnly.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+    };
+    expect(
+      validate(taskCheckTierAOnlyBody),
+      ajv.errorsText(validate.errors),
+    ).toBe(true);
+    expect(taskCheckTierAOnlyBody.preflight_status).toBe("blocked");
+    expect(taskCheckTierAOnlyBody.required_max_tier).toBe("A");
+    expect(taskCheckTierAOnlyBody.missing_capabilities).toEqual([
+      "policy:task check",
+    ]);
+
+    const legacySiblingsTierAOnly = await tierAOnlyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      legacyNonSweepCommands.join(","),
+      "--json",
+    ]);
+    expect(legacySiblingsTierAOnly.code).toBe(0);
+    const legacySiblingsTierAOnlyBody = JSON.parse(
+      legacySiblingsTierAOnly.stdout,
+    ) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(legacySiblingsTierAOnlyBody.preflight_status).toBe("blocked");
+    expect(legacySiblingsTierAOnlyBody.missing_capabilities).toEqual(
+      legacyNonSweepCommands.map((cmd) => `policy:${cmd}`),
+    );
+
+    const tierANonSweepAllowedOutsideSweep = await tierAOnlyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      tierANonSweepCommands.join(","),
+      "--json",
+    ]);
+    expect(tierANonSweepAllowedOutsideSweep.code).toBe(0);
+    const tierANonSweepAllowedBody = JSON.parse(
+      tierANonSweepAllowedOutsideSweep.stdout,
+    ) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(tierANonSweepAllowedBody.preflight_status).toBe("ready");
+    expect(tierANonSweepAllowedBody.missing_capabilities).toEqual([]);
+
+    // 2. read_only_sweep: true with allowed_tiers: ["tier_a", "legacy"] MUST block
+    //    BOTH task check / Legacy non-sweep siblings AND Tier A non-sweep siblings,
+    //    while keeping genuinely sweep-eligible Tier A commands ready.
+    const sweepWithLegacyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_sweep",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "read_only_sweep",
+        read_only_sweep: true,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 25,
+        restricted_reasons: ["read_only_sweep"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const allNonSweepBlocked = await sweepWithLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      [...legacyNonSweepCommands, ...tierANonSweepCommands].join(","),
+      "--json",
+    ]);
+    expect(allNonSweepBlocked.code).toBe(0);
+    const allNonSweepBlockedBody = JSON.parse(allNonSweepBlocked.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(
+      validate(allNonSweepBlockedBody),
+      ajv.errorsText(validate.errors),
+    ).toBe(true);
+    expect(allNonSweepBlockedBody.preflight_status).toBe("blocked");
+    expect(allNonSweepBlockedBody.missing_capabilities).toEqual(
+      [...legacyNonSweepCommands, ...tierANonSweepCommands].map(
+        (cmd) => `policy:${cmd}`,
+      ),
+    );
+
+    const sweepEligibleStillReady = await sweepWithLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room catchup,briefing asr status,briefing tts status",
+      "--json",
+    ]);
+    expect(sweepEligibleStillReady.code).toBe(0);
+    expect(JSON.parse(sweepEligibleStillReady.stdout)).toMatchObject({
+      preflight_status: "ready",
+      missing_capabilities: [],
+    });
+
+    // 3. Non-sweep allowed_tiers: ["tier_a", "legacy"] permits task check and its
+    //    Legacy non-sweep siblings.
+    const nonSweepLegacyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_legacy",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 80,
+        restricted_reasons: [],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const nonSweepReady = await nonSweepLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      legacyNonSweepCommands.join(","),
+      "--json",
+    ]);
+    expect(nonSweepReady.code).toBe(0);
+    const nonSweepReadyBody = JSON.parse(nonSweepReady.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(validate(nonSweepReadyBody), ajv.errorsText(validate.errors)).toBe(
+      true,
+    );
+    expect(nonSweepReadyBody.preflight_status).toBe("ready");
+    expect(nonSweepReadyBody.missing_capabilities).toEqual([]);
+
+    // 4. General agent and Task Context parity on newly audited Tier A commands
+    //    (models byok list/test, briefing context/latest/audio, agent package export, wiki export-garden).
+    const generalAgentFixture = createOnlineFixture({
+      actor: {
+        kind: "general",
+        agent_id: "agent_gen_byok",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 50,
+        restricted_reasons: ["general_agent"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+    const generalByok = await generalAgentFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "models byok list,models byok test",
+      "--json",
+    ]);
+    expect(generalByok.code).toBe(0);
+    expect(JSON.parse(generalByok.stdout)).toMatchObject({
+      preflight_status: "blocked",
+      missing_capabilities: [
+        "policy:models byok list",
+        "policy:models byok test",
+      ],
+    });
+
+    const taskContextFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_task_ctx",
+        tenant_id: "tenant_1",
+        task_context: true,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 50,
+        restricted_reasons: ["task_context"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+    const taskBlocked = await taskContextFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "task check,agent package export,wiki export-garden,models byok list,briefing context,briefing latest,briefing audio",
+      "--json",
+    ]);
+    expect(taskBlocked.code).toBe(0);
+    expect(JSON.parse(taskBlocked.stdout)).toMatchObject({
+      preflight_status: "blocked",
+      missing_capabilities: [
+        "policy:task check",
+        "policy:agent package export",
+        "policy:wiki export-garden",
+        "policy:models byok list",
+        "policy:briefing context",
+        "policy:briefing latest",
+        "policy:briefing audio",
+      ],
+    });
+  });
 });
