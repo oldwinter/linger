@@ -31,6 +31,35 @@ interface Source {
   fallback: string;
   untitled: string;
 }
+
+// useNeedsYouInbox requests 100 per category, including snoozes. TeamHub
+// counts before card hydration, and caps the separate task ID lists at 50.
+const decisionPageSize = 100;
+const pendingIdLimit = 50;
+
+function mayOmitDecisions(inbox: TeamHubNeedsYouInbox) {
+  if (inbox.decisions.length >= decisionPageSize) return true;
+  const distinct = new Map<string, { snoozed: boolean }>();
+  for (const row of inbox.decisions) {
+    if (!row?.decision_id) continue;
+    const prior = distinct.get(row.decision_id);
+    if (prior && prior.snoozed !== row.snoozed) return true;
+    distinct.set(row.decision_id, row);
+  }
+  const rows = [
+    ...distinct.values(),
+    ...(inbox.herdr_terminals ?? []),
+    ...(inbox.due_tracking_items ?? []),
+  ];
+  const snoozed = rows.filter((row) => row?.snoozed).length;
+  // Active waits have their own count. Snoozed waits share the total.
+  return (
+    inbox.counts?.needs_you > rows.length - snoozed ||
+    inbox.counts?.snoozed >
+      snoozed + inbox.waiting_work_items.filter((row) => row?.snoozed).length
+  );
+}
+
 // Never surface arbitrary role, activity, error or task prose on an Everyday card.
 export function safeTitle(value: string, fallback: string, simple: boolean) {
   const clean = value
@@ -132,6 +161,8 @@ export function adapt(src: Source): Input {
   // Only the first distinct pair matters. Neither ID creates a seat here.
   const firstDecision = new Map<string, string>();
   const multiDecisionWorkIds = new Set<string>();
+  const partial = mayOmitDecisions(src.inbox);
+  const unverifiedDecisionIds = new Set<string>();
   function notePending(work: string, decision: string) {
     if (!decision) return;
     const first = firstDecision.get(work);
@@ -151,8 +182,12 @@ export function adapt(src: Source): Input {
     if (!item?.id) continue;
     waiting.set(item.id, item);
     // IDs can outnumber hydrated cards. They link evidence, not extra seats.
-    for (const id of entry.pending_decision_ids ?? []) {
+    const ids = entry.pending_decision_ids ?? [];
+    for (const id of ids) {
       notePending(item.id, id);
+      const previous = workByDecision.get(id);
+      if (ids.length >= pendingIdLimit || (previous && previous !== item.id))
+        unverifiedDecisionIds.add(id);
       workByDecision.set(id, item.id);
     }
     // Keep identity evidence for a manual review, but do not raise a snoozed wait.
@@ -251,8 +286,14 @@ export function adapt(src: Source): Input {
     });
   }
   for (const copies of snapshots.values()) signals.push(...copies);
-  for (const s of signals)
-    if (s.work && s.decision) notePending(s.work, s.decision);
+  for (const s of signals) {
+    if (!s.decision) continue;
+    if (s.work) notePending(s.work, s.decision);
+    // A running task may have no waiting row at all. Studio's representative
+    // card cannot establish uniqueness when another card may be off-page.
+    if (partial && (!s.work || workByDecision.get(s.decision) !== s.work))
+      unverifiedDecisionIds.add(s.decision);
+  }
   for (const f of src.activity.failedRooms) {
     person(f.agent_actor_id, f.agent_display_name);
     signals.push({ actor: f.agent_actor_id, room: f.room_id, state: "error" });
@@ -291,5 +332,6 @@ export function adapt(src: Source): Input {
     home: src.home,
     snapshotAt: src.snapshot?.generated_at,
     multiDecisionWorkIds,
+    unverifiedDecisionIds,
   };
 }

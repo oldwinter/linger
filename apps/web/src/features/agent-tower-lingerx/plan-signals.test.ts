@@ -66,6 +66,9 @@ function source({
   tasks = [],
   cards = [],
   items = [],
+  counts,
+  terminals,
+  tracking,
   entry,
   generated = time,
   bothRooms = false,
@@ -73,11 +76,17 @@ function source({
   tasks?: TenantRunningTask[];
   cards?: unknown[];
   items?: ReturnType<typeof waiting>[];
+  counts?: { needs_you?: number; snoozed?: number; waiting?: number };
+  terminals?: unknown[];
+  tracking?: unknown[];
   entry?: LiveStudioAgentEntry;
   generated?: string;
   bothRooms?: boolean;
 } = {}) {
   const inbox = normalizeNeedsYouInbox({
+    counts,
+    herdr_terminals: terminals,
+    due_tracking_items: tracking,
     decisions: cards,
     waiting_work_items: items,
   });
@@ -230,6 +239,140 @@ describe("Tower quota waits", () => {
       normalizeNeedsYouInbox({ decisions: cards }).decisions,
     );
     expect(pending?.snoozed).toBe(true);
+  });
+});
+
+describe("Returning with a partial inbox", () => {
+  const tasks = [running];
+  const origin = deskIdentity(build({ tasks }).slots[0]!);
+  const others = Array.from({ length: 99 }, (_, i) => {
+    const card = decision("other-" + i, "work", "X");
+    return {
+      ...card,
+      card: { ...card.card, requester: { ...actor, id: "b" } },
+    };
+  });
+  const cards = [...others, decision("D1")];
+
+  it.each(["D1", "D2"])(
+    "does not select or notify for a running W with only %s on page one",
+    (id) => {
+      const page = [...others, decision(id)];
+      const inbox = normalizeNeedsYouInbox({ decisions: page });
+      const locked = deskIdentity(
+        build({ tasks, cards: [decision(id)] }).slots[0]!,
+      );
+      for (const counts of [
+        { needs_you: 102, waiting: 0 },
+        { needs_you: 100 },
+        undefined,
+      ]) {
+        const next = build({
+          tasks,
+          cards: page,
+          counts,
+          entry: { ...studio, decision_id: id },
+        });
+        expect(next.slots.filter((s) => s.work === "W")).toMatchObject([
+          { task: "W", decision: id },
+        ]);
+        const selected = findDesk(next, origin);
+        expect(
+          selected && pendingFor(selected, inbox.decisions),
+        ).toBeUndefined();
+        expect(selected).toBeUndefined();
+        const exact = findDesk(next, locked);
+        expect(exact && pendingFor(exact, inbox.decisions)?.decision_id).toBe(
+          id,
+        );
+      }
+    },
+  );
+
+  it("requires matching evidence below the per-task cap on a full page", () => {
+    const row = waiting("W");
+    const item = { ...row, work_item: { ...row.work_item, kind: "task" } };
+    const select = (ids: string[]) =>
+      findDesk(
+        build({
+          tasks,
+          cards,
+          entry: studio,
+          counts: { needs_you: 102 },
+          items: [
+            { ...item, pending_decision_ids: ids },
+            waiting("X", ["other-0"]),
+          ],
+        }),
+        origin,
+      );
+    expect(select(["D1"])?.decision).toBe("D1");
+    expect(select(["D1", "D1"])?.decision).toBe("D1");
+    expect(select(["D1", "D2"])).toBeUndefined();
+    expect(select(["D2"])).toBeUndefined();
+    expect(select([])).toBeUndefined();
+    expect(select(Array.from({ length: 50 }, () => "D1"))).toBeUndefined();
+  });
+
+  it("accounts for active terminals, tracking items and snoozed rows before interpreting short pages", () => {
+    const input = {
+      tasks,
+      entry: studio,
+      cards: [decision("D1"), { ...others[0]!, snoozed: true }],
+      terminals: [{ id: "t" }, { id: "t2", snoozed: true }],
+      tracking: [{ id: "p" }, { id: "p2", snoozed: true }],
+      items: [{ ...waiting("Y"), snoozed: true }],
+    };
+    const counts = { needs_you: 3, snoozed: 4, waiting: 102 };
+    expect(findDesk(build({ ...input, counts }), origin)?.decision).toBe("D1");
+    for (const gap of [{ needs_you: 4 }, { snoozed: 5 }]) {
+      const partial = { ...input, counts: { ...counts, ...gap } };
+      expect(findDesk(build(partial), origin)).toBeUndefined();
+      expect(
+        findDesk(
+          build({ ...partial, items: [...input.items, waiting("W", ["D1"])] }),
+          origin,
+        )?.decision,
+      ).toBe("D1");
+    }
+  });
+
+  it("does not let duplicate rows fill a gap or certify two different tasks", () => {
+    const short = [decision("D1"), others[0]!, others[0]!];
+    const select = (needs_you: number) =>
+      findDesk(build({ tasks, cards: short, counts: { needs_you } }), origin);
+    expect(select(2)?.decision).toBe("D1");
+    expect(select(3)).toBeUndefined();
+    const shared = [waiting("X", ["D1"]), waiting("W", ["D1"])];
+    for (const items of [shared, [...shared].reverse()]) {
+      expect(findDesk(build({ tasks, cards, items }), origin)).toBeUndefined();
+    }
+  });
+
+  it("requires positive evidence even when most cards in a full window are snoozed", () => {
+    const next = build({
+      tasks,
+      cards: [decision("D1"), ...others.map((d) => ({ ...d, snoozed: true }))],
+      counts: { needs_you: 1, snoozed: 99 },
+    });
+    expect(findDesk(next, origin)).toBeUndefined();
+  });
+
+  it("leaves the original job alone when the full queue concerns only another Room or other work", () => {
+    for (const room of ["origin", "work"]) {
+      const next = build({
+        tasks,
+        cards: [...others, decision("D2", room, "X")],
+        counts: { needs_you: 102 },
+      });
+      expect(findDesk(next, origin)).toMatchObject({
+        room: "origin",
+        task: "W",
+        work: "W",
+        state: "working",
+        decision: undefined,
+      });
+    }
   });
 });
 

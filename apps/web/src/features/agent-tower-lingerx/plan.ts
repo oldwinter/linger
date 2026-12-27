@@ -36,6 +36,7 @@ export interface Input {
   home: string;
   snapshotAt?: string;
   multiDecisionWorkIds?: ReadonlySet<string>;
+  unverifiedDecisionIds?: ReadonlySet<string>;
 }
 export type Slot = Person & {
   key: string;
@@ -70,6 +71,7 @@ export interface Plan {
   structureSignature: string;
   snapshotAt?: string;
   multiDecisionWorkIds?: ReadonlySet<string>;
+  unverifiedDecisionIds?: ReadonlySet<string>;
 }
 export const rise = 4.65;
 export const homeId = "@studio";
@@ -289,6 +291,7 @@ export function plan(input: Input, layout: Layout): Plan {
     // A legacy projection lacks the field altogether.
     ...("snapshotAt" in input ? { snapshotAt: input.snapshotAt } : {}),
     multiDecisionWorkIds: input.multiDecisionWorkIds,
+    unverifiedDecisionIds: input.unverifiedDecisionIds,
     structureSignature: JSON.stringify([
       width,
       depth,
