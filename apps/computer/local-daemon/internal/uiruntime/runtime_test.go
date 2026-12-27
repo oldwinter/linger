@@ -409,6 +409,136 @@ func decodeStrictOptionalSince(c Call) (string, error) {
 	return sinceVal, nil
 }
 
+// windowReadPrefixGuard validates every emitted get_window_state call
+// synchronously against strict non-null JSON object arguments, strict optional
+// "since" typing, and either an exact ordered "since" sequence prefix or a
+// uniform expected "since" value for multi-read flows. Any argument decode
+// error, unexpected "since" value, or extra read beyond the expected sequence
+// latches a violation checked BEFORE transient QuickJS preemption retries can
+// ever reset counters or re-attempt execution.
+type windowReadPrefixGuard struct {
+	mu           sync.Mutex
+	label        string
+	anyCount     bool
+	uniformSince string
+	wantSince    []string
+	gotSince     []string
+	violation    string
+}
+
+func (g *windowReadPrefixGuard) reset(label string, wantSince ...string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.label = label
+	g.anyCount = false
+	g.uniformSince = ""
+	g.wantSince = append([]string(nil), wantSince...)
+	g.gotSince = g.gotSince[:0]
+	g.violation = ""
+}
+
+func (g *windowReadPrefixGuard) resetAnyCount(label, wantSince string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.label = label
+	g.anyCount = true
+	g.uniformSince = wantSince
+	g.wantSince = nil
+	g.gotSince = g.gotSince[:0]
+	g.violation = ""
+}
+
+func (g *windowReadPrefixGuard) clearAttempt(t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	v := g.violation
+	g.gotSince = g.gotSince[:0]
+	g.mu.Unlock()
+	if v != "" {
+		t.Fatalf("attempted to clear windowReadPrefixGuard with pending violation: %s", v)
+	}
+}
+
+func (g *windowReadPrefixGuard) recordRead(c Call) (string, error) {
+	sinceVal, err := decodeStrictOptionalSince(c)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		if g.violation == "" {
+			g.violation = fmt.Sprintf("%s invalid %s arguments: %v", g.label, c.Method, err)
+		}
+		return "", err
+	}
+	idx := len(g.gotSince)
+	g.gotSince = append(g.gotSince, sinceVal)
+	if g.anyCount {
+		if sinceVal != g.uniformSince {
+			if g.violation == "" {
+				g.violation = fmt.Sprintf("%s %s call #%d since=%q, want %q (got=%q)",
+					g.label, c.Method, idx+1, sinceVal, g.uniformSince, g.gotSince)
+			}
+		}
+		return sinceVal, nil
+	}
+	if idx >= len(g.wantSince) {
+		if g.violation == "" {
+			g.violation = fmt.Sprintf("%s emitted unexpected extra %s call #%d (since=%q, max %d, got=%q, want=%q)",
+				g.label, c.Method, idx+1, sinceVal, len(g.wantSince), g.gotSince, g.wantSince)
+		}
+		return sinceVal, nil
+	}
+	if sinceVal != g.wantSince[idx] {
+		if g.violation == "" {
+			g.violation = fmt.Sprintf("%s %s call #%d since=%q, want %q (got=%q, want=%q)",
+				g.label, c.Method, idx+1, sinceVal, g.wantSince[idx], g.gotSince, g.wantSince)
+		}
+	}
+	return sinceVal, nil
+}
+
+func (g *windowReadPrefixGuard) failOnViolation(t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	v := g.violation
+	g.mu.Unlock()
+	if v != "" {
+		t.Fatal(v)
+	}
+}
+
+func (g *windowReadPrefixGuard) assertPrefixCount(t *testing.T, maxCount int) {
+	t.Helper()
+	g.failOnViolation(t)
+	g.mu.Lock()
+	got := append([]string(nil), g.gotSince...)
+	label := g.label
+	g.mu.Unlock()
+	if len(got) > maxCount {
+		t.Fatalf("%s issued %d get_window_state call(s) before retry (max %d): since=%q", label, len(got), maxCount, got)
+	}
+}
+
+func (g *windowReadPrefixGuard) assertCount(t *testing.T, wantCount int) {
+	t.Helper()
+	g.failOnViolation(t)
+	g.mu.Lock()
+	got := append([]string(nil), g.gotSince...)
+	label := g.label
+	want := append([]string(nil), g.wantSince...)
+	g.mu.Unlock()
+	if len(got) != wantCount {
+		t.Fatalf("%s expected %d get_window_state call(s), got %d (got=%q, want prefix of %q)", label, wantCount, len(got), got, want)
+	}
+}
+
+func (g *windowReadPrefixGuard) assertExact(t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	wantCount := len(g.wantSince)
+	g.mu.Unlock()
+	g.assertCount(t, wantCount)
+}
+
 // warmQuickJSChild primes a freshly spawned Node/QuickJS-WASI child so cold
 // V8/WASI initialization does not consume tight PumpTimeouts. Allows bounded
 // retries only on exact transient QuickJS wall-clock preemption.
@@ -442,16 +572,23 @@ func warmReplacementQuickJSChild(t *testing.T, r *Runtime) {
 
 // runWithTransientPreemptionRetry runs a self-contained QuickJS test section
 // with bounded retries if and only if an Exec fails with exact transient
-// QuickJS wall-clock preemption ("InternalError: interrupted"). Any real
-// performance regression deterministically interrupts on every attempt and
-// fails; any non-preemption error or assertion failure fails immediately on
-// attempt 1 with zero retries.
-func runWithTransientPreemptionRetry(t *testing.T, fn func(attempt int) error) {
+// QuickJS wall-clock preemption ("InternalError: interrupted"). Any optional
+// windowReadPrefixGuard is checked immediately after every attempt BEFORE
+// deciding to retry so invalid arguments, wrong "since" prefixes, or extra
+// reads abort on attempt 0 with zero retries. Any real performance regression
+// deterministically interrupts on every attempt and fails; any non-preemption
+// error or assertion failure fails immediately on attempt 1 with zero retries.
+func runWithTransientPreemptionRetry(t *testing.T, fn func(attempt int) error, guards ...*windowReadPrefixGuard) {
 	t.Helper()
 	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err = fn(attempt)
+		for _, g := range guards {
+			if g != nil {
+				g.failOnViolation(t)
+			}
+		}
 		if err == nil {
 			return
 		}
@@ -463,15 +600,22 @@ func runWithTransientPreemptionRetry(t *testing.T, fn func(attempt int) error) {
 }
 
 // execWithTransientPreemptionRetry executes a self-contained script against r,
-// retrying only on exact transient QuickJS wall-clock preemption. On retry
-// (after Exec reaped the interrupted child), it re-warms the replacement child
-// and invokes beforeRetry (when non-nil) to reset mock/fixture state.
-func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeRetry func() error) Result {
+// retrying only on exact transient QuickJS wall-clock preemption. Any optional
+// windowReadPrefixGuard is checked immediately after every Exec BEFORE retry
+// and cleared only after passing on a genuine retry attempt. On retry (after
+// Exec reaped the interrupted child), it re-warms the replacement child and
+// invokes beforeRetry (when non-nil) to reset mock/fixture state.
+func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeRetry func() error, guards ...*windowReadPrefixGuard) Result {
 	t.Helper()
 	var res Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, r)
+			for _, g := range guards {
+				if g != nil {
+					g.clearAttempt(t)
+				}
+			}
 			if beforeRetry != nil {
 				if err := beforeRetry(); err != nil {
 					t.Fatalf("reset state before retry attempt %d: %v", attempt, err)
@@ -481,7 +625,7 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 		var err error
 		res, err = r.Exec(t.Context(), t.Context(), code)
 		return err
-	})
+	}, guards...)
 	return res
 }
 
@@ -489,13 +633,14 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 // may intentionally return a domain error (such as an expectation mismatch),
 // retrying only on exact transient QuickJS wall-clock preemption. Invokes
 // beforeAttempt (when non-nil) before every attempt so mock counters reset
-// cleanly on both initial execution and retries, and invokes checkAttempt (when
-// non-nil) immediately after every Exec BEFORE deciding to retry so any
-// forbidden action dispatched during a preempted attempt fails immediately
-// without ever being wiped across retries. Replacement warmup failures,
-// state-reset errors, and exhausted preemption retries fail the test directly
-// instead of returning them as domain errors.
-func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error, checkAttempt func()) (Result, error) {
+// cleanly on both initial execution and retries, and validates any optional
+// windowReadPrefixGuard plus checkAttempt (when non-nil) immediately after
+// every Exec BEFORE deciding to retry so any invalid arguments, wrong "since"
+// prefix, extra read, or forbidden action dispatched during a preempted
+// attempt fails immediately without ever being wiped across retries.
+// Replacement warmup failures, state-reset errors, and exhausted preemption
+// retries fail the test directly instead of returning them as domain errors.
+func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error, checkAttempt func(), guards ...*windowReadPrefixGuard) (Result, error) {
 	t.Helper()
 	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var res Result
@@ -504,12 +649,22 @@ func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code s
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, r)
 		}
+		for _, g := range guards {
+			if g != nil {
+				g.clearAttempt(t)
+			}
+		}
 		if beforeAttempt != nil {
 			if resetErr := beforeAttempt(); resetErr != nil {
 				t.Fatalf("reset state before attempt %d: %v", attempt, resetErr)
 			}
 		}
 		res, err = r.Exec(t.Context(), t.Context(), code)
+		for _, g := range guards {
+			if g != nil {
+				g.failOnViolation(t)
+			}
+		}
 		if checkAttempt != nil {
 			checkAttempt()
 		}
@@ -8942,16 +9097,13 @@ try {
 		fmt.Fprintf(&win300Builder, "- [%d] AXButton \"B%d\"\n", i, i)
 	}
 	win300 := strings.TrimRight(win300Builder.String(), "\n")
-	var sawSinceLatest bool
-	var winObsCalls int
+	var winReadGuard windowReadPrefixGuard
 	rWin := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		winObsCalls++
-		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		sinceVal, decodeErr := winReadGuard.recordRead(c)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
 		if sinceVal != "" {
-			sawSinceLatest = true
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s1", "since": "s1", "since_status": "no_change"},
 				"content":           []map[string]string{{"type": "text", "text": "no change since s1"}},
@@ -8970,18 +9122,13 @@ try {
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rWin)
 		}
-		sawSinceLatest = false
-		winObsCalls = 0
+		winReadGuard.reset("compacted ui.emit window", "", "")
 		firstEmit, err := rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
-		if sawSinceLatest || winObsCalls > 1 {
-			t.Fatalf("initial window observe violated invariants: sawSince=%v calls=%d", sawSinceLatest, winObsCalls)
-		}
+		winReadGuard.assertPrefixCount(t, 1)
 		if err != nil {
 			return err
 		}
-		if winObsCalls != 1 {
-			t.Fatalf("initial window observe expected 1 dispatch, got %d", winObsCalls)
-		}
+		winReadGuard.assertCount(t, 1)
 		if len(firstEmit.Output) != 1 {
 			t.Fatalf("expected 1 emitted window, got %d", len(firstEmit.Output))
 		}
@@ -9003,17 +9150,16 @@ try {
 		}
 		secondObs, err := rWin.Exec(t.Context(), t.Context(), `const w2 = await ui.window(42, 9).observe(); return w2.text.includes("B236");`)
 		// Check forbidden since:"latest" and read-count upper bound BEFORE allowing retry so preemption never wipes evidence.
-		if sawSinceLatest || winObsCalls > 2 {
-			t.Fatalf("compacted ui.emit second observe violated invariants: sawSince=%v calls=%d", sawSinceLatest, winObsCalls)
-		}
+		winReadGuard.assertPrefixCount(t, 2)
 		if err != nil {
 			return err
 		}
-		if winObsCalls != 2 || string(secondObs.Value) != "true" {
-			t.Fatalf("compacted ui.emit second observe unexpected result: calls=%d hasB236=%s", winObsCalls, secondObs.Value)
+		winReadGuard.assertExact(t)
+		if string(secondObs.Value) != "true" {
+			t.Fatalf("compacted ui.emit second observe unexpected result: hasB236=%s", secondObs.Value)
 		}
 		return nil
-	})
+	}, &winReadGuard)
 
 	// 5. Windows window and Linux humanPage preserve compact:false across click, and Linux label "since_status=diff" still compacts.
 	var winDesktop300 strings.Builder
@@ -9022,10 +9168,18 @@ try {
 		fmt.Fprintf(&winDesktop300, "- [%d] Button \"WinBtn_%03d\"\n", i, i)
 	}
 	winTree300 := strings.TrimRight(winDesktop300.String(), "\n")
-	rWindows := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var winCompactGuard windowReadPrefixGuard
+	rWindows := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := winCompactGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": winTree300}}})
 	}, Limits{})
-	winChain := execWithTransientPreemptionRetry(t, rWindows, `let w = await ui.window(42, 9).observe({ compact: false }); w = await w.click(1); return w;`, nil)
+	winCompactGuard.reset("Windows compact:false chain", "")
+	winChain := execWithTransientPreemptionRetry(t, rWindows, `let w = await ui.window(42, 9).observe({ compact: false }); w = await w.click(1); return w;`, nil, &winCompactGuard)
+	winCompactGuard.assertExact(t)
 	var winChainVal struct {
 		Text string `json:"text"`
 	}
@@ -9046,6 +9200,7 @@ try {
 		}
 	}
 	linuxTree300 := strings.TrimRight(linux300.String(), "\n")
+	var linCompactGuard windowReadPrefixGuard
 	rLinux := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
 		if c.Method == "launch_app" {
 			return json.Marshal(map[string]any{
@@ -9053,11 +9208,17 @@ try {
 				"content":           []map[string]string{{"type": "text", "text": "launched"}},
 			})
 		}
+		if c.Method == "get_window_state" {
+			if _, decodeErr := linCompactGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linuxTree300}}})
 	}, Limits{})
 
 	// Default compact on Linux must NOT be fooled by [12] label "since_status=diff".
-	linCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/");`, nil)
+	linCompactGuard.resetAnyCount("Linux humanPage compact", "")
+	linCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/");`, nil, &linCompactGuard)
 	var linCompactVal struct {
 		Text string `json:"text"`
 	}
@@ -9069,7 +9230,8 @@ try {
 	}
 
 	// Explicit compact:false on Linux humanPage must persist across chained click.
-	linFullChain := execWithTransientPreemptionRetry(t, rLinux, `let hp = await ui.humanPage("https://example.com/", { reopen: true, compact: false }); hp = await hp.click(1); return hp;`, nil)
+	linCompactGuard.resetAnyCount("Linux humanPage compact:false chain", "")
+	linFullChain := execWithTransientPreemptionRetry(t, rLinux, `let hp = await ui.humanPage("https://example.com/", { reopen: true, compact: false }); hp = await hp.click(1); return hp;`, nil, &linCompactGuard)
 	var linFullVal struct {
 		Text string `json:"text"`
 	}
@@ -9093,7 +9255,8 @@ try {
 	}
 
 	// 7. Direct-path humanPage on a dense 300-button window preserves BOTH compaction and the direct-path advisory note.
-	linDirectCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/pricing", { reopen: true });`, nil)
+	linCompactGuard.resetAnyCount("Linux direct-path humanPage", "")
+	linDirectCompact := execWithTransientPreemptionRetry(t, rLinux, `return await ui.humanPage("https://example.com/pricing", { reopen: true });`, nil, &linCompactGuard)
 	var linDirectVal struct {
 		Text string `json:"text"`
 		Note string `json:"note"`
@@ -9173,12 +9336,10 @@ return next;
 
 	// 3. Cumulative display-budget accounting: emitting 12 KiB of text before a short window keeps deliveredToModel=false.
 	shortWin := "window_id=9 pid=42 snapshot_id=s1\n- [1] AXButton \"OK\""
-	var sawSinceAfterOmittedEmit bool
-	var displayCapCalls int
+	var displayCapGuard windowReadPrefixGuard
 	rDisplayCap := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		displayCapCalls++
-		if strings.Contains(string(c.Arguments), `"since"`) {
-			sawSinceAfterOmittedEmit = true
+		if _, decodeErr := displayCapGuard.recordRead(c); decodeErr != nil {
+			return nil, decodeErr
 		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "s1"},
@@ -9191,22 +9352,20 @@ return next;
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rDisplayCap)
 		}
-		sawSinceAfterOmittedEmit = false
-		displayCapCalls = 0
+		displayCapGuard.reset("display-cap window", "", "")
 		firstRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe();
 ui.emit("x".repeat(12288));
 ui.emit(w);
 return "done";
 `)
-		if sawSinceAfterOmittedEmit || displayCapCalls > 1 {
-			t.Fatalf("first display-cap step violated invariants before retry: sawSince=%v calls=%d", sawSinceAfterOmittedEmit, displayCapCalls)
-		}
+		displayCapGuard.assertPrefixCount(t, 1)
 		if err != nil {
 			return err
 		}
-		if string(firstRes.Value) != `"done"` || displayCapCalls != 1 {
-			t.Fatalf("unexpected first display-cap step: val=%s calls=%d", firstRes.Value, displayCapCalls)
+		displayCapGuard.assertCount(t, 1)
+		if string(firstRes.Value) != `"done"` {
+			t.Fatalf("unexpected first display-cap step: val=%s", firstRes.Value)
 		}
 		if len(firstRes.Output) != 2 {
 			t.Fatalf("expected 2 emitted outputs in first display-cap step, got %d", len(firstRes.Output))
@@ -9232,17 +9391,16 @@ return "done";
 			t.Fatalf("unexpected emitted window in first display-cap step: %+v", emittedWin)
 		}
 		secondRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`)
-		if sawSinceAfterOmittedEmit || displayCapCalls > 2 {
-			t.Fatalf("second display-cap step violated invariants before retry: sawSince=%v calls=%d", sawSinceAfterOmittedEmit, displayCapCalls)
-		}
+		displayCapGuard.assertPrefixCount(t, 2)
 		if err != nil {
 			return err
 		}
-		if string(secondRes.Value) != `"checked"` || displayCapCalls != 2 {
-			t.Fatalf("unexpected second display-cap step: val=%s calls=%d", secondRes.Value, displayCapCalls)
+		displayCapGuard.assertExact(t)
+		if string(secondRes.Value) != `"checked"` {
+			t.Fatalf("unexpected second display-cap step: val=%s", secondRes.Value)
 		}
 		return nil
-	})
+	}, &displayCapGuard)
 
 	// 4. Stale-since baselineMismatch fallback preserves compaction on the fallback full window read.
 	var denseWin300 strings.Builder
@@ -9251,17 +9409,16 @@ return "done";
 		fmt.Fprintf(&denseWin300, "- [%d] AXButton \"FallbackBtn_%03d\"\n", i, i)
 	}
 	denseWin300Text := strings.TrimRight(denseWin300.String(), "\n")
+	var fallbackGuard windowReadPrefixGuard
 	obsStep := 0
-	var fallbackSinceArgs []string
 	staleSinceReplies := 0
 	fallbackFullReads := 0
 	rFallback := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		obsStep++
-		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		sinceVal, decodeErr := fallbackGuard.recordRead(c)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		fallbackSinceArgs = append(fallbackSinceArgs, sinceVal)
+		obsStep++
 		if obsStep == 1 {
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s1"},
@@ -9286,19 +9443,14 @@ return "done";
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rFallback)
 		}
+		fallbackGuard.reset("stale-since fallback", "", "latest", "")
 		obsStep = 0
-		fallbackSinceArgs = nil
 		staleSinceReplies = 0
 		fallbackFullReads = 0
-		wantSeq := []string{"", "latest", ""}
 		assertFallbackPrefix := func(label string, maxStep, maxStale, maxFull int) {
-			if obsStep > maxStep || staleSinceReplies > maxStale || fallbackFullReads > maxFull || len(fallbackSinceArgs) > maxStep {
-				t.Fatalf("%s exceeded expected bounds before retry: step=%d (max %d) stale=%d (max %d) full=%d (max %d) sinceArgs=%q", label, obsStep, maxStep, staleSinceReplies, maxStale, fallbackFullReads, maxFull, fallbackSinceArgs)
-			}
-			for i, gotSince := range fallbackSinceArgs {
-				if gotSince != wantSeq[i] {
-					t.Fatalf("%s sinceArgs[%d]=%q, want %q (all=%q)", label, i, gotSince, wantSeq[i], fallbackSinceArgs)
-				}
+			fallbackGuard.assertPrefixCount(t, maxStep)
+			if obsStep > maxStep || staleSinceReplies > maxStale || fallbackFullReads > maxFull {
+				t.Fatalf("%s exceeded expected bounds before retry: step=%d (max %d) stale=%d (max %d) full=%d (max %d)", label, obsStep, maxStep, staleSinceReplies, maxStale, fallbackFullReads, maxFull)
 			}
 		}
 		obs1, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
@@ -9306,16 +9458,18 @@ return "done";
 		if err != nil {
 			return err
 		}
-		if obsStep != 1 || staleSinceReplies != 0 || fallbackFullReads != 0 || !reflect.DeepEqual(fallbackSinceArgs, []string{""}) || !strings.Contains(string(obs1.Value), "OK") {
-			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d stale=%d full=%d sinceArgs=%q val=%s", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs, obs1.Value)
+		fallbackGuard.assertCount(t, 1)
+		if obsStep != 1 || staleSinceReplies != 0 || fallbackFullReads != 0 || !strings.Contains(string(obs1.Value), "OK") {
+			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d stale=%d full=%d val=%s", obsStep, staleSinceReplies, fallbackFullReads, obs1.Value)
 		}
 		fbOut, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
 		assertFallbackPrefix("stale-since fallback observe", 3, 1, 1)
 		if err != nil {
 			return err
 		}
-		if obsStep != 3 || staleSinceReplies != 1 || fallbackFullReads != 1 || !reflect.DeepEqual(fallbackSinceArgs, wantSeq) {
-			t.Fatalf("stale-since baselineMismatch fallback did not execute expected observe/stale-since/fallback sequence: step=%d stale=%d full=%d sinceArgs=%q", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs)
+		fallbackGuard.assertExact(t)
+		if obsStep != 3 || staleSinceReplies != 1 || fallbackFullReads != 1 {
+			t.Fatalf("stale-since baselineMismatch fallback did not execute expected observe/stale-since/fallback sequence: step=%d stale=%d full=%d", obsStep, staleSinceReplies, fallbackFullReads)
 		}
 		var fbView struct {
 			Text string `json:"text"`
@@ -9327,7 +9481,7 @@ return "done";
 			t.Fatalf("baselineMismatch fallback window lost compaction:\n%s", fbView.Text)
 		}
 		return nil
-	})
+	}, &fallbackGuard)
 
 	// 5a. Cached-expanded desktop window (both no_change and diff) compacts eagerly before output-byte charging (fits within 1024-byte MaxOutputBytes).
 	var wrapperHeavy strings.Builder
@@ -9338,10 +9492,10 @@ return "done";
 	wrapperHeavy.WriteString("- [141] AXButton \"Confirm\"\n- [142] AXButton \"Cancel\"")
 	wrapperHeavyText := wrapperHeavy.String()
 
-	var tightCalls, tightNoChangeHits, tightDiffHits int
+	var tightGuard windowReadPrefixGuard
+	var tightNoChangeHits, tightDiffHits int
 	rTightBudget := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		tightCalls++
-		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		sinceVal, decodeErr := tightGuard.recordRead(c)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
@@ -9369,33 +9523,34 @@ return "done";
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rTightBudget)
 		}
-		tightCalls = 0
+		tightGuard.reset("tight-budget observe", "", "s1", "s2")
 		tightNoChangeHits = 0
 		tightDiffHits = 0
 		_, err := rTightBudget.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "ok";`)
-		if tightCalls > 1 || tightNoChangeHits != 0 || tightDiffHits != 0 {
-			t.Fatalf("initial tight-budget prime violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		tightGuard.assertPrefixCount(t, 1)
+		if tightNoChangeHits != 0 || tightDiffHits != 0 {
+			t.Fatalf("initial tight-budget prime violated invariants before retry: noChange=%d diff=%d", tightNoChangeHits, tightDiffHits)
 		}
 		if err != nil {
 			return err
 		}
-		if tightCalls != 1 {
-			t.Fatalf("initial tight-budget prime expected 1 call, got %d", tightCalls)
-		}
+		tightGuard.assertCount(t, 1)
 		tightRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s1" });
 if (w.text.length < 7000) throw new Error("expected full expanded guest text on no_change, got " + w.text.length);
 ui.emit(w);
 return "ok";
 `)
-		if tightCalls > 2 || tightNoChangeHits > 1 || tightDiffHits != 0 {
-			t.Fatalf("tight-budget no_change step violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		tightGuard.assertPrefixCount(t, 2)
+		if tightNoChangeHits > 1 || tightDiffHits != 0 {
+			t.Fatalf("tight-budget no_change step violated invariants before retry: noChange=%d diff=%d", tightNoChangeHits, tightDiffHits)
 		}
 		if err != nil {
 			return err
 		}
-		if tightCalls != 2 || tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
-			t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: calls=%d hits=%d count=%d out=%s", tightCalls, tightNoChangeHits, len(tightRes.Output), tightRes.Output)
+		tightGuard.assertCount(t, 2)
+		if tightNoChangeHits != 1 || len(tightRes.Output) != 1 || !strings.Contains(string(tightRes.Output[0]), "Confirm") || len(tightRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded no_change window did not hit no_change or fit 1024B budget: hits=%d count=%d out=%s", tightNoChangeHits, len(tightRes.Output), tightRes.Output)
 		}
 		tightDiffRes, err := rTightBudget.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe({ since: "s2" });
@@ -9403,17 +9558,19 @@ if (w.text.length < 7000) throw new Error("expected full expanded guest text on 
 ui.emit(w);
 return "ok";
 `)
-		if tightCalls > 3 || tightNoChangeHits != 1 || tightDiffHits > 1 {
-			t.Fatalf("tight-budget diff step violated invariants before retry: calls=%d noChange=%d diff=%d", tightCalls, tightNoChangeHits, tightDiffHits)
+		tightGuard.assertPrefixCount(t, 3)
+		if tightNoChangeHits != 1 || tightDiffHits > 1 {
+			t.Fatalf("tight-budget diff step violated invariants before retry: noChange=%d diff=%d", tightNoChangeHits, tightDiffHits)
 		}
 		if err != nil {
 			return err
 		}
-		if tightCalls != 3 || tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
-			t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: calls=%d hits=%d count=%d out=%s", tightCalls, tightDiffHits, len(tightDiffRes.Output), tightDiffRes.Output)
+		tightGuard.assertExact(t)
+		if tightDiffHits != 1 || len(tightDiffRes.Output) != 1 || !strings.Contains(string(tightDiffRes.Output[0]), "Help") || len(tightDiffRes.Output[0]) > 1024 {
+			t.Fatalf("cached-expanded diff window did not hit diff or fit 1024B budget: hits=%d count=%d out=%s", tightDiffHits, len(tightDiffRes.Output), tightDiffRes.Output)
 		}
 		return nil
-	})
+	}, &tightGuard)
 
 	// 5b. Emitting 5 cached-expanded ~475 KB desktop windows compacts before protocol framing and stays well below the 2 MiB frame limit.
 	var hugeWrapperWin strings.Builder
@@ -9451,12 +9608,13 @@ return "ok";
 	}
 
 	var hugeWarmDone bool
+	var hugeFiveGuard windowReadPrefixGuard
 	var hugeFullCalls, hugeNoChangeHits int
 	rFiveHuge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if !hugeWarmDone {
 			return warmWrapperJSON, nil
 		}
-		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		sinceVal, decodeErr := hugeFiveGuard.recordRead(c)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
@@ -9482,6 +9640,7 @@ return "ok";
 			warmReplacementQuickJSChild(t, rFiveHuge)
 		}
 		hugeWarmDone = false
+		hugeFiveGuard.reset("475KB five-window", "", "s1", "s2", "s3", "s4", "s5")
 		hugeFullCalls = 0
 		hugeNoChangeHits = 0
 		if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `return "x".repeat(2 * 1024 * 1024).length;`); err != nil {
@@ -9495,12 +9654,14 @@ return "ok";
 		runtime.GC()
 		hugeWarmDone = true
 		primeRes, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`)
+		hugeFiveGuard.assertPrefixCount(t, 1)
 		if hugeFullCalls > 1 || hugeNoChangeHits != 0 {
 			t.Fatalf("475KB prime step violated invariants before retry: fullCalls=%d hits=%d", hugeFullCalls, hugeNoChangeHits)
 		}
 		if err != nil {
 			return err
 		}
+		hugeFiveGuard.assertCount(t, 1)
 		if string(primeRes.Value) != `"primed"` || hugeFullCalls != 1 || hugeNoChangeHits != 0 {
 			t.Fatalf("unexpected 475KB prime step: val=%s fullCalls=%d hits=%d", primeRes.Value, hugeFullCalls, hugeNoChangeHits)
 		}
@@ -9514,12 +9675,14 @@ for (let i = 1; i <= 5; i++) {
 }
 return lens;
 `)
+		hugeFiveGuard.assertPrefixCount(t, 6)
 		if hugeFullCalls != 1 || hugeNoChangeHits > 5 {
 			t.Fatalf("475KB five-window step violated invariants before retry: fullCalls=%d hits=%d", hugeFullCalls, hugeNoChangeHits)
 		}
 		if err != nil {
 			return err
 		}
+		hugeFiveGuard.assertExact(t)
 		if hugeFullCalls != 1 || hugeNoChangeHits != 5 || len(fiveOut.Output) != 5 {
 			t.Fatalf("expected 5 cached-expanded no_change hits and outputs, got fullCalls=%d hits=%d out=%d", hugeFullCalls, hugeNoChangeHits, len(fiveOut.Output))
 		}
@@ -9529,11 +9692,17 @@ return lens;
 			}
 		}
 		return nil
-	})
+	}, &hugeFiveGuard)
 
 	// 6. Windows ui.window({ compact: false }) preserves uncompacted 300-row view across waitFor polling.
 	winPoll := 0
-	rWinWait := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var winWaitGuard windowReadPrefixGuard
+	rWinWait := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := winWaitGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		winPoll++
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "window_id=9 pid=42 snapshot_id=s%d\n", winPoll)
@@ -9551,6 +9720,7 @@ return lens;
 		})
 	}, Limits{})
 
+	winWaitGuard.resetAnyCount("Windows waitFor", "")
 	waitOut := execWithTransientPreemptionRetry(t, rWinWait, `
 let w = await ui.window(42, 9).observe({ compact: false });
 w = await w.waitFor("ReadyBtn", { timeoutMs: 1500, intervalMs: 25 });
@@ -9558,7 +9728,7 @@ return w;
 `, func() error {
 		winPoll = 0
 		return nil
-	})
+	}, &winWaitGuard)
 	var waitVal struct {
 		Text string `json:"text"`
 	}
@@ -10469,15 +10639,18 @@ return await Promise.all([
 
 	// 6. Full unfiltered read before proving absence: filtered view, since_status=reindexed,
 	//    and header-only browser ### Page.
-	var partialReads int
+	var partGuard windowReadPrefixGuard
 	rPart := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
-		partialReads++
+		sinceVal, decodeErr := partGuard.recordRead(c)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
 		var args map[string]any
 		_ = json.Unmarshal(c.Arguments, &args)
 		if q, _ := args["query"].(string); q == "Save" {
 			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=10 pid=80 snapshot_id=s01\n- [1] AXButton \"Save\""}]}`), nil
 		}
-		if s, _ := args["since"].(string); s == "s01" {
+		if sinceVal == "s01" {
 			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=10 pid=80 snapshot_id=s02 since=s01 since_status=reindexed\n- [2] AXStaticText \"Saving\"\n+ [3] AXButton \"Done\""}],"structuredContent":{"snapshot_id":"s02","since":"s01","since_status":"reindexed"}}`), nil
 		}
 		return json.RawMessage(`{"content":[{"type":"text","text":"window_id=10 pid=80 snapshot_id=s03\n- [1] AXButton \"Save\"\n- [2] AXSheet \"Confirm\"\n- [3] AXButton \"Done\""}]}`), nil
@@ -10486,29 +10659,23 @@ return await Promise.all([
 const filtered = await ui.window(80, 10).observe({ query: "Save" });
 return await filtered.expect({ role: "dialog", gone: true }, { timeout: 0 });
 `, func() error {
-		partialReads = 0
+		partGuard.reset("filtered window expect", "", "")
 		return nil
-	}, func() {
-		if partialReads > 2 {
-			t.Fatalf("filtered window expect exceeded max 2 reads before retry: reads=%d", partialReads)
-		}
-	})
-	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) || partialReads != 2 {
-		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: reads=%d err=%v exp=%s", partialReads, filtErr, filtRes.Expectation)
+	}, nil, &partGuard)
+	partGuard.assertExact(t)
+	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) {
+		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: err=%v exp=%s", filtErr, filtRes.Expectation)
 	}
 	reidxRes, reidxErr := execAllowErrorWithTransientPreemptionRetry(t, rPart, `
 const reindexed = await ui.window(80, 10).observe({ since: "s01" });
 return await reindexed.expect("Saving", { timeout: 0 });
 `, func() error {
-		partialReads = 0
+		partGuard.reset("reindexed diff expect", "s01", "")
 		return nil
-	}, func() {
-		if partialReads > 2 {
-			t.Fatalf("reindexed diff expect exceeded max 2 reads before retry: reads=%d", partialReads)
-		}
-	})
-	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) || partialReads != 2 {
-		t.Fatalf("reindexed diff view must re-read full window and not match removed Saving line: reads=%d err=%v exp=%s", partialReads, reidxErr, reidxRes.Expectation)
+	}, nil, &partGuard)
+	partGuard.assertExact(t)
+	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) {
+		t.Fatalf("reindexed diff view must re-read full window and not match removed Saving line: err=%v exp=%s", reidxErr, reidxRes.Expectation)
 	}
 	rHdr := nodeRuntime(t, func(_ context.Context, _ Call) (json.RawMessage, error) {
 		raw, _ := json.Marshal(map[string]any{"content": []map[string]any{{"type": "text", "text": "### Page\n- Page URL: https://app.example/hdr\n- Page Title: Header Only"}}})
@@ -12143,9 +12310,13 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 	}
 
 	var clickedMiddleToken string
+	var macFoldGuard windowReadPrefixGuard
 	rMac := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
 		case "get_window_state":
+			if _, decodeErr := macFoldGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
 			var args struct {
 				WindowID int `json:"window_id"`
 			}
@@ -12172,7 +12343,9 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
 
 	// Verify macOS SavePanel folding, pinned rows, bottom button preservation, and full guest v.text.
-	spOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 11).observe();`, nil)
+	macFoldGuard.reset("macOS SavePanel observe", "")
+	spOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 11).observe();`, nil, &macFoldGuard)
+	macFoldGuard.assertExact(t)
 	var spView struct {
 		Text string `json:"text"`
 	}
@@ -12207,6 +12380,7 @@ func TestDesktopLongListMiddleFoldingCrossOSAndPumpBudget(t *testing.T) {
 	}
 	// Inside QuickJS, v.text remains untruncated and v.click can target folded middle rows by original [N].
 	midIdx := firstFileIdx + 179
+	macFoldGuard.reset("macOS SavePanel folded-row click", "")
 	guestCheck := execWithTransientPreemptionRetry(t, rMac, fmt.Sprintf(`
 const w = await ui.window(42, 11).observe();
 const hasMiddle = w.text.includes("file_180.log");
@@ -12215,13 +12389,16 @@ return { hasMiddle };
 `, midIdx), func() error {
 		clickedMiddleToken = ""
 		return nil
-	})
+	}, &macFoldGuard)
+	macFoldGuard.assertExact(t)
 	if string(guestCheck.Value) != `{"hasMiddle":true}` || clickedMiddleToken != fmt.Sprintf("s1:%d", midIdx) {
 		t.Fatalf("guest full v.text or folded-row click failed: val=%s token=%q", guestCheck.Value, clickedMiddleToken)
 	}
 
 	// Verify macOS Finder IconView folding.
-	fiOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 12).observe();`, nil)
+	macFoldGuard.reset("macOS Finder IconView observe", "")
+	fiOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 12).observe();`, nil, &macFoldGuard)
+	macFoldGuard.assertExact(t)
 	var fiView struct {
 		Text string `json:"text"`
 	}
@@ -12246,7 +12423,9 @@ return { hasMiddle };
 	}
 
 	// Verify dense non-list sibling folding preserves footer Apply/Cancel.
-	sibOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 15).observe();`, nil)
+	macFoldGuard.reset("macOS dense sibling observe", "")
+	sibOut := execWithTransientPreemptionRetry(t, rMac, `return await ui.window(42, 15).observe();`, nil, &macFoldGuard)
+	macFoldGuard.assertExact(t)
 	var sibView struct {
 		Text string `json:"text"`
 	}
@@ -12269,6 +12448,7 @@ return { hasMiddle };
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rMac)
 		}
+		macFoldGuard.reset("460KB long-list observe", "")
 		startHuge := time.Now()
 		var err error
 		hugeOut, err = rMac.Exec(t.Context(), t.Context(), `
@@ -12279,8 +12459,13 @@ if (w.text.length < 450000 || !w.text.includes("huge_file_400.txt")) {
 return w;
 `)
 		hugeElapsed = time.Since(startHuge)
-		return err
-	})
+		macFoldGuard.assertPrefixCount(t, 1)
+		if err != nil {
+			return err
+		}
+		macFoldGuard.assertExact(t)
+		return nil
+	}, &macFoldGuard)
 	var hugeView struct {
 		Text string `json:"text"`
 	}
@@ -12300,10 +12485,18 @@ return w;
 	}
 
 	// Verify Windows UIA Tree + multi-cell ListItem folding (atomic row units, no orphaned Edit cells).
-	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var winFoldGuard windowReadPrefixGuard
+	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := winFoldGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "s3"}, "content": []map[string]string{{"type": "text", "text": winSaveText}}})
 	}, Limits{})
-	winOut := execWithTransientPreemptionRetry(t, rWin, `return await ui.window(42, 13).observe();`, nil)
+	winFoldGuard.reset("Windows Save As fold", "")
+	winOut := execWithTransientPreemptionRetry(t, rWin, `return await ui.window(42, 13).observe();`, nil, &winFoldGuard)
+	winFoldGuard.assertExact(t)
 	var winView struct {
 		Text string `json:"text"`
 	}
@@ -12486,6 +12679,7 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 		return snap, makeFinderTree(wid, snap, title, items, extraIn, "- [50] AXImage \"Inbox\" [actions=[open]]\n"), modals
 	}
 
+	var macReadGuard windowReadPrefixGuard
 	rMac := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		args := recordCall(c)
 		wid := 77
@@ -12527,6 +12721,9 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 			}
 			return json.Marshal(map[string]any{"structuredContent": sc, "_meta": meta, "content": []map[string]string{{"type": "text", "text": "Listed 1 window"}}})
 		case "get_window_state":
+			if _, decodeErr := macReadGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
 			if openSettleDelay && curFolder == "root" && openSettleReads > 0 {
 				openSettleReads--
 				if openSettleReads == 0 {
@@ -12627,6 +12824,7 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 		openSettleDelay = true
 		openSettleReads = 0
 		resetCalls()
+		macReadGuard.resetAnyCount("Finder openItem", "")
 		return nil
 	}
 	_ = resetOpenSettle()
@@ -12634,7 +12832,7 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("Inbox");
 return { text: v.text };
-`, resetOpenSettle)
+`, resetOpenSettle, &macReadGuard)
 	openSettleDelay = false
 	var openOut struct {
 		Text string `json:"text"`
@@ -12661,6 +12859,7 @@ return { text: v.text };
 		mode = ""
 		curFolder = "root"
 		resetCalls()
+		macReadGuard.resetAnyCount("Finder click doubleClick", "")
 		return nil
 	}
 	_ = resetDblClick()
@@ -12668,7 +12867,7 @@ return { text: v.text };
 let v = await ui.window(42, 77).observe();
 v = await v.click("AXImage", "Inbox", { doubleClick: true });
 return { entered: v.text.includes('AXWindow "Inbox"') };
-`, resetDblClick)
+`, resetDblClick, &macReadGuard)
 	if string(dblClickRes.Value) != `{"entered":true}` {
 		t.Fatalf("click({doubleClick:true}) on Finder failed to open Inbox: %s", dblClickRes.Value)
 	}
@@ -12682,6 +12881,7 @@ return { entered: v.text.includes('AXWindow "Inbox"') };
 		}
 	}
 	resetCalls()
+	macReadGuard.reset("non-Finder openItem", "")
 	execWithTransientPreemptionRetry(t, rMac, `
 const v = await ui.window(42, 200).observe();
 await v.openItem("ItemA");
@@ -12690,7 +12890,8 @@ return "ok";
 		assertNoUnexpectedCmdO()
 		resetCalls()
 		return nil
-	})
+	}, &macReadGuard)
+	macReadGuard.assertExact(t)
 	assertNoUnexpectedCmdO()
 	got = getCalls()
 	var sawDblClick bool
@@ -12708,6 +12909,7 @@ return "ok";
 		mode = ""
 		curFolder = "Inbox"
 		resetCalls()
+		macReadGuard.resetAnyCount("relative sibling moveItem", "")
 		return nil
 	}
 	_ = resetRelMove()
@@ -12715,7 +12917,7 @@ return "ok";
 const app = await ui.app("Finder");
 const v = await app.moveItem("final_report.txt", "../Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`, resetRelMove)
+`, resetRelMove, &macReadGuard)
 	if string(relMoveRes.Value) != `{"inArchive":true,"hasFile":true}` {
 		t.Fatalf("relative sibling moveItem failed: %s", relMoveRes.Value)
 	}
@@ -12741,6 +12943,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 		goToOpen = false
 		goToPathEntered = ""
 		resetCalls()
+		macReadGuard.resetAnyCount("absolute sheet moveItem", "")
 		return nil
 	}
 	_ = resetAbsSheet()
@@ -12748,7 +12951,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("final_report.txt", "/tmp/work/Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`, resetAbsSheet)
+`, resetAbsSheet, &macReadGuard)
 	if string(absSheetRes.Value) != `{"inArchive":true,"hasFile":true}` || goToPathEntered != "/tmp/work/Archive" {
 		t.Fatalf("absolute sheet moveItem failed: res=%s path=%q", absSheetRes.Value, goToPathEntered)
 	}
@@ -12770,6 +12973,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 		goToNeedSecondReturn = true
 		goToPathEntered = ""
 		resetCalls()
+		macReadGuard.resetAnyCount("modal GoToWindow moveItem", "")
 		return nil
 	}
 	resetCalls()
@@ -12778,7 +12982,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("AXImage", "final_report.txt", "/tmp/work/Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`, resetAbsModal)
+`, resetAbsModal, &macReadGuard)
 	goToFailSetValue = false
 	goToNeedSecondReturn = false
 	assertNoGoToSearchClick()
@@ -12812,6 +13016,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 		curFolder = "Inbox"
 		conflictOnPaste = true
 		resetCalls()
+		macReadGuard.resetAnyCount("overwrite conflict moveItem", "")
 		return nil
 	}
 	resetCalls()
@@ -12820,7 +13025,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("final_report.txt", "../Archive");
 return { hasReplace: v.text.includes('AXButton "Replace"') };
-`, resetConflict)
+`, resetConflict, &macReadGuard)
 	conflictOnPaste = false
 	assertNoReplaceClick()
 	if string(conflictRes.Value) != `{"hasReplace":true}` {
@@ -12838,6 +13043,7 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		return n
 	}
 	assertOnlyWindowStateCallsBounded := func(label string, maxCalls int) {
+		macReadGuard.failOnViolation(t)
 		got := getCalls()
 		for _, c := range got {
 			if c.Method != "get_window_state" {
@@ -12859,9 +13065,11 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		mode = "ambiguous"
 		curFolder = "Inbox"
 		resetCalls()
+		macReadGuard.reset("ambiguous dup.txt", "")
 		return nil
-	}, func() { assertOnlyWindowStateCallsBounded("ambiguous dup.txt", 1) })
+	}, func() { assertOnlyWindowStateCallsBounded("ambiguous dup.txt", 1) }, &macReadGuard)
 	assertScriptDomainError(t, err, "Several items match")
+	macReadGuard.assertExact(t)
 	if len(getCalls()) != 1 {
 		t.Fatalf("ambiguous dup.txt expected 1 get_window_state call, got %+v", getCalls())
 	}
@@ -12869,9 +13077,11 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		mode = "inline-rename"
 		curFolder = "Inbox"
 		resetCalls()
+		macReadGuard.reset("inline-rename draft.txt", "")
 		return nil
-	}, func() { assertOnlyWindowStateCallsBounded("inline-rename draft.txt", 1) })
+	}, func() { assertOnlyWindowStateCallsBounded("inline-rename draft.txt", 1) }, &macReadGuard)
 	assertScriptDomainError(t, err, "ShrinkToFit Text Field")
+	macReadGuard.assertExact(t)
 	if len(getCalls()) != 1 {
 		t.Fatalf("inline-rename draft.txt expected 1 get_window_state call, got %+v", getCalls())
 	}
@@ -12936,13 +13146,16 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 			wantCalls: 0,
 		},
 	} {
+		wantSince := make([]string, tc.wantCalls)
 		_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, tc.script, func() error {
 			mode = ""
 			curFolder = "root"
 			resetCalls()
+			macReadGuard.reset(tc.script, wantSince...)
 			return nil
-		}, func() { assertOnlyWindowStateCallsBounded(tc.script, tc.wantCalls) })
+		}, func() { assertOnlyWindowStateCallsBounded(tc.script, tc.wantCalls) }, &macReadGuard)
 		assertScriptDomainError(t, err, tc.wantErr)
+		macReadGuard.assertExact(t)
 		gotCalls := getCalls()
 		if len(gotCalls) != tc.wantCalls {
 			t.Fatalf("guard script %s expected %d get_window_state call(s), got %d: %+v", tc.script, tc.wantCalls, len(gotCalls), gotCalls)
@@ -12955,8 +13168,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		curFolder = "Inbox"
 		cmdUpBlocked = true
 		resetCalls()
+		macReadGuard.resetAnyCount("failed cmd+up", "")
 		return nil
-	}, func() { assertNoMovePaste("failed cmd+up") })
+	}, func() { assertNoMovePaste("failed cmd+up") }, &macReadGuard)
 	assertScriptDomainError(t, err, "move aborted before pasting")
 	assertNoMovePaste("failed cmd+up")
 	cmdUpBlocked = false
@@ -12966,8 +13180,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		curFolder = "Inbox"
 		cmdOBlocked = true
 		resetCalls()
+		macReadGuard.resetAnyCount("failed cmd+o", "")
 		return nil
-	}, func() { assertNoMovePaste("failed cmd+o") })
+	}, func() { assertNoMovePaste("failed cmd+o") }, &macReadGuard)
 	assertScriptDomainError(t, err, "move aborted before pasting")
 	assertNoMovePaste("failed cmd+o")
 	cmdOBlocked = false
@@ -12979,8 +13194,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		goToPathEntered = ""
 		goToNavBlocked = true
 		resetCalls()
+		macReadGuard.resetAnyCount("failed Go-to-Folder", "")
 		return nil
-	}, func() { assertNoMovePaste("failed Go-to-Folder") })
+	}, func() { assertNoMovePaste("failed Go-to-Folder") }, &macReadGuard)
 	assertScriptDomainError(t, err, "move aborted before pasting")
 	assertNoMovePaste("failed Go-to-Folder")
 	goToNavBlocked = false
@@ -12995,9 +13211,11 @@ return await v1.moveItem("final_report.txt", "../Archive");
 		curFolder = "Inbox"
 		mode = ""
 		resetCalls()
+		macReadGuard.reset("stale view", "", "")
 		return nil
-	}, func() { assertNoMovePaste("stale view") })
+	}, func() { assertNoMovePaste("stale view") }, &macReadGuard)
 	assertScriptDomainError(t, err, "Window observation expired")
+	macReadGuard.assertExact(t)
 	assertNoMovePaste("stale view")
 
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `
@@ -13011,34 +13229,50 @@ return "bad";
 		curFolder = "Inbox"
 		mode = ""
 		resetCalls()
+		macReadGuard.resetAnyCount("concurrent revision invalidation", "")
 		return nil
-	}, func() { assertNoMovePaste("concurrent revision invalidation") })
+	}, func() { assertNoMovePaste("concurrent revision invalidation") }, &macReadGuard)
 	assertScriptDomainError(t, err, "Window observation expired")
 	assertNoMovePaste("concurrent revision invalidation")
 
 	// 9. Cross-OS: Linux openItem uses click_element + press_key('return'), Windows rejects moveItem.
 	var linuxCalls []string
+	var linReadGuard windowReadPrefixGuard
 	rLin := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
 		linuxCalls = append(linuxCalls, c.Method)
+		if c.Method == "get_window_state" {
+			if _, decodeErr := linReadGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "Window \"Files\" (nautilus). Act on an element with click_element or set_value and its number.\n[1] table cell \"ProjectAlpha\"\n[2] push button \"Open\""}}})
 	}, Limits{})
+	linReadGuard.resetAnyCount("Linux openItem", "")
 	execWithTransientPreemptionRetry(t, rLin, `let v = await ui.window(42, 1).observe(); await v.openItem("ProjectAlpha"); return "ok";`, func() error {
 		linuxCalls = nil
 		return nil
-	})
+	}, &linReadGuard)
 	if !strings.Contains(strings.Join(linuxCalls, ","), "click_element,press_key") {
 		t.Fatalf("Linux openItem did not dispatch click_element + press_key: %v", linuxCalls)
 	}
 
 	var winCalls []string
+	var winRefusalGuard windowReadPrefixGuard
 	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
 		winCalls = append(winCalls, c.Method)
+		if c.Method == "get_window_state" {
+			if _, decodeErr := winRefusalGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "sw1"}, "content": []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=sw1\n- [1] ListItem \"Report.txt\""}}})
 	}, Limits{})
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rWin, `const v = await ui.window(42, 9).observe(); return await v.moveItem("Report.txt", "../Archive");`, func() error {
 		winCalls = nil
+		winRefusalGuard.reset("Windows moveItem refusal", "")
 		return nil
 	}, func() {
+		winRefusalGuard.failOnViolation(t)
 		for _, m := range winCalls {
 			if m != "get_window_state" {
 				t.Fatalf("Windows moveItem refusal dispatched forbidden action %q: %v", m, winCalls)
@@ -13047,8 +13281,9 @@ return "bad";
 		if len(winCalls) > 1 {
 			t.Fatalf("Windows moveItem refusal exceeded max 1 get_window_state call before retry: %v", winCalls)
 		}
-	})
+	}, &winRefusalGuard)
 	assertScriptDomainError(t, err, "only supported on macOS Finder")
+	winRefusalGuard.assertExact(t)
 	if len(winCalls) != 1 || winCalls[0] != "get_window_state" {
 		t.Fatalf("Windows moveItem refusal expected 1 get_window_state dispatch, got %v", winCalls)
 	}
@@ -13115,7 +13350,9 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	sensRaw := sensTree.String()
 	var sensCalls []string
+	var sensReadGuard windowReadPrefixGuard
 	assertSensOnlyWindowStateBounded := func(label string, maxCalls int) {
+		sensReadGuard.failOnViolation(t)
 		for _, m := range sensCalls {
 			if m != "get_window_state" {
 				t.Fatalf("%s dispatched forbidden action %q: %v", label, m, sensCalls)
@@ -13127,18 +13364,25 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		sensCalls = append(sensCalls, c.Method)
+		if c.Method == "get_window_state" {
+			if _, decodeErr := sensReadGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "s1", "pid": 42, "window_id": 88},
 			"content":           []map[string]string{{"type": "text", "text": sensRaw}},
 		})
 	}, Limits{})
 
+	sensReadGuard.reset("sensitive observe", "")
 	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, func() error {
 		assertSensOnlyWindowStateBounded("sensitive observe", 1)
 		sensCalls = nil
 		return nil
-	})
+	}, &sensReadGuard)
 	assertSensOnlyWindowStateBounded("sensitive observe", 1)
+	sensReadGuard.assertExact(t)
 	if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
 		t.Fatalf("sensitive observe expected 1 get_window_state dispatch, got %v", sensCalls)
 	}
@@ -13180,11 +13424,13 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	} {
 		_, err := execAllowErrorWithTransientPreemptionRetry(t, rSens, tc.script, func() error {
 			sensCalls = nil
+			sensReadGuard.reset("missing-target lookup ("+tc.script+")", "")
 			return nil
 		}, func() {
 			assertSensOnlyWindowStateBounded("missing-target lookup ("+tc.script+")", 1)
-		})
+		}, &sensReadGuard)
 		assertScriptDomainError(t, err, tc.wantErr)
+		sensReadGuard.assertExact(t)
 		if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
 			t.Fatalf("missing-target lookup (%s) expected 1 get_window_state dispatch, got %v", tc.script, sensCalls)
 		}
@@ -13223,13 +13469,21 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		}
 	}
 	winWideRaw := winWide.String()
-	rWinWide := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var winWideGuard windowReadPrefixGuard
+	rWinWide := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := winWideGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sw1", "pid": 42, "window_id": 10},
 			"content":           []map[string]string{{"type": "text", "text": winWideRaw}},
 		})
 	}, Limits{})
-	winWideView := execWithTransientPreemptionRetry(t, rWinWide, `return await ui.window(42, 10).observe();`, nil)
+	winWideGuard.reset("Windows wide grid", "")
+	winWideView := execWithTransientPreemptionRetry(t, rWinWide, `return await ui.window(42, 10).observe();`, nil, &winWideGuard)
+	winWideGuard.assertExact(t)
 	var curDataItem string
 	for _, ln := range strings.Split(compactText(winWideView), "\n") {
 		if strings.Contains(ln, "] DataItem \"Row_") {
@@ -13253,13 +13507,21 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		fmt.Fprintf(&tailOnlyBudget, "    - [%d] ListItem \"Huge_%02d\" [help=\"%s\"]\n", i+1, i, hugePad)
 	}
 	tailOnlyRaw := tailOnlyBudget.String()
-	rTailOnly := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var tailOnlyGuard windowReadPrefixGuard
+	rTailOnly := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := tailOnlyGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sw2", "pid": 42, "window_id": 10},
 			"content":           []map[string]string{{"type": "text", "text": tailOnlyRaw}},
 		})
 	}, Limits{})
-	tailOnlyView := execWithTransientPreemptionRetry(t, rTailOnly, `return await ui.window(42, 10).observe();`, nil)
+	tailOnlyGuard.reset("Windows tail-only fold", "")
+	tailOnlyView := execWithTransientPreemptionRetry(t, rTailOnly, `return await ui.window(42, 10).observe();`, nil, &tailOnlyGuard)
+	tailOnlyGuard.assertExact(t)
 	nonFooterLines := []string{}
 	for _, ln := range strings.Split(strings.TrimSpace(compactText(tailOnlyView)), "\n") {
 		if !strings.HasPrefix(ln, "- Compact view:") {
@@ -13291,10 +13553,18 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		cellID++
 	}
 	linTableRaw := linTable.String()
-	rLinTable := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var linTableGuard windowReadPrefixGuard
+	rLinTable := nodeRuntimeForPlatform(t, "linux", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := linTableGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linTableRaw}}})
 	}, Limits{})
-	linTableView := execWithTransientPreemptionRetry(t, rLinTable, `return await ui.window(42, 1).observe();`, nil)
+	linTableGuard.reset("Linux 20x4 table", "")
+	linTableView := execWithTransientPreemptionRetry(t, rLinTable, `return await ui.window(42, 1).observe();`, nil, &linTableGuard)
+	linTableGuard.assertExact(t)
 	for _, want := range []string{
 		`[41] table cell "file_11.txt" (selected)`,
 		`[42] table cell "110 KB"`,
@@ -13331,7 +13601,13 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	macAttrRaw := macAttr.String()
 	macDiffCall := 0
-	rMacAttr := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var macAttrGuard windowReadPrefixGuard
+	rMacAttr := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := macAttrGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		macDiffCall++
 		if macDiffCall == 1 {
 			return json.Marshal(map[string]any{
@@ -13345,6 +13621,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			"content":           []map[string]string{{"type": "text", "text": diffText}},
 		})
 	}, Limits{})
+	macAttrGuard.reset("macOS attr diff", "", "")
 	macAttrRes := execWithTransientPreemptionRetry(t, rMacAttr, `
 const v1 = await ui.window(42, 77).observe();
 const v2 = await v1.observe();
@@ -13352,15 +13629,18 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 `, func() error {
 		macDiffCall = 0
 		return nil
-	})
+	}, &macAttrGuard)
+	macAttrGuard.assertExact(t)
 	if string(macAttrRes.Value) != `{"hasRow1InDiff":true,"hasRow14InDiff":true}` {
 		t.Fatalf("unnumbered AXStaticText filenames lost on incremental diff rebuild: %s", macAttrRes.Value)
 	}
 	macDiffCall = 0
+	macAttrGuard.reset("macOS attr compact", "")
 	macAttrView := execWithTransientPreemptionRetry(t, rMacAttr, `return await ui.window(42, 77).observe();`, func() error {
 		macDiffCall = 0
 		return nil
-	})
+	}, &macAttrGuard)
+	macAttrGuard.assertExact(t)
 	for _, want := range []string{
 		`RowName_01.txt`,
 		`[id=File14 focused actions=[open]]`,
@@ -13393,13 +13673,21 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		fmt.Fprintf(&dlgTree, "  - [%d] AXMenuBarItem \"Menu_%02d\"\n", i, i)
 	}
 	dlgRaw := dlgTree.String()
-	rDlg := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var dlgGuard windowReadPrefixGuard
+	rDlg := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		if c.Method == "get_window_state" {
+			if _, decodeErr := dlgGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "sd1", "pid": 42, "window_id": 50},
 			"content":           []map[string]string{{"type": "text", "text": dlgRaw}},
 		})
 	}, Limits{})
-	dlgView := execWithTransientPreemptionRetry(t, rDlg, `return await ui.window(42, 50).observe();`, nil)
+	dlgGuard.reset("dialog priority", "")
+	dlgView := execWithTransientPreemptionRetry(t, rDlg, `return await ui.window(42, 50).observe();`, nil, &dlgGuard)
+	dlgGuard.assertExact(t)
 	for _, want := range []string{
 		`[253] AXRow "PinnedSelection" [selected]`,
 		`[254] AXButton "Apply"`,
@@ -13470,6 +13758,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 	})
 
 	var hugeCalls []string
+	var hugeReadGuard windowReadPrefixGuard
 	hugeWarmup := true
 	rHuge := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		if hugeWarmup {
@@ -13482,6 +13771,11 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 			return warmStateJSON, nil
 		}
 		hugeCalls = append(hugeCalls, c.Method)
+		if c.Method == "get_window_state" {
+			if _, decodeErr := hugeReadGuard.recordRead(c); decodeErr != nil {
+				return nil, decodeErr
+			}
+		}
 		if c.Method == "hotkey" {
 			return hugeHotkeyJSON, nil
 		}
@@ -13501,6 +13795,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		}
 		hugeWarmup = true
 		hugeCalls = nil
+		hugeReadGuard.reset("480KB Finder openItem", "")
 		if _, err := rHuge.Exec(t.Context(), t.Context(), `
 void "x".repeat(2 * 1024 * 1024).length;
 for (let i = 0; i < 3; i++) {
@@ -13518,6 +13813,7 @@ let v = await ui.window(42, 77).observe();
 v = await v.openItem("huge_file_260.txt");
 return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 `)
+		hugeReadGuard.assertPrefixCount(t, 1)
 		wantHugeSeq := []string{"get_window_state", "click", "hotkey"}
 		if len(hugeCalls) > len(wantHugeSeq) {
 			t.Fatalf("480KB openItem dispatched unexpected extra calls before retry: %v", hugeCalls)
@@ -13530,6 +13826,7 @@ return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 		if err != nil {
 			return err
 		}
+		hugeReadGuard.assertExact(t)
 		if string(hugeRes.Value) != `{"opened":true}` {
 			t.Fatalf("480KB Finder openItem failed within 250ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
 		}
@@ -13537,7 +13834,7 @@ return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 			t.Fatalf("unexpected 480KB openItem call sequence: %v", hugeCalls)
 		}
 		return nil
-	})
+	}, &hugeReadGuard)
 }
 
 func TestFinderSafetyAndEdgeCaseRegressions(t *testing.T) {
@@ -14893,6 +15190,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		FullOut  bool
 	}
 	var obsCalls []obsCall
+	var obsGuard windowReadPrefixGuard
 	snapSeq := 0
 	lastSnap := ""
 
@@ -14904,7 +15202,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 			_ = json.Unmarshal(c.Arguments, &args)
 			switch c.Method {
 			case "get_window_state":
-				sinceVal, decodeErr := decodeStrictOptionalSince(c)
+				sinceVal, decodeErr := obsGuard.recordRead(c)
 				if decodeErr != nil {
 					return nil, decodeErr
 				}
@@ -14974,6 +15272,7 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 
 	assertObsBounded := func(label string, startIdx, maxCount int, wantSince string) {
 		t.Helper()
+		obsGuard.assertPrefixCount(t, startIdx+maxCount)
 		got := obsCalls[startIdx:]
 		if len(got) > maxCount {
 			t.Fatalf("%s issued %d get_window_state call(s) before retry (max %d): %+v", label, len(got), maxCount, got)
@@ -14989,11 +15288,40 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		}
 	}
 
+	wantMaskSince := []string{
+		"",       // Turn 1
+		"latest", // Turn 2
+		"latest", // Turn 3
+		"latest", // Turn 4
+		"latest", // Turn 5
+		"latest", // Turn 6
+		"latest", // Turn 7
+		"latest", // Turn 8
+		"latest", // Turn 9
+		"latest", // Turn 10
+		"latest", // Turn 11
+		"latest", // Turn 12
+		"",       // ExecWithInvalidatedWindows
+		"latest", // mixed delta step 1
+		"latest", // mixed delta step 2
+		"latest", // mixed delta step 3
+		"latest", // mixed delta step 4
+		"latest", // mixed delta step 5
+		"latest", // mixed delta step 6
+		"latest", // mixed delta step 7
+		"latest", // 8th mixed refresh
+		"latest", // v.full() initial observe
+		"",       // v.full() full read
+		"",       // observe({compact: false})
+		"",       // raw get_window_state
+		"",       // raw get_window_state({full_output: true})
+	}
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, r)
 		}
 		obsCalls = nil
+		obsGuard.reset("WHI-1637 mask=true", wantMaskSince...)
 		snapSeq = 0
 		lastSnap = ""
 
@@ -15271,6 +15599,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
 		beforeFull := len(obsCalls)
 		resFull, err := r.Exec(t.Context(), t.Context(), `const v = await ui.window(55, 10).observe(); return await v.full();`)
+		obsGuard.assertPrefixCount(t, beforeFull+2)
 		fullObs := obsCalls[beforeFull:]
 		if len(fullObs) > 2 {
 			t.Fatalf("v.full() issued %d get_window_state calls before retry (max 2): %+v", len(fullObs), fullObs)
@@ -15322,8 +15651,9 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		if !strings.Contains(string(rawFullRes.Value), "actions=[invoke,expand]") {
 			t.Fatalf("raw ui.computer.get_window_state({full_output:true}) must bypass slimming: %s", rawFullRes.Value)
 		}
+		obsGuard.assertExact(t)
 		return nil
-	})
+	}, &obsGuard)
 
 	// Rollback parity (mask=false): keeps legacy raw attributes, return v.text, ui.emit, and full action expansion.
 	rLegacy := nodeRuntimeForPlatformWithFeatures(
@@ -15338,6 +15668,7 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 			warmReplacementQuickJSChild(t, rLegacy)
 		}
 		obsCalls = nil
+		obsGuard.reset("WHI-1637 legacy rollback", "", "latest", "")
 		snapSeq = 0
 		lastSnap = ""
 		legacyTurn1, err := rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
@@ -15372,8 +15703,9 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		if len(obsCalls) != beforeLegacy3+1 || obsCalls[beforeLegacy3].HasSince {
 			t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
 		}
+		obsGuard.assertExact(t)
 		return nil
-	})
+	}, &obsGuard)
 }
 
 func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
@@ -15383,6 +15715,15 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 	runSession := func(maskEnabled bool) (totalChars int, totalWireJSONBytes int, medianChars int, maxChars int, sinceHits int, totalObsAfterFirst int) {
 		snapSeq := 0
 		lastSnap := ""
+		wantSince := make([]string, totalTurns)
+		if maskEnabled {
+			for i := 1; i < totalTurns; i++ {
+				wantSince[i] = "latest"
+			}
+		} else {
+			wantSince[1] = "latest"
+		}
+		var benchGuard windowReadPrefixGuard
 		r := nodeRuntimeForPlatformWithFeatures(
 			t,
 			"windows",
@@ -15390,7 +15731,7 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			func(_ context.Context, c Call) (json.RawMessage, error) {
 				switch c.Method {
 				case "get_window_state":
-					sinceVal, decodeErr := decodeStrictOptionalSince(c)
+					sinceVal, decodeErr := benchGuard.recordRead(c)
 					if decodeErr != nil {
 						return nil, decodeErr
 					}
@@ -15443,6 +15784,7 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 			if attempt > 0 {
 				warmReplacementQuickJSChild(t, r)
 			}
+			benchGuard.reset(fmt.Sprintf("WHI-1637 benchmark (mask=%v)", maskEnabled), wantSince...)
 			snapSeq = 0
 			lastSnap = ""
 			totalChars = 0
@@ -15461,30 +15803,12 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 				} else {
 					code = `let v = await ui.window(55, 10).observe(); return await v.click("Button", "Apply");`
 				}
-				beforeObs := totalObsAfterFirst
-				beforeSince := sinceHits
-				beforeSnap := snapSeq
 				res, err := r.Exec(t.Context(), t.Context(), code)
-				if turn == 1 {
-					if snapSeq-beforeSnap > 1 || totalObsAfterFirst != 0 || sinceHits != 0 {
-						t.Fatalf("benchmark Turn 1 violated read/since bounds before retry: snapDelta=%d obsAfter=%d since=%d", snapSeq-beforeSnap, totalObsAfterFirst, sinceHits)
-					}
-				} else {
-					obsDelta := totalObsAfterFirst - beforeObs
-					sinceDelta := sinceHits - beforeSince
-					if obsDelta > 1 {
-						t.Fatalf("benchmark Turn %d (mask=%v) issued %d observe calls before retry (max 1)", turn, maskEnabled, obsDelta)
-					}
-					if maskEnabled && obsDelta == 1 && sinceDelta != 1 {
-						t.Fatalf("benchmark Turn %d (mask=true) observe missed since:latest before retry (sinceDelta=%d)", turn, sinceDelta)
-					}
-					if !maskEnabled && turn >= 3 && sinceDelta != 0 {
-						t.Fatalf("benchmark Turn %d (mask=false) unexpectedly sent since:latest before retry (sinceDelta=%d)", turn, sinceDelta)
-					}
-				}
+				benchGuard.assertPrefixCount(t, turn)
 				if err != nil {
 					return err
 				}
+				benchGuard.assertCount(t, turn)
 				totalWireJSONBytes += len(res.Value)
 				var out struct {
 					Text string `json:"text"`
@@ -15499,10 +15823,11 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 					maxChars = n
 				}
 			}
+			benchGuard.assertExact(t)
 			slices.Sort(perTurn)
 			medianChars = perTurn[len(perTurn)/2]
 			return nil
-		})
+		}, &benchGuard)
 		return totalChars, totalWireJSONBytes, medianChars, maxChars, sinceHits, totalObsAfterFirst
 	}
 
