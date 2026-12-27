@@ -32,8 +32,16 @@ type responsesRequest struct {
 	} `json:"text,omitempty"`
 }
 
-func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, boundary string) {
+type responsesAuthContext struct {
+	boundary      string
+	authenticated bool
+	keyVersion    uint64
+	storeEpoch    responseCacheEpoch
+}
+
+func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, authCtx responsesAuthContext) {
 	started := s.now()
+	boundary := authCtx.boundary
 	rawBody, err := readBoundedJSONObjectBodyWithDeadline(w, r, maxInferenceBodyBytes, s.clientReadTimeout)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -95,8 +103,6 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	prevID := strings.TrimSpace(req.PreviousResponseID)
 	shouldStore := req.Store == nil || *req.Store
-	requestKeyVersion := s.currentKeyVersion()
-	startStoreGen := s.responsesStore.Generation()
 
 	// Validate input structure before waking any cold model.
 	var (
@@ -146,7 +152,27 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	chainDepth := 1
 	if prevID != "" {
-		prevSnap, lookupErr := s.responsesStore.Lookup(prevID, requestKeyVersion, boundary, model.ID, s.now())
+		var (
+			prevSnap  responseCacheSnapshot
+			lookupErr error
+		)
+		if boundary != listenerBoundaryLocal && (s.isAirgapActive() || !s.isLANEffective()) {
+			lookupErr = errInvalidPreviousResponseID
+		} else {
+			_, curKeyVer := s.configAndKeyVersion()
+			if curKeyVer != authCtx.keyVersion {
+				lookupErr = errInvalidPreviousResponseID
+			} else {
+				prevSnap, lookupErr = s.responsesStore.Lookup(
+					prevID,
+					authCtx.keyVersion,
+					boundary,
+					authCtx.authenticated,
+					model.ID,
+					s.now(),
+				)
+			}
+		}
 		if lookupErr != nil {
 			code := "invalid_previous_response_id"
 			msg := "Invalid or expired previous_response_id."
@@ -367,9 +393,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 				if outputItems, _ := outObj["output"].([]map[string]any); len(outputItems) > 0 {
 					s.cacheCompletedResponse(
 						respID,
-						requestKeyVersion,
-						startStoreGen,
-						boundary,
+						authCtx,
 						model.ID,
 						messages,
 						outputItems,
@@ -392,8 +416,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 	}
 	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, omlxAbort, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
 		shouldStore:        shouldStore,
-		keyVersion:         requestKeyVersion,
-		storeGen:           startStoreGen,
+		authCtx:            authCtx,
 		previousResponseID: prevID,
 		baseMessages:       messages,
 		hasImages:          hasImages,
@@ -403,8 +426,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 type responsesStreamCacheCtx struct {
 	shouldStore        bool
-	keyVersion         uint64
-	storeGen           uint64
+	authCtx            responsesAuthContext
 	previousResponseID string
 	baseMessages       []map[string]any
 	hasImages          bool
@@ -480,30 +502,44 @@ func appendResponsesOutputMessages(base []map[string]any, output []map[string]an
 
 func (s *Service) cacheCompletedResponse(
 	respID string,
-	requestKeyVersion uint64,
-	startStoreGen uint64,
-	boundary string,
+	authCtx responsesAuthContext,
 	canonicalModelID string,
 	baseMessages []map[string]any,
 	outputItems []map[string]any,
 	hasImages bool,
 	chainDepth int,
 ) {
-	// Re-verify key version, airgap policy, cache generation, and model
-	// exposure immediately before inserting so concurrent key rotations,
-	// Airgap activations, Stop/Close clears, or model hiding never repopulate
-	// stale state into a freshly cleared cache.
-	if s.currentKeyVersion() != requestKeyVersion {
+	// Re-verify key version, auth policy, boundary/airgap policy, cache epoch,
+	// and model exposure immediately before inserting so concurrent key
+	// rotations, auth-mode changes, LAN revocations, Airgap activations,
+	// Stop/Close clears, or model hiding never repopulate stale state.
+	// Localhost ("local") offline continuations remain allowed while Airgap is active.
+	cfgNow, keyVerNow := s.configAndKeyVersion()
+	if keyVerNow != authCtx.keyVersion {
 		return
 	}
-	if s.isAirgapActive() {
+	if !authCtx.authenticated && (authCtx.boundary != listenerBoundaryLocal || cfgNow.EffectiveAuthRequired()) {
 		return
 	}
-	if !s.Config().IsModelExposed(canonicalModelID) {
+	if authCtx.boundary != listenerBoundaryLocal && (s.isAirgapActive() || !s.isLANEffective()) {
+		return
+	}
+	if !cfgNow.IsModelExposed(canonicalModelID) {
 		return
 	}
 	fullHistory := appendResponsesOutputMessages(baseMessages, outputItems)
-	s.responsesStore.PutIfGen(startStoreGen, respID, requestKeyVersion, boundary, canonicalModelID, fullHistory, hasImages, chainDepth, s.now())
+	s.responsesStore.PutIfEpoch(
+		authCtx.storeEpoch,
+		respID,
+		authCtx.keyVersion,
+		authCtx.boundary,
+		authCtx.authenticated,
+		canonicalModelID,
+		fullHistory,
+		hasImages,
+		chainDepth,
+		s.now(),
+	)
 }
 
 func convertResponsesInputToMessages(instructions string, rawInput json.RawMessage) ([]map[string]any, bool, error) {
@@ -1518,9 +1554,7 @@ func (s *Service) streamResponsesFromChatSSE(
 	} else if cacheCtx.shouldStore && !isLengthTrunc {
 		s.cacheCompletedResponse(
 			respID,
-			cacheCtx.keyVersion,
-			cacheCtx.storeGen,
-			boundary,
+			cacheCtx.authCtx,
 			modelID,
 			cacheCtx.baseMessages,
 			finalOutput,
