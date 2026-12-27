@@ -358,6 +358,12 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
 
   async resolveRoute(signal?: AbortSignal): Promise<GlobalDictationAsrRoute> {
     const profile = await this.#loadVoiceProfile(signal);
+    return this.#resolveRouteWithProfile(profile);
+  }
+
+  #resolveRouteWithProfile(
+    profile: GlobalDictationVoiceProfile,
+  ): GlobalDictationAsrRoute {
     const localSidecar = this.#options.discoverLocalSidecar?.() ?? null;
     const provider = profile.speechProvider.trim().toLowerCase();
 
@@ -420,7 +426,13 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
     }
 
     const profile = await this.#loadVoiceProfile(request.signal);
-    const route = await this.resolveRoute(request.signal);
+    if (request.signal.aborted) {
+      throw new GlobalDictationAsrError(
+        "aborted",
+        "Dictation transcription was cancelled.",
+      );
+    }
+    const route = this.#resolveRouteWithProfile(profile);
 
     this.#options.log?.info("global_dictation.asr_request", {
       destination: route.transcriptionDestination,

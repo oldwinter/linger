@@ -51,13 +51,60 @@ func (d *WakeDispatcher) DispatchHandoff(ctx context.Context, event HandoffDispa
 	}
 }
 
+// LookupCommittedHandoffDispatch checks whether a handoff message for
+// (tenantID, wireID, operationID) has already been committed in PostgreSQL so
+// crash-window retries reconcile sidecar state without replaying a second wake.
+func (d *WakeDispatcher) LookupCommittedHandoffDispatch(
+	ctx context.Context,
+	tenantID, wireID, operationID string,
+) (HandoffDispatchReceipt, bool, error) {
+	if d == nil {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	msgID := opsCanvasHandoffMessageID(tenantID, wireID, operationID)
+	if msgID == "" {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	if d.pool != nil {
+		return queryCommittedHandoffMessage(ctx, d.pool, tenantID, msgID)
+	}
+	if d.backend == nil {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	var (
+		receipt HandoffDispatchReceipt
+		found   bool
+	)
+	err := d.backend.WithTx(ctx, func(tx wakeTx) error {
+		var lookupErr error
+		receipt, found, lookupErr = tx.LookupCommittedHandoffMessage(ctx, tenantID, msgID)
+		return lookupErr
+	})
+	return receipt, found, err
+}
+
 func (d *WakeDispatcher) dispatchSendBackToTask(
 	ctx context.Context,
 	event HandoffDispatchEvent,
 	authorID, taskID string,
 ) (HandoffDispatchReceipt, error) {
 	var receipt HandoffDispatchReceipt
+	lockOpKey, deterministicMsgID := handoffDispatchIdempotencyKeys(event)
 	err := d.backend.WithTx(ctx, func(tx wakeTx) error {
+		if deterministicMsgID != "" {
+			if err := tx.LockHandoffDispatch(ctx, event.TenantID, event.WireID, lockOpKey); err != nil {
+				return fmt.Errorf("lock send-back dispatch %s/%s: %w", event.WireID, lockOpKey, err)
+			}
+			existing, found, err := tx.LookupCommittedHandoffMessage(ctx, event.TenantID, deterministicMsgID)
+			if err != nil {
+				return err
+			}
+			if found {
+				receipt = existing
+				return nil
+			}
+		}
+
 		meta, err := tx.LoadTaskMeta(ctx, event.TenantID, taskID)
 		if err != nil {
 			return fmt.Errorf("load send-back target task %s: %w", taskID, err)
@@ -90,7 +137,7 @@ func (d *WakeDispatcher) dispatchSendBackToTask(
 		}
 
 		body := formatHandoffMessage(event)
-		messageID, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, meta.AgentActorID, body)
+		messageID, createdAt, err := tx.PublishAuthorizedAgentWakeWithID(ctx, event.TenantID, roomID, authorID, meta.AgentActorID, body, deterministicMsgID)
 		if err != nil {
 			return err
 		}
@@ -104,6 +151,7 @@ func (d *WakeDispatcher) dispatchSendBackToTask(
 			MessageID:     messageID,
 			TargetRoomID:  roomID,
 			TargetAgentID: meta.AgentActorID,
+			DispatchedAt:  createdAt,
 		}
 		return nil
 	})
@@ -116,7 +164,22 @@ func (d *WakeDispatcher) dispatchHandoffToRoom(
 	authorID, roomID string,
 ) (HandoffDispatchReceipt, error) {
 	var receipt HandoffDispatchReceipt
+	lockOpKey, deterministicMsgID := handoffDispatchIdempotencyKeys(event)
 	err := d.backend.WithTx(ctx, func(tx wakeTx) error {
+		if deterministicMsgID != "" {
+			if err := tx.LockHandoffDispatch(ctx, event.TenantID, event.WireID, lockOpKey); err != nil {
+				return fmt.Errorf("lock handoff dispatch %s/%s: %w", event.WireID, lockOpKey, err)
+			}
+			existing, found, err := tx.LookupCommittedHandoffMessage(ctx, event.TenantID, deterministicMsgID)
+			if err != nil {
+				return err
+			}
+			if found {
+				receipt = existing
+				return nil
+			}
+		}
+
 		meta, err := tx.LoadRoomMeta(ctx, event.TenantID, roomID)
 		if err != nil {
 			return fmt.Errorf("load handoff target room %s: %w", roomID, err)
@@ -145,7 +208,7 @@ func (d *WakeDispatcher) dispatchHandoffToRoom(
 		}
 
 		body := formatHandoffMessage(event)
-		messageID, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body)
+		messageID, createdAt, err := tx.PublishAuthorizedAgentWakeWithID(ctx, event.TenantID, roomID, authorID, agentActorID, body, deterministicMsgID)
 		if err != nil {
 			return err
 		}
@@ -156,6 +219,7 @@ func (d *WakeDispatcher) dispatchHandoffToRoom(
 			MessageID:     messageID,
 			TargetRoomID:  roomID,
 			TargetAgentID: agentActorID,
+			DispatchedAt:  createdAt,
 		}
 		return nil
 	})
@@ -168,7 +232,22 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 	authorID, agentActorID string,
 ) (HandoffDispatchReceipt, error) {
 	var receipt HandoffDispatchReceipt
+	lockOpKey, deterministicMsgID := handoffDispatchIdempotencyKeys(event)
 	err := d.backend.WithTx(ctx, func(tx wakeTx) error {
+		if deterministicMsgID != "" {
+			if err := tx.LockHandoffDispatch(ctx, event.TenantID, event.WireID, lockOpKey); err != nil {
+				return fmt.Errorf("lock handoff dispatch %s/%s: %w", event.WireID, lockOpKey, err)
+			}
+			existing, found, err := tx.LookupCommittedHandoffMessage(ctx, event.TenantID, deterministicMsgID)
+			if err != nil {
+				return err
+			}
+			if found {
+				receipt = existing
+				return nil
+			}
+		}
+
 		active, err := tx.IsAgentActive(ctx, event.TenantID, agentActorID)
 		if err != nil {
 			return fmt.Errorf("load handoff target agent %s: %w", agentActorID, err)
@@ -186,7 +265,7 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 		}
 
 		body := formatHandoffMessage(event)
-		messageID, err := tx.PublishAuthorizedAgentWake(ctx, event.TenantID, roomID, authorID, agentActorID, body)
+		messageID, createdAt, err := tx.PublishAuthorizedAgentWakeWithID(ctx, event.TenantID, roomID, authorID, agentActorID, body, deterministicMsgID)
 		if err != nil {
 			return err
 		}
@@ -200,6 +279,7 @@ func (d *WakeDispatcher) dispatchHandoffToAgent(
 			MessageID:     messageID,
 			TargetRoomID:  roomID,
 			TargetAgentID: agentActorID,
+			DispatchedAt:  createdAt,
 		}
 		return nil
 	})

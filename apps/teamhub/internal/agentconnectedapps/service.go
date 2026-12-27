@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,9 @@ const (
 	pinnedToolTTL = 10 * time.Minute
 	// maxSearchLimit is the most tools Composio discovery returns per search.
 	maxSearchLimit = 50
+	// defaultSearchConcurrency bounds concurrent live connection status probes
+	// and per-app tool searches within a single Search request.
+	defaultSearchConcurrency = 6
 	// statusCheckAttemptTimeout bounds each upstream connection status probe.
 	statusCheckAttemptTimeout = 10 * time.Second
 	// statusCheckRetryDelay is the pause before one bounded retry on transient
@@ -95,6 +99,7 @@ type Service struct {
 	provider                 ToolProvider
 	logger                   *slog.Logger
 	statusCheckRetryDelay    time.Duration
+	searchConcurrency        int
 	// pinnedTools keeps fetched tool versions for pinnedToolTTL; every call
 	// otherwise waits on the same Composio lookup before it runs.
 	pinnedTools sync.Map
@@ -182,7 +187,14 @@ type Error struct {
 	// Issues name the exact request field at fault, such as a pinned tool
 	// version Composio no longer serves.
 	Issues []Issue
-	cause  error
+	// Stage names the redacted internal phase where the operation failed
+	// (such as "connection_status" or "tool_search") for structured diagnostics.
+	Stage string
+	// ConnectionCount records how many authorized connections were evaluated.
+	ConnectionCount int
+	// AppCount records how many distinct apps were evaluated.
+	AppCount int
+	cause    error
 }
 
 // Issue is one model-safe detail of an Error.
@@ -439,7 +451,12 @@ func (s *Service) mergeVirtualNativeConnectionsWithPolicy(
 	for _, selector := range s.nativeSelectors {
 		virtuals, err := selector.ListConnections(ctx, tenantID, accountID, agentActorID, connectionID, appKey)
 		if err != nil {
-			return nil, err
+			return nil, attachSearchDiagnostics(
+				mapToolError(&providerOperationError{phase: "virtual_connections", err: err}, "search"),
+				"virtual_connections",
+				len(granted),
+				distinctAppCount(granted),
+			)
 		}
 		for _, virt := range filterVirtualNativeConnections(agentType, grantStates, virtuals) {
 			if existingIDs[virt.ID] {
@@ -538,24 +555,25 @@ func callOutcome(err error) string {
 	}
 }
 
+// List returns delegated and eligible virtual connected apps for the Agent.
 func (s *Service) List(ctx context.Context, token string) ([]ConnectedApp, error) {
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil {
-		return nil, unavailableError(nil)
+		return nil, attachSearchDiagnostics(unavailableError(nil), "service_unavailable", 0, 0)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	defer tx.Rollback(ctx)
 	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, "list_connected_apps")
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "authorize")
 	}
 	connections, err := s.connections.ListGrantedAgentToolConnectionsInTx(
 		ctx, tx, authorization.AgentActorID, authorization.TenantID, "", "",
 	)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	var sponsorAccountID string
 	var grantStates map[string]virtualAppGrantState
@@ -563,21 +581,22 @@ func (s *Service) List(ctx context.Context, token string) ([]ConnectedApp, error
 	if allowVirtual {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
 		if err != nil {
-			return nil, err
+			return nil, wrapPreFilterDeadline(err, "load_connections")
 		}
 		grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
 		if err != nil {
-			return nil, err
+			return nil, wrapPreFilterDeadline(err, "load_connections")
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	if allowVirtual {
-		connections, err = s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, "", "", grantStates, connections)
-		if err != nil {
-			return nil, mapToolError(err, "search")
+		merged, mergeErr := s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, "", "", grantStates, connections)
+		if mergeErr != nil {
+			return nil, preserveOrMapStageError(mergeErr, "virtual_connections", "search", len(connections), distinctAppCount(connections))
 		}
+		connections = merged
 	}
 	result := make([]ConnectedApp, 0, len(connections))
 	for _, connection := range connections {
@@ -604,6 +623,7 @@ func ValidateSearchInput(input SearchInput) error {
 	return nil
 }
 
+// Search finds executable tools across the Agent's active connected apps.
 func (s *Service) Search(ctx context.Context, token string, input SearchInput) ([]AppTool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
@@ -617,24 +637,24 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 		return nil, err
 	}
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil || (s.provider == nil && len(s.nativeSelectors) == 0) {
-		return nil, unavailableError(nil)
+		return nil, attachSearchDiagnostics(unavailableError(nil), "service_unavailable", 0, 0)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	defer tx.Rollback(ctx)
 	authCtx := agentauth.WithConnectedAppKey(ctx, input.AppKey)
 	authorization, err := s.contexts.AuthorizeInTx(authCtx, tx, token, "search_app_tools")
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "authorize")
 	}
 	connections, err := s.connections.ListGrantedAgentToolConnectionsInTx(
 		ctx, tx, authorization.AgentActorID, authorization.TenantID,
 		input.ConnectionID, input.AppKey,
 	)
 	if err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	var sponsorAccountID string
 	var grantStates map[string]virtualAppGrantState
@@ -642,32 +662,39 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 	if allowVirtual {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
 		if err != nil {
-			return nil, err
+			return nil, wrapPreFilterDeadline(err, "load_connections")
 		}
 		grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
 		if err != nil {
-			return nil, err
+			return nil, wrapPreFilterDeadline(err, "load_connections")
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, wrapPreFilterDeadline(err, "load_connections")
 	}
 	if allowVirtual {
-		connections, err = s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, input.ConnectionID, input.AppKey, grantStates, connections)
-		if err != nil {
-			return nil, mapToolError(err, "search")
+		merged, mergeErr := s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, input.ConnectionID, input.AppKey, grantStates, connections)
+		if mergeErr != nil {
+			return nil, preserveOrMapStageError(mergeErr, "virtual_connections", "search", len(connections), distinctAppCount(connections))
 		}
+		connections = merged
 	}
 	if len(connections) == 0 {
 		return nil, &Error{Code: "app_not_connected", Message: "No active delegated connected app matches this search"}
 	}
 
+	connectionCount := len(connections)
+	appCount := distinctAppCount(connections)
 	ctx = withRouteTenantID(ctx, authorization.TenantID)
 	activeConnections, err := s.filterActiveConnections(ctx, connections)
 	if err != nil {
-		return nil, err
+		return nil, attachSearchDiagnostics(err, "connection_status", connectionCount, appCount)
 	}
-	return s.searchTools(ctx, activeConnections, input.Query, input.Limit)
+	tools, err := s.searchTools(ctx, activeConnections, input.Query, input.Limit)
+	if err != nil {
+		return nil, attachSearchDiagnostics(err, "tool_search", len(activeConnections), distinctAppCount(activeConnections))
+	}
+	return tools, nil
 }
 
 func (s *Service) liveConnectionStatus(ctx context.Context, connection externalsource.AgentToolConnection) (composio.ConnectionStatus, error) {
@@ -683,7 +710,7 @@ func (s *Service) liveConnectionStatus(ctx context.Context, connection externals
 		return status, nil
 	}
 	if s.provider == nil {
-		return "", unavailableError(nil)
+		return "", attachSearchDiagnostics(unavailableError(nil), "connection_status", 1, 1)
 	}
 	retryDelay := s.statusCheckRetryDelay
 	if retryDelay <= 0 {
@@ -737,14 +764,37 @@ func isTransientConnectionStatusError(err error) bool {
 	return true
 }
 
+func (s *Service) effectiveSearchConcurrency() int {
+	if s != nil && s.searchConcurrency > 0 {
+		return s.searchConcurrency
+	}
+	return defaultSearchConcurrency
+}
+
 func (s *Service) filterActiveConnections(ctx context.Context, connections []externalsource.AgentToolConnection) ([]externalsource.AgentToolConnection, error) {
-	activeConnections := make([]externalsource.AgentToolConnection, 0, len(connections))
-	for _, connection := range connections {
-		status, statusErr := s.liveConnectionStatus(ctx, connection)
+	if len(connections) == 0 {
+		return nil, &Error{Code: "app_not_connected", Message: "No active delegated connected app matches this search"}
+	}
+	statuses := make([]composio.ConnectionStatus, len(connections))
+	if chosen := runOrderedConcurrent(ctx, len(connections), s.effectiveSearchConcurrency(), func(itemCtx context.Context, idx int) error {
+		status, statusErr := s.liveConnectionStatus(itemCtx, connections[idx])
 		if statusErr != nil {
-			return nil, mapToolError(&providerOperationError{phase: "connection_status", err: statusErr}, "search")
+			return statusErr
 		}
-		if status == composio.ConnectionActive {
+		statuses[idx] = status
+		return nil
+	}); chosen != nil {
+		return nil, attachSearchDiagnostics(
+			mapToolError(&providerOperationError{phase: "connection_status", err: chosen}, "search"),
+			"connection_status",
+			len(connections),
+			distinctAppCount(connections),
+		)
+	}
+
+	activeConnections := make([]externalsource.AgentToolConnection, 0, len(connections))
+	for idx, connection := range connections {
+		if statuses[idx] == composio.ConnectionActive {
 			activeConnections = append(activeConnections, connection)
 		}
 	}
@@ -766,7 +816,7 @@ func (s *Service) scheduleConnectionReconcile(ctx context.Context, connection ex
 		logger.WarnContext(ctx, "schedule external connection reconcile failed",
 			"connection_id", connection.ID,
 			"revision", connection.Revision,
-			"error", err)
+			"error_class", sanitizedErrorClass(err))
 	}
 }
 
@@ -781,7 +831,7 @@ func (s *Service) Execute(ctx context.Context, token string, input ExecuteInput)
 		return Result{}, ErrInvalid
 	}
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil || (s.provider == nil && len(s.nativeSelectors) == 0) {
-		return Result{}, unavailableError(nil)
+		return Result{}, attachSearchDiagnostics(unavailableError(nil), "service_unavailable", 0, 0)
 	}
 	var attribution ExternalAttribution
 	var tenantID string
@@ -795,7 +845,7 @@ func (s *Service) Execute(ctx context.Context, token string, input ExecuteInput)
 	}
 	connection, err := authorize(ctx)
 	if err != nil {
-		return Result{}, err
+		return Result{}, wrapPreFilterDeadline(err, "authorize")
 	}
 	ctx = withRouteTenantID(ctx, tenantID)
 	reauthorized := false
@@ -822,14 +872,14 @@ func (s *Service) executeWithAttribution(
 ) (result Result, err error) {
 	connection, err := authorize(ctx)
 	if err != nil {
-		return Result{}, err
+		return Result{}, wrapPreFilterDeadline(err, "authorize")
 	}
 	defer func() {
 		s.logCall(ctx, "tools/execute", connection, input.ToolSlug, input.ToolVersion, resultOutcome(result, err), issueCodes(err)...)
 	}()
 	selection, err := s.selectNativeToolkit(ctx, connection)
 	if err != nil {
-		return Result{}, mapToolError(err, "execute")
+		return Result{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "select_toolkit", err: err}, "execute"), "select_toolkit", 1, 1)
 	}
 	guardTenant := routeTenantID(ctx)
 	activeGuardTarget := s.connectorGuardTargetPreCheck(connection, selection, input.ToolSlug, input.ToolVersion, input.Arguments)
@@ -868,7 +918,7 @@ func (s *Service) executeWithAttribution(
 	if tier == tierReadOnly {
 		inScope, err := s.discordReadInScope(ctx, connection, input.ToolSlug, input.Arguments)
 		if err != nil {
-			return Result{}, err
+			return Result{}, attachSearchDiagnostics(err, "discord_channel_lookup", 1, 1)
 		}
 		if !inScope {
 			tier = tierConfirmStrict
@@ -937,13 +987,13 @@ func (s *Service) executeWithAttribution(
 	// revision that was checked upstream. No network call holds database locks.
 	current, err := authorize(ctx)
 	if err != nil {
-		return Result{}, err
+		return Result{}, attachSearchDiagnostics(wrapPreFilterDeadline(err, "authorize"), "authorize", 1, 1)
 	}
 	if current != connection {
 		return Result{}, mapToolError(externalsource.ErrNotActive, "execute")
 	}
 	if err := ctx.Err(); err != nil {
-		return Result{}, err
+		return Result{}, attachSearchDiagnostics(wrapPreFilterDeadline(err, "authorize"), "authorize", 1, 1)
 	}
 	guardTarget := connectorGuardTargetForTier(connection.AppKey, connection.ToolkitSlug, input.ToolSlug, tier)
 	if s.outboundGuard != nil && guardTarget != "" && guardTarget != activeGuardTarget {
@@ -967,7 +1017,7 @@ func (s *Service) executeWithAttribution(
 		)
 	} else {
 		if s.provider == nil {
-			return Result{}, unavailableError(nil)
+			return Result{}, attachSearchDiagnostics(unavailableError(nil), "execute_tool", 1, 1)
 		}
 		execution, err = s.provider.ExecuteTool(
 			ctx, connection.UpstreamConnectionID, connection.UserID,
@@ -982,10 +1032,10 @@ func (s *Service) executeWithAttribution(
 	// authorization no longer works, before it calls its provider.
 	if errors.Is(err, externalsource.ErrInvalid) || errors.Is(err, externalsource.ErrNotActive) ||
 		errors.Is(err, errToolNotFound) || errors.Is(err, directgoogle.ErrBridgeUnavailable) {
-		return Result{}, mapToolError(err, "execute")
+		return Result{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "execute_tool", err: err}, "execute"), "execute_tool", 1, 1)
 	}
 	if err != nil {
-		return Result{}, dispatchedError(err)
+		return Result{}, attachSearchDiagnostics(dispatchedError(err), "execute_tool", 1, 1)
 	}
 	if !execution.Successful {
 		// Still uncertain, since the CLI must not replay it, but with the
@@ -1006,7 +1056,7 @@ func (s *Service) executeWithAttribution(
 func (s *Service) pinnedTool(ctx context.Context, connection externalsource.AgentToolConnection, slug, version, operation string) (composio.Tool, error) {
 	selection, selErr := s.selectNativeToolkit(ctx, connection)
 	if selErr != nil {
-		return composio.Tool{}, mapToolError(selErr, operation)
+		return composio.Tool{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "select_toolkit", err: selErr}, operation), "select_toolkit", 1, 1)
 	}
 	var tool composio.Tool
 	var err error
@@ -1021,9 +1071,9 @@ func (s *Service) pinnedTool(ctx context.Context, connection externalsource.Agen
 	if err != nil {
 		var domain *Error
 		if errors.As(err, &domain) {
-			return composio.Tool{}, domain
+			return composio.Tool{}, attachSearchDiagnostics(err, "get_tool", 1, 1)
 		}
-		return composio.Tool{}, mapToolError(&providerOperationError{phase: "get_tool", err: err}, operation)
+		return composio.Tool{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "get_tool", err: err}, operation), "get_tool", 1, 1)
 	}
 	if tool.Slug != slug || tool.Toolkit.Slug != connection.ToolkitSlug || !appAllowsTool(connection.AppKey, slug) {
 		return composio.Tool{}, mapToolError(errToolNotFound, operation)
@@ -1038,7 +1088,7 @@ func (s *Service) pinnedTool(ctx context.Context, connection externalsource.Agen
 // pinnedToolTTL; failed fetches are not kept.
 func (s *Service) fetchTool(ctx context.Context, slug, version string) (composio.Tool, error) {
 	if s.provider == nil {
-		return composio.Tool{}, unavailableError(nil)
+		return composio.Tool{}, attachSearchDiagnostics(unavailableError(nil), "get_tool", 1, 1)
 	}
 	key := slug + "@" + version
 	if cached, ok := s.pinnedTools.Load(key); ok && time.Since(cached.(fetchedTool).fetched) < pinnedToolTTL {
@@ -1068,12 +1118,12 @@ func (s *Service) authorizeExecution(ctx context.Context, token string, connecti
 func (s *Service) authorizeExecutionWithDetails(ctx context.Context, token string, connectionID string) (externalsource.AgentToolConnection, ExternalAttribution, string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", wrapPreFilterDeadline(err, "authorize")
 	}
 	defer tx.Rollback(ctx)
 	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, "execute_app_tool")
 	if err != nil {
-		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", wrapPreFilterDeadline(err, "authorize")
 	}
 	connection, err := s.connections.LockGrantedAgentToolConnectionInTx(ctx, tx, authorization.AgentActorID, authorization.TenantID, connectionID)
 	resolveVirtual := false
@@ -1082,25 +1132,25 @@ func (s *Service) authorizeExecutionWithDetails(ctx context.Context, token strin
 	if errors.Is(err, externalsource.ErrNotFound) && len(s.nativeSelectors) > 0 && authorization.Principal != nil && virtualNativeEligibleForAgent(authorization.Principal.AgentType) {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
 		if err != nil {
-			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", wrapPreFilterDeadline(err, "authorize")
 		}
 		if sponsorAccountID != "" {
 			grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
 			if err != nil {
-				return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+				return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", wrapPreFilterDeadline(err, "authorize")
 			}
 			resolveVirtual = true
 		}
 	} else if err != nil {
-		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(err, "execute")
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "authorize", err: err}, "execute"), "authorize", 0, 0)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", wrapPreFilterDeadline(err, "authorize")
 	}
 	if resolveVirtual {
 		virtualConn, ok, virtErr := s.resolveVirtualNativeConnection(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, connectionID)
 		if virtErr != nil {
-			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(virtErr, "execute")
+			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "virtual_connections", err: virtErr}, "execute"), "virtual_connections", 0, 0)
 		}
 		if !ok {
 			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(externalsource.ErrNotFound, "execute")
@@ -1140,7 +1190,7 @@ func (s *Service) resolveExecutionAttribution(ctx context.Context, authorization
 		authorization.ParticipantTaskID,
 	)
 	if attrErr != nil {
-		return ExternalAttribution{}, unavailableError(attrErr)
+		return ExternalAttribution{}, attachSearchDiagnostics(unavailableError(attrErr), "external_attribution", 1, 1)
 	}
 	return resolved, nil
 }
@@ -1157,63 +1207,84 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 		byApp[connection.AppKey] = append(byApp[connection.AppKey], connection)
 	}
 	sort.Strings(apps)
-	candidates := make(map[string][]AppTool, len(apps))
-	for _, app := range apps {
-		connection := byApp[app][0]
+	if len(apps) == 0 {
+		return []AppTool{}, nil
+	}
+
+	perAppTools := make([][]AppTool, len(apps))
+	if chosen := runOrderedConcurrent(ctx, len(apps), s.effectiveSearchConcurrency(), func(itemCtx context.Context, idx int) error {
+		app := apps[idx]
+		appConns := byApp[app]
+		connection := appConns[0]
 		toolkit := connection.ToolkitSlug
 		searchLimit := limit
 		if _, scoped := appToolScopes[app]; scoped {
 			// Part of what the toolkit returns falls outside the app.
 			searchLimit = maxSearchLimit
 		}
-		selection, selErr := s.selectNativeToolkit(ctx, connection)
+		selection, selErr := s.selectNativeToolkit(itemCtx, connection)
 		if selErr != nil {
-			return nil, mapToolError(selErr, "search")
+			return selErr
 		}
 		var found []composio.Tool
 		var err error
 		if selection != nil {
-			found, err = selection.SearchTools(ctx, query, searchLimit)
+			found, err = selection.SearchTools(itemCtx, query, searchLimit)
 		} else {
 			if s.provider == nil {
-				return nil, unavailableError(nil)
+				return unavailableError(nil)
 			}
-			found, err = s.provider.SearchTools(ctx, composio.ToolSearchRequest{
+			found, err = s.provider.SearchTools(itemCtx, composio.ToolSearchRequest{
 				UserID: connection.UserID, ConnectedAccountID: connection.UpstreamConnectionID,
 				ToolkitSlug: toolkit, Query: query, Limit: searchLimit,
 			})
 		}
 		if err != nil {
-			return nil, mapToolError(err, "search")
+			return err
 		}
+		available := make([]ConnectedApp, 0, len(appConns))
+		for _, conn := range appConns {
+			available = append(available, publicConnection(conn))
+		}
+		filtered := make([]AppTool, 0, min(len(found), limit))
 		for _, tool := range found {
-			if len(candidates[app]) >= limit {
+			if len(filtered) >= limit {
 				break
 			}
 			if tool.IsDeprecated || tool.Toolkit.Slug != toolkit || !toolSlugPattern.MatchString(tool.Slug) ||
 				!toolVersionPattern.MatchString(tool.Version) || !appAllowsTool(app, tool.Slug) {
 				continue
 			}
-			available := make([]ConnectedApp, 0, len(byApp[app]))
-			for _, connection := range byApp[app] {
-				available = append(available, publicConnection(connection))
-			}
-			candidates[app] = append(candidates[app], AppTool{
+			filtered = append(filtered, AppTool{
 				ToolSlug: tool.Slug, ToolVersion: tool.Version, Name: tool.Name,
 				Description: tool.Description, AppKey: app,
 				InputSchema:          sanitizeMap(tool.InputParameters),
-				AvailableConnections: available,
+				AvailableConnections: slices.Clone(available),
 			})
 		}
+		perAppTools[idx] = filtered
+		return nil
+	}); chosen != nil {
+		var domain *Error
+		if errors.As(chosen, &domain) {
+			return nil, attachSearchDiagnostics(chosen, "tool_search", len(connections), len(apps))
+		}
+		return nil, attachSearchDiagnostics(
+			mapToolError(&providerOperationError{phase: "tool_search", err: chosen}, "search"),
+			"tool_search",
+			len(connections),
+			len(apps),
+		)
 	}
+
 	tools := make([]AppTool, 0, limit)
 	for index := 0; len(tools) < limit; index++ {
 		added := false
-		for _, app := range apps {
-			if index >= len(candidates[app]) {
+		for appIdx := range apps {
+			if index >= len(perAppTools[appIdx]) {
 				continue
 			}
-			tools = append(tools, candidates[app][index])
+			tools = append(tools, perAppTools[appIdx][index])
 			added = true
 			if len(tools) == limit {
 				break
@@ -1224,6 +1295,79 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 		}
 	}
 	return tools, nil
+}
+
+func distinctAppCount(connections []externalsource.AgentToolConnection) int {
+	apps := make(map[string]struct{}, len(connections))
+	for _, connection := range connections {
+		apps[connection.AppKey] = struct{}{}
+	}
+	return len(apps)
+}
+
+func cloneDomainError(domain *Error) *Error {
+	cloned := *domain
+	if domain.Issues != nil {
+		cloned.Issues = slices.Clone(domain.Issues)
+	}
+	return &cloned
+}
+
+func attachSearchDiagnostics(err error, stage string, connectionCount, appCount int) error {
+	var domain *Error
+	if !errors.As(err, &domain) {
+		return err
+	}
+	needsStage := domain.Stage == "" && stage != ""
+	needsConns := domain.ConnectionCount == 0 && connectionCount != 0
+	needsApps := domain.AppCount == 0 && appCount != 0
+	if !needsStage && !needsConns && !needsApps {
+		return err
+	}
+	// Clone before decorating so concurrent requests sharing a provider *Error
+	// never mutate it in place.
+	cloned := cloneDomainError(domain)
+	cloned.cause = err
+	if needsStage {
+		cloned.Stage = stage
+	}
+	if needsConns {
+		cloned.ConnectionCount = connectionCount
+	}
+	if needsApps {
+		cloned.AppCount = appCount
+	}
+	return cloned
+}
+
+func preserveOrMapStageError(err error, stage, operation string, connectionCount, appCount int) error {
+	var domain *Error
+	if errors.As(err, &domain) {
+		return attachSearchDiagnostics(err, stage, connectionCount, appCount)
+	}
+	return attachSearchDiagnostics(
+		mapToolError(&providerOperationError{phase: stage, err: err}, operation),
+		stage,
+		connectionCount,
+		appCount,
+	)
+}
+
+func wrapPreFilterDeadline(err error, stage string) error {
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var domain *Error
+	if errors.As(err, &domain) {
+		return attachSearchDiagnostics(err, stage, 0, 0)
+	}
+	return &Error{
+		Code:      "internal_error",
+		Message:   "TeamHub could not complete the connected app operation",
+		Retryable: true,
+		Stage:     stage,
+		cause:     err,
+	}
 }
 
 func publicConnection(connection externalsource.AgentToolConnection) ConnectedApp {
@@ -1261,6 +1405,15 @@ func unavailableError(cause error) *Error {
 }
 
 func mapToolError(err error, operation string) *Error {
+	mapped := mapToolErrorDetail(err, operation)
+	var providerErr *providerOperationError
+	if errors.As(err, &providerErr) && providerErr.phase != "" && mapped.Stage == "" {
+		mapped.Stage = providerErr.phase
+	}
+	return mapped
+}
+
+func mapToolErrorDetail(err error, operation string) *Error {
 	switch {
 	case errors.Is(err, ErrInvalid), errors.Is(err, externalsource.ErrInvalid):
 		return &Error{Code: "invalid_input", Message: "Connected app tool input is invalid", cause: err}
@@ -1295,9 +1448,6 @@ func mapToolError(err error, operation string) *Error {
 			cause:      err,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
-	}
 	if status, ok := composio.ErrorStatus(err); ok {
 		if retryAfter, rateLimited := structuredRateLimitDetails(err, status); rateLimited {
 			return &Error{
@@ -1327,6 +1477,9 @@ func mapToolError(err error, operation string) *Error {
 		default:
 			return unavailableError(err)
 		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isNetTimeoutError(err) {
+		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
 	}
 	return &Error{Code: "internal_error", Message: "TeamHub could not complete the connected app operation", Retryable: true, cause: err}
 }

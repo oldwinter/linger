@@ -46,6 +46,7 @@ import {
 import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { parseModelsHubTab } from "@/features/settings/models-hub-lingerx/models-hub-tab";
 import {
   SettingsPage,
   SettingsPageBody,
@@ -775,9 +776,14 @@ function ComputerModels({
       if (!hasUnsavedByokChanges || switching) return false;
       if (nextLocation.pathname === "/login") return false;
       if (currentLocation.pathname !== nextLocation.pathname) return true;
+      const currentSearch = new URLSearchParams(currentLocation.search);
+      const nextSearch = new URLSearchParams(nextLocation.search);
+      if (currentSearch.get("computer") !== nextSearch.get("computer")) {
+        return true;
+      }
       return (
-        new URLSearchParams(currentLocation.search).get("computer") !==
-        new URLSearchParams(nextLocation.search).get("computer")
+        parseModelsHubTab(currentSearch.get("tab")) !==
+        parseModelsHubTab(nextSearch.get("tab"))
       );
     },
   );
