@@ -39,15 +39,20 @@ type ownerSyncState struct {
 // syncCoordinator coalesces bursts of mutation events per (tenant, owner) into
 // single debounced mirror syncs with zero idle goroutines and zero polling loops.
 type syncCoordinator struct {
-	mu              sync.Mutex
-	closed          bool
-	baseCtx         context.Context
-	cancel          context.CancelFunc
-	closeOnce       sync.Once
-	closeDone       chan struct{}
-	inFlight        int
-	owners          map[ownerKey]*ownerSyncState
-	ownerLocks      map[ownerKey]*ownerLockEntry
+	mu         sync.Mutex
+	closed     bool
+	baseCtx    context.Context
+	cancel     context.CancelFunc
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	inFlight   int
+	owners     map[ownerKey]*ownerSyncState
+	ownerLocks map[ownerKey]*ownerLockEntry
+	// runtimeStamp and runtimeOrder implement bounded best-effort write-throttling
+	// (TTL + oldest-first eviction capped at maxRuntimeStamp) to cap memory under
+	// high agent cardinality. Eviction is never a correctness dependency: if an
+	// entry is evicted early, the next runtime memory commit simply captures one
+	// extra idempotent workspace snapshot.
 	runtimeStamp    map[string]*list.Element
 	runtimeOrder    *list.List
 	maxRuntimeStamp int
@@ -79,6 +84,41 @@ func newSyncCoordinator(now func() time.Time, flush func(ctx context.Context, te
 	}
 }
 
+// beginOp atomically checks c.closed and registers an in-flight operation on
+// c.wg under c.mu. The returned opCtx inherits parent and is also canceled as
+// soon as BeginClose/Close/CloseContext cancels the coordinator lifecycle
+// context. Callers must invoke done() when the operation finishes.
+func (c *syncCoordinator) beginOp(parent context.Context) (context.Context, func(), bool) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, nil, false
+	}
+	c.inFlight++
+	c.wg.Add(1)
+	baseCtx := c.baseCtx
+	c.mu.Unlock()
+
+	opCtx, cancel := context.WithCancel(parent)
+	stopCancel := context.AfterFunc(baseCtx, cancel)
+
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			stopCancel()
+			cancel()
+			c.mu.Lock()
+			c.inFlight--
+			c.mu.Unlock()
+			c.wg.Done()
+		})
+	}
+	return opCtx, done, true
+}
+
 // lockOwner acquires the ref-counted per-owner mutex and returns an idempotent
 // unlock function that evicts the entry once no goroutine holds or awaits it.
 func (c *syncCoordinator) lockOwner(tenantID, ownerActorID string) func() {
@@ -108,8 +148,11 @@ func (c *syncCoordinator) lockOwner(tenantID, ownerActorID string) func() {
 	}
 }
 
-// ShouldCaptureRuntimeCommit throttles autonomous runtime memory snapshots to
-// at most one per RuntimeCommitMinGap per agent so rapid agent turns do not spam history.
+// ShouldCaptureRuntimeCommit applies best-effort write-throttling for autonomous
+// runtime memory snapshots to at most one per RuntimeCommitMinGap per agent so
+// rapid agent turns do not spam history. Bounded TTL and oldest-first eviction
+// cap memory; an evicted key simply performs one idempotent snapshot on its
+// next capture without affecting correctness.
 func (c *syncCoordinator) ShouldCaptureRuntimeCommit(agentActorID string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -273,8 +316,8 @@ func (c *syncCoordinator) runFlush(key ownerKey) {
 	c.flush(ctx, key.tenantID, key.ownerActorID)
 }
 
-// BeginClose stops pending timers, blocks new schedules, and cancels the
-// coordinator lifecycle context without blocking on in-flight flushes.
+// BeginClose stops pending timers, blocks new schedules and direct operations,
+// and cancels the coordinator lifecycle context without blocking on in-flight work.
 func (c *syncCoordinator) BeginClose() {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
@@ -308,8 +351,8 @@ func (c *syncCoordinator) BeginClose() {
 	})
 }
 
-// CloseContext cancels all pending timers and in-flight flushes, then waits for
-// active flush goroutines to exit or ctx to expire.
+// CloseContext cancels all pending timers, in-flight flushes, and tracked direct
+// operations, then waits for all active work to exit or ctx to expire.
 func (c *syncCoordinator) CloseContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -323,8 +366,8 @@ func (c *syncCoordinator) CloseContext(ctx context.Context) error {
 	}
 }
 
-// Close cancels all pending timers and in-flight flushes and waits until every
-// flush goroutine has exited.
+// Close cancels all pending timers, in-flight flushes, and tracked direct
+// operations and waits until every operation has exited.
 func (c *syncCoordinator) Close() {
 	_ = c.CloseContext(context.Background())
 }

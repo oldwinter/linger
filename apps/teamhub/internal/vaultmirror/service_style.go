@@ -65,7 +65,12 @@ func (s *Service) saveStyleProfileLocked(owner OwnerIdentity, markdown string) e
 
 // GetStyleProfile returns the Human owner's local writing style profile.
 func (s *Service) GetStyleProfile(ctx context.Context, accountID, tenantID string) (StyleProfileRecord, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return StyleProfileRecord{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return StyleProfileRecord{}, err
 	}
@@ -95,6 +100,12 @@ func (s *Service) GetStyleProfile(ctx context.Context, accountID, tenantID strin
 // PutStyleProfile validates, secret-scans, snapshots, saves, and mirrors the
 // Human owner's local writing style profile to profile/style-profile.md.
 func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawMarkdown string) (StyleProfileRecord, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return StyleProfileRecord{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	cleaned, err := ParseStyleProfile(rawMarkdown)
 	if err != nil {
 		return StyleProfileRecord{}, err
@@ -112,8 +123,8 @@ func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawM
 	defer unlock()
 
 	// Capture a reversible Time Machine snapshot before mutating style-profile.md.
-	if ws, wsErr := s.backend.CollectWorkspace(ctx, owner); wsErr == nil {
-		if rendered, _, redactions, rErr := s.renderWorkspace(ws); rErr == nil {
+	if ws, wsErr := s.backend.CollectWorkspace(ctx, owner); wsErr == nil && ctx.Err() == nil {
+		if rendered, _, redactions, rErr := s.renderWorkspace(ws); rErr == nil && ctx.Err() == nil {
 			recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 			policy, pErr := LoadPolicy(recoveryDir)
 			if pErr != nil {
@@ -130,6 +141,9 @@ func (s *Service) PutStyleProfile(ctx context.Context, accountID, tenantID, rawM
 				Now:          s.now().UTC(),
 			}, policy)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return StyleProfileRecord{}, err
 	}
 
 	if err := s.saveStyleProfileLocked(owner, cleaned); err != nil {

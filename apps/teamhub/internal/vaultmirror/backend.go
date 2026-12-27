@@ -313,40 +313,32 @@ func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerId
 	if b.agentRuntimeState != nil && owner.AccountID != "" && len(memoryMgmtIDs) > 0 {
 		loaded, memErr := b.loadAgentMemoriesBatch(ctx, queries, owner.TenantID, memoryMgmtIDs)
 		if memErr != nil {
-			if ctx.Err() != nil {
-				return WorkspaceSnapshotData{}, ctx.Err()
-			}
-			if b.logger != nil {
+			if b.logger != nil && !errors.Is(memErr, context.Canceled) {
 				b.logger.Warn("vaultmirror.load_agent_memory_failed", "tenant_id", owner.TenantID, "error", memErr)
 			}
-		} else {
-			memoriesByMgmtID = loaded
+			return WorkspaceSnapshotData{}, fmt.Errorf("load agent memories batch: %w", memErr)
 		}
+		memoriesByMgmtID = loaded
 	}
 
 	var lookAroundByActor map[string]LookAroundMirrorDoc
 	if b.lookAround != nil && owner.AccountID != "" && len(activeEligibleActorIDs) > 0 {
 		loaded, laErr := b.loadLookAroundConfigsBatch(ctx, queries, owner.TenantID, activeEligibleActorIDs)
 		if laErr != nil {
-			if ctx.Err() != nil {
-				return WorkspaceSnapshotData{}, ctx.Err()
-			}
-			if b.logger != nil {
+			if b.logger != nil && !errors.Is(laErr, context.Canceled) {
 				b.logger.Warn("vaultmirror.load_look_around_failed", "tenant_id", owner.TenantID, "error", laErr)
 			}
-		} else {
-			lookAroundByActor = loaded
+			return WorkspaceSnapshotData{}, fmt.Errorf("load look around configs batch: %w", laErr)
 		}
+		lookAroundByActor = loaded
 	}
 
 	routinesByActor, rErr := b.loadAgentRoutinesBatch(ctx, queries, owner.TenantID, owner.OwnerActorID, allActorIDs)
 	if rErr != nil {
-		if ctx.Err() != nil {
-			return WorkspaceSnapshotData{}, ctx.Err()
-		}
-		if b.logger != nil {
+		if b.logger != nil && !errors.Is(rErr, context.Canceled) {
 			b.logger.Warn("vaultmirror.load_routines_failed", "tenant_id", owner.TenantID, "error", rErr)
 		}
+		return WorkspaceSnapshotData{}, fmt.Errorf("load agent routines batch: %w", rErr)
 	}
 
 	var ownedMCPsByActor map[string][]httpapi.AgentMcpServer
@@ -362,43 +354,40 @@ func (b *pgAuthorityBackend) CollectWorkspace(ctx context.Context, owner OwnerId
 		if len(validActorIDs) > 0 {
 			owned, shared, mcpErr := b.loadMCPServersBatch(ctx, queries, owner.TenantID, validActorIDs)
 			if mcpErr != nil {
-				if ctx.Err() != nil {
-					return WorkspaceSnapshotData{}, ctx.Err()
-				}
-				if b.logger != nil {
+				if b.logger != nil && !errors.Is(mcpErr, context.Canceled) {
 					b.logger.Warn("vaultmirror.load_mcps_failed", "tenant_id", owner.TenantID, "error", mcpErr)
 				}
-			} else {
-				ownedMCPsByActor = owned
-				sharedMCPs = shared
-				mcpLoaded = true
+				return WorkspaceSnapshotData{}, fmt.Errorf("load agent MCP servers batch: %w", mcpErr)
 			}
+			ownedMCPsByActor = owned
+			sharedMCPs = shared
+			mcpLoaded = true
 		}
 	}
 
 	connectorsByActor, cErr := b.loadAgentConnectorKeysBatch(ctx, queries, owner.TenantID, allActorIDs)
-	if cErr != nil && ctx.Err() != nil {
-		return WorkspaceSnapshotData{}, ctx.Err()
+	if cErr != nil {
+		return WorkspaceSnapshotData{}, fmt.Errorf("load agent connector keys batch: %w", cErr)
 	}
 
 	webhooksByActor, hErr := b.loadAgentWebhookNamesBatch(ctx, queries, owner.TenantID, allActorIDs)
-	if hErr != nil && ctx.Err() != nil {
-		return WorkspaceSnapshotData{}, ctx.Err()
+	if hErr != nil {
+		return WorkspaceSnapshotData{}, fmt.Errorf("load agent webhook names batch: %w", hErr)
 	}
 
 	var skillsByActor map[string][]SkillMirrorPackage
 	if b.artifacts != nil {
 		loaded, sErr := b.loadBoundSkillsBatch(ctx, queries, owner.TenantID, allActorIDs)
 		if sErr != nil {
-			if ctx.Err() != nil {
-				return WorkspaceSnapshotData{}, ctx.Err()
-			}
-			if b.logger != nil {
+			if b.logger != nil && !errors.Is(sErr, context.Canceled) {
 				b.logger.Warn("vaultmirror.load_skills_failed", "tenant_id", owner.TenantID, "error", sErr)
 			}
-		} else {
-			skillsByActor = loaded
+			return WorkspaceSnapshotData{}, fmt.Errorf("load bound skills batch: %w", sErr)
 		}
+		skillsByActor = loaded
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkspaceSnapshotData{}, err
 	}
 
 	for _, agent := range agents {
@@ -532,6 +521,9 @@ func (b *pgAuthorityBackend) loadAgentMemoriesBatch(
 	updatedAtByID := make(map[string]time.Time, len(agentManagementIDs))
 
 	for start := 0; start < len(agentManagementIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentManagementIDs[start:min(start+chunkSize, len(agentManagementIDs))]
 		memRows, err := queries.ListVaultMirrorAgentMemories(ctx, store.ListVaultMirrorAgentMemoriesParams{
 			TenantID:           tenantID,
@@ -624,6 +616,9 @@ func (b *pgAuthorityBackend) loadLookAroundConfigsBatch(
 	chunkSize := b.chunkSize()
 	out := make(map[string]LookAroundMirrorDoc, len(agentActorIDs))
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		rows, err := queries.ListVaultMirrorAgentLookAroundConfigs(ctx, store.ListVaultMirrorAgentLookAroundConfigsParams{
 			TenantID:      tenantID,
@@ -664,6 +659,9 @@ func (b *pgAuthorityBackend) loadAgentRoutinesBatch(
 	chunkSize := b.chunkSize()
 	out := make(map[string][]RoutineMirrorItem, len(agentActorIDs))
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		chunkSet := make(map[string]struct{}, len(chunk))
 		for _, id := range chunk {
@@ -734,6 +732,9 @@ func (b *pgAuthorityBackend) loadMCPServersBatch(
 	chunkSize := b.chunkSize()
 	ownedByActor := make(map[string][]httpapi.AgentMcpServer, len(agentActorIDs))
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		rows, err := queries.ListVaultMirrorAgentOwnedMCPServers(ctx, store.ListVaultMirrorAgentOwnedMCPServersParams{
 			TenantID:      tenantID,
@@ -825,6 +826,9 @@ func (b *pgAuthorityBackend) loadAgentWebhookNamesBatch(
 	chunkSize := b.chunkSize()
 	out := make(map[string][]string, len(agentActorIDs))
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		rows, err := queries.ListVaultMirrorAgentWebhookNames(ctx, store.ListVaultMirrorAgentWebhookNamesParams{
 			TenantID:      tenantID,
@@ -852,6 +856,9 @@ func (b *pgAuthorityBackend) loadAgentConnectorKeysBatch(
 	chunkSize := b.chunkSize()
 	out := make(map[string][]string, len(agentActorIDs))
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		rows, err := queries.ListVaultMirrorAgentConnectorKeys(ctx, store.ListVaultMirrorAgentConnectorKeysParams{
 			TenantID:      tenantID,
@@ -884,6 +891,9 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 	manifestIDs := make([]string, 0)
 
 	for start := 0; start < len(agentActorIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := agentActorIDs[start:min(start+chunkSize, len(agentActorIDs))]
 		rows, err := queries.ListVaultMirrorAgentBoundSkills(ctx, store.ListVaultMirrorAgentBoundSkillsParams{
 			TenantID:      tenantID,
@@ -909,6 +919,9 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 
 	fileRowsByManifest := make(map[string][]store.ListVaultMirrorSkillPackageFilesByManifestIDsRow, len(manifestIDs))
 	for start := 0; start < len(manifestIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		chunk := manifestIDs[start:min(start+chunkSize, len(manifestIDs))]
 		fileRows, err := queries.ListVaultMirrorSkillPackageFilesByManifestIDs(ctx, store.ListVaultMirrorSkillPackageFilesByManifestIDsParams{
 			ManifestIds: chunk,
@@ -933,6 +946,9 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 		}
 		files := make(map[string][]byte, len(fileRows))
 		for _, row := range fileRows {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if row.SizeBytes < 0 || row.SizeBytes > MaxSkillMirrorFileBytes {
 				continue
 			}
@@ -942,11 +958,23 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 			}
 			obj, openErr := b.artifacts.Open(ctx, row.ObjectKey)
 			if openErr != nil {
+				if err := contextCancellationErr(ctx, openErr); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			data, readErr := io.ReadAll(io.LimitReader(obj, row.SizeBytes+1))
 			_ = obj.Close()
-			if readErr != nil || int64(len(data)) != row.SizeBytes {
+			if readErr != nil {
+				if err := contextCancellationErr(ctx, readErr); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if int64(len(data)) != row.SizeBytes {
 				continue
 			}
 			if !utf8.Valid(data) {
@@ -954,9 +982,15 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 			}
 			files[cleanRel] = data
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(files) > 0 {
 			filesByManifest[manifestID] = files
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	out := make(map[string][]SkillMirrorPackage, len(agentActorIDs))
@@ -978,6 +1012,16 @@ func (b *pgAuthorityBackend) loadBoundSkillsBatch(
 		})
 	}
 	return out, nil
+}
+
+func contextCancellationErr(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return nil
 }
 
 func (b *pgAuthorityBackend) UpdateAgentSoul(ctx context.Context, owner OwnerIdentity, agent AgentMirrorInput, parsed ParsedAgentSoul) error {

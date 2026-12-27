@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/activitysummary"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
@@ -234,64 +236,146 @@ func TestCloseContextClosesVoiceAndDocumentServices(t *testing.T) {
 	docSvc.Close()
 }
 
+type blockingActivitySummaryStub struct {
+	started     chan struct{}
+	release     chan struct{}
+	startedOnce sync.Once
+	record      func(string)
+}
+
+func (*blockingActivitySummaryStub) Batch(context.Context, activitysummary.BatchInput) (activitysummary.BatchOutput, error) {
+	return activitysummary.BatchOutput{}, nil
+}
+
+func (s *blockingActivitySummaryStub) Close() {
+	s.record("activity.close.start")
+	s.startedOnce.Do(func() { close(s.started) })
+	<-s.release
+	s.record("activity.close.done")
+}
+
 type blockingVaultMirrorStub struct {
 	stubVaultMirrorService
-	beginCalls atomic.Int32
-	closeCalls atomic.Int32
-	canceled   chan struct{}
-	release    chan struct{}
-	once       sync.Once
+	beginCalls   atomic.Int32
+	closeCalls   atomic.Int32
+	begun        chan struct{}
+	closeStarted chan struct{}
+	release      chan struct{}
+	beginOnce    sync.Once
+	closeOnce    sync.Once
+	record       func(string)
 }
 
 func (s *blockingVaultMirrorStub) BeginClose() {
 	s.beginCalls.Add(1)
-	s.once.Do(func() {
-		close(s.canceled)
-	})
+	s.record("vaultmirror.begin_close")
+	s.beginOnce.Do(func() { close(s.begun) })
 }
 
 func (s *blockingVaultMirrorStub) Close() {
-	s.BeginClose()
 	s.closeCalls.Add(1)
+	s.record("vaultmirror.close.start")
+	s.closeOnce.Do(func() { close(s.closeStarted) })
 	<-s.release
+	s.record("vaultmirror.close.done")
 }
 
 func TestCloseContextCancelsAndDrainsVaultMirrorBeforePoolClose(t *testing.T) {
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
-	vmStub := &blockingVaultMirrorStub{
-		canceled: make(chan struct{}),
-		release:  make(chan struct{}),
+
+	var eventsMu sync.Mutex
+	var events []string
+	record := func(event string) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
 	}
-	application := &App{
-		workerContext: workerCtx,
-		stopWorkers:   stopWorkers,
-		stopStreams:   func() {},
-		vaultMirror:   vmStub,
+	snapshotEvents := func() []string {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return slices.Clone(events)
 	}
 
+	activityStub := &blockingActivitySummaryStub{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		record:  record,
+	}
+	vmStub := &blockingVaultMirrorStub{
+		begun:        make(chan struct{}),
+		closeStarted: make(chan struct{}),
+		release:      make(chan struct{}),
+		record:       record,
+	}
+	application := &App{
+		workerContext:     workerCtx,
+		stopWorkers:       stopWorkers,
+		stopStreams:       func() {},
+		activitySummaries: activityStub,
+		vaultMirror:       vmStub,
+		enterpriseActivityUnreg: func() {
+			record("before_pool_close")
+		},
+	}
+
+	// Phase 1: While an earlier closer (activitySummaries.Close) is blocked,
+	// CloseContext must STILL have called vaultMirror.BeginClose immediately,
+	// without calling vaultMirror.Close yet or reaching pool close.
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer shortCancel()
 	if err := application.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("CloseContext(shortCtx) = %v, want context.DeadlineExceeded", err)
 	}
 	select {
-	case <-vmStub.canceled:
+	case <-vmStub.begun:
 	default:
-		t.Fatal("expected App.CloseContext to invoke vaultMirror BeginClose immediately")
+		t.Fatal("expected App.CloseContext to invoke vaultMirror.BeginClose immediately even while earlier closer blocks")
+	}
+	select {
+	case <-activityStub.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for activitySummaries.Close to start")
+	}
+	if vmStub.beginCalls.Load() != 1 || vmStub.closeCalls.Load() != 0 {
+		t.Fatalf("while earlier closer blocks: beginCalls=%d closeCalls=%d, want 1 and 0", vmStub.beginCalls.Load(), vmStub.closeCalls.Load())
+	}
+
+	// Phase 2: Release activitySummaries.Close; vaultMirror.Close must now start
+	// and hold closeDone / pre-pool-close until vaultMirror finishes draining.
+	close(activityStub.release)
+	select {
+	case <-vmStub.closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for vaultMirror.Close to start after activitySummaries.Close")
 	}
 	select {
 	case <-application.closeDone:
-		t.Fatal("App.CloseContext closed closeDone (and would close pool) before vaultMirror finished draining")
+		t.Fatal("App.CloseContext closed closeDone (and would close pool) before vaultMirror.Close finished draining")
 	default:
 	}
+	if slices.Contains(snapshotEvents(), "before_pool_close") {
+		t.Fatalf("reached pre-pool-close hook before vaultMirror.Close finished: events=%v", snapshotEvents())
+	}
 
+	// Phase 3: Release vaultMirror.Close; pre-pool-close and CloseContext complete in strict order.
 	close(vmStub.release)
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer drainCancel()
 	if err := application.CloseContext(drainCtx); err != nil {
 		t.Fatalf("CloseContext(drainCtx) = %v, want nil", err)
 	}
-	if vmStub.closeCalls.Load() != 1 {
-		t.Fatalf("vaultMirror Close calls = %d, want 1", vmStub.closeCalls.Load())
+	if vmStub.beginCalls.Load() != 1 || vmStub.closeCalls.Load() != 1 {
+		t.Fatalf("final counts: beginCalls=%d closeCalls=%d, want 1 and 1", vmStub.beginCalls.Load(), vmStub.closeCalls.Load())
+	}
+	wantOrder := []string{
+		"vaultmirror.begin_close",
+		"activity.close.start",
+		"activity.close.done",
+		"vaultmirror.close.start",
+		"vaultmirror.close.done",
+		"before_pool_close",
+	}
+	if got := snapshotEvents(); !slices.Equal(got, wantOrder) {
+		t.Fatalf("shutdown event order = %v, want %v", got, wantOrder)
 	}
 }

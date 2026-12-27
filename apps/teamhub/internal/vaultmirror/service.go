@@ -127,6 +127,19 @@ func (s *Service) Close() {
 	_ = s.CloseContext(context.Background())
 }
 
+func (s *Service) beginOp(ctx context.Context) (context.Context, func(), bool) {
+	if s == nil {
+		return nil, func() {}, false
+	}
+	if s.coordinator == nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return ctx, func() {}, true
+	}
+	return s.coordinator.beginOp(ctx)
+}
+
 // MirrorDirForOwner returns the isolated on-disk mirror root for one (tenant, owner).
 func (s *Service) MirrorDirForOwner(tenantID, ownerActorID string) string {
 	return filepath.Join(s.mirrorRoot, sanitizeDirSegment(tenantID), sanitizeDirSegment(ownerActorID))
@@ -139,18 +152,28 @@ func (s *Service) RecoveryDirForOwner(tenantID, ownerActorID string) string {
 
 // GetStatus returns mirror sync status, pending external edits, and recovery metrics.
 func (s *Service) GetStatus(ctx context.Context, accountID, tenantID string) (MirrorStatus, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return MirrorStatus{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return MirrorStatus{}, err
 	}
 	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
 	defer unlock()
-	return s.statusLocked(ctx, owner, nil, nil)
+	return s.statusLocked(opCtx, owner, nil, nil)
 }
 
 // UpdateSettings updates mirror auto-sync, debounce, and retention caps, pruning immediately.
 func (s *Service) UpdateSettings(ctx context.Context, accountID, tenantID string, patch PolicyPatch) (MirrorStatus, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return MirrorStatus{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return MirrorStatus{}, err
 	}
@@ -182,35 +205,51 @@ func (s *Service) UpdateSettings(ctx context.Context, accountID, tenantID string
 		return MirrorStatus{}, err
 	}
 	_, _ = PruneSnapshots(recoveryDir, saved, s.now().UTC())
-	return s.statusLocked(ctx, owner, nil, nil)
+	return s.statusLocked(opCtx, owner, nil, nil)
 }
 
 // SyncNow executes an immediate incremental mirror projection (never overwriting external edits).
 func (s *Service) SyncNow(ctx context.Context, accountID, tenantID string) (SyncResult, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SyncResult{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
 	defer unlock()
-	return s.syncLocked(ctx, owner, nil)
+	return s.syncLocked(opCtx, owner, nil)
 }
 
 // GetTree returns the live mirror file tree and per-file external edit / conflict state.
 func (s *Service) GetTree(ctx context.Context, accountID, tenantID, agentActorID string) (MirrorStatus, []TreeEntry, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return MirrorStatus{}, nil, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return MirrorStatus{}, nil, err
 	}
 	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
 	defer unlock()
 
-	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	ws, err := s.backend.CollectWorkspace(opCtx, owner)
 	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	if err := opCtx.Err(); err != nil {
 		return MirrorStatus{}, nil, err
 	}
 	rendered, _, redactions, err := s.renderWorkspace(ws)
 	if err != nil {
+		return MirrorStatus{}, nil, err
+	}
+	if err := opCtx.Err(); err != nil {
 		return MirrorStatus{}, nil, err
 	}
 	s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)
@@ -220,7 +259,7 @@ func (s *Service) GetTree(ctx context.Context, accountID, tenantID, agentActorID
 	if err != nil {
 		return MirrorStatus{}, nil, err
 	}
-	status, err := s.statusLocked(ctx, owner, rendered, entries)
+	status, err := s.statusLocked(opCtx, owner, rendered, entries)
 	if err != nil {
 		return MirrorStatus{}, nil, err
 	}
@@ -238,18 +277,23 @@ func (s *Service) GetTree(ctx context.Context, accountID, tenantID, agentActorID
 
 // GetFileDetail returns authoritative text, optional on-disk text, and unified line diff.
 func (s *Service) GetFileDetail(ctx context.Context, accountID, tenantID, relativePath string) (FileDetail, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return FileDetail{}, ErrUnavailable
+	}
+	defer done()
 	cleanRel, err := ValidateRelativePath(relativePath)
 	if err != nil {
 		return FileDetail{}, err
 	}
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return FileDetail{}, err
 	}
 	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
 	defer unlock()
 
-	ws, err := s.backend.CollectWorkspace(ctx, owner)
+	ws, err := s.backend.CollectWorkspace(opCtx, owner)
 	if err != nil {
 		return FileDetail{}, err
 	}
@@ -309,6 +353,12 @@ func (s *Service) GetFileDetail(ctx context.Context, accountID, tenantID, relati
 // ApplyExternalEdits explicitly validates, scans for secrets, captures a
 // pre_mirror_apply snapshot, and applies external disk edits back to TeamHub authority.
 func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID string, paths []string, force bool) (ApplyResult, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return ApplyResult{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return ApplyResult{}, err
@@ -471,6 +521,9 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 	}
 
 	// Fail-Closed pre_mirror_apply snapshot before mutating TeamHub authority.
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, err
+	}
 	recoveryDir := s.RecoveryDirForOwner(owner.TenantID, owner.OwnerActorID)
 	policy, err := LoadPolicy(recoveryDir)
 	if err != nil {
@@ -594,6 +647,12 @@ func (s *Service) ApplyExternalEdits(ctx context.Context, accountID, tenantID st
 // DiscardLocalEdits overwrites specified local mirror files (or all modified ones)
 // with the current authoritative TeamHub state.
 func (s *Service) DiscardLocalEdits(ctx context.Context, accountID, tenantID string, paths []string) (DiscardResult, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return DiscardResult{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return DiscardResult{}, err
@@ -650,6 +709,12 @@ func (s *Service) DiscardLocalEdits(ctx context.Context, accountID, tenantID str
 // ExportArchiveZIP builds a strictly redacted deterministic ZIP snapshot of the
 // current mirror for Web-only browser download.
 func (s *Service) ExportArchiveZIP(ctx context.Context, accountID, tenantID string) ([]byte, string, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return nil, "", ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return nil, "", err
@@ -703,11 +768,16 @@ func (s *Service) CapturePreMutationSnapshot(ctx context.Context, accountID, ten
 	if s == nil || s.recoveryRoot == "" {
 		return
 	}
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return
 	}
-	s.capturePreMutationForOwner(ctx, owner, trigger, targetAgentActorID, note)
+	s.capturePreMutationForOwner(opCtx, owner, trigger, targetAgentActorID, note)
 }
 
 // CapturePreMutationForAgentManagementID captures a throttled pre-change snapshot
@@ -716,14 +786,19 @@ func (s *Service) CapturePreMutationForAgentManagementID(ctx context.Context, ag
 	if s == nil || s.recoveryRoot == "" || strings.TrimSpace(agentManagementID) == "" {
 		return
 	}
-	owner, agentActorID, err := s.backend.ResolveOwnerByAgentManagementID(ctx, agentManagementID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	owner, agentActorID, err := s.backend.ResolveOwnerByAgentManagementID(opCtx, agentManagementID)
 	if err != nil {
 		return
 	}
 	if !s.coordinator.ShouldCaptureRuntimeCommit(agentActorID, s.now().UTC()) {
 		return
 	}
-	s.capturePreMutationForOwner(ctx, owner, trigger, agentActorID, note)
+	s.capturePreMutationForOwner(opCtx, owner, trigger, agentActorID, note)
 }
 
 // CapturePreMutationSnapshotByRoutineID resolves the authorized Human owner
@@ -732,11 +807,16 @@ func (s *Service) CapturePreMutationSnapshotByRoutineID(ctx context.Context, acc
 	if s == nil || s.recoveryRoot == "" || strings.TrimSpace(accountID) == "" || strings.TrimSpace(routineID) == "" {
 		return
 	}
-	owner, targetAgentActorID, err := s.backend.ResolveRoutineTarget(ctx, accountID, routineID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	owner, targetAgentActorID, err := s.backend.ResolveRoutineTarget(opCtx, accountID, routineID)
 	if err != nil {
 		return
 	}
-	s.capturePreMutationForOwner(ctx, owner, trigger, targetAgentActorID, note)
+	s.capturePreMutationForOwner(opCtx, owner, trigger, targetAgentActorID, note)
 }
 
 // ScheduleSync queues a coalesced debounced mirror sync for a Human owner.
@@ -744,7 +824,12 @@ func (s *Service) ScheduleSync(ctx context.Context, accountID, tenantID string) 
 	if s == nil || s.mirrorRoot == "" {
 		return
 	}
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return
 	}
@@ -757,7 +842,12 @@ func (s *Service) ScheduleSyncForAgentManagementID(ctx context.Context, agentMan
 	if s == nil || s.mirrorRoot == "" || strings.TrimSpace(agentManagementID) == "" {
 		return
 	}
-	owner, _, err := s.backend.ResolveOwnerByAgentManagementID(ctx, agentManagementID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return
+	}
+	defer done()
+	owner, _, err := s.backend.ResolveOwnerByAgentManagementID(opCtx, agentManagementID)
 	if err != nil {
 		return
 	}
@@ -795,15 +885,27 @@ func (s *Service) flushScheduledSync(ctx context.Context, tenantID, ownerActorID
 }
 
 func (s *Service) capturePreMutationForOwner(ctx context.Context, owner OwnerIdentity, trigger SnapshotTrigger, targetAgentActorID, note string) {
+	if ctx.Err() != nil {
+		return
+	}
 	unlock := s.coordinator.lockOwner(owner.TenantID, owner.OwnerActorID)
 	defer unlock()
+	if ctx.Err() != nil {
+		return
+	}
 
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	rendered, _, redactions, err := s.renderWorkspace(ws)
 	if err != nil {
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	files := mapValuesSorted(rendered)
@@ -848,12 +950,21 @@ func (s *Service) capturePreMutationForOwner(ctx context.Context, owner OwnerIde
 }
 
 func (s *Service) syncLocked(ctx context.Context, owner OwnerIdentity, forceOverwrite map[string]bool) (SyncResult, error) {
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, err
+	}
 	ws, err := s.backend.CollectWorkspace(ctx, owner)
 	if err != nil {
 		return SyncResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, err
+	}
 	rendered, agentDirs, redactions, err := s.renderWorkspace(ws)
 	if err != nil {
+		return SyncResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return SyncResult{}, err
 	}
 	s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)
@@ -894,9 +1005,15 @@ func (s *Service) statusLocked(ctx context.Context, owner OwnerIdentity, rendere
 		if wsErr != nil {
 			return MirrorStatus{}, wsErr
 		}
+		if err := ctx.Err(); err != nil {
+			return MirrorStatus{}, err
+		}
 		var redactions []RedactionFinding
 		rendered, _, redactions, err = s.renderWorkspace(ws)
 		if err != nil {
+			return MirrorStatus{}, err
+		}
+		if err := ctx.Err(); err != nil {
 			return MirrorStatus{}, err
 		}
 		s.detectOutOfBandDreamingLocked(owner, ws, rendered, redactions)

@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,16 +55,23 @@ type fakeMemoryArtifactStore struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	opens   map[string]int
+	onOpen  func(ctx context.Context, key string) (io.ReadCloser, error, bool)
 }
 
-func (s *fakeMemoryArtifactStore) Open(_ context.Context, key string) (io.ReadCloser, error) {
+func (s *fakeMemoryArtifactStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.opens == nil {
 		s.opens = make(map[string]int)
 	}
 	s.opens[key]++
+	onOpen := s.onOpen
 	data, ok := s.objects[key]
+	s.mu.Unlock()
+	if onOpen != nil {
+		if rc, err, handled := onOpen(ctx, key); handled {
+			return rc, err
+		}
+	}
 	if !ok {
 		return nil, errors.New("object not found: " + key)
 	}
@@ -72,6 +83,9 @@ type vaultMirrorFakeDB struct {
 	queryCounts  map[string]int
 	totalQueries int
 	cancelOnCall string
+	failOnQuery  string
+	failOnCall   int
+	failErr      error
 
 	agents       map[string][]store.ListVaultMirrorOwnerAgentsRow // key: tenantID+"|"+ownerActorID
 	memories     map[string][]store.AgentMemory                   // key: tenantID
@@ -87,7 +101,7 @@ type vaultMirrorFakeDB struct {
 	manifestFile map[string][]store.ListVaultMirrorSkillPackageFilesByManifestIDsRow // key: tenantID
 }
 
-func (db *vaultMirrorFakeDB) recordQuery(sql string) string {
+func (db *vaultMirrorFakeDB) recordQuery(sql string) (string, int, error) {
 	name := "unknown"
 	if after, ok := strings.CutPrefix(sql, "-- name: "); ok {
 		name, _, _ = strings.Cut(after, " ")
@@ -98,8 +112,12 @@ func (db *vaultMirrorFakeDB) recordQuery(sql string) string {
 		db.queryCounts = make(map[string]int)
 	}
 	db.queryCounts[name]++
+	callNum := db.queryCounts[name]
 	db.totalQueries++
-	return name
+	if db.failOnQuery == name && db.failErr != nil && (db.failOnCall == 0 || db.failOnCall == callNum) {
+		return name, callNum, db.failErr
+	}
+	return name, callNum, nil
 }
 
 func (db *vaultMirrorFakeDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -111,7 +129,10 @@ func (db *vaultMirrorFakeDB) QueryRow(context.Context, string, ...any) pgx.Row {
 }
 
 func (db *vaultMirrorFakeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	name := db.recordQuery(sql)
+	name, _, failErr := db.recordQuery(sql)
+	if failErr != nil {
+		return nil, failErr
+	}
 	if db.cancelOnCall == name {
 		return nil, context.Canceled
 	}
@@ -681,4 +702,248 @@ func TestCollectWorkspace_EmptyShortCircuitsAndCancellation(t *testing.T) {
 			t.Fatalf("expected 0 SQL queries on already-canceled ctx, got %d", db.totalQueries)
 		}
 	})
+}
+
+type testOwnerPGBackend struct {
+	*pgAuthorityBackend
+	owner            OwnerIdentity
+	lookAroundWrites atomic.Int32
+}
+
+func (b *testOwnerPGBackend) ResolveOwner(_ context.Context, _, _ string) (OwnerIdentity, error) {
+	return b.owner, nil
+}
+
+func (b *testOwnerPGBackend) UpdateLookAround(context.Context, OwnerIdentity, string, LookAroundMirrorDoc) error {
+	b.lookAroundWrites.Add(1)
+	return nil
+}
+
+func TestCollectWorkspace_ChunkFailurePropagatesAndAbortsSyncAndRestore(t *testing.T) {
+	t.Parallel()
+
+	owner := OwnerIdentity{TenantID: "ten_1", OwnerActorID: "owner_1", AccountID: "acc_1"}
+
+	t.Run("chunk 2 failure across every batched query propagates error", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			query   string
+			failNum int
+		}{
+			{query: "ListVaultMirrorAgentMemories", failNum: 2},
+			{query: "ListVaultMirrorAgentMemoryJournalEntries", failNum: 2},
+			{query: "ListVaultMirrorAgentMemoryLatestRevisionTimes", failNum: 2},
+			{query: "ListVaultMirrorAgentLookAroundConfigs", failNum: 2},
+			{query: "ListVaultMirrorAgentRoutines", failNum: 2},
+			{query: "ListTenantSharedMCPServers", failNum: 1},
+			{query: "ListVaultMirrorAgentOwnedMCPServers", failNum: 2},
+			{query: "ListVaultMirrorAgentConnectorKeys", failNum: 2},
+			{query: "ListVaultMirrorAgentWebhookNames", failNum: 2},
+			{query: "ListVaultMirrorAgentBoundSkills", failNum: 2},
+			{query: "ListVaultMirrorSkillPackageFilesByManifestIDs", failNum: 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.query, func(t *testing.T) {
+				t.Parallel()
+				injected := fmt.Errorf("injected failure on %s call %d", tc.query, tc.failNum)
+				db, objects := build20Agent10SkillFixture()
+				db.failOnQuery = tc.query
+				db.failOnCall = tc.failNum
+				db.failErr = injected
+				backend := &pgAuthorityBackend{
+					db:                db,
+					batchChunkSize:    7,
+					artifacts:         objects,
+					agentRuntimeState: &agentruntimestate.Service{},
+					lookAround:        &lookaround.Service{},
+					mcpServers:        &mcpserver.Service{},
+				}
+				_, err := backend.CollectWorkspace(context.Background(), owner)
+				if !errors.Is(err, injected) {
+					t.Fatalf("CollectWorkspace with failing %s call %d: err = %v, want %v", tc.query, tc.failNum, err, injected)
+				}
+			})
+		}
+	})
+
+	t.Run("chunk 2 look around failure aborts sync and restore leaving disk and snapshots intact", func(t *testing.T) {
+		t.Parallel()
+		db, objects := build20Agent10SkillFixture()
+		pgBackend := &pgAuthorityBackend{
+			db:                db,
+			batchChunkSize:    7,
+			artifacts:         objects,
+			agentRuntimeState: &agentruntimestate.Service{},
+			lookAround:        &lookaround.Service{},
+			mcpServers:        &mcpserver.Service{},
+		}
+		tb := &testOwnerPGBackend{pgAuthorityBackend: pgBackend, owner: owner}
+		mirrorRoot := t.TempDir()
+		recoveryRoot := t.TempDir()
+		fixedNow := func() time.Time { return time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC) }
+		svc := newWithBackend(tb, slog.New(slog.NewTextHandler(io.Discard, nil)), true, mirrorRoot, recoveryRoot, fixedNow)
+		t.Cleanup(svc.Close)
+
+		if _, err := svc.SyncNow(context.Background(), owner.AccountID, owner.TenantID); err != nil {
+			t.Fatalf("initial SyncNow: %v", err)
+		}
+		snap, err := svc.CreateManualSnapshot(context.Background(), owner.AccountID, owner.TenantID, "healthy baseline", "")
+		if err != nil {
+			t.Fatalf("CreateManualSnapshot: %v", err)
+		}
+
+		// Locate mirrored look_around.yaml for act_00 (chunk 1) and record its intact bytes.
+		ownerMirrorDir := svc.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+		manifest, ok, err := ReadManifest(ownerMirrorDir)
+		if err != nil || !ok {
+			t.Fatalf("ReadManifest: ok=%v err=%v", ok, err)
+		}
+		act0Dir := manifest.AgentDirs["act_00"]
+		if act0Dir == "" {
+			t.Fatal("missing mirror directory for act_00")
+		}
+		lookAroundPath := filepath.Join(ownerMirrorDir, "agents", act0Dir, "look_around.yaml")
+		beforeBytes, err := os.ReadFile(lookAroundPath)
+		if err != nil {
+			t.Fatalf("read initial look_around.yaml: %v", err)
+		}
+		if !strings.Contains(string(beforeBytes), "enabled: true") {
+			t.Fatalf("expected enabled: true in baseline look_around.yaml, got:\n%s", beforeBytes)
+		}
+
+		// Inject failure on chunk 2 of Look Around queries (chunk 1 succeeds, chunk 2 fails).
+		injected := errors.New("chunk 2 look around query failed")
+		db.mu.Lock()
+		db.queryCounts = make(map[string]int)
+		db.failOnQuery = "ListVaultMirrorAgentLookAroundConfigs"
+		db.failOnCall = 2
+		db.failErr = injected
+		db.mu.Unlock()
+
+		if _, err := svc.SyncNow(context.Background(), owner.AccountID, owner.TenantID); !errors.Is(err, injected) {
+			t.Fatalf("SyncNow on chunk 2 failure: err = %v, want %v", err, injected)
+		}
+		afterSyncBytes, err := os.ReadFile(lookAroundPath)
+		if err != nil {
+			t.Fatalf("read look_around.yaml after failed SyncNow: %v", err)
+		}
+		if !bytes.Equal(beforeBytes, afterSyncBytes) {
+			t.Fatalf("failed SyncNow modified look_around.yaml on disk:\nbefore:\n%s\nafter:\n%s", beforeBytes, afterSyncBytes)
+		}
+
+		// Reset call counter so RestoreSnapshot hits the exact same chunk-2 failure.
+		db.mu.Lock()
+		db.queryCounts = make(map[string]int)
+		db.mu.Unlock()
+
+		if _, err := svc.RestoreSnapshot(context.Background(), owner.AccountID, owner.TenantID, snap.Summary.ID, nil, ""); !errors.Is(err, injected) {
+			t.Fatalf("RestoreSnapshot on chunk 2 failure: err = %v, want %v", err, injected)
+		}
+		if got := tb.lookAroundWrites.Load(); got != 0 {
+			t.Fatalf("RestoreSnapshot mutated LookAround %d times despite chunk 2 failure, want 0", got)
+		}
+		// Safety snapshot MUST NOT be written from a partial collection.
+		page, err := svc.ListSnapshots(context.Background(), owner.AccountID, owner.TenantID, SnapshotListFilter{Limit: 10})
+		if err != nil {
+			t.Fatalf("ListSnapshots: %v", err)
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != snap.Summary.ID {
+			t.Fatalf("expected only baseline snapshot after aborted restore, got %+v", page.Items)
+		}
+		afterRestoreBytes, err := os.ReadFile(lookAroundPath)
+		if err != nil {
+			t.Fatalf("read look_around.yaml after aborted RestoreSnapshot: %v", err)
+		}
+		if !bytes.Equal(beforeBytes, afterRestoreBytes) {
+			t.Fatalf("aborted RestoreSnapshot modified look_around.yaml on disk")
+		}
+	})
+}
+
+func TestSyncNow_ContextCancelDuringLastManifestPreservesDiskMirror(t *testing.T) {
+	t.Parallel()
+
+	owner := OwnerIdentity{TenantID: "ten_1", OwnerActorID: "owner_1", AccountID: "acc_1"}
+	modes := []struct {
+		name string
+		mode string
+	}{
+		{name: "open cancels ctx and returns context.Canceled", mode: "cancel_ctx_err"},
+		{name: "open cancels ctx and returns non-context error", mode: "cancel_non_ctx_err"},
+		{name: "open cancels ctx and still returns file bytes", mode: "cancel_after_bytes"},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, objects := build20Agent10SkillFixture()
+			pgBackend := &pgAuthorityBackend{
+				db:                db,
+				artifacts:         objects,
+				agentRuntimeState: &agentruntimestate.Service{},
+				lookAround:        &lookaround.Service{},
+				mcpServers:        &mcpserver.Service{},
+			}
+			tb := &testOwnerPGBackend{pgAuthorityBackend: pgBackend, owner: owner}
+			svc := newWithBackend(tb, slog.New(slog.NewTextHandler(io.Discard, nil)), true, t.TempDir(), t.TempDir(), time.Now)
+			t.Cleanup(svc.Close)
+
+			if _, err := svc.SyncNow(context.Background(), owner.AccountID, owner.TenantID); err != nil {
+				t.Fatalf("initial SyncNow: %v", err)
+			}
+
+			ownerMirrorDir := svc.MirrorDirForOwner(owner.TenantID, owner.OwnerActorID)
+			manifest, ok, err := ReadManifest(ownerMirrorDir)
+			if err != nil || !ok {
+				t.Fatalf("ReadManifest: ok=%v err=%v", ok, err)
+			}
+			act0Dir := manifest.AgentDirs["act_00"]
+			expectedSkillFiles := make(map[string][]byte, 10)
+			for s := range 10 {
+				p := filepath.Join(ownerMirrorDir, "agents", act0Dir, "skills", fmt.Sprintf("skill-%02d", s), "SKILL.md")
+				raw, readErr := os.ReadFile(p)
+				if readErr != nil {
+					t.Fatalf("baseline skill file %s missing: %v", p, readErr)
+				}
+				expectedSkillFiles[p] = raw
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			objects.mu.Lock()
+			objects.onOpen = func(_ context.Context, key string) (io.ReadCloser, error, bool) {
+				if key != "skills/man_09/SKILL.md" {
+					return nil, nil, false
+				}
+				cancel()
+				switch tc.mode {
+				case "cancel_ctx_err":
+					return nil, context.Canceled, true
+				case "cancel_non_ctx_err":
+					return nil, errors.New("stream closed"), true
+				case "cancel_after_bytes":
+					return io.NopCloser(bytes.NewReader(objects.objects[key])), nil, true
+				default:
+					return nil, nil, false
+				}
+			}
+			objects.mu.Unlock()
+
+			_, err = svc.SyncNow(ctx, owner.AccountID, owner.TenantID)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("SyncNow after mid-manifest cancel = %v, want context.Canceled", err)
+			}
+
+			// Every previously mirrored skill file must remain untouched on disk (SyncToDisk must NOT delete them).
+			for p, want := range expectedSkillFiles {
+				got, readErr := os.ReadFile(p)
+				if readErr != nil {
+					t.Fatalf("canceled SyncNow deleted mirrored skill file %s: %v", p, readErr)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("canceled SyncNow altered mirrored skill file %s", p)
+				}
+			}
+		})
+	}
 }

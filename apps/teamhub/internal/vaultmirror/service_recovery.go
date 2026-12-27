@@ -10,7 +10,12 @@ import (
 
 // ListSnapshots lists recovery snapshots newest first with cursor pagination.
 func (s *Service) ListSnapshots(ctx context.Context, accountID, tenantID string, filter SnapshotListFilter) (SnapshotListPage, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SnapshotListPage{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return SnapshotListPage{}, err
 	}
@@ -21,6 +26,12 @@ func (s *Service) ListSnapshots(ctx context.Context, accountID, tenantID string,
 
 // CreateManualSnapshot creates an explicit user-triggered snapshot with an optional note.
 func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID, note, agentActorID string) (SnapshotDetail, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SnapshotDetail{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return SnapshotDetail{}, err
@@ -32,8 +43,14 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return SnapshotDetail{}, err
+	}
 	rendered, _, redactions, err := s.renderWorkspace(ws)
 	if err != nil {
+		return SnapshotDetail{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return SnapshotDetail{}, err
 	}
 	files := mapValuesSorted(rendered)
@@ -80,7 +97,12 @@ func (s *Service) CreateManualSnapshot(ctx context.Context, accountID, tenantID,
 
 // GetSnapshotDetail loads full metadata and asset entries for one snapshot.
 func (s *Service) GetSnapshotDetail(ctx context.Context, accountID, tenantID, snapshotID string) (SnapshotDetail, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SnapshotDetail{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
@@ -95,7 +117,12 @@ func (s *Service) GetSnapshotDetail(ctx context.Context, accountID, tenantID, sn
 
 // UpdateSnapshot updates a snapshot's note and/or pinned flag.
 func (s *Service) UpdateSnapshot(ctx context.Context, accountID, tenantID, snapshotID string, note *string, pinned *bool) (SnapshotDetail, error) {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SnapshotDetail{}, ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return SnapshotDetail{}, err
 	}
@@ -110,7 +137,12 @@ func (s *Service) UpdateSnapshot(ctx context.Context, accountID, tenantID, snaps
 
 // DeleteSnapshot removes a snapshot and sweeps unreferenced CAS blobs.
 func (s *Service) DeleteSnapshot(ctx context.Context, accountID, tenantID, snapshotID string) error {
-	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return ErrUnavailable
+	}
+	defer done()
+	owner, err := s.backend.ResolveOwner(opCtx, accountID, tenantID)
 	if err != nil {
 		return err
 	}
@@ -122,6 +154,12 @@ func (s *Service) DeleteSnapshot(ctx context.Context, accountID, tenantID, snaps
 // DiffSnapshot computes unified line-level diffs comparing a snapshot against
 // current live authority (compareTo == "" or "current") or another snapshot ID.
 func (s *Service) DiffSnapshot(ctx context.Context, accountID, tenantID, snapshotID, compareTo, pathFilter string) (SnapshotDiffResult, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return SnapshotDiffResult{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return SnapshotDiffResult{}, err
@@ -276,6 +314,12 @@ func (s *Service) DiffSnapshot(ctx context.Context, accountID, tenantID, snapsho
 // 4. Refresh local disk mirror immediately;
 // 5. Notify daemon via NotifyAgentRegistrationsChanged so runtime re-projects.
 func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snapshotID string, paths []string, agentActorID string) (RestoreResult, error) {
+	opCtx, done, ok := s.beginOp(ctx)
+	if !ok {
+		return RestoreResult{}, ErrUnavailable
+	}
+	defer done()
+	ctx = opCtx
 	owner, err := s.backend.ResolveOwner(ctx, accountID, tenantID)
 	if err != nil {
 		return RestoreResult{}, err
@@ -347,8 +391,14 @@ func (s *Service) RestoreSnapshot(ctx context.Context, accountID, tenantID, snap
 	if err != nil {
 		return RestoreResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return RestoreResult{}, err
+	}
 	liveRendered, _, liveRedactions, err := s.renderWorkspace(ws)
 	if err != nil {
+		return RestoreResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
 	}
 

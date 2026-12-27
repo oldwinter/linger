@@ -18,6 +18,8 @@ func TestCoordinator_ShutdownCancelsInFlightFlushWaitsAndIsIdempotent(t *testing
 	flushStarted := make(chan struct{})
 	flushCtxCanceled := make(chan struct{})
 	releaseFlush := make(chan struct{})
+	var startOnce sync.Once
+	var cancelOnce sync.Once
 	var flushCalls atomic.Int32
 	var activeFlushes atomic.Int32
 	var postCloseFlushes atomic.Int32
@@ -31,9 +33,9 @@ func TestCoordinator_ShutdownCancelsInFlightFlushWaitsAndIsIdempotent(t *testing
 		activeFlushes.Add(1)
 		defer activeFlushes.Add(-1)
 
-		close(flushStarted)
+		startOnce.Do(func() { close(flushStarted) })
 		<-ctx.Done()
-		close(flushCtxCanceled)
+		cancelOnce.Do(func() { close(flushCtxCanceled) })
 		<-releaseFlush
 	})
 
@@ -286,13 +288,15 @@ func TestService_CloseContextCancelsSlowBackendFlush(t *testing.T) {
 
 	started := make(chan struct{})
 	canceled := make(chan struct{})
+	var startOnce sync.Once
+	var cancelOnce sync.Once
 	baseBackend := newFakeWorkspace()
 	slowBackend := &blockingResolveBackend{
 		fakeAuthorityBackend: baseBackend,
 		onResolveByActor: func(ctx context.Context) {
-			close(started)
+			startOnce.Do(func() { close(started) })
 			<-ctx.Done()
-			close(canceled)
+			cancelOnce.Do(func() { close(canceled) })
 		},
 	}
 	svc := newWithBackend(slowBackend, slog.New(slog.NewTextHandler(io.Discard, nil)), true, t.TempDir(), t.TempDir(), time.Now)
@@ -329,4 +333,218 @@ func (b *blockingResolveBackend) ResolveOwnerByActorID(ctx context.Context, tena
 		return OwnerIdentity{}, err
 	}
 	return b.fakeAuthorityBackend.ResolveOwnerByActorID(ctx, tenantID, ownerActorID)
+}
+
+type blockingDirectBackend struct {
+	*fakeAuthorityBackend
+	block          atomic.Bool
+	closed         atomic.Bool
+	entered        chan struct{}
+	release        chan struct{}
+	activeCalls    atomic.Int32
+	canceledCalls  atomic.Int32
+	postCloseCalls atomic.Int32
+}
+
+func (b *blockingDirectBackend) intercept(ctx context.Context) error {
+	if b.closed.Load() {
+		b.postCloseCalls.Add(1)
+	}
+	b.activeCalls.Add(1)
+	defer b.activeCalls.Add(-1)
+	if b.block.Load() {
+		if b.entered != nil {
+			select {
+			case b.entered <- struct{}{}:
+			default:
+			}
+		}
+		<-ctx.Done()
+		b.canceledCalls.Add(1)
+		<-b.release
+	}
+	return ctx.Err()
+}
+
+func (b *blockingDirectBackend) ResolveOwner(ctx context.Context, accountID, tenantID string) (OwnerIdentity, error) {
+	if err := b.intercept(ctx); err != nil {
+		return OwnerIdentity{}, err
+	}
+	return b.fakeAuthorityBackend.ResolveOwner(ctx, accountID, tenantID)
+}
+
+func (b *blockingDirectBackend) ResolveOwnerByAgentManagementID(ctx context.Context, agentManagementID string) (OwnerIdentity, string, error) {
+	if err := b.intercept(ctx); err != nil {
+		return OwnerIdentity{}, "", err
+	}
+	return b.fakeAuthorityBackend.ResolveOwnerByAgentManagementID(ctx, agentManagementID)
+}
+
+func (b *blockingDirectBackend) ResolveRoutineTarget(ctx context.Context, accountID, routineID string) (OwnerIdentity, string, error) {
+	if err := b.intercept(ctx); err != nil {
+		return OwnerIdentity{}, "", err
+	}
+	return b.fakeAuthorityBackend.ResolveRoutineTarget(ctx, accountID, routineID)
+}
+
+func (b *blockingDirectBackend) CollectWorkspace(ctx context.Context, owner OwnerIdentity) (WorkspaceSnapshotData, error) {
+	if err := b.intercept(ctx); err != nil {
+		return WorkspaceSnapshotData{}, err
+	}
+	return b.fakeAuthorityBackend.CollectWorkspace(ctx, owner)
+}
+
+func TestService_CloseContextCancelsAndDrainsDirectOperationsUnderRace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("drains in-flight direct calls and rejects post-close calls", func(t *testing.T) {
+		t.Parallel()
+		const directCalls = 6
+		backend := &blockingDirectBackend{
+			fakeAuthorityBackend: newFakeWorkspace(),
+			entered:              make(chan struct{}, directCalls),
+			release:              make(chan struct{}),
+		}
+		backend.block.Store(true)
+		svc := newWithBackend(backend, slog.New(slog.NewTextHandler(io.Discard, nil)), true, t.TempDir(), t.TempDir(), time.Now)
+
+		var wg sync.WaitGroup
+		launch := func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fn()
+			}()
+		}
+		launch(func() {
+			svc.CapturePreMutationSnapshot(context.Background(), "acc_demo", "ten_demo", TriggerPreSoulEdit, "act_helper", "note")
+		})
+		launch(func() {
+			svc.CapturePreMutationForAgentManagementID(context.Background(), "am_helper", TriggerPreMemoryEdit, "note")
+		})
+		launch(func() {
+			svc.CapturePreMutationSnapshotByRoutineID(context.Background(), "acc_demo", "rem_1", TriggerPreRoutinesEdit, "note")
+		})
+		launch(func() {
+			svc.ScheduleSync(context.Background(), "acc_demo", "ten_demo")
+		})
+		launch(func() {
+			svc.ScheduleSyncForAgentManagementID(context.Background(), "am_helper")
+		})
+		var syncErr atomic.Value
+		launch(func() {
+			if _, err := svc.SyncNow(context.Background(), "acc_demo", "ten_demo"); err != nil {
+				syncErr.Store(err)
+			}
+		})
+
+		for range directCalls {
+			select {
+			case <-backend.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for direct operations to enter backend")
+			}
+		}
+
+		// Short CloseContext must cancel all 6 direct op contexts and wait until release.
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer shortCancel()
+		if err := svc.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext(shortCtx) = %v, want context.DeadlineExceeded", err)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for backend.canceledCalls.Load() < directCalls && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := backend.canceledCalls.Load(); got != directCalls {
+			t.Fatalf("canceled direct ops = %d, want %d", got, directCalls)
+		}
+
+		// Releasing blocked calls lets CloseContext complete cleanly with zero active ops.
+		close(backend.release)
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer drainCancel()
+		if err := svc.CloseContext(drainCtx); err != nil {
+			t.Fatalf("CloseContext(drainCtx) = %v, want nil", err)
+		}
+		if got := backend.activeCalls.Load(); got != 0 {
+			t.Fatalf("activeCalls after CloseContext = %d, want 0", got)
+		}
+		wg.Wait()
+		if gotErr, _ := syncErr.Load().(error); !errors.Is(gotErr, context.Canceled) {
+			t.Fatalf("in-flight SyncNow err = %v, want context.Canceled", gotErr)
+		}
+
+		// Mark backend closed and prove ZERO post-close direct or request calls touch the DB.
+		backend.block.Store(false)
+		backend.closed.Store(true)
+		svc.CapturePreMutationSnapshot(context.Background(), "acc_demo", "ten_demo", TriggerPreSoulEdit, "act_helper", "after")
+		svc.CapturePreMutationForAgentManagementID(context.Background(), "am_helper", TriggerPreMemoryEdit, "after")
+		svc.CapturePreMutationSnapshotByRoutineID(context.Background(), "acc_demo", "rem_1", TriggerPreRoutinesEdit, "after")
+		svc.ScheduleSync(context.Background(), "acc_demo", "ten_demo")
+		svc.ScheduleSyncForAgentManagementID(context.Background(), "am_helper")
+		if _, err := svc.SyncNow(context.Background(), "acc_demo", "ten_demo"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("post-close SyncNow err = %v, want ErrUnavailable", err)
+		}
+		if _, err := svc.GetStatus(context.Background(), "acc_demo", "ten_demo"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("post-close GetStatus err = %v, want ErrUnavailable", err)
+		}
+		if _, err := svc.RestoreSnapshot(context.Background(), "acc_demo", "ten_demo", "snap_1", nil, ""); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("post-close RestoreSnapshot err = %v, want ErrUnavailable", err)
+		}
+		if _, err := svc.GetStyleProfile(context.Background(), "acc_demo", "ten_demo"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("post-close GetStyleProfile err = %v, want ErrUnavailable", err)
+		}
+		if _, err := svc.PutStyleProfile(context.Background(), "acc_demo", "ten_demo", "concise"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("post-close PutStyleProfile err = %v, want ErrUnavailable", err)
+		}
+		if got := backend.postCloseCalls.Load(); got != 0 {
+			t.Fatalf("postCloseCalls = %d, want 0", got)
+		}
+	})
+
+	t.Run("concurrent direct calls racing CloseContext never hit backend after CloseContext returns", func(t *testing.T) {
+		t.Parallel()
+		for iter := range 15 {
+			backend := &blockingDirectBackend{
+				fakeAuthorityBackend: newFakeWorkspace(),
+			}
+			svc := newWithBackend(backend, slog.New(slog.NewTextHandler(io.Discard, nil)), true, t.TempDir(), t.TempDir(), time.Now)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for g := range 8 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-start
+					for j := range 20 {
+						switch (id + j) % 4 {
+						case 0:
+							svc.CapturePreMutationSnapshot(context.Background(), "acc_demo", "ten_demo", TriggerPreSoulEdit, "act_helper", "race")
+						case 1:
+							svc.ScheduleSync(context.Background(), "acc_demo", "ten_demo")
+						case 2:
+							svc.ScheduleSyncForAgentManagementID(context.Background(), "am_helper")
+						case 3:
+							_, _ = svc.GetStatus(context.Background(), "acc_demo", "ten_demo")
+						}
+					}
+				}(g)
+			}
+
+			close(start)
+			time.Sleep(time.Millisecond)
+			if err := svc.CloseContext(context.Background()); err != nil {
+				t.Fatalf("iter %d CloseContext: %v", iter, err)
+			}
+			backend.closed.Store(true)
+			wg.Wait()
+
+			if got := backend.postCloseCalls.Load(); got != 0 {
+				t.Fatalf("iter %d: %d backend calls occurred after CloseContext returned", iter, got)
+			}
+		}
+	})
 }
