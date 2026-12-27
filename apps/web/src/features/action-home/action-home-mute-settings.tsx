@@ -170,6 +170,7 @@ function ActionHomeMuteSettingsConnected({
         >
           {manager.rules.map((rule) => {
             const label = localizeActionHomeMuteLabel(rule, t);
+            const ariaTarget = compactAriaTarget(label);
             const parsedMutedAt = rule.muted_at
               ? new Date(rule.muted_at)
               : null;
@@ -206,10 +207,8 @@ function ActionHomeMuteSettingsConnected({
                 </div>
                 <Button
                   aria-label={
-                    compactAriaTarget(label)
-                      ? t(uxa.restoreMutedRuleTarget, {
-                          target: compactAriaTarget(label),
-                        })
+                    ariaTarget
+                      ? t(uxa.restoreMutedRuleTarget, { target: ariaTarget })
                       : undefined
                   }
                   data-testid={`action-home-unmute-${rule.rule_key}`}
