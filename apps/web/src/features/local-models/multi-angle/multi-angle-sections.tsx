@@ -47,6 +47,17 @@ import { formatOcrProviderLabel } from "./ocr-queries";
 import { OcrTesterCard } from "./ocr-tester-card";
 import { VadStatusCard } from "./vad-status-card";
 
+function isNonNullObject<T extends object>(
+  value: T | null | undefined,
+): value is T {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+
 function voiceSettingsPath(tenantId: string) {
   return `/t/${tenantId}/settings/voice`;
 }
@@ -420,7 +431,9 @@ export function useVoiceModelCounts({
     ? visibleLocalSpeechModels(speechQuery.data.models ?? [])
     : null;
   const ttsModels = ttsQuery.data?.available
-    ? (ttsQuery.data.models ?? [])
+    ? (Array.isArray(ttsQuery.data.models) ? ttsQuery.data.models : []).filter(
+        isNonNullObject,
+      )
     : null;
 
   return {
@@ -887,7 +900,10 @@ export function MultiAngleMultimodalPanel({
   readonly readOnly: boolean;
 }) {
   const t = useT();
-  const engines = (liveStatus?.engines ?? []).filter((eng) => {
+  const engines = (
+    Array.isArray(liveStatus?.engines) ? liveStatus.engines : []
+  ).filter((eng) => {
+    if (!isNonNullObject(eng)) return false;
     if (focus === "all") return true;
     if (focus === "retrieval") {
       return eng.modality === "retrieval" || eng.id === "onnx-runtime";
@@ -897,7 +913,10 @@ export function MultiAngleMultimodalPanel({
     }
     return eng.modality === "image" || eng.modality === "video";
   });
-  const models = (liveStatus?.models ?? []).filter((mdl) => {
+  const models = (
+    Array.isArray(liveStatus?.models) ? liveStatus.models : []
+  ).filter((mdl) => {
+    if (!isNonNullObject(mdl)) return false;
     if (focus === "all") return true;
     if (focus === "retrieval") return mdl.modality === "retrieval";
     if (focus === "ocr") return mdl.modality === "ocr";

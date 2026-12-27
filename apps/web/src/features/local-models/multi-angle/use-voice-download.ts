@@ -45,6 +45,17 @@ export interface VoiceDownloadHint {
   onRecheck?: () => void;
 }
 
+function isNonNullObject<T extends object>(
+  value: T | null | undefined,
+): value is T {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+
 function needsDownload(model: VoiceModel) {
   return model.state === "absent" || model.state === "failed";
 }
@@ -62,8 +73,11 @@ export function useVoiceDownload(
   const t = useT();
   const { client } = useTeamHubRuntime();
   const airgap = useAirgap();
-  const computer = view?.computer;
-  const host = computer?.host;
+  const safeView = isNonNullObject(view) ? view : undefined;
+  const computer = isNonNullObject(safeView?.computer)
+    ? safeView.computer
+    : undefined;
+  const host = isNonNullObject(computer?.host) ? computer.host : undefined;
   const offline = computerOffline || computer?.status === "offline";
   const matches =
     !!tenantId.trim() &&
@@ -83,13 +97,13 @@ export function useVoiceDownload(
       matches &&
       !offline &&
       !airgap.enabled &&
-      view?.viewer_is_owner === true &&
-      view.available &&
+      safeView?.viewer_is_owner === true &&
+      safeView.available &&
       isHostAppleSilicon(host) &&
-      Array.isArray(view.models) &&
-      view.models.some(
+      Array.isArray(safeView.models) &&
+      safeView.models.some(
         (model) =>
-          model &&
+          isNonNullObject(model) &&
           needsDownload(model) &&
           getPhase3VoiceModelMeta(model.id)?.appleSiliconOnly,
       ),
@@ -106,7 +120,12 @@ export function useVoiceDownload(
           target,
           { target_type: "engine", target_id: "mlx-audio", action: "install" },
         );
-        if (!result.accepted || result.status.computer_id !== target)
+        if (
+          !isNonNullObject(result) ||
+          !result.accepted ||
+          !isNonNullObject(result.status) ||
+          result.status.computer_id !== target
+        )
           throw new Error("Voice installation not confirmed");
         queryClient.setQueryData(options.queryKey, result.status);
       } else if (action === "host") {
@@ -132,15 +151,15 @@ export function useVoiceDownload(
   });
 
   return (model: VoiceModel): VoiceDownloadHint | undefined => {
-    if (!needsDownload(model)) return;
+    if (!isNonNullObject(model) || !needsDownload(model)) return;
     const block = (message: string) => ({ blocked: true, message });
     if (!matches) return block(t(m.downloadUnknown));
     if (airgap.enabled) return block(t(m.downloadAirgap));
     if (offline) return block(t(m.downloadOffline));
     const meta = getPhase3VoiceModelMeta(model.id);
     if (!meta?.appleSiliconOnly) return;
-    if (!view?.available) return block(t(m.downloadUnknown));
-    if (!view.viewer_is_owner) return block(t(m.downloadOwner));
+    if (!safeView?.available) return block(t(m.downloadUnknown));
+    if (!safeView.viewer_is_owner) return block(t(m.downloadOwner));
     // Host restrictions and their guidance also apply to installed models.
     const hostSupport = appleSiliconSupport(host);
     if (hostSupport === false) return;
@@ -168,14 +187,25 @@ export function useVoiceDownload(
     };
     if (capabilities.isLoading || pending) return block(t(m.downloadChecking));
     const status = capabilities.data;
-    if (capabilities.isError || !status || status.computer_id !== computerId) {
+    if (
+      capabilities.isError ||
+      !isNonNullObject(status) ||
+      status.computer_id !== computerId
+    ) {
       return recheck(t(m.downloadUnknown));
     }
     if (!status.online) return recheck(t(m.downloadOffline));
     if (!status.available) return recheck(t(m.downloadUnknown));
-    const engine = status.engines?.find((item) => item.id === meta.engineKind);
-    const catalogModel = status.models?.find(
-      (item) => item.id === model.id && item.engine === meta.engineKind,
+    const engines = Array.isArray(status.engines) ? status.engines : [];
+    const models = Array.isArray(status.models) ? status.models : [];
+    const engine = engines.find(
+      (item) => isNonNullObject(item) && item.id === meta.engineKind,
+    );
+    const catalogModel = models.find(
+      (item) =>
+        isNonNullObject(item) &&
+        item.id === model.id &&
+        item.engine === meta.engineKind,
     );
     if (
       status.management_available === false ||

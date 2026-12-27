@@ -42,6 +42,17 @@ import {
 const ONNX_ENGINE_ID = "onnx-runtime";
 const PP_OCRV6_MODEL_ID = "pp-ocrv6-medium";
 
+function isNonNullObject<T extends object>(
+  value: T | null | undefined,
+): value is T {
+  return (
+    value !== null &&
+    value !== undefined &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  );
+}
+
 interface SelectedImageFile {
   readonly base64: string;
   readonly mimeType: string;
@@ -188,11 +199,15 @@ export function OcrTesterCard({
   }, []);
 
   const onnxEngine: LocalMultimodalEngineView | undefined = (
-    liveStatus?.engines ?? []
-  ).find((eng) => eng.id === ONNX_ENGINE_ID);
+    Array.isArray(liveStatus?.engines) ? liveStatus.engines : []
+  ).find((eng) => isNonNullObject(eng) && eng.id === ONNX_ENGINE_ID);
   const ocrModel: LocalMultimodalModelView | undefined = (
-    liveStatus?.models ?? []
-  ).find((mdl) => mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr");
+    Array.isArray(liveStatus?.models) ? liveStatus.models : []
+  ).find(
+    (mdl) =>
+      isNonNullObject(mdl) &&
+      (mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr"),
+  );
 
   const engineInstalled = Boolean(
     liveStatus?.ocr?.engine_ready ?? onnxEngine?.installed,
