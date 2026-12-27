@@ -2338,4 +2338,162 @@ describe("Ops Canvas Track A Wave A2b — Project Context Zones & Dynamic Permis
       resetLanguageForTest();
     }
   });
+
+  it("interpolates mobile zone card room/agent/ref counts without literal placeholders even when server counts are missing (en and zh-CN)", async () => {
+    mockMediaQueries({ mobile: true });
+    const runtime = createTestTeamHubRuntime();
+    let payloadVariant: "partial" | "plural" = "partial";
+
+    const launchZone = makeZone({
+      memberAgentIds: ["agent-1"],
+      memberRoomIds: ["room-1"],
+      sharedWikiRefs: [
+        {
+          documentId: "doc-1",
+          kind: "document",
+          readOnly: true,
+          refId: "ref-1",
+          title: "ADR 1",
+        },
+        {
+          documentId: "doc-2",
+          kind: "document",
+          readOnly: true,
+          refId: "ref-2",
+          title: "ADR 2",
+        },
+        {
+          kind: "wiki_page",
+          readOnly: true,
+          refId: "ref-3",
+          title: "release/checklist.md",
+          wikiPageKey: "release/checklist.md",
+        },
+        {
+          kind: "wiki_page",
+          readOnly: true,
+          refId: "ref-4",
+          title: "ops/runbook.md",
+          wikiPageKey: "ops/runbook.md",
+        },
+      ],
+      title: "Launch War Room",
+      zoneId: "pzone_launch",
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makeZoneSnapshot({ zones: [launchZone] }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/mobile-outline",
+      () => ({
+        activeItems: [],
+        counts: {
+          activeItemCount: 0,
+          needsYouCount: 0,
+          pausedZoneCount: 0,
+          truncated: false,
+          zoneCount: 1,
+        },
+        generatedAt: "2026-12-26T10:05:00Z",
+        needsYouApprovals: [],
+        revision: "rev-mobile-counts",
+        sectionOrder: ["needs_you_approvals", "zones", "active_items"],
+        zones: [
+          payloadVariant === "partial"
+            ? {
+                color: "#2563EB",
+                items: [
+                  {
+                    kind: "room",
+                    nodeId: "room:room-1",
+                    roomId: "room-1",
+                    status: "working",
+                    summary: "Coordinating release",
+                    title: "Release Room",
+                    updatedAt: "2026-12-26T10:04:00Z",
+                  },
+                  {
+                    agentId: "agent-1",
+                    kind: "agent",
+                    nodeId: "agent:agent-1",
+                    status: "working",
+                    summary: "Running QA",
+                    title: "QA Reviewer",
+                    updatedAt: "2026-12-26T10:05:00Z",
+                  },
+                ],
+                memberAgentCount: null,
+                memberRoomCount: undefined,
+                paused: false,
+                redLightCount: undefined,
+                sharedWikiRefCount: undefined,
+                title: "Launch War Room",
+                zoneId: "pzone_launch",
+              }
+            : {
+                activeMemberCount: 5,
+                color: "#2563EB",
+                items: [],
+                memberAgentCount: 3,
+                memberRoomCount: 2,
+                paused: false,
+                redLightCount: 0,
+                sharedWikiRefCount: 4,
+                title: "Launch War Room",
+                zoneId: "pzone_launch",
+              },
+        ],
+      }),
+    );
+
+    try {
+      // 1. English singular fallback from malformed/partial counts -> "1 Room · 1 Agent · 4 RO"
+      resetLanguageForTest();
+      const first = renderStrictCanvas({ runtime, simple: false });
+      const metaEn = await screen.findByTestId(
+        "ops-canvas-mobile-zone-meta-pzone_launch",
+      );
+      expect(metaEn.textContent).toBe("1 Room · 1 Agent · 4 RO");
+      expect(metaEn.textContent).not.toMatch(/\{[^}]+\}/);
+      first.view.unmount();
+
+      // 2. English plural counts -> "2 Rooms · 3 Agents · 4 RO"
+      payloadVariant = "plural";
+      const second = renderStrictCanvas({ runtime, simple: false });
+      const metaEnPlural = await screen.findByTestId(
+        "ops-canvas-mobile-zone-meta-pzone_launch",
+      );
+      expect(metaEnPlural.textContent).toBe("2 Rooms · 3 Agents · 4 RO");
+      expect(metaEnPlural.textContent).not.toMatch(/\{[^}]+\}/);
+      second.view.unmount();
+
+      // 3. zh-CN Everyday & Engineering -> zero literal "{count}" placeholders
+      payloadVariant = "partial";
+      await setLanguage("zh-CN");
+      const third = renderStrictCanvas({ runtime, simple: true });
+      const metaZhSimple = await screen.findByTestId(
+        "ops-canvas-mobile-zone-meta-pzone_launch",
+      );
+      expect(metaZhSimple.textContent).toBe(
+        "1 \u4e2a Room \u00b7 1 \u4f4d\u52a9\u624b \u00b7 4 \u4efd\u53ea\u8bfb",
+      );
+      expect(metaZhSimple.textContent).not.toMatch(/\{[^}]+\}/);
+      third.view.unmount();
+
+      const fourth = renderStrictCanvas({ runtime, simple: false });
+      const metaZhEng = await screen.findByTestId(
+        "ops-canvas-mobile-zone-meta-pzone_launch",
+      );
+      expect(metaZhEng.textContent).toBe(
+        "1 \u4e2a Room \u00b7 1 \u4e2a Agent \u00b7 4 \u4efd\u53ea\u8bfb",
+      );
+      expect(metaZhEng.textContent).not.toMatch(/\{[^}]+\}/);
+      fourth.view.unmount();
+    } finally {
+      resetLanguageForTest();
+      mockMediaQueries({ mobile: false });
+    }
+  });
 });
