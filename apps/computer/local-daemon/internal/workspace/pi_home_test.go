@@ -10,6 +10,7 @@ import (
 )
 
 func TestPiSourceRetainsManagedProfileAndHostEnv(t *testing.T) {
+	t.Parallel()
 	user := t.TempDir()
 	managedDir := filepath.Join(user, "pi-home", ".pi", "agent")
 	source := map[string]string{
@@ -37,6 +38,7 @@ func TestPiSourceRetainsManagedProfileAndHostEnv(t *testing.T) {
 }
 
 func TestPiSourceRejectsMissingAgentDirInsteadOfUsingPersonalHome(t *testing.T) {
+	t.Parallel()
 	user := t.TempDir()
 	if _, err := PiSourceEnvironment(map[string]string{"HOME": user}); err == nil {
 		t.Fatal("PiSourceEnvironment unexpectedly fell back to ~/.pi/agent")
@@ -44,6 +46,7 @@ func TestPiSourceRejectsMissingAgentDirInsteadOfUsingPersonalHome(t *testing.T) 
 }
 
 func TestPiHomesIsolateContextsAndReleaseClaims(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	identity := RuntimeHomeIdentity{TenantID: "tenant", OwnerActorID: "owner", AgentID: "agent", ScopeID: "room-a", ProviderType: "pi"}
 	first, err := PreparePiRuntimeHome(t.Context(), root, identity)
@@ -76,6 +79,7 @@ func TestPiHomesIsolateContextsAndReleaseClaims(t *testing.T) {
 }
 
 func TestPiConfigDigestFollowsSettingsAndModelsOnly(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	environment := map[string]string{"PI_CODING_AGENT_DIR": dir}
 	digest := func() string {
@@ -112,6 +116,7 @@ func TestPiConfigDigestFollowsSettingsAndModelsOnly(t *testing.T) {
 }
 
 func TestPreparePiExternalGatewayOverlayRejectsSymlinksAndOversizedFiles(t *testing.T) {
+	t.Parallel()
 	t.Run("rejects oversized models.json and settings.json", func(t *testing.T) {
 		srcModels := t.TempDir()
 		oversized := bytes.Repeat([]byte("a"), 512*1024+16)

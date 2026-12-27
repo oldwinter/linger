@@ -42,6 +42,7 @@ func newCuaTestOperation(t *testing.T, open func(context.Context, *operation) (*
 }
 
 func TestEnsureCuaConcurrentFirstCallsOpenOnce(t *testing.T) {
+	t.Parallel()
 	var opens atomic.Int32
 	release := make(chan struct{})
 	open := fakeCuaOpen(&opens, nil)
@@ -76,6 +77,7 @@ func TestEnsureCuaConcurrentFirstCallsOpenOnce(t *testing.T) {
 }
 
 func TestEnsureCuaRetriesAfterFailedOpenWithCleanClose(t *testing.T) {
+	t.Parallel()
 	var opens atomic.Int32
 	openErr := errors.New("tools/list failed")
 	op := newCuaTestOperation(t, func(ctx context.Context, op *operation) (*cuaSession, []tool, error) {
@@ -103,6 +105,7 @@ func TestEnsureCuaRetriesAfterFailedOpenWithCleanClose(t *testing.T) {
 }
 
 func TestEnsureCuaCancelledFirstCallDoesNotPoisonLaterCalls(t *testing.T) {
+	t.Parallel()
 	var opens atomic.Int32
 	op := newCuaTestOperation(t, fakeCuaOpen(&opens, nil))
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -123,6 +126,7 @@ func TestEnsureCuaCancelledFirstCallDoesNotPoisonLaterCalls(t *testing.T) {
 }
 
 func TestEnsureCuaUnconfirmedFailedCleanupKeepsSessionForClose(t *testing.T) {
+	t.Parallel()
 	var opens atomic.Int32
 	openErr := errors.New("initialize failed")
 	cleanupErr := errors.New("child still active")
@@ -149,6 +153,7 @@ func TestEnsureCuaUnconfirmedFailedCleanupKeepsSessionForClose(t *testing.T) {
 }
 
 func TestEnsureCuaReopensAfterTheServiceExits(t *testing.T) {
+	t.Parallel()
 	exited := exec.Command("/bin/sh", "-c", "exit 0")
 	if err := exited.Run(); err != nil {
 		t.Skip(err)

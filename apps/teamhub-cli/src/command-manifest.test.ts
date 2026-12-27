@@ -523,4 +523,29 @@ describe("command manifest", () => {
       }
     }
   });
+
+  it("forces judge on webhook check when --sample-file or --filters-file is supplied", () => {
+    const entry = find("webhook", "check");
+    expect(entry?.approval).toBe("allow");
+    expect(entry?.judge_flags).toEqual(["--sample-file", "--filters-file"]);
+
+    const def = commandDefinitions.find(
+      (item) => item.command.join(" ") === "webhook check",
+    )!;
+    expect(
+      resolveCommandApprovalForArgs(def, ["wh_1", "--payload", '{"ok":true}']),
+    ).toBe("allow");
+    for (const fileArgs of [
+      ["wh_1", "--sample-file", "/etc/hosts"],
+      ["wh_1", "--sample-file=/etc/hosts"],
+      ["wh_1", "--SAMPLE-FILE", "secret.json"],
+      ["wh_1", "--filters-file", "filters.json"],
+      ["wh_1", "--filters-file=filters.json"],
+    ]) {
+      expect(
+        resolveCommandApprovalForArgs(def, fileArgs),
+        fileArgs.join(" "),
+      ).toBe("judge");
+    }
+  });
 });

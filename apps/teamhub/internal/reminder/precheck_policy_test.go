@@ -7,6 +7,7 @@ import (
 )
 
 func TestRoutinePrecheckPolicyOnCreateAndUpdate(t *testing.T) {
+	t.Parallel()
 	svc := New(nil)
 	minutes := 10
 	check := func(cmd string, wantErr bool) {
@@ -36,6 +37,7 @@ func TestRoutinePrecheckPolicyOnCreateAndUpdate(t *testing.T) {
 }
 
 func TestRoutineRejectsRedactedEventRuleFields(t *testing.T) {
+	t.Parallel()
 	for _, rule := range []EventRule{
 		{WebhookID: "[redacted]"}, {Subject: "token=[redacted]"}, {Contains: "prefix[redacted]suffix"},
 		{In: []string{"[redacted]"}}, {From: []string{"[redacted]"}}, {Except: []string{"[redacted]"}},

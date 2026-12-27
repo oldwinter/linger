@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   RuntimeContext,
   TeamHubRuntimeStateClient,
@@ -489,6 +489,11 @@ const advanceTimeWithIO = async (
 };
 
 describe("Issue #1999 per-runtime availability and atomic waiting convergence", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   it("Scenario 1: isolates ready codex from unready antigravity across T=120s (>94s) with zero residency churn, then restores and delivers once", async () => {
     vi.useFakeTimers({
       ...FAKE_TIMER_OPTIONS,

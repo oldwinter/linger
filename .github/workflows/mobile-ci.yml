@@ -482,8 +482,9 @@ jobs:
             --variant release \
             --abi arm64-v8a \
             --libs-dir app/build/intermediates/voice-pack-libs/arm64-v8a
-          # Package and verify the signed infer_pack_base_arm64 Split APK (pinned v0.1.0 native runtime).
+          # Package and verify signed infer_pack_base_arm64 and infer_pack_hexagon_arm64 Split APKs (pinned v0.3.0).
           bash ../scripts/build-android-infer-pack.sh \
+            --pack all \
             --variant release \
             --abi arm64-v8a
       - name: Verify slim release APK & Voice Pack Split APK (native libs, 16 KB zipalign, signature)
@@ -509,7 +510,7 @@ jobs:
 
           ip_apks=(mobile/android/app/build/outputs/infer-pack/release/lingerx-android-infer-pack-base-arm64-v8a-*.apk)
           if [ "${#ip_apks[@]}" -ne 1 ] || [ ! -f "${ip_apks[0]}" ]; then
-            echo "ERROR: expected exactly one Infer Pack Split APK, found ${#ip_apks[@]}" >&2
+            echo "ERROR: expected exactly one Base Infer Pack Split APK, found ${#ip_apks[@]}" >&2
             exit 1
           fi
           ip_apk="${ip_apks[0]}"
@@ -517,6 +518,17 @@ jobs:
           bash mobile/scripts/check-hybrid-v2.sh --verify-infer-pack "$ip_apk" arm64-v8a
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$ip_apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$ip_apk"
+
+          hex_apks=(mobile/android/app/build/outputs/infer-pack/release/lingerx-android-infer-pack-hexagon-arm64-v8a-*.apk)
+          if [ "${#hex_apks[@]}" -ne 1 ] || [ ! -f "${hex_apks[0]}" ]; then
+            echo "ERROR: expected exactly one Hexagon Infer Pack Split APK, found ${#hex_apks[@]}" >&2
+            exit 1
+          fi
+          hex_apk="${hex_apks[0]}"
+          ls -lh "$hex_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-hexagon-pack "$hex_apk" arm64-v8a
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$hex_apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$hex_apk"
 
   # Reports the top-level Android build/test check name from the parallel debug
   # and release jobs. When mobile paths changed, both must succeed; otherwise

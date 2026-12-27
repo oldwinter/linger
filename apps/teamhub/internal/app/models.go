@@ -81,7 +81,3 @@ func (a *App) sessionModel(ctx context.Context, session store.GetActiveSessionRo
 		ExpiresAt: session.ExpiresAt.Time, Identity: identity, MobileEnabled: &mobileEnabled,
 	}, nil
 }
-
-func textValue(value string) pgtype.Text {
-	return pgtype.Text{String: value, Valid: value != ""}
-}

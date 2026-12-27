@@ -21,6 +21,7 @@ import (
 )
 
 func TestValidLocalSpeechAction(t *testing.T) {
+	t.Parallel()
 	modelID := "sensevoice-small"
 	badModel := "../bad"
 	lang := "zh"
@@ -51,6 +52,7 @@ func TestValidLocalSpeechAction(t *testing.T) {
 }
 
 func TestSanitizeAndValidateLocalSpeechSnapshot(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	badFallback := teamhubinternal.LocalSpeechFallbackReason("unknown_future_reason")
 	badDevice := teamhubinternal.LocalSpeechEffectiveDevice("tpu")
@@ -97,6 +99,7 @@ func TestSanitizeAndValidateLocalSpeechSnapshot(t *testing.T) {
 }
 
 func TestUpdateVoiceSettingsRejectsMalformedAndNullJSON(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 	for _, tc := range []struct {
 		name string
@@ -125,6 +128,7 @@ func TestUpdateVoiceSettingsRejectsMalformedAndNullJSON(t *testing.T) {
 }
 
 func TestRecordAgentRuntimeLocalSpeechWakesVoiceWorkersOnlyOnTransitionToAvailable(t *testing.T) {
+	t.Parallel()
 	woke := make(chan struct{}, 4)
 	var storedAvailable bool
 	application := &App{
@@ -198,6 +202,7 @@ func TestRecordAgentRuntimeLocalSpeechWakesVoiceWorkersOnlyOnTransitionToAvailab
 // models, and the voice workers hear of no local ASR even with
 // VOICE_LOCAL_ASR_URL set.
 func TestLocalSpeechOffHidesLocalSpeech(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		localSpeech bool
@@ -249,6 +254,7 @@ func TestLocalSpeechOffHidesLocalSpeech(t *testing.T) {
 // off (or voice media cannot start), registerVoice keeps local speech off even
 // when LINGER_LOCAL_SPEECH is on.
 func TestRegisterVoiceDisablesLocalSpeechWhenMediaOff(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name               string
 		mediaEnabled       bool
@@ -287,6 +293,7 @@ func TestRegisterVoiceDisablesLocalSpeechWhenMediaOff(t *testing.T) {
 }
 
 func TestLocalSpeechViewRedactsHostStoragePathsForNonOwners(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 1, 10, 0, 30, 0, time.UTC)
 	seen := now.Add(-15 * time.Second)
 	const modelsDir = "/Users/alice/.simplexai/runtime/localmodels/models/models"
@@ -342,6 +349,7 @@ func TestLocalSpeechViewRedactsHostStoragePathsForNonOwners(t *testing.T) {
 }
 
 func TestLocalSpeechSnapshotForwardCompatEngineAndQualityRating(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	futureEngine := "mlx-audio"
 	snap := teamhubinternal.LocalSpeechSnapshot{

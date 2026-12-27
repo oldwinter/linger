@@ -45,15 +45,18 @@ import {
   hasOutputBudgetOptions,
 } from "./output-budget.js";
 
-interface CliDependencies {
+export interface CliDependencies {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly fetch: typeof fetch;
   readonly readInput?: (source: string) => Promise<string>;
+  readonly stdin?: AsyncIterable<Uint8Array | string>;
   readonly stdout: (text: string) => void | Promise<void>;
   readonly stderr: (text: string) => void;
   readonly timing?: CliTiming;
   readonly lookupHost?: HostLookupFn;
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly signal?: AbortSignal;
 }
 
 // These failures prove an external write was not dispatched. Provider
@@ -242,7 +245,16 @@ export async function runCli(
         localPath,
         timing: dependencies.timing,
         target: command.target,
+        ...(dependencies.stdin ? { stdin: dependencies.stdin } : {}),
+        stdout: dependencies.stdout,
+        stderr: dependencies.stderr,
+        ...(dependencies.lookupHost
+          ? { lookupHost: dependencies.lookupHost }
+          : {}),
+        ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+        ...(dependencies.signal ? { signal: dependencies.signal } : {}),
       });
+      if (selected.streaming) return 0;
       const projected = selected.project ? selected.project(result) : result;
       const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
       const output = emitJson
@@ -432,6 +444,13 @@ export async function runCli(
               : target?.type === "room"
                 ? { roomId: target.id }
                 : {}),
+            stdout: dependencies.stdout,
+            json,
+            ...(command.outputBudget
+              ? { outputBudget: command.outputBudget }
+              : {}),
+            ...(dependencies.sleep ? { sleep: dependencies.sleep } : {}),
+            ...(dependencies.signal ? { signal: dependencies.signal } : {}),
           });
         const endpoint = routes!.routesByToolName[toolName];
         if (!endpoint)
@@ -459,6 +478,7 @@ export async function runCli(
         if (!externalWrite || isConnectedAppRejection(error)) throw error;
         throw externalOutcomeUnknown(error, operationId!);
       }
+      if (selected!.streaming) return 0;
       return await emit(result);
     };
     return await dispatch(await normalize());

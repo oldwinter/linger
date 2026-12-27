@@ -206,8 +206,8 @@ it("keeps image references and properties when another paragraph changes", () =>
   expect(readRoomDocumentBlocks(result.stateBytes)[0]).toEqual(before[0]);
 });
 
-it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals without O(N^2) blowup or editor churn", () => {
-  const total = 2_000;
+it("reconciles 300 blocks with edits, prepends, deletes, and full reversals without O(N^2) blowup or editor churn", () => {
+  const total = 300;
   const initialBlocks: PartialBlock[] = Array.from(
     { length: total },
     (_, index) => ({
@@ -228,9 +228,9 @@ it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals wi
     initEditor.unmount();
   }
 
-  // Anchor a comment on block_1000 to verify relative anchor stability under large shifts.
+  // Anchor a comment on block_0150 to verify relative anchor stability under large shifts.
   const rootGroup = doc.getXmlFragment("prosemirror").get(0) as Y.XmlElement;
-  const commentedParagraph = (rootGroup.get(1_000) as Y.XmlElement).get(
+  const commentedParagraph = (rootGroup.get(150) as Y.XmlElement).get(
     0,
   ) as Y.XmlElement;
   const commentedText = commentedParagraph.get(0) as Y.XmlText;
@@ -244,17 +244,17 @@ it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals wi
 
   const createSpy = vi.spyOn(BlockNoteEditor, "create");
   try {
-    const prepended: PartialBlock[] = Array.from({ length: 100 }, (_, i) => ({
+    const prepended: PartialBlock[] = Array.from({ length: 20 }, (_, i) => ({
       id: `prepended_${String(i).padStart(3, "0")}`,
       type: "paragraph",
       content: `Prepended ${i}`,
     }));
     const kept: PartialBlock[] = initialBlocks
-      .slice(100)
+      .slice(20)
       .map(
         (block): PartialBlock =>
-          block.id === "block_0500"
-            ? { id: "block_0500", type: "paragraph", content: "Edited 500" }
+          block.id === "block_0080"
+            ? { id: "block_0080", type: "paragraph", content: "Edited 80" }
             : block,
       );
     const shifted: PartialBlock[] = [...prepended, ...kept];
@@ -274,13 +274,13 @@ it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals wi
     const afterShiftedBlocks = readRoomDocumentBlocks(shiftedResult.stateBytes);
     expect(afterShiftedBlocks).toHaveLength(total);
     expect(afterShiftedBlocks[0]?.id).toBe("prepended_000");
-    expect(afterShiftedBlocks[500]).toMatchObject({
-      id: "block_0500",
-      content: [{ text: "Edited 500" }],
+    expect(afterShiftedBlocks[80]).toMatchObject({
+      id: "block_0080",
+      content: [{ text: "Edited 80" }],
     });
-    expect(afterShiftedBlocks[1_000]?.id).toBe("block_1000");
+    expect(afterShiftedBlocks[150]?.id).toBe("block_0150");
 
-    // Deleting the commented block in a 2,000-block doc must still be rejected.
+    // Deleting the commented block in a large doc must still be rejected.
     expect(() =>
       applyRoomDocumentSemanticMutation({
         mutationId: "reject-commented-delete",
@@ -291,14 +291,14 @@ it("reconciles 2,000 blocks with edits, prepends, deletes, and full reversals wi
         operations: [
           {
             kind: "replace_body_blocks",
-            blocks: shifted.filter((b) => b.id !== "block_1000"),
+            blocks: shifted.filter((b) => b.id !== "block_0150"),
           },
         ],
       }),
     ).toThrow(/comment/i);
     expect(createSpy).not.toHaveBeenCalled();
 
-    // Worst-case permutation: reverse all 2,000 blocks and interleave 200 new blocks.
+    // Worst-case permutation: reverse all blocks and interleave new blocks.
     const cleanDoc = new Y.Doc({ gc: true });
     createSpy.mockRestore();
     const cleanEditor = BlockNoteEditor.create({

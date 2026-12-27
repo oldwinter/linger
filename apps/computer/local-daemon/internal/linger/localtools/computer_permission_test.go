@@ -106,6 +106,7 @@ func permissionCode(err error) string {
 }
 
 func TestComputerPermissionsOutsideMacOSReportNoSubjects(t *testing.T) {
+	t.Parallel()
 	for _, platform := range []string{"linux", "windows"} {
 		fixture := newPermissionFixture(platform, true, true)
 		status, err := fixture.service.ComputerPermission(t.Context(), "status", "", "")
@@ -122,6 +123,7 @@ func TestComputerPermissionsOutsideMacOSReportNoSubjects(t *testing.T) {
 }
 
 func TestComputerPermissionsValidateRequests(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	for _, request := range [][3]string{
 		{"grant", "linger", "screen_recording"},
@@ -141,6 +143,7 @@ func TestComputerPermissionsValidateRequests(t *testing.T) {
 }
 
 func TestComputerPermissionsReportBothSubjectsOnMacOS(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.linger.granted[PermissionAccessibility] = true
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true, ScreenRecording: true}
@@ -172,6 +175,7 @@ func TestComputerPermissionsReportBothSubjectsOnMacOS(t *testing.T) {
 }
 
 func TestComputerPermissionsRestartCuaAfterMissingScreenRecording(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	// The Desktop app sees the grant while CuaDriver still reads its cached
 	// denial: the stale grant a restart can clear.
@@ -221,6 +225,7 @@ func TestComputerPermissionsRestartCuaAfterMissingScreenRecording(t *testing.T) 
 }
 
 func TestComputerPermissionsDoesNotRestartCuaWithoutAStaleGrant(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true}
 	for range 3 {
@@ -234,6 +239,7 @@ func TestComputerPermissionsDoesNotRestartCuaWithoutAStaleGrant(t *testing.T) {
 }
 
 func TestComputerPermissionsRestartsCuaOncePerGrantedReading(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.linger.granted[PermissionScreenRecording] = true
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true}
@@ -248,6 +254,7 @@ func TestComputerPermissionsRestartsCuaOncePerGrantedReading(t *testing.T) {
 }
 
 func TestComputerPermissionsRestartsCuaWhenTheGrantAppears(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true}
 	if _, err := fixture.service.ComputerPermission(t.Context(), "status", "", ""); err != nil {
@@ -268,6 +275,7 @@ func TestComputerPermissionsRestartsCuaWhenTheGrantAppears(t *testing.T) {
 }
 
 func TestComputerPermissionsRestartsCuaAfterAPromptOnce(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true}
 	if _, err := fixture.service.ComputerPermission(t.Context(), "status", "", ""); err != nil {
@@ -290,6 +298,7 @@ func TestComputerPermissionsRestartsCuaAfterAPromptOnce(t *testing.T) {
 }
 
 func TestComputerPermissionsWaitsForTheGrantFlow(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true}
 	fixture.cua.grantRunning = true
@@ -326,6 +335,7 @@ func TestComputerPermissionsWaitsForTheGrantFlow(t *testing.T) {
 }
 
 func TestComputerPermissionsDoesNotRestartCuaWhenGranted(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true, ScreenRecording: true}
 	if _, err := fixture.service.ComputerPermission(t.Context(), "status", "", ""); err != nil {
@@ -337,6 +347,7 @@ func TestComputerPermissionsDoesNotRestartCuaWhenGranted(t *testing.T) {
 }
 
 func TestComputerPermissionsWithoutCuaDriver(t *testing.T) {
+	t.Parallel()
 	for _, withCua := range []bool{false, true} {
 		fixture := newPermissionFixture("darwin", true, withCua)
 		fixture.cua.err = errors.Join(ErrCuaUnavailable, errors.New("not installed"))
@@ -356,6 +367,7 @@ func TestComputerPermissionsWithoutCuaDriver(t *testing.T) {
 }
 
 func TestComputerPermissionsAskTheDesktopApp(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.reading = CuaPermissionReading{Accessibility: true, ScreenRecording: true}
 	status, err := fixture.service.ComputerPermission(t.Context(), "prompt", "linger", "screen_recording")
@@ -388,6 +400,7 @@ func TestComputerPermissionsAskTheDesktopApp(t *testing.T) {
 }
 
 func TestComputerPermissionsWithoutTheDesktopBridge(t *testing.T) {
+	t.Parallel()
 	for _, standalone := range []bool{true, false} {
 		fixture := newPermissionFixture("darwin", !standalone, true)
 		fixture.cua.reading = CuaPermissionReading{Accessibility: true, ScreenRecording: true}
@@ -422,6 +435,7 @@ func TestComputerPermissionsWithoutTheDesktopBridge(t *testing.T) {
 }
 
 func TestComputerPermissionsReportAFailedCuaGrantFlow(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.cua.requestErr = errors.New("exec failed")
 	if _, err := fixture.service.ComputerPermission(t.Context(), "prompt", "computer_use", "accessibility"); permissionCode(err) != "COMPUTER_PERMISSION_UNAVAILABLE" {
@@ -439,6 +453,7 @@ func TestComputerPermissionsReportAFailedCuaGrantFlow(t *testing.T) {
 }
 
 func TestEmbeddedComputerUsePromptsOnlyLinger(t *testing.T) {
+	t.Parallel()
 	fixture := newPermissionFixture("darwin", true, true)
 	fixture.service.options.EmbeddedCua = true
 	status, err := fixture.service.ComputerPermission(t.Context(), "prompt", "computer_use", "accessibility")

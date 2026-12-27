@@ -180,6 +180,8 @@ class OnDeviceEngineRouter(
         fastGgmlEngine.setHudTelemetryListener(listener)
     }
 
+    override fun resetHtpSafeMode(): Boolean = fastGgmlEngine.resetHtpSafeMode()
+
     override fun close() {
         runCatching { liteRtEngine.close() }
         runCatching { fastGgmlEngine.close() }

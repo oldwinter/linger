@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -15,14 +15,17 @@ import {
   createDocumentTestRuntime,
   seedRoomUpload,
 } from "@/test/document-scenarios";
+import { setRoomDocumentBlockNoteEditorForTest } from "./room-document-blocknote-editor-loader";
 import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
 import type { RoomDocumentSaveSnapshot } from "./room-document-save-tracker";
 import type { UnifiedDocumentPageModel } from "./use-unified-document-page-model";
 import { UnifiedDocumentBody } from "./unified-document-body";
 
-vi.mock("./room-document-blocknote-editor-loader", () => ({
-  RoomDocumentBlockNoteEditor: () => <div data-testid="mock-editor" />,
-}));
+beforeEach(() => {
+  setRoomDocumentBlockNoteEditorForTest(() => (
+    <div data-testid="mock-editor" />
+  ));
+});
 
 function createMockSession(
   initial: RoomDocumentSaveSnapshot,

@@ -25,22 +25,26 @@ import type {
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import type { VoiceModeEvent } from "../chat/voice-mode/voice-mode-controller";
+import { setOpenVoiceModeForTest } from "../chat/voice-mode/voice-mode-transport";
 import { closePocketNote } from "./pocket-note-hold";
 import { PocketNoteHost } from "./pocket-note-host";
 import { PocketNoteLauncher } from "./pocket-note-launcher";
+import { setPocketNoteTimingsForTest } from "./pocket-note-panel";
 
-const voice = vi.hoisted(() => ({
+const voice = {
   open: vi.fn(),
   // Draining the last words takes a moment, as it does against a real Runtime.
   close: vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, 40))),
   receive: undefined as ((event: VoiceModeEvent) => void) | undefined,
-}));
-
-vi.mock("../chat/voice-mode/voice-mode-transport", () => ({
-  openVoiceMode: voice.open,
-}));
+};
 
 beforeEach(() => {
+  setOpenVoiceModeForTest(voice.open as never);
+  setPocketNoteTimingsForTest({
+    autosaveDelayMs: 15,
+    copiedFeedbackMs: 15,
+    todayMarkMs: 15,
+  });
   closePocketNote();
   // JSDOM has no text-range layout; browser coverage exercises caret scrolling.
   Object.defineProperties(Range.prototype, {
@@ -339,6 +343,7 @@ describe("PocketNoteLauncher", () => {
       expect(dialog.style.width).toBe("360px");
       expect(dialog.style.height).toBe("440px");
 
+      setPocketNoteTimingsForTest(null);
       vi.useFakeTimers();
       pasteText(editor, "Draft survives desktop to narrow resize");
 

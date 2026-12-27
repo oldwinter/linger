@@ -70,6 +70,7 @@ func TestDomainRouteMemoryTTLAndExpiration(t *testing.T) {
 }
 
 func TestDomainRouteMemoryRejectsLoopbackLocalAndRawIPs(t *testing.T) {
+	t.Parallel()
 	m := &Manager{options: Options{StateDirectory: t.TempDir()}}
 	rejected := []string{
 		"http://localhost:8080/app",
@@ -130,6 +131,7 @@ func TestDomainRouteMemoryCapsEntriesAndEvictsOldest(t *testing.T) {
 }
 
 func TestHomeURLForLowercasesHostAndSiteOfTrimsWhitespace(t *testing.T) {
+	t.Parallel()
 	if got := homeURLFor("  HTTPS://Shop.Example.COM:8443/search?q=1  "); got != "https://shop.example.com:8443/" {
 		t.Fatalf("homeURLFor = %q, want https://shop.example.com:8443/", got)
 	}
@@ -139,6 +141,7 @@ func TestHomeURLForLowercasesHostAndSiteOfTrimsWhitespace(t *testing.T) {
 }
 
 func TestLaunchAppRouteHintDoesNotBlockUnconnectedBrowserNavigate(t *testing.T) {
+	// Calls helper with t.Setenv; keep non-parallel.
 	m := &Manager{options: Options{StateDirectory: t.TempDir()}}
 	op := &operation{
 		manager: m,
@@ -189,6 +192,7 @@ func TestLaunchAppRouteHintDoesNotBlockUnconnectedBrowserNavigate(t *testing.T) 
 }
 
 func TestDomainRouteShortCircuitRespectsChromeConnectionReadinessAndChannel(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "linux" {
 		t.Skip("everyday Chrome is not enabled on Linux")
 	}

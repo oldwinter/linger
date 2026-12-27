@@ -13,11 +13,18 @@ const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 const defaultAllowedDevHosts = ["127.0.0.1"];
 
 const roomChatEntrySuffix = "/src/features/rooms/chat/room-chat.tsx";
+const roomTaskSidebarEntrySuffix =
+  "/src/features/rooms/task-sidebar/room-task-sidebar.tsx";
+const roomSurfaceEntrySuffixes = [
+  "/src/features/rooms/room-shell.tsx",
+  "/src/features/rooms/room-surface.tsx",
+];
 
 interface ModuleGraphContext {
-  getModuleInfo(
-    moduleId: string,
-  ): { readonly importers: readonly string[] } | null;
+  getModuleInfo(moduleId: string): {
+    readonly dynamicImporters?: readonly string[];
+    readonly importers: readonly string[];
+  } | null;
 }
 
 function normalizeModuleId(id: string): string {
@@ -25,21 +32,20 @@ function normalizeModuleId(id: string): string {
 }
 
 /**
- * Memoized static-importer reachability test against the room-chat route entry.
- * Walking only `info.importers` (never `dynamicImporters`) guarantees that only
- * modules genuinely required to render room-chat are grouped into its chunks.
+ * Memoized static-importer reachability test against one or more entry
+ * suffixes. Walking only `info.importers` (never `dynamicImporters`)
+ * guarantees that only modules genuinely required to render those entries
+ * are grouped into their chunks.
  */
-function createRoomChatReachabilityChecker() {
+function createEntryReachabilityChecker(entrySuffixes: readonly string[]) {
   const cache = new Map<string, boolean>();
   const visiting = new Set<string>();
 
-  const isInRoomChatClosure = (
-    moduleId: string,
-    ctx: ModuleGraphContext,
-  ): boolean => {
+  const isInClosure = (moduleId: string, ctx: ModuleGraphContext): boolean => {
     const cached = cache.get(moduleId);
     if (cached !== undefined) return cached;
-    if (normalizeModuleId(moduleId).endsWith(roomChatEntrySuffix)) {
+    const normalized = normalizeModuleId(moduleId);
+    if (entrySuffixes.some((suffix) => normalized.endsWith(suffix))) {
       cache.set(moduleId, true);
       return true;
     }
@@ -49,7 +55,7 @@ function createRoomChatReachabilityChecker() {
     let reached = false;
     if (info) {
       for (const importer of info.importers) {
-        if (isInRoomChatClosure(importer, ctx)) {
+        if (isInClosure(importer, ctx)) {
           reached = true;
           break;
         }
@@ -61,7 +67,57 @@ function createRoomChatReachabilityChecker() {
   };
 
   return {
-    isInRoomChatClosure,
+    isInClosure,
+    reset() {
+      cache.clear();
+      visiting.clear();
+    },
+  };
+}
+
+/**
+ * Memoized static-importer reachability test against modules directly
+ * dynamically imported by `roomChatReachability`. Excluding this static
+ * closure from `room-task-sidebar-core` guarantees that dynamic `import()`
+ * sites inside Room Chat never inherit sidebar preload edges (keeping Room
+ * Chat static JS Brotli untouched) while preserving a strictly acyclic graph.
+ */
+function createDynamicTargetReachabilityChecker(
+  parentReachability: ReturnType<typeof createEntryReachabilityChecker>,
+) {
+  const cache = new Map<string, boolean>();
+  const visiting = new Set<string>();
+
+  const isInClosure = (moduleId: string, ctx: ModuleGraphContext): boolean => {
+    const cached = cache.get(moduleId);
+    if (cached !== undefined) return cached;
+    if (visiting.has(moduleId)) return false;
+    visiting.add(moduleId);
+    const info = ctx.getModuleInfo(moduleId);
+    let reached = false;
+    if (info) {
+      for (const dynamicImporter of info.dynamicImporters ?? []) {
+        if (parentReachability.isInClosure(dynamicImporter, ctx)) {
+          reached = true;
+          break;
+        }
+      }
+      if (!reached) {
+        for (const importer of info.importers) {
+          if (isInClosure(importer, ctx)) {
+            reached = true;
+            break;
+          }
+        }
+      }
+    }
+    visiting.delete(moduleId);
+    cache.set(moduleId, reached);
+    return reached;
+  };
+
+  return {
+    isInClosure,
     reset() {
       cache.clear();
       visiting.clear();
@@ -193,7 +249,17 @@ export default defineConfig(({ command, mode }) => {
   const environment = loadEnv(mode, repositoryRoot, "");
   const configuredPort = Number(process.env.PORT ?? environment.PORT ?? 3000);
   const teamhubUrl = environment.TEAMHUB_BASE_URL || "http://127.0.0.1:8080";
-  const roomChatReachability = createRoomChatReachabilityChecker();
+  const roomChatReachability = createEntryReachabilityChecker([
+    roomChatEntrySuffix,
+  ]);
+  const roomChatDynamicTargetReachability =
+    createDynamicTargetReachabilityChecker(roomChatReachability);
+  const roomSurfaceReachability = createEntryReachabilityChecker(
+    roomSurfaceEntrySuffixes,
+  );
+  const roomTaskSidebarReachability = createEntryReachabilityChecker([
+    roomTaskSidebarEntrySuffix,
+  ]);
 
   return {
     build: {
@@ -318,12 +384,9 @@ export default defineConfig(({ command, mode }) => {
                   const inRoomChat =
                     directImporters.length > 0
                       ? directImporters.some((importer) =>
-                          roomChatReachability.isInRoomChatClosure(
-                            importer,
-                            ctx,
-                          ),
+                          roomChatReachability.isInClosure(importer, ctx),
                         )
-                      : roomChatReachability.isInRoomChatClosure(moduleId, ctx);
+                      : roomChatReachability.isInClosure(moduleId, ctx);
                   return inRoomChat ? "room-chat-icons" : "icons";
                 },
                 priority: 74,
@@ -336,7 +399,7 @@ export default defineConfig(({ command, mode }) => {
                 minSize: 0,
                 name: (moduleId, ctx) =>
                   /\.messages\.ts$/.test(moduleId) &&
-                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                  roomChatReachability.isInClosure(moduleId, ctx)
                     ? "room-chat-messages"
                     : null,
                 priority: 73,
@@ -345,7 +408,7 @@ export default defineConfig(({ command, mode }) => {
                 minSize: 0,
                 name: (moduleId, ctx) =>
                   /[\\/]node_modules[\\/]/.test(moduleId) &&
-                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                  roomChatReachability.isInClosure(moduleId, ctx)
                     ? "room-chat-vendor"
                     : null,
                 priority: 72,
@@ -355,7 +418,7 @@ export default defineConfig(({ command, mode }) => {
                 name: (moduleId, ctx) =>
                   /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/.test(
                     moduleId,
-                  ) && roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                  ) && roomChatReachability.isInClosure(moduleId, ctx)
                     ? "room-chat-ui"
                     : null,
                 priority: 71,
@@ -367,7 +430,7 @@ export default defineConfig(({ command, mode }) => {
                   if (normalized.endsWith(roomChatEntrySuffix)) return null;
                   if (
                     normalized.includes("/src/features/rooms/chat/") ||
-                    !roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                    !roomChatReachability.isInClosure(moduleId, ctx)
                   ) {
                     return null;
                   }
@@ -382,14 +445,65 @@ export default defineConfig(({ command, mode }) => {
                 name: (moduleId, ctx) => {
                   const normalized = normalizeModuleId(moduleId);
                   if (normalized.endsWith(roomChatEntrySuffix)) return null;
-                  if (
-                    !roomChatReachability.isInRoomChatClosure(moduleId, ctx)
-                  ) {
+                  if (!roomChatReachability.isInClosure(moduleId, ctx)) {
                     return null;
                   }
                   return "room-chat-core";
                 },
                 priority: 69,
+              },
+              // Consolidate lazy room-shell/room-surface modules into one
+              // cacheable chunk so cold Room startup and immediate sidebar
+              // opens over HTTP/1.1 never stall behind dozens of unbundled
+              // micro-chunks, while keeping Room Chat and its dynamic-import
+              // targets untouched and strictly acyclic.
+              {
+                includeDependenciesRecursively: false,
+                minSize: 0,
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (
+                    roomSurfaceEntrySuffixes.some((suffix) =>
+                      normalized.endsWith(suffix),
+                    )
+                  ) {
+                    return null;
+                  }
+                  if (
+                    !roomSurfaceReachability.isInClosure(moduleId, ctx) ||
+                    roomChatReachability.isInClosure(moduleId, ctx) ||
+                    roomChatDynamicTargetReachability.isInClosure(moduleId, ctx)
+                  ) {
+                    return null;
+                  }
+                  return "room-surface-core";
+                },
+                priority: 66,
+              },
+              // Consolidate lazy room-task-sidebar-only modules into one
+              // cacheable chunk so opening the sidebar over HTTP/1.1 avoids
+              // queueing dozens of unbundled micro-chunks, while excluding
+              // Room Chat, Room surface, and Room Chat dynamic-import targets
+              // so Room Chat static JS and preload lists stay untouched and acyclic.
+              {
+                includeDependenciesRecursively: false,
+                minSize: 0,
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (normalized.endsWith(roomTaskSidebarEntrySuffix)) {
+                    return null;
+                  }
+                  if (
+                    !roomTaskSidebarReachability.isInClosure(moduleId, ctx) ||
+                    roomChatReachability.isInClosure(moduleId, ctx) ||
+                    roomSurfaceReachability.isInClosure(moduleId, ctx) ||
+                    roomChatDynamicTargetReachability.isInClosure(moduleId, ctx)
+                  ) {
+                    return null;
+                  }
+                  return "room-task-sidebar-core";
+                },
+                priority: 65,
               },
               // Consolidate remaining non-chat shared dictionaries, vendor
               // utilities, UI primitives, and per-feature shared modules.
@@ -515,6 +629,9 @@ export default defineConfig(({ command, mode }) => {
       {
         buildStart() {
           roomChatReachability.reset();
+          roomChatDynamicTargetReachability.reset();
+          roomSurfaceReachability.reset();
+          roomTaskSidebarReachability.reset();
         },
         name: "reset-code-splitting-cache",
       },

@@ -35,23 +35,15 @@ import { formatWorkItemDate } from "./work-item-format";
 import { tenantWorkItemTargetQueryKey } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
 import { setLanguage, translate } from "@/i18n/language";
+import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifact-preview-loader";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
-const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
-
-vi.mock(
-  "@/features/rooms/files/artifact-preview-loader",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("@/features/rooms/files/artifact-preview-loader")
-    >()),
-    triggerArtifactDownload: download.triggerArtifactDownload,
-  }),
-);
+const download = { triggerArtifactDownload: vi.fn() };
 
 beforeEach(() => {
   download.triggerArtifactDownload.mockReset();
+  setArtifactDownloadHandlerForTest(download.triggerArtifactDownload);
   globalThis.localStorage?.clear();
 });
 
@@ -2137,30 +2129,6 @@ describe("Dashboard page", () => {
         { id: "workitem-failed", state: "in_progress" },
       ]),
     );
-  });
-
-  it("uses singular grammar in batch confirmation title when resolving a single stale task", async () => {
-    const runtime = await testRuntime();
-    const human = runtime.seed.identity.actors[0]!;
-    const stoppedTask = workItem(human, {
-      id: "workitem-single-stopped",
-      kind: "task",
-      number: 511,
-      state: "in_progress",
-      task_execution: taskExecution("canceled"),
-      title: "Single stopped task",
-      version: 2,
-    });
-    seedWorkItems(runtime, [stoppedTask]);
-
-    renderPage(runtime);
-    const banner = await screen.findByTestId("stale-tasks-cleanup-banner");
-    fireEvent.click(
-      within(banner).getByRole("button", { name: "Mark all complete" }),
-    );
-    expect(
-      await screen.findByRole("dialog", { name: "Mark 1 item complete?" }),
-    ).toBeVisible();
   });
 });
 

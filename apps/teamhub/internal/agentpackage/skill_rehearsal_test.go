@@ -31,6 +31,7 @@ func rehearsalRunner(t *testing.T, handler http.HandlerFunc) *PreviewChatRunner 
 }
 
 func TestSkillRehearsalPinsPairAndBlocksTools(t *testing.T) {
+	t.Parallel()
 	base, req := rehearsalFixture()
 	var calls, probes atomic.Int32
 	runner := rehearsalRunner(t, func(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +76,7 @@ func TestSkillRehearsalPinsPairAndBlocksTools(t *testing.T) {
 }
 
 func TestSkillRehearsalRejectsUnsafeInputBeforeDiscovery(t *testing.T) {
+	t.Parallel()
 	runner := rehearsalRunner(t, func(_ http.ResponseWriter, _ *http.Request) { t.Error("unexpected model request") })
 	for _, mutate := range []func(*api.SkillManifestContent, *api.SkillRehearsalRequest){
 		func(b *api.SkillManifestContent, _ *api.SkillRehearsalRequest) { b.IsDefault = true },
@@ -107,6 +109,7 @@ func TestSkillRehearsalRejectsUnsafeInputBeforeDiscovery(t *testing.T) {
 }
 
 func TestSkillRehearsalMissingModelAndCancellation(t *testing.T) {
+	t.Parallel()
 	base, req := rehearsalFixture()
 	offline := rehearsalRunner(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"data":[]}`)) })
 	if _, err := offline.RehearseSkill(t.Context(), "user", base, req); !errors.Is(err, ErrPreviewModelUnavailable) {

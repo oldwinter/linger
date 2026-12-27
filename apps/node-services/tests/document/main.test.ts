@@ -64,6 +64,22 @@ async function occupyPort(server: Server): Promise<number> {
 }
 
 async function freePort(): Promise<number> {
+  // Pick a free loopback port outside standard OS ephemeral ranges (Linux
+  // 32768..60999, macOS/Windows 49152..65535) so parallel listen(0) tests
+  // cannot steal the port between probe-close and worker bind.
+  const base = 18000 + Math.floor(Math.random() * 10000);
+  for (let offset = 0; offset < 200; offset += 1) {
+    const candidate = 18000 + ((base - 18000 + offset) % 10000);
+    const server = createServer();
+    const ok = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(candidate, "127.0.0.1", () => resolve(true));
+    });
+    if (ok) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      return candidate;
+    }
+  }
   const server = createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -82,16 +98,29 @@ describe("Document role", () => {
       DOCUMENT_RUNTIME_HTTP_ADDRESS: `127.0.0.1:${port}`,
     });
 
-    const role = await startDocumentService(testLogger());
+    const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const savedDocument = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "document",
+    );
+    delete (globalThis as Record<string, unknown>).window;
+    delete (globalThis as Record<string, unknown>).document;
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/healthz`);
-      expect(response.status).toBe(200);
-      expect("window" in globalThis).toBe(false);
-      expect("document" in globalThis).toBe(false);
+      const role = await startDocumentService(testLogger());
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/healthz`);
+        expect(response.status).toBe(200);
+        expect("window" in globalThis).toBe(false);
+        expect("document" in globalThis).toBe(false);
+      } finally {
+        await role.stop();
+      }
+      await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
     } finally {
-      await role.stop();
+      if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+      if (savedDocument)
+        Object.defineProperty(globalThis, "document", savedDocument);
     }
-    await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
   });
 
   it("fails startup with the thread's configuration error", async () => {

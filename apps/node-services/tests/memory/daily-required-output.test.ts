@@ -1,19 +1,36 @@
-vi.mock("../../src/memory/collector.js", async (original) => ({
-  ...(await original<typeof import("../../src/memory/collector.js")>()),
-  loadAnotherMeSubjects: async () => [
-    { memorySubjectKey: "agent_alice", representedHumanActorId: "actor_alice" },
-  ],
-}));
-vi.mock("../../src/memory/pocket-note-source.js", () => ({
-  stagePocketNote: async () => false,
-}));
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { runDailyCli } from "../../src/memory/daily-cli.js";
+let runDailyCli: typeof import("../../src/memory/daily-cli.js").runDailyCli;
+
+beforeAll(async () => {
+  vi.resetModules();
+  const actualCollector = await vi.importActual<
+    typeof import("../../src/memory/collector.js")
+  >("../../src/memory/collector.js");
+  vi.doMock("../../src/memory/collector.js", () => ({
+    ...actualCollector,
+    loadAnotherMeSubjects: async () => [
+      {
+        memorySubjectKey: "agent_alice",
+        representedHumanActorId: "actor_alice",
+      },
+    ],
+  }));
+  vi.doMock("../../src/memory/pocket-note-source.js", () => ({
+    stagePocketNote: async () => false,
+  }));
+  ({ runDailyCli } = await import("../../src/memory/daily-cli.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("../../src/memory/collector.js");
+  vi.doUnmock("../../src/memory/pocket-note-source.js");
+  vi.resetModules();
+});
 
 const subjectKey = "agent_alice";
 
