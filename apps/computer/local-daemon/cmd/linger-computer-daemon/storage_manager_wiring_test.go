@@ -6,11 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -586,7 +590,7 @@ func TestNewDaemonStorageManagerWiresDropWatcherLifecycleAndTriggerQueue(t *test
 	var queuedEntries []os.DirEntry
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if entries, readErr := os.ReadDir(queueDir); readErr == nil && len(entries) > 0 {
+		if entries, readErr := listCommittedDropInboxQueueEntries(queueDir); readErr == nil && len(entries) > 0 {
 			queuedEntries = entries
 			break
 		}
@@ -723,5 +727,358 @@ func TestDaemonDropBatchDispatcherEnforcesPolicyGuardAirgapAndErrors(t *testing.
 	brokenDispatch := newDaemonDropBatchDispatcher(computerconfig.Config{}, func() *daemon.Daemon { return nil }, nil)
 	if err := brokenDispatch(context.Background(), validBatch); !errors.Is(err, storagemanager.ErrStateDirectoryMissing) {
 		t.Fatalf("expected ErrStateDirectoryMissing, got %v", err)
+	}
+}
+
+func isCommittedDropInboxQueueEntry(entry os.DirEntry) bool {
+	if entry == nil || entry.IsDir() || !entry.Type().IsRegular() {
+		return false
+	}
+	name := entry.Name()
+	return !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".json")
+}
+
+func listCommittedDropInboxQueueEntries(queueDir string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(queueDir)
+	if err != nil {
+		return nil, err
+	}
+	committed := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if isCommittedDropInboxQueueEntry(entry) {
+			committed = append(committed, entry)
+		}
+	}
+	return committed, nil
+}
+
+func newTestValidDropBatch(t *testing.T, agentID, seed string) storagemanager.DropBatchEvent {
+	t.Helper()
+	sum := sha256.Sum256([]byte(seed))
+	hexSHA := hex.EncodeToString(sum[:])
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	return storagemanager.DropBatchEvent{
+		AgentID:      agentID,
+		WorkspaceDir: wsDir,
+		InboxDir:     filepath.Join(wsDir, "Inbox"),
+		OutboxDir:    filepath.Join(wsDir, "Outbox"),
+		Rules:        storagemanager.DefaultDropRules(),
+		PolicyGuard: storagemanager.DropPolicyGuard{
+			TrustClassification:   storagemanager.TrustClassificationExternalUntrustedFile,
+			RequireTierCForWrites: true,
+			ForbidConfigMutation:  true,
+			ForbidBypassApproval:  true,
+		},
+		Files: []storagemanager.DroppedFileItem{{
+			Name:                "file-" + seed + ".txt",
+			RelativeInboxPath:   "Inbox/file-" + seed + ".txt",
+			SizeBytes:           int64(len(seed)),
+			SHA256:              hexSHA,
+			TrustClassification: storagemanager.TrustClassificationExternalUntrustedFile,
+		}},
+		BatchSHA256:  hexSHA,
+		DispatchedAt: time.Now().UTC(),
+	}
+}
+
+func TestListCommittedDropInboxQueueEntriesIgnoresDotfilesTempFilesAndDirs(t *testing.T) {
+	queueDir := t.TempDir()
+	for _, dirName := range []string{"subdir", "tricky.json"} {
+		if err := os.Mkdir(filepath.Join(queueDir, dirName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fileName := range []string{
+		".drop-batch.2855602b93dffc5c.tmp",
+		".hidden.json",
+		"notes.txt",
+		"partial.json.tmp",
+		"agent-1-0123456789abcdef.json",
+	} {
+		if err := os.WriteFile(filepath.Join(queueDir, fileName), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlinks named *.json must also be ignored by committed regular-file filtering.
+	_ = os.Symlink(
+		filepath.Join(queueDir, "agent-1-0123456789abcdef.json"),
+		filepath.Join(queueDir, "symlink-trigger.json"),
+	)
+
+	committed, err := listCommittedDropInboxQueueEntries(queueDir)
+	if err != nil {
+		t.Fatalf("listCommittedDropInboxQueueEntries: %v", err)
+	}
+	if len(committed) != 1 || committed[0].Name() != "agent-1-0123456789abcdef.json" {
+		names := make([]string, 0, len(committed))
+		for _, e := range committed {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("expected only committed regular json trigger, got %v", names)
+	}
+}
+
+func TestDaemonDropBatchDispatcherStagesOutsideQueueAndCleansTempOnFailure(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := computerconfig.Config{
+		StateDirectory:                stateDir,
+		AssistantWorkspacesInstanceID: "inst-staging-check",
+	}
+	dispatch := newDaemonDropBatchDispatcher(cfg, func() *daemon.Daemon { return nil }, nil)
+	batch := newTestValidDropBatch(t, "agent-stage", "seed-1")
+	if err := dispatch(context.Background(), batch); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+
+	parentDir, err := daemonDropInboxQueueParentDir(stateDir, cfg.AssistantWorkspacesInstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := filepath.Join(parentDir, dropInboxQueueDirName)
+	stagingDir := filepath.Join(parentDir, dropInboxQueueStagingDirName)
+
+	queueEntries, err := os.ReadDir(queueDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTarget := fmt.Sprintf("%s-%s.json", batch.AgentID, batch.BatchSHA256[:16])
+	if len(queueEntries) != 1 || queueEntries[0].Name() != wantTarget {
+		t.Fatalf("unexpected queue entries: len=%d", len(queueEntries))
+	}
+	stagingEntries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stagingEntries) != 0 {
+		t.Fatalf("expected zero leftover staging temp files after success, got %d", len(stagingEntries))
+	}
+
+	// Verify staging temp file cleanup on context cancellation right before rename.
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parentRoot.Close()
+	queueRoot, queueInfo, err := openPinnedChildDir(parentRoot, dropInboxQueueDirName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queueRoot.Close()
+	stagingRoot, stagingInfo, err := openPinnedChildDir(parentRoot, dropInboxQueueStagingDirName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stagingRoot.Close()
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := stageAndCommitDropInboxTrigger(
+		cancelledCtx,
+		parentRoot,
+		queueInfo,
+		stagingRoot,
+		stagingInfo,
+		"agent-cancelled-0123456789abcdef.json",
+		[]byte(`{"cancelled":true}`+"\n"),
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if entries, err := os.ReadDir(stagingDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero staging temp files after cancelled commit, got len=%d err=%v", len(entries), err)
+	}
+	if _, err := os.Stat(filepath.Join(queueDir, "agent-cancelled-0123456789abcdef.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled trigger should not appear in queueDir, stat err=%v", err)
+	}
+
+	// Verify staging temp file cleanup when atomic rename fails (destination is a directory).
+	blockingDir := "agent-rename-fail-0123456789abcdef.json"
+	if err := os.Mkdir(filepath.Join(queueDir, blockingDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageAndCommitDropInboxTrigger(
+		context.Background(),
+		parentRoot,
+		queueInfo,
+		stagingRoot,
+		stagingInfo,
+		blockingDir,
+		[]byte(`{"blocked":true}`+"\n"),
+	); err == nil {
+		t.Fatal("expected rename onto directory to fail")
+	}
+	if entries, err := os.ReadDir(stagingDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero staging temp files after rename failure, got len=%d err=%v", len(entries), err)
+	}
+}
+
+func TestDaemonDropBatchDispatcherRejectsSymlinkedQueueOrStagingDir(t *testing.T) {
+	outsideDir := t.TempDir()
+	batch := newTestValidDropBatch(t, "agent-symlink", "symlink-seed")
+
+	t.Run("symlinked drop-inbox-queue fails closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		queueLink := filepath.Join(stateDir, dropInboxQueueDirName)
+		if err := os.Symlink(outsideDir, queueLink); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		dispatch := newDaemonDropBatchDispatcher(computerconfig.Config{StateDirectory: stateDir}, func() *daemon.Daemon { return nil }, nil)
+		if err := dispatch(context.Background(), batch); err == nil {
+			t.Fatal("expected symlinked drop-inbox-queue to fail closed")
+		}
+		if entries, err := os.ReadDir(outsideDir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected zero files written outside root, got len=%d err=%v", len(entries), err)
+		}
+	})
+
+	t.Run("symlinked staging dir fails closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		stagingLink := filepath.Join(stateDir, dropInboxQueueStagingDirName)
+		if err := os.Symlink(outsideDir, stagingLink); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		dispatch := newDaemonDropBatchDispatcher(computerconfig.Config{StateDirectory: stateDir}, func() *daemon.Daemon { return nil }, nil)
+		if err := dispatch(context.Background(), batch); err == nil {
+			t.Fatal("expected symlinked staging dir to fail closed")
+		}
+		if entries, err := os.ReadDir(outsideDir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected zero files written outside root, got len=%d err=%v", len(entries), err)
+		}
+	})
+	t.Run("intra-root symlinked drop-inbox-queue fails closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		decoyDir := filepath.Join(stateDir, "decoy-queue")
+		if err := os.Mkdir(decoyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		queueLink := filepath.Join(stateDir, dropInboxQueueDirName)
+		if err := os.Symlink("decoy-queue", queueLink); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		dispatch := newDaemonDropBatchDispatcher(computerconfig.Config{StateDirectory: stateDir}, func() *daemon.Daemon { return nil }, nil)
+		if err := dispatch(context.Background(), batch); err == nil {
+			t.Fatal("expected intra-root symlinked drop-inbox-queue to fail closed")
+		}
+		if entries, err := os.ReadDir(decoyDir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected zero files written into decoy dir, got len=%d err=%v", len(entries), err)
+		}
+	})
+
+	t.Run("intra-root symlinked staging dir fails closed", func(t *testing.T) {
+		stateDir := t.TempDir()
+		decoyDir := filepath.Join(stateDir, "decoy-staging")
+		if err := os.Mkdir(decoyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stagingLink := filepath.Join(stateDir, dropInboxQueueStagingDirName)
+		if err := os.Symlink("decoy-staging", stagingLink); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		dispatch := newDaemonDropBatchDispatcher(computerconfig.Config{StateDirectory: stateDir}, func() *daemon.Daemon { return nil }, nil)
+		if err := dispatch(context.Background(), batch); err == nil {
+			t.Fatal("expected intra-root symlinked staging dir to fail closed")
+		}
+		if entries, err := os.ReadDir(decoyDir); err != nil || len(entries) != 0 {
+			t.Fatalf("expected zero files written into decoy staging dir, got len=%d err=%v", len(entries), err)
+		}
+	})
+}
+
+func TestDaemonDropBatchDispatcherConcurrentReaderSeesOnlyCompleteCommittedJSON(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := computerconfig.Config{
+		StateDirectory:                stateDir,
+		AssistantWorkspacesInstanceID: "inst-concurrent",
+	}
+	quietLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dispatch := newDaemonDropBatchDispatcher(cfg, func() *daemon.Daemon { return nil }, quietLogger)
+
+	parentDir, err := daemonDropInboxQueueParentDir(stateDir, cfg.AssistantWorkspacesInstanceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := filepath.Join(parentDir, dropInboxQueueDirName)
+	stagingDir := filepath.Join(parentDir, dropInboxQueueStagingDirName)
+
+	const totalBatches = 32
+	batches := make([]storagemanager.DropBatchEvent, totalBatches)
+	for i := range totalBatches {
+		batches[i] = newTestValidDropBatch(t, "agent-concurrent", fmt.Sprintf("rapid-%03d", i))
+	}
+
+	stopReader := make(chan struct{})
+	readerErrCh := make(chan error, 1)
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		reportErr := func(err error) {
+			select {
+			case readerErrCh <- err:
+			default:
+			}
+		}
+		for {
+			entries, readErr := os.ReadDir(queueDir)
+			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+				reportErr(fmt.Errorf("ReadDir queueDir: %w", readErr))
+				return
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".tmp") {
+					reportErr(fmt.Errorf("unexpected dotfile or temp file observed in queueDir: %q", name))
+					return
+				}
+				if !isCommittedDropInboxQueueEntry(entry) {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(queueDir, name))
+				if err != nil {
+					reportErr(fmt.Errorf("ReadFile %q failed: %w", name, err))
+					return
+				}
+				var trigger dropInboxQueuedTrigger
+				if err := json.Unmarshal(raw, &trigger); err != nil {
+					reportErr(fmt.Errorf("Unmarshal %q failed (partial read?): %w", name, err))
+					return
+				}
+				if trigger.SchemaVersion != dropInboxQueueSchemaVersion || trigger.AgentID != "agent-concurrent" || len(trigger.Files) != 1 {
+					reportErr(fmt.Errorf("unexpected trigger contents in %q: %+v", name, trigger))
+					return
+				}
+			}
+			select {
+			case <-stopReader:
+				return
+			default:
+			}
+		}
+	}()
+
+	for _, batch := range batches {
+		if err := dispatch(context.Background(), batch); err != nil {
+			close(stopReader)
+			readerWG.Wait()
+			t.Fatalf("dispatch batch %s: %v", batch.BatchSHA256[:16], err)
+		}
+	}
+	close(stopReader)
+	readerWG.Wait()
+
+	select {
+	case err := <-readerErrCh:
+		t.Fatal(err)
+	default:
+	}
+
+	committed, err := listCommittedDropInboxQueueEntries(queueDir)
+	if err != nil {
+		t.Fatalf("listCommittedDropInboxQueueEntries: %v", err)
+	}
+	if len(committed) != totalBatches {
+		t.Fatalf("expected %d committed triggers, got %d", totalBatches, len(committed))
+	}
+	if entries, err := os.ReadDir(stagingDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected zero leftover staging temp files, got len=%d err=%v", len(entries), err)
 	}
 }

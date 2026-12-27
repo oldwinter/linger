@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -64,8 +65,29 @@ func readProcessTable(ctx context.Context) ([]processRecord, error) {
 
 var psLine = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$`)
 
+func isSkippableLinuxProcReadError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ESRCH) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM)
+}
+
 func readLinuxProcessTable(ctx context.Context) ([]processRecord, error) {
-	entries, err := os.ReadDir("/proc")
+	return readLinuxProcessTableWith(ctx, func() ([]os.DirEntry, error) {
+		return os.ReadDir("/proc")
+	}, os.ReadFile)
+}
+
+func readLinuxProcessTableWith(
+	ctx context.Context,
+	readProcDir func() ([]os.DirEntry, error),
+	readFile func(string) ([]byte, error),
+) ([]processRecord, error) {
+	if ctx.Err() != nil {
+		return nil, errors.New("Computer process inspection timed out")
+	}
+	entries, err := readProcDir()
 	if err != nil {
 		return nil, errors.New("unable to inspect Computer processes")
 	}
@@ -78,7 +100,7 @@ func readLinuxProcessTable(ctx context.Context) ([]processRecord, error) {
 		if ctx.Err() != nil {
 			return nil, errors.New("Computer process inspection timed out")
 		}
-		record, ok, err := readLinuxProcess(pid)
+		record, ok, err := readLinuxProcessWith(pid, readFile)
 		if err != nil {
 			return nil, err
 		}
@@ -89,12 +111,12 @@ func readLinuxProcessTable(ctx context.Context) ([]processRecord, error) {
 	return records, nil
 }
 
-func readLinuxProcess(pid int) (processRecord, bool, error) {
-	encoded, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if errors.Is(err, os.ErrNotExist) {
-		return processRecord{}, false, nil
-	}
+func readLinuxProcessWith(pid int, readFile func(string) ([]byte, error)) (processRecord, bool, error) {
+	encoded, err := readFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
+		if isSkippableLinuxProcReadError(err) {
+			return processRecord{}, false, nil
+		}
 		return processRecord{}, false, errors.New("unable to inspect Computer processes")
 	}
 	stat := string(encoded)

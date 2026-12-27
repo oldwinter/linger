@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	dropInboxQueueDirName       = "drop-inbox-queue"
-	dropInboxQueueSchemaVersion = 1
+	dropInboxQueueDirName        = "drop-inbox-queue"
+	dropInboxQueueStagingDirName = ".drop-inbox-queue-staging"
+	dropInboxQueueSchemaVersion  = 1
 )
 
 type dropInboxQueuedTrigger struct {
@@ -48,7 +49,7 @@ type dropInboxQueuedTrigger struct {
 	QueuedAt       time.Time                         `json:"queued_at"`
 }
 
-func daemonDropInboxQueueDir(stateDir, instanceID string) (string, error) {
+func daemonDropInboxQueueParentDir(stateDir, instanceID string) (string, error) {
 	cleanState := strings.TrimSpace(stateDir)
 	if cleanState == "" {
 		return "", storagemanager.ErrStateDirectoryMissing
@@ -56,12 +57,115 @@ func daemonDropInboxQueueDir(stateDir, instanceID string) (string, error) {
 	cleanState = filepath.Clean(cleanState)
 	inst := strings.TrimSpace(instanceID)
 	if inst == "" {
-		return filepath.Join(cleanState, dropInboxQueueDirName), nil
+		return cleanState, nil
 	}
 	if !computerconfig.IsValidOpaqueAssistantID(inst) {
 		return "", fmt.Errorf("invalid assistant workspaces instance id: %q", inst)
 	}
-	return filepath.Join(cleanState, "assistant-workspaces-instances", inst, dropInboxQueueDirName), nil
+	return filepath.Join(cleanState, "assistant-workspaces-instances", inst), nil
+}
+
+func daemonDropInboxQueueDir(stateDir, instanceID string) (string, error) {
+	parentDir, err := daemonDropInboxQueueParentDir(stateDir, instanceID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parentDir, dropInboxQueueDirName), nil
+}
+
+// openPinnedChildDir opens a direct child directory beneath parentRoot without
+// following symlinks and verifies the opened *os.Root refers to the exact
+// non-symlink directory observed via Lstat.
+func openPinnedChildDir(parentRoot *os.Root, name string) (*os.Root, fs.FileInfo, error) {
+	lstatInfo, err := parentRoot.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !lstatInfo.IsDir() || lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("directory %q is not a regular directory", name)
+	}
+	childRoot, err := parentRoot.OpenRoot(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	openedInfo, err := childRoot.Stat(".")
+	if err != nil {
+		_ = childRoot.Close()
+		return nil, nil, err
+	}
+	if !os.SameFile(lstatInfo, openedInfo) {
+		_ = childRoot.Close()
+		return nil, nil, fmt.Errorf("directory %q changed while opening root", name)
+	}
+	return childRoot, openedInfo, nil
+}
+
+func verifyPinnedChildDir(parentRoot *os.Root, name string, expected fs.FileInfo) error {
+	current, err := parentRoot.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(expected, current) {
+		return fmt.Errorf("directory %q changed before commit", name)
+	}
+	return nil
+}
+
+// stageAndCommitDropInboxTrigger writes payload to a unique temp file inside
+// stagingRoot, fsyncs and closes it, and atomically renames it into
+// drop-inbox-queue beneath parentRoot so incomplete .tmp files never appear in
+// drop-inbox-queue.
+func stageAndCommitDropInboxTrigger(
+	ctx context.Context,
+	parentRoot *os.Root,
+	queueInfo fs.FileInfo,
+	stagingRoot *os.Root,
+	stagingInfo fs.FileInfo,
+	targetName string,
+	payload []byte,
+) error {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmpName := ".drop-batch." + hex.EncodeToString(nonce[:]) + ".tmp"
+	tmpFile, err := stagingRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = stagingRoot.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.Write(payload); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := verifyPinnedChildDir(parentRoot, dropInboxQueueStagingDirName, stagingInfo); err != nil {
+		return err
+	}
+	if err := verifyPinnedChildDir(parentRoot, dropInboxQueueDirName, queueInfo); err != nil {
+		return err
+	}
+	stagingRel := filepath.Join(dropInboxQueueStagingDirName, tmpName)
+	targetRel := filepath.Join(dropInboxQueueDirName, targetName)
+	if err := parentRoot.Rename(stagingRel, targetRel); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func isValidHexSHA256(s string) bool {
@@ -136,14 +240,21 @@ func newDaemonDropBatchDispatcher(
 			defer release()
 		}
 
-		queueDir, err := daemonDropInboxQueueDir(computer.StateDirectory, computer.AssistantWorkspacesInstanceID)
+		parentDir, err := daemonDropInboxQueueParentDir(computer.StateDirectory, computer.AssistantWorkspacesInstanceID)
 		if err != nil {
 			return err
 		}
+		queueDir := filepath.Join(parentDir, dropInboxQueueDirName)
 		if err := privatefs.EnsureDir(queueDir); err != nil {
 			return fmt.Errorf("ensure drop inbox queue dir: %w", err)
 		}
-		queueRoot, err := os.OpenRoot(queueDir)
+		parentRoot, err := os.OpenRoot(parentDir)
+		if err != nil {
+			return fmt.Errorf("open drop inbox queue parent root: %w", err)
+		}
+		defer parentRoot.Close()
+
+		queueRoot, queueInfo, err := openPinnedChildDir(parentRoot, dropInboxQueueDirName)
 		if err != nil {
 			return fmt.Errorf("open drop inbox queue root: %w", err)
 		}
@@ -182,39 +293,19 @@ func newDaemonDropBatchDispatcher(
 		}
 		payload = append(payload, '\n')
 
-		var nonce [8]byte
-		if _, err := rand.Read(nonce[:]); err != nil {
-			return err
+		stagingDir := filepath.Join(parentDir, dropInboxQueueStagingDirName)
+		if err := privatefs.EnsureDir(stagingDir); err != nil {
+			return fmt.Errorf("ensure drop inbox staging dir: %w", err)
 		}
-		tmpName := ".drop-batch." + hex.EncodeToString(nonce[:]) + ".tmp"
-		tmpFile, err := queueRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		stagingRoot, stagingInfo, err := openPinnedChildDir(parentRoot, dropInboxQueueStagingDirName)
 		if err != nil {
+			return fmt.Errorf("open drop inbox staging root: %w", err)
+		}
+		defer stagingRoot.Close()
+
+		if err := stageAndCommitDropInboxTrigger(ctx, parentRoot, queueInfo, stagingRoot, stagingInfo, targetName, payload); err != nil {
 			return err
 		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = queueRoot.Remove(tmpName)
-			}
-		}()
-		if _, err := tmpFile.Write(payload); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Sync(); err != nil {
-			_ = tmpFile.Close()
-			return err
-		}
-		if err := tmpFile.Close(); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := queueRoot.Rename(tmpName, targetName); err != nil {
-			return err
-		}
-		committed = true
 		logger.Info(
 			"drop_watcher.batch_queued",
 			"agent_id", batch.AgentID,
