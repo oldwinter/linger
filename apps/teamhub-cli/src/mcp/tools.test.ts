@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -67,7 +67,7 @@ function createConfiguredServer(
     };
   };
 
-  return { server, fetcher, callTool };
+  return { cwd, server, fetcher, callTool };
 }
 
 describe("MCP progressive discovery and governed invocation", () => {
@@ -382,15 +382,139 @@ describe("MCP progressive discovery and governed invocation", () => {
       expect(protoRaw.error.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
     }
 
-    // Stdin smuggling rejected locally.
-    const stdinSmuggle = await callTool("invoke_capability", {
-      command: "pulse goals",
-      args: ["--file", "-"],
-    });
-    expect(stdinSmuggle.isError).toBe(true);
-    expect(stdinSmuggle.parsed.code).toBe("invalid_input");
+    // Stdin smuggling (including normalized path variants) rejected locally.
+    for (const badStdinArgs of [
+      ["--file", "-"],
+      ["--file", "/dev/../dev/stdin"],
+      ["--sample-file=/proc/self/./fd/0"],
+      ["--FILE=-"],
+    ]) {
+      const stdinSmuggle = await callTool("invoke_capability", {
+        command: "pulse goals",
+        args: badStdinArgs,
+      });
+      expect(stdinSmuggle.isError, badStdinArgs.join(" ")).toBe(true);
+      expect(stdinSmuggle.parsed.code, badStdinArgs.join(" ")).toBe(
+        "invalid_input",
+      );
+    }
+
+    // Oversized fields parameter (> 512 chars) rejected with -32602.
+    const longFieldsRaw = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "pulse goals",
+            fields: "a".repeat(513),
+          },
+        },
+      }),
+    )) as JsonRpcResponse;
+    expect("error" in longFieldsRaw).toBe(true);
+    if ("error" in longFieldsRaw) {
+      expect(longFieldsRaw.error.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    }
 
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("blocks local filesystem writes (docs get/image/file) and local file uploads (webhook check --sample-file/--filters-file) under --read-only with zero I/O", async () => {
+    const { cwd, callTool, fetcher } = createConfiguredServer(
+      async () => {
+        throw new Error(
+          "Blocked local-IO command under --read-only must never call fetch",
+        );
+      },
+      { readOnly: true },
+    );
+
+    const secretFile = path.join(cwd, "secret-sample.json");
+    writeFileSync(secretFile, JSON.stringify({ secret: "top-secret-value" }));
+
+    // 1. docs get (even WITHOUT -o/--output), docs image get, docs file get, ocr, briefing audio, downloads blocked locally.
+    const docsGetRes = await callTool("invoke_capability", {
+      command: "docs get",
+      args: ["document_one"],
+    });
+    expect(docsGetRes.isError).toBe(true);
+    expect(docsGetRes.parsed.code).toBe("operation_forbidden");
+    expect(docsGetRes.parsed.next_action).toBe("check_capabilities");
+    expect(String(docsGetRes.parsed.message)).toContain(
+      "linger://docs/{docId}",
+    );
+
+    for (const blockedLocalIo of [
+      {
+        command: "docs get",
+        args: ["document_one", "--format", "blocks"],
+      },
+      { command: "docs image get", args: ["document_one", "block_1"] },
+      { command: "docs file get", args: ["document_one", "block_1"] },
+      { command: "briefing audio", args: ["br_1", "0"] },
+      { command: "gmail download", args: ["msg_1"] },
+      { command: "ocr", args: [secretFile] },
+    ]) {
+      const res = await callTool("invoke_capability", blockedLocalIo);
+      expect(res.isError, blockedLocalIo.command).toBe(true);
+      expect(res.parsed.code, blockedLocalIo.command).toBe(
+        "operation_forbidden",
+      );
+      expect(res.parsed.next_action, blockedLocalIo.command).toBe(
+        "check_capabilities",
+      );
+    }
+
+    // 2. webhook check with --sample-file or --filters-file blocked locally (argv & object forms).
+    for (const blockedWebhook of [
+      {
+        command: "webhook check",
+        args: ["wh_123", "--sample-file", secretFile],
+      },
+      {
+        command: "webhook check",
+        args: ["wh_123", `--sample-file=${secretFile}`],
+      },
+      {
+        command: "webhook check",
+        args: ["wh_123", "--filters-file", secretFile],
+      },
+      {
+        command: "webhook check",
+        args: { hook_id: "wh_123", sample_file: secretFile },
+      },
+      {
+        command: "webhook check",
+        args: { hook_id: "wh_123", filters_file: secretFile },
+      },
+    ]) {
+      const res = await callTool("invoke_capability", blockedWebhook);
+      expect(res.isError, JSON.stringify(blockedWebhook.args)).toBe(true);
+      expect(res.parsed.code, JSON.stringify(blockedWebhook.args)).toBe(
+        "operation_forbidden",
+      );
+      expect(res.parsed.next_action, JSON.stringify(blockedWebhook.args)).toBe(
+        "check_capabilities",
+      );
+    }
+
+    // Zero files created in cwd (only our fixture secret-sample.json exists) and zero HTTP calls.
+    expect(readdirSync(cwd)).toEqual(["secret-sample.json"]);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // Pure JSON `docs list` remains allowed under --read-only.
+    const docsListServer = createConfiguredServer(
+      async () => Response.json({ files: [] }),
+      { readOnly: true },
+    );
+    const docsListRes = await docsListServer.callTool("invoke_capability", {
+      command: "docs list",
+    });
+    expect(docsListRes.isError).toBe(false);
+    expect(docsListRes.parsed).toEqual({ documents: [] });
   });
 
   it("allows bounded events tail invocations under --read-only and parses NDJSON events", async () => {

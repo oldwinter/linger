@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import pkg from "../../package.json" with { type: "json" };
 import type { OfflineCommandContext } from "../command-definition.js";
 import { CliError } from "../errors.js";
@@ -10,8 +9,8 @@ import {
 import {
   JSONRPC_ERROR,
   McpProtocolError,
-  SAFE_AUTH_TOKEN_RE,
   isPlainObject,
+  isValidHttpAuthToken,
   isValidJsonRpcId,
   jsonRpcError,
   jsonRpcSuccess,
@@ -41,22 +40,45 @@ const SERVER_INSTRUCTIONS =
 
 const MAX_BATCH_SIZE = 32;
 
+export interface McpDispatchOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface McpServerInstance {
-  handleJsonRpcObject(raw: unknown): Promise<JsonRpcResponse | undefined>;
+  handleJsonRpcObject(
+    raw: unknown,
+    options?: McpDispatchOptions,
+  ): Promise<JsonRpcResponse | undefined>;
   handleRawJson(
     rawJson: string,
+    options?: McpDispatchOptions,
   ): Promise<JsonRpcResponse | readonly JsonRpcResponse[] | undefined>;
-  handleHttpRawJson(rawJson: string): Promise<McpHttpMessageOutcome>;
+  handleHttpRawJson(
+    rawJson: string,
+    options?: McpDispatchOptions,
+  ): Promise<McpHttpMessageOutcome>;
 }
 
 export function createMcpServer(
-  runtime: McpExecutionEnvironment,
+  baseRuntime: McpExecutionEnvironment,
 ): McpServerInstance {
+  const effectiveRuntime = (
+    callSignal?: AbortSignal,
+  ): McpExecutionEnvironment => {
+    if (!callSignal) return baseRuntime;
+    const combined = baseRuntime.signal
+      ? AbortSignal.any([baseRuntime.signal, callSignal])
+      : callSignal;
+    return { ...baseRuntime, signal: combined };
+  };
+
   const dispatchMethod = async (
     method: string,
     params: unknown,
     isNotification: boolean,
+    callSignal?: AbortSignal,
   ): Promise<unknown> => {
+    const runtime = effectiveRuntime(callSignal);
     switch (method) {
       case "initialize": {
         if (params !== undefined && !isPlainObject(params)) {
@@ -136,6 +158,7 @@ export function createMcpServer(
 
   const handleJsonRpcObject = async (
     raw: unknown,
+    options?: McpDispatchOptions,
   ): Promise<JsonRpcResponse | undefined> => {
     if (!isPlainObject(raw)) {
       return jsonRpcError(
@@ -175,6 +198,7 @@ export function createMcpServer(
         raw.method,
         raw.params,
         isNotification,
+        options?.signal,
       );
       if (isNotification) {
         return undefined;
@@ -197,6 +221,7 @@ export function createMcpServer(
 
   const handleHttpRawJson = async (
     rawJson: string,
+    options?: McpDispatchOptions,
   ): Promise<McpHttpMessageOutcome> => {
     let parsed: unknown;
     try {
@@ -225,9 +250,11 @@ export function createMcpServer(
           ),
         };
       }
+      const combined = effectiveRuntime(options?.signal).signal;
       const responses: JsonRpcResponse[] = [];
       for (const item of parsed) {
-        const res = await handleJsonRpcObject(item);
+        if (combined?.aborted) break;
+        const res = await handleJsonRpcObject(item, options);
         if (res !== undefined) {
           responses.push(res);
         }
@@ -250,7 +277,7 @@ export function createMcpServer(
     }
 
     const hasId = Object.hasOwn(parsed, "id");
-    const response = await handleJsonRpcObject(parsed);
+    const response = await handleJsonRpcObject(parsed, options);
     if (response === undefined) {
       return { kind: "accepted" };
     }
@@ -266,8 +293,9 @@ export function createMcpServer(
 
   const handleRawJson = async (
     rawJson: string,
+    options?: McpDispatchOptions,
   ): Promise<JsonRpcResponse | readonly JsonRpcResponse[] | undefined> => {
-    const outcome = await handleHttpRawJson(rawJson);
+    const outcome = await handleHttpRawJson(rawJson, options);
     if (outcome.kind === "accepted") {
       return undefined;
     }
@@ -292,24 +320,30 @@ export interface McpServeInput {
 export function resolveHttpAuthToken(
   explicitToken: string | undefined,
   env: NodeJS.ProcessEnv,
-): { readonly token: string; readonly source: "flag" | "env" | "generated" } {
+): { readonly token: string; readonly source: "flag" | "env" } {
   if (explicitToken !== undefined) {
+    if (!isValidHttpAuthToken(explicitToken)) {
+      throw new CliError(
+        "invalid_input",
+        "--auth-token must be 8 to 512 printable ASCII characters without whitespace.",
+      );
+    }
     return { token: explicitToken, source: "flag" };
   }
-  const fromEnv = env.TEAMHUB_MCP_AUTH_TOKEN?.trim();
-  if (fromEnv) {
-    if (!SAFE_AUTH_TOKEN_RE.test(fromEnv)) {
+  const rawEnv = env.TEAMHUB_MCP_AUTH_TOKEN;
+  if (rawEnv !== undefined && rawEnv.trim().length > 0) {
+    if (!isValidHttpAuthToken(rawEnv)) {
       throw new CliError(
         "invalid_input",
         "TEAMHUB_MCP_AUTH_TOKEN must be 8 to 512 printable ASCII characters without whitespace.",
       );
     }
-    return { token: fromEnv, source: "env" };
+    return { token: rawEnv, source: "env" };
   }
-  return {
-    token: randomBytes(32).toString("hex"),
-    source: "generated",
-  };
+  throw new CliError(
+    "usage",
+    "HTTP transport requires an explicit Bearer token: set TEAMHUB_MCP_AUTH_TOKEN or pass --auth-token <token> (8 to 512 printable ASCII characters without whitespace).",
+  );
 }
 
 export async function startMcpHttpFromContext(
@@ -322,7 +356,7 @@ export async function startMcpHttpFromContext(
   context: OfflineCommandContext,
 ): Promise<{
   readonly server: RunningMcpHttpServer;
-  readonly tokenSource: "flag" | "env" | "generated";
+  readonly tokenSource: "flag" | "env";
 }> {
   const host = normalizeLoopbackHost(input.host ?? "127.0.0.1");
   if (!host) {
@@ -346,12 +380,13 @@ export async function startMcpHttpFromContext(
   };
   const mcpServer = createMcpServer(runtime);
   const server = await startMcpHttpServer(
-    (rawJson) => mcpServer.handleHttpRawJson(rawJson),
+    (rawJson, options) => mcpServer.handleHttpRawJson(rawJson, options),
     {
       host,
       port,
       authToken: token,
       readOnly: input.read_only,
+      ...(context.signal ? { signal: context.signal } : {}),
     },
   );
   return { server, tokenSource: source };
@@ -361,6 +396,20 @@ export async function runMcpServeCommand(
   input: McpServeInput,
   context: OfflineCommandContext,
 ): Promise<Record<string, unknown>> {
+  const serverController = new AbortController();
+  const triggerAbort = () => {
+    if (!serverController.signal.aborted) {
+      serverController.abort();
+    }
+  };
+  if (context.signal?.aborted) {
+    serverController.abort();
+  } else {
+    context.signal?.addEventListener("abort", triggerAbort, { once: true });
+  }
+  process.once("SIGINT", triggerAbort);
+  process.once("SIGTERM", triggerAbort);
+
   const env = context.env ?? {};
   const runtime: McpExecutionEnvironment = {
     cwd: context.cwd,
@@ -370,54 +419,55 @@ export async function runMcpServeCommand(
     ...(context.timing ? { timing: context.timing } : {}),
     ...(context.lookupHost ? { lookupHost: context.lookupHost } : {}),
     ...(context.sleep ? { sleep: context.sleep } : {}),
-    ...(context.signal ? { signal: context.signal } : {}),
+    signal: serverController.signal,
   };
 
-  if (input.transport === "stdio") {
-    const stdout = context.stdout;
-    if (!stdout) {
-      throw new CliError(
-        "internal_error",
-        "MCP stdio transport requires a stdout writer.",
+  try {
+    if (input.transport === "stdio") {
+      const stdout = context.stdout;
+      if (!stdout) {
+        throw new CliError(
+          "internal_error",
+          "MCP stdio transport requires a stdout writer.",
+        );
+      }
+      const stdin = context.stdin ?? process.stdin;
+      const mcpServer = createMcpServer(runtime);
+      await runMcpStdioTransport(
+        (rawJson, options) => mcpServer.handleRawJson(rawJson, options),
+        {
+          stdin,
+          stdout,
+          signal: serverController.signal,
+          installProcessSignals: false,
+        },
       );
+      return {};
     }
-    const stdin = context.stdin ?? process.stdin;
-    const mcpServer = createMcpServer(runtime);
-    await runMcpStdioTransport((rawJson) => mcpServer.handleRawJson(rawJson), {
-      stdin,
-      stdout,
-      signal: context.signal,
-      installProcessSignals: stdin === process.stdin,
+
+    // Streamable HTTP transport on strict loopback interface.
+    const { server, tokenSource } = await startMcpHttpFromContext(input, {
+      ...context,
+      signal: serverController.signal,
     });
-    return {};
-  }
+    const stderr = context.stderr;
+    // Bound URL is reported strictly to stderr; raw tokens and TeamHub credentials are never printed.
+    stderr?.(
+      `LingerX MCP HTTP server listening on ${server.url} (health=${server.healthUrl}, auth=${tokenSource}, read_only=${input.read_only})\n`,
+    );
 
-  // Streamable HTTP transport on strict loopback interface.
-  const { server, tokenSource } = await startMcpHttpFromContext(input, context);
-  const stderr = context.stderr;
-  // Bound URL is reported strictly to stderr; raw tokens and TeamHub credentials are never printed.
-  stderr?.(
-    `LingerX MCP HTTP server listening on ${server.url} (health=${server.healthUrl}, auth=${tokenSource}, read_only=${input.read_only})\n`,
-  );
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const shutdown = () => {
-      if (settled) return;
-      settled = true;
-      context.signal?.removeEventListener("abort", shutdown);
-      process.removeListener("SIGINT", shutdown);
-      process.removeListener("SIGTERM", shutdown);
-      void server.close().finally(resolve);
-    };
-    if (context.signal?.aborted) {
-      shutdown();
-      return;
+    if (!serverController.signal.aborted) {
+      await new Promise<void>((resolve) => {
+        serverController.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        });
+      });
     }
-    context.signal?.addEventListener("abort", shutdown, { once: true });
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  });
-
-  return {};
+    await server.close();
+    return {};
+  } finally {
+    context.signal?.removeEventListener("abort", triggerAbort);
+    process.removeListener("SIGINT", triggerAbort);
+    process.removeListener("SIGTERM", triggerAbort);
+  }
 }

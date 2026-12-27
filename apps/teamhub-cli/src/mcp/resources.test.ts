@@ -388,4 +388,66 @@ describe("MCP read-only linger:// resources", () => {
       expect(missing.error.code).toBe(JSONRPC_ERROR.RESOURCE_NOT_FOUND);
     }
   });
+
+  it("propagates AbortSignal into in-memory document resource fetches and cancels promptly", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-res-abort-cwd-"));
+    const cfgDir = mkdtempSync(
+      path.join(tmpdir(), "teamhub-mcp-res-abort-cfg-"),
+    );
+    roots.push(cwd, cfgDir);
+    const env = writeCliConfig(cfgDir, {
+      url: "https://teamhub.test",
+      token: "th_agent_mcp_res_abort_123456",
+      scope: { kind: "room", id: "room_one" },
+    });
+
+    let observedSignal: AbortSignal | undefined;
+    let fetchStarted: (() => void) | undefined;
+    const startedPromise = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      observedSignal = init?.signal ?? undefined;
+      fetchStarted?.();
+      return await new Promise<Response>((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    });
+
+    const abortCtrl = new AbortController();
+    const server = createMcpServer({
+      cwd,
+      env,
+      fetch: fetcher,
+      readOnly: true,
+      signal: abortCtrl.signal,
+    });
+
+    const readPromise = server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "resources/read",
+        params: { uri: "linger://docs/document_spec_1" },
+      }),
+    );
+
+    await startedPromise;
+    expect(observedSignal).toBeDefined();
+    expect(observedSignal?.aborted).toBe(false);
+
+    abortCtrl.abort();
+    const res = (await readPromise) as JsonRpcResponse;
+    expect(observedSignal?.aborted).toBe(true);
+    expect("error" in res).toBe(true);
+  });
 });

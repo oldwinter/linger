@@ -1,9 +1,28 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
-import { describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../cli.js";
+import { writeCliConfig } from "../test-support/cli-config.js";
 import { startMcpHttpServer } from "./http-transport.js";
-import { JSONRPC_ERROR, MAX_MCP_BODY_BYTES } from "./protocol.js";
+import {
+  JSONRPC_ERROR,
+  MAX_MCP_BODY_BYTES,
+  timingSafeTokenEqual,
+} from "./protocol.js";
 import { createMcpServer, resolveHttpAuthToken } from "./server.js";
+
+const tempRoots: string[] = [];
+
+afterEach(() => {
+  tempRoots
+    .splice(0)
+    .forEach((root) => rmSync(root, { recursive: true, force: true }));
+});
 
 async function sendRawHttpRequest(
   port: number,
@@ -393,8 +412,15 @@ describe("teamhub mcp serve CLI validation, stdio framing, and loopback HTTP sec
     }
   });
 
-  it("resolves HTTP auth token from flag, TEAMHUB_MCP_AUTH_TOKEN env, or 32-byte CSPRNG hex and never leaks tokens to stdout/stderr", async () => {
+  it("requires explicit HTTP auth token, validates programmatically, guards empty timingSafeTokenEqual, and never leaks tokens to stdout/stderr", async () => {
     const envToken = "env_mcp_token_abcdef0123456789";
+
+    // P2-3: timingSafeTokenEqual must never treat empty strings as equal.
+    expect(timingSafeTokenEqual("", "")).toBe(false);
+    expect(timingSafeTokenEqual("", envToken)).toBe(false);
+    expect(timingSafeTokenEqual(envToken, "")).toBe(false);
+    expect(timingSafeTokenEqual(envToken, envToken)).toBe(true);
+
     expect(
       resolveHttpAuthToken("flag_token_123456", {
         TEAMHUB_MCP_AUTH_TOKEN: envToken,
@@ -409,9 +435,75 @@ describe("teamhub mcp serve CLI validation, stdio framing, and loopback HTTP sec
       token: envToken,
       source: "env",
     });
-    const generated = resolveHttpAuthToken(undefined, {});
-    expect(generated.source).toBe("generated");
-    expect(generated.token).toMatch(/^[0-9a-f]{64}$/u);
+
+    // Missing or weak tokens fail closed everywhere.
+    expect(() => resolveHttpAuthToken(undefined, {})).toThrow(
+      /TEAMHUB_MCP_AUTH_TOKEN/u,
+    );
+    expect(() =>
+      resolveHttpAuthToken(undefined, { TEAMHUB_MCP_AUTH_TOKEN: "   " }),
+    ).toThrow(/TEAMHUB_MCP_AUTH_TOKEN/u);
+    expect(() => resolveHttpAuthToken("short", {})).toThrow(/8 to 512/u);
+    expect(() => resolveHttpAuthToken("", {})).toThrow(/8 to 512/u);
+
+    const dummyServer = createMcpServer({
+      cwd: "/",
+      env: {},
+      fetch: async () => {
+        throw new Error("Should not call fetch");
+      },
+      readOnly: true,
+    });
+    for (const badToken of ["", "short", "has space token"]) {
+      await expect(
+        startMcpHttpServer(
+          (raw, opts) => dummyServer.handleHttpRawJson(raw, opts),
+          {
+            host: "127.0.0.1",
+            port: 0,
+            authToken: badToken,
+            readOnly: true,
+          },
+        ),
+      ).rejects.toThrow(/authToken/u);
+    }
+
+    // CLI HTTP startup without --auth-token or TEAMHUB_MCP_AUTH_TOKEN fails fast with exit 2.
+    const missingStdout: string[] = [];
+    const missingStderr: string[] = [];
+    const missingExit = await runCli(
+      [
+        "mcp",
+        "serve",
+        "--transport",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--json",
+      ],
+      {
+        cwd: "/",
+        env: {},
+        fetch: async () => {
+          throw new Error("Should not call fetch");
+        },
+        stdout: (chunk) => {
+          missingStdout.push(chunk);
+        },
+        stderr: (chunk) => {
+          missingStderr.push(chunk);
+        },
+      },
+    );
+    expect(missingExit).toBe(2);
+    expect(missingStdout.join("")).toBe("");
+    const missingErr = JSON.parse(missingStderr.join("")) as {
+      error: { code: string; next_action: string; message: string };
+    };
+    expect(missingErr.error.next_action).toBe("fix_arguments");
+    expect(missingErr.error.message).toContain("TEAMHUB_MCP_AUTH_TOKEN");
 
     // Verify CLI HTTP startup writes bound URL to stderr only and leaks zero tokens.
     const controller = new AbortController();
@@ -459,4 +551,299 @@ describe("teamhub mcp serve CLI validation, stdio framing, and loopback HTTP sec
     expect(stderrText).not.toContain(envToken);
     expect(stderrText).not.toContain("th_agent_do_not_leak_me_12345");
   });
+
+  it("exits cleanly with code 0 and empty stderr when stdio is aborted while idle or on real child-process SIGINT", async () => {
+    // 1. In-process idle PassThrough stdin aborted via AbortController unblocks immediately.
+    const idleStdin = new PassThrough();
+    const abortCtrl = new AbortController();
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    const runPromise = runCli(["mcp", "serve", "--transport", "stdio"], {
+      cwd: "/",
+      env: {},
+      fetch: async () => {
+        throw new Error("idle stdio must not call fetch");
+      },
+      stdin: idleStdin,
+      stdout: (chunk) => {
+        stdout.push(chunk);
+      },
+      stderr: (chunk) => {
+        stderr.push(chunk);
+      },
+      signal: abortCtrl.signal,
+    });
+
+    // Wait briefly so the transport is suspended awaiting stdin, then abort.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    abortCtrl.abort();
+
+    const code = await runPromise;
+    expect(code).toBe(0);
+    expect(stderr.join("")).toBe("");
+    idleStdin.destroy();
+
+    // 2. Real child process receiving SIGINT while idle on stdin exits 0 with empty stderr.
+    const mainPath = fileURLToPath(new URL("../main.ts", import.meta.url));
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        import.meta.resolve("tsx"),
+        mainPath,
+        "mcp",
+        "serve",
+        "--transport",
+        "stdio",
+      ],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { PATH: process.env.PATH },
+      },
+    );
+
+    let childStdout = "";
+    let childStderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      childStdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      childStderr += chunk.toString("utf8");
+    });
+
+    const ready = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Timed out waiting for initialize response")),
+        10_000,
+      );
+      child.stdout.on("data", () => {
+        if (childStdout.includes("\n")) {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.once("exit", (exitCode) => {
+        clearTimeout(timeout);
+        reject(
+          new Error(`Child exited early with ${exitCode}: ${childStderr}`),
+        );
+      });
+    });
+
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26" },
+      }) + "\n",
+    );
+    await ready;
+
+    const exited = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve) => {
+      child.once("exit", (exitCode, sig) =>
+        resolve({ code: exitCode, signal: sig }),
+      );
+    });
+    child.kill("SIGINT");
+    const outcome = await exited;
+    expect(outcome.signal).toBeNull();
+    expect(outcome.code).toBe(0);
+    expect(childStderr).toBe("");
+  }, 15_000);
+
+  it("cancels in-flight wait approval immediately on HTTP client disconnect and server shutdown with zero trailing polls", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-cancel-cwd-"));
+    const cfgDir = mkdtempSync(path.join(tmpdir(), "teamhub-mcp-cancel-cfg-"));
+    tempRoots.push(cwd, cfgDir);
+    const env = writeCliConfig(cfgDir, {
+      url: "https://teamhub.test",
+      token: "th_agent_mcp_cancel_token_123456",
+      scope: { kind: "room", id: "room_one" },
+    });
+
+    let pollCount = 0;
+    let firstPollSeen: (() => void) | undefined;
+    let firstPollPromise = new Promise<void>((resolve) => {
+      firstPollSeen = resolve;
+    });
+
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      pollCount += 1;
+      firstPollSeen?.();
+      return Response.json({
+        request_id: "dec_cancel_1",
+        action: "room.delete",
+        status: "pending",
+        created_at: "2026-12-27T07:00:00Z",
+        expires_at: "2026-12-27T08:00:00Z",
+        execution_status: "pending",
+      });
+    });
+
+    const authToken = "cancel_test_bearer_token_0123456789";
+    const serverAbort = new AbortController();
+    const mcp = createMcpServer({
+      cwd,
+      env,
+      fetch: fetcher,
+      readOnly: true,
+      signal: serverAbort.signal,
+    });
+    const running = await startMcpHttpServer(
+      (raw, opts) => mcp.handleHttpRawJson(raw, opts),
+      {
+        host: "127.0.0.1",
+        port: 0,
+        authToken,
+        readOnly: true,
+        signal: serverAbort.signal,
+      },
+    );
+
+    try {
+      // Case A: HTTP client disconnects mid-poll -> cancels wait approval immediately.
+      const clientAbort = new AbortController();
+      const waitReqBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "wait approval",
+            args: ["dec_cancel_1", "--timeout", "30m", "--interval", "500ms"],
+          },
+        },
+      });
+      const pendingFetch = fetch(running.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: waitReqBody,
+        signal: clientAbort.signal,
+      }).catch(() => undefined);
+
+      await firstPollPromise;
+      clientAbort.abort();
+      await pendingFetch;
+
+      const pollsAfterDisconnect = pollCount;
+      // Wait > 1 poll interval to verify ZERO trailing polls fire after disconnect.
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(pollCount).toBe(pollsAfterDisconnect);
+
+      // Case B: Server shutdown cancels an in-flight wait approval immediately.
+      firstPollPromise = new Promise<void>((resolve) => {
+        firstPollSeen = resolve;
+      });
+      const secondReq = fetch(running.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${authToken}`,
+        },
+        body: waitReqBody,
+      }).catch(() => undefined);
+
+      await firstPollPromise;
+      const closeStarted = Date.now();
+      await running.close();
+      await secondReq;
+      const closeElapsedMs = Date.now() - closeStarted;
+      expect(closeElapsedMs).toBeLessThan(1_000);
+
+      const pollsAfterClose = pollCount;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(pollCount).toBe(pollsAfterClose);
+    } finally {
+      await running.close();
+    }
+  }, 15_000);
+
+  it("cancels in-flight wait approval immediately on stdio shutdown with exit 0 and zero trailing polls", async () => {
+    const cwd = mkdtempSync(
+      path.join(tmpdir(), "teamhub-mcp-stdio-cancel-cwd-"),
+    );
+    const cfgDir = mkdtempSync(
+      path.join(tmpdir(), "teamhub-mcp-stdio-cancel-cfg-"),
+    );
+    tempRoots.push(cwd, cfgDir);
+    const env = writeCliConfig(cfgDir, {
+      url: "https://teamhub.test",
+      token: "th_agent_mcp_stdio_cancel_123456",
+      scope: { kind: "room", id: "room_one" },
+    });
+
+    let pollCount = 0;
+    let firstPollSeen: (() => void) | undefined;
+    const firstPollPromise = new Promise<void>((resolve) => {
+      firstPollSeen = resolve;
+    });
+
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      pollCount += 1;
+      firstPollSeen?.();
+      return Response.json({
+        request_id: "dec_stdio_1",
+        action: "room.delete",
+        status: "pending",
+        created_at: "2026-12-27T07:00:00Z",
+        expires_at: "2026-12-27T08:00:00Z",
+        execution_status: "pending",
+      });
+    });
+
+    const stdin = new PassThrough();
+    const abortCtrl = new AbortController();
+    const stderr: string[] = [];
+
+    const runPromise = runCli(["mcp", "serve", "--transport", "stdio"], {
+      cwd,
+      env,
+      fetch: fetcher,
+      stdin,
+      stdout: () => {},
+      stderr: (chunk) => {
+        stderr.push(chunk);
+      },
+      signal: abortCtrl.signal,
+    });
+
+    stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "wait approval",
+            args: ["dec_stdio_1", "--timeout", "30m", "--interval", "500ms"],
+          },
+        },
+      }) + "\n",
+    );
+
+    await firstPollPromise;
+    const abortStarted = Date.now();
+    abortCtrl.abort();
+    const exitCode = await runPromise;
+    const abortElapsedMs = Date.now() - abortStarted;
+
+    expect(exitCode).toBe(0);
+    expect(stderr.join("")).toBe("");
+    expect(abortElapsedMs).toBeLessThan(1_000);
+
+    const pollsAfterAbort = pollCount;
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(pollCount).toBe(pollsAfterAbort);
+    stdin.destroy();
+  }, 15_000);
 });

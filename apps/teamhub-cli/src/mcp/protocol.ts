@@ -224,6 +224,9 @@ export function timingSafeTokenEqual(
   provided: string,
   expected: string,
 ): boolean {
+  if (!provided || !expected) {
+    return false;
+  }
   const providedBuf = Buffer.from(provided, "utf8");
   const expectedBuf = Buffer.from(expected, "utf8");
   const providedDigest = createHash("sha256").update(providedBuf).digest();
@@ -236,6 +239,14 @@ export function timingSafeTokenEqual(
 }
 
 export const SAFE_AUTH_TOKEN_RE = /^[\x21-\x7e]{8,512}$/u;
+
+export function isValidHttpAuthToken(token: unknown): token is string {
+  return (
+    typeof token === "string" &&
+    token.trim() === token &&
+    SAFE_AUTH_TOKEN_RE.test(token)
+  );
+}
 
 export function formatLoopbackUrlHost(host: string): string {
   return host === "::1" ? "[::1]" : host;

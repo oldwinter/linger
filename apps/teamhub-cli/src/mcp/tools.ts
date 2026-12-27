@@ -1,3 +1,4 @@
+import path from "node:path";
 import { runCli, type CliDependencies } from "../cli.js";
 import type { CommandDefinition } from "../command-definition.js";
 import {
@@ -153,6 +154,29 @@ const COMMAND_TOKEN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const MAX_ARGS_ITEMS = 128;
 const MAX_MCP_EVENTS_TAIL_EVENTS = 50;
 const MAX_MCP_EVENTS_TAIL_TIMEOUT_MS = 30_000;
+const MAX_FIELDS_LENGTH = 512;
+
+/**
+ * Commands marked `readOnly: true` for remote TeamHub API semantics that still
+ * write downloaded/exported files or working-copy state to the local host
+ * filesystem (even when `-o`/`--output` is omitted) or read arbitrary local
+ * files from disk to upload them. Blocked fail-closed under `--read-only`.
+ */
+const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
+  "docs get",
+  "docs image get",
+  "docs file get",
+  "gmail download",
+  "outlook download",
+  "feishu-mail download",
+  "figma export",
+  "gdrive download",
+  "slack download",
+  "agent package export",
+  "wiki export-garden",
+  "briefing audio",
+  "ocr",
+]);
 
 const RESERVED_META_FLAGS = new Set(["--help", "-h", "--schema"]);
 const DISALLOWED_STDIN_VALUES = new Set([
@@ -630,29 +654,67 @@ function validateArgvArray(rawArgs: readonly unknown[]): string[] {
   return out;
 }
 
+function isDisallowedStdinPath(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  if (trimmed === "-") return true;
+  const normalized = path.posix.normalize(trimmed.replaceAll("\\", "/"));
+  return DISALLOWED_STDIN_VALUES.has(normalized);
+}
+
 function hasStdinFileReference(argv: readonly string[]): boolean {
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!;
     const eqIdx = token.indexOf("=");
     if (eqIdx >= 0) {
-      const name = token.slice(0, eqIdx);
+      const name = token.slice(0, eqIdx).toLowerCase();
       const val = token.slice(eqIdx + 1);
       if (
         (name === "--file" || name.endsWith("-file")) &&
-        DISALLOWED_STDIN_VALUES.has(val)
+        isDisallowedStdinPath(val)
       ) {
         return true;
       }
       continue;
     }
-    if (token === "--file" || token.endsWith("-file")) {
+    const lower = token.toLowerCase();
+    if (lower === "--file" || lower.endsWith("-file")) {
       const next = argv[i + 1];
-      if (next !== undefined && DISALLOWED_STDIN_VALUES.has(next)) {
+      if (next !== undefined && isDisallowedStdinPath(next)) {
         return true;
       }
     }
   }
   return false;
+}
+
+function findDisallowedReadOnlyLocalFlag(
+  argv: readonly string[],
+): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    const eqIdx = token.indexOf("=");
+    const rawFlag = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    const lower = rawFlag.toLowerCase();
+    if (
+      lower === "-o" ||
+      lower === "--output" ||
+      lower === "--output-file" ||
+      lower.endsWith("-output") ||
+      lower === "--file" ||
+      lower.endsWith("-file") ||
+      lower === "--path" ||
+      lower === "--input"
+    ) {
+      return rawFlag;
+    }
+    if (lower === "--format") {
+      const formatVal = eqIdx >= 0 ? token.slice(eqIdx + 1) : argv[i + 1];
+      if (formatVal?.trim().toLowerCase() === "blocks") {
+        return "--format blocks";
+      }
+    }
+  }
+  return undefined;
 }
 
 function extractFlagValue(
@@ -927,6 +989,12 @@ async function handleInvokeCapability(
         "invoke_capability: fields must be a non-empty string.",
       );
     }
+    if (args.fields.length > MAX_FIELDS_LENGTH) {
+      throw new McpProtocolError(
+        JSONRPC_ERROR.INVALID_PARAMS,
+        `invoke_capability: fields must be at most ${MAX_FIELDS_LENGTH} characters.`,
+      );
+    }
     if (args.fields.trim().startsWith("-")) {
       throw new McpProtocolError(
         JSONRPC_ERROR.INVALID_PARAMS,
@@ -1029,11 +1097,36 @@ async function handleInvokeCapability(
     }
   }
 
-  // 6. Local `--read-only` fail-closed enforcement (before ANY network call).
+  // 6. Local `--read-only` fail-closed enforcement (before ANY filesystem I/O or network call).
   if (runtime.readOnly) {
     const approval = resolveCommandApproval(def);
     const tier = resolveCommandTier(def, approval);
     const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
+    if (
+      READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
+      (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
+    ) {
+      return toolError({
+        code: "operation_forbidden",
+        message:
+          commandName === "docs get"
+            ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
+            : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`,
+        command: commandName,
+        next_action: "check_capabilities",
+        retryable: false,
+      });
+    }
+    const disallowedLocalFlag = findDisallowedReadOnlyLocalFlag(cliArgs);
+    if (disallowedLocalFlag !== undefined) {
+      return toolError({
+        code: "operation_forbidden",
+        message: `MCP server is running in --read-only mode; local filesystem flag "${sanitizeSingleLineText(disallowedLocalFlag, 64)}" on "${commandName}" is blocked locally.`,
+        command: commandName,
+        next_action: "check_capabilities",
+        retryable: false,
+      });
+    }
     if (!def.readOnly || tier !== "A" || effectiveApproval !== "allow") {
       return toolError({
         code: "operation_forbidden",
@@ -1043,6 +1136,16 @@ async function handleInvokeCapability(
         retryable: false,
       });
     }
+  }
+
+  if (runtime.signal?.aborted) {
+    return toolError({
+      code: "connection_failed",
+      message: `Command "${commandName}" was cancelled before execution.`,
+      command: commandName,
+      next_action: "retry_later",
+      retryable: true,
+    });
   }
 
   // 7. Execute in-process via runCli (NEVER spawns a shell or child process).

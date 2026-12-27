@@ -119,7 +119,7 @@ const mcpServeInputSchema = {
       minLength: 8,
       maxLength: 512,
       description:
-        "Optional Bearer token for HTTP transport (defaults to TEAMHUB_MCP_AUTH_TOKEN or CSPRNG token).",
+        "Bearer token for HTTP transport (8-512 printable ASCII chars; required for http unless TEAMHUB_MCP_AUTH_TOKEN is set).",
     },
     read_only: {
       type: "boolean",
@@ -204,7 +204,7 @@ const mcpServe: CommandDefinition = {
     },
     "--auth-token": {
       description:
-        "Optional HTTP Bearer token (falls back to TEAMHUB_MCP_AUTH_TOKEN or an auto-generated 32-byte CSPRNG hex token).",
+        "HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set).",
       rejectLeadingHyphen: true,
     },
     "--read-only": {
@@ -221,7 +221,7 @@ const mcpServe: CommandDefinition = {
   examples: [
     "teamhub mcp serve --transport stdio",
     "teamhub mcp serve --transport stdio --read-only",
-    "teamhub mcp serve --transport http --host 127.0.0.1 --port 0",
+    "TEAMHUB_MCP_AUTH_TOKEN=<token> teamhub mcp serve --transport http --host 127.0.0.1 --port 0",
   ],
   inputSchema: mcpServeInputSchema,
   outputSchema: mcpServeOutputSchema,

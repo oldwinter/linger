@@ -111,6 +111,8 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
  *   local path, so hosts must never emit unconditional runtime prefix allow
  *   rules and must route every invocation through the Daemon Reviewer's
  *   workspace & protected-path checks.
+ * - `--sample-file` / `--filters-file`: reads caller-chosen local files and
+ *   uploads their contents to TeamHub for webhook rule checking.
  */
 export const explicitCommandJudgeFlags: Readonly<
   Record<string, readonly string[]>
@@ -119,6 +121,7 @@ export const explicitCommandJudgeFlags: Readonly<
   "automation update": ["--precheck"],
   "routine create": ["--precheck"],
   "routine update": ["--precheck"],
+  "webhook check": ["--sample-file", "--filters-file"],
   "docs get": ["-o", "--output"],
   "docs image get": ["-o", "--output"],
   "docs file get": ["-o", "--output"],

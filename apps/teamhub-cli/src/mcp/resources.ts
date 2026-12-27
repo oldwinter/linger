@@ -354,11 +354,18 @@ async function readDocumentResourceInMemory(
   uri: string,
   runtime: McpExecutionEnvironment,
 ): Promise<Record<string, unknown>> {
+  if (runtime.signal?.aborted) {
+    throw new McpProtocolError(
+      JSONRPC_ERROR.SERVER_ERROR,
+      `Resource read cancelled: ${sanitizeSingleLineText(uri, 160)}`,
+    );
+  }
   try {
     const config = await loadConfig(runtime.env, runtime.timing);
     const client = createTeamHubClient(config, {
       fetch: runtime.fetch,
       timing: runtime.timing,
+      ...(runtime.signal ? { signal: runtime.signal } : {}),
     });
     const backend = createFileBackend(client);
     const downloaded = await backend.download(docId, "markdown");
