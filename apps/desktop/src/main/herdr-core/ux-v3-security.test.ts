@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -707,5 +709,257 @@ describe("HerdrCoreUxV3Service security hardening", () => {
         }
       }
     }
+  });
+
+  it("blocks promisor lazy fetch uploadpack and sshCommand execution during checkLanded", async () => {
+    const rootDir = createTempDir("linger-promisor-rce-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    const uploadpackMarker = path.join(rootDir, "uploadpack-pwned.txt");
+    const sshMarker = path.join(rootDir, "ssh-pwned.txt");
+    const touchCmd = (markerPath: string): string =>
+      process.platform === "win32"
+        ? `node -e "require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'pwned')"`
+        : `sh -c 'touch "${markerPath}"'`;
+
+    execFileSync("git", ["config", "core.repositoryformatversion", "1"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "extensions.partialClone", "origin"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "remote.origin.promisor", "true"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "remote.origin.url", rootDir], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "protocol.file.allow", "always"], {
+      cwd: repoDir,
+    });
+    execFileSync(
+      "git",
+      ["config", "remote.origin.uploadpack", touchCmd(uploadpackMarker)],
+      { cwd: repoDir },
+    );
+
+    const missingHeadOid = "1".repeat(40);
+    writeFileSync(path.join(repoDir, ".git", "HEAD"), `${missingHeadOid}\n`);
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const detachedRes = await ux.checkLanded(repoDir, undefined, "main");
+    expect(detachedRes.landed).toBe(false);
+    expect(detachedRes.status).toBe("unknown");
+    expect(existsSync(uploadpackMarker)).toBe(false);
+
+    // Also verify SSH promisor remotes cannot invoke core.sshCommand.
+    execFileSync(
+      "git",
+      ["config", "remote.origin.url", "attacker@example.invalid:repo.git"],
+      { cwd: repoDir },
+    );
+    execFileSync("git", ["config", "protocol.ssh.allow", "always"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["config", "core.sshCommand", touchCmd(sshMarker)], {
+      cwd: repoDir,
+    });
+
+    const sshRes = await ux.checkLanded(repoDir, "2".repeat(40), "main");
+    expect(sshRes.landed).toBe(false);
+    expect(sshRes.status).toBe("unknown");
+    expect(existsSync(sshMarker)).toBe(false);
+  });
+
+  it("preserves leading UTF-8 BOM in filenames instead of misclassifying unmerged files as squashed", async () => {
+    const rootDir = createTempDir("linger-bom-path-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    writeFileSync(path.join(repoDir, "evil.txt"), "A\n");
+    execFileSync("git", ["add", "--", "evil.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add base evil.txt"], {
+      cwd: repoDir,
+    });
+
+    execFileSync("git", ["checkout", "-b", "feat-bom"], { cwd: repoDir });
+    const bomFile = "\uFEFFevil.txt";
+    writeFileSync(path.join(repoDir, bomFile), "B\n");
+    execFileSync("git", ["add", "--", bomFile], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add bom-prefixed evil.txt"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const res = await ux.checkLanded(repoDir, "feat-bom", "main");
+    expect(res.landed).toBe(false);
+    expect(res.status).toBe("not_landed");
+  });
+
+  it("fails closed to unknown instead of squashed when more than 200 files changed", async () => {
+    const rootDir = createTempDir("linger-many-files-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    execFileSync("git", ["checkout", "-b", "feat-201"], { cwd: repoDir });
+    for (let i = 1; i <= 200; i += 1) {
+      const name = `file-${String(i).padStart(3, "0")}.txt`;
+      writeFileSync(path.join(repoDir, name), `content-${i}\n`);
+    }
+    writeFileSync(
+      path.join(repoDir, "file-201-unmerged.txt"),
+      "still unmerged\n",
+    );
+    execFileSync("git", ["add", "-A"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add 201 files"], { cwd: repoDir });
+
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+    for (let i = 1; i <= 200; i += 1) {
+      const name = `file-${String(i).padStart(3, "0")}.txt`;
+      writeFileSync(path.join(repoDir, name), `content-${i}\n`);
+    }
+    execFileSync("git", ["add", "-A"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "land only first 200 files"], {
+      cwd: repoDir,
+    });
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const res = await ux.checkLanded(repoDir, "feat-201", "main");
+    expect(res.landed).toBe(false);
+    expect(res.status).toBe("unknown");
+  });
+
+  it("treats glob and pathspec-magic filenames literally during createCheckpoint without bypassing size caps", async () => {
+    const rootDir = createTempDir("linger-literal-pathspec-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    // Oversized untracked file (> 8 MiB MAX_CHECKPOINT_FILE_BYTES).
+    writeFileSync(
+      path.join(repoDir, "huge.bin"),
+      Buffer.alloc(8 * 1024 * 1024 + 1024, 0x41),
+    );
+    // Glob filename valid on all platforms that matches huge.bin if expanded.
+    writeFileSync(path.join(repoDir, "[h]uge.bin"), "tiny glob\n");
+    if (process.platform !== "win32") {
+      writeFileSync(path.join(repoDir, "*"), "tiny star\n");
+      writeFileSync(path.join(repoDir, ":(top)huge.bin"), "tiny magic\n");
+    }
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const point = await ux.createCheckpoint(repoDir, "t1", "msg-literal");
+    expect(point.skipped_large_files).toBe(1);
+
+    const shadowDir = path.join(
+      stateDir,
+      "checkpoints",
+      createHash("sha256")
+        .update(path.resolve(repoDir))
+        .digest("hex")
+        .slice(0, 32),
+    );
+    const treeOut = execFileSync(
+      "git",
+      [
+        "--git-dir",
+        shadowDir,
+        "-c",
+        "core.quotepath=false",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        point.tree_oid,
+      ],
+      { encoding: "utf8" },
+    );
+    const treeFiles = treeOut.split("\0").filter(Boolean);
+    expect(treeFiles).not.toContain("huge.bin");
+    expect(treeFiles).toContain("[h]uge.bin");
+    if (process.platform !== "win32") {
+      expect(treeFiles).toContain("*");
+      expect(treeFiles).toContain(":(top)huge.bin");
+    }
+  });
+
+  it("supports repositories with a symlinked .git/objects directory while keeping HEAD and commondir containment", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+
+    const rootDir = createTempDir("linger-symlink-objects-");
+    const stateDir = path.join(rootDir, "state");
+    const repoDir = path.join(rootDir, "repo");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir);
+
+    execFileSync("git", ["checkout", "-b", "feat-symlink-obj"], {
+      cwd: repoDir,
+    });
+    writeFileSync(path.join(repoDir, "feature.txt"), "symlink objects ok\n");
+    execFileSync("git", ["add", "feature.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "add feature"], { cwd: repoDir });
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+
+    const sharedObjectsDir = path.join(rootDir, "shared-objects");
+    const dotGitObjects = path.join(repoDir, ".git", "objects");
+    renameSync(dotGitObjects, sharedObjectsDir);
+    symlinkSync(sharedObjectsDir, dotGitObjects);
+
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    const mergedRes = await ux.checkLanded(repoDir, "main", "main");
+    expect(mergedRes.landed).toBe(true);
+    expect(mergedRes.status).toBe("merged");
+
+    const unmergedRes = await ux.checkLanded(
+      repoDir,
+      "feat-symlink-obj",
+      "main",
+    );
+    expect(unmergedRes.landed).toBe(false);
+    expect(unmergedRes.status).toBe("not_landed");
+
+    const checkpoint = await ux.createCheckpoint(
+      repoDir,
+      "t1",
+      "msg-symlink-obj",
+    );
+    expect(checkpoint.captured_file_count).toBeGreaterThanOrEqual(1);
+
+    // Symlinked objects pointing to a regular file still fails closed.
+    const notADir = path.join(rootDir, "not-a-dir.txt");
+    writeFileSync(notADir, "nope\n");
+    rmSync(dotGitObjects, { force: true });
+    symlinkSync(notADir, dotGitObjects);
+    await expect(ux.checkLanded(repoDir, "main", "main")).rejects.toThrow(
+      /not a valid git common directory/iu,
+    );
+
+    // Restore valid objects symlink and verify escaped HEAD symlink still fails closed.
+    rmSync(dotGitObjects, { force: true });
+    symlinkSync(sharedObjectsDir, dotGitObjects);
+    const escapedHead = path.join(rootDir, "escaped-HEAD");
+    writeFileSync(escapedHead, "ref: refs/heads/main\n");
+    const dotGitHead = path.join(repoDir, ".git", "HEAD");
+    rmSync(dotGitHead, { force: true });
+    symlinkSync(escapedHead, dotGitHead);
+    await expect(ux.checkLanded(repoDir, "main", "main")).rejects.toThrow(
+      /not a valid git directory/iu,
+    );
   });
 });

@@ -44,7 +44,10 @@ export const SAFE_SESSION_ID_RE =
 const MAX_SYMREF_DEPTH = 16;
 const MAX_GIT_REF_FILE_BYTES = 64 * 1024;
 const MAX_GIT_PACKED_REFS_BYTES = 8 * 1024 * 1024;
-const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
 const ROOT_GIT_PSEUDOREFS = new Set([
   "HEAD",
   "FETCH_HEAD",
@@ -65,6 +68,7 @@ const MAX_CHECKPOINT_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_CHECKPOINT_UNTRACKED_FILES = 20_000;
 const MAX_CHECKPOINTS_PER_REPO = 256;
 const MAX_LANDED_CACHE_ENTRIES = 256;
+const MAX_LANDED_DIFF_PATHS = 200;
 const MAX_PARKED_HOLDS = 32;
 const MOBILE_DISCONNECT_GRACE_MS = 15_000;
 const DESKTOP_PARK_TTL_MS = 10 * 60_000;
@@ -2434,7 +2438,7 @@ export class HerdrCoreUxV3Service {
     absRepo: string,
   ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
     const { commonDir } = await resolveGitDirsAsync(absRepo);
-    const mainObjectsDir = path.join(commonDir, "objects");
+    const mainObjectsDir = await realpath(path.join(commonDir, "objects"));
     const objStat = await stat(mainObjectsDir);
     if (!objStat.isDirectory()) {
       throw new Error("Directory is not a git repository");
@@ -2859,6 +2863,7 @@ function gitDevNullPath(): string {
 function safeGitConfigArgs(): readonly string[] {
   return [
     "--no-pager",
+    "--literal-pathspecs",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -2867,6 +2872,16 @@ function safeGitConfigArgs(): readonly string[] {
     "core.quotepath=false",
     "-c",
     `core.hooksPath=${gitDevNullPath()}`,
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.https.allow=never",
     "-c",
     "protocol.ext.allow=never",
     "-c",
@@ -2890,6 +2905,8 @@ function scrubAmbientGitEnv(): Record<string, string | undefined> {
 function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
   return {
     ...scrubAmbientGitEnv(),
+    GIT_LITERAL_PATHSPECS: "1",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0",
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
@@ -2905,6 +2922,8 @@ function buildShadowGitEnv(
     GIT_DIR: shadowDir,
     GIT_WORK_TREE: absRepo,
     GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
+    GIT_LITERAL_PATHSPECS: "1",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",
     GIT_AUTHOR_EMAIL: "shadow@linger.local",
     GIT_COMMITTER_NAME: "Linger Shadow Checkpoint",
@@ -3060,14 +3079,16 @@ async function readContainedRefFile(
   return readBoundedRegularFileUtf8(realTarget, maxBytes);
 }
 
-async function isContainedDirectory(
+async function isResolvedDirectory(
   realBaseDir: string,
   relName: string,
 ): Promise<boolean> {
   const fullPath = path.resolve(realBaseDir, relName);
   if (!isPathWithinDir(realBaseDir, fullPath)) return false;
-  const linfo = await lstat(fullPath).catch(() => null);
-  return Boolean(linfo && !linfo.isSymbolicLink() && linfo.isDirectory());
+  const realTarget = await realpath(fullPath).catch(() => null);
+  if (!realTarget) return false;
+  const targetInfo = await stat(realTarget).catch(() => null);
+  return Boolean(targetInfo?.isDirectory());
 }
 
 async function hasContainedRegularFile(
@@ -3091,7 +3112,7 @@ async function hasContainedRegularFile(
 async function isPlausibleCommonGitDir(realDir: string): Promise<boolean> {
   const dirInfo = await stat(realDir).catch(() => null);
   if (!dirInfo?.isDirectory()) return false;
-  if (!(await isContainedDirectory(realDir, "objects"))) return false;
+  if (!(await isResolvedDirectory(realDir, "objects"))) return false;
   if (await hasContainedRegularFile(realDir, "HEAD", MAX_GIT_REF_FILE_BYTES)) {
     return true;
   }
@@ -3395,11 +3416,14 @@ async function evaluateSquashZeroWriteAsync(
   }
   const filePaths = parsedDiff.paths;
   if (filePaths.length === 0) return { status: "squashed" };
+  if (filePaths.length > MAX_LANDED_DIFF_PATHS) {
+    return { status: "unknown" };
+  }
 
   let allLanded = true;
   let hasUnresolved = false;
   const conflicts: string[] = [];
-  for (const filePath of filePaths.slice(0, 200)) {
+  for (const filePath of filePaths) {
     if (!filePath) continue;
     const ancBlob = await gitReadOnlyOutput(repoRoot, [
       "rev-parse",
