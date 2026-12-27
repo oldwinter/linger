@@ -3192,13 +3192,22 @@ func unloadBackendModelForGeneration(ctx context.Context, backend LoadableBacken
 	return unloadable.UnloadModel(ctx, modelID)
 }
 
+const (
+	defaultDrainReconcileTimeout     = 10 * time.Second
+	defaultDrainReconcileMaxAttempts = 30
+	defaultDrainReconcileInterval    = 100 * time.Millisecond
+)
+
 // drainFencedBackendLoad reconciles a fenced automatic backend load whose
 // worker returned after invalidation. A backend async load (HTTP 202) may
 // still be running server-side: poll snapshot state under an independent
 // bounded context until the load reaches a terminal state, corrective-
-// unload if it landed loaded, and confirm idle. Corrective cleanup is
-// bound strictly to the owning reservation: if a newer owner holds the
-// model, this stale worker must never unload it.
+// unload if it landed loaded, and confirm idle. Reconciliation is strictly
+// bounded by max duration, max attempts, library shutdown, and unconfirmed-
+// timeout / unload-abort errors so a missing row after timeout never loops
+// indefinitely holding the reservation. Corrective cleanup is bound strictly
+// to the owning reservation: if a newer owner holds the model, this stale
+// worker must never unload it.
 func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string, ownReservation *loadReservation, expectGen uint64, expectExited, expectDone chan struct{}) {
 	unloadable, ok := backend.(IdleUnloadableBackend)
 	if !ok {
@@ -3243,17 +3252,19 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 		return genNow != expectGen
 	}
 	// Accepted async (HTTP 202) operations are owned by the backend until
-	// confirmed terminal settlement; a queued loaded:false snapshot is not
-	// settlement. Wait for the ORIGINAL operation's done channel (carried
-	// from admission) first and reject a stale generation before any
-	// model-ID lookup, so a replacement operation can never rebind this
-	// drain to its own settlement. Backends without a carried done fall
-	// back to the model-ID settler lookup.
+	// confirmed terminal settlement, termination, or tracker timeout; a queued
+	// loaded:false snapshot is not settlement. Wait for the ORIGINAL
+	// operation's done channel (carried from admission) first and reject a
+	// stale generation before any model-ID lookup, so a replacement operation
+	// can never rebind this drain to its own settlement. Backends without a
+	// carried done fall back to the model-ID settler lookup.
 	waitOwnership := func() bool {
 		if expectGen != 0 && genStale() {
 			return false
 		}
 		if expectDone != nil {
+			renewTimer := time.NewTimer(crashBackendDrainTimeout)
+			defer renewTimer.Stop()
 			for {
 				if !owns() || genStale() {
 					return false
@@ -3265,9 +3276,10 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					return false
 				case <-l.ctx.Done():
 					return true
-				case <-time.After(crashBackendDrainTimeout):
-					// Renew ownership checks; a timeout alone is
+				case <-renewTimer.C:
+					// Renew ownership checks; a poll window alone is
 					// never treated as settlement.
+					renewTimer.Reset(crashBackendDrainTimeout)
 				}
 			}
 		}
@@ -3279,7 +3291,7 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			// ownership loss, or library shutdown. A settlement timeout is
 			// never treated as settled.
 			for {
-				if !owns() || l.ctx.Err() != nil {
+				if !owns() || genStale() || l.ctx.Err() != nil {
 					break
 				}
 				settleCtx, settleCancel := context.WithTimeout(l.ctx, crashBackendDrainTimeout)
@@ -3295,20 +3307,30 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 	if !waitOwnership() {
 		return
 	}
+	reconcileDeadline := time.Now().Add(defaultDrainReconcileTimeout)
+	reconcileTimer := time.NewTimer(defaultDrainReconcileTimeout)
+	defer reconcileTimer.Stop()
 	refreshRow := func() (*wire.LocalModel, bool) {
-		refreshCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		remaining := time.Until(reconcileDeadline)
+		if remaining <= 0 {
+			return nil, false
+		}
+		refreshCtx, cancel := context.WithTimeout(l.ctx, min(15*time.Second, remaining))
 		defer cancel()
 		l.Refresh(refreshCtx)
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		return l.rowByIDLocked(modelID), l.carriedRows[modelID]
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	hasUnconfirmedTimeout := func() bool {
+		reporter, ok := backend.(interface {
+			hasUnconfirmedAsyncLoadTimeout(modelID string, expectGen uint64) bool
+		})
+		return ok && reporter.hasUnconfirmedAsyncLoadTimeout(modelID, expectGen)
+	}
+	ticker := time.NewTicker(defaultDrainReconcileInterval)
 	defer ticker.Stop()
-	// Ownership is renewed across bounded waits: this loop exits only on
-	// a fresh terminal row, confirmed process exit, ownership loss, or
-	// library shutdown — never merely because one poll window elapsed
-	// while the row is missing and the original process stays alive.
+	attempts := 0
 	for {
 		if !owns() || genStale() {
 			return
@@ -3331,11 +3353,16 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 			}
 			return
 		}
+		if attempts >= defaultDrainReconcileMaxAttempts || !time.Now().Before(reconcileDeadline) {
+			slog.Warn("local_models.fenced_backend_drain_exhausted", "model", modelID, "attempts", attempts)
+			return
+		}
+		attempts++
 		row, carried := refreshRow()
 		if row != nil {
 			switch row.State {
 			case "loading":
-				// Server-side async load still in flight: wait for terminal.
+				// Server-side async load still in flight: wait boundedly for terminal.
 			case "loaded":
 				if !owns() || genStale() {
 					return
@@ -3347,10 +3374,20 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					default:
 					}
 				}
-				correctCtx, correctCancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_ = unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
+				correctBudget := min(10*time.Second, max(time.Second, time.Until(reconcileDeadline)))
+				correctCtx, correctCancel := context.WithTimeout(l.ctx, correctBudget)
+				unloadErr := unloadBackendModelForGeneration(correctCtx, backend, unloadable, modelID, expectGen, expectExited)
 				correctCancel()
-				// Loop to confirm a FRESH idle row (carried loaded rows
+				if unloadErr != nil && (errors.Is(unloadErr, ErrOMLXAsyncLoadUnconfirmed) ||
+					errors.Is(unloadErr, ErrOMLXAsyncLoadTimeout) ||
+					errors.Is(unloadErr, errOMLXDeliberateStop) ||
+					errors.Is(unloadErr, errOMLXGenerationChanged) ||
+					errors.Is(unloadErr, errOMLXProcessExited) ||
+					errors.Is(unloadErr, errOMLXBackendClosed)) {
+					slog.Warn("local_models.fenced_backend_drain_unload_aborted", "model", modelID, "attempts", attempts)
+					return
+				}
+				// Loop boundedly to confirm a FRESH idle row (carried loaded rows
 				// never confirm settlement).
 			case "idle", "failed", "absent":
 				if !carried {
@@ -3358,22 +3395,28 @@ func (l *Library) drainFencedBackendLoad(backend LoadableBackend, modelID string
 					// (or failed server-side). Nothing remains.
 					return
 				}
-				// Carried rows are stale: keep polling for a fresh read.
+				// Carried rows are stale: keep polling boundedly for a fresh read.
 			default:
 				// downloading etc.: not terminal settlement yet.
 			}
 		}
-		// nil/missing row is NEVER settlement: keep ownership and poll.
-		if expectExited != nil {
-			select {
-			case <-expectExited:
-				// Original child exited: corrective cleanup for it ends
-				// now — never POST against a replacement process.
-				return
-			case <-ticker.C:
-			}
-		} else {
-			<-ticker.C
+		if (row == nil || row.State != "loaded") && hasUnconfirmedTimeout() {
+			slog.Warn("local_models.fenced_backend_drain_unconfirmed_timeout", "model", modelID, "attempts", attempts)
+			return
+		}
+		// Missing/carried rows are not immediate settlement, but reconciliation
+		// remains strictly bounded by attempts, reconcileTimer, and l.ctx.
+		select {
+		case <-expectExited:
+			// Original child exited: corrective cleanup for it ends
+			// now — never POST against a replacement process.
+			return
+		case <-l.ctx.Done():
+			// Re-enter the top-of-loop shutdown check for best-effort cleanup.
+		case <-reconcileTimer.C:
+			slog.Warn("local_models.fenced_backend_drain_exhausted", "model", modelID, "attempts", attempts)
+			return
+		case <-ticker.C:
 		}
 	}
 }
