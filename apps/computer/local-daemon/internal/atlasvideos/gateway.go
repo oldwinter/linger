@@ -24,10 +24,6 @@ import (
 )
 
 const (
-	// BaseURLEnvVar overrides the public Cloudflare R2 base URL at runtime
-	// (for staging, local mock-R2 E2E verification, or custom domain rollouts).
-	BaseURLEnvVar = "LINGERX_ATLAS_VIDEO_BASE_URL"
-
 	gatewayDirName         = "atlas-videos"
 	gatewayFileName        = "gateway.json"
 	cacheSubdirName        = "cache"

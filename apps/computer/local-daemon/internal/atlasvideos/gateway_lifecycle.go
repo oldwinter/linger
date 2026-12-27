@@ -25,6 +25,10 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
+// BaseURLEnvVar overrides the public Cloudflare R2 base URL at runtime
+// (for staging, local mock-R2 E2E verification, or custom domain rollouts).
+const BaseURLEnvVar = "LINGERX_ATLAS_VIDEO_BASE_URL"
+
 // NewGateway constructs an Evolution Atlas release video loopback gateway.
 func NewGateway(opts GatewayOptions) (*Gateway, error) {
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
