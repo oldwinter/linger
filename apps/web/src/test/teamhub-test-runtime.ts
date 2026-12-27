@@ -39,6 +39,7 @@ import {
   type TestTenantAgent,
 } from "./teamhub-seed";
 import { installActionHomeSeedRoutes } from "./teamhub-test-action-home";
+import { installMeetingWorkspaceSeedRoutes } from "./teamhub-test-meeting-workspace";
 import { installLocalAiTestSeedRoutes } from "./teamhub-test-companion-health";
 import { installAnotherMeCrewSeedRoutes } from "./teamhub-test-crew";
 import { teamHubErrorResponse, TeamHubTestServer } from "./teamhub-test-server";
@@ -71,6 +72,7 @@ export function createTestTeamHubRuntime(
   installUsageTelemetrySeedRoutes(server);
   installWikiProposalSeedRoutes(server);
   installActionHomeSeedRoutes(server);
+  installMeetingWorkspaceSeedRoutes(server);
   const client = createHttpTeamHubClient({
     fetchRequest: server.fetch,
     onAuthenticationRequired: () => undefined,
