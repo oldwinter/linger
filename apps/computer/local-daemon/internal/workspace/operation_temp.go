@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -20,7 +21,13 @@ type OperationTemp struct {
 }
 
 func PruneOperationTemps(base string, logger *slog.Logger) (int, int64, error) {
-	report, err := PruneOperationTempsDetailed(base, logger)
+	return PruneOperationTempsContext(context.Background(), base, logger)
+}
+
+// PruneOperationTempsContext prunes unlocked Operation temp directories while
+// honoring ctx cancellation between entries.
+func PruneOperationTempsContext(ctx context.Context, base string, logger *slog.Logger) (int, int64, error) {
+	report, err := PruneOperationTempsDetailedContext(ctx, base, logger)
 	return report.Removed, report.FreedBytes, err
 }
 
@@ -28,10 +35,16 @@ func PruneOperationTemps(base string, logger *slog.Logger) (int, int64, error) {
 // directories before deleting them, credits only files confirmed removed by
 // this call, and surfaces deletion errors instead of swallowing them.
 func PruneOperationTempsDetailed(base string, logger *slog.Logger) (TaskTempPruneReport, error) {
+	return PruneOperationTempsDetailedContext(context.Background(), base, logger)
+}
+
+// PruneOperationTempsDetailedContext behaves like PruneOperationTempsDetailed
+// while honoring ctx cancellation between directory entries.
+func PruneOperationTempsDetailedContext(ctx context.Context, base string, logger *slog.Logger) (TaskTempPruneReport, error) {
 	if !filepath.IsAbs(base) {
 		return TaskTempPruneReport{}, fmt.Errorf("Operation temp base must be absolute")
 	}
-	return PruneTaskTempDirsDetailed(base, logger)
+	return PruneTaskTempDirsDetailedContext(ctx, base, logger)
 }
 
 // PrepareOperationTemp allocates a lock-tracked, owner-only temporary directory

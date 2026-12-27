@@ -4,6 +4,13 @@ import type { Translate } from "@/i18n/language";
 import { appNames } from "./runtime-app-names";
 import { runtimeDiagnosticsLingerxMessages as m } from "./runtime-diagnostics-lingerx.messages";
 
+export type StructuredCatalogDiagnosticCode =
+  | "RUNTIME_PROXY_UNREACHABLE"
+  | "RUNTIME_CATALOG_UPSTREAM_FAILED"
+  | "RUNTIME_CATALOG_TIMEOUT"
+  | "RUNTIME_CATALOG_EMPTY"
+  | "RUNTIME_CATALOG_STALE";
+
 export interface EmptyCatalogDiagnosticInput {
   readonly availabilityReason?: string;
   readonly errorCode?: string;
@@ -22,6 +29,14 @@ export interface FormattedEmptyCatalogDiagnostic {
   readonly kind: "empty_model_catalog";
   readonly message: string;
   readonly rawDiagnostic: string | undefined;
+}
+
+export interface FormattedCatalogDiagnostic {
+  readonly code?: StructuredCatalogDiagnosticCode;
+  readonly kind: "catalog_diagnostic" | "empty_model_catalog";
+  readonly message: string;
+  readonly rawDiagnostic: string | undefined;
+  readonly stale: boolean;
 }
 
 // Legacy presentation-only mapping: current daemon probes report empty catalogs
@@ -158,5 +173,75 @@ export function formatEmptyCatalogDiagnostic(
     kind: "empty_model_catalog",
     message,
     rawDiagnostic,
+  };
+}
+
+function normalizeStructuredCatalogCode(
+  value: string | undefined,
+): StructuredCatalogDiagnosticCode | undefined {
+  const normalized = value?.trim().toUpperCase();
+  switch (normalized) {
+    case "RUNTIME_PROXY_UNREACHABLE":
+    case "RUNTIME_CATALOG_UPSTREAM_FAILED":
+    case "RUNTIME_CATALOG_TIMEOUT":
+    case "RUNTIME_CATALOG_EMPTY":
+    case "RUNTIME_CATALOG_STALE":
+      return normalized;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Resolves actionable localized messaging for structured runtime model-catalog
+ * diagnostic codes first, falling back to legacy empty-catalog prose matching
+ * for older Daemons that emit `RUNTIME_DIAGNOSTIC_FAILED`.
+ */
+export function formatCatalogDiagnostic(
+  input: EmptyCatalogDiagnosticInput,
+  t: Translate,
+): FormattedCatalogDiagnostic | null {
+  const code = normalizeStructuredCatalogCode(input.errorCode);
+  if (code) {
+    const app = input.runtimeType ? appNames[input.runtimeType] : "Runtime";
+    let message: string;
+    let stale = false;
+    switch (code) {
+      case "RUNTIME_PROXY_UNREACHABLE":
+        message = t(m.proxyUnreachable);
+        break;
+      case "RUNTIME_CATALOG_UPSTREAM_FAILED":
+        message = t(m.catalogUpstreamFailedWithApp, { app });
+        break;
+      case "RUNTIME_CATALOG_TIMEOUT":
+        message = t(m.catalogTimeoutWithApp, { app });
+        break;
+      case "RUNTIME_CATALOG_EMPTY":
+        message = t(m.emptyCatalogWithApp, { app });
+        break;
+      case "RUNTIME_CATALOG_STALE":
+        message = t(m.catalogStaleWithApp, { app });
+        stale = true;
+        break;
+    }
+    const trimmedRaw = input.message?.trim();
+    const rawDiagnostic =
+      trimmedRaw && trimmedRaw !== message ? trimmedRaw : undefined;
+    return {
+      code,
+      kind: "catalog_diagnostic",
+      message,
+      rawDiagnostic,
+      stale,
+    };
+  }
+
+  const legacy = formatEmptyCatalogDiagnostic(input, t);
+  if (!legacy) return null;
+  return {
+    kind: "empty_model_catalog",
+    message: legacy.message,
+    rawDiagnostic: legacy.rawDiagnostic,
+    stale: false,
   };
 }

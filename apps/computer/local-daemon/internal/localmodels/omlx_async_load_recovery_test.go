@@ -3820,6 +3820,9 @@ func TestOMLXExternalStopDuringPreLoadSettingsPutLeavesNoUnconfirmedMarker(t *te
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":false}`)
 			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
 				_, _ = io.Copy(io.Discard, r.Body)
 				settingsCalls.Add(1)
@@ -3849,11 +3852,12 @@ func TestOMLXExternalStopDuringPreLoadSettingsPutLeavesNoUnconfirmedMarker(t *te
 		defer srv.Close()
 		defer releaseSettings()
 
-		// External (unmanaged) backend with darwin/arm64 platform override so the
-		// Qwen3.5 pre-load settings PUT path runs deterministically on every OS.
+		// External (unmanaged) backend with darwin/arm64 + Apple M5+ overrides so
+		// the Qwen3.5 pre-load settings PUT path runs deterministically on every OS/CPU.
 		b, err := NewOMLXBackend(OMLXConfig{
-			BaseURL:          srv.URL,
-			TotalMemoryBytes: 24 << 30,
+			BaseURL:            srv.URL,
+			TotalMemoryBytes:   24 << 30,
+			HostCPUBrandString: "Apple M5 Max",
 		})
 		if err != nil {
 			t.Fatalf("NewOMLXBackend: %v", err)
@@ -3947,6 +3951,9 @@ func TestOMLXExternalStopDuringPreLoadSettingsPutLeavesNoUnconfirmedMarker(t *te
 				w.WriteHeader(http.StatusOK)
 			case r.URL.Path == "/v1/models/status":
 				_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/Qwen3.5-Dispatched","loaded":%t,"is_loading":false}]}`, committed.Load())
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":false}`)
 			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
 				w.WriteHeader(http.StatusOK)
 			default:
@@ -3957,8 +3964,9 @@ func TestOMLXExternalStopDuringPreLoadSettingsPutLeavesNoUnconfirmedMarker(t *te
 		defer releaseLoad()
 
 		b, err := NewOMLXBackend(OMLXConfig{
-			BaseURL:          srv.URL,
-			TotalMemoryBytes: 24 << 30,
+			BaseURL:            srv.URL,
+			TotalMemoryBytes:   24 << 30,
+			HostCPUBrandString: "Apple M5 Max",
 		})
 		if err != nil {
 			t.Fatalf("NewOMLXBackend: %v", err)

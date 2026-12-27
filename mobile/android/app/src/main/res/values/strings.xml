@@ -568,4 +568,19 @@
     <string name="companion_quicktalk_slide_up_lock">Slide up to lock &#183; Release to send</string>
     <string name="companion_quicktalk_locked_recording">Hands-free recording locked</string>
     <string name="chat_swipe_reply_a11y">Reply</string>
+
+    <!-- Phase 2: Active-session voice sensors and lock-screen voice call continuity -->
+    <string name="ux_pref_proximity_earpiece_label">Proximity earpiece</string>
+    <string name="ux_pref_proximity_earpiece_subtitle">Switch to earpiece and turn off the screen when holding the phone to your ear during a voice call.</string>
+    <string name="ux_pref_flip_to_mute_label">Flip to mute</string>
+    <string name="ux_pref_flip_to_mute_subtitle">Place the phone face-down during a voice call to mute your microphone.</string>
+    <string name="voice_flip_muted_status">Flipped face-down &#183; Mic muted</string>
+    <string name="voice_call_notif_channel_name">Ongoing voice call</string>
+    <string name="voice_call_notif_channel_desc">Silent persistent controls while a live voice session is active.</string>
+    <string name="voice_call_notif_fallback_caller">LingerX Voice</string>
+    <string name="voice_call_notif_ongoing_status">Live voice call</string>
+    <string name="voice_call_notif_unmute_action">Unmute</string>
+    <string name="voice_call_notif_earpiece_action">Earpiece</string>
+    <string name="voice_lockscreen_captions_hidden">Captions hidden while locked</string>
+    <string name="voice_lockscreen_unlock_action">Unlock for captions &amp; chat</string>
 </resources>

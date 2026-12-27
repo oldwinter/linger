@@ -16,8 +16,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { UsageLocalRuntimeType } from "../usage-totals.js";
 import {
+  classifyExecutionTargetHardened,
   MAX_SAFE_LEDGER_USD,
   readBoundedStreamBytes,
+  redactHostPathsAndStacks,
 } from "./hardening-lingerx.js";
 import {
   classifyExecutionTarget,
@@ -804,6 +806,22 @@ describe("hybrid-router hardening (savings-ledger atomicity, symlinks, overflow 
     expect(ledger.getSnapshot("2026-02").total_saved_tokens).toBe(250);
     expect(ledger.getSnapshot("2026-03").total_saved_tokens).toBe(0);
 
+    const persisted = await readFile(stateFilePath, "utf8");
+    for (const inputTokens of [1.9, -0, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        ledger.record({
+          taskKind: "interactive_chat",
+          executedOn: "local",
+          inputTokens,
+          outputTokens: 1,
+          timestamp: Date.UTC(2026, 2, 15),
+        }),
+      ).rejects.toThrow(/non-negative/u);
+      expect(ledger.getSnapshot("2026-01").total_saved_tokens).toBe(150);
+      expect(ledger.getSnapshot("2026-03").total_local_calls).toBe(0);
+      expect(await readFile(stateFilePath, "utf8")).toBe(persisted);
+    }
+
     // P3: Finite multiplication overflowing to +Infinity must clamp to MAX_SAFE_LEDGER_USD (not 0 or Infinity).
     const overflowCost = computeTokenCostUsd(
       { inputTokens: 1e15, outputTokens: 0 },
@@ -1067,5 +1085,89 @@ describe("hybrid-router hardening (HTTP routes security, headers & status codes)
     expect(crashJson.error.code).toBeTruthy();
     expect(crashJson.error.message).not.toContain("/Users/alice");
     expect(crashJson.error.message).not.toContain("super-secret-key-999");
+  });
+
+  it("closes hybrid-router classification, provider passthrough, ledger validation, and host path redaction gaps (#2618)", async () => {
+    // 1. Remote cloud model names under local-looking prefixes must classify as cloud.
+    expect(
+      classifyExecutionTargetHardened("pi", "localmodels/custom:openai"),
+    ).toBe("cloud");
+    expect(
+      classifyExecutionTargetHardened("pi", "omlx/deepseek/deepseek-chat"),
+    ).toBe("cloud");
+    expect(
+      classifyExecutionTargetHardened("pi", "localmodels-lib-openai/gpt-4o"),
+    ).toBe("cloud");
+
+    // 2. SavingsLedger.record must reject negative tokens and non-boolean escalatedFromLocal.
+    const fixedNow = Date.UTC(2026, 11, 27, 12, 0, 0);
+    const ledger = createSavingsLedger({
+      logger: silentLogger(),
+      now: () => fixedNow,
+    });
+    await expect(
+      ledger.record({
+        taskKind: "interactive_chat",
+        executedOn: "local",
+        inputTokens: -500,
+        outputTokens: -100,
+        timestamp: fixedNow,
+      }),
+    ).rejects.toThrow(/non-negative/i);
+    await expect(
+      ledger.record({
+        taskKind: "interactive_chat",
+        executedOn: "cloud",
+        inputTokens: 100,
+        outputTokens: 50,
+        escalatedFromLocal: "false" as unknown as boolean,
+        timestamp: fixedNow,
+      }),
+    ).rejects.toThrow(/escalatedFromLocal/i);
+    expect(ledger.getSnapshot("2026-12").total_local_calls).toBe(0);
+    expect(ledger.getSnapshot("2026-12").total_cloud_calls).toBe(0);
+    expect(ledger.getSnapshot("2026-12").total_escalated_calls).toBe(0);
+
+    // 3. HybridRouterRuntimeBridge.recordRunOperationUsage must forward raw.provider.
+    const bridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+      now: () => fixedNow,
+    });
+    bridge.recordRunOperationUsage({
+      runtimeType: "pi",
+      runKind: "chat",
+      usage: [
+        {
+          provider: "openai",
+          model: "localmodels/custom:openai",
+          input: 400,
+          output: 100,
+        },
+        {
+          provider: "openai",
+          model: "omlx/qwen3-8b",
+          input: 300,
+          output: 50,
+        },
+      ],
+    });
+    await bridge.flush();
+    const snap = ledger.getSnapshot("2026-12");
+    expect(snap.total_local_calls).toBe(0);
+    expect(snap.total_cloud_calls).toBe(2);
+
+    // 4. redactHostPathsAndStacks must redact colon-prefixed and case-insensitive POSIX host paths.
+    const colonPrefixed = redactHostPathsAndStacks(
+      "EACCES:/Users/alice/secret.json",
+    );
+    expect(colonPrefixed).not.toContain("/Users/alice");
+    expect(colonPrefixed).toContain("[Redacted path]");
+
+    const lowercaseUsers = redactHostPathsAndStacks(
+      "failed reading /users/alice/secret.json",
+    );
+    expect(lowercaseUsers).not.toContain("/users/alice");
+    expect(lowercaseUsers).toContain("[Redacted path]");
   });
 });

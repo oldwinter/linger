@@ -19,7 +19,6 @@ const LOCAL_CAPABLE_RUNTIMES = new Set<UsageLocalRuntimeType>([
 const DIRECT_LOCAL_MODEL_PREFIXES = [
   "localmodels-library/",
   "localmodels-llm/",
-  "localmodels/",
   "omlx/",
   "omlx:",
   "local/",
@@ -71,9 +70,19 @@ const CLOUD_PROVIDER_NAMES = new Set([
   "together",
   "fireworks",
   "perplexity",
+  "deepseek",
   "deepseek-official",
   "dashscope",
   "alibaba",
+  "moonshot",
+  "zhipu",
+  "minimax",
+  "siliconflow",
+  "volcengine",
+  "doubao",
+  "baichuan",
+  "stepfun",
+  "hunyuan",
   "codex",
   "claude",
   "antigravity",
@@ -114,19 +123,19 @@ const POSIX_ROOT_DIRS =
 
 const QUOTED_HOST_PATH_RE = new RegExp(
   `(['"])(?:/(?:${POSIX_ROOT_DIRS})/[^'"\\r\\n]+|[A-Za-z]:[/\\\\][^'"\\r\\n]+|(?:\\\\\\\\|//)[A-Za-z0-9._-]+[/\\\\][^'"\\r\\n]+)\\1`,
-  "gu",
+  "giu",
 );
 
 const UNQUOTED_POSIX_PATH_RE = new RegExp(
-  `(?<![A-Za-z0-9:.-])/(?:${POSIX_ROOT_DIRS})/(?:[^\\s'",;)}\\]]+(?: [^\\s'",;)}\\]]+){0,3}/)*[^\\s'",;)}\\]]+`,
-  "gu",
+  `(?<![A-Za-z0-9._-])/(?:${POSIX_ROOT_DIRS})/(?:[^\\s'",;)}\\]]+(?: [^\\s'",;)}\\]]+){0,3}/)*[^\\s'",;)}\\]]+`,
+  "giu",
 );
 
 const UNQUOTED_WINDOWS_DRIVE_PATH_RE =
   /\b[A-Za-z]:[/\\](?:[^\s'",;)}\]/\\]+(?: [^\s'",;)}\]/\\]+){0,3}[/\\])*[^\s'",;)}\]]+/gu;
 
 const UNQUOTED_UNC_PATH_RE =
-  /(?<![A-Za-z0-9:.-])(?:\\\\|\/\/)[A-Za-z0-9._-]+[/\\](?:[^\s'",;)}\]/\\]+(?: [^\s'",;)}\]/\\]+){0,3}[/\\])*[^\s'",;)}\]]+/gu;
+  /(?:(?<![A-Za-z0-9.-])\\\\|(?<![A-Za-z0-9:.-])\/\/)[A-Za-z0-9._-]+[/\\](?:[^\s'",;)}\]/\\]+(?: [^\s'",;)}\]/\\]+){0,3}[/\\])*[^\s'",;)}\]]+/gu;
 
 const INLINE_STACK_FRAME_RE =
   /\s*\bat\s+(?:[^\r\n()]+?\s*\([^)\r\n]*:[0-9]+:[0-9]+\)|[^\s\r\n()]+:[0-9]+:[0-9]+)/gu;
@@ -203,6 +212,30 @@ export function sanitizeHardenedErrorMessage(
   return cleaned || fallback;
 }
 
+function isSafeLocalLibrarySlug(slug: string): boolean {
+  const trimmed = slug.trim();
+  if (
+    trimmed.length === 0 ||
+    DANGEROUS_KEYS.has(trimmed) ||
+    CLOUD_PROVIDER_NAMES.has(trimmed) ||
+    trimmed.includes("byok")
+  ) {
+    return false;
+  }
+  const colonParts = trimmed.split(":");
+  for (const part of colonParts) {
+    const clean = part.trim();
+    if (
+      clean.length === 0 ||
+      DANGEROUS_KEYS.has(clean) ||
+      CLOUD_PROVIDER_NAMES.has(clean)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function hasValidLocalModelRemainder(remainder: string): boolean {
   if (
     remainder.length === 0 ||
@@ -228,13 +261,22 @@ function hasValidLocalModelRemainder(remainder: string): boolean {
     if (trimmedSeg.length === 0 || DANGEROUS_KEYS.has(trimmedSeg)) {
       return false;
     }
-    const colonHead = trimmedSeg.split(":")[0] ?? "";
     if (
       CLOUD_PROVIDER_NAMES.has(trimmedSeg) ||
-      CLOUD_PROVIDER_NAMES.has(colonHead) ||
       trimmedSeg.startsWith("localmodels-byok")
     ) {
       return false;
+    }
+    for (const colonPart of trimmedSeg.split(":")) {
+      const part = colonPart.trim();
+      if (
+        part.length === 0 ||
+        DANGEROUS_KEYS.has(part) ||
+        CLOUD_PROVIDER_NAMES.has(part) ||
+        part.startsWith("localmodels-byok")
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -242,18 +284,40 @@ function hasValidLocalModelRemainder(remainder: string): boolean {
 
 /**
  * Classifies execution target fail-closed: only known local-capable runtimes
- * with verified local Pi library or local engine prefixes (and no bare,
- * nested-local, cloud-provider, or BYOK remainder) resolve to `"local"`.
+ * without an explicit remote provider, using verified local Pi library or local
+ * engine prefixes (and no bare, nested-local, cloud-provider, or BYOK
+ * remainder) resolve to `"local"`.
  */
 export function classifyExecutionTargetHardened(
   runtimeType: UsageLocalRuntimeType,
   model?: string,
+  provider?: string,
 ): "local" | "cloud" {
   if (
     typeof runtimeType !== "string" ||
     !LOCAL_CAPABLE_RUNTIMES.has(runtimeType)
   ) {
     return "cloud";
+  }
+  if (provider !== undefined) {
+    if (typeof provider !== "string" || hasControlChars(provider)) {
+      return "cloud";
+    }
+    const normalizedProvider = provider.trim().toLowerCase();
+    if (normalizedProvider.length > 0 && normalizedProvider !== "unknown") {
+      const isLocalProvider =
+        LOCAL_CAPABLE_RUNTIMES.has(
+          normalizedProvider as UsageLocalRuntimeType,
+        ) ||
+        LOCAL_ENGINE_NAMES.has(normalizedProvider) ||
+        (normalizedProvider.startsWith("localmodels-lib-") &&
+          isSafeLocalLibrarySlug(
+            normalizedProvider.slice("localmodels-lib-".length),
+          ));
+      if (!isLocalProvider) {
+        return "cloud";
+      }
+    }
   }
   if (typeof model !== "string" || hasControlChars(model)) {
     return "cloud";
@@ -275,6 +339,10 @@ export function classifyExecutionTargetHardened(
       : normalized;
     const slashIdx = stripped.indexOf("/");
     if (slashIdx <= "localmodels-lib-".length) {
+      return "cloud";
+    }
+    const slug = stripped.slice("localmodels-lib-".length, slashIdx);
+    if (!isSafeLocalLibrarySlug(slug)) {
       return "cloud";
     }
     const modelPart = stripped.slice(slashIdx + 1).trim();

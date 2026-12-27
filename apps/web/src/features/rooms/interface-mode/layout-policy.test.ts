@@ -97,7 +97,7 @@ describe("interface layout policy", () => {
     expect(policy.showVoiceDiagnostics).toBe(true);
     expect(policy.showSystemEngineeringTabs).toBe(true);
     expect(policy.showComposerTerminalAction).toBe(true);
-    expect(policy.showIdleComposerNetworkPill).toBe(true);
+    expect(policy.showIdleComposerNetworkPill).toBe(false);
     expect(policy.contextGaugeThresholdPercent).toBe(60);
     expect(policy.defaultNaturalReading).toBe(false);
     expect(policy.showTurnCodeDiffDrawer).toBe(true);

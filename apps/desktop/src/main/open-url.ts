@@ -164,11 +164,7 @@ export const sanitizeExternalUrl = (
 };
 
 function isSafePosixDirectoryTarget(target: string): boolean {
-  // Reject double-slash network/UNC-style paths (`//host/share`), backslashes,
-  // and path traversal segments (`..`).
-  if (target.startsWith("//") || target.includes("\\")) return false;
   const segments = target.split("/").filter(Boolean);
-  if (segments.includes("..")) return false;
   for (let i = 0; i < segments.length; i += 1) {
     const ext = path.posix.extname(segments[i]!).toLowerCase();
     if (!ext) continue;
@@ -204,10 +200,16 @@ export const sanitizeXdgTarget = (target: string): string => {
     throw new Error("Refusing network UNC xdg-open target");
   }
   if (target.startsWith("/")) {
-    if (!isSafePosixDirectoryTarget(target)) {
+    if (target.includes("\\") || target.split("/").includes("..")) {
       throw new Error("Refusing unsafe local xdg-open path");
     }
-    return path.posix.normalize(target);
+    const normalized = path.posix.normalize(target);
+    if (!isSafePosixDirectoryTarget(normalized)) {
+      throw new Error("Refusing unsafe local xdg-open path");
+    }
+    return normalized.length > 1
+      ? normalized.replace(/\/+$/u, "") || "/"
+      : normalized;
   }
   const safeUrl = sanitizeExternalUrl(target);
   if (!safeUrl) {
@@ -228,11 +230,15 @@ export const openWithXdg = async (
 ): Promise<void> => {
   let safeTarget = sanitizeXdgTarget(url);
   if (safeTarget.startsWith("/")) {
-    const info = await lstat(safeTarget);
+    const statPath =
+      safeTarget.length > 1
+        ? safeTarget.replace(/\/+$/u, "") || "/"
+        : safeTarget;
+    const info = await lstat(statPath);
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error("Refusing non-directory local xdg-open target");
     }
-    const resolved = await realpath(safeTarget);
+    const resolved = await realpath(statPath);
     safeTarget = sanitizeXdgTarget(resolved);
   }
   const waitMs =

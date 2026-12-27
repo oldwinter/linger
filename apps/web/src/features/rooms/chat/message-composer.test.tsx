@@ -5,7 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { createRef } from "react";
+import { createRef, StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { composerMessages } from "./composer.messages";
@@ -3295,6 +3295,7 @@ describe("MessageComposer history", () => {
       <MessageComposer
         agentWorking
         attachmentEnabled
+        initialValue="Follow-up message"
         modelSwitch={
           <div className="agent-model-switch">
             <button className="agent-model-switch-trigger" type="button">
@@ -3536,5 +3537,32 @@ describe("MessageComposer history", () => {
       />,
     );
     expect(screen.queryByTestId("composer-slash-hint")).not.toBeInTheDocument();
+  });
+
+  it("renders strictly 3 controls on idle empty composer under StrictMode (+, model picker, send)", () => {
+    const { container } = render(
+      <StrictMode>
+        <MessageComposer
+          attachmentEnabled
+          modelSwitch={
+            <button data-testid="mock-model-picker" type="button">
+              Model
+            </button>
+          }
+          onSend={vi.fn()}
+        />
+      </StrictMode>,
+    );
+
+    const toolbar = container.querySelector(".message-composer-toolbar")!;
+    const buttons = toolbar.querySelectorAll("button");
+    expect(buttons).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Attach file" })).toBeVisible();
+    expect(screen.getByTestId("mock-model-picker")).toBeVisible();
+    expect(screen.getByTestId("composer-send-button")).toBeVisible();
+    expect(screen.queryByTestId("composer-send-shortcut-toggle")).toBeNull();
+    expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
+    expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
+    expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
   });
 });

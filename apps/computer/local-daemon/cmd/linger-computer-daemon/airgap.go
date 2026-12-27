@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	daemonctl "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -12,6 +13,9 @@ import (
 func initDaemonAirgap(environment map[string]string) map[string]string {
 	airgap.InitFromEnvOrFile(strings.TrimSpace(environment["LINGER_HOME"]))
 	airgap.InstallDefaultTransportGuard(&networkactivity.Device, "sync", "unknown")
+	if airgap.Enabled() {
+		computerconfig.ClearRuntimeProxyOverride()
+	}
 	return environment
 }
 
@@ -38,18 +42,28 @@ func (c *controlController) SetAirgap(_ context.Context, req daemonctl.AirgapReq
 		source = "cli"
 	}
 	snap, err := airgap.SetEnabled(req.Enabled, source, true)
-	if err == nil && c.daemon != nil {
-		c.daemon.SetWorldRadioAirGapped(req.Enabled)
-		c.daemon.SetAtlasVideosAirGapped(req.Enabled)
+	if err == nil {
+		if req.Enabled {
+			computerconfig.ClearRuntimeProxyOverride()
+		}
+		if c.daemon != nil {
+			c.daemon.SetWorldRadioAirGapped(req.Enabled)
+			c.daemon.SetAtlasVideosAirGapped(req.Enabled)
+		}
 	}
 	return snap, err
 }
 
 func (c *controlController) applyAirgapFromDesktop(enabled bool, source string) error {
 	_, err := airgap.SetEnabled(enabled, source, false)
-	if err == nil && c.daemon != nil {
-		c.daemon.SetWorldRadioAirGapped(enabled)
-		c.daemon.SetAtlasVideosAirGapped(enabled)
+	if err == nil {
+		if enabled {
+			computerconfig.ClearRuntimeProxyOverride()
+		}
+		if c.daemon != nil {
+			c.daemon.SetWorldRadioAirGapped(enabled)
+			c.daemon.SetAtlasVideosAirGapped(enabled)
+		}
 	}
 	return err
 }

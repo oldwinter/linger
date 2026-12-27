@@ -63,6 +63,7 @@ describe("MCP read-only linger:// resources", () => {
         "linger://models/status",
         "linger://rooms",
         "linger://pulse/goals",
+        "linger://brief/today",
       ]);
       expect(resources.every((r) => r.mimeType === "application/json")).toBe(
         true,
@@ -193,6 +194,32 @@ describe("MCP read-only linger:// resources", () => {
         });
       }
 
+      if (parsedUrl.pathname === "/api/agent/v1/brief/today") {
+        return Response.json({
+          generated_at: "2026-12-27T08:00:00Z",
+          window_hours: 24,
+          pending_confirmations: [],
+          active_work_items: [
+            {
+              id: "wi_w6",
+              room_id: "room_alpha",
+              title: "Wave 6 brief resource",
+              status: "in_progress",
+              updated_at: "2026-12-27T07:55:00Z",
+            },
+          ],
+          recent_failed_runs: [],
+          active_goals: [],
+          summary_counts: {
+            pending_confirmations: 0,
+            active_work_items: 1,
+            recent_failed_runs: 0,
+            active_goals: 0,
+            truncated: false,
+          },
+        });
+      }
+
       if (parsedUrl.pathname === "/api/agent/v1/messages/read") {
         const body = JSON.parse(
           typeof init?.body === "string" ? init.body : "{}",
@@ -291,6 +318,11 @@ describe("MCP read-only linger:// resources", () => {
     const goals = await readJson("linger://pulse/goals");
     expect((goals.goals as Array<{ id: string }>)[0]?.id).toBe("goal_w5");
 
+    const brief = await readJson("linger://brief/today");
+    expect((brief.active_work_items as Array<{ id: string }>)[0]?.id).toBe(
+      "wi_w6",
+    );
+
     const recent = await readJson("linger://rooms/room_alpha/recent");
     expect(
       (recent.messages as Array<{ message_id: string }>)[0]?.message_id,
@@ -308,7 +340,7 @@ describe("MCP read-only linger:// resources", () => {
     expect(mem.content).toContain("MCP server shipped.");
 
     // Confirm EVERY upstream call used /api/agent/v1/* and NEVER /v0/*.
-    expect(requestedEndpoints.length).toBe(7);
+    expect(requestedEndpoints.length).toBe(8);
     expect(
       requestedEndpoints.every((ep) => ep.includes("/api/agent/v1/")),
     ).toBe(true);

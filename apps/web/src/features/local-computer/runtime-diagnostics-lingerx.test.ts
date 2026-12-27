@@ -13,6 +13,7 @@ import {
   resolveLocalRuntimeMessage,
 } from "./local-runtime-message";
 import {
+  formatCatalogDiagnostic,
   formatEmptyCatalogDiagnostic,
   matchEmptyCatalogDiagnostic,
 } from "./runtime-diagnostics-lingerx";
@@ -371,5 +372,121 @@ describe("runtime-diagnostics-lingerx", () => {
         },
       ),
     ).toBeUndefined();
+  });
+
+  it("prioritizes all structured catalog diagnostic codes in both zh-CN and en-US", async () => {
+    const cases = [
+      {
+        code: "RUNTIME_PROXY_UNREACHABLE" as const,
+        raw: "Antigravity local proxy unreachable: proxyconnect tcp: dial tcp 127.0.0.1:64268: connect: connection refused",
+        en: "The local proxy connection was interrupted. Trying to reconnect — click Retry or restart the app.",
+        zh: zhDiag.proxyUnreachable,
+        stale: false,
+        status: "error" as const,
+      },
+      {
+        code: "RUNTIME_CATALOG_UPSTREAM_FAILED" as const,
+        raw: "Antigravity upstream model service failed: unexpected EOF",
+        en: "Unable to reach the Antigravity model service right now. Check your network or proxy settings and try again.",
+        zh: zhDiag.catalogUpstreamFailedWithApp.replace("{app}", "Antigravity"),
+        stale: false,
+        status: "error" as const,
+      },
+      {
+        code: "RUNTIME_CATALOG_TIMEOUT" as const,
+        raw: "Antigravity model catalog fetch timed out",
+        en: "Fetching the model list from Antigravity timed out. Please click Retry shortly.",
+        zh: zhDiag.catalogTimeoutWithApp.replace("{app}", "Antigravity"),
+        stale: false,
+        status: "error" as const,
+      },
+      {
+        code: "RUNTIME_CATALOG_EMPTY" as const,
+        raw: "Antigravity returned no selectable models",
+        en: enAntigravityCopy,
+        zh: zhAntigravityCopy,
+        stale: false,
+        status: "error" as const,
+      },
+      {
+        code: "RUNTIME_CATALOG_STALE" as const,
+        raw: "Using cached Antigravity models while refresh retries",
+        en: "Using cached Antigravity models while model list refresh retries in the background.",
+        zh: zhDiag.catalogStaleWithApp.replace("{app}", "Antigravity"),
+        stale: true,
+        status: "ready" as const,
+      },
+    ];
+
+    for (const tc of cases) {
+      resetLanguageForTest();
+      const enFmt = formatCatalogDiagnostic(
+        {
+          errorCode: tc.code,
+          message: tc.raw,
+          runtimeStatus: tc.status,
+          runtimeType: "antigravity",
+        },
+        translate,
+      );
+      expect(enFmt).toEqual({
+        code: tc.code,
+        kind: "catalog_diagnostic",
+        message: tc.en,
+        rawDiagnostic: tc.raw,
+        stale: tc.stale,
+      });
+
+      const enResolved = resolveLocalRuntimeMessage(
+        { error_code: tc.code, message: tc.raw, status: tc.status },
+        "antigravity",
+        "Studio Mac",
+        translate,
+      );
+      expect(enResolved).toEqual({
+        code: tc.code,
+        kind: "catalog_diagnostic",
+        rawDiagnostic: tc.raw,
+        stale: tc.stale,
+        text: tc.en,
+      });
+
+      await setLanguage("zh-CN");
+      const zhResolved = resolveLocalRuntimeMessage(
+        { error_code: tc.code, message: tc.raw, status: tc.status },
+        "antigravity",
+        "Studio Mac",
+        translate,
+      );
+      expect(zhResolved).toEqual({
+        code: tc.code,
+        kind: "catalog_diagnostic",
+        rawDiagnostic: tc.raw,
+        stale: tc.stale,
+        text: tc.zh,
+      });
+
+      const zhAvailability = resolveAvailabilitySummary(
+        {
+          current_activity: { summary: tc.raw },
+          reason: tc.stale ? "online" : "runtime_error",
+          status: tc.stale ? "online" : "error",
+        },
+        translate,
+        {
+          error_code: tc.code,
+          message: tc.raw,
+          runtime_type: "antigravity",
+          status: tc.status,
+        },
+      );
+      expect(zhAvailability).toEqual({
+        code: tc.code,
+        kind: "catalog_diagnostic",
+        rawDiagnostic: tc.raw,
+        stale: tc.stale,
+        text: tc.zh,
+      });
+    }
   });
 });

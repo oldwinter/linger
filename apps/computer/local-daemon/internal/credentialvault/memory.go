@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf16"
 )
 
 // RedactedPlaceholder replaces any accidental echo of a vault secret in tool
@@ -296,12 +298,14 @@ func (s *SecretScrubber) ScrubString(text string) string {
 
 var encodedEcho = regexp.MustCompile(`%[[:xdigit:]]{2}` +
 	`|&(?:#[xX][[:xdigit:]]+|#[0-9]+|[A-Za-z][A-Za-z0-9]{1,31});` +
-	`|\\(?:\\|x[[:xdigit:]]{2}|u[dD][89aAbB][[:xdigit:]]{2}\\u[dD][c-fC-F][[:xdigit:]]{2}|u[[:xdigit:]]{4})`)
+	`|\\(?:[\\/'"]|x[[:xdigit:]]{2}|u\{0*[[:xdigit:]]{1,6}\}|u[dD][89aAbB][[:xdigit:]]{2}\\u[dD][c-fC-F][[:xdigit:]]{2}|u[[:xdigit:]]{4})`)
 
 var encodedQueryEcho = regexp.MustCompile(encodedEcho.String() + `|\+`)
 
 // Decode only for comparison. Map matches back to the original text so
-// surrounding JSON, URLs, markup and even malformed escapes stay byte-exact.
+// surrounding JSON, URLs, markup and even malformed escapes stay byte-exact,
+// while expanding matches that land inside multi-character escapes (such as
+// HTML ligature entities like &fjlig;) to the full original escape boundary.
 func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) string {
 	if !escapes.MatchString(text) {
 		return text
@@ -309,58 +313,93 @@ func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) st
 	type span struct{ start, end int }
 	var matches []span
 	buf := []byte(text)
-	defer ZeroBytes(buf)
-	offsets := make([]int, len(buf)+1)
-	for i := range offsets {
-		offsets[i] = i
+	defer func() { ZeroBytes(buf) }()
+	starts := make([]int, len(buf))
+	ends := make([]int, len(buf))
+	for i := range buf {
+		starts[i] = i
+		ends[i] = i + 1
 	}
 	// Bound work even for deeply nested encodings in untrusted snapshots.
 	for range 3 {
-		read, write := 0, 0
+		read := 0
+		changed := false
+		nextBuf := make([]byte, 0, len(buf))
+		nextStarts := make([]int, 0, len(buf))
+		nextEnds := make([]int, 0, len(buf))
 		for {
 			loc := escapes.FindIndex(buf[read:])
 			if loc == nil {
 				break
 			}
 			start, end := read+loc[0], read+loc[1]
-			copy(offsets[write:], offsets[read:start])
-			write += copy(buf[write:], buf[read:start])
+			nextBuf = append(nextBuf, buf[read:start]...)
+			nextStarts = append(nextStarts, starts[read:start]...)
+			nextEnds = append(nextEnds, ends[read:start]...)
 			part := string(buf[start:end])
 			var decoded string
 			switch part[0] {
 			case '&':
 				decoded = html.UnescapeString(part)
 			case '\\':
-				// Nested JSON strings can retain escapes after the outer
-				// transport is decoded. JS hex escapes denote code points.
-				if part[1] == 'x' {
-					value, _ := strconv.ParseUint(part[2:], 16, 8)
-					decoded = string(rune(value))
-				} else {
-					_ = json.Unmarshal([]byte(`"`+part+`"`), &decoded)
+				// Nested JSON/JS strings can retain escapes after the outer
+				// transport is decoded, including \/, \', \", \xHH, \uXXXX,
+				// and ES6 \u{...}.
+				switch part[1] {
+				case '/', '\'', '"', '\\':
+					decoded = part[1:2]
+				case 'x':
+					if value, err := strconv.ParseUint(part[2:], 16, 8); err == nil {
+						decoded = string(rune(value))
+					}
+				case 'u':
+					if len(part) >= 5 && part[2] == '{' && part[len(part)-1] == '}' {
+						hexDigits := strings.TrimLeft(part[3:len(part)-1], "0")
+						if hexDigits == "" {
+							decoded = "\x00"
+						} else if value, err := strconv.ParseUint(hexDigits, 16, 32); err == nil &&
+							value <= unicode.MaxRune && !utf16.IsSurrogate(rune(value)) {
+							decoded = string(rune(value))
+						}
+					} else {
+						_ = json.Unmarshal([]byte(`"`+part+`"`), &decoded)
+					}
 				}
 			default:
 				decoded, _ = url.QueryUnescape(part)
 			}
 			if decoded == part || decoded == "" {
-				copy(offsets[write:], offsets[start:end])
-				write += copy(buf[write:], buf[start:end])
+				nextBuf = append(nextBuf, buf[start:end]...)
+				nextStarts = append(nextStarts, starts[start:end]...)
+				nextEnds = append(nextEnds, ends[start:end]...)
 				read = end
 				continue
 			}
-			for i := range len(decoded) {
-				offsets[write+i] = offsets[start]
+			changed = true
+			origStart := starts[start]
+			origEnd := ends[end-1]
+			nextBuf = append(nextBuf, decoded...)
+			for range len(decoded) {
+				nextStarts = append(nextStarts, origStart)
+				nextEnds = append(nextEnds, origEnd)
 			}
-			write += copy(buf[write:], decoded)
 			read = end
 		}
-		if read == 0 {
+		if !changed {
+			ZeroBytes(nextBuf)
 			break
 		}
-		copy(offsets[write:], offsets[read:len(buf)+1])
-		write += copy(buf[write:], buf[read:])
-		buf = buf[:write]
+		nextBuf = append(nextBuf, buf[read:]...)
+		nextStarts = append(nextStarts, starts[read:]...)
+		nextEnds = append(nextEnds, ends[read:]...)
+		ZeroBytes(buf)
+		buf = nextBuf
+		starts = nextStarts
+		ends = nextEnds
 		for _, token := range tokens {
+			if token == "" {
+				continue
+			}
 			for pos := 0; pos < len(buf); {
 				i := bytes.Index(buf[pos:], []byte(token))
 				if i < 0 {
@@ -368,7 +407,7 @@ func scrubEncodedEchoes(text string, tokens []string, escapes *regexp.Regexp) st
 				}
 				start := pos + i
 				pos = start + len(token)
-				matches = append(matches, span{offsets[start], offsets[pos]})
+				matches = append(matches, span{starts[start], ends[pos-1]})
 			}
 		}
 	}

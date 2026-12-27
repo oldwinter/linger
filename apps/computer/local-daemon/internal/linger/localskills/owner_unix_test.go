@@ -10,11 +10,13 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
-	uid := os.Getuid()
-	dir := t.TempDir()
+	uid := os.Geteuid()
+	dir := privateSkillTestRoot(t)
 	outside := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(outside, []byte("SECRET_OUTSIDE_DATA\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -100,6 +102,22 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 	})
 
 	t.Run("refuses group or world writable regular file via fstat", func(t *testing.T) {
+		worldWritable := filepath.Join(dir, "world-writable.md")
+		if err := os.WriteFile(worldWritable, []byte("unsafe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(worldWritable, 0o666); err != nil {
+			t.Fatal(err)
+		}
+		file, _, err := openSkillFile(worldWritable, uid)
+		if err == nil {
+			_ = file.Close()
+			t.Fatal("openSkillFile accepted a world-writable file")
+		}
+		if typed := asCatalogError(err); typed == nil || typed.Code != "LOCAL_SKILL_PERMISSIONS_UNSAFE" {
+			t.Fatalf("expected LOCAL_SKILL_PERMISSIONS_UNSAFE for world-writable file, got %v", err)
+		}
+
 		writable := filepath.Join(dir, "writable.md")
 		if err := os.WriteFile(writable, []byte("unsafe\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -107,10 +125,26 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 		if err := os.Chmod(writable, 0o664); err != nil {
 			t.Fatal(err)
 		}
-		file, _, err := openSkillFile(writable, uid)
+		info, statErr := os.Lstat(writable)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatal("expected *syscall.Stat_t")
+		}
+		wantUPGAllowed := privatefs.IsPrivateWriteMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup)
+		file, _, err = openSkillFile(writable, uid)
+		if wantUPGAllowed {
+			if err != nil {
+				t.Fatalf("openSkillFile rejected Linux UPG 0664 file: %v", err)
+			}
+			_ = file.Close()
+			return
+		}
 		if err == nil {
 			_ = file.Close()
-			t.Fatal("openSkillFile accepted a group-writable file")
+			t.Fatal("openSkillFile accepted a non-UPG group-writable file")
 		}
 		if typed := asCatalogError(err); typed == nil || typed.Code != "LOCAL_SKILL_PERMISSIONS_UNSAFE" {
 			t.Fatalf("expected LOCAL_SKILL_PERMISSIONS_UNSAFE, got %v", err)
@@ -153,8 +187,8 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 }
 
 func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
-	uid := os.Getuid()
-	root := t.TempDir()
+	uid := os.Geteuid()
+	root := privateSkillTestRoot(t)
 
 	// Valid deeply nested skill passes cleanly via openat traversal.
 	nestedSkill := filepath.Join(root, "nested-skill")
@@ -221,8 +255,8 @@ func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
 }
 
 func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
-	uid := os.Getuid()
-	root := t.TempDir()
+	uid := os.Geteuid()
+	root := privateSkillTestRoot(t)
 	skillDir := filepath.Join(root, "race-skill")
 	writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: race-skill\ndescription: TOCTOU race test\n---\n", 0o644)
 	assetsDir := filepath.Join(skillDir, "assets")
@@ -277,10 +311,10 @@ func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
 }
 
 func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
-	uid := os.Getuid()
+	uid := os.Geteuid()
 
 	t.Run("inspect, excerpt, and nested hasRegularFile stay pinned across parent swap", func(t *testing.T) {
-		root := t.TempDir()
+		root := privateSkillTestRoot(t)
 		nestedParent := filepath.Join(root, "group")
 		skillPath := filepath.Join(nestedParent, "pinned-skill")
 		writeSkillFile(t, filepath.Join(skillPath, "SKILL.md"), "---\nname: pinned-skill\ndescription: Original verified skill\n---\n", 0o644)
@@ -347,7 +381,7 @@ func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
 	})
 
 	t.Run("root hasRegularFile and ReadDir distinguish original and swapped directory manifests", func(t *testing.T) {
-		root := t.TempDir()
+		root := privateSkillTestRoot(t)
 		nestedParent := filepath.Join(root, "group")
 		targetDir := filepath.Join(nestedParent, "target")
 		writeSkillFile(t, filepath.Join(targetDir, "orig-only.txt"), "ORIG\n", 0o644)
@@ -384,4 +418,13 @@ func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
 			t.Fatalf("expected only orig-only.txt from pinned directory, got %+v", entries)
 		}
 	})
+}
+
+func privateSkillTestRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }

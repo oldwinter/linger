@@ -21,6 +21,8 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
 import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
@@ -583,6 +585,7 @@ export function LocalCredentialVaultSection({
                 const secret = revealedRecord?.secret;
                 const isRevealed = Boolean(secret);
                 const isConfirmingDelete = confirmDeleteRef === entry.vault_ref;
+                const entryTitle = compactAriaTarget(entry.title);
                 const liveTotpRemaining =
                   secret?.kind === "totp" &&
                   typeof secret.totp_remaining_seconds === "number" &&
@@ -671,12 +674,16 @@ export function LocalCredentialVaultSection({
 
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <Button
-                          aria-label={t(
-                            isRevealed
-                              ? a11y.hideCredentialTarget
-                              : a11y.revealCredentialTarget,
-                            { title: entry.title },
-                          )}
+                          aria-label={
+                            entryTitle
+                              ? t(
+                                  isRevealed
+                                    ? a11y.hideCredentialTarget
+                                    : a11y.revealCredentialTarget,
+                                  { title: entryTitle },
+                                )
+                              : t(isRevealed ? m.hideAction : m.revealAction)
+                          }
                           aria-pressed={isRevealed}
                           data-voice-risk="never"
                           loading={revealingRef === entry.vault_ref}
@@ -694,9 +701,13 @@ export function LocalCredentialVaultSection({
                           {isRevealed ? t(m.hideAction) : t(m.revealAction)}
                         </Button>
                         <Button
-                          aria-label={t(a11y.editCredentialTarget, {
-                            title: entry.title,
-                          })}
+                          aria-label={
+                            entryTitle
+                              ? t(a11y.editCredentialTarget, {
+                                  title: entryTitle,
+                                })
+                              : t(m.editAction)
+                          }
                           data-voice-risk="never"
                           onClick={() => void handleOpenEdit(entry)}
                           size="compact"
@@ -709,10 +720,13 @@ export function LocalCredentialVaultSection({
                         {isConfirmingDelete ? (
                           <>
                             <Button
-                              aria-label={t(
-                                a11y.confirmDeleteCredentialTarget,
-                                { title: entry.title },
-                              )}
+                              aria-label={
+                                entryTitle
+                                  ? t(a11y.confirmDeleteCredentialTarget, {
+                                      title: entryTitle,
+                                    })
+                                  : t(m.deleteConfirmAction)
+                              }
                               data-voice-risk="never"
                               loading={mutating}
                               onClick={() => void handleDelete(entry.vault_ref)}
@@ -723,6 +737,14 @@ export function LocalCredentialVaultSection({
                               {t(m.deleteConfirmAction)}
                             </Button>
                             <Button
+                              aria-label={
+                                entryTitle
+                                  ? t(uxa.actionOnTarget, {
+                                      action: t(m.cancelAction),
+                                      target: entryTitle,
+                                    })
+                                  : undefined
+                              }
                               disabled={mutating}
                               onClick={() => setConfirmDeleteRef(null)}
                               size="compact"
@@ -734,9 +756,13 @@ export function LocalCredentialVaultSection({
                           </>
                         ) : (
                           <Button
-                            aria-label={t(a11y.deleteCredentialTarget, {
-                              title: entry.title,
-                            })}
+                            aria-label={
+                              entryTitle
+                                ? t(a11y.deleteCredentialTarget, {
+                                    title: entryTitle,
+                                  })
+                                : t(m.deleteAction)
+                            }
                             data-voice-risk="never"
                             onClick={() => setConfirmDeleteRef(entry.vault_ref)}
                             size="compact"

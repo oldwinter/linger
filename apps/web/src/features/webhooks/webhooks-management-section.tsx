@@ -27,6 +27,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatUpdatedAt } from "@/lib/date-format";
@@ -774,6 +775,7 @@ export function WebhooksManagementSection({
           {visibleEndpoints.map((endpoint) => {
             const callbackUrl = buildWebhookCallbackUrl(endpoint.ingest_path);
             const urlCopyKey = `url:${endpoint.id}`;
+            const endpointName = compactAriaTarget(endpoint.name);
             const whereRules = Array.isArray(endpoint.filters?.where)
               ? endpoint.filters.where.filter(
                   (rule): rule is NonNullable<typeof rule> =>
@@ -869,12 +871,20 @@ export function WebhooksManagementSection({
 
                   <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                     <span className="sr-only">
-                      {t(m.toggleEnabledLabel, { name: endpoint.name })}
+                      {endpointName
+                        ? t(m.toggleEnabledLabel, { name: endpointName })
+                        : endpoint.enabled
+                          ? t(m.statusEnabled)
+                          : t(m.statusDisabled)}
                     </span>
                     <input
-                      aria-label={t(m.toggleEnabledLabel, {
-                        name: endpoint.name,
-                      })}
+                      aria-label={
+                        endpointName
+                          ? t(m.toggleEnabledLabel, { name: endpointName })
+                          : endpoint.enabled
+                            ? t(m.statusEnabled)
+                            : t(m.statusDisabled)
+                      }
                       checked={endpoint.enabled}
                       className="agent-connector-switch"
                       data-voice-risk="never"
@@ -912,9 +922,13 @@ export function WebhooksManagementSection({
                   </code>
                   <Button
                     aria-label={
-                      copiedTarget === urlCopyKey
-                        ? t(m.copiedUrlFor, { name: endpoint.name })
-                        : t(m.copyUrlFor, { name: endpoint.name })
+                      endpointName
+                        ? copiedTarget === urlCopyKey
+                          ? t(m.copiedUrlFor, { name: endpointName })
+                          : t(m.copyUrlFor, { name: endpointName })
+                        : copiedTarget === urlCopyKey
+                          ? t(m.copiedUrl)
+                          : t(m.copyUrl)
                     }
                     className={
                       copiedTarget === urlCopyKey
@@ -946,7 +960,9 @@ export function WebhooksManagementSection({
                   </Button>
                   <span className="sr-only" role="status">
                     {copiedTarget === urlCopyKey
-                      ? t(m.copiedUrlFor, { name: endpoint.name })
+                      ? endpointName
+                        ? t(m.copiedUrlFor, { name: endpointName })
+                        : t(m.copiedUrl)
                       : ""}
                   </span>
                 </div>
@@ -954,32 +970,40 @@ export function WebhooksManagementSection({
                 {/* Active declarative routing rules preview with quick-remove */}
                 {whereRules.length > 0 ? (
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    {whereRules.map((rule, ruleIdx) => (
-                      <span
-                        className="inline-flex min-h-9 items-center gap-0.5 rounded-md border border-border bg-muted/40 pl-2 pr-0.5 font-mono text-[11px] text-foreground sm:min-h-7"
-                        key={`${rule.path}-${rule.op}-${ruleIdx}`}
-                      >
-                        <span>{formatRedactedWhereRuleSummary(rule)}</span>
-                        <button
-                          aria-label={t(m.removeRule, { path: rule.path })}
-                          className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
-                          data-voice-risk="never"
-                          disabled={togglingThis}
-                          onClick={() => {
-                            setRemoveRuleError(null);
-                            setRemovingRule({
-                              endpoint,
-                              isLastRule: whereRules.length === 1,
-                              ruleIndex: ruleIdx,
-                              ruleSummary: formatRedactedWhereRuleSummary(rule),
-                            });
-                          }}
-                          type="button"
+                    {whereRules.map((rule, ruleIdx) => {
+                      const rulePath = compactAriaTarget(rule.path);
+                      return (
+                        <span
+                          className="inline-flex min-h-9 items-center gap-0.5 rounded-md border border-border bg-muted/40 pl-2 pr-0.5 font-mono text-[11px] text-foreground sm:min-h-7"
+                          key={`${rule.path}-${rule.op}-${ruleIdx}`}
                         >
-                          <Icon icon={Cancel01Icon} size={12} />
-                        </button>
-                      </span>
-                    ))}
+                          <span>{formatRedactedWhereRuleSummary(rule)}</span>
+                          <button
+                            aria-label={
+                              rulePath
+                                ? t(m.removeRule, { path: rulePath })
+                                : t(m.removeRuleConfirmAction)
+                            }
+                            className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:size-7"
+                            data-voice-risk="never"
+                            disabled={togglingThis}
+                            onClick={() => {
+                              setRemoveRuleError(null);
+                              setRemovingRule({
+                                endpoint,
+                                isLastRule: whereRules.length === 1,
+                                ruleIndex: ruleIdx,
+                                ruleSummary:
+                                  formatRedactedWhereRuleSummary(rule),
+                              });
+                            }}
+                            type="button"
+                          >
+                            <Icon icon={Cancel01Icon} size={12} />
+                          </button>
+                        </span>
+                      );
+                    })}
                   </div>
                 ) : null}
 
@@ -987,9 +1011,11 @@ export function WebhooksManagementSection({
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Button
-                      aria-label={t(a11y.editWebhookTarget, {
-                        name: endpoint.name,
-                      })}
+                      aria-label={
+                        endpointName
+                          ? t(a11y.editWebhookTarget, { name: endpointName })
+                          : t(m.editWebhook)
+                      }
                       onClick={() => {
                         setFormError(null);
                         setEditingEndpoint(endpoint);
@@ -1003,12 +1029,20 @@ export function WebhooksManagementSection({
                     </Button>
                     <Button
                       aria-expanded={deliveriesOpen}
-                      aria-label={t(
-                        deliveriesOpen
-                          ? a11y.hideDeliveriesTarget
-                          : a11y.viewDeliveriesTarget,
-                        { name: endpoint.name },
-                      )}
+                      aria-label={
+                        endpointName
+                          ? t(
+                              deliveriesOpen
+                                ? a11y.hideDeliveriesTarget
+                                : a11y.viewDeliveriesTarget,
+                              { name: endpointName },
+                            )
+                          : t(
+                              deliveriesOpen
+                                ? m.hideDeliveries
+                                : m.viewDeliveries,
+                            )
+                      }
                       data-testid={`webhook-deliveries-toggle-${endpoint.id}`}
                       onClick={() =>
                         setExpandedDeliveriesId((current) =>
@@ -1027,9 +1061,11 @@ export function WebhooksManagementSection({
                       </span>
                     </Button>
                     <Button
-                      aria-label={t(a11y.rotateSecretTarget, {
-                        name: endpoint.name,
-                      })}
+                      aria-label={
+                        endpointName
+                          ? t(a11y.rotateSecretTarget, { name: endpointName })
+                          : t(m.rotateSecret)
+                      }
                       data-testid={`webhook-rotate-${endpoint.id}`}
                       data-voice-risk="never"
                       onClick={() => {
@@ -1046,9 +1082,11 @@ export function WebhooksManagementSection({
                   </div>
 
                   <Button
-                    aria-label={t(a11y.deleteWebhookTarget, {
-                      name: endpoint.name,
-                    })}
+                    aria-label={
+                      endpointName
+                        ? t(a11y.deleteWebhookTarget, { name: endpointName })
+                        : t(m.deleteWebhook)
+                    }
                     data-testid={`webhook-delete-${endpoint.id}`}
                     data-voice-risk="never"
                     onClick={() => {

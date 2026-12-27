@@ -255,7 +255,7 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 		pol.VoiceMediaSupported = true
 		pol.LiveSupported = &tVal
 		pol.LiveEnabled = &tVal
-		st.LiveKitEndpoint = "javascript://untrusted-endpoint"
+		st.LiveKitEndpoint = "wss://livekit.example.com"
 	})
 
 	cfg, _ := json.Marshal(StartConfig{
@@ -280,11 +280,27 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
 	}
 
-	sess, err := rt.Store().Client().CreateVoiceSession(context.Background(), "room_general", api.VoicePurposeChatLive)
-	if err != nil {
-		t.Fatalf("CreateVoiceSession: %v", err)
+	prepPayload, _ := json.Marshal(map[string]any{"room_id": "room_general", "purpose": "chat_live"})
+	prepReq, _ := json.Marshal(ActionRequest{ID: "vprep", Type: "voice.prepareSession", Payload: prepPayload})
+	rawPrep, prepErr := rt.Dispatch(prepReq)
+	if prepErr != nil {
+		t.Fatalf("voice.prepareSession: %v (%s)", prepErr, string(rawPrep))
 	}
-	reqPayload, _ := json.Marshal(map[string]any{"session_id": sess.ID})
+	var prepResp struct {
+		Data struct {
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawPrep, &prepResp); err != nil || prepResp.Data.SessionID == "" {
+		t.Fatalf("decode prepareSession: %v (%s)", err, string(rawPrep))
+	}
+
+	// Server now switches to an untrusted LiveKit endpoint on token refresh.
+	srv.ConfigureVoiceMedia(func(_ *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		st.LiveKitEndpoint = "javascript://untrusted-endpoint"
+	})
+
+	reqPayload, _ := json.Marshal(map[string]any{"session_id": prepResp.Data.SessionID})
 	reqBytes, _ := json.Marshal(ActionRequest{ID: "vref", Type: "voice.refreshToken", Payload: reqPayload})
 	rawResp, dErr := rt.Dispatch(reqBytes)
 	if dErr == nil || !strings.Contains(string(rawResp), `"code":"INVALID_LIVEKIT_ENDPOINT"`) {

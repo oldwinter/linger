@@ -8,7 +8,7 @@ import {
 
 import { isImeComposition } from "@/lib/ime";
 
-import { ApprovalUxRoomScopeProvider } from "./approval-ux-card-context";
+import { ApprovalUxRoomScopeProvider } from "./approval-ux-room-scope";
 import {
   clearApprovalRejectionHint,
   getActiveApprovalCard,

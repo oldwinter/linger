@@ -43,6 +43,7 @@ func newAgyHarness(t *testing.T, mode string, extra map[string]string) agyHarnes
 	for key, value := range extra {
 		env[key] = value
 	}
+	env = withFakeGoRace(env)
 	return agyHarness{
 		dir: dir, record: record,
 		runtime: newAntigravityRuntime(Profile{Program: program, Env: env}),
@@ -94,6 +95,7 @@ func drainAgy(t *testing.T, run *Run) ([]Event, Outcome) {
 }
 
 func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
+	t.Parallel()
 	h := newAgyHarness(t, "turn", nil)
 	run, err := h.runtime.Start(t.Context(), "list files", RunSpec{
 		Dir: h.dir, Model: "gemini-flash", Effort: "medium", SystemPrompt: "Be brief.",
@@ -3096,7 +3098,7 @@ func TestAntigravityModelIDValidationAndFriendlyErrors(t *testing.T) {
 		record := filepath.Join(t.TempDir(), "requests.jsonl")
 		rt := newAntigravityRuntime(Profile{
 			Program: program,
-			Env:     map[string]string{agyFakeEnv: "turn", agyFakeRecordEnv: record, "HOME": dir},
+			Env:     withFakeGoRace(map[string]string{agyFakeEnv: "turn", agyFakeRecordEnv: record, "HOME": dir}),
 			Logger:  logger,
 		})
 		run, err := rt.Start(t.Context(), "hello", RunSpec{Dir: dir, Model: "gemini-4-neon"})
@@ -3388,10 +3390,10 @@ func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *te
 	logger := slog.New(slog.NewTextHandler(&lockedTestWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rt := newAntigravityRuntime(Profile{
 		Program: program,
-		Env: map[string]string{
+		Env: withFakeGoRace(map[string]string{
 			agySelfHealCancelFakeEnv: "1",
 			"HOME":                   dir,
-		},
+		}),
 		Logger: logger,
 	})
 
@@ -3453,7 +3455,6 @@ func TestAntigravityDroppedStaleSessionPersistsNewIDOnSchedulerYieldCancel(t *te
 }
 
 func TestAntigravityDetectsMidTurnInlineExecutorErrors(t *testing.T) {
-	t.Parallel()
 	t.Run("midturn_quota_429_after_tool_call_fails_with_rate_limited", func(t *testing.T) {
 		h := newAgyHarness(t, "midturn-quota-429", nil)
 		runtimeHome := t.TempDir()

@@ -69,6 +69,7 @@ export interface NodeRuntimeModulesSnapshot {
 export type NodeAirgapSyncState = "synced" | "pending" | "failed";
 
 const MAX_RETIRED_AIRGAP_INSTANCES = 64;
+const DISK_WATCH_POLL_INTERVAL_MS = 200;
 
 let airgapEnabled = false;
 let airgapInstanceId: string | undefined;
@@ -80,6 +81,9 @@ let airgapUpdatedAt = "";
 let airgapSource = "default";
 let stateFilePath: string | undefined;
 let lastDiskStamp: string | undefined;
+let diskWatchPath: string | undefined;
+let diskFsWatcher: fs.FSWatcher | undefined;
+let diskPollTimer: ReturnType<typeof setInterval> | undefined;
 let guardInstalled = false;
 let baseDispatcher: Dispatcher | undefined;
 let loopbackAgent: Agent | undefined;
@@ -176,7 +180,8 @@ function resolveDispatchUrl(options: Dispatcher.DispatchOptions): string {
 /**
  * Installs a process-wide Undici dispatcher interceptor once so every `fetch()`
  * and `undici.request()` call fails closed with 0 bytes sent and zero DNS
- * queries when Air-Gapped Mode is enabled.
+ * queries whenever Air-Gapped Mode is blocking outbound traffic (in-memory,
+ * disk-persisted, or while initial TeamHub airgap sync is pending/failed).
  */
 export function installNodeAirgapGlobalGuard(): void {
   if (guardInstalled) return;
@@ -184,7 +189,7 @@ export function installNodeAirgapGlobalGuard(): void {
   const original = getGlobalDispatcher();
   baseDispatcher = original;
   const guarded = original.compose((dispatch) => (options, handler) => {
-    if (!airgapEnabled) {
+    if (!isNodeAirgapBlockingOutbound()) {
       return dispatch(options, handler);
     }
     const targetUrl = resolveDispatchUrl(options);
@@ -200,7 +205,7 @@ export function installNodeAirgapGlobalGuard(): void {
 function readDiskStamp(filePath: string): string {
   try {
     const st = fs.statSync(filePath);
-    return `${String(st.mtimeMs)}:${String(st.size)}`;
+    return `${String(st.ino)}:${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.size)}`;
   } catch (err) {
     const code =
       err && typeof err === "object" && "code" in err
@@ -245,6 +250,65 @@ function refreshAirgapFromDiskIfChanged(): void {
   }
 }
 
+function stopDiskWatcher(): void {
+  if (diskFsWatcher) {
+    try {
+      diskFsWatcher.close();
+    } catch {
+      // Ignore watcher teardown errors.
+    }
+    diskFsWatcher = undefined;
+  }
+  if (diskPollTimer) {
+    clearInterval(diskPollTimer);
+    diskPollTimer = undefined;
+  }
+  diskWatchPath = undefined;
+}
+
+function ensureDiskWatcher(): void {
+  if (!stateFilePath || airgapListeners.size === 0) {
+    stopDiskWatcher();
+    return;
+  }
+  if (diskWatchPath === stateFilePath && (diskFsWatcher || diskPollTimer)) {
+    return;
+  }
+  stopDiskWatcher();
+  diskWatchPath = stateFilePath;
+  const targetDir = path.dirname(stateFilePath);
+  const targetName = path.basename(stateFilePath);
+  try {
+    const watcher = fs.watch(
+      targetDir,
+      { persistent: false },
+      (_eventType, filename) => {
+        if (!filename || String(filename) === targetName) {
+          refreshAirgapFromDiskIfChanged();
+        }
+      },
+    );
+    watcher.on("error", () => {
+      if (diskFsWatcher === watcher) {
+        diskFsWatcher = undefined;
+      }
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close error after watcher error.
+      }
+    });
+    watcher.unref?.();
+    diskFsWatcher = watcher;
+  } catch {
+    // Directory may not exist yet; the lightweight unref'd interval covers it.
+  }
+  diskPollTimer = setInterval(() => {
+    refreshAirgapFromDiskIfChanged();
+  }, DISK_WATCH_POLL_INTERVAL_MS);
+  diskPollTimer.unref?.();
+}
+
 /** Initializes Node Services Air-Gapped Mode from env or `<LINGER_HOME>/airgap-state.json`. */
 export function initNodeAirgapFromEnvOrFile(
   env: NodeJS.ProcessEnv = process.env,
@@ -253,6 +317,7 @@ export function initNodeAirgapFromEnvOrFile(
   const resolvedPath = airgapStatePathForHome(resolveDefaultLingerHome(env));
   stateFilePath = resolvedPath;
   lastDiskStamp = resolvedPath ? readDiskStamp(resolvedPath) : undefined;
+  ensureDiskWatcher();
 
   if (isAirgapEnvEnabled(env)) {
     airgapEnabled = true;
@@ -320,6 +385,9 @@ export function setNodeAirgapSyncState(state: NodeAirgapSyncState): void {
   if (airgapSyncState === state) return;
   airgapSyncState = state;
   const nextEffective = airgapEnabled || airgapSyncState !== "synced";
+  if (nextEffective && !prevEffective) {
+    evictIdlePools();
+  }
   if (prevEffective !== nextEffective) {
     notifyAirgapListeners();
   }
@@ -380,6 +448,7 @@ export function clearNodeAirgapLedger(): void {
 }
 
 export function getNodeAirgapSnapshot(): NodeAirgapSnapshot {
+  refreshAirgapFromDiskIfChanged();
   pruneActivityEvents(Date.now());
   return {
     enabled: airgapEnabled,
@@ -614,8 +683,12 @@ export function onNodeAirgapChange(
   listener: (enabled: boolean) => void,
 ): () => void {
   airgapListeners.add(listener);
+  ensureDiskWatcher();
   return () => {
     airgapListeners.delete(listener);
+    if (airgapListeners.size === 0) {
+      stopDiskWatcher();
+    }
   };
 }
 
@@ -667,6 +740,7 @@ export function resetNodeAirgapForTest(): void {
   airgapSource = "default";
   stateFilePath = undefined;
   lastDiskStamp = undefined;
+  stopDiskWatcher();
   ledger.clear();
   activityEvents.length = 0;
   activitySeq = 0;

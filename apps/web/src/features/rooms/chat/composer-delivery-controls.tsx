@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { composerMessages } from "./composer.messages";
 import { composerWritingUxMessages } from "./composer-writing-ux-lingerx/composer-writing-ux.messages";
 import {
@@ -27,6 +28,7 @@ export interface ComposerDeliveryControlsProps {
   onSend: (event: MouseEvent<HTMLButtonElement>) => void;
   queueModifierHeld?: boolean;
   sendDisabled: boolean;
+  showDeliveryToggle?: boolean;
   showSendButton: boolean;
 }
 
@@ -43,9 +45,11 @@ export function ComposerDeliveryControls({
   onSend,
   queueModifierHeld = false,
   sendDisabled,
+  showDeliveryToggle = true,
   showSendButton,
 }: ComposerDeliveryControlsProps) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
   const sendShortcutMode = useSendShortcutMode();
   const isMac = isMacComposerPlatform();
   const queueShortcut = composerQueueShortcutLabel(isMac);
@@ -53,7 +57,8 @@ export function ComposerDeliveryControls({
   const sendShortcutKey = formatSendShortcutKey(sendShortcutMode, isMac);
   const isFollowUp = deliveryMode !== undefined;
   const isQueue = deliveryMode === "queue";
-  const showDeliveryKeycap = sendShortcutMode === "enter";
+  const showDeliveryKeycap =
+    sendShortcutMode === "enter" && !interfaceMode?.simple;
 
   const deliveryToggleLabel = isQueue
     ? t(composerMessages.deliveryModeSwitchToSteer)
@@ -83,7 +88,7 @@ export function ComposerDeliveryControls({
 
   return (
     <>
-      {isFollowUp && onDeliveryModeChange ? (
+      {isFollowUp && showDeliveryToggle && onDeliveryModeChange ? (
         <button
           aria-label={deliveryToggleLabel}
           aria-pressed={isQueue}

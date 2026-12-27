@@ -58,6 +58,8 @@ import { pulseCommandDefinitions } from "./pulse-commands.js";
 import { whoamiCommandDefinitions } from "./whoami-commands.js";
 import { waitCommandDefinitions } from "./wait-commands.js";
 import { eventsCommandDefinitions } from "./events-commands.js";
+import { compositeViewCommandDefinitions } from "./composite-view-commands.js";
+import { skillsCommandDefinitions } from "./skills-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 import {
@@ -117,6 +119,8 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...whoamiCommandDefinitions,
   ...waitCommandDefinitions,
   ...eventsCommandDefinitions,
+  ...compositeViewCommandDefinitions,
+  ...skillsCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";
