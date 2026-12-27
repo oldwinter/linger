@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4970,4 +4972,217 @@ func TestNonComparableBridgeEngineIdentityAndEvictionIsolation(t *testing.T) {
 			t.Fatalf("expected bridgeB2.LoadModel called once, got %d", got)
 		}
 	})
+}
+
+type nestedDynamicBridgeState struct {
+	unloadCalls atomic.Int64
+	loadCalls   atomic.Int64
+	failUnload  atomic.Bool
+}
+
+// nestedDynamicBridge is a value-receiver Engine whose static reflect.Type is
+// comparable (struct of interfaces, float64, and pointer), while its runtime
+// values can contain uncomparable dynamic types ([]int, func()) or NaN.
+type nestedDynamicBridge struct {
+	payload any
+	arr     [1]any
+	score   float64
+	state   *nestedDynamicBridgeState
+}
+
+func (b nestedDynamicBridge) Name() edgemodel.BackendKind { return edgemodel.BackendAppleFM }
+
+func (b nestedDynamicBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   edgemodel.BackendAppleFM,
+		Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEdgeChat15B)},
+		ModelDetails: []edgemodel.BridgeModelInfo{
+			{ID: string(edgemodel.ModelTinyText05B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+			{ID: string(edgemodel.ModelEdgeChat15B), MemoryMB: 600, Status: edgemodel.ModelStateReady},
+		},
+		Health: &edgemodel.BridgeHealth{
+			Status:       "ok",
+			Backend:      edgemodel.BackendAppleFM,
+			ThermalState: edgemodel.ThermalNominal,
+		},
+	}, nil
+}
+
+func (b nestedDynamicBridge) GenerateText(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	return edgemodel.TextResponse{Text: `{"title":"OK","cleaned_text":"ok"}`, Backend: edgemodel.BackendAppleFM}, nil
+}
+
+func (b nestedDynamicBridge) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func (b nestedDynamicBridge) LoadModel(_ context.Context, _ edgemodel.ModelID) error {
+	b.state.loadCalls.Add(1)
+	return nil
+}
+
+func (b nestedDynamicBridge) UnloadModel(_ context.Context, _ edgemodel.ModelID) error {
+	b.state.unloadCalls.Add(1)
+	if b.state.failUnload.Load() {
+		return errors.New("nested dynamic bridge unload failed")
+	}
+	return nil
+}
+
+func TestNestedRuntimeUncomparableAndNaNBridgeEnginesNeverPanicOrAlias(t *testing.T) {
+	t.Parallel()
+	const capMB = int64(600)
+
+	cases := []struct {
+		name  string
+		makeA func(*nestedDynamicBridgeState) nestedDynamicBridge
+		makeB func(*nestedDynamicBridgeState) nestedDynamicBridge
+	}{
+		{
+			name: "InterfacePayloadSlice",
+			makeA: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: []int{1}, state: s}
+			},
+			makeB: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: []int{1}, state: s}
+			},
+		},
+		{
+			name: "InterfacePayloadFunc",
+			makeA: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: func() {}, state: s}
+			},
+			makeB: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: func() {}, state: s}
+			},
+		},
+		{
+			name: "ArrayOfAnyHoldingFunc",
+			makeA: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{arr: [1]any{func() {}}, state: s}
+			},
+			makeB: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{arr: [1]any{func() {}}, state: s}
+			},
+		},
+		{
+			name: "InterfacePayloadNaN",
+			makeA: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: math.NaN(), state: s}
+			},
+			makeB: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{payload: math.NaN(), state: s}
+			},
+		},
+		{
+			name: "DirectFloat64NaNField",
+			makeA: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{score: math.NaN(), state: s}
+			},
+			makeB: func(s *nestedDynamicBridgeState) nestedDynamicBridge {
+				return nestedDynamicBridge{score: math.NaN(), state: s}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stateA := &nestedDynamicBridgeState{}
+			stateB := &nestedDynamicBridgeState{}
+			bridgeA := tc.makeA(stateA)
+			bridgeB := tc.makeB(stateB)
+
+			// Confirm the test fixture statically passes reflect.Type.Comparable().
+			if !reflect.TypeOf(bridgeA).Comparable() {
+				t.Fatalf("expected static reflect.TypeOf(bridgeA).Comparable() == true")
+			}
+
+			em := edgemodel.New(config.EdgeAIPreferences{
+				Enabled:           true,
+				Backend:           "auto",
+				MaxMemoryMB:       int(capMB),
+				MinBatteryPercent: 20,
+				ThermalGuard:      "balanced",
+			})
+			em.SetTelemetryProvider(&dynamicTelemetry{tel: edgemodel.DeviceTelemetry{
+				BatteryPercent:    95,
+				AvailableMemoryMB: 4096,
+				Thermal:           edgemodel.ThermalNominal,
+			}})
+
+			em.SetBridgeEngine(bridgeA)
+			stA := em.ProbeBridge(context.Background())
+			if !stA.BridgeReachable {
+				t.Fatal("expected bridgeA reachable")
+			}
+
+			// Load + explicit UnloadModelContext MUST not panic and MUST invoke bridgeA.UnloadModel.
+			if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+				t.Fatalf("LoadModelContext(0.5B): %v", err)
+			}
+			if got := em.ResidentMemoryBytes(); got != 600*mb {
+				t.Fatalf("expected 600 MB resident, got %d", got)
+			}
+			if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+				t.Fatalf("UnloadModelContext(0.5B): %v", err)
+			}
+			if got := stateA.unloadCalls.Load(); got != 1 {
+				t.Fatalf("expected bridgeA.UnloadModel called once, got %d", got)
+			}
+			if got := em.ResidentMemoryBytes(); got != 0 {
+				t.Fatalf("expected ResidentMemoryBytes() == 0 after unload, got %d", got)
+			}
+
+			// Load + UnloadAllContext MUST not panic and MUST invoke bridgeA.UnloadModel.
+			if err := em.LoadModelContext(context.Background(), edgemodel.ModelEdgeChat15B); err != nil {
+				t.Fatalf("LoadModelContext(1.5B): %v", err)
+			}
+			if err := em.UnloadAllContext(context.Background()); err != nil {
+				t.Fatalf("UnloadAllContext: %v", err)
+			}
+			if got := stateA.unloadCalls.Load(); got != 2 {
+				t.Fatalf("expected UnloadAllContext to invoke bridgeA.UnloadModel (total=2), got %d", got)
+			}
+			if got := em.ResidentMemoryBytes(); got != 0 {
+				t.Fatalf("expected ResidentMemoryBytes() == 0 after UnloadAllContext, got %d", got)
+			}
+
+			// Failed unload on bridgeA retains 600 MB; swapping to bridgeB of the same type
+			// and probing bridgeB (absent) MUST NOT panic or clear bridgeA's retained eviction!
+			if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); err != nil {
+				t.Fatalf("reload LoadModelContext(0.5B): %v", err)
+			}
+			stateA.failUnload.Store(true)
+			if err := em.UnloadModelContext(context.Background(), edgemodel.ModelTinyText05B); err == nil {
+				t.Fatal("expected bridgeA UnloadModelContext to fail")
+			}
+			if got := stateA.unloadCalls.Load(); got != 3 {
+				t.Fatalf("expected bridgeA.UnloadModel called 3 times, got %d", got)
+			}
+			if got := em.ResidentMemoryBytes(); got != 600*mb {
+				t.Fatalf("expected 600 MB retained after bridgeA failed unload, got %d", got)
+			}
+
+			em.SetBridgeEngine(bridgeB)
+			stB := em.ProbeBridge(context.Background())
+			if !stB.BridgeReachable {
+				t.Fatal("expected bridgeB reachable")
+			}
+			if got := em.ResidentMemoryBytes(); got != 600*mb {
+				t.Fatalf("bridgeB probe aliased or cleared bridgeA retained eviction: got %d, want %d", got, 600*mb)
+			}
+			if err := em.LoadModelContext(context.Background(), edgemodel.ModelTinyText05B); !errors.Is(err, edgemodel.ErrMemoryBudgetExceeded) {
+				t.Fatalf("expected bridgeB LoadModel(0.5B) rejected under 600 MB cap, got %v", err)
+			}
+			if got := stateB.loadCalls.Load(); got != 0 {
+				t.Fatalf("bridgeB.LoadModel must not run while bridgeA retains 600 MB, got %d", got)
+			}
+		})
+	}
 }

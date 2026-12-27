@@ -110,17 +110,28 @@ func (k bridgeEngineKey) matches(other bridgeEngineKey) bool {
 	return !k.isZero() && k == other
 }
 
-func comparableBridgeKey(eng Engine) (bridgeEngineKey, bool) {
+func isComparableBridgeEngine(eng Engine) bool {
 	if eng == nil {
+		return false
+	}
+	v := reflect.ValueOf(eng)
+	if !v.IsValid() || !v.Comparable() {
+		return false
+	}
+	// Guard reflexive self-equality as well (e.g. a value struct holding NaN)
+	// so m.bridgeKey.matches(capturedKey) always holds for the same attachment.
+	lhs, rhs := any(eng), any(eng)
+	return lhs == rhs
+}
+
+func comparableBridgeKey(eng Engine) (bridgeEngineKey, bool) {
+	if !isComparableBridgeEngine(eng) {
 		return bridgeEngineKey{}, false
 	}
-	if t := reflect.TypeOf(eng); t != nil && t.Comparable() {
-		return bridgeEngineKey{
-			comparable: true,
-			value:      eng,
-		}, true
-	}
-	return bridgeEngineKey{}, false
+	return bridgeEngineKey{
+		comparable: true,
+		value:      eng,
+	}, true
 }
 
 type unloadBarrierKey struct {
