@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -35,10 +36,11 @@ import java.util.concurrent.atomic.AtomicReference
  * holding a strong reference to any Activity or ViewModel.
  */
 interface VoiceCallControlCallbacks {
-    fun onToggleMuteFromService()
-    fun onToggleSpeakerFromService()
-    fun onEndCallFromService()
+    fun onToggleMuteFromService(token: Long, sessionId: String)
+    fun onToggleSpeakerFromService(token: Long, sessionId: String)
+    fun onEndCallFromService(token: Long, sessionId: String)
     fun onServiceForegroundFailed(token: Long) {}
+    fun onServiceNotificationUpdateFailed(token: Long) {}
 }
 
 /**
@@ -64,16 +66,28 @@ object VoiceCallControlBridge {
         callbacksRef.set(null)
     }
 
-    internal fun dispatchToggleMute(dispatcher: ((() -> Unit) -> Unit)? = null) {
-        invokeOnMain(dispatcher) { it.onToggleMuteFromService() }
+    internal fun dispatchToggleMute(
+        token: Long,
+        sessionId: String,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onToggleMuteFromService(token, sessionId) }
     }
 
-    internal fun dispatchToggleSpeaker(dispatcher: ((() -> Unit) -> Unit)? = null) {
-        invokeOnMain(dispatcher) { it.onToggleSpeakerFromService() }
+    internal fun dispatchToggleSpeaker(
+        token: Long,
+        sessionId: String,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onToggleSpeakerFromService(token, sessionId) }
     }
 
-    internal fun dispatchEndCall(dispatcher: ((() -> Unit) -> Unit)? = null) {
-        invokeOnMain(dispatcher) { it.onEndCallFromService() }
+    internal fun dispatchEndCall(
+        token: Long,
+        sessionId: String,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onEndCallFromService(token, sessionId) }
     }
 
     internal fun dispatchForegroundFailed(
@@ -81,6 +95,13 @@ object VoiceCallControlBridge {
         dispatcher: ((() -> Unit) -> Unit)? = null,
     ) {
         invokeOnMain(dispatcher) { it.onServiceForegroundFailed(token) }
+    }
+
+    internal fun dispatchNotificationUpdateFailed(
+        token: Long,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onServiceNotificationUpdateFailed(token) }
     }
 
     private fun invokeOnMain(
@@ -122,6 +143,7 @@ class VoiceCallForegroundService : Service() {
     private var inForeground: Boolean = false
     private var stopRequested: Boolean = false
     private var currentServiceToken: Long = 0L
+    private var currentSessionId: String = ""
     private var lastState: VoiceCallNotificationState = VoiceCallNotificationState(active = false)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -142,10 +164,12 @@ class VoiceCallForegroundService : Service() {
                 if (incomingToken != 0L) {
                     currentServiceToken = incomingToken
                 }
+                val incomingSessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
                 val fallbackCaller = getString(R.string.voice_call_notif_fallback_caller)
                 val incoming = VoiceCallServicePolicy.normalize(
                     state = VoiceCallNotificationState(
                         active = true,
+                        sessionId = incomingSessionId,
                         callerName = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty(),
                         muted = intent.getBooleanExtra(EXTRA_MUTED, false),
                         speakerOn = intent.getBooleanExtra(EXTRA_SPEAKER_ON, true),
@@ -154,13 +178,21 @@ class VoiceCallForegroundService : Service() {
                     ),
                     fallbackCallerName = fallbackCaller,
                 )
+                currentSessionId = incoming.sessionId
                 lastState = incoming
                 ensureNotificationChannel(this)
-                val notification = buildCallNotification(incoming)
+                val notification = buildCallNotification(incoming, currentServiceToken)
+                val wasAlreadyForeground = inForeground
                 if (!enterOrUpdateForeground(notification)) {
                     val failedToken = currentServiceToken
-                    VoiceCallControlBridge.dispatchForegroundFailed(failedToken)
-                    stopCallService(startId)
+                    if (wasAlreadyForeground) {
+                        // FGS is still running; report update failure so coordinator clears
+                        // lastCommittedState for retry while keeping serviceRunning=true.
+                        VoiceCallControlBridge.dispatchNotificationUpdateFailed(failedToken)
+                    } else {
+                        VoiceCallControlBridge.dispatchForegroundFailed(failedToken)
+                        stopCallService(startId)
+                    }
                     return START_NOT_STICKY
                 }
                 ensureMediaSession()
@@ -168,25 +200,67 @@ class VoiceCallForegroundService : Service() {
             }
 
             ACTION_TOGGLE_MUTE -> {
-                VoiceCallControlBridge.dispatchToggleMute()
+                val incomingToken = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+                val incomingSessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
+                if (VoiceCallServicePolicy.matchesActiveCallAction(
+                        activeToken = currentServiceToken,
+                        activeSessionId = currentSessionId,
+                        incomingToken = incomingToken,
+                        incomingSessionId = incomingSessionId,
+                    )
+                ) {
+                    VoiceCallControlBridge.dispatchToggleMute(incomingToken, incomingSessionId)
+                }
                 if (!inForeground) stopSelf(startId)
                 return START_NOT_STICKY
             }
 
             ACTION_TOGGLE_SPEAKER -> {
-                VoiceCallControlBridge.dispatchToggleSpeaker()
+                val incomingToken = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+                val incomingSessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
+                if (VoiceCallServicePolicy.matchesActiveCallAction(
+                        activeToken = currentServiceToken,
+                        activeSessionId = currentSessionId,
+                        incomingToken = incomingToken,
+                        incomingSessionId = incomingSessionId,
+                    )
+                ) {
+                    VoiceCallControlBridge.dispatchToggleSpeaker(incomingToken, incomingSessionId)
+                }
                 if (!inForeground) stopSelf(startId)
                 return START_NOT_STICKY
             }
 
             ACTION_END_CALL -> {
-                VoiceCallControlBridge.dispatchEndCall()
-                stopCallService(startId)
+                val incomingToken = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+                val incomingSessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
+                if (VoiceCallServicePolicy.matchesActiveCallAction(
+                        activeToken = currentServiceToken,
+                        activeSessionId = currentSessionId,
+                        incomingToken = incomingToken,
+                        incomingSessionId = incomingSessionId,
+                    )
+                ) {
+                    VoiceCallControlBridge.dispatchEndCall(incomingToken, incomingSessionId)
+                    stopCallService(startId)
+                } else if (!inForeground) {
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
 
             ACTION_STOP -> {
-                stopCallService(startId)
+                val incomingToken = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+                val incomingSessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
+                if (incomingToken == 0L || VoiceCallServicePolicy.matchesActiveCallAction(
+                        activeToken = currentServiceToken,
+                        activeSessionId = currentSessionId,
+                        incomingToken = incomingToken,
+                        incomingSessionId = incomingSessionId,
+                    )
+                ) {
+                    stopCallService(startId)
+                }
                 return START_NOT_STICKY
             }
 
@@ -202,6 +276,7 @@ class VoiceCallForegroundService : Service() {
         inForeground = false
         stopRequested = false
         currentServiceToken = 0L
+        currentSessionId = ""
         lastState = VoiceCallNotificationState(active = false)
         if (unexpectedTeardown) {
             VoiceCallControlBridge.dispatchForegroundFailed(destroyedToken)
@@ -211,9 +286,11 @@ class VoiceCallForegroundService : Service() {
 
     private fun enterOrUpdateForeground(notification: Notification): Boolean {
         if (inForeground) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            runCatching { nm?.notify(NOTIFICATION_ID, notification) }
-            return true
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+            return runCatching {
+                nm.notify(NOTIFICATION_ID, notification)
+                true
+            }.getOrDefault(false)
         }
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -237,6 +314,8 @@ class VoiceCallForegroundService : Service() {
             inForeground = false
             runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         }
+        currentServiceToken = 0L
+        currentSessionId = ""
         lastState = VoiceCallNotificationState(active = false)
         if (startId != null) {
             stopSelf(startId)
@@ -263,7 +342,7 @@ class VoiceCallForegroundService : Service() {
                                 repeatCount = keyEvent.repeatCount,
                             )
                         ) {
-                            VoiceCallControlBridge.dispatchToggleMute()
+                            VoiceCallControlBridge.dispatchToggleMute(currentServiceToken, currentSessionId)
                             return true
                         }
                         return super.onMediaButtonEvent(mediaButtonIntent)
@@ -288,17 +367,20 @@ class VoiceCallForegroundService : Service() {
         runCatching { session.release() }
     }
 
-    private fun buildCallNotification(state: VoiceCallNotificationState): Notification {
+    private fun buildCallNotification(
+        state: VoiceCallNotificationState,
+        serviceToken: Long,
+    ): Notification {
         val actionState = VoiceCallServicePolicy.resolveActionState(state)
         val person = Person.Builder()
             .setName(state.callerName)
             .setImportant(true)
             .build()
 
-        val endPendingIntent = buildServiceActionPendingIntent(ACTION_END_CALL, REQ_END_CALL)
-        val mutePendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_MUTE, REQ_TOGGLE_MUTE)
-        val speakerPendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_SPEAKER, REQ_TOGGLE_SPEAKER)
-        val contentPendingIntent = buildOpenVoicePendingIntent()
+        val endPendingIntent = buildServiceActionPendingIntent(ACTION_END_CALL, REQ_END_CALL, serviceToken, state.sessionId)
+        val mutePendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_MUTE, REQ_TOGGLE_MUTE, serviceToken, state.sessionId)
+        val speakerPendingIntent = buildServiceActionPendingIntent(ACTION_TOGGLE_SPEAKER, REQ_TOGGLE_SPEAKER, serviceToken, state.sessionId)
+        val contentPendingIntent = buildOpenVoicePendingIntent(serviceToken, state.sessionId)
 
         val statusText = when (actionState.statusKind) {
             VoiceCallStatusKind.CONNECTING -> getString(R.string.voice_live_status_connecting)
@@ -331,29 +413,43 @@ class VoiceCallForegroundService : Service() {
             .build()
     }
 
-    private fun buildServiceActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+    private fun buildServiceActionPendingIntent(
+        action: String,
+        baseRequestCode: Int,
+        serviceToken: Long,
+        sessionId: String,
+    ): PendingIntent {
         val intent = Intent(this, VoiceCallForegroundService::class.java).apply {
             this.action = action
+            data = Uri.parse(VoiceCallServicePolicy.buildActionUri(action, serviceToken, sessionId))
             setPackage(packageName)
+            putExtra(EXTRA_SERVICE_TOKEN, serviceToken)
+            putExtra(EXTRA_CALL_SESSION_ID, sessionId)
         }
         return PendingIntent.getService(
             this,
-            requestCode,
+            VoiceCallServicePolicy.scopedRequestCode(baseRequestCode, serviceToken, sessionId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
 
-    private fun buildOpenVoicePendingIntent(): PendingIntent {
+    private fun buildOpenVoicePendingIntent(
+        serviceToken: Long,
+        sessionId: String,
+    ): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).apply {
+            data = Uri.parse(VoiceCallServicePolicy.buildActionUri("open_voice", serviceToken, sessionId))
             setPackage(packageName)
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_VOICE, true)
             putExtra(EXTRA_OPEN_VOICE_NONCE, internalContentNonce)
+            putExtra(EXTRA_SERVICE_TOKEN, serviceToken)
+            putExtra(EXTRA_CALL_SESSION_ID, sessionId)
         }
         return PendingIntent.getActivity(
             this,
-            REQ_CONTENT,
+            VoiceCallServicePolicy.scopedRequestCode(REQ_CONTENT, serviceToken, sessionId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -375,6 +471,7 @@ class VoiceCallForegroundService : Service() {
         const val EXTRA_CONNECTED: String = "dev.oldwinter.lingerx.voice.EXTRA_CONNECTED"
         const val EXTRA_RECONNECTING: String = "dev.oldwinter.lingerx.voice.EXTRA_RECONNECTING"
         const val EXTRA_SERVICE_TOKEN: String = "dev.oldwinter.lingerx.voice.EXTRA_SERVICE_TOKEN"
+        const val EXTRA_CALL_SESSION_ID: String = "dev.oldwinter.lingerx.voice.EXTRA_CALL_SESSION_ID"
         const val EXTRA_OPEN_VOICE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE"
         private const val EXTRA_OPEN_VOICE_NONCE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE_NONCE"
 
@@ -450,6 +547,7 @@ class VoiceCallForegroundService : Service() {
                 putExtra(EXTRA_CONNECTED, state.connected)
                 putExtra(EXTRA_RECONNECTING, state.reconnecting)
                 putExtra(EXTRA_SERVICE_TOKEN, serviceToken)
+                putExtra(EXTRA_CALL_SESSION_ID, state.sessionId)
             }
             return runCatching {
                 if (isInitialStart) {

@@ -3,11 +3,21 @@ package dev.oldwinter.lingerx.core
 import android.media.AudioDeviceInfo
 import kotlin.math.hypot
 
+/** How `PROXIMITY_SCREEN_OFF_WAKE_LOCK` should be released when proximity disengages. */
+enum class ProximityWakeLockReleaseMode {
+    /** Normal active-call move-away: wait until proximity sensor clears before waking screen. */
+    WAIT_FOR_NO_PROXIMITY,
+
+    /** Forced exit (call ended, toggle disabled, headset connected, or controller stopped): wake immediately. */
+    IMMEDIATE,
+}
+
 /** Output of [ProximityRoutingPolicy] driving earpiece override and screen-off wake lock. */
 data class ProximityRoutingDecision(
     val forceEarpiece: Boolean,
     val holdProximityScreenOffWakeLock: Boolean,
     val desiredSpeakerOn: Boolean,
+    val wakeLockReleaseMode: ProximityWakeLockReleaseMode = ProximityWakeLockReleaseMode.IMMEDIATE,
 )
 
 /**
@@ -45,6 +55,18 @@ object ProximityRoutingPolicy {
         else -> false
     }
 
+    fun wakeLockReleaseMode(
+        callActive: Boolean,
+        proximityEnabled: Boolean,
+        externalAudioRouteActive: Boolean,
+        stopping: Boolean = false,
+    ): ProximityWakeLockReleaseMode =
+        if (stopping || !callActive || !proximityEnabled || externalAudioRouteActive) {
+            ProximityWakeLockReleaseMode.IMMEDIATE
+        } else {
+            ProximityWakeLockReleaseMode.WAIT_FOR_NO_PROXIMITY
+        }
+
     fun evaluate(
         enabled: Boolean,
         callActive: Boolean,
@@ -53,17 +75,24 @@ object ProximityRoutingPolicy {
         userRequestedSpeaker: Boolean,
     ): ProximityRoutingDecision {
         val engageProximity = enabled && callActive && !externalAudioRouteActive && isNear
+        val releaseMode = wakeLockReleaseMode(
+            callActive = callActive,
+            proximityEnabled = enabled,
+            externalAudioRouteActive = externalAudioRouteActive,
+        )
         return if (engageProximity) {
             ProximityRoutingDecision(
                 forceEarpiece = true,
                 holdProximityScreenOffWakeLock = true,
                 desiredSpeakerOn = false,
+                wakeLockReleaseMode = releaseMode,
             )
         } else {
             ProximityRoutingDecision(
                 forceEarpiece = false,
                 holdProximityScreenOffWakeLock = false,
                 desiredSpeakerOn = userRequestedSpeaker,
+                wakeLockReleaseMode = releaseMode,
             )
         }
     }

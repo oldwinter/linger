@@ -208,7 +208,7 @@ class VoiceSensorController(
         unregisterProximitySensor()
         unregisterFlipSensor()
         unregisterAudioDeviceCallback()
-        releaseProximityWakeLock()
+        releaseProximityWakeLock(ProximityWakeLockReleaseMode.IMMEDIATE)
         val clearOverride = synchronized(lock) {
             callActive = false
             flipDetector.reset()
@@ -334,7 +334,7 @@ class VoiceSensorController(
         if (decision.holdProximityScreenOffWakeLock) {
             acquireProximityWakeLock()
         } else {
-            releaseProximityWakeLock()
+            releaseProximityWakeLock(decision.wakeLockReleaseMode)
         }
         val changed = synchronized(lock) {
             if (lastAppliedForceEarpiece != decision.forceEarpiece) {
@@ -363,11 +363,16 @@ class VoiceSensorController(
         }
     }
 
-    private fun releaseProximityWakeLock() {
+    private fun releaseProximityWakeLock(mode: ProximityWakeLockReleaseMode) {
         val wl = proximityWakeLock ?: return
         runCatching {
             if (wl.isHeld) {
-                wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                when (mode) {
+                    ProximityWakeLockReleaseMode.WAIT_FOR_NO_PROXIMITY ->
+                        wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                    ProximityWakeLockReleaseMode.IMMEDIATE ->
+                        wl.release()
+                }
             }
         }
     }

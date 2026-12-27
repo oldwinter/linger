@@ -3888,6 +3888,8 @@
 "voice_live_status_reconnecting" = "正在重连…";
 "voice_live_status_you_speaking" = "你正在发言";
 "voice_live_switch_to_chat" = "返回文字聊天";
+"voice_lockscreen_captions_hidden" = "锁屏时隐藏实时字幕";
+"voice_lockscreen_unlock_action" = "解锁查看字幕与对话";
 "voice_minimize_a11y" = "最小化语音通话";
 "voice_minimized_status" = "语音中 · %1$@";
 "voice_mute" = "静音";

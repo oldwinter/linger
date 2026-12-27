@@ -1,11 +1,29 @@
 package dev.oldwinter.lingerx.core
 
 import android.view.KeyEvent
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class VoiceCallServiceAndLockScreenPolicyTest {
 
@@ -258,44 +276,48 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         VoiceCallControlBridge.clearForTests()
         val events = mutableListOf<String>()
         val cbA = object : VoiceCallControlCallbacks {
-            override fun onToggleMuteFromService() { events += "mute:A" }
-            override fun onToggleSpeakerFromService() { events += "speaker:A" }
-            override fun onEndCallFromService() { events += "end:A" }
+            override fun onToggleMuteFromService(token: Long, sessionId: String) { events += "mute:A:$token:$sessionId" }
+            override fun onToggleSpeakerFromService(token: Long, sessionId: String) { events += "speaker:A:$token:$sessionId" }
+            override fun onEndCallFromService(token: Long, sessionId: String) { events += "end:A:$token:$sessionId" }
         }
         val cbB = object : VoiceCallControlCallbacks {
-            override fun onToggleMuteFromService() { events += "mute:B" }
-            override fun onToggleSpeakerFromService() { events += "speaker:B" }
-            override fun onEndCallFromService() { events += "end:B" }
+            override fun onToggleMuteFromService(token: Long, sessionId: String) { events += "mute:B:$token:$sessionId" }
+            override fun onToggleSpeakerFromService(token: Long, sessionId: String) { events += "speaker:B:$token:$sessionId" }
+            override fun onEndCallFromService(token: Long, sessionId: String) { events += "end:B:$token:$sessionId" }
         }
         val immediate: (() -> Unit) -> Unit = { it() }
 
         VoiceCallControlBridge.register(cbA)
-        VoiceCallControlBridge.dispatchToggleMute(immediate)
-        VoiceCallControlBridge.dispatchToggleSpeaker(immediate)
-        VoiceCallControlBridge.dispatchEndCall(immediate)
-        assertEquals(listOf("mute:A", "speaker:A", "end:A"), events)
+        VoiceCallControlBridge.dispatchToggleMute(1L, "s1", immediate)
+        VoiceCallControlBridge.dispatchToggleSpeaker(1L, "s1", immediate)
+        VoiceCallControlBridge.dispatchEndCall(1L, "s1", immediate)
+        assertEquals(listOf("mute:A:1:s1", "speaker:A:1:s1", "end:A:1:s1"), events)
 
         // Unregistering a non-registered callback must NOT clear cbA
         VoiceCallControlBridge.unregister(cbB)
-        VoiceCallControlBridge.dispatchToggleMute(immediate)
-        assertEquals(listOf("mute:A", "speaker:A", "end:A", "mute:A"), events)
+        VoiceCallControlBridge.dispatchToggleMute(1L, "s1", immediate)
+        assertEquals(listOf("mute:A:1:s1", "speaker:A:1:s1", "end:A:1:s1", "mute:A:1:s1"), events)
 
         // Unregistering cbA stops further delivery
         VoiceCallControlBridge.unregister(cbA)
-        VoiceCallControlBridge.dispatchEndCall(immediate)
+        VoiceCallControlBridge.dispatchEndCall(1L, "s1", immediate)
         assertEquals(4, events.size)
 
-        // Foreground-failed callback dispatches token cleanly
+        // Foreground-failed & update-failed callbacks dispatch tokens cleanly
         val failedTokens = mutableListOf<Long>()
+        val updateFailedTokens = mutableListOf<Long>()
         val cbFail = object : VoiceCallControlCallbacks {
-            override fun onToggleMuteFromService() = Unit
-            override fun onToggleSpeakerFromService() = Unit
-            override fun onEndCallFromService() = Unit
+            override fun onToggleMuteFromService(token: Long, sessionId: String) = Unit
+            override fun onToggleSpeakerFromService(token: Long, sessionId: String) = Unit
+            override fun onEndCallFromService(token: Long, sessionId: String) = Unit
             override fun onServiceForegroundFailed(token: Long) { failedTokens += token }
+            override fun onServiceNotificationUpdateFailed(token: Long) { updateFailedTokens += token }
         }
         VoiceCallControlBridge.register(cbFail)
         VoiceCallControlBridge.dispatchForegroundFailed(token = 42L, dispatcher = immediate)
+        VoiceCallControlBridge.dispatchNotificationUpdateFailed(token = 43L, dispatcher = immediate)
         assertEquals(listOf(42L), failedTokens)
+        assertEquals(listOf(43L), updateFailedTokens)
         VoiceCallControlBridge.clearForTests()
     }
 
@@ -650,17 +672,6 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             endpoint = "wss://livekit.example",
             token = "tok",
         )
-        val continuation = LockedVoiceCallContinuation(
-            session = session,
-            roomId = "room-1",
-            callerName = "Design Standup",
-            agentId = "agent-1",
-            returnChat = AppRoute.RoomChat("room-1"),
-        )
-        val liveConnected = VoiceLiveState(
-            sessionId = "sess-locked-2step",
-            phase = VoiceSessionPhase.CONNECTED,
-        )
         val host = HostProfileDto(
             id = "host-1",
             name = "Home",
@@ -670,6 +681,29 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         val identity = CurrentIdentityDto(
             actors = listOf(ActorDto(id = "actor-1", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
             account = AccountRefDto(id = "acct-1"),
+        )
+        val ownerKey = WorkIdentityScopeKey(
+            nativeCoreActive = true,
+            demoMode = false,
+            hostId = "host-1",
+            tenantId = "tenant-1",
+            accountId = "acct-1",
+            actorId = "actor-1",
+            workspaceScope = "alpha",
+            workspaceGeneration = 7uL,
+            workspaceVerified = true,
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Design Standup",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+            ownerKey = ownerKey,
+        )
+        val liveConnected = VoiceLiveState(
+            sessionId = "sess-locked-2step",
+            phase = VoiceSessionPhase.CONNECTED,
         )
 
         // Step 1: Metadata-only post-unlock snapshot arrives with verified owner but empty unhydrated roomsScope
@@ -806,17 +840,6 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             endpoint = "wss://livekit.example",
             token = "tok",
         )
-        val continuation = LockedVoiceCallContinuation(
-            session = session,
-            roomId = "room-1",
-            callerName = "Design Standup",
-            agentId = "agent-1",
-            returnChat = AppRoute.RoomChat("room-1"),
-        )
-        val liveConnected = VoiceLiveState(
-            sessionId = "sess-locked-1",
-            phase = VoiceSessionPhase.CONNECTED,
-        )
         val host = HostProfileDto(
             id = "host-1",
             name = "Home",
@@ -826,6 +849,29 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         val identity = CurrentIdentityDto(
             actors = listOf(ActorDto(id = "actor-1", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
             account = AccountRefDto(id = "acct-1"),
+        )
+        val ownerKey = WorkIdentityScopeKey(
+            nativeCoreActive = true,
+            demoMode = false,
+            hostId = "host-1",
+            tenantId = "tenant-1",
+            accountId = "acct-1",
+            actorId = "actor-1",
+            workspaceScope = "alpha",
+            workspaceGeneration = 7uL,
+            workspaceVerified = true,
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Design Standup",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+            ownerKey = ownerKey,
+        )
+        val liveConnected = VoiceLiveState(
+            sessionId = "sess-locked-1",
+            phase = VoiceSessionPhase.CONNECTED,
         )
 
         // 1. Mid-lock snapshot keeps waiting (does NOT kill live background voice call)
@@ -928,5 +974,434 @@ class VoiceCallServiceAndLockScreenPolicyTest {
                 VoiceLiveState(sessionId = "", phase = VoiceSessionPhase.IDLE),
             ),
         )
+    }
+
+    // --- P1-1: Keyguard caption redaction and Crossfade bypass ---
+
+    @Test
+    fun `lock screen policy redacts captions and bypasses crossfade whenever keyguard is locked over voice screen`() {
+        assertTrue(LockScreenVoicePolicy.shouldRedactCaptionsOverKeyguard(isKeyguardLocked = true, allowOverLockScreen = true))
+        assertTrue(LockScreenVoicePolicy.shouldBypassRouteCrossfadeOverKeyguard(isKeyguardLocked = true, allowOverLockScreen = true))
+
+        // Unlocked device restores full VoiceScreen with captions and normal animations
+        assertFalse(LockScreenVoicePolicy.shouldRedactCaptionsOverKeyguard(isKeyguardLocked = false, allowOverLockScreen = true))
+        assertFalse(LockScreenVoicePolicy.shouldBypassRouteCrossfadeOverKeyguard(isKeyguardLocked = false, allowOverLockScreen = true))
+
+        // Not shown over lock screen -> false
+        assertFalse(LockScreenVoicePolicy.shouldRedactCaptionsOverKeyguard(isKeyguardLocked = true, allowOverLockScreen = false))
+        assertFalse(LockScreenVoicePolicy.shouldBypassRouteCrossfadeOverKeyguard(isKeyguardLocked = true, allowOverLockScreen = false))
+    }
+
+    // --- P1-2: Owner identity check prevents Alice/alpha/G7 restoring into Bob/beta/G9 ---
+
+    @Test
+    fun `locked voice continuation tears down on same-host account switch Alice to Bob and restores same-owner G7 to G9`() {
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "sess-alice-1",
+            roomId = "shared-room",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val aliceHost = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+        val aliceIdentity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-alice"),
+        )
+        val aliceCoreG7 = CoreScopeDto(
+            activeHost = aliceHost,
+            tenantId = "tenant-1",
+            phase = "connected",
+            online = true,
+            identity = aliceIdentity,
+            workspaceVerified = true,
+            workspaceScope = "alpha",
+            workspaceGeneration = 7uL,
+        )
+        val sharedRoom = RoomListItemDto(id = "shared-room", tenantId = "tenant-1", name = "Shared Room")
+        val aliceOrigin = LingerUiState(
+            nativeCoreActive = true,
+            core = aliceCoreG7,
+            roomsScope = RoomsScopeDto(rooms = listOf(sharedRoom)),
+            activeVoiceSession = session,
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "shared-room",
+            callerName = "Shared Room",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("shared-room"),
+            ownerKey = aliceOrigin.identityKey(),
+        )
+        val liveVoice = VoiceLiveState(sessionId = "sess-alice-1", phase = VoiceSessionPhase.CONNECTED)
+
+        // Lock Alice's workspace
+        val aliceLocked = aliceOrigin.withBiometricWorkspaceLock()
+
+        // Case A: Account switches on same host to Bob/beta/G9 who can ALSO write "shared-room"
+        val bobHost = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-bob")
+        val bobIdentity = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-bob", tenantId = "tenant-1", kind = "human", displayName = "Bob")),
+            account = AccountRefDto(id = "acct-bob"),
+        )
+        val bobCoreG9 = CoreScopeDto(
+            activeHost = bobHost,
+            tenantId = "tenant-1",
+            phase = "connected",
+            online = true,
+            identity = bobIdentity,
+            workspaceVerified = true,
+            workspaceScope = "beta",
+            workspaceGeneration = 9uL,
+        )
+        val bobSnap = WorkspaceSnapshot(
+            resp = SnapshotResponseDto(
+                ok = true,
+                rev = 20,
+                data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(bobCoreG9),
+                    "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(sharedRoom))),
+                ),
+            ),
+            requested = aliceLocked.identityKey(),
+        )
+        val mergedBob = checkNotNull(bobSnap.merge(aliceLocked.copy(core = aliceLocked.core.copy(biometricLocked = false))))
+        assertTrue("Bob can write shared-room", mergedBob.canWriteRoom("shared-room"))
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = mergedBob,
+                liveVoice = liveVoice,
+                metadataOnlySnapshot = false,
+                roomsHydrated = true,
+            ),
+        )
+        // Even on metadata-only snapshot for Bob, MUST immediately TEARDOWN
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = mergedBob,
+                liveVoice = liveVoice,
+                metadataOnlySnapshot = true,
+                roomsHydrated = false,
+            ),
+        )
+
+        // Case B: Same owner Alice/alpha unlocks with incremented generation G9 -> RESTORE!
+        val aliceCoreG9 = aliceCoreG7.copy(workspaceGeneration = 9uL)
+        val aliceSnapG9 = WorkspaceSnapshot(
+            resp = SnapshotResponseDto(
+                ok = true,
+                rev = 21,
+                data = mapOf(
+                    "core" to CoreBridgeJson.encodeToJsonElement(aliceCoreG9),
+                    "rooms" to CoreBridgeJson.encodeToJsonElement(RoomsScopeDto(rooms = listOf(sharedRoom))),
+                ),
+            ),
+            requested = aliceLocked.identityKey(),
+        )
+        val mergedAliceG9 = checkNotNull(aliceSnapG9.merge(aliceLocked.copy(core = aliceLocked.core.copy(biometricLocked = false))))
+        assertEquals(
+            LockedVoiceContinuationDecision.RESTORE,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(
+                continuation = continuation,
+                next = mergedAliceG9,
+                liveVoice = liveVoice,
+                metadataOnlySnapshot = false,
+                roomsHydrated = true,
+            ),
+        )
+    }
+
+    // --- P1-3: Biometric unlock mid-flight background race re-asserts native lock ---
+
+    @Test
+    fun `biometric unlock invalidated mid-flight by onStop while voice active keeps UI locked and re-asserts native lock`() = runBlocking {
+        val lockGen = AtomicLong(1L)
+        val appInBackground = AtomicBoolean(false)
+        val unlockedCallbackCount = AtomicInteger(0)
+        val dispatchedLocks = mutableListOf<Boolean>()
+        var uiState = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = true,
+                suspended = false, // Active voice call keeps suspended == false!
+                prefs = AppPreferencesDto(biometricLock = true),
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val controller = SettingsController(
+                scope = scope,
+                currentState = { uiState },
+                updateState = { transform -> uiState = transform(uiState) },
+                refresh = {},
+                showMessage = { _, _ -> },
+                strings = { "" },
+                onHostSwitched = {},
+                onSignedOut = {},
+                onBiometricUnlocked = { unlockedCallbackCount.incrementAndGet() },
+                dispatch = { type, payload ->
+                    if (type == "lifecycle.setBiometricLocked") {
+                        val locked = (payload as? JsonObject)?.get("locked")?.toString()?.toBooleanStrictOrNull() ?: false
+                        dispatchedLocks += locked
+                        if (!locked) {
+                            // Simulate user pressing Home (onStop) mid-flight during native unlock
+                            // while active voice call keeps core.suspended == false!
+                            appInBackground.set(true)
+                            lockGen.incrementAndGet()
+                        }
+                    }
+                    ActionResponseDto(ok = true)
+                },
+                ioDispatcher = Dispatchers.Unconfined,
+                hostGeneration = { lockGen.get() },
+                isAppInBackground = { appInBackground.get() },
+            )
+
+            controller.reportBiometricLocked(false)
+
+            // UI MUST remain biometricLocked == true, unlock callback MUST NOT run,
+            // and native lock MUST be re-asserted (false then true)!
+            assertTrue(uiState.core.biometricLocked)
+            assertEquals(0, unlockedCallbackCount.get())
+            assertEquals(listOf(false, true), dispatchedLocks)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // --- P2-1 & P2-2: Same-owner lease rebind G7->G9 and scoped locked voice refresh ---
+
+    @Test
+    fun `VoiceClient rebindOwner updates same-owner G7 to G9 lease and rejects cross-account rebind`() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+            val aliceId = CurrentIdentityDto(
+                actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+                account = AccountRefDto(id = "acct-alice"),
+            )
+            val aliceG7 = LingerUiState(
+                nativeCoreActive = true,
+                core = CoreScopeDto(
+                    activeHost = host,
+                    tenantId = "tenant-1",
+                    phase = "connected",
+                    identity = aliceId,
+                    workspaceVerified = true,
+                    workspaceScope = "alpha",
+                    workspaceGeneration = 7uL,
+                ),
+            )
+            val aliceG9 = aliceG7.copy(core = aliceG7.core.copy(workspaceGeneration = 9uL))
+            val bobG9 = aliceG7.copy(
+                core = aliceG7.core.copy(
+                    activeHost = host.copy(accountId = "acct-bob"),
+                    identity = CurrentIdentityDto(
+                        actors = listOf(ActorDto(id = "actor-bob", tenantId = "tenant-1", kind = "human", displayName = "Bob")),
+                        account = AccountRefDto(id = "acct-bob"),
+                    ),
+                    workspaceScope = "beta",
+                    workspaceGeneration = 9uL,
+                ),
+            )
+            val session = VoicePreparedSessionDto(
+                allowed = true,
+                sessionId = "vs_rebind_1",
+                roomId = "room-1",
+                endpoint = "wss://livekit.example",
+                token = "tok",
+            )
+            val releasedOwners = mutableListOf<LingerUiState>()
+            val releaseLatch = CountDownLatch(1)
+            val client = VoiceClient(
+                disconnect = {},
+                release = { owner ->
+                    releasedOwners += owner
+                    releaseLatch.countDown()
+                },
+                main = main,
+            )
+            val delivered = CountDownLatch(1)
+            withContext(main) {
+                val attempt = checkNotNull(client.begin())
+                client.prepare(attempt, aliceG7, { session }) {
+                    delivered.countDown()
+                    true
+                }
+            }
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+
+            // Cross-account rebind (Bob/beta/G9) MUST be ignored by effectiveLeaseOwner
+            withContext(main) { client.rebindOwner(session, bobG9) }
+            val ownerDuringBobAttempt = client.refreshWithOwner(session) { owner ->
+                assertEquals(7uL, owner.identityKey().workspaceGeneration)
+                assertEquals("alpha", owner.identityKey().workspaceScope)
+                VoiceConnectionCredentialDto(endpoint = "wss://livekit.example", credential = "c1", generation = 2)
+            }
+            assertEquals("c1", ownerDuringBobAttempt?.credential)
+
+            // Same-owner rebind (Alice/alpha/G9) updates both refreshWithOwner and drain/release!
+            withContext(main) { client.rebindOwner(session, aliceG9) }
+            val ownerAfterRebind = client.refreshWithOwner(session) { owner ->
+                assertEquals(9uL, owner.identityKey().workspaceGeneration)
+                assertEquals("alpha", owner.identityKey().workspaceScope)
+                VoiceConnectionCredentialDto(endpoint = "wss://livekit.example", credential = "c2", generation = 3)
+            }
+            assertEquals("c2", ownerAfterRebind?.credential)
+
+            withContext(main) { client.endCall() }
+            assertTrue(releaseLatch.await(5, TimeUnit.SECONDS))
+            val released = releasedOwners.single()
+            assertEquals(9uL, released.identityKey().workspaceGeneration)
+            assertTrue(aliceG9.canReleaseVoice(released))
+            withContext(main) { client.close {} }.join()
+        }
+    }
+
+    @Test
+    fun `dispatchVoiceRefresh allows active locked voice token refresh and blocks non-refresh or mismatched visits`() {
+        val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+        val aliceId = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-alice"),
+        )
+        val live = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                activeHost = host,
+                tenantId = "tenant-1",
+                phase = "connected",
+                identity = aliceId,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+            ),
+        )
+        val locked = live.withBiometricWorkspaceLock()
+        val origin = WorkspaceVisit(live.identityKey(), 1L)
+        val payload = JsonObject(mapOf("session_id" to JsonPrimitive("vs_1")))
+
+        // Allowed for voice.refreshToken while biometric-locked with matching host/owner
+        val sent = mutableListOf<ActionRequestDto>()
+        val okResp = dispatchVoiceRefresh(
+            visit = origin,
+            type = "voice.refreshToken",
+            payload = payload,
+            id = "ref-1",
+            canRefresh = { locked.canRefreshVoiceVisit(it, 1L) },
+            send = { req -> sent += req; ActionResponseDto(ok = true, id = req.id) },
+        )
+        assertTrue(okResp.ok)
+        assertEquals("voice.refreshToken", sent.single().type)
+        assertEquals("alpha", sent.single().workspaceScope)
+        assertEquals(7uL, sent.single().workspaceGeneration)
+
+        // Rejects non-refresh actions (e.g. voice.prepareSession) even if canRefresh=true
+        val blockedPrepare = dispatchVoiceRefresh(
+            visit = origin,
+            type = "voice.prepareSession",
+            payload = payload,
+            id = "prep-1",
+            canRefresh = { true },
+            send = { error("Non-refresh action must not cross JNI") },
+        )
+        assertFalse(blockedPrepare.ok)
+        assertEquals("STALE_SCOPE", blockedPrepare.code)
+
+        // Rejects workspaceBlocked or different host while locked
+        val otherHostLocked = live.copy(core = live.core.copy(activeHost = host.copy(id = "other"))).withBiometricWorkspaceLock()
+        assertFalse(otherHostLocked.canRefreshVoiceVisit(origin, 1L))
+        assertFalse(locked.copy(workspaceBlocked = true).canRefreshVoiceVisit(origin, 1L))
+    }
+
+    // --- P2-3 & P2-4: Session-scoped PendingIntent isolation & notify() update-failure coordinator ---
+
+    @Test
+    fun `service action URIs, request codes, and matcher isolate Call A taps from Call B`() {
+        val uriA = VoiceCallServicePolicy.buildActionUri(VoiceCallForegroundService.ACTION_END_CALL, 1L, "sess_A")
+        val uriB = VoiceCallServicePolicy.buildActionUri(VoiceCallForegroundService.ACTION_END_CALL, 3L, "sess_B")
+        assertNotEquals(uriA, uriB)
+
+        val reqA = VoiceCallServicePolicy.scopedRequestCode(4312, 1L, "sess_A")
+        val reqB = VoiceCallServicePolicy.scopedRequestCode(4312, 3L, "sess_B")
+        assertNotEquals(reqA, reqB)
+
+        // Active Call B (token=3, sess_B) accepts matching tap and rejects stale Call A tap
+        assertTrue(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = 3L,
+                activeSessionId = "sess_B",
+                incomingToken = 3L,
+                incomingSessionId = "sess_B",
+            ),
+        )
+        assertFalse(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = 3L,
+                activeSessionId = "sess_B",
+                incomingToken = 1L,
+                incomingSessionId = "sess_A",
+            ),
+        )
+        assertFalse(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = 3L,
+                activeSessionId = "sess_B",
+                incomingToken = 3L,
+                incomingSessionId = "sess_A",
+            ),
+        )
+    }
+
+    @Test
+    fun `notification coordinator clears committed state on async notify failure while preserving serviceRunning for STOP`() {
+        val coordinator = VoiceCallNotificationCoordinator()
+        val calls = mutableListOf<String>()
+        val activeState = VoiceCallNotificationState(
+            active = true,
+            sessionId = "sess_notify_1",
+            callerName = "Ops Bridge",
+            muted = false,
+            speakerOn = true,
+            connected = true,
+        )
+
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                next = activeState,
+                onStart = { _, tok -> calls += "start:$tok"; true },
+                onUpdate = { _, _ -> true },
+                onStop = { calls += "stop" },
+            ),
+        )
+        val token = coordinator.activeServiceToken
+        assertTrue(coordinator.serviceRunning)
+
+        // Stale token update failure is ignored
+        coordinator.onServiceNotificationUpdateFailed(token + 99L)
+        assertEquals(activeState, coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+
+        // Matching token async notify() failure clears lastCommittedState (enabling retry)
+        // while keeping serviceRunning = true so ending the call MUST still invoke onStop()!
+        coordinator.onServiceNotificationUpdateFailed(token)
+        assertNull(coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordinator.reconcile(
+                next = VoiceCallNotificationState(active = false),
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { calls += "stop:after_notify_fail" },
+            ),
+        )
+        assertFalse(coordinator.serviceRunning)
+        assertEquals(listOf("start:1", "stop:after_notify_fail"), calls)
     }
 }

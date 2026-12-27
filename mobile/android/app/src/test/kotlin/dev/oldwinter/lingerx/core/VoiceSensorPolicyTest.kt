@@ -437,4 +437,73 @@ class VoiceSensorPolicyTest {
         assertFalse(controller.audioRoutingGuard.proximityForceEarpiece)
         assertFalse(controller.audioRoutingGuard.audioRoutingMutated)
     }
+
+    // --- P2-5: WakeLock immediate release on forced exit vs WAIT_FOR_NO_PROXIMITY on move-away ---
+
+    @Test
+    fun `proximity wake lock uses WAIT_FOR_NO_PROXIMITY on normal move-away and IMMEDIATE on forced exits`() {
+        val machine = ProximityRoutingStateMachine(initialUserRequestedSpeaker = true)
+        machine.update(enabled = true, callActive = true, externalAudioRouteActive = false, userRequestedSpeaker = true)
+
+        // Near ear -> holds wake lock
+        val near = machine.onProximityReading(distanceCm = 0.0f, maxRangeCm = 5.0f)
+        assertTrue(near.holdProximityScreenOffWakeLock)
+
+        // 1. Normal move-away while call active & enabled & no headset -> WAIT_FOR_NO_PROXIMITY
+        val far = machine.onProximityReading(distanceCm = 5.0f, maxRangeCm = 5.0f)
+        assertFalse(far.holdProximityScreenOffWakeLock)
+        assertEquals(ProximityWakeLockReleaseMode.WAIT_FOR_NO_PROXIMITY, far.wakeLockReleaseMode)
+
+        // 2. Headset plugs in while near -> IMMEDIATE wake lock release
+        machine.onProximityReading(distanceCm = 0.0f, maxRangeCm = 5.0f)
+        val headsetIn = machine.onExternalAudioChanged(true)
+        assertFalse(headsetIn.holdProximityScreenOffWakeLock)
+        assertEquals(ProximityWakeLockReleaseMode.IMMEDIATE, headsetIn.wakeLockReleaseMode)
+
+        // 3. Proximity toggle disabled while near -> IMMEDIATE wake lock release
+        machine.onExternalAudioChanged(false)
+        machine.onProximityReading(distanceCm = 0.0f, maxRangeCm = 5.0f)
+        val toggleOff = machine.update(enabled = false, callActive = true)
+        assertFalse(toggleOff.holdProximityScreenOffWakeLock)
+        assertEquals(ProximityWakeLockReleaseMode.IMMEDIATE, toggleOff.wakeLockReleaseMode)
+
+        // 4. Call ends while near -> IMMEDIATE wake lock release
+        machine.update(enabled = true, callActive = true)
+        machine.onProximityReading(distanceCm = 0.0f, maxRangeCm = 5.0f)
+        val callEnded = machine.update(enabled = true, callActive = false)
+        assertFalse(callEnded.holdProximityScreenOffWakeLock)
+        assertEquals(ProximityWakeLockReleaseMode.IMMEDIATE, callEnded.wakeLockReleaseMode)
+
+        // 5. Controller stopping -> IMMEDIATE
+        assertEquals(
+            ProximityWakeLockReleaseMode.IMMEDIATE,
+            ProximityRoutingPolicy.wakeLockReleaseMode(
+                callActive = true,
+                proximityEnabled = true,
+                externalAudioRouteActive = false,
+                stopping = true,
+            ),
+        )
+    }
+
+    // --- P2-6: VoiceAudioRoutingGuard refuses mutation when pre-call state capture failed ---
+
+    @Test
+    fun `audio routing guard blocks all AudioManager mutations when pre-call state capture failed`() {
+        val guard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+        guard.onRoomAttached(capturedPreCallState = false)
+
+        assertTrue(guard.roomAttached)
+        assertFalse(guard.preCallStateCaptured)
+        assertFalse(guard.canMutateAudioManager())
+
+        // onRoomConnected, proximity override, and speaker toggle MUST ALL defer (return null, zero mutation)
+        assertNull(guard.onRoomConnected())
+        assertNull(guard.onProximityOverrideChanged(forceEarpiece = true))
+        assertNull(guard.onUserSpeakerChanged(enabled = false))
+        assertFalse(guard.audioRoutingMutated)
+
+        // Teardown reports no restore needed because AudioManager was never mutated
+        assertFalse(guard.onTeardown())
+    }
 }

@@ -503,7 +503,7 @@ internal class VoiceAudioRoutingGuard(
     }
 
     fun onRoomConnected(): Boolean? {
-        if (!roomAttached) return null
+        if (!canMutateAudioManager()) return null
         audioRoutingMutated = true
         return effectiveSpeakerOn()
     }
@@ -1536,7 +1536,7 @@ class LiveKitVoiceMediaController(
 
     private fun applySpeakerRouting(room: Room?, speakerOn: Boolean) {
         if (room == null) return
-        captureAudioManagerState()
+        if (!captureAudioManagerState() || !audioRoutingGuard.canMutateAudioManager()) return
         audioRoutingGuard.markAudioRoutingMutated()
         val switchHandler = room.audioHandler as? AudioSwitchHandler
         if (switchHandler != null) {
@@ -1622,11 +1622,19 @@ class LiveKitVoiceMediaController(
             phase: VoiceSessionPhase,
         ): Boolean = meterActive && !muted && phase == VoiceSessionPhase.CONNECTED
 
-        internal fun dispatchRefreshVoiceToken(session: VoicePreparedSessionDto): VoiceConnectionCredentialDto? {
-            val resp = CoreBridge.dispatch(
-                type = "voice.refreshToken",
-                payload = buildJsonObject { put("session_id", session.sessionId) },
-            )
+        internal fun dispatchRefreshVoiceToken(
+            session: VoicePreparedSessionDto,
+            owner: WorkIdentityScopeKey? = null,
+        ): VoiceConnectionCredentialDto? {
+            val payload = buildJsonObject { put("session_id", session.sessionId) }
+            val resp = if (owner != null) {
+                CoreBridge.dispatchVoiceTokenRefresh(owner = owner, payload = payload)
+            } else {
+                CoreBridge.dispatch(
+                    type = "voice.refreshToken",
+                    payload = payload,
+                )
+            }
             if (!resp.ok || resp.data == null) return null
             return runCatching {
                 CoreBridgeJson.decodeFromJsonElement<VoiceConnectionCredentialDto>(resp.data)

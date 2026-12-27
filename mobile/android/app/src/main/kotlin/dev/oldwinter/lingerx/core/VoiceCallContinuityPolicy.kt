@@ -43,6 +43,24 @@ object LockScreenVoicePolicy {
             turnScreenOn = show && !activityStopped,
         )
     }
+
+    /**
+     * When the device Keyguard is locked and the activity is shown over the lock screen,
+     * live captions/transcripts MUST be redacted so private speech is never exposed over Keyguard.
+     */
+    fun shouldRedactCaptionsOverKeyguard(
+        isKeyguardLocked: Boolean,
+        allowOverLockScreen: Boolean,
+    ): Boolean = isKeyguardLocked && allowOverLockScreen
+
+    /**
+     * Bypass route Crossfade/AnimatedContent transitions while over Keyguard so a prior
+     * Chat/Workspace screen can never remain visible for 160ms over the lock screen.
+     */
+    fun shouldBypassRouteCrossfadeOverKeyguard(
+        isKeyguardLocked: Boolean,
+        allowOverLockScreen: Boolean,
+    ): Boolean = isKeyguardLocked && allowOverLockScreen
 }
 
 /**
@@ -80,6 +98,7 @@ internal data class LockedVoiceCallContinuation(
     val callerName: String,
     val agentId: String,
     val returnChat: AppRoute.RoomChat?,
+    val ownerKey: WorkIdentityScopeKey,
 )
 
 /** Action to take on a preserved background-locked voice call after a workspace snapshot merges. */
@@ -95,6 +114,60 @@ internal enum class LockedVoiceContinuationDecision {
 }
 
 internal object LockedVoiceContinuationPolicy {
+    /**
+     * Checks whether [candidate] strictly matches [origin] on all non-generation owner identity
+     * fields (`hostId`, `tenantId`, `accountId`, `actorId`, `workspaceScope`), allowing ONLY
+     * same-owner workspace generation increments (e.g. G7 -> G9) across biometric lock/unlock.
+     */
+    fun matchesOriginalOwner(
+        origin: WorkIdentityScopeKey,
+        candidate: WorkIdentityScopeKey,
+    ): Boolean {
+        if (origin.demoMode || candidate.demoMode) return false
+        if (origin.hostId.isNullOrBlank() || candidate.hostId != origin.hostId) return false
+        if (origin.tenantId.isNullOrBlank() || candidate.tenantId != origin.tenantId) return false
+        if (origin.accountId.isNullOrBlank() || candidate.accountId != origin.accountId) return false
+        if (origin.actorId.isNullOrBlank() || candidate.actorId != origin.actorId) return false
+        if (origin.usesWorkspaceContract() || candidate.usesWorkspaceContract()) {
+            if (origin.workspaceScope.isNullOrBlank() || candidate.workspaceScope != origin.workspaceScope) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Detects an already-observable owner mismatch during partial/verifying/metadata snapshots
+     * so switching hosts or accounts tears down immediately without waiting for `rooms`.
+     */
+    private fun hasObservedOwnerConflict(
+        origin: WorkIdentityScopeKey,
+        next: LingerUiState,
+    ): Boolean {
+        val cur = next.identityKey()
+        val observedHostId = cur.hostId ?: next.verifyingHost?.id
+        if (!observedHostId.isNullOrBlank() && !origin.hostId.isNullOrBlank() && observedHostId != origin.hostId) {
+            return true
+        }
+        val observedTenantId = cur.tenantId ?: next.verifyingHost?.tenantId
+        if (!observedTenantId.isNullOrBlank() && !origin.tenantId.isNullOrBlank() && observedTenantId != origin.tenantId) {
+            return true
+        }
+        val observedAccountId = cur.accountId ?: next.verifyingHost?.accountId
+        if (!observedAccountId.isNullOrBlank() && !origin.accountId.isNullOrBlank() && observedAccountId != origin.accountId) {
+            return true
+        }
+        if (!cur.actorId.isNullOrBlank() && !origin.actorId.isNullOrBlank() && cur.actorId != origin.actorId) {
+            return true
+        }
+        if (!cur.workspaceScope.isNullOrBlank() && !origin.workspaceScope.isNullOrBlank() &&
+            cur.workspaceScope != origin.workspaceScope
+        ) {
+            return true
+        }
+        return false
+    }
+
     fun evaluateSnapshot(
         continuation: LockedVoiceCallContinuation,
         next: LingerUiState,
@@ -108,6 +181,9 @@ internal object LockedVoiceContinuationPolicy {
         val liveMatches = liveVoice.sessionId == continuation.session.sessionId &&
             liveVoice.phase in VoiceCallServicePolicy.ACTIVE_VOICE_PHASES
         if (!liveMatches) {
+            return LockedVoiceContinuationDecision.TEARDOWN
+        }
+        if (hasObservedOwnerConflict(continuation.ownerKey, next)) {
             return LockedVoiceContinuationDecision.TEARDOWN
         }
         if (next.core.biometricLocked) {
@@ -138,6 +214,11 @@ internal object LockedVoiceContinuationPolicy {
             } else {
                 LockedVoiceContinuationDecision.TEARDOWN
             }
+        }
+        // Once identity is present, require exact match to the original owner identity tuple
+        // (hostId, tenantId, accountId, actorId, workspaceScope) before even waiting for rooms.
+        if (!matchesOriginalOwner(continuation.ownerKey, next.identityKey())) {
+            return LockedVoiceContinuationDecision.TEARDOWN
         }
         // Verified owner arrived on a metadata-only read (or before `rooms` scope hydrated):
         // keep waiting for the follow-up full `workspaceScopes` reload instead of falsely
@@ -183,6 +264,7 @@ data class VoiceCallActionState(
  */
 data class VoiceCallNotificationState(
     val active: Boolean = false,
+    val sessionId: String = "",
     val callerName: String = "",
     val muted: Boolean = false,
     val speakerOn: Boolean = true,
@@ -265,6 +347,17 @@ class VoiceCallNotificationCoordinator {
         if (token != activeServiceToken) return
         lastCommittedState = null
         serviceRunning = false
+    }
+
+    /**
+     * Called when an already-running foreground service fails to refresh its notification
+     * (e.g. `NotificationManager.notify()` unavailable or threw). Clears [lastCommittedState]
+     * so the next edge retries, while preserving [serviceRunning] = `true` so ending the call
+     * still invokes `onStop()`.
+     */
+    fun onServiceNotificationUpdateFailed(token: Long) {
+        if (token != activeServiceToken) return
+        lastCommittedState = null
     }
 
     fun reset() {
@@ -352,8 +445,47 @@ object VoiceCallServicePolicy {
     ): VoiceCallNotificationState {
         if (!state.active) return VoiceCallNotificationState(active = false)
         return state.copy(
+            sessionId = cleanSingleLine(state.sessionId),
             callerName = sanitizeCallerName(state.callerName, fallbackCallerName),
         )
+    }
+
+    /** Builds a per-call unique data URI so `PendingIntent` actions from Call A never collide with Call B. */
+    fun buildActionUri(
+        action: String,
+        serviceToken: Long,
+        sessionId: String,
+    ): String {
+        val actionSlug = cleanSingleLine(action.substringAfterLast('.')).ifEmpty { "action" }
+        val cleanSession = cleanSingleLine(sessionId).replace('/', '_').ifEmpty { "default" }
+        return "lingerx-voice-call://$actionSlug/$serviceToken/$cleanSession"
+    }
+
+    /** Derives a call/session-scoped request code for `PendingIntent` isolation across consecutive calls. */
+    fun scopedRequestCode(
+        baseCode: Int,
+        serviceToken: Long,
+        sessionId: String,
+    ): Int {
+        var hash = baseCode * 31 + (serviceToken xor (serviceToken ushr 32)).toInt()
+        hash = hash * 31 + sessionId.hashCode()
+        return hash and 0x7FFFFFFF
+    }
+
+    /**
+     * Validates that an incoming notification action matches the currently active call's
+     * [activeToken] and [activeSessionId], dropping stale taps from previous calls.
+     */
+    fun matchesActiveCallAction(
+        activeToken: Long,
+        activeSessionId: String,
+        incomingToken: Long,
+        incomingSessionId: String,
+    ): Boolean {
+        if (activeToken <= 0L || incomingToken != activeToken) return false
+        val expectedSession = cleanSingleLine(activeSessionId)
+        val receivedSession = cleanSingleLine(incomingSessionId)
+        return expectedSession.isEmpty() || receivedSession == expectedSession
     }
 
     fun resolveTransition(

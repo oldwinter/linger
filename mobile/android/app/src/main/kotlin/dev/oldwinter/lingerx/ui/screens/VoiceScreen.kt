@@ -1189,6 +1189,219 @@ private fun MorphingCallCircle(
     }
 }
 
+@Composable
+fun LockScreenVoiceControlsOverlay(
+    callerLabel: String,
+    liveState: VoiceLiveState,
+    flipMutedHint: Boolean,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onEndCall: () -> Unit,
+    onUnlockForCaptions: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val safeSeconds = liveState.elapsedSeconds.coerceAtLeast(0)
+    val timerText = String.format(Locale.US, "%02d:%02d", safeSeconds / 60, safeSeconds % 60)
+    val statusText = when {
+        liveState.phase == VoiceSessionPhase.RECONNECTING ->
+            stringResource(R.string.voice_live_status_reconnecting)
+        liveState.phase == VoiceSessionPhase.PREPARING || liveState.phase == VoiceSessionPhase.CONNECTING ->
+            stringResource(R.string.voice_live_status_connecting)
+        liveState.muted && flipMutedHint ->
+            stringResource(R.string.voice_flip_muted_status)
+        liveState.muted ->
+            stringResource(R.string.voice_status_muted)
+        else ->
+            stringResource(R.string.voice_call_notif_ongoing_status)
+    }
+    val controlsEnabled = liveState.phase == VoiceSessionPhase.CONNECTED
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvasFlush)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp, vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(top = 36.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(colors.muted),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_phone,
+                    contentDescription = null,
+                    size = 30.dp,
+                    tint = colors.ink,
+                )
+            }
+            Text(
+                text = callerLabel,
+                style = TownTheme.typography.cardTitle.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                color = colors.ink,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "$statusText · $timerText",
+                style = TownTheme.typography.meta.tabular(),
+                color = if (liveState.muted) colors.danger else colors.inkMuted,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.muted)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_lock,
+                    contentDescription = null,
+                    size = 15.dp,
+                    tint = colors.inkMuted,
+                )
+                Text(
+                    text = stringResource(R.string.voice_lockscreen_captions_hidden),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .border(1.dp, colors.borderStrong, RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onUnlockForCaptions()
+                    }
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.voice_lockscreen_unlock_action),
+                    style = TownTheme.typography.badge,
+                    color = colors.ink,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MorphingCallCircle(
+                    iconRes = if (liveState.muted) R.drawable.ic_town_mic_off else R.drawable.ic_town_mic,
+                    contentDescription = stringResource(
+                        if (liveState.muted) R.string.voice_call_notif_unmute_action else R.string.voice_mute,
+                    ),
+                    active = liveState.muted,
+                    enabled = controlsEnabled,
+                    activeContainer = colors.dangerSoft,
+                    activeTint = colors.danger,
+                    onClick = {
+                        haptics?.tick()
+                        onToggleMute()
+                    },
+                )
+                Text(
+                    text = stringResource(
+                        if (liveState.muted) R.string.voice_call_notif_unmute_action else R.string.voice_mute,
+                    ),
+                    style = TownTheme.typography.navLabel,
+                    color = colors.inkMuted,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MorphingCallCircle(
+                    iconRes = if (liveState.speakerOn) R.drawable.ic_town_speaker else R.drawable.ic_town_speaker_off,
+                    contentDescription = stringResource(
+                        if (liveState.speakerOn) R.string.voice_speaker else R.string.voice_call_notif_earpiece_action,
+                    ),
+                    active = liveState.speakerOn,
+                    enabled = controlsEnabled,
+                    activeContainer = colors.selectedRow,
+                    activeTint = colors.ink,
+                    onClick = {
+                        haptics?.tick()
+                        onToggleSpeaker()
+                    },
+                )
+                Text(
+                    text = stringResource(
+                        if (liveState.speakerOn) R.string.voice_speaker else R.string.voice_call_notif_earpiece_action,
+                    ),
+                    style = TownTheme.typography.navLabel,
+                    color = colors.inkMuted,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(colors.danger)
+                        .clickable(role = Role.Button) {
+                            haptics?.confirm()
+                            onEndCall()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_phone_off,
+                        contentDescription = stringResource(R.string.voice_end),
+                        size = 22.dp,
+                        tint = Color.White,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.voice_end),
+                    style = TownTheme.typography.navLabel,
+                    color = colors.inkMuted,
+                )
+            }
+        }
+    }
+}
+
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun VoiceScreenDarkPreview() {

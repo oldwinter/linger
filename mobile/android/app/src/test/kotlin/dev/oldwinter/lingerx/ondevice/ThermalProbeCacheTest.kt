@@ -5,6 +5,7 @@ import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
 import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
@@ -239,5 +240,45 @@ class ThermalProbeCacheTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `main thread read stays lock-free while slow background probe holds refresh lock`() {
+        val probeStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseProbe = java.util.concurrent.CountDownLatch(1)
+        var clockMs = 1_000L
+        val onMain = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val cache = ThermalProbeCache(
+            ttlMs = 2_500L,
+            fallbackStatus = "nominal",
+            nowMs = { clockMs },
+            isMainThread = { onMain.get() },
+            probe = {
+                probeStarted.countDown()
+                releaseProbe.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                "moderate"
+            },
+        )
+
+        val bgThread = Thread {
+            cache.get()
+        }
+        bgThread.start()
+        assertTrue("background probe did not start", probeStarted.await(1, java.util.concurrent.TimeUnit.SECONDS))
+
+        // While background probe is blocked holding lock for ~150ms, Main-thread get() MUST return
+        // immediately (< 50ms) without blocking on lock!
+        onMain.set(true)
+        val startNs = System.nanoTime()
+        val mainValue = cache.get()
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals("nominal", mainValue)
+        assertTrue("Main-thread read blocked on slow background probe (${elapsedMs}ms)", elapsedMs < 50L)
+
+        // Let background probe finish and verify Main-thread read sees fresh cached value lock-free
+        releaseProbe.countDown()
+        bgThread.join(1_000L)
+        assertEquals("moderate", cache.get())
     }
 }

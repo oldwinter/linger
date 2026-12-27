@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -186,5 +187,126 @@ func TestVoicePrepareSessionBlockedWhileBiometricLocked1379(t *testing.T) {
 	rawBad, dErrBad := rtLive.Dispatch([]byte(`{"id":"v3","type":"voice.prepareSession","payload":{"room_id":"..","purpose":"chat_live"}}`))
 	if dErrBad == nil || !strings.Contains(string(rawBad), `"code":"INVALID_PAYLOAD"`) {
 		t.Fatalf("voice.prepareSession with dotdot room_id: expected INVALID_PAYLOAD, got %s (%v)", string(rawBad), dErrBad)
+	}
+}
+
+func TestActiveVoiceLeaseRefreshAndEndAcrossBiometricLock(t *testing.T) {
+	rt, srv, _, _ := startConnectedFakeServerRuntime(t)
+	srv.ConfigureVoiceMedia(func(pol *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		tVal := true
+		pol.VoiceAvailable = &tVal
+		pol.VoiceMediaSupported = true
+		pol.LiveSupported = &tVal
+		pol.LiveEnabled = &tVal
+		st.LiveKitEndpoint = "wss://livekit.example.com"
+	})
+	roomID := srv.Rooms[0].ID
+
+	// 1. Capture workspace stamp and start an active voice session while unlocked.
+	session := rt.Store().OutboxSession()
+	if session.Scope == "" || session.Generation == 0 {
+		t.Fatalf("expected verified workspace session, got scope=%q gen=%d", session.Scope, session.Generation)
+	}
+	prepWire, _ := json.Marshal(map[string]any{
+		"id":                   "prep_1",
+		"type":                 "voice.prepareSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload": map[string]any{
+			"room_id": roomID,
+			"purpose": "chat_live",
+		},
+	})
+	rawPrep, err := rt.Dispatch(prepWire)
+	if err != nil {
+		t.Fatalf("voice.prepareSession failed: %v (%s)", err, string(rawPrep))
+	}
+	var prepResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawPrep, &prepResp); err != nil || !prepResp.OK || prepResp.Data.SessionID == "" {
+		t.Fatalf("unexpected prepareSession response: %s (%v)", string(rawPrep), err)
+	}
+	voiceSessionID := prepResp.Data.SessionID
+
+	// 2. Engage biometric lock (advances workspaceGen G -> G+1 and sets biometricLocked=true).
+	if raw, dErr := rt.Dispatch([]byte(`{"id":"lock_1","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); dErr != nil {
+		t.Fatalf("setBiometricLocked(true): %v (%s)", dErr, string(raw))
+	}
+
+	// 3. Starting a NEW voice session while locked MUST still fail closed (BIOMETRIC_LOCKED / WORKSPACE_CHANGED).
+	rawNewPrep, newPrepErr := rt.Dispatch([]byte(`{"id":"prep_locked","type":"voice.prepareSession","payload":{"room_id":"` + roomID + `","purpose":"chat_live"}}`))
+	if newPrepErr == nil || !strings.Contains(string(rawNewPrep), `"code":"BIOMETRIC_LOCKED"`) {
+		t.Fatalf("expected BIOMETRIC_LOCKED for new voice.prepareSession while locked, got %s (%v)", string(rawNewPrep), newPrepErr)
+	}
+
+	// 4. Refreshing token for a DIFFERENT session_id or WRONG workspace_scope while locked MUST fail closed.
+	wrongSessWire, _ := json.Marshal(map[string]any{
+		"id":                   "ref_wrong_sess",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": "vs_other_unleased"},
+	})
+	if raw, dErr := rt.Dispatch(wrongSessWire); dErr == nil {
+		t.Fatalf("expected error for unleased session_id refresh while locked, got %s", string(raw))
+	}
+	wrongScopeWire, _ := json.Marshal(map[string]any{
+		"id":                   "ref_wrong_scope",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      "other-account-scope",
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": voiceSessionID},
+	})
+	if raw, dErr := rt.Dispatch(wrongScopeWire); dErr == nil {
+		t.Fatalf("expected error for cross-scope refresh while locked, got %s", string(raw))
+	}
+
+	// 5. Refreshing token for the ACTIVE leased session with matching scope MUST SUCCEED while locked!
+	validRefreshWire, _ := json.Marshal(map[string]any{
+		"id":                   "ref_valid_locked",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": voiceSessionID},
+	})
+	rawRefresh, refErr := rt.Dispatch(validRefreshWire)
+	if refErr != nil || !strings.Contains(string(rawRefresh), `"ok":true`) {
+		t.Fatalf("expected active voice.refreshToken to succeed while locked, got %s (%v)", string(rawRefresh), refErr)
+	}
+
+	// 6. Ending the ACTIVE leased session while locked MUST SUCCEED and close it on the server!
+	endWire, _ := json.Marshal(map[string]any{
+		"id":                   "end_valid_locked",
+		"type":                 "voice.endSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": voiceSessionID},
+	})
+	rawEnd, endErr := rt.Dispatch(endWire)
+	if endErr != nil || !strings.Contains(string(rawEnd), `"closed":true`) {
+		t.Fatalf("expected active voice.endSession to succeed while locked, got %s (%v)", string(rawEnd), endErr)
+	}
+	closedIDs := srv.ClosedVoiceSessionIDs()
+	foundClosed := false
+	for _, id := range closedIDs {
+		if id == voiceSessionID {
+			foundClosed = true
+			break
+		}
+	}
+	if !foundClosed {
+		t.Fatalf("expected server to record closed voice session %q, got %v", voiceSessionID, closedIDs)
+	}
+
+	// 7. After close clears the lease, repeating refreshToken or endSession while locked MUST fail closed!
+	if raw, dErr := rt.Dispatch(validRefreshWire); dErr == nil {
+		t.Fatalf("expected refreshToken after lease close to fail closed while locked, got %s", string(raw))
+	}
+	if raw, dErr := rt.Dispatch(endWire); dErr == nil {
+		t.Fatalf("expected second endSession after lease close to fail closed while locked, got %s", string(raw))
 	}
 }

@@ -581,4 +581,6 @@
     <string name="voice_call_notif_ongoing_status">Live voice call</string>
     <string name="voice_call_notif_unmute_action">Unmute</string>
     <string name="voice_call_notif_earpiece_action">Earpiece</string>
+    <string name="voice_lockscreen_captions_hidden">Captions hidden while locked</string>
+    <string name="voice_lockscreen_unlock_action">Unlock for captions &amp; chat</string>
 </resources>

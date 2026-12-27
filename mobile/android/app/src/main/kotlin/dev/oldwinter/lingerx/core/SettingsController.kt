@@ -59,6 +59,7 @@ class SettingsController(
     private val useClient: suspend (() -> Unit) -> Unit = { it() },
     private val hostGeneration: () -> Long = { 0L },
     private val serializeSnapshotChange: (() -> Unit) -> Unit = { it() },
+    private val isAppInBackground: () -> Boolean = { false },
 ) {
     private val _ui = MutableStateFlow(SettingsUiState())
     val ui: StateFlow<SettingsUiState> = _ui.asStateFlow()
@@ -199,17 +200,45 @@ class SettingsController(
             var unlocked = false
             serializeSnapshotChange {
                 if (generation != hostGeneration()) return@serializeSnapshotChange
+                if (!locked && (isAppInBackground() || currentState().core.suspended)) {
+                    return@serializeSnapshotChange
+                }
                 if (nativeActive && !dispatch("lifecycle.setBiometricLocked",
                         buildJsonObject { put("locked", locked) }).ok) return@serializeSnapshotChange
                 if (!locked) {
+                    val invalidatedMidFlight = generation != hostGeneration() ||
+                        isAppInBackground() || currentState().core.suspended
+                    if (invalidatedMidFlight) {
+                        // Backgrounding arrived while native unlock was in flight: keep UI locked
+                        // and re-assert the native lock immediately so returning never bypasses auth.
+                        if (nativeActive) {
+                            dispatch(
+                                "lifecycle.setBiometricLocked",
+                                buildJsonObject { put("locked", true) },
+                            )
+                        }
+                        return@serializeSnapshotChange
+                    }
                     updateState { st ->
-                        if (generation != hostGeneration() || st.core.suspended) st
+                        if (generation != hostGeneration() || isAppInBackground() || st.core.suspended) st
                         else st.copy(core = st.core.copy(biometricLocked = false))
                     }
-                    unlocked = generation == hostGeneration() && !currentState().core.biometricLocked
+                    if (generation != hostGeneration() || isAppInBackground() || currentState().core.suspended) {
+                        updateState { it.withBiometricWorkspaceLock() }
+                        if (nativeActive) {
+                            dispatch(
+                                "lifecycle.setBiometricLocked",
+                                buildJsonObject { put("locked", true) },
+                            )
+                        }
+                        return@serializeSnapshotChange
+                    }
+                    unlocked = !currentState().core.biometricLocked
                 }
             }
-            if (unlocked && generation == hostGeneration()) onBiometricUnlocked()
+            if (unlocked && generation == hostGeneration() && !isAppInBackground()) {
+                onBiometricUnlocked()
+            }
         }
     }
 

@@ -7,8 +7,12 @@ import dev.oldwinter.lingerx.core.canStartRoutine
 import dev.oldwinter.lingerx.core.canViewRoomStopControl
 import dev.oldwinter.lingerx.core.source
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.AssetManager
 import android.content.res.Configuration
@@ -106,6 +110,7 @@ import dev.oldwinter.lingerx.core.botWorkspace
 import dev.oldwinter.lingerx.core.canWriteRoom
 import dev.oldwinter.lingerx.core.restricted
 import dev.oldwinter.lingerx.ui.screens.AccountCheck
+import dev.oldwinter.lingerx.ui.screens.LockScreenVoiceControlsOverlay
 import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
@@ -205,6 +210,43 @@ class MainActivity : FragmentActivity() {
     private var activityStopped = false
     private var windowShowWhenLockedActive = false
     private var windowTurnScreenOnActive = false
+    private var deviceKeyguardLocked by mutableStateOf(false)
+    private var keyguardReceiverRegistered = false
+
+    private val keyguardStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshKeyguardLockedState()
+        }
+    }
+
+    private fun refreshKeyguardLockedState() {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        deviceKeyguardLocked = runCatching { km?.isKeyguardLocked == true }.getOrDefault(false)
+    }
+
+    private fun requestUnlockKeyguard() {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                km.requestDismissKeyguard(
+                    this,
+                    object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            refreshKeyguardLockedState()
+                        }
+
+                        override fun onDismissCancelled() {
+                            refreshKeyguardLockedState()
+                        }
+
+                        override fun onDismissError() {
+                            refreshKeyguardLockedState()
+                        }
+                    },
+                )
+            }
+        }
+    }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -222,6 +264,20 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         refreshCameraPermission()
+        refreshKeyguardLockedState()
+        val kgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        keyguardReceiverRegistered = runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                keyguardStateReceiver,
+                kgFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            true
+        }.getOrDefault(false)
         enableEdgeToEdge()
         PushBridgeHost.ensureChannels(this)
         handleIncomingIntent(intent)
@@ -262,6 +318,14 @@ class MainActivity : FragmentActivity() {
                 isBiometricLocked = state.core.biometricLocked,
                 isRestricted = state.restricted,
             )
+            val redactVoiceOverKeyguard = LockScreenVoicePolicy.shouldRedactCaptionsOverKeyguard(
+                isKeyguardLocked = deviceKeyguardLocked,
+                allowOverLockScreen = allowOverLockScreen,
+            ) || LockScreenVoicePolicy.shouldBypassRouteCrossfadeOverKeyguard(
+                isKeyguardLocked = deviceKeyguardLocked,
+                allowOverLockScreen = allowOverLockScreen,
+            )
+            val flipMutedHint by viewModel.flipMutedHintActive.collectAsState()
 
             // Defense-in-depth synchronous enforcement before any non-Voice frame renders.
             SideEffect {
@@ -299,7 +363,11 @@ class MainActivity : FragmentActivity() {
                 is AppRoute.Connect -> state.connectBackDestination() != null
                 else -> true
             }
-            BackHandler(enabled = (interceptBack || state.restricted) && !state.core.biometricLocked) {
+            BackHandler(
+                enabled = (interceptBack || state.restricted) &&
+                    !state.core.biometricLocked &&
+                    !redactVoiceOverKeyguard,
+            ) {
                 if (state.restricted) viewModel.returnToOriginalAccount(state) else viewModel.navigateBack()
             }
 
@@ -377,6 +445,25 @@ class MainActivity : FragmentActivity() {
                     }
                     if (state.restricted) {
                         AccountCheck(state) { viewModel.returnToOriginalAccount(state) }
+                        return@TownTheme
+                    }
+                    if (redactVoiceOverKeyguard) {
+                        // Bypass AnimatedContent/Crossfade completely over device Keyguard so no
+                        // prior Chat/Workspace route can show for 160ms and zero live captions leak.
+                        val voiceRoute = state.route as? AppRoute.Voice
+                        val sanitizedCaller = VoiceCallServicePolicy.sanitizeCallerName(
+                            rawName = voiceRoute?.roomName,
+                            fallback = stringResource(R.string.voice_call_notif_fallback_caller),
+                        )
+                        LockScreenVoiceControlsOverlay(
+                            callerLabel = sanitizedCaller,
+                            liveState = voiceState,
+                            flipMutedHint = flipMutedHint,
+                            onToggleMute = { viewModel.voiceController.setMuted(!voiceState.muted) },
+                            onToggleSpeaker = { viewModel.voiceController.setSpeakerOn(!voiceState.speakerOn) },
+                            onEndCall = { viewModel.endVoice(state) },
+                            onUnlockForCaptions = ::requestUnlockKeyguard,
+                        )
                         return@TownTheme
                     }
                     val showNavRail = adaptive.useNavRail &&
@@ -624,6 +711,7 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         activityStopped = false
+        refreshKeyguardLockedState()
         biometricAvailable = BiometricLock.isAvailable(this)
         viewModel.setSuspended(false)
         syncLockScreenVoiceWindowFlags()
@@ -664,10 +752,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
+        refreshKeyguardLockedState()
         viewModel.setVoiceForeground(true)
         syncLockScreenVoiceWindowFlags()
         if (!viewModel.uiState.value.core.biometricLocked) viewModel.handleVoicePackResume()
         super.onResume()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        refreshKeyguardLockedState()
     }
 
     override fun onPause() {
@@ -677,9 +771,18 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         activityStopped = true
+        refreshKeyguardLockedState()
         viewModel.setSuspended(true)
         syncLockScreenVoiceWindowFlags()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (keyguardReceiverRegistered) {
+            keyguardReceiverRegistered = false
+            runCatching { unregisterReceiver(keyguardStateReceiver) }
+        }
+        super.onDestroy()
     }
 
     override fun onTrimMemory(level: Int) {

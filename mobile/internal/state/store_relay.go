@@ -879,6 +879,7 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	s.mu.RLock()
 	awaitingApproval := s.relayPendingCode != ""
 	locked := s.biometricLocked
+	suspended := s.suspended
 	expired := s.phase == PhaseExpired
 	connGen := s.connGen
 	hostID := s.identityHostID
@@ -889,7 +890,7 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 		ok = false
 	}
 	s.mu.RUnlock()
-	if awaitingApproval || locked || expired {
+	if awaitingApproval || locked || suspended || expired {
 		return false
 	}
 	if !ok || ah.EffectivePreferredRoute() != config.RoutePreferenceAuto {
@@ -914,7 +915,7 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 		return false
 	}
 	s.mu.Lock()
-	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired || s.biometricLocked {
+	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired || s.biometricLocked || s.suspended {
 		s.mu.Unlock()
 		return false
 	}

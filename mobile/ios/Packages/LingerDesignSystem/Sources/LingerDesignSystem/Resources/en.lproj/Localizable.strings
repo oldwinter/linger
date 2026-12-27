@@ -3888,6 +3888,8 @@
 "voice_live_status_reconnecting" = "Reconnecting...";
 "voice_live_status_you_speaking" = "You are speaking";
 "voice_live_switch_to_chat" = "Back to chat";
+"voice_lockscreen_captions_hidden" = "Captions hidden while locked";
+"voice_lockscreen_unlock_action" = "Unlock for captions & chat";
 "voice_minimize_a11y" = "Minimize voice call";
 "voice_minimized_status" = "In voice · %1$@";
 "voice_mute" = "Mute";

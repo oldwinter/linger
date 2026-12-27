@@ -2,8 +2,12 @@ package state
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -230,5 +234,88 @@ func TestAppStoreConcurrentSetSuspendedAndClientAttachConverges(t *testing.T) {
 	store.SetSuspended(true)
 	if !store.Suspended() || !activeClient.RelaySuspended() {
 		t.Fatalf("expected suspended convergence: store=%v client=%v", store.Suspended(), activeClient.RelaySuspended())
+	}
+}
+
+func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lanDialAttempts atomic.Int32
+	lanProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lanDialAttempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer lanProbe.Close()
+
+	lanNoiseURL := "ws" + lanProbe.URL[len("http"):]
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	host := config.HostProfile{
+		ID:             "host_lan_guard",
+		Name:           "Studio",
+		PrimaryURL:     lanProbe.URL,
+		LANNoiseURLs:   []string{lanNoiseURL},
+		HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+		PreferredRoute: config.RoutePreferenceAuto,
+		RelayURLs:      []string{"wss://relay.example.invalid"},
+	}
+	if err := cfgStore.UpsertHost(host); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	if err := cfgStore.SetActiveHost(host.ID); err != nil {
+		t.Fatalf("SetActiveHost: %v", err)
+	}
+
+	relayClient, err := api.NewClient(api.ClientConfig{
+		Mode:            api.AuthModeRelay,
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		LANNoiseURLs:    []string{lanNoiseURL},
+		RelayURLs:       []string{"wss://relay.example.invalid"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = relayClient.Close() }()
+
+	store := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	store.mu.Lock()
+	store.client = relayClient
+	store.identityHostID = host.ID
+	store.phase = PhaseConnected
+	store.mu.Unlock()
+
+	// Rapid resume -> suspend sequence: the second call must cancel resumeCtx immediately
+	// and prevent background LAN dialing.
+	store.SetSuspended(true)
+	store.SetSuspended(false)
+	store.SetSuspended(true)
+
+	// Direct TryLANUpgrade while suspended must return false immediately without dialing LAN.
+	if store.TryLANUpgrade(context.Background()) {
+		t.Fatal("TryLANUpgrade returned true while suspended")
+	}
+
+	// Verify resumeCancel was cleared and no background LAN probe ran while suspended.
+	store.mu.RLock()
+	hasResumeCancel := store.resumeCancel != nil
+	store.mu.RUnlock()
+	if hasResumeCancel {
+		t.Fatal("expected resumeCancel to be cleared after SetSuspended(true)")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if attempts := lanDialAttempts.Load(); attempts != 0 {
+		t.Fatalf("expected 0 LAN dial attempts while suspended, got %d", attempts)
 	}
 }

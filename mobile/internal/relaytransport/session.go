@@ -223,9 +223,10 @@ type Session struct {
 	cancel context.CancelCauseFunc
 	closed chan struct{}
 
-	out       chan []byte
-	urgent    chan []byte
-	suspendCh chan struct{}
+	out         chan []byte
+	urgent      chan []byte
+	keepaliveCh chan uint64
+	suspendCh   chan struct{}
 
 	mu               sync.Mutex
 	nextStreamID     uint32
@@ -233,6 +234,7 @@ type Session struct {
 	closing          bool
 	closeErr         error
 	suspended        bool
+	suspendGen       uint64
 	pending          bool
 	confirmationCode string
 	approvedCh       chan struct{}
@@ -360,6 +362,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		closed:           make(chan struct{}),
 		out:              make(chan []byte, sendQueueDepth),
 		urgent:           make(chan []byte, sendQueueDepth),
+		keepaliveCh:      make(chan uint64, 1),
 		suspendCh:        make(chan struct{}, 1),
 		nextStreamID:     1,
 		streams:          make(map[uint32]*clientStream),
@@ -484,11 +487,19 @@ func (s *Session) SetSuspended(suspended bool) {
 	}
 	s.mu.Lock()
 	changed := s.suspended != suspended
-	s.suspended = suspended
+	if changed {
+		s.suspended = suspended
+		s.suspendGen++
+	}
 	if suspended {
-		// Clear any in-flight ping timestamp so prolonged OS sleep never causes
+		// Clear any in-flight ping timestamp and discard any queued keepalive
+		// ping so prolonged OS sleep never emits post-suspend pings or triggers
 		// a false keepalive timeout upon resume.
 		s.pendingPingAt = time.Time{}
+		select {
+		case <-s.keepaliveCh:
+		default:
+		}
 	}
 	s.mu.Unlock()
 	if !changed {
@@ -508,6 +519,37 @@ func (s *Session) Suspended() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.suspended
+}
+
+func (s *Session) keepaliveSnapshot() (bool, uint64) {
+	if s == nil {
+		return true, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspended, s.suspendGen
+}
+
+// pingIfGeneration queues a keepalive ping strictly if the session is still
+// unsuspended at expectedGen. writeLoop re-checks (s.suspended, s.suspendGen)
+// under s.mu before arming pendingPingAt or encrypting the ping frame, so a
+// racing keepalive tick can never emit a ping or re-arm pendingPingAt after
+// SetSuspended(true) returns.
+func (s *Session) pingIfGeneration(expectedGen uint64) error {
+	if s == nil {
+		return ErrSessionClosed
+	}
+	s.mu.Lock()
+	if s.closing || s.suspended || s.suspendGen != expectedGen {
+		s.mu.Unlock()
+		return nil
+	}
+	select {
+	case s.keepaliveCh <- expectedGen:
+	default:
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // Ping sends a control-stream ping immediately and starts a live RTT timer.
@@ -646,7 +688,7 @@ func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
 	}
 	defer stopTicker()
 
-	wasSuspended := s.Suspended()
+	wasSuspended, _ := s.keepaliveSnapshot()
 	if !wasSuspended {
 		startTicker()
 	}
@@ -656,30 +698,35 @@ func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
 		case <-s.ctx.Done():
 			return
 		case <-s.suspendCh:
-			if s.Suspended() {
+			suspended, gen := s.keepaliveSnapshot()
+			if suspended {
 				stopTicker()
 				wasSuspended = true
 				continue
 			}
 			if wasSuspended {
 				s.mu.Lock()
-				s.pendingPingAt = time.Time{}
+				if !s.suspended && s.suspendGen == gen {
+					s.pendingPingAt = time.Time{}
+				}
 				s.mu.Unlock()
 				wasSuspended = false
 				startTicker()
-				_ = s.Ping(s.ctx)
+				_ = s.pingIfGeneration(gen)
 			} else {
 				startTicker()
 			}
 		case <-tickC:
-			if s.Suspended() {
+			suspended, gen := s.keepaliveSnapshot()
+			if suspended {
 				stopTicker()
 				wasSuspended = true
 				continue
 			}
 			if timeout > 0 {
 				s.mu.Lock()
-				timedOut := !s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout
+				timedOut := !s.suspended && s.suspendGen == gen &&
+					!s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout
 				s.mu.Unlock()
 				if timedOut {
 					s.shutdown(context.DeadlineExceeded)
@@ -687,7 +734,7 @@ func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
 					return
 				}
 			}
-			_ = s.Ping(s.ctx)
+			_ = s.pingIfGeneration(gen)
 		}
 	}
 }
@@ -721,20 +768,41 @@ func (s *Session) shutdown(cause error) {
 }
 
 func (s *Session) writeLoop() {
+	pingFrame, _ := EncodeFrame(FrameControl, ControlStream, []byte(`{"type":"ping"}`))
 	for {
 		if s.ctx.Err() != nil {
 			return
 		}
-		var plaintext []byte
+		var (
+			plaintext []byte
+			pingGen   uint64
+			isPing    bool
+		)
 		select {
 		case plaintext = <-s.urgent:
+		case pingGen = <-s.keepaliveCh:
+			isPing = true
 		default:
 			select {
 			case <-s.ctx.Done():
 				return
 			case plaintext = <-s.urgent:
+			case pingGen = <-s.keepaliveCh:
+				isPing = true
 			case plaintext = <-s.out:
 			}
+		}
+		if isPing {
+			s.mu.Lock()
+			if s.closing || s.suspended || s.suspendGen != pingGen {
+				s.mu.Unlock()
+				continue
+			}
+			if s.pendingPingAt.IsZero() {
+				s.pendingPingAt = time.Now()
+			}
+			s.mu.Unlock()
+			plaintext = pingFrame
 		}
 		ciphertext, err := s.send.Encrypt(nil, nil, plaintext)
 		if err != nil {

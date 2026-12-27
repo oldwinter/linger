@@ -156,7 +156,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val voiceController: VoiceMediaController = LiveKitVoiceMediaController(
         tokenRefresher = { session ->
-            voiceClient.refresh(session) { LiveKitVoiceMediaController.dispatchRefreshVoiceToken(session) }
+            voiceClient.refreshWithOwner(session) { owner ->
+                LiveKitVoiceMediaController.dispatchRefreshVoiceToken(
+                    session = session,
+                    owner = owner.identityKey(),
+                )
+            }
         },
         onFailure = { session ->
             val lockedMatch = _lockedVoiceContinuation.value?.session === session
@@ -193,23 +198,52 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         },
     )
 
+    private fun activeCallSessionId(
+        ui: LingerUiState = _uiState.value,
+        voice: VoiceLiveState = voiceController.state.value,
+    ): String = ui.activeVoiceSession?.sessionId
+        ?: _lockedVoiceContinuation.value?.session?.sessionId
+        ?: voice.sessionId.orEmpty()
+
     private val voiceCallServiceCallbacks = object : VoiceCallControlCallbacks {
-        override fun onToggleMuteFromService() {
+        override fun onToggleMuteFromService(token: Long, sessionId: String) {
             val state = _uiState.value
             val voice = voiceController.state.value
             if (!isVoiceCallActive(state, voice)) return
+            if (!VoiceCallServicePolicy.matchesActiveCallAction(
+                    activeToken = voiceNotifCoordinator.activeServiceToken,
+                    activeSessionId = activeCallSessionId(state, voice),
+                    incomingToken = token,
+                    incomingSessionId = sessionId,
+                )
+            ) return
             voiceController.setMuted(!voice.muted)
         }
 
-        override fun onToggleSpeakerFromService() {
+        override fun onToggleSpeakerFromService(token: Long, sessionId: String) {
             val state = _uiState.value
             val voice = voiceController.state.value
             if (!isVoiceCallActive(state, voice)) return
+            if (!VoiceCallServicePolicy.matchesActiveCallAction(
+                    activeToken = voiceNotifCoordinator.activeServiceToken,
+                    activeSessionId = activeCallSessionId(state, voice),
+                    incomingToken = token,
+                    incomingSessionId = sessionId,
+                )
+            ) return
             voiceController.setSpeakerOn(!voice.speakerOn)
         }
 
-        override fun onEndCallFromService() {
+        override fun onEndCallFromService(token: Long, sessionId: String) {
             val state = _uiState.value
+            val voice = voiceController.state.value
+            if (!VoiceCallServicePolicy.matchesActiveCallAction(
+                    activeToken = voiceNotifCoordinator.activeServiceToken,
+                    activeSessionId = activeCallSessionId(state, voice),
+                    incomingToken = token,
+                    incomingSessionId = sessionId,
+                )
+            ) return
             if (_lockedVoiceContinuation.value != null) {
                 voiceClient.endCall()
                 return
@@ -222,10 +256,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         override fun onServiceForegroundFailed(token: Long) {
             voiceNotifCoordinator.onServiceForegroundFailed(token)
         }
+
+        override fun onServiceNotificationUpdateFailed(token: Long) {
+            voiceNotifCoordinator.onServiceNotificationUpdateFailed(token)
+        }
     }
 
     private data class VoiceContinuityInputs(
         val callActive: Boolean,
+        val sessionId: String,
         val rawCallerName: String,
         val muted: Boolean,
         val speakerOn: Boolean,
@@ -236,6 +275,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val retryEpoch: Long,
     )
 
+    @Volatile
     private var appInBackground: Boolean = false
     private val _lockedVoiceContinuation = MutableStateFlow<LockedVoiceCallContinuation?>(null)
     private val _voiceNotifRetryEpoch = MutableStateFlow(0L)
@@ -286,6 +326,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 VoiceContinuityInputs(
                     callActive = VoiceCallServicePolicy.isCallActive(ui, voice, lockedCont?.session),
+                    sessionId = ui.activeVoiceSession?.sessionId ?: lockedCont?.session?.sessionId ?: voice.sessionId.orEmpty(),
                     rawCallerName = rawCallerName,
                     muted = voice.muted,
                     speakerOn = voice.speakerOn,
@@ -359,6 +400,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         onHostSwitched = ::afterNativeDisconnect,
         hostGeneration = { lockGeneration.get() },
         serializeSnapshotChange = { block -> synchronized(snapshotLock) { block() } },
+        isAppInBackground = { appInBackground },
         permitsHost = ::permitsHost,
         useClient = { block -> voiceClient.start(block) },
         changeClient = { block ->
@@ -913,14 +955,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val isolating = !prev.workspaceBlocked && next.workspaceBlocked
                 val activeLockedCont = _lockedVoiceContinuation.value
                 val roomsHydrated = !read.metadataOnly && "rooms" in resp.data
-                val lockedContSettled = activeLockedCont != null &&
-                    !next.core.biometricLocked &&
-                    (next.core.demoMode || next.workspaceBlocked ||
-                        (next.core.pairingEnded && next.verifyingHost == null) ||
-                        (next.core.activeHost == null && next.verifyingHost == null) ||
-                        (next.core.hasWorkspaceOwner() &&
-                            ((roomsHydrated && next.core.identity != null) ||
-                                (next.core.identity == null && (!next.core.online || next.core.offlineViewingCache)))))
+                val lockedContSettled = activeLockedCont != null && (
+                    next.core.demoMode || next.workspaceBlocked ||
+                        !LockedVoiceContinuationPolicy.matchesOriginalOwner(
+                            activeLockedCont.ownerKey,
+                            next.identityKey(),
+                        ).takeIf { next.core.identity != null }.let { it ?: true } ||
+                        (!next.core.biometricLocked && (
+                            (next.core.pairingEnded && next.verifyingHost == null) ||
+                                (next.core.activeHost == null && next.verifyingHost == null) ||
+                                (next.core.hasWorkspaceOwner() &&
+                                    ((roomsHydrated && next.core.identity != null) ||
+                                        (next.core.identity == null && (!next.core.online || next.core.offlineViewingCache))))
+                            ))
+                    )
                 if (changed || lostVoice || locking || isolating || lockedContSettled) {
                     // Publish ownership changes on the same dispatcher as media.
                     // Main never enters snapshotLock or waits on native calls.
@@ -956,12 +1004,30 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         if (locking || isolating) revokeHostWork(clearQueued = prev.nativeCoreActive || isolating)
                         when (lockedDecision) {
                             LockedVoiceContinuationDecision.RESTORE -> {
+                                restoreCont?.let { cont ->
+                                    // Rebind active VoiceClient lease to the newly verified same-owner
+                                    // workspace generation (e.g. G7 -> G9) so later voice.endSession
+                                    // passes canReleaseVoice and Go stamp verification.
+                                    voiceClient.rebindOwner(cont.session, target)
+                                }
                                 _lockedVoiceContinuation.value = null
                             }
 
                             LockedVoiceContinuationDecision.KEEP_WAITING -> Unit
 
                             LockedVoiceContinuationDecision.TEARDOWN -> {
+                                // If same owner unlocked (e.g. G7 -> G9) and only room access was
+                                // revoked, rebind lease so server-side voice.endSession closes cleanly;
+                                // never rebind across different accounts/hosts.
+                                val sameOwnerUnlocked = !next.core.biometricLocked &&
+                                    next.core.hasWorkspaceOwner() &&
+                                    LockedVoiceContinuationPolicy.matchesOriginalOwner(
+                                        activeLockedCont.ownerKey,
+                                        next.identityKey(),
+                                    )
+                                if (sameOwnerUnlocked) {
+                                    voiceClient.rebindOwner(activeLockedCont.session, next)
+                                }
                                 _lockedVoiceContinuation.value = null
                                 voiceClient.endCall()
                             }
@@ -3098,6 +3164,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         val fallbackCaller = appString(R.string.voice_call_notif_fallback_caller)
         val nextNotif = VoiceCallNotificationState(
             active = callActive,
+            sessionId = inputs.sessionId,
             callerName = inputs.rawCallerName,
             muted = inputs.muted,
             speakerOn = inputs.speakerOn,
@@ -3139,6 +3206,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setSuspended(suspended: Boolean) {
         appInBackground = suspended
+        if (suspended) {
+            // Unconditionally advance lockGeneration on every background transition so an
+            // in-flight biometric unlock from before onStop can NEVER commit while backgrounded,
+            // even when biometricLocked was already true and an active voice call keeps core awake.
+            lockGeneration.incrementAndGet()
+        }
         applyDiscoveryCommand(discoveryGate.setSuspended(suspended))
         reconcileCoreSuspension(fromLifecycleEdge = true)
         if (!suspended && voiceNotifCoordinator.lastCommittedState == null && isVoiceCallActive()) {
@@ -3158,6 +3231,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             callerName = VoiceCallServicePolicy.sanitizeCallerName(rawName, fallbackCaller),
             agentId = voiceRoute?.agentId ?: minimized?.agentId.orEmpty(),
             returnChat = voiceRoute?.returnChat ?: minimized?.returnChat,
+            ownerKey = state.identityKey(),
         )
     }
 

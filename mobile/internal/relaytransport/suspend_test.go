@@ -187,12 +187,13 @@ func TestSessionSetSuspendedPausesAndResumesKeepalives(t *testing.T) {
 		t.Fatal("timed out waiting for initial keepalive ping")
 	}
 
-	// Suspend and allow any single in-flight ping already queued to drain.
+	// Suspend immediately after receiving the initial ping and snapshot baseline
+	// with ZERO grace sleep: SetSuspended(true) must not allow any stale keepalive
+	// ping to arm pendingPingAt or emit after returning.
 	sess.SetSuspended(true)
 	if !sess.Suspended() {
 		t.Fatal("expected sess.Suspended() == true")
 	}
-	time.Sleep(35 * time.Millisecond)
 	baseline := pings.Load()
 
 	// Sleep across 6 keepalive intervals (and > 2x keepalive timeout):
@@ -200,6 +201,12 @@ func TestSessionSetSuspendedPausesAndResumesKeepalives(t *testing.T) {
 	time.Sleep(130 * time.Millisecond)
 	if got := pings.Load(); got != baseline {
 		t.Fatalf("keepalive emitted %d frames while suspended (baseline=%d, got=%d)", got-baseline, baseline, got)
+	}
+	sess.mu.Lock()
+	pendingAfterSuspend := sess.pendingPingAt
+	sess.mu.Unlock()
+	if !pendingAfterSuspend.IsZero() {
+		t.Fatalf("expected pendingPingAt to stay zero while suspended, got %v", pendingAfterSuspend)
 	}
 	if err := sess.Err(); err != nil {
 		t.Fatalf("session closed unexpectedly while suspended: %v", err)
@@ -428,5 +435,75 @@ func TestTransportInstallSessionConcurrentSetSuspendedNeverDiverges(t *testing.T
 	tr.SetSuspended(true)
 	if !tr.Suspended() || !active.Suspended() {
 		t.Fatalf("expected both suspended after SetSuspended(true), got tr=%v sess=%v", tr.Suspended(), active.Suspended())
+	}
+}
+
+func TestSessionSetSuspendedConcurrentPingIfGenerationNeverEmitsAfterSuspend(t *testing.T) {
+	var replyPongs atomic.Bool
+	replyPongs.Store(true)
+	var pings atomic.Int32
+	pingCh := make(chan struct{}, 256)
+
+	sess, cleanup := dialInMemorySessionWithKeepalive(
+		t,
+		8*time.Millisecond,
+		25*time.Millisecond,
+		&replyPongs,
+		&pings,
+		pingCh,
+	)
+	defer cleanup()
+
+	// 1. Deterministic race repro: capture pre-suspend generation, suspend, then invoke
+	// pingIfGeneration(staleGen) simulating keepaliveLoop waking up after SetSuspended(true).
+	_, preSuspendGen := sess.keepaliveSnapshot()
+	sess.SetSuspended(true)
+	time.Sleep(10 * time.Millisecond)
+	baseline := pings.Load()
+
+	for range 20 {
+		_ = sess.pingIfGeneration(preSuspendGen)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := pings.Load(); got != baseline {
+		t.Fatalf("stale-generation pingIfGeneration emitted %d frames while suspended", got-baseline)
+	}
+	sess.mu.Lock()
+	stalePending := sess.pendingPingAt
+	sess.mu.Unlock()
+	if !stalePending.IsZero() {
+		t.Fatalf("stale-generation pingIfGeneration re-armed pendingPingAt while suspended: %v", stalePending)
+	}
+
+	// 2. Concurrent storm: rapid SetSuspended(true/false) racing fast 8ms keepalive ticks.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 60 {
+			sess.SetSuspended(i%2 == 0)
+			time.Sleep(2 * time.Millisecond)
+		}
+		sess.SetSuspended(true)
+	}()
+	wg.Wait()
+
+	if !sess.Suspended() {
+		t.Fatal("expected session suspended after storm")
+	}
+	sess.mu.Lock()
+	pendingAtRest := sess.pendingPingAt
+	sess.mu.Unlock()
+	if !pendingAtRest.IsZero() {
+		t.Fatalf("expected pendingPingAt zero after suspend storm, got %v", pendingAtRest)
+	}
+	time.Sleep(10 * time.Millisecond)
+	afterStormBase := pings.Load()
+	time.Sleep(55 * time.Millisecond)
+	if got := pings.Load(); got != afterStormBase {
+		t.Fatalf("keepalive emitted %d frames while suspended after storm", got-afterStormBase)
+	}
+	if err := sess.Err(); err != nil {
+		t.Fatalf("session closed unexpectedly after suspend storm: %v", err)
 	}
 }

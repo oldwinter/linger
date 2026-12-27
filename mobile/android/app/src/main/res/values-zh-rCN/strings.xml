@@ -581,4 +581,6 @@
     <string name="voice_call_notif_ongoing_status">正在进行语音通话</string>
     <string name="voice_call_notif_unmute_action">取消静音</string>
     <string name="voice_call_notif_earpiece_action">听筒</string>
+    <string name="voice_lockscreen_captions_hidden">锁屏时隐藏实时字幕</string>
+    <string name="voice_lockscreen_unlock_action">解锁查看字幕与对话</string>
 </resources>

@@ -47,6 +47,11 @@ object CoreBridge {
         return state.canTeardownVisit(visit, runtime)
     }
 
+    private fun canRefreshVoice(visit: WorkspaceVisit): Boolean {
+        val state = currentState?.invoke() ?: return false
+        return state.canRefreshVoiceVisit(visit, runtime)
+    }
+
     fun start(config: StartConfigDto, hostBridge: HostBridge, state: () -> LingerUiState): Result<Unit> {
         if (!isNativeAvailable) {
             return Result.failure(IllegalStateException("Native liblingercore is not bundled"))
@@ -114,6 +119,27 @@ object CoreBridge {
             )
         }
         return dispatchTeardown(WorkspaceVisit(owner, runtime), type, payload, null, ::canTeardown, ::send)
+    }
+
+    internal fun dispatchVoiceTokenRefresh(
+        owner: WorkIdentityScopeKey,
+        payload: JsonElement? = null,
+    ): ActionResponseDto {
+        if (!isNativeAvailable || !started) {
+            return ActionResponseDto(
+                ok = false,
+                code = "NATIVE_UNAVAILABLE",
+                message = "Native corebridge is not active",
+            )
+        }
+        return dispatchVoiceRefresh(
+            visit = WorkspaceVisit(owner, runtime),
+            type = "voice.refreshToken",
+            payload = payload,
+            id = null,
+            canRefresh = ::canRefreshVoice,
+            send = ::send,
+        )
     }
 
     private fun send(req: ActionRequestDto): ActionResponseDto {

@@ -36,6 +36,13 @@ const (
 )
 
 // Runtime owns one isolated AppStore and host-adapter lifecycle inside the process.
+type activeVoiceLease struct {
+	sessionID string
+	scope     string
+	hostID    string
+	client    *api.Client
+}
+
 type Runtime struct {
 	cfg            StartConfig
 	host           HostBridge
@@ -60,6 +67,7 @@ type Runtime struct {
 	work                 *workActionState
 	createAttempts       map[string]*pendingHelperCreateAttempt
 	handoffAttempts      map[string]*pendingGoalHandoffAttempt
+	activeVoice          *activeVoiceLease
 	stopOnce             sync.Once
 }
 
@@ -270,6 +278,7 @@ func (r *Runtime) Stop() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		r.activeVoice = nil
 		r.mu.Unlock()
 
 		r.baseCancel()
@@ -327,6 +336,104 @@ func (w workspaceStamp) matches(scope string, generation uint64) bool {
 		json.Unmarshal(w.Generation, &epoch) == nil && scope == expected && generation == epoch
 }
 
+func (w workspaceStamp) matchesLeaseScope(scope string) bool {
+	if scope == "" {
+		return w.Scope == nil && w.Generation == nil
+	}
+	if w.Scope == nil || w.Generation == nil {
+		return false
+	}
+	var expected string
+	var epoch uint64
+	return json.Unmarshal(w.Scope, &expected) == nil &&
+		json.Unmarshal(w.Generation, &epoch) == nil &&
+		expected == scope && epoch != 0
+}
+
+func (r *Runtime) setActiveVoiceLease(sessionID, scope, hostID string, client *api.Client) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" || client == nil {
+		return
+	}
+	r.mu.Lock()
+	r.activeVoice = &activeVoiceLease{
+		sessionID: id,
+		scope:     scope,
+		hostID:    hostID,
+		client:    client,
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) clearActiveVoiceLease(sessionID string) {
+	id := strings.TrimSpace(sessionID)
+	r.mu.Lock()
+	if r.activeVoice != nil && (id == "" || r.activeVoice.sessionID == id) {
+		r.activeVoice = nil
+	}
+	r.mu.Unlock()
+}
+
+// tryDispatchActiveVoiceLease allows strictly scoped `voice.endSession` and
+// `voice.refreshToken` operations for the live voice session lease established
+// by `voice.prepareSession` while biometric lock is active or across same-owner
+// workspace generation increments (e.g. G7 -> G9). All other actions, unknown
+// session IDs, cross-scope/cross-account stamps, disconnected hosts, and
+// expired sessions fail closed through the standard workspace gate.
+func (r *Runtime) tryDispatchActiveVoiceLease(
+	ctx context.Context,
+	actionType string,
+	payload json.RawMessage,
+	stamp workspaceStamp,
+) (bool, any, string, error) {
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return false, nil, "", nil
+	}
+	sessionID := strings.TrimSpace(p.SessionID)
+	if sessionID == "" {
+		return false, nil, "", nil
+	}
+	r.mu.RLock()
+	lease := r.activeVoice
+	r.mu.RUnlock()
+	if lease == nil || lease.sessionID != sessionID {
+		return false, nil, "", nil
+	}
+	if !stamp.matchesLeaseScope(lease.scope) {
+		return false, nil, "", nil
+	}
+	client, activeEndpoint, ok := r.store.ClientForActiveVoice(lease.scope, lease.hostID, lease.client)
+	if !ok {
+		r.clearActiveVoiceLease(sessionID)
+		return false, nil, "", nil
+	}
+	switch actionType {
+	case "voice.endSession":
+		sess, err := client.CloseVoiceSession(ctx, sessionID)
+		if err != nil {
+			return true, nil, "", err
+		}
+		r.clearActiveVoiceLease(sessionID)
+		return true, map[string]any{"closed": true, "session": sess}, "", nil
+
+	case "voice.refreshToken":
+		cred, err := client.CreateVoiceSessionCredential(ctx, sessionID)
+		if err != nil {
+			return true, nil, "", err
+		}
+		if err := voice.ValidateLiveKitEndpoint(cred.Endpoint, activeEndpoint); err != nil {
+			return true, nil, "INVALID_LIVEKIT_ENDPOINT", err
+		}
+		return true, cred, "", nil
+
+	default:
+		return false, nil, "", nil
+	}
+}
+
 // Dispatch executes one JSON ActionRequest against the core runtime and always
 // returns a valid JSON ActionResponse envelope.
 func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
@@ -359,6 +466,28 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	session := r.store.OutboxSession()
 	scoped := workspaceAction(req.Type) && !r.hasDemo()
 	stamp := workspaceStamp{wire.Scope, wire.Generation}
+	if (req.Type == "voice.endSession" || req.Type == "voice.refreshToken") && !r.hasDemo() {
+		if handled, data, code, err := r.tryDispatchActiveVoiceLease(ctx, req.Type, req.Payload, stamp); handled {
+			if err != nil {
+				if code == "" {
+					code = classifyErrorCode(err)
+				}
+				return r.encodeActionErr(req.ID, code, err.Error(), data), err
+			}
+			rev := r.coalescer.Rev()
+			out, mErr := json.Marshal(ActionResponse{
+				V:    SchemaVersion,
+				ID:   req.ID,
+				OK:   true,
+				Rev:  rev,
+				Data: data,
+			})
+			if mErr != nil {
+				return r.encodeActionErr(req.ID, "MARSHAL_ERROR", mErr.Error()), mErr
+			}
+			return out, nil
+		}
+	}
 	if !stamp.matches(session.Scope, session.Generation) {
 		return r.encodeActionErr(req.ID, "WORKSPACE_CHANGED", "workspace changed"), context.Canceled
 	}
@@ -405,6 +534,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.demo == nil {
 			r.demo = newDemoState()
 		}
+		r.activeVoice = nil
 		r.mu.Unlock()
 		r.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"demo_mode": true}, "", nil
@@ -736,6 +866,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.store.Disconnect()
 		r.mu.Lock()
 		r.httpClient = nil
+		r.activeVoice = nil
 		r.createAttempts, r.handoffAttempts = nil, nil
 		r.mu.Unlock()
 		r.coalescer.MarkDirty("core", "rooms", "live", "work", "library", "helpers", "settings")
@@ -1372,6 +1503,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			_, _ = client.CloseVoiceSession(context.Background(), sess.ID)
 			return nil, "INVALID_LIVEKIT_ENDPOINT", err
 		}
+		activeHostID := ""
+		if snap.ActiveHost != nil {
+			activeHostID = snap.ActiveHost.ID
+		}
+		r.setActiveVoiceLease(sess.ID, r.store.SessionFor(ctx).Scope, activeHostID, client)
 		return VoicePreparedSessionDTO{
 			Allowed:        true,
 			SessionID:      sess.ID,
@@ -1424,6 +1560,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err != nil {
 			return nil, "", err
 		}
+		r.clearActiveVoiceLease(p.SessionID)
 		return map[string]any{"closed": true, "session": sess}, "", nil
 
 	// --- Preferences & Cache ---

@@ -210,6 +210,7 @@ type AppStore struct {
 	suspended            bool
 	suspendSeq           uint64
 	suspendApplyMu       sync.Mutex
+	resumeCancel         context.CancelFunc
 	biometricLocked      bool
 	rttMs                int
 	rttPinned            bool
@@ -1183,31 +1184,55 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		cancelBrowser     context.CancelFunc
 		restartBrowser    *discovery.Browser
 		restartBrowserCtx context.Context
+		prevResumeCancel  context.CancelFunc
+		resumeCtx         context.Context
 	)
 	s.mu.Lock()
 	s.suspended = suspended
 	s.suspendSeq++
+	seq := s.suspendSeq
+	prevResumeCancel = s.resumeCancel
+	s.resumeCancel = nil
 	client := s.client
 	sessCtx := s.connSessionCtx
 	if suspended {
 		cancelBrowser = s.browserCancel
 		s.browserCancel = nil
-	} else if s.discoveryWanted && s.browserCancel == nil && s.browser != nil {
-		parent := s.discoveryParentCtx
-		if parent == nil {
-			parent = context.Background()
+	} else {
+		if s.discoveryWanted && s.browserCancel == nil && s.browser != nil {
+			parent := s.discoveryParentCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			if parent.Err() == nil {
+				ctx, cancel := context.WithCancel(parent)
+				s.browserCancel = cancel
+				restartBrowser = s.browser
+				restartBrowserCtx = ctx
+			}
 		}
-		if parent.Err() == nil {
-			ctx, cancel := context.WithCancel(parent)
-			s.browserCancel = cancel
-			restartBrowser = s.browser
-			restartBrowserCtx = ctx
+		if client != nil {
+			parent := sessCtx
+			if parent == nil {
+				parent = s.closeCtx
+			}
+			if parent == nil {
+				parent = context.Background()
+			}
+			if parent.Err() == nil {
+				ctx, cancel := context.WithCancel(parent)
+				s.resumeCancel = cancel
+				resumeCtx = ctx
+			}
 		}
 	}
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
+	if prevResumeCancel != nil {
+		prevResumeCancel()
+	}
 	if cancelBrowser != nil {
 		cancelBrowser()
 	}
@@ -1220,12 +1245,25 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		}()
 	}
 	s.syncSuspendTargets()
-	if !suspended && client != nil {
-		if sessCtx == nil {
-			sessCtx = s.closeContext()
+	if !suspended && resumeCtx != nil {
+		s.mu.RLock()
+		stillActive := !s.suspended && s.suspendSeq == seq && s.client == client && resumeCtx.Err() == nil
+		s.mu.RUnlock()
+		if stillActive {
+			s.onRoomOrgOnlineRecovered()
+			go func() {
+				if resumeCtx.Err() != nil {
+					return
+				}
+				s.mu.RLock()
+				ok := !s.suspended && s.suspendSeq == seq && s.client == client
+				s.mu.RUnlock()
+				if !ok {
+					return
+				}
+				s.TryLANUpgrade(resumeCtx)
+			}()
 		}
-		s.onRoomOrgOnlineRecovered()
-		go s.TryLANUpgrade(sessCtx)
 	}
 	s.notify()
 }
@@ -1742,6 +1780,8 @@ func (s *AppStore) disconnectLocked() {
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
+	resumeCancel := s.resumeCancel
+	s.resumeCancel = nil
 	sessionCancel := s.connSessionCancel
 	s.connSessionCancel = nil
 	s.connSessionCtx = nil
@@ -1765,6 +1805,9 @@ func (s *AppStore) disconnectLocked() {
 	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
 		connectCancel()
+	}
+	if resumeCancel != nil {
+		resumeCancel()
 	}
 	if sessionCancel != nil {
 		sessionCancel()

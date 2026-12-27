@@ -47,6 +47,8 @@ internal fun workspaceAction(type: String): Boolean {
 // suspended or scrubbed the visible workspace owner.
 internal fun isNativeTeardownAction(type: String): Boolean = type == "voice.endSession"
 
+internal fun isLockedVoiceRefreshAction(type: String): Boolean = type == "voice.refreshToken"
+
 internal fun LingerUiState.canAccessContent(type: String): Boolean {
     if (!nativeCoreActive || restricted || busy || core.biometricLocked || core.suspended) return false
     if (core.demoMode) return true
@@ -161,6 +163,43 @@ internal inline fun dispatchContent(
     if (!current(visit, type)) return staleAction(id)
     val result = send(visit.request(type, payload, id))
     return if (current(visit, type) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
+}
+
+internal fun LingerUiState.canRefreshVoiceVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
+    if (!nativeCoreActive || workspaceBlocked || activeRuntime != visit.runtime) return false
+    val current = identityKey()
+    val origin = visit.owner
+    if (origin.demoMode || current.demoMode) return false
+    if (origin.usesWorkspaceContract() || current.usesWorkspaceContract()) {
+        if (!origin.hasWorkspaceStamp() || origin.hostId == null || current.hostId != origin.hostId) return false
+        if (current.tenantId != null && origin.tenantId != null && current.tenantId != origin.tenantId) return false
+        if (current.accountId != null && origin.accountId != null && current.accountId != origin.accountId) return false
+        if (current.actorId != null && origin.actorId != null && current.actorId != origin.actorId) return false
+        if (!core.biometricLocked &&
+            current.workspaceScope == origin.workspaceScope &&
+            current.workspaceGeneration == origin.workspaceGeneration
+        ) {
+            return true
+        }
+        return core.biometricLocked &&
+            current.workspaceScope == null && current.workspaceGeneration == null
+    }
+    return origin.hostId != null && current.hostId == origin.hostId &&
+        (origin.accountId == null || current.accountId == null || current.accountId == origin.accountId) &&
+        (origin.actorId == null || current.actorId == null || current.actorId == origin.actorId)
+}
+
+internal inline fun dispatchVoiceRefresh(
+    visit: WorkspaceVisit?,
+    type: String,
+    payload: JsonElement?,
+    id: String?,
+    canRefresh: (WorkspaceVisit) -> Boolean,
+    send: (ActionRequestDto) -> ActionResponseDto,
+): ActionResponseDto {
+    if (visit == null || !isLockedVoiceRefreshAction(type) || !canRefresh(visit)) return staleAction(id)
+    val result = send(visit.request(type, payload, id))
+    return if (result.code != "WORKSPACE_CHANGED") result else staleAction(id)
 }
 
 internal inline fun dispatchTeardown(
