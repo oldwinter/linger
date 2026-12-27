@@ -1168,11 +1168,17 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				continue
 			}
 
-			// Drop any orphaned superseded sentinel whose real run is already gone.
-			nonSentinelOps := make(map[string]struct{}, len(w.Runs))
+			// Drop any orphaned superseded sentinel whose queued replacement run is already gone.
+			activeQueuedOps := make(map[string]struct{}, len(w.Runs))
+			activeQueuedSourceEvents := make(map[string]struct{}, len(w.Runs))
 			for _, r := range w.Runs {
-				if !isQueuedLeaseSupersededSentinel(r) {
-					nonSentinelOps[r.OperationID] = struct{}{}
+				if r.Status == HandoffRunStatusQueued {
+					if r.OperationID != "" {
+						activeQueuedOps[r.OperationID] = struct{}{}
+					}
+					if r.SourceEventID != "" {
+						activeQueuedSourceEvents[r.SourceEventID] = struct{}{}
+					}
 				}
 			}
 
@@ -1181,7 +1187,7 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			kept := make([]persistedHandoffRun, 0, len(w.Runs))
 			for _, existing := range w.Runs {
 				if isQueuedLeaseSupersededSentinel(existing) {
-					if _, hasReal := nonSentinelOps[existing.OperationID]; !hasReal {
+					if !isProtectedQueuedLeaseSupersededSentinel(existing, activeQueuedOps, activeQueuedSourceEvents) {
 						wireMutated = true
 						continue
 					}
@@ -1560,7 +1566,11 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					if sentinelCreatedAt.IsZero() {
 						sentinelCreatedAt = now
 					}
-					sentinelCreatedAt = upsertQueuedLeaseSupersededSentinel(w, reclaimedMeta.opID, reclaimedMeta.sourceEventID, sentinelCreatedAt, now)
+					sentinelSourceEventID := reclaimedMeta.sourceEventID
+					if sentinelSourceEventID == "" {
+						sentinelSourceEventID = event.SourceEventID
+					}
+					sentinelCreatedAt = upsertQueuedLeaseSupersededSentinel(w, reclaimedMeta.opID, sentinelSourceEventID, sentinelCreatedAt, now)
 					if !runCreatedAt.After(sentinelCreatedAt) {
 						runCreatedAt = sentinelCreatedAt.Add(time.Nanosecond)
 					}
@@ -2225,6 +2235,27 @@ func isQueuedLeaseSupersededSentinel(r persistedHandoffRun) bool {
 	return r.Status == HandoffRunStatusCancelled && r.ReasonCode == handoffReasonQueuedLeaseSuperseded
 }
 
+func isProtectedQueuedLeaseSupersededSentinel(
+	r persistedHandoffRun,
+	activeQueuedOps map[string]struct{},
+	activeQueuedSourceEvents map[string]struct{},
+) bool {
+	if !isQueuedLeaseSupersededSentinel(r) {
+		return false
+	}
+	if r.OperationID != "" {
+		if _, ok := activeQueuedOps[r.OperationID]; ok {
+			return true
+		}
+	}
+	if r.SourceEventID != "" {
+		if _, ok := activeQueuedSourceEvents[r.SourceEventID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func stripQueuedLeaseSupersededSentinels(runs []persistedHandoffRun, opID string) []persistedHandoffRun {
 	found := false
 	for _, r := range runs {
@@ -2247,8 +2278,10 @@ func stripQueuedLeaseSupersededSentinels(runs []persistedHandoffRun, opID string
 }
 
 // upsertQueuedLeaseSupersededSentinel places a cancelled sentinel ahead of a
-// reclaimed queued replacement (strictly earlier CreatedAt, fresh UpdatedAt so
-// trimPersistedHandoffRuns retains it). Older writers that locate queued runs
+// reclaimed queued replacement (strictly earlier CreatedAt).
+// trimPersistedHandoffRuns exempts this sentinel from terminal-history 200-cap
+// eviction for as long as an active status=queued replacement run exists for
+// the same OperationID or SourceEventID. Older writers that locate queued runs
 // by first matching OperationID see status=cancelled and abort instead of
 // deleting or double-dispatching the newer replacement.
 func upsertQueuedLeaseSupersededSentinel(
@@ -2258,6 +2291,9 @@ func upsertQueuedLeaseSupersededSentinel(
 ) time.Time {
 	for i := range w.Runs {
 		if w.Runs[i].OperationID == opID && isQueuedLeaseSupersededSentinel(w.Runs[i]) {
+			if w.Runs[i].SourceEventID == "" && sourceEventID != "" {
+				w.Runs[i].SourceEventID = sourceEventID
+			}
 			if oldCreatedAt.Before(w.Runs[i].CreatedAt) {
 				w.Runs[i].CreatedAt = oldCreatedAt
 			}

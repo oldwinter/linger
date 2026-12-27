@@ -330,10 +330,25 @@ func trimPersistedHandoffRuns(runs []persistedHandoffRun, maxTerminal int) []per
 	if maxTerminal < 0 {
 		maxTerminal = 0
 	}
+	activeQueuedOps := make(map[string]struct{})
+	activeQueuedSourceEvents := make(map[string]struct{})
+	for _, r := range runs {
+		if r.Status == HandoffRunStatusQueued {
+			if r.OperationID != "" {
+				activeQueuedOps[r.OperationID] = struct{}{}
+			}
+			if r.SourceEventID != "" {
+				activeQueuedSourceEvents[r.SourceEventID] = struct{}{}
+			}
+		}
+	}
+
 	active := make([]persistedHandoffRun, 0, len(runs))
 	terminal := make([]persistedHandoffRun, 0)
 	for _, r := range runs {
-		if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
+		if r.Status == HandoffRunStatusQueued ||
+			r.Status == HandoffRunStatusAwaitingApproval ||
+			isProtectedQueuedLeaseSupersededSentinel(r, activeQueuedOps, activeQueuedSourceEvents) {
 			active = append(active, r)
 		} else {
 			terminal = append(terminal, r)
@@ -355,7 +370,15 @@ func trimPersistedHandoffRuns(runs []persistedHandoffRun, maxTerminal int) []per
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
 			return out[i].CreatedAt.Before(out[j].CreatedAt)
 		}
-		return out[i].OperationID < out[j].OperationID
+		if out[i].OperationID != out[j].OperationID {
+			return out[i].OperationID < out[j].OperationID
+		}
+		iSentinel := isQueuedLeaseSupersededSentinel(out[i])
+		jSentinel := isQueuedLeaseSupersededSentinel(out[j])
+		if iSentinel != jSentinel {
+			return iSentinel
+		}
+		return false
 	})
 	return out
 }

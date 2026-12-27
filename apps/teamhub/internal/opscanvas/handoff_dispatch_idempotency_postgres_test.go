@@ -47,18 +47,24 @@ func TestHandoffWireCrashWindowIdempotentDispatchPostgres(t *testing.T) {
 		}
 	}
 	defer func() {
+		if _, err := pool.Exec(ctx, "DELETE FROM room_member_states WHERE room_id = ANY($1)", []string{roomSrc, roomDst}); err != nil {
+			t.Errorf("cleanup room_member_states: %v", err)
+		}
 		for _, table := range []string{
 			"messages",
 			"room_events",
-			"room_member_states",
 			"room_members",
 			"rooms",
 			"agent_registrations",
 			"actors",
 		} {
-			_, _ = pool.Exec(ctx, "DELETE FROM "+table+" WHERE tenant_id=$1", tenant)
+			if _, err := pool.Exec(ctx, "DELETE FROM "+table+" WHERE tenant_id=$1", tenant); err != nil {
+				t.Errorf("cleanup %s: %v", table, err)
+			}
 		}
-		_, _ = pool.Exec(ctx, "DELETE FROM accounts WHERE id=$1", owner)
+		if _, err := pool.Exec(ctx, "DELETE FROM accounts WHERE id=$1", owner); err != nil {
+			t.Errorf("cleanup accounts: %v", err)
+		}
 	}()
 
 	exec(`INSERT INTO accounts(id,email,password_hash) VALUES ($1,$1||'@example.com','x')`, owner)
