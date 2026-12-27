@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,9 +32,32 @@ const (
 	// the file-backed OAuth token store instead.
 	AntigravityKeyringUnavailableFile = "antigravity-keyring-unavailable"
 
-	antigravityCacheDirName        = "cache"
-	antigravityKeychainTimeout     = 5 * time.Second
-	antigravityKeychainNotFoundErr = 44
+	antigravityCacheDirName              = "cache"
+	antigravityKeychainTimeout           = 5 * time.Second
+	antigravityKeychainNotFoundErr       = 44
+	antigravityGoKeyringBase64Prefix     = "go-keyring-base64:"
+	antigravityKeychainProjectedPrefix   = "keychain-projected:"
+	antigravityUnifiedSessionMarkerValue = "1"
+)
+
+// AntigravityKeychainProjectedDigestPrefix marks `.linger-auth-source.sha256*`
+// markers that were projected from the host macOS Keychain during active launch.
+const AntigravityKeychainProjectedDigestPrefix = antigravityKeychainProjectedPrefix
+
+var (
+	// ErrAntigravityKeychainItemNotFound indicates that the host macOS Keychain
+	// does not contain an Antigravity OAuth item (security exit code 44).
+	ErrAntigravityKeychainItemNotFound = errors.New("Antigravity macOS Keychain item not found")
+	// ErrAntigravityKeychainSecretUnavailable indicates a non-44 macOS Keychain
+	// read failure (locked keychain, timeout, denied ACL, or invalid payload).
+	ErrAntigravityKeychainSecretUnavailable = errors.New("Antigravity macOS Keychain credential could not be accessed")
+	// ErrAntigravityKeychainSecretMalformed indicates that the decoded macOS
+	// Keychain payload was empty or failed Antigravity OAuth JSON validation.
+	ErrAntigravityKeychainSecretMalformed = fmt.Errorf("%w: invalid OAuth payload", ErrAntigravityKeychainSecretUnavailable)
+	// ErrAntigravityKeychainPurgeFailed indicates that stale projected
+	// Antigravity OAuth files could not be cleanly removed from the isolated
+	// Runtime home.
+	ErrAntigravityKeychainPurgeFailed = errors.New("Antigravity projected OAuth credential cleanup failed")
 )
 
 // AntigravityCredentialStorageMode identifies which credential backing store is
@@ -248,13 +275,16 @@ func unquoteKeychainDisplayString(quoted string) (string, error) {
 }
 
 // antigravityKeychainHooks allows deterministic, race-safe test overrides of
-// platform zero-prompt Keychain metadata probes and container checks.
+// platform zero-prompt Keychain metadata probes, active-launch secret reads,
+// and container checks.
 var (
-	antigravityKeychainHooksMu    sync.RWMutex
-	antigravityGOOS               = func() string { return runtime.GOOS }
-	antigravityKeychainMetaFn     = probeAntigravityKeychainMetadataPlatform
-	antigravityKeychainMetaHooked bool
-	antigravityContainerCheckFn   = detectContainerMarkerFiles
+	antigravityKeychainHooksMu            sync.RWMutex
+	antigravityGOOS                       = func() string { return runtime.GOOS }
+	antigravityKeychainMetaFn             = probeAntigravityKeychainMetadataPlatform
+	antigravityKeychainMetaHooked         bool
+	antigravityKeychainLaunchSecretFn     = readAntigravityKeychainSecretForLaunchPlatform
+	antigravityKeychainLaunchSecretHooked bool
+	antigravityContainerCheckFn           = detectContainerMarkerFiles
 )
 
 func isAntigravityKeychainMetaHooked() bool {
@@ -262,6 +292,360 @@ func isAntigravityKeychainMetaHooked() bool {
 	hooked := antigravityKeychainMetaHooked
 	antigravityKeychainHooksMu.RUnlock()
 	return hooked
+}
+
+func isAntigravityKeychainLaunchSecretHooked() bool {
+	antigravityKeychainHooksMu.RLock()
+	hooked := antigravityKeychainLaunchSecretHooked
+	antigravityKeychainHooksMu.RUnlock()
+	return hooked
+}
+
+// SetAntigravityKeychainLaunchSecretReaderForTest overrides the active-launch
+// macOS Keychain secret reader for deterministic tests and returns a cleanup
+// callback restoring the previous hook. Tests must pass synthetic dummy tokens
+// and never read real host Keychain items.
+func SetAntigravityKeychainLaunchSecretReaderForTest(
+	fn func(context.Context) ([]byte, error),
+) func() {
+	antigravityKeychainHooksMu.Lock()
+	origFn := antigravityKeychainLaunchSecretFn
+	origHooked := antigravityKeychainLaunchSecretHooked
+	if fn == nil {
+		antigravityKeychainLaunchSecretFn = readAntigravityKeychainSecretForLaunchPlatform
+		antigravityKeychainLaunchSecretHooked = false
+	} else {
+		antigravityKeychainLaunchSecretFn = fn
+		antigravityKeychainLaunchSecretHooked = true
+	}
+	antigravityKeychainHooksMu.Unlock()
+	return func() {
+		antigravityKeychainHooksMu.Lock()
+		antigravityKeychainLaunchSecretFn = origFn
+		antigravityKeychainLaunchSecretHooked = origHooked
+		antigravityKeychainHooksMu.Unlock()
+	}
+}
+
+func isAntigravityHostUserHomeForKeychain(environment map[string]string) bool {
+	envHome := strings.TrimSpace(EnvLookup(environment, "HOME"))
+	if envHome == "" {
+		envHome = strings.TrimSpace(EnvLookup(environment, "USERPROFILE"))
+	}
+	if envHome == "" {
+		return false
+	}
+	hostHome, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(hostHome) == "" {
+		return false
+	}
+	cleanEnv := filepath.Clean(envHome)
+	cleanHost := filepath.Clean(hostHome)
+	if antigravityPathEqual(cleanEnv, cleanHost) {
+		return true
+	}
+	envInfo, envErr := os.Stat(cleanEnv)
+	hostInfo, hostErr := os.Stat(cleanHost)
+	return envErr == nil && hostErr == nil && envInfo.IsDir() && hostInfo.IsDir() && os.SameFile(envInfo, hostInfo)
+}
+
+func shouldProjectAntigravityHostKeychain(environment map[string]string) bool {
+	if currentAntigravityGOOS() != "darwin" {
+		return false
+	}
+	if isAntigravityKeychainLaunchSecretHooked() {
+		return true
+	}
+	return isAntigravityHostUserHomeForKeychain(environment)
+}
+
+// readAntigravityKeychainSecretForLaunch performs an active-launch-only read of
+// the single `gemini/antigravity` macOS Keychain secret. Passive paths must
+// never call this function.
+func readAntigravityKeychainSecretForLaunch(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ErrAntigravityKeychainSecretUnavailable
+	}
+	antigravityKeychainHooksMu.RLock()
+	fn := antigravityKeychainLaunchSecretFn
+	antigravityKeychainHooksMu.RUnlock()
+	if fn == nil {
+		return nil, ErrAntigravityKeychainSecretUnavailable
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
+	defer cancel()
+	raw, err := fn(cmdCtx)
+	if err != nil {
+		if errors.Is(err, ErrAntigravityKeychainItemNotFound) {
+			return nil, ErrAntigravityKeychainItemNotFound
+		}
+		if errors.Is(err, ErrAntigravityKeychainSecretMalformed) {
+			return nil, ErrAntigravityKeychainSecretMalformed
+		}
+		return nil, ErrAntigravityKeychainSecretUnavailable
+	}
+	return raw, nil
+}
+
+type antigravityKeychainProjectedToken struct {
+	RawJSON []byte
+	Unified bool
+}
+
+func isAllASCIIHex(data []byte) bool {
+	if len(data) == 0 || len(data)%2 != 0 {
+		return false
+	}
+	for _, b := range data {
+		isDigit := b >= '0' && b <= '9'
+		isLower := b >= 'a' && b <= 'f'
+		isUpper := b >= 'A' && b <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeAntigravityKeychainSecretPayload decodes the output of macOS
+// `/usr/bin/security find-generic-password -s gemini -a antigravity -w`
+// (supporting optional hex encoding from `security -w` and Zalando
+// `go-keyring-base64:` wrapping) and validates that the decoded payload is an
+// Antigravity OAuth JSON object containing a non-empty `auth_method` string and
+// a nested `token` object with `access_token` or `refresh_token`.
+func decodeAntigravityKeychainSecretPayload(raw []byte) (antigravityKeychainProjectedToken, error) {
+	payload := bytes.TrimSpace(raw)
+	if len(payload) == 0 || len(payload) > antigravitySeedFileLimit {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	// macOS `security -w` prints hex bytes (without 0x) when a stored secret
+	// contains newlines or non-ASCII bytes. Plain JSON (`{...}`) and
+	// `go-keyring-base64:...` contain non-hex characters so they are never
+	// mis-decoded as hex.
+	if isAllASCIIHex(payload) {
+		decoded := make([]byte, hex.DecodedLen(len(payload)))
+		if _, err := hex.Decode(decoded, payload); err != nil {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+		payload = bytes.TrimSpace(decoded)
+		if len(payload) == 0 || len(payload) > antigravitySeedFileLimit {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+	}
+	if bytes.HasPrefix(payload, []byte(antigravityGoKeyringBase64Prefix)) {
+		encoded := bytes.TrimSpace(payload[len(antigravityGoKeyringBase64Prefix):])
+		if len(encoded) == 0 || bytes.ContainsAny(encoded, " \t\r\n") {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(string(encoded))
+		if err != nil {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+		payload = bytes.TrimSpace(decoded)
+		if len(payload) == 0 || len(payload) > antigravitySeedFileLimit {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+	}
+
+	rawRoot, ok := parseStrictJSONObject(payload)
+	if !ok {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	authMethod, ok := parseStrictJSONRequiredString(rawRoot, "auth_method")
+	if !ok || strings.TrimSpace(authMethod) == "" {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	unified, ok := parseStrictJSONOptionalBool(rawRoot, "unified")
+	if !ok {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	for _, key := range []string{
+		"id_token_email", "email", "user_email", "account",
+		"display_name", "name", "sub", "subject",
+		"id_token", "token_type", "scope", "scope_set", "project_id",
+	} {
+		if _, valid := parseStrictJSONOptionalString(rawRoot, key); !valid {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+	}
+	if !validateStrictJSONOptionalRFC3339(rawRoot, "expiry") ||
+		!validateStrictJSONOptionalNumber(rawRoot, "expires_in") ||
+		!validateStrictJSONOptionalStringSlice(rawRoot, "scopes") {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	rawTokenBytes, hasToken := rawRoot["token"]
+	if !hasToken {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	rawToken, ok := parseStrictJSONObject(rawTokenBytes)
+	if !ok {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	accessToken, validAccess := parseStrictJSONOptionalString(rawToken, "access_token")
+	refreshToken, validRefresh := parseStrictJSONOptionalString(rawToken, "refresh_token")
+	if !validAccess || !validRefresh || (strings.TrimSpace(accessToken) == "" && strings.TrimSpace(refreshToken) == "") {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	for _, key := range []string{
+		"token_type", "id_token", "id_token_email", "email", "user_email",
+		"account", "display_name", "name", "sub", "subject", "scope",
+	} {
+		if _, valid := parseStrictJSONOptionalString(rawToken, key); !valid {
+			return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+		}
+	}
+	if !validateStrictJSONOptionalRFC3339(rawToken, "expiry") ||
+		!validateStrictJSONOptionalNumber(rawToken, "expires_in") {
+		return antigravityKeychainProjectedToken{}, ErrAntigravityKeychainSecretMalformed
+	}
+	return antigravityKeychainProjectedToken{
+		RawJSON: payload,
+		Unified: unified,
+	}, nil
+}
+
+func parseStrictJSONObject(raw []byte) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+	out := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		if _, dup := out[key]; dup {
+			return nil, false
+		}
+		var val json.RawMessage
+		if valErr := dec.Decode(&val); valErr != nil {
+			return nil, false
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, false
+	}
+	if extraErr := dec.Decode(&struct{}{}); !errors.Is(extraErr, io.EOF) {
+		return nil, false
+	}
+	return out, true
+}
+
+func parseStrictJSONRequiredString(fields map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func parseStrictJSONOptionalString(fields map[string]json.RawMessage, key string) (string, bool) {
+	if _, ok := fields[key]; !ok {
+		return "", true
+	}
+	return parseStrictJSONRequiredString(fields, key)
+}
+
+func parseStrictJSONOptionalBool(fields map[string]json.RawMessage, key string) (bool, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return false, true
+	}
+	switch string(bytes.TrimSpace(raw)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func validateStrictJSONOptionalRFC3339(fields map[string]json.RawMessage, key string) bool {
+	value, ok := parseStrictJSONOptionalString(fields, key)
+	if !ok {
+		return false
+	}
+	if value == "" {
+		return true
+	}
+	_, err := time.Parse(time.RFC3339Nano, value)
+	return err == nil
+}
+
+func validateStrictJSONOptionalNumber(fields map[string]json.RawMessage, key string) bool {
+	raw, ok := fields[key]
+	if !ok {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	switch trimmed[0] {
+	case '"', 'n', 't', 'f', '{', '[':
+		return false
+	}
+	var value float64
+	return json.Unmarshal(trimmed, &value) == nil
+}
+
+func validateStrictJSONOptionalStringSlice(fields map[string]json.RawMessage, key string) bool {
+	raw, ok := fields[key]
+	if !ok {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return false
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return false
+	}
+	for _, el := range elems {
+		elTrim := bytes.TrimSpace(el)
+		if len(elTrim) < 2 || elTrim[0] != '"' {
+			return false
+		}
+		var s string
+		if err := json.Unmarshal(elTrim, &s); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func currentAntigravityGOOS() string {

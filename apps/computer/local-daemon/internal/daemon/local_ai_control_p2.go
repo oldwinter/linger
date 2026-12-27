@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/dshplugins"
 	localmodelspkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	multimodalpkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	telemetrypkg "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -107,6 +108,10 @@ func (c *LocalAiController) executeP2Action(ctx context.Context, action string, 
 }
 
 func classifyLocalAiControlError(err error) (code, message string, retryable bool) {
+	var blockedAppsErr *permission.CuaBlockedAppsError
+	if errors.As(err, &blockedAppsErr) {
+		return blockedAppsErr.Code, blockedAppsErr.Message, false
+	}
 	var gwErr *ExternalGatewayActionError
 	if errors.As(err, &gwErr) {
 		return gwErr.Code, gwErr.Message, gwErr.Retryable

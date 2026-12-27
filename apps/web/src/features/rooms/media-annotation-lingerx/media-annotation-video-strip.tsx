@@ -23,6 +23,8 @@ import { useT } from "@/i18n/use-translation";
 import {
   MAX_ASR_DURATION_SECONDS,
   filterTranscriptSegments,
+  sanitizeVideoTranscriptSegment,
+  sanitizeVideoTranscriptSegments,
   transcribeVideoUrlLocally,
   type StudioLocalAsrErrorReason,
   type StudioLocalAsrResult,
@@ -30,8 +32,10 @@ import {
   type VideoTranscriptSegment,
 } from "./media-annotation-local-ai";
 import {
+  MAX_SAFE_MEDIA_SECONDS,
   MAX_VIDEO_FRAMES,
   formatTimestamp,
+  isSafeMediaSeconds,
   truncateTimestampTenths,
 } from "./media-annotation-model";
 import { mediaAnnotationMessages as m } from "./media-annotation.messages";
@@ -93,6 +97,17 @@ const INITIAL_ASR_STATE: LocalAsrDrawerState = {
   segments: [],
 };
 
+function normalizePositiveDuration(value: number): number {
+  return isSafeMediaSeconds(value) && value > 0 ? value : 0;
+}
+
+function clampVideoSeekTarget(nextSec: number, maxDurationSec: number): number {
+  const truncated = truncateTimestampTenths(nextSec);
+  const maxBound = maxDurationSec > 0 ? maxDurationSec : MAX_SAFE_MEDIA_SECONDS;
+  const clamped = Math.min(maxBound, Math.max(0, truncated));
+  return isSafeMediaSeconds(clamped) ? clamped : 0;
+}
+
 function localAsrDrawerReducer(
   state: LocalAsrDrawerState,
   action: LocalAsrDrawerAction,
@@ -108,11 +123,20 @@ function localAsrDrawerReducer(
       };
     case "cancel":
       return { ...state, progress: null, scanning: false };
-    case "progress":
+    case "progress": {
+      const safeTotal =
+        typeof action.total === "number" && Number.isFinite(action.total)
+          ? Math.max(1, Math.round(action.total))
+          : 1;
+      const safeDone =
+        typeof action.done === "number" && Number.isFinite(action.done)
+          ? Math.max(0, Math.min(safeTotal, Math.round(action.done)))
+          : 0;
       return {
         ...state,
-        progress: { done: action.done, total: Math.max(1, action.total) },
+        progress: { done: safeDone, total: safeTotal },
       };
+    }
     case "append_segment":
       return { ...state, segments: [...state.segments, action.segment] };
     case "finish":
@@ -179,18 +203,21 @@ function VideoLocalAsrDrawer({
     let result: StudioLocalAsrResult;
     try {
       const knownDuration = durationSecRef.current;
+      const safeKnownDuration =
+        typeof knownDuration === "number"
+          ? normalizePositiveDuration(knownDuration)
+          : 0;
       result = await localAsrRunner({
-        durationSec:
-          typeof knownDuration === "number" && knownDuration > 0
-            ? knownDuration
-            : undefined,
+        durationSec: safeKnownDuration > 0 ? safeKnownDuration : undefined,
         onProgress: (done, total) => {
           if (seq !== seqRef.current || controller.signal.aborted) return;
           dispatch({ done, total, type: "progress" });
         },
         onSegment: (segment) => {
           if (seq !== seqRef.current || controller.signal.aborted) return;
-          dispatch({ segment, type: "append_segment" });
+          const sanitized = sanitizeVideoTranscriptSegment(segment);
+          if (!sanitized) return;
+          dispatch({ segment: sanitized, type: "append_segment" });
         },
         signal: controller.signal,
         videoUrl,
@@ -202,6 +229,11 @@ function VideoLocalAsrDrawer({
     if (seq !== seqRef.current || controller.signal.aborted) return;
     if (abortRef.current === controller) abortRef.current = null;
 
+    if (!result || typeof result !== "object") {
+      dispatch({ reason: "asr_unavailable", type: "fail" });
+      return;
+    }
+
     if (!result.ok) {
       dispatch(
         result.reason === "aborted"
@@ -210,7 +242,12 @@ function VideoLocalAsrDrawer({
       );
       return;
     }
-    dispatch({ segments: result.segments, type: "finish" });
+    const safeSegments = sanitizeVideoTranscriptSegments(result.segments);
+    if (safeSegments.length === 0) {
+      dispatch({ reason: "no_speech", type: "fail" });
+      return;
+    }
+    dispatch({ segments: safeSegments, type: "finish" });
   }, [localAsrRunner, videoUrl]);
 
   useEffect(() => {
@@ -379,10 +416,15 @@ export function VideoMomentPicker({
   const t = useT();
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(
-    truncateTimestampTenths(initialTimestampSec),
+  const [resolvedDuration, setResolvedDuration] = useState(() =>
+    normalizePositiveDuration(durationSec),
   );
-  const [resolvedDuration, setResolvedDuration] = useState(durationSec);
+  const [currentTime, setCurrentTime] = useState(() =>
+    clampVideoSeekTarget(
+      initialTimestampSec,
+      normalizePositiveDuration(durationSec),
+    ),
+  );
   const [videoReady, setVideoReady] = useState(false);
   const [asrOpen, setAsrOpen] = useState(false);
   const initializedRef = useRef(false);
@@ -394,25 +436,25 @@ export function VideoMomentPicker({
   function handleLoadedMetadata() {
     const video = videoRef.current;
     if (!video) return;
-    if (Number.isFinite(video.duration) && video.duration > 0) {
-      setResolvedDuration(video.duration);
+    const mediaDuration = normalizePositiveDuration(video.duration);
+    if (mediaDuration > 0) {
+      setResolvedDuration(mediaDuration);
     }
     if (!initializedRef.current) {
       initializedRef.current = true;
-      const target = Math.min(
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
-          : initialTimestampSec,
-        Math.max(0, initialTimestampSec),
-      );
-      if (Number.isFinite(target) && target > 0) {
+      const knownDuration =
+        mediaDuration > 0
+          ? mediaDuration
+          : normalizePositiveDuration(resolvedDuration);
+      const target = clampVideoSeekTarget(initialTimestampSec, knownDuration);
+      if (target > 0) {
         try {
           video.currentTime = target;
         } catch {
           // Some streams reject early seeks; user can still scrub once buffered.
         }
       }
-      setCurrentTime(truncateTimestampTenths(target));
+      setCurrentTime(target);
     }
   }
 
@@ -428,7 +470,12 @@ export function VideoMomentPicker({
 
   function handleSeek(nextSec: number) {
     const video = videoRef.current;
-    const clamped = truncateTimestampTenths(nextSec);
+    const mediaDuration = video ? normalizePositiveDuration(video.duration) : 0;
+    const knownDuration =
+      mediaDuration > 0
+        ? mediaDuration
+        : normalizePositiveDuration(resolvedDuration);
+    const clamped = clampVideoSeekTarget(nextSec, knownDuration);
     setCurrentTime(clamped);
     if (!video) return;
     video.pause();
@@ -458,7 +505,9 @@ export function VideoMomentPicker({
     );
   }
 
-  const sliderMax = Math.max(resolvedDuration, currentTime, 1);
+  const safeDuration = normalizePositiveDuration(resolvedDuration);
+  const safeCurrentTime = clampVideoSeekTarget(currentTime, safeDuration);
+  const sliderMax = Math.max(safeDuration, safeCurrentTime, 1);
 
   return (
     <div
@@ -478,7 +527,10 @@ export function VideoMomentPicker({
           onPlay={() => setPlaying(true)}
           onTimeUpdate={(event) =>
             setCurrentTime(
-              truncateTimestampTenths(event.currentTarget.currentTime),
+              clampVideoSeekTarget(
+                event.currentTarget.currentTime,
+                safeDuration,
+              ),
             )
           }
           playsInline
@@ -502,10 +554,8 @@ export function VideoMomentPicker({
           className="min-w-[6.5rem] font-mono text-xs font-medium tabular-nums text-app-ink"
           data-testid="media-annotation-video-picker-time"
         >
-          {formatTimestamp(currentTime, { includeTenths: true })}
-          {resolvedDuration > 0
-            ? ` / ${formatTimestamp(resolvedDuration)}`
-            : ""}
+          {formatTimestamp(safeCurrentTime, { includeTenths: true })}
+          {safeDuration > 0 ? ` / ${formatTimestamp(safeDuration)}` : ""}
         </span>
 
         <input
@@ -517,7 +567,7 @@ export function VideoMomentPicker({
           onChange={(event) => handleSeek(Number(event.target.value))}
           step={0.1}
           type="range"
-          value={Math.min(sliderMax, Math.max(0, currentTime))}
+          value={Math.min(sliderMax, safeCurrentTime)}
         />
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -551,7 +601,7 @@ export function VideoMomentPicker({
 
       {asrOpen ? (
         <VideoLocalAsrDrawer
-          durationSec={resolvedDuration > 0 ? resolvedDuration : undefined}
+          durationSec={safeDuration > 0 ? safeDuration : undefined}
           key={videoUrl}
           localAsrRunner={localAsrRunner}
           localModelsHref={localModelsHref}

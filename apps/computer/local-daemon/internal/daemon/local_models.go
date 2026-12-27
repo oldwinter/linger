@@ -472,6 +472,9 @@ func (d *Daemon) applyLocalModelPiProfileExtras(spec *provider.OperationSpec) {
 	if source, ok := d.modelSource.(interface{ IsLocalPiProxy(string) bool }); ok {
 		spec.IsLocalPiProxy = source.IsLocalPiProxy
 	}
+	if ctrl := d.omlxRequestController(); ctrl != nil {
+		spec.OMLXController = ctrl
+	}
 	model := managedPiSelector(spec.Provider, spec.Model, spec.DefaultModel)
 	spec.ContextWindow = d.applyLocalModelContextPresetCeiling(spec.Provider, model, spec.ContextWindow)
 }

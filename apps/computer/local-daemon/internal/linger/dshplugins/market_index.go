@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -103,12 +104,8 @@ func FetchAndValidateMarketIndex(
 
 	client := opts.HTTPClient
 	if client == nil {
-		transport := &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			TLSHandshakeTimeout: 10 * time.Second,
-			IdleConnTimeout:     30 * time.Second,
-		}
-		airgap.GuardTransportInPlace(transport, recorder, marketNetworkSource, marketNetworkKind)
+		transport := newMarketIndexTransport(opts.AllowLoopbackHTTP, recorder)
+		defer transport.CloseIdleConnections()
 		client = &http.Client{
 			Transport: transport,
 			Timeout:   marketFetchTimeout,
@@ -116,11 +113,16 @@ func FetchAndValidateMarketIndex(
 				if len(via) >= 3 {
 					return fmt.Errorf("too many redirects")
 				}
-				if _, vErr := validateMarketIndexURL(req.URL.String(), opts.AllowLoopbackHTTP); vErr != nil {
+				nextURL, vErr := validateMarketIndexURL(req.URL.String(), opts.AllowLoopbackHTTP)
+				if vErr != nil {
 					return vErr
 				}
-				if airgap.Enabled() && (!opts.AllowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(req.URL.Hostname()) != nil) {
-					airgap.RecordBlocked(recorder, networkactivity.Scope{}, marketNetworkSource, marketNetworkKind, req.URL.Hostname())
+				previousHTTPS := len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https")
+				if (strings.EqualFold(parsedURL.Scheme, "https") || previousHTTPS) && !strings.EqualFold(nextURL.Scheme, "https") {
+					return fmt.Errorf("catalog redirect downgrade from https to http is not allowed")
+				}
+				if airgap.Enabled() && (!opts.AllowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(nextURL.Hostname()) != nil) {
+					airgap.RecordBlocked(recorder, networkactivity.Scope{}, marketNetworkSource, marketNetworkKind, nextURL.Hostname())
 					return airgap.ErrBlocked
 				}
 				return nil
@@ -176,28 +178,73 @@ func FetchAndValidateMarketIndex(
 	return summary, nil
 }
 
+func newMarketIndexTransport(allowLoopbackHTTP bool, recorder *networkactivity.Ledger) *http.Transport {
+	publicDial := netaddr.DialContext(netaddr.PolicyPublicOnly, marketFetchTimeout)
+	dialFn := publicDial
+	if allowLoopbackHTTP {
+		loopbackDial := netaddr.DialContext(netaddr.PolicyLoopbackOnly, marketFetchTimeout)
+		dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err == nil && netaddr.ValidateLoopbackHostSyntax(host) == nil {
+				return loopbackDial(ctx, network, addr)
+			}
+			return publicDial(ctx, network, addr)
+		}
+	}
+	transport := &http.Transport{
+		// Never inherit ambient HTTP(S)_PROXY: proxy tunneling bypasses
+		// connect-time public-IP SSRF enforcement.
+		Proxy:               nil,
+		DialContext:         dialFn,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	return airgap.GuardTransportInPlace(transport, recorder, marketNetworkSource, marketNetworkKind)
+}
+
+func hasBackslashInURLAuthority(raw string) bool {
+	if _, afterScheme, ok := strings.Cut(raw, "://"); ok {
+		authority := afterScheme
+		if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+			authority = authority[:idx]
+		}
+		return strings.ContainsRune(authority, '\\')
+	}
+	return false
+}
+
 func validateMarketIndexURL(raw string, allowLoopbackHTTP bool) (*url.URL, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, newCodedError(ErrCodeInvalidMarketIndex, "An extension catalog address is required.", nil)
 	}
+	if strings.ContainsAny(trimmed, " \t\r\n") || hasBackslashInURLAuthority(trimmed) {
+		return nil, newCodedError(ErrCodeInvalidMarketIndex, "Enter a valid extension catalog address.", nil)
+	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" {
+	if err != nil || !parsed.IsAbs() || parsed.Opaque != "" || parsed.Hostname() == "" {
 		return nil, newCodedError(ErrCodeInvalidMarketIndex, "Enter a valid extension catalog address.", err)
 	}
 	if parsed.User != nil || parsed.Fragment != "" {
 		return nil, newCodedError(ErrCodeInvalidMarketIndex, "Catalog addresses cannot include credentials or URL fragments.", nil)
 	}
-	switch parsed.Scheme {
+	scheme := strings.ToLower(parsed.Scheme)
+	host := parsed.Hostname()
+	switch scheme {
 	case "https":
-		// Allowed.
+		if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+			if !allowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(host) != nil {
+				return nil, newCodedError(ErrCodeInvalidMarketIndex, "Catalog address must target a public HTTPS host.", err)
+			}
+		}
 	case "http":
-		if !allowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(parsed.Hostname()) != nil {
+		if !allowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(host) != nil {
 			return nil, newCodedError(ErrCodeInvalidMarketIndex, "Catalog addresses must use HTTPS.", nil)
 		}
 	default:
 		return nil, newCodedError(ErrCodeInvalidMarketIndex, "Catalog addresses must use HTTPS.", nil)
 	}
+	parsed.Scheme = scheme
 	return parsed, nil
 }
 
@@ -502,10 +549,16 @@ func parseMarketVersion(
 			if !ok {
 				return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q has an invalid registry address.", pkgName), nil)
 			}
-			u, err := url.Parse(strings.TrimSpace(regStr))
-			if err != nil || !u.IsAbs() || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			trimmedReg := strings.TrimSpace(regStr)
+			u, err := url.Parse(trimmedReg)
+			if err != nil || !u.IsAbs() || u.Opaque != "" || hasBackslashInURLAuthority(trimmedReg) ||
+				!strings.EqualFold(u.Scheme, "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 				return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q has an invalid registry URL.", pkgName), nil)
 			}
+			if hostErr := netaddr.ValidatePublicHostSyntax(u.Hostname()); hostErr != nil {
+				return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q registry host must be a public HTTPS hostname.", pkgName), hostErr)
+			}
+			u.Scheme = "https"
 			registry = u.String()
 		}
 	case "git":
@@ -514,11 +567,17 @@ func parseMarketVersion(
 			return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q must pin a 40-character lowercase commit hash.", pkgName), nil)
 		}
 		rawURL, _ := srcObj["url"].(string)
-		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil || !u.IsAbs() || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		trimmedURL := strings.TrimSpace(rawURL)
+		u, err := url.Parse(trimmedURL)
+		if err != nil || !u.IsAbs() || u.Opaque != "" || hasBackslashInURLAuthority(trimmedURL) ||
+			!strings.EqualFold(u.Scheme, "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 			!gitRepoPathRe.MatchString(u.Path) || tarballSuffixRe.MatchString(u.Path) {
 			return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q has an invalid repository URL.", pkgName), nil)
 		}
+		if hostErr := netaddr.ValidatePublicHostSyntax(u.Hostname()); hostErr != nil {
+			return validatedMarketVersion{}, newCodedError(ErrCodeInvalidMarketIndex, fmt.Sprintf("Catalog entry %q repository host must be a public HTTPS hostname.", pkgName), hostErr)
+		}
+		u.Scheme = "https"
 		if rawPath, exists := srcObj["path"]; exists && rawPath != nil {
 			pStr, ok := rawPath.(string)
 			if !ok || !isValidRelativePackagePath(pStr) {
@@ -595,12 +654,18 @@ func validateMarketIcon(raw string, baseURL *url.URL) (string, error) {
 		return raw, nil
 	}
 	ref, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || hasBackslashInURLAuthority(raw) || strings.HasPrefix(raw, `\`) {
 		return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon reference is invalid.", err)
 	}
 	resolved := baseURL.ResolveReference(ref)
-	if resolved.Scheme != "https" && (resolved.Scheme != baseURL.Scheme || resolved.Host != baseURL.Host) {
+	sameHost := strings.EqualFold(resolved.Host, baseURL.Host)
+	if resolved.User != nil || (resolved.Scheme != "https" && (resolved.Scheme != baseURL.Scheme || !sameHost)) {
 		return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon must resolve to HTTPS or the catalog origin.", nil)
+	}
+	if !sameHost {
+		if hostErr := netaddr.ValidatePublicHostSyntax(resolved.Hostname()); hostErr != nil {
+			return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon host must be a public HTTPS hostname.", hostErr)
+		}
 	}
 	return resolved.String(), nil
 }

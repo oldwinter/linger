@@ -62,6 +62,11 @@ func invokePiModel(
 	extensionFile := ""
 	prompt := request.Input
 	isOMLX := native.IsOMLXPiModel(request.Model) || native.IsOMLXLocalEngine(request.LocalEngine)
+	for k := range environment {
+		if strings.EqualFold(k, native.PiOMLXCacheStoreOffEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
+			delete(environment, k)
+		}
+	}
 	reqOpts := native.PiRequestOptions{
 		ReasoningBudgetTokens: request.PiReasoningBudgetTokens,
 		Temperature:           request.Temperature,
@@ -82,12 +87,18 @@ func invokePiModel(
 		}
 		if isOMLX {
 			environment[native.PiOMLXCacheStoreOffEnvKey] = "1"
+			if request.OMLXCacheOff {
+				environment[native.PiOMLXCacheOffEnvKey] = "1"
+			}
 		}
 	}
 	if extensionFile == "" && isOMLX {
 		extensionFile, err = native.WritePiOMLXCacheStoreOffExtension(scratch)
 		if err != nil {
 			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi oMLX cache header extension"}
+		}
+		if request.OMLXCacheOff {
+			environment[native.PiOMLXCacheOffEnvKey] = "1"
 		}
 	}
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
@@ -100,6 +111,7 @@ func invokePiModel(
 			ManagedMCPExtension: piMCPExtension,
 			LocalEngine:         request.LocalEngine,
 			LocalOnly:           request.LocalOnly,
+			OMLXController:      request.OMLXController,
 			RetainProcessTemp:   retainTemp,
 		},
 		work, scratch, instructionsFile, extensionFile, request.Model, prompt, request.ReasoningEffort, request.OnDelta,

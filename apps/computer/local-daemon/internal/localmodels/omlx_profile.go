@@ -2,11 +2,15 @@ package localmodels
 
 import (
 	"net/http"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 )
+
+var appleSiliconGenPattern = regexp.MustCompile(`(?i)\bapple\s+m([1-9][0-9]*)\b`)
 
 const (
 	// EngineOMLX is the structured wire engine identifier for oMLX on Apple Silicon.
@@ -14,6 +18,12 @@ const (
 	// EngineMLX is the structured wire engine identifier for generic MLX servers.
 	EngineMLX = "mlx"
 
+	// OMLXCacheHeader controls full prefix-cache isolation on oMLX >= v0.8.6:
+	// setting it to OMLXCacheOff disables both prefix-cache reads and writes.
+	OMLXCacheHeader = "X-oMLX-Cache"
+	// OMLXCacheOff instructs oMLX >= v0.8.6 to neither read nor write prefix
+	// cache blocks for incognito/ephemeral chats and cold-cache probes.
+	OMLXCacheOff = "off"
 	// OMLXCacheStoreHeader controls whether oMLX writes a request's KV blocks
 	// into its hot RAM / paged SSD prefix cache.
 	OMLXCacheStoreHeader = "X-oMLX-Cache-Store"
@@ -64,6 +74,75 @@ func IsQwen35Model(modelID, configModelType string) bool {
 	}
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	return strings.Contains(lower, "qwen3.5") || strings.Contains(lower, "qwen3_5") || strings.Contains(lower, "qwen35") || strings.Contains(lower, "qwen-3.5")
+}
+
+// IsOMLXA8PrefillEligibleModel reports whether modelID or configModelType
+// belongs to a model family eligible for oMLX's Apple Silicon INT8/A8 prefill
+// acceleration (qwen3_5, qwen3_6, qwen3_8, deepseek_v41, minimax_m3,
+// muse_glimmer).
+func IsOMLXA8PrefillEligibleModel(modelID, configModelType string) bool {
+	if IsQwen35Model(modelID, configModelType) {
+		return true
+	}
+	for _, candidate := range []string{configModelType, modelID} {
+		lower := strings.ToLower(strings.TrimSpace(candidate))
+		if lower == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(lower, "qwen3_6"),
+			strings.Contains(lower, "qwen3.6"),
+			strings.Contains(lower, "qwen36"),
+			strings.Contains(lower, "qwen-3.6"):
+			return true
+		case strings.Contains(lower, "qwen3_8"),
+			strings.Contains(lower, "qwen3.8"),
+			strings.Contains(lower, "qwen38"),
+			strings.Contains(lower, "qwen-3.8"):
+			return true
+		case strings.Contains(lower, "deepseek_v41"),
+			strings.Contains(lower, "deepseek-v41"),
+			strings.Contains(lower, "deepseek_v4.1"),
+			strings.Contains(lower, "deepseek-v4.1"),
+			strings.Contains(lower, "deepseek_v4_1"),
+			strings.Contains(lower, "deepseek-v4_1"),
+			strings.Contains(lower, "deepseekv41"):
+			return true
+		case strings.Contains(lower, "minimax_m3"),
+			strings.Contains(lower, "minimax-m3"),
+			strings.Contains(lower, "minimax_m_3"),
+			strings.Contains(lower, "minimax-m.3"),
+			strings.Contains(lower, "minimaxm3"):
+			return true
+		case strings.Contains(lower, "muse_glimmer"),
+			strings.Contains(lower, "muse-glimmer"),
+			strings.Contains(lower, "museglimmer"):
+			return true
+		}
+	}
+	return false
+}
+
+// ParseAppleSiliconGeneration parses the Apple M-series silicon generation
+// number (e.g. 1 for "Apple M1 Pro", 5 for "Apple M5 Max") from a macOS
+// machdep.cpu.brand_string value.
+func ParseAppleSiliconGeneration(brandString string) (int, bool) {
+	matches := appleSiliconGenPattern.FindStringSubmatch(strings.TrimSpace(brandString))
+	if len(matches) < 2 {
+		return 0, false
+	}
+	gen, err := strconv.Atoi(matches[1])
+	if err != nil || gen <= 0 {
+		return 0, false
+	}
+	return gen, true
+}
+
+// IsAppleSiliconM5OrNewer reports whether brandString identifies an Apple M5
+// or newer SoC (strictly excluding M1-M4 and non-Apple CPUs).
+func IsAppleSiliconM5OrNewer(brandString string) bool {
+	gen, ok := ParseAppleSiliconGeneration(brandString)
+	return ok && gen >= 5
 }
 
 // IsOMLXHybridGDNModel reports whether modelID uses non-sliceable Gated
@@ -317,6 +396,27 @@ func OMLXProfileForThinkingLevel(level string) string {
 	default:
 		return ""
 	}
+}
+
+// ApplyOMLXCacheOffHeader sets X-oMLX-Cache: off on an outbound HTTP header
+// map so incognito/ephemeral chats and pure cold-cache probes neither read nor
+// write oMLX >= v0.8.6 prefix cache blocks.
+func ApplyOMLXCacheOffHeader(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	headers.Set(OMLXCacheHeader, OMLXCacheOff)
+}
+
+// WithOMLXCacheOff returns a copy of headers with X-oMLX-Cache: off added
+// without mutating the input map.
+func WithOMLXCacheOff(headers map[string]string) map[string]string {
+	out := make(map[string]string, len(headers)+1)
+	for k, v := range headers {
+		out[k] = v
+	}
+	out[OMLXCacheHeader] = OMLXCacheOff
+	return out
 }
 
 // ApplyOMLXCacheStoreOffHeader sets X-oMLX-Cache-Store: off on an outbound

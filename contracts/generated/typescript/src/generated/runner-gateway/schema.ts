@@ -447,6 +447,7 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
       ],
     },
@@ -556,6 +557,11 @@ export const runnerGatewayEnvelopeSchema = {
                 "RUNTIME_AUTHENTICATION_REQUIRED",
                 "RUNTIME_INCOMPATIBLE",
                 "RUNTIME_DIAGNOSTIC_FAILED",
+                "RUNTIME_PROXY_UNREACHABLE",
+                "RUNTIME_CATALOG_UPSTREAM_FAILED",
+                "RUNTIME_CATALOG_TIMEOUT",
+                "RUNTIME_CATALOG_EMPTY",
+                "RUNTIME_CATALOG_STALE",
               ],
             },
             message: {
@@ -4112,6 +4118,9 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions_uninstall",
         "dsh_extensions_probe",
         "dsh_extensions_refresh_market",
+        "cua_blocked_apps_get",
+        "cua_blocked_apps_set",
+        "cua_blocked_apps_list_running",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -7521,6 +7530,12 @@ export const runnerGatewayEnvelopeSchema = {
       pattern: "^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$",
       maxLength: 32,
     },
+    LocalSpokenLanguage: {
+      type: "string",
+      pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      minLength: 2,
+      maxLength: 32,
+    },
     LocalSpeechEngine: {
       description:
         "Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.",
@@ -8081,6 +8096,22 @@ export const runnerGatewayEnvelopeSchema = {
             },
             language: {
               $ref: "#/$defs/LocalSpeechLanguage",
+            },
+            spoken_languages: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                $ref: "#/$defs/LocalSpokenLanguage",
+              },
+            },
+            custom_vocabulary: {
+              type: "array",
+              maxItems: 200,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
             },
             use_gpu: {
               type: "boolean",

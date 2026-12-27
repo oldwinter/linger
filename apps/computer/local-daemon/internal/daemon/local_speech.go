@@ -377,6 +377,8 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 	transcribeReq := localmodels.SpeechTranscribeRequest{
 		ModelID:           request.ModelID,
 		Language:          request.Language,
+		SpokenLanguages:   request.SpokenLanguages,
+		CustomVocabulary:  request.CustomVocabulary,
 		UseGPU:            request.UseGpu,
 		KeepLoadedSeconds: request.KeepLoadedSeconds,
 		AudioWavBase64:    request.AudioWavBase64,

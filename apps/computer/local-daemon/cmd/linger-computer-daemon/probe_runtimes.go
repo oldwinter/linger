@@ -56,8 +56,9 @@ func defaultProbeToolsNodePath() string {
 }
 
 type runtimeProbeReport struct {
-	Schema   string              `json:"schema"`
-	Runtimes []runtimeProbeEntry `json:"runtimes"`
+	Schema                      string              `json:"schema"`
+	Runtimes                    []runtimeProbeEntry `json:"runtimes"`
+	StrippedDeadLoopbackProxies []string            `json:"stripped_dead_loopback_proxies,omitempty"`
 }
 
 type runtimeProbeEntry struct {
@@ -68,6 +69,8 @@ type runtimeProbeEntry struct {
 	Version         string                    `json:"version,omitempty"`
 	RequiredVersion string                    `json:"required_version,omitempty"`
 	Executable      string                    `json:"executable,omitempty"`
+	ModelsCount     int                       `json:"models_count,omitempty"`
+	Models          []string                  `json:"models,omitempty"`
 	Error           *provider.DiagnosticError `json:"error,omitempty"`
 }
 
@@ -93,11 +96,13 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 	flags.SetOutput(io.Discard)
 	var asJSON bool
 	var includeBundled bool
+	var requireModels bool
 	var runtimes repeatedStringFlag
 	var codexPath, claudePath, piPath, antigravityPath, geminiPath, cursorPath, opencodePath, hermesPath, dshPath, harnessRoot string
 	var timeoutMs int
 	flags.BoolVar(&asJSON, "json", true, "emit JSON output")
 	flags.BoolVar(&includeBundled, "include-bundled", false, "include bundled runtimes such as Pi when absent from PATH")
+	flags.BoolVar(&requireModels, "require-models", false, "probe full model catalogs and fail if any probed runtime returns zero selectable models")
 	flags.Var(&runtimes, "runtime", "runtime type to probe (repeatable)")
 	flags.StringVar(&codexPath, "codex-path", "", "explicit codex executable path")
 	flags.StringVar(&claudePath, "claude-path", "", "explicit claude executable path")
@@ -162,7 +167,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 		BundledPaths:         bundledPaths,
 		Environment:          environment,
 		Runtimes:             selected,
-		SkipModelCatalog:     true,
+		SkipModelCatalog:     !requireModels,
 		Timeout:              time.Duration(timeoutMs) * time.Millisecond,
 		RequireAbsolutePaths: true,
 		ToolsNodePath:        toolsNodePath,
@@ -171,15 +176,32 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 		return fmt.Errorf("probe-runtimes: %w", err)
 	}
 
+	// Mirror the resident daemon's runtime proxy path: strip dead loopback
+	// proxies from the runtime environment and merge healthy
+	// LINGER_RUNTIME_*_PROXY overrides (stripping any closed loopback relay).
+	strippedDeadProxies := computerconfig.StripDeadLoopbackProxyFromEnvWithReport(ctx, options.Environment)
+	proxyOverrides, strippedRuntimeProxies := computerconfig.ResolveHealthyRuntimeProxyEnvironmentWithReport(ctx, environment)
+	for name, proxy := range proxyOverrides {
+		setEnvFold(options.Environment, name, proxy)
+	}
+	for _, hostPort := range strippedRuntimeProxies {
+		if !slices.Contains(strippedDeadProxies, hostPort) {
+			strippedDeadProxies = append(strippedDeadProxies, hostPort)
+		}
+	}
+	slices.Sort(strippedDeadProxies)
+
 	discovered, err := provider.Discover(ctx, options)
 	if err != nil {
 		return err
 	}
 
 	report := runtimeProbeReport{
-		Schema:   runtimeProbeSchema,
-		Runtimes: make([]runtimeProbeEntry, 0, len(discovered.Diagnostics)),
+		Schema:                      runtimeProbeSchema,
+		Runtimes:                    make([]runtimeProbeEntry, 0, len(discovered.Diagnostics)),
+		StrippedDeadLoopbackProxies: strippedDeadProxies,
 	}
+	var missingModels []string
 	for _, diagnostic := range discovered.Diagnostics {
 		executable := diagnostic.EntryPath
 		if executable == "" {
@@ -195,14 +217,31 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 			Executable:      executable,
 			Error:           diagnostic.Error,
 		}
+		if requireModels {
+			entry.ModelsCount = len(diagnostic.Models)
+			if len(diagnostic.Models) > 0 {
+				entry.Models = make([]string, 0, len(diagnostic.Models))
+				for _, model := range diagnostic.Models {
+					entry.Models = append(entry.Models, model.ID)
+				}
+			}
+			if diagnostic.Status != "ready" || len(diagnostic.Models) == 0 {
+				missingModels = append(missingModels, fmt.Sprintf("%s(status=%s,models=%d)", diagnostic.Type, diagnostic.Status, len(diagnostic.Models)))
+			}
+		}
 		report.Runtimes = append(report.Runtimes, entry)
 	}
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
-	_, err = output.Write(append(encoded, '\n'))
-	return err
+	if _, err := output.Write(append(encoded, '\n')); err != nil {
+		return err
+	}
+	if len(missingModels) > 0 {
+		return fmt.Errorf("probe-runtimes --require-models failed: %s", strings.Join(missingModels, ", "))
+	}
+	return nil
 }
 
 func sanitizeProbeVersion(raw string) string {

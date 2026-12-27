@@ -257,6 +257,7 @@ describe("Runner Gateway local models", () => {
     "dsh_extensions",
     "model_response_truncation",
     "system_telemetry_pinned_source",
+    "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
   ] as const;
 

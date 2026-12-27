@@ -177,11 +177,25 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
       screen.getByText("Good morning! Everything is ready in your workspace."),
     ).toBeVisible();
 
-    // Direct-room controls mount on Another Me's room.
+    // Direct-room controls mount on Another Me's room with decluttered idle bar;
+    // Privacy Shield stays hidden while idle and surfaces on sensitive draft text.
     await expect(screen.getByTestId("side-chat-create-button")).toBeVisible();
+    await expect(browser.locator(".message-composer-toolbar")).toBeVisible();
+    await expect(browser.locator(".agent-model-switch-trigger")).toBeVisible();
+    await expect(
+      screen.getByRole("button", "Privacy protection status and controls"),
+    ).toBeHidden();
+
+    const composer = screen.getByRole("textbox");
+    await composer.tap();
+    await composer.fill("Reach alice@example.com for details");
     await expect(
       screen.getByRole("button", "Privacy protection status and controls"),
     ).toBeVisible();
+    await composer.fill("");
+    await expect(
+      screen.getByRole("button", "Privacy protection status and controls"),
+    ).toBeHidden();
 
     // Running filter via the unified Filter & sort popover shows empty state when idle on Another Me's Room.
     await screen.getByTestId("sidebar-filter-sort-trigger").tap();

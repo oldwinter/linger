@@ -16,11 +16,20 @@ import { createConnection, type Socket } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
+export interface DesktopBridgeRuntimeProxy {
+  readonly https_proxy?: string;
+  readonly http_proxy?: string;
+  readonly no_proxy?: string;
+}
+
 // The child process seam; tests use a fake child.
 export interface DaemonChild {
   // reason is the last line the daemon wrote to stderr, which names why a
   // daemon that failed to start exited.
   onExit(listener: (code: number | null, reason?: string) => void): void;
+  // Fires ONLY when the underlying spawned OS process actually exits (never on
+  // a detached bridge socket connect timeout while the child is still alive).
+  onProcessExit?(listener: (code: number | null) => void): void;
   // One line the daemon wrote to stdout or the desktop control socket.
   onLine(listener: (line: string) => void): void;
   // Writes one line to the daemon's stdin or desktop control socket; a daemon
@@ -50,6 +59,7 @@ export interface AttachDesktopSocketOptions {
   readonly stopGraceMs?: number;
   readonly tokenPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly runtimeProxy?: DesktopBridgeRuntimeProxy;
 }
 export type AttachDesktopSocket = (
   socketPath: string,
@@ -820,6 +830,7 @@ export const attachDesktopBridgeSocket: AttachDesktopSocket = async (
       auth_token: authToken,
       bridge_protocol_version: DESKTOP_BRIDGE_PROTOCOL_VERSION,
       features,
+      ...(options?.runtimeProxy ? { runtime_proxy: options.runtimeProxy } : {}),
     })}\n`,
   );
 

@@ -46,6 +46,7 @@ func attachTrustNetworkToHarness(t *testing.T, h *enterpriseTestHarness, airGapp
 
 	repo := trustnet.NewMemoryRepository()
 	h.app.trustNet = trustnet.NewService(repo, box, trustnet.Options{
+		AllowPrivateEndpointsForTest: true,
 		CompanionLink: func(_ context.Context, _, _ string) trustnet.CompanionLink {
 			if airGapped != nil && airGapped.Load() {
 				return trustnet.CompanionLink{AirGapped: true}

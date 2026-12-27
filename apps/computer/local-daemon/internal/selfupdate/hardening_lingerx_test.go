@@ -386,7 +386,7 @@ func TestHardeningWindowsStagerArchiveTamperAndInvalidEmbeddedEntry(t *testing.T
 	})
 
 	t.Run("prepare_rejects_symlink_embedded_installer_without_network_fallback", func(t *testing.T) {
-		depsBytes := []byte("deps archive")
+		depsBytes := appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: "deps archive"})
 		depsSHA := buildSHAOf(depsBytes)
 		appBytes := appArchive(t,
 			archiveEntry{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: "bin"},

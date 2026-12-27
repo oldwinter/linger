@@ -603,6 +603,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
 	d.runtimeHealth.Store(runtimeHealth)
 	d.runtimeCommands.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeCommands))
+	d.runtimeCatalogDiagnosticCodes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeCatalogDiagnosticCodes))
 	d.sandboxPassport.Store(runtimeHealth && slices.Contains(command.ServiceFeatures, serviceFeatureSandboxPassport))
 	d.dshRuntime.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDSHRuntime))
 	d.cliTools.Store(slices.Contains(command.ServiceFeatures, serviceFeatureCLITools))
@@ -990,6 +991,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.runtimeIdentityDiagnostics.Store(false)
 		d.runtimeHealth.Store(false)
 		d.runtimeCommands.Store(false)
+		d.runtimeCatalogDiagnosticCodes.Store(false)
 		d.sandboxPassport.Store(false)
 		d.dshRuntime.Store(false)
 		d.dshExtensions.Store(false)
@@ -1549,31 +1551,33 @@ func dshOnlyLegacyHelloDiagnostic(checkedAt time.Time) json.RawMessage {
 // diagnosticGates captures the negotiated fields for a single publication.
 // Its zero value is the legacy runner.hello projection.
 type diagnosticGates struct {
-	dynamicEfforts   bool
-	availableVersion bool
-	byokConcurrency  bool
-	runtimeIdentity  bool
-	runtimeHealth    bool
-	runtimeCommands  bool
-	sandboxPassport  bool
-	dshRuntime       bool
+	dynamicEfforts         bool
+	availableVersion       bool
+	byokConcurrency        bool
+	runtimeIdentity        bool
+	runtimeHealth          bool
+	runtimeCommands        bool
+	catalogDiagnosticCodes bool
+	sandboxPassport        bool
+	dshRuntime             bool
 }
 
 func (d *Daemon) diagnosticGates() diagnosticGates {
 	return diagnosticGates{
-		dynamicEfforts:   d.dynamicReasoningEfforts.Load(),
-		availableVersion: d.runtimeAvailableVersion.Load(),
-		byokConcurrency:  d.byokConcurrency.Load(),
-		runtimeIdentity:  d.runtimeIdentityDiagnostics.Load(),
-		runtimeHealth:    d.runtimeHealth.Load(),
-		runtimeCommands:  d.runtimeCommands.Load(),
-		sandboxPassport:  d.sandboxPassport.Load(),
-		dshRuntime:       d.dshRuntime.Load(),
+		dynamicEfforts:         d.dynamicReasoningEfforts.Load(),
+		availableVersion:       d.runtimeAvailableVersion.Load(),
+		byokConcurrency:        d.byokConcurrency.Load(),
+		runtimeIdentity:        d.runtimeIdentityDiagnostics.Load(),
+		runtimeHealth:          d.runtimeHealth.Load(),
+		runtimeCommands:        d.runtimeCommands.Load(),
+		catalogDiagnosticCodes: d.runtimeCatalogDiagnosticCodes.Load(),
+		sandboxPassport:        d.sandboxPassport.Load(),
+		dshRuntime:             d.dshRuntime.Load(),
 	}
 }
 
 func (g diagnosticGates) allFields() bool {
-	return g.dynamicEfforts && g.availableVersion && g.byokConcurrency && g.runtimeIdentity && g.runtimeHealth && g.sandboxPassport
+	return g.dynamicEfforts && g.availableVersion && g.byokConcurrency && g.runtimeIdentity && g.runtimeHealth && g.sandboxPassport && g.catalogDiagnosticCodes
 }
 
 func mustFilterDiagnosticsWithoutDSH(raw json.RawMessage, gates diagnosticGates) json.RawMessage {
@@ -1651,6 +1655,11 @@ func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, gate
 		var passportChanged bool
 		diagnostics, passportChanged = provider.StripSandboxPassport(diagnostics)
 		changed = changed || passportChanged
+	}
+	if !gates.catalogDiagnosticCodes {
+		var codeChanged bool
+		diagnostics, codeChanged = provider.StripRuntimeCatalogDiagnosticCodes(diagnostics)
+		changed = changed || codeChanged
 	}
 	return diagnostics, changed
 }
@@ -1827,6 +1836,7 @@ const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
 // serviceFeatureRuntimeHealth says the Agent Service accepts the optional health field on runtime diagnostics.
 const serviceFeatureRuntimeHealth = "runtime_health"
 const serviceFeatureRuntimeCommands = "runtime_commands"
+const serviceFeatureRuntimeCatalogDiagnosticCodes = "runtime_catalog_diagnostic_codes"
 
 // serviceFeatureSandboxPassport says the Agent Service accepts the optional
 // sanitized sandbox_passport field inside runtime health diagnostics.

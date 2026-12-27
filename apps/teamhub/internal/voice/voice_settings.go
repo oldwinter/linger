@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -48,6 +50,15 @@ const (
 	DefaultTtsSpeed = 1.0
 	// DefaultTtsVolume is the default 100% read-aloud output volume.
 	DefaultTtsVolume = 100
+
+	// MaxCustomVocabularyTerms is the hard cap on deduplicated personal vocabulary entries.
+	MaxCustomVocabularyTerms = 200
+	// MaxCustomVocabularyTermRunes is the maximum Unicode rune length of one vocabulary term.
+	MaxCustomVocabularyTermRunes = 64
+	// MaxSpokenLanguages is the hard cap on ordered ASR spoken language hints.
+	MaxSpokenLanguages = 8
+	// DefaultSummaryOutputLanguage lets summaries match the meeting's dominant language.
+	DefaultSummaryOutputLanguage = "auto_dominant"
 )
 
 var (
@@ -55,10 +66,138 @@ var (
 	ErrInvalidVoiceSettings = errors.New("voice settings are invalid")
 
 	voiceLanguagePattern            = regexp.MustCompile(`^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$`)
+	strictLanguageCodePattern       = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$`)
 	voiceModelIDPattern             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$`)
 	voiceIDPattern                  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 	retiredKokoroNumericVoiceRegexp = regexp.MustCompile(`^z[fm]_[0-9]{3}$`)
 )
+
+// NormalizeVocabularyKey returns the deduplication key for a vocabulary term:
+// ASCII case-insensitive and trimmed exact match for non-ASCII / CJK scripts.
+func NormalizeVocabularyKey(term string) string {
+	return strings.ToLower(strings.TrimSpace(term))
+}
+
+// isDisallowedVocabularyRune reports control and formatting characters that
+// cannot appear in personal vocabulary terms (ASCII controls, C1 controls
+// U+0080-U+009F, Unicode Cf format/bidi controls, and U+2028/U+2029 line/para
+// separators).
+func isDisallowedVocabularyRune(r rune) bool {
+	return r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029'
+}
+
+// ValidateCustomVocabularyTerm validates and trims one personal vocabulary
+// entry without ever echoing the raw term in errors.
+func ValidateCustomVocabularyTerm(raw string) (string, error) {
+	for _, r := range raw {
+		if isDisallowedVocabularyRune(r) {
+			return "", ErrInvalidVoiceSettings
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxCustomVocabularyTermRunes {
+		return "", ErrInvalidVoiceSettings
+	}
+	return trimmed, nil
+}
+
+// NormalizeCustomVocabulary validates, trims, and deduplicates personal
+// vocabulary entries preserving first-seen casing and order, rejecting counts
+// above MaxCustomVocabularyTerms rather than silently truncating.
+func NormalizeCustomVocabulary(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, min(len(raw), MaxCustomVocabularyTerms))
+	out := make([]string, 0, min(len(raw), MaxCustomVocabularyTerms))
+	for _, entry := range raw {
+		trimmed, err := ValidateCustomVocabularyTerm(entry)
+		if err != nil {
+			return nil, err
+		}
+		key := NormalizeVocabularyKey(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		if len(out) >= MaxCustomVocabularyTerms {
+			return nil, ErrInvalidVoiceSettings
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+// NormalizeSpokenLanguages validates and deduplicates ordered BCP-47 / ISO-639
+// ASR spoken language hints, rejecting "auto", invalid codes, or more than
+// MaxSpokenLanguages deduplicated entries.
+func NormalizeSpokenLanguages(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, min(len(raw), MaxSpokenLanguages))
+	out := make([]string, 0, min(len(raw), MaxSpokenLanguages))
+	for _, entry := range raw {
+		code := strings.TrimSpace(entry)
+		if code == "" || len(code) > 32 || code == DefaultVoiceLanguage || code == DefaultSummaryOutputLanguage || !strictLanguageCodePattern.MatchString(code) {
+			return nil, ErrInvalidVoiceSettings
+		}
+		key := strings.ToLower(code)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		if len(out) >= MaxSpokenLanguages {
+			return nil, ErrInvalidVoiceSettings
+		}
+		seen[key] = struct{}{}
+		out = append(out, code)
+	}
+	return out, nil
+}
+
+// NormalizeSummaryOutputLanguage validates summary_output_language as either
+// "auto_dominant" or a strict BCP-47 / ISO-639 language code.
+func NormalizeSummaryOutputLanguage(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == DefaultSummaryOutputLanguage {
+		return DefaultSummaryOutputLanguage, nil
+	}
+	if trimmed == "" || len(trimmed) > 32 || trimmed == DefaultVoiceLanguage || !strictLanguageCodePattern.MatchString(trimmed) {
+		return "", ErrInvalidVoiceSettings
+	}
+	return trimmed, nil
+}
+
+// ResolveEffectiveSpokenLanguages returns ASR spoken language hints from
+// spoken_languages[] with backward-compatible fallback to legacy language.
+// Returns nil when ASR should auto-detect language.
+func ResolveEffectiveSpokenLanguages(spokenLanguages []string, legacyLanguage string) []string {
+	if len(spokenLanguages) > 0 {
+		out := make([]string, len(spokenLanguages))
+		copy(out, spokenLanguages)
+		return out
+	}
+	legacy := strings.TrimSpace(legacyLanguage)
+	if legacy != "" && legacy != DefaultVoiceLanguage {
+		return []string{legacy}
+	}
+	return nil
+}
+
+// ResolveEffectiveSummaryOutputLanguage returns the explicit output language
+// directive for summaries and quick notes, or "" when auto_dominant preserves
+// the meeting's dominant language without forcing translation. Any invalid or
+// adversarial value fails closed to "".
+func ResolveEffectiveSummaryOutputLanguage(summaryOutputLanguage string) string {
+	trimmed := strings.TrimSpace(summaryOutputLanguage)
+	if trimmed == "" || trimmed == DefaultSummaryOutputLanguage || trimmed == DefaultVoiceLanguage || len(trimmed) > 32 {
+		return ""
+	}
+	if !strictLanguageCodePattern.MatchString(trimmed) {
+		return ""
+	}
+	return trimmed
+}
 
 // Settings holds per-account, per-tenant voice transcription and read-aloud
 // preferences.
@@ -70,18 +209,22 @@ type Settings struct {
 	// SilenceTimeoutSeconds and KeepLoadedSeconds are kept in the wire schema
 	// for backward compatibility and normalized to canonical defaults (0 and
 	// DefaultVoiceKeepLoadedSeconds) so legacy rows cannot trap users.
-	SilenceTimeoutSeconds int
-	UseGPU                bool
-	KeepLoadedSeconds     int
-	TtsShowReadButton     bool
-	TtsAutoReadReply      bool
-	TtsEngine             string
-	TtsModelID            *string
-	TtsVoice              *string
-	TtsSpeed              float64
-	TtsVolume             int
-	TtsCoexistPolicy      string
-	UpdatedAt             *time.Time
+	SilenceTimeoutSeconds         int
+	UseGPU                        bool
+	KeepLoadedSeconds             int
+	TtsShowReadButton             bool
+	TtsAutoReadReply              bool
+	TtsEngine                     string
+	TtsModelID                    *string
+	TtsVoice                      *string
+	TtsSpeed                      float64
+	TtsVolume                     int
+	TtsCoexistPolicy              string
+	CustomVocabulary              []string
+	SpokenLanguages               []string
+	SummaryOutputLanguage         string
+	SummaryOutputLanguageExplicit bool
+	UpdatedAt                     *time.Time
 }
 
 // SettingsUpdate describes fields to change on Settings. Set* booleans allow
@@ -106,6 +249,11 @@ type SettingsUpdate struct {
 	TtsSpeed              *float64
 	TtsVolume             *int
 	TtsCoexistPolicy      *string
+	SetCustomVocabulary   bool
+	CustomVocabulary      []string
+	SetSpokenLanguages    bool
+	SpokenLanguages       []string
+	SummaryOutputLanguage *string
 }
 
 // SpeechResolution is the effective transcription backend for one Human Actor
@@ -147,7 +295,21 @@ func defaultVoiceSettings() Settings {
 		TtsSpeed:              DefaultTtsSpeed,
 		TtsVolume:             DefaultTtsVolume,
 		TtsCoexistPolicy:      TtsCoexistYieldToLlm,
+		CustomVocabulary:      []string{},
+		SpokenLanguages:       []string{},
+		SummaryOutputLanguage: DefaultSummaryOutputLanguage,
 	}
+}
+
+func decodeJSONStringArray(raw []byte) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	var items []string
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
+		return []string{}
+	}
+	return items
 }
 
 func validTtsEngine(engine string) bool {
@@ -208,18 +370,32 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 	if !validTtsCoexistPolicy(ttsCoexist) {
 		ttsCoexist = TtsCoexistYieldToLlm
 	}
+	summaryOutputLanguage := DefaultSummaryOutputLanguage
+	summaryOutputLanguageExplicit := false
+	if row.SummaryOutputLanguage.Valid {
+		if normalized, err := NormalizeSummaryOutputLanguage(row.SummaryOutputLanguage.String); err == nil {
+			summaryOutputLanguage = normalized
+			summaryOutputLanguageExplicit = true
+		}
+	}
+	customVocabulary := decodeJSONStringArray(row.CustomVocabulary)
+	spokenLanguages := decodeJSONStringArray(row.SpokenLanguages)
 	settings := Settings{
-		SpeechProvider:        row.SpeechProvider,
-		Language:              row.Language,
-		SilenceTimeoutSeconds: 0,
-		UseGPU:                row.UseGpu,
-		KeepLoadedSeconds:     DefaultVoiceKeepLoadedSeconds,
-		TtsShowReadButton:     row.TtsShowReadButton,
-		TtsAutoReadReply:      row.TtsAutoReadReply,
-		TtsEngine:             ttsEngine,
-		TtsSpeed:              ttsSpeed,
-		TtsVolume:             ttsVolume,
-		TtsCoexistPolicy:      ttsCoexist,
+		SpeechProvider:                row.SpeechProvider,
+		Language:                      row.Language,
+		SilenceTimeoutSeconds:         0,
+		UseGPU:                        row.UseGpu,
+		KeepLoadedSeconds:             DefaultVoiceKeepLoadedSeconds,
+		TtsShowReadButton:             row.TtsShowReadButton,
+		TtsAutoReadReply:              row.TtsAutoReadReply,
+		TtsEngine:                     ttsEngine,
+		TtsSpeed:                      ttsSpeed,
+		TtsVolume:                     ttsVolume,
+		TtsCoexistPolicy:              ttsCoexist,
+		CustomVocabulary:              customVocabulary,
+		SpokenLanguages:               spokenLanguages,
+		SummaryOutputLanguage:         summaryOutputLanguage,
+		SummaryOutputLanguageExplicit: summaryOutputLanguageExplicit,
 	}
 	if row.LocalComputerID.Valid && row.LocalComputerID.String != "" {
 		v := row.LocalComputerID.String
@@ -386,6 +562,37 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		}
 		current.TtsCoexistPolicy = policy
 	}
+	if update.SetCustomVocabulary {
+		vocab, vocabErr := NormalizeCustomVocabulary(update.CustomVocabulary)
+		if vocabErr != nil {
+			return Settings{}, vocabErr
+		}
+		current.CustomVocabulary = vocab
+	}
+	if update.SetSpokenLanguages {
+		langs, langErr := NormalizeSpokenLanguages(update.SpokenLanguages)
+		if langErr != nil {
+			return Settings{}, langErr
+		}
+		current.SpokenLanguages = langs
+	}
+	if update.SummaryOutputLanguage != nil {
+		outLang, outErr := NormalizeSummaryOutputLanguage(*update.SummaryOutputLanguage)
+		if outErr != nil {
+			return Settings{}, outErr
+		}
+		current.SummaryOutputLanguage = outLang
+		current.SummaryOutputLanguageExplicit = true
+	}
+	if current.CustomVocabulary == nil {
+		current.CustomVocabulary = []string{}
+	}
+	if current.SpokenLanguages == nil {
+		current.SpokenLanguages = []string{}
+	}
+	if current.SummaryOutputLanguage == "" {
+		current.SummaryOutputLanguage = DefaultSummaryOutputLanguage
+	}
 
 	var localComputerID pgtype.Text
 	if current.LocalComputerID != nil {
@@ -402,6 +609,18 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	var ttsVoice pgtype.Text
 	if current.TtsVoice != nil {
 		ttsVoice = pgtype.Text{String: *current.TtsVoice, Valid: true}
+	}
+	var summaryOutputLanguage pgtype.Text
+	if current.SummaryOutputLanguageExplicit {
+		summaryOutputLanguage = pgtype.Text{String: current.SummaryOutputLanguage, Valid: true}
+	}
+	vocabJSON, err := json.Marshal(current.CustomVocabulary)
+	if err != nil {
+		return Settings{}, err
+	}
+	spokenJSON, err := json.Marshal(current.SpokenLanguages)
+	if err != nil {
+		return Settings{}, err
 	}
 	row, err := s.queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
 		AccountID:             accountID,
@@ -421,6 +640,9 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		TtsSpeed:              current.TtsSpeed,
 		TtsVolume:             int32(current.TtsVolume),
 		TtsCoexistPolicy:      current.TtsCoexistPolicy,
+		CustomVocabulary:      vocabJSON,
+		SpokenLanguages:       spokenJSON,
+		SummaryOutputLanguage: summaryOutputLanguage,
 	})
 	if err != nil {
 		return Settings{}, err
@@ -590,6 +812,18 @@ func evaluateSpeechResolution(
 
 	useGPU := settings.UseGPU
 	keepLoaded := DefaultVoiceKeepLoadedSeconds
+	spokenLanguages := ResolveEffectiveSpokenLanguages(settings.SpokenLanguages, settings.Language)
+	dispatchLanguage := settings.Language
+	if len(settings.SpokenLanguages) == 1 {
+		dispatchLanguage = settings.SpokenLanguages[0]
+	} else if len(settings.SpokenLanguages) > 1 {
+		dispatchLanguage = DefaultVoiceLanguage
+	}
+	var customVocabulary []string
+	if len(settings.CustomVocabulary) > 0 {
+		customVocabulary = make([]string, len(settings.CustomVocabulary))
+		copy(customVocabulary, settings.CustomVocabulary)
+	}
 	switch res.ActiveSpeechProvider {
 	case "local":
 		res.PreloadLocalSpeech = chosenComputerID != "" && chosenSnapshot.canPreloadSpeech(now)
@@ -597,7 +831,9 @@ func evaluateSpeechResolution(
 			Provider:          "local",
 			ComputerID:        chosenComputerID,
 			ModelID:           chosenModelID,
-			Language:          settings.Language,
+			Language:          dispatchLanguage,
+			SpokenLanguages:   spokenLanguages,
+			CustomVocabulary:  customVocabulary,
 			UseGPU:            &useGPU,
 			KeepLoadedSeconds: &keepLoaded,
 			TenantID:          tenantID,
@@ -605,8 +841,10 @@ func evaluateSpeechResolution(
 		}
 	case "cloud":
 		res.Dispatch = &voicemedia.SpeechDispatchConfig{
-			Provider: "cloud",
-			Language: settings.Language,
+			Provider:         "cloud",
+			Language:         dispatchLanguage,
+			SpokenLanguages:  spokenLanguages,
+			CustomVocabulary: customVocabulary,
 		}
 	}
 	return res

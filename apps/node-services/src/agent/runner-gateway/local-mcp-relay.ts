@@ -4,12 +4,9 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import type { LookupAllOptions, LookupOneOptions } from "node:dns";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 
 import type { LocalMcpRelayDescriptor } from "@linger/wire-contracts/runner-gateway/types";
-import { Agent } from "undici";
+import { Agent, type Dispatcher } from "undici";
 
 import type { LocalMcpRelayRunIdentity } from "./runner-gateway.js";
 import {
@@ -20,19 +17,29 @@ import {
 import { isRecord } from "@linger/service-kit";
 import {
   isPublicIpAddress,
-  normalizeHost,
   validatePublicHostSyntax,
 } from "@linger/service-kit/netaddr";
 import {
   AIRGAP_ERROR_CODE,
+  AirgapBlockedError,
   isAirgapPermittedUrl,
 } from "@linger/service-kit/airgap";
 import {
-  isNodeAirgapEnabled,
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
   recordNodeAirgapBlocked,
 } from "../../airgap-runtime.js";
+import {
+  createAirgapGuardedLookup,
+  createSsrfGuardedLookup,
+  defaultRelayDnsLookup,
+  isAirgapError,
+  wrapDispatcherWithAirgapGuard,
+  type LocalMcpRelayDnsLookup,
+} from "./local-mcp-relay-network.js";
 
 export { isPublicIpAddress };
+export type { LocalMcpRelayDnsLookup };
 
 export interface LocalMcpRelayServer {
   readonly mcpId?: string;
@@ -154,15 +161,16 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
   readonly #authorizer: LocalMcpRelayOperationAuthorizer;
   readonly #auditLog: AgentLogger;
   // Node 26.5.0's bundled Undici can queue POST bodies behind an open HTTP/2
-  // subscription. Use the pinned, fixed client for this relay only.
-  readonly #upstreamDispatcher = new Agent({ allowH2: true });
+  // subscription. Use the pinned, fixed client for this relay only, guarded at
+  // both dispatch time and connect-time lookup for Air-Gapped Mode.
+  readonly #upstreamAgent: Agent;
   // External MCP targets with enforceSsrf use a dedicated dispatcher whose
-  // dial-time DNS lookup validates every resolved IP once, closing DNS
-  // rebinding TOCTOU windows.
-  readonly #ssrfUpstreamDispatcher = new Agent({
-    allowH2: true,
-    connect: { lookup: ssrfGuardedLookup },
-  });
+  // dial-time DNS lookup validates every resolved IP once and enforces Airgap,
+  // closing DNS rebinding and dial-time TOCTOU windows.
+  readonly #ssrfUpstreamAgent: Agent;
+  readonly #upstreamDispatcher: Dispatcher;
+  readonly #ssrfUpstreamDispatcher: Dispatcher;
+  readonly #offAirgap: () => void;
   readonly #authorities = new Map<string, RelayAuthority>();
   readonly #runAuthorities = new Map<string, Set<string>>();
   readonly #operationActiveRequests = new Map<string, number>();
@@ -178,10 +186,40 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
     auditLog?: AgentLogger;
     maxActiveRequestsPerOperation?: number;
     maxActiveRequests?: number;
+    dnsLookup?: LocalMcpRelayDnsLookup;
   }) {
     this.#publicOrigin = parsePublicOrigin(options.publicOrigin);
     this.#authorizer = options.authorizer;
     this.#auditLog = options.auditLog ?? createAgentLogger();
+    const dnsLookup = options.dnsLookup ?? defaultRelayDnsLookup;
+    this.#upstreamAgent = new Agent({
+      allowH2: true,
+      connect: { lookup: createAirgapGuardedLookup(dnsLookup) },
+    });
+    this.#ssrfUpstreamAgent = new Agent({
+      allowH2: true,
+      connect: { lookup: createSsrfGuardedLookup(dnsLookup) },
+    });
+    this.#upstreamDispatcher = wrapDispatcherWithAirgapGuard(
+      this.#upstreamAgent,
+    );
+    this.#ssrfUpstreamDispatcher = wrapDispatcherWithAirgapGuard(
+      this.#ssrfUpstreamAgent,
+    );
+    this.#offAirgap = onNodeAirgapChange((blocking) => {
+      if (!blocking) return;
+      for (const authority of this.#authorities.values()) {
+        if (!isAirgapPermittedUrl(authority.target.toString())) {
+          for (const controller of authority.activeControllers) {
+            controller.abort(
+              new AirgapBlockedError(
+                "Air-Gapped Mode is active: remote MCP relay stream aborted.",
+              ),
+            );
+          }
+        }
+      }
+    });
     this.#maxActiveRequestsPerOperation = positiveIntegerOrDefault(
       options.maxActiveRequestsPerOperation,
       MAX_ACTIVE_REQUESTS_PER_OPERATION,
@@ -339,14 +377,15 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
+    this.#offAirgap();
     for (const authority of this.#authorities.values()) {
       for (const controller of authority.activeControllers) controller.abort();
     }
     this.#authorities.clear();
     this.#runAuthorities.clear();
     this.#closePromise = Promise.all([
-      this.#upstreamDispatcher.destroy(),
-      this.#ssrfUpstreamDispatcher.destroy(),
+      this.#upstreamAgent.destroy(),
+      this.#ssrfUpstreamAgent.destroy(),
     ]).then(() => undefined);
     return this.#closePromise;
   }
@@ -563,7 +602,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
         typeof authority.target === "string"
           ? authority.target
           : authority.target.toString();
-      if (isNodeAirgapEnabled() && !isAirgapPermittedUrl(targetUrl)) {
+      if (isNodeAirgapBlockingOutbound() && !isAirgapPermittedUrl(targetUrl)) {
         let targetHost = "unknown";
         try {
           targetHost = new URL(targetUrl).hostname || "unknown";
@@ -597,7 +636,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
         authority.expiresAt - Date.now(),
       );
       upstreamStartedAt = performance.now();
-      const upstreamRequest: RequestInit & { dispatcher: Agent } = {
+      const upstreamRequest: RequestInit & { dispatcher: Dispatcher } = {
         dispatcher: authority.enforceSsrf
           ? this.#ssrfUpstreamDispatcher
           : this.#upstreamDispatcher,
@@ -662,20 +701,38 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
           headers: responseHeaders,
         },
       );
-    } catch {
+    } catch (error) {
       if (upstreamStartedAt !== undefined) {
         upstreamMs = Math.round(performance.now() - upstreamStartedAt);
       }
+      const airgapBlocked =
+        isAirgapError(error) ||
+        (isNodeAirgapBlockingOutbound() &&
+          !isAirgapPermittedUrl(authority.target.toString()));
       const canceled =
-        request.signal.aborted || requestController.signal.aborted;
+        !airgapBlocked &&
+        (request.signal.aborted || requestController.signal.aborted);
       finishAudit(
         uniformAuditOutcomes(
           auditedToolCalls,
           canceled ? "canceled" : "failed",
-          canceled ? 499 : 502,
+          airgapBlocked ? 503 : canceled ? 499 : 502,
         ),
       );
       releaseRequest();
+      if (airgapBlocked) {
+        logRequestTiming(503, "failed");
+        return Response.json(
+          {
+            error: {
+              code: AIRGAP_ERROR_CODE,
+              message:
+                "Air-Gapped Mode is active: remote MCP servers are blocked. Only strict loopback MCP servers are permitted.",
+            },
+          },
+          { status: 503 },
+        );
+      }
       logRequestTiming(502, canceled ? "canceled" : "failed");
       return relayError(502, "Local MCP Relay upstream request failed");
     }
@@ -1091,83 +1148,6 @@ const parseRelayTarget = (value: string, enforceSsrf = false): URL => {
     }
   }
   return url;
-};
-
-type SsrfLookupCallback = (
-  err: NodeJS.ErrnoException | null,
-  address: string | { address: string; family: number }[],
-  family?: number,
-) => void;
-
-const ssrfGuardedLookup = (
-  hostname: string,
-  options: LookupOneOptions | LookupAllOptions,
-  callback: SsrfLookupCallback,
-): void => {
-  const ssrfErr = validatePublicHostSyntax(hostname);
-  if (ssrfErr !== undefined) {
-    callback(
-      new Error(
-        `External MCP Relay target host is blocked by SSRF policy: ${ssrfErr}`,
-      ),
-      "",
-    );
-    return;
-  }
-  const host = normalizeHost(hostname);
-  const ipVersion = isIP(host);
-  if (ipVersion !== 0) {
-    if (!isPublicIpAddress(host)) {
-      callback(
-        new Error("External MCP Relay target IP is blocked by SSRF policy"),
-        "",
-      );
-      return;
-    }
-    if (options.all) {
-      callback(null, [{ address: host, family: ipVersion }]);
-    } else {
-      callback(null, host, ipVersion);
-    }
-    return;
-  }
-  void lookup(host, { all: true, verbatim: true })
-    .then((records) => {
-      if (records.length === 0) {
-        callback(new Error("External MCP Relay target did not resolve"), "");
-        return;
-      }
-      for (const record of records) {
-        if (!isPublicIpAddress(record.address)) {
-          callback(
-            new Error("External MCP Relay resolved to a non-public IP address"),
-            "",
-          );
-          return;
-        }
-      }
-      const requestedFamily =
-        typeof options.family === "number" ? options.family : 0;
-      const filtered =
-        requestedFamily === 4 || requestedFamily === 6
-          ? records.filter((r) => r.family === requestedFamily)
-          : records;
-      if (filtered.length === 0) {
-        callback(new Error("External MCP Relay target did not resolve"), "");
-        return;
-      }
-      if (options.all) {
-        callback(
-          null,
-          filtered.map((r) => ({ address: r.address, family: r.family })),
-        );
-      } else {
-        callback(null, filtered[0]!.address, filtered[0]!.family);
-      }
-    })
-    .catch((error: unknown) => {
-      callback(error instanceof Error ? error : new Error(String(error)), "");
-    });
 };
 
 const bearerToken = (value: string | null): string | undefined => {

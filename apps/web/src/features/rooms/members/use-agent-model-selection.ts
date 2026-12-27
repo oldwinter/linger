@@ -26,22 +26,14 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { chatUxMessages } from "../chat/chat-ux-lingerx/chat-ux-lingerx.messages";
-import { composerMessages } from "../chat/composer.messages";
 import { agentRuntimeMessages } from "./agent-runtime.messages";
+import {
+  reasoningEffortLabel,
+  reasoningEffortMessages,
+} from "./reasoning-effort-label";
 import { runtimeModelLabel } from "./runtime-model-label";
 
-export const reasoningEffortMessages: Readonly<Record<string, Message>> = {
-  off: composerMessages.effortOff,
-  none: composerMessages.effortNone,
-  minimal: composerMessages.effortMinimal,
-  low: composerMessages.effortLow,
-  medium: composerMessages.effortMedium,
-  high: composerMessages.effortHigh,
-  xhigh: composerMessages.effortExtraHigh,
-  max: composerMessages.effortMaximum,
-  ultra: composerMessages.effortUltra,
-  persistent: composerMessages.effortPersistent,
-};
+export { reasoningEffortLabel, reasoningEffortMessages };
 
 const fidelityMessages: Readonly<
   Record<NonNullable<LocalModel["quant_fidelity"]>, Message<string>>
@@ -52,19 +44,6 @@ const fidelityMessages: Readonly<
   near_lossless: agentRuntimeMessages.quantFidelityNearLossless,
   ultra_compact: agentRuntimeMessages.quantFidelityUltraCompact,
 };
-
-/** The effort's name; a component passes its own `t` to follow the language. */
-export function reasoningEffortLabel(
-  value: TeamHubAgentReasoningEffort,
-  t: Translate = translate,
-) {
-  const message = Object.hasOwn(reasoningEffortMessages, value)
-    ? reasoningEffortMessages[value]
-    : undefined;
-  if (message) return t(message);
-  const words = value.replace(/[_-]+/g, " ").trim();
-  return words ? words.charAt(0).toUpperCase() + words.slice(1) : value;
-}
 
 const MAX_SHORT_EFFORT_CODE_POINTS = 20;
 

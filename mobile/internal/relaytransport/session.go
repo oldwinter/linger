@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -18,10 +19,11 @@ import (
 )
 
 const (
-	defaultHandshakeTimeout  = 10 * time.Second
-	defaultWriteTimeout      = 30 * time.Second
-	defaultKeepaliveInterval = 25 * time.Second
-	sendQueueDepth           = 256
+	defaultHandshakeTimeout   = 10 * time.Second
+	defaultWriteTimeout       = 30 * time.Second
+	keepalivePingWriteTimeout = 2 * time.Second
+	defaultKeepaliveInterval  = 25 * time.Second
+	sendQueueDepth            = 256
 )
 
 // HelloPayload is sent encrypted inside Noise_XK message 3 to either pair a
@@ -204,33 +206,50 @@ type DialConfig struct {
 	// OnRevoked is invoked when the session terminates because the host revoked
 	// or no longer recognizes this phone (PHONE_REMOVED or PHONE_UNKNOWN).
 	OnRevoked func(error)
+	// OnClosed is invoked synchronously during session shutdown (strictly outside
+	// s.mu and before Closed() unblocks) so Transport can clear its active session
+	// pointer and advance routeSeq immediately.
+	OnClosed func(*Session)
 }
 
 // Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
 // Mobile Gateway. It implements http.RoundTripper and is safe for concurrent use.
 type Session struct {
-	wire         Wire
-	send         *noise.CipherState
-	recv         *noise.CipherState
-	welcome      WelcomePayload
-	routeLabel   string
-	endpoint     string
-	onApproved   func()
-	onRTTUpdated func(time.Duration)
-	onRevoked    func(error)
+	wire               Wire
+	send               *noise.CipherState
+	recv               *noise.CipherState
+	welcome            WelcomePayload
+	routeLabel         string
+	endpoint           string
+	onApproved         func()
+	onRTTUpdated       func(time.Duration)
+	onRevoked          func(error)
+	onClosed           func(*Session)
+	onClosedDone       chan struct{}
+	revocationNotified atomic.Bool
+	installedSeqVal    atomic.Uint64
+	superseded         atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	closed chan struct{}
 
-	out    chan []byte
-	urgent chan []byte
+	out         chan []byte
+	urgent      chan []byte
+	keepaliveCh chan uint64
+	suspendCh   chan struct{}
+
+	// pingWriteMu fences bounded keepalive ping wire writes against SetSuspended(true).
+	// Strict acyclic lock order: Transport.mu -> Session.pingWriteMu -> Session.mu.
+	pingWriteMu sync.Mutex
 
 	mu               sync.Mutex
 	nextStreamID     uint32
 	streams          map[uint32]*clientStream
 	closing          bool
 	closeErr         error
+	suspended        bool
+	suspendGen       uint64
 	pending          bool
 	confirmationCode string
 	approvedCh       chan struct{}
@@ -353,11 +372,15 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		onApproved:       cfg.OnApproved,
 		onRTTUpdated:     cfg.OnRTTUpdated,
 		onRevoked:        cfg.OnRevoked,
+		onClosed:         cfg.OnClosed,
+		onClosedDone:     make(chan struct{}),
 		ctx:              sessionCtx,
 		cancel:           sessionCancel,
 		closed:           make(chan struct{}),
 		out:              make(chan []byte, sendQueueDepth),
 		urgent:           make(chan []byte, sendQueueDepth),
+		keepaliveCh:      make(chan uint64, 1),
+		suspendCh:        make(chan struct{}, 1),
 		nextStreamID:     1,
 		streams:          make(map[uint32]*clientStream),
 		pending:          welcome.Type == "pending",
@@ -438,18 +461,83 @@ func (s *Session) WaitApproved(ctx context.Context) error {
 // Closed returns a channel that closes when the session terminates.
 func (s *Session) Closed() <-chan struct{} { return s.closed }
 
+type peerCloseReporter interface {
+	PeerCloseErr() error
+}
+
+type peerCloseSignal interface {
+	PeerCloseSeen() <-chan struct{}
+}
+
+func wirePeerCloseErr(w Wire) error {
+	if r, ok := w.(peerCloseReporter); ok {
+		return r.PeerCloseErr()
+	}
+	return nil
+}
+
+func wirePeerCloseSeen(w Wire) <-chan struct{} {
+	if s, ok := w.(peerCloseSignal); ok {
+		return s.PeerCloseSeen()
+	}
+	return nil
+}
+
+func (s *Session) setInstalledSeq(seq uint64) {
+	if s != nil {
+		s.installedSeqVal.Store(seq)
+	}
+}
+
+func (s *Session) installedSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.installedSeqVal.Load()
+}
+
+func (s *Session) markSuperseded() {
+	if s != nil {
+		s.superseded.Store(true)
+	}
+}
+
+func (s *Session) isSuperseded() bool {
+	if s == nil {
+		return false
+	}
+	return s.superseded.Load()
+}
+
+func (s *Session) claimRevocationNotified() bool {
+	if s == nil {
+		return false
+	}
+	return s.revocationNotified.CompareAndSwap(false, true)
+}
+
 // Err returns the session termination cause once closed, or nil while open.
 func (s *Session) Err() error {
 	s.mu.Lock()
 	err := s.closeErr
 	s.mu.Unlock()
+	if IsPhoneRevokedError(err) {
+		return err
+	}
+	if !s.isSuperseded() {
+		if pe := wirePeerCloseErr(s.wire); IsPhoneRevokedError(pe) {
+			return pe
+		}
+	}
 	if err != nil {
 		return err
 	}
 	select {
 	case <-s.closed:
-		if cause := context.Cause(s.ctx); cause != nil {
-			return cause
+		if s.ctx != nil {
+			if cause := context.Cause(s.ctx); cause != nil {
+				return cause
+			}
 		}
 		return ErrSessionClosed
 	default:
@@ -470,6 +558,87 @@ func (s *Session) RTT() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastRTT
+}
+
+// SetSuspended pauses periodic Noise_XK keepalive pings while suspended (for
+// example during Android Doze or iOS backgrounding) and resumes them promptly
+// on foreground return without triggering a stale keepalive timeout.
+func (s *Session) SetSuspended(suspended bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := s.suspended != suspended
+	if changed {
+		s.suspended = suspended
+		s.suspendGen++
+	}
+	if suspended {
+		// Clear any in-flight ping timestamp and discard any queued keepalive
+		// ping so prolonged OS sleep never emits post-suspend pings or triggers
+		// a false keepalive timeout upon resume.
+		s.pendingPingAt = time.Time{}
+		select {
+		case <-s.keepaliveCh:
+		default:
+		}
+	}
+	s.mu.Unlock()
+	if suspended {
+		// Fence any in-flight bounded keepalive ping write that passed the
+		// (suspended, suspendGen) check just before SetSuspended(true) ran.
+		// s.mu is NOT held here, preserving strict lock order pingWriteMu -> s.mu.
+		s.pingWriteMu.Lock()
+		s.pingWriteMu.Unlock()
+	}
+	if !changed {
+		return
+	}
+	select {
+	case s.suspendCh <- struct{}{}:
+	default:
+	}
+}
+
+// Suspended reports whether periodic keepalives are currently paused.
+func (s *Session) Suspended() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspended
+}
+
+func (s *Session) keepaliveSnapshot() (bool, uint64) {
+	if s == nil {
+		return true, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspended, s.suspendGen
+}
+
+// pingIfGeneration queues a keepalive ping strictly if the session is still
+// unsuspended at expectedGen. writeLoop re-checks (s.suspended, s.suspendGen)
+// under s.mu before arming pendingPingAt or encrypting the ping frame, so a
+// racing keepalive tick can never emit a ping or re-arm pendingPingAt after
+// SetSuspended(true) returns.
+func (s *Session) pingIfGeneration(expectedGen uint64) error {
+	if s == nil {
+		return ErrSessionClosed
+	}
+	s.mu.Lock()
+	if s.closing || s.suspended || s.suspendGen != expectedGen {
+		s.mu.Unlock()
+		return nil
+	}
+	select {
+	case s.keepaliveCh <- expectedGen:
+	default:
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // Ping sends a control-stream ping immediately and starts a live RTT timer.
@@ -582,6 +751,9 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 	}
 	err := s.readLoop()
 	s.shutdown(err)
+	if s.onClosedDone != nil {
+		<-s.onClosedDone
+	}
 	<-writeDone
 	if keepaliveDone != nil {
 		<-keepaliveDone
@@ -590,16 +762,63 @@ func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 }
 
 func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var tickC <-chan time.Time
+
+	startTicker := func() {
+		if ticker == nil {
+			ticker = time.NewTicker(interval)
+			tickC = ticker.C
+		}
+	}
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+			tickC = nil
+		}
+	}
+	defer stopTicker()
+
+	wasSuspended, _ := s.keepaliveSnapshot()
+	if !wasSuspended {
+		startTicker()
+	}
+
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-s.suspendCh:
+			suspended, gen := s.keepaliveSnapshot()
+			if suspended {
+				stopTicker()
+				wasSuspended = true
+				continue
+			}
+			if wasSuspended {
+				s.mu.Lock()
+				if !s.suspended && s.suspendGen == gen {
+					s.pendingPingAt = time.Time{}
+				}
+				s.mu.Unlock()
+				wasSuspended = false
+				startTicker()
+				_ = s.pingIfGeneration(gen)
+			} else {
+				startTicker()
+			}
+		case <-tickC:
+			suspended, gen := s.keepaliveSnapshot()
+			if suspended {
+				stopTicker()
+				wasSuspended = true
+				continue
+			}
 			if timeout > 0 {
 				s.mu.Lock()
-				timedOut := !s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout
+				timedOut := !s.suspended && s.suspendGen == gen &&
+					!s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout
 				s.mu.Unlock()
 				if timedOut {
 					s.shutdown(context.DeadlineExceeded)
@@ -607,7 +826,7 @@ func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
 					return
 				}
 			}
-			_ = s.Ping(s.ctx)
+			_ = s.pingIfGeneration(gen)
 		}
 	}
 }
@@ -616,8 +835,25 @@ func (s *Session) shutdown(cause error) {
 	if cause == nil {
 		cause = ErrSessionClosed
 	}
+	if !IsPhoneRevokedError(cause) && !s.isSuperseded() {
+		if pe := wirePeerCloseErr(s.wire); IsPhoneRevokedError(pe) {
+			cause = pe
+		}
+	}
 	s.mu.Lock()
 	if s.closing {
+		// If writeLoop locked a local write error while readLoop was still
+		// finishing a slow peer Close handler, preserve and deliver an
+		// authoritative peer 4403 revocation once readLoop returns it.
+		if IsPhoneRevokedError(cause) && !IsPhoneRevokedError(s.closeErr) && !s.isSuperseded() {
+			s.closeErr = cause
+			onRevoked := s.onRevoked
+			s.mu.Unlock()
+			if onRevoked != nil {
+				onRevoked(cause)
+			}
+			return
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -629,8 +865,17 @@ func (s *Session) shutdown(cause error) {
 	}
 	s.streams = make(map[uint32]*clientStream)
 	onRevoked := s.onRevoked
+	onClosed := s.onClosed
 	s.mu.Unlock()
 
+	func() {
+		if s.onClosedDone != nil {
+			defer close(s.onClosedDone)
+		}
+		if onClosed != nil {
+			onClosed(s)
+		}
+	}()
 	if onRevoked != nil && IsPhoneRevokedError(cause) {
 		onRevoked(cause)
 	}
@@ -641,20 +886,57 @@ func (s *Session) shutdown(cause error) {
 }
 
 func (s *Session) writeLoop() {
+	pingFrame, _ := EncodeFrame(FrameControl, ControlStream, []byte(`{"type":"ping"}`))
 	for {
 		if s.ctx.Err() != nil {
 			return
 		}
-		var plaintext []byte
+		var (
+			plaintext []byte
+			pingGen   uint64
+			isPing    bool
+		)
 		select {
 		case plaintext = <-s.urgent:
+		case pingGen = <-s.keepaliveCh:
+			isPing = true
 		default:
 			select {
 			case <-s.ctx.Done():
 				return
 			case plaintext = <-s.urgent:
+			case pingGen = <-s.keepaliveCh:
+				isPing = true
 			case plaintext = <-s.out:
 			}
+		}
+		if isPing {
+			s.pingWriteMu.Lock()
+			s.mu.Lock()
+			if s.closing || s.suspended || s.suspendGen != pingGen {
+				s.mu.Unlock()
+				s.pingWriteMu.Unlock()
+				continue
+			}
+			if s.pendingPingAt.IsZero() {
+				s.pendingPingAt = time.Now()
+			}
+			s.mu.Unlock()
+			ciphertext, err := s.send.Encrypt(nil, nil, pingFrame)
+			if err != nil {
+				s.pingWriteMu.Unlock()
+				s.shutdown(fmt.Errorf("encrypt frame: %w", err))
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, keepalivePingWriteTimeout)
+			err = s.wire.Write(ctx, ciphertext)
+			cancel()
+			s.pingWriteMu.Unlock()
+			if err != nil {
+				s.shutdownFromWriteErr(err)
+				return
+			}
+			continue
 		}
 		ciphertext, err := s.send.Encrypt(nil, nil, plaintext)
 		if err != nil {
@@ -665,9 +947,41 @@ func (s *Session) writeLoop() {
 		err = s.wire.Write(ctx, ciphertext)
 		cancel()
 		if err != nil {
-			s.shutdown(fmt.Errorf("write frame: %w", err))
+			s.shutdownFromWriteErr(err)
 			return
 		}
+	}
+}
+
+func (s *Session) shutdownFromWriteErr(err error) {
+	// Immediately honor a peer Close frame already recorded by WSWire's
+	// SetCloseHandler before waiting on any timer (0ms latency even if the
+	// Close-ack handler itself takes >50ms).
+	if pe := wirePeerCloseErr(s.wire); pe != nil {
+		s.shutdown(pe)
+		return
+	}
+	peerSeen := wirePeerCloseSeen(s.wire)
+	// Otherwise give readLoop a brief bounded window to observe a buffered peer
+	// Close frame (e.g. 4403 PHONE_REMOVED / PHONE_UNKNOWN) before canceling
+	// s.ctx with a local write error.
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-peerSeen:
+		if pe := wirePeerCloseErr(s.wire); pe != nil {
+			s.shutdown(pe)
+			return
+		}
+		s.shutdown(fmt.Errorf("write frame: %w", err))
+	case <-timer.C:
+		if pe := wirePeerCloseErr(s.wire); pe != nil {
+			s.shutdown(pe)
+			return
+		}
+		s.shutdown(fmt.Errorf("write frame: %w", err))
 	}
 }
 

@@ -1599,6 +1599,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         openPath: (filePath) => shell.openPath(filePath),
         openExternal,
         openFileWithXdg: openSafeArtifactFileWithXdg,
+        renderHtmlToPdf,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
       agentPackages: createWindowAgentPackages(

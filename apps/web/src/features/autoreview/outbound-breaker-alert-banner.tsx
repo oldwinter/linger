@@ -2,7 +2,8 @@ import { RefreshIcon, ShieldAlertIcon } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Translate } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import type { AutoReviewBreakerAlert } from "./api";
@@ -10,7 +11,7 @@ import { autoreviewMessages as m } from "./autoreview.messages";
 
 function describeBreakerReason(
   alert: AutoReviewBreakerAlert,
-  t: ReturnType<typeof useT>,
+  t: Translate,
 ): string {
   switch (alert.reason) {
     case "minute_quota_exceeded":
@@ -52,7 +53,8 @@ export function OutboundBreakerAlertBanner({
   onResetAll,
   onResetTarget,
 }: OutboundBreakerAlertBannerProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const safeAlerts = Array.isArray(alerts)
     ? alerts.filter(
         (alert): alert is AutoReviewBreakerAlert =>
@@ -100,7 +102,9 @@ export function OutboundBreakerAlertBanner({
                 {t(m.breakerAlertBody, {
                   reason: describeBreakerReason(alert, t),
                   target: alert.target,
-                  until: formatDateTime(alert.cooldown_until),
+                  until:
+                    formatDateTime(alert.cooldown_until, undefined, locale) ||
+                    "—",
                 })}
               </p>
             </div>

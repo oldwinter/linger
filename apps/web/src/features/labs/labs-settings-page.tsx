@@ -25,6 +25,7 @@ import {
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
+import { compactAriaTarget } from "@/lib/aria-target";
 
 import {
   EXPERIMENTAL_FEATURES,
@@ -251,6 +252,7 @@ function ExperimentalFeatureRow({
   const t = useT();
   const presentation = FEATURE_PRESENTATION[feature.id];
   const title = t(presentation.title);
+  const targetTitle = compactAriaTarget(title);
   const stageBadge =
     feature.stage === "diagnostic" ? t(m.badgeDiagnostic) : t(m.badgePreview);
   const scopeLabel = t(platformScopeMessage(feature.platforms));
@@ -285,7 +287,11 @@ function ExperimentalFeatureRow({
     >
       {openPath ? (
         <Link
-          aria-label={t(a11y.openLabFeatureTarget, { feature: title })}
+          aria-label={
+            targetTitle
+              ? t(a11y.openLabFeatureTarget, { feature: targetTitle })
+              : t(m.openFeature)
+          }
           className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={openPath}
         >
@@ -294,7 +300,7 @@ function ExperimentalFeatureRow({
         </Link>
       ) : null}
       <input
-        aria-label={title}
+        aria-label={targetTitle || feature.id}
         checked={checked}
         className="agent-connector-switch"
         data-testid={`lab-toggle-${feature.id}`}

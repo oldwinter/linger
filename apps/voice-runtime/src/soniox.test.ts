@@ -8,6 +8,7 @@ import {
   SonioxASRStream,
   sonioxRealtimeSessionConfig,
 } from "./soniox.js";
+import { resolveSonioxLanguageHints } from "./voice-dispatch-metadata.js";
 import { voiceTrackFailureCode } from "./livekit-worker.js";
 import { VoiceFailure } from "./voice-failure.js";
 
@@ -152,6 +153,22 @@ describe("Soniox streaming", () => {
         languageHints: ["zh", "en"],
       }).language_hints,
     ).toEqual(["zh", "en"]);
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        languageHints: ["zh", "en"],
+        customVocabulary: ["oMLX", "LingerX", "Noise_XK"],
+      }),
+    ).toMatchObject({
+      language_hints: ["zh", "en"],
+      context: { terms: ["oMLX", "LingerX", "Noise_XK"] },
+    });
+    expect(
+      sonioxRealtimeSessionConfig({
+        model: "stt-rt-v6",
+        customVocabulary: [],
+      }),
+    ).not.toHaveProperty("context");
   });
 
   it("sends session config then PCM and finalizes on endpoint", async () => {
@@ -957,5 +974,44 @@ describe("Soniox streaming", () => {
       await reading.catch(() => undefined);
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("omits Soniox language_hints when cloud speech metadata has empty spoken_languages and language=auto", () => {
+    const emptyHints = resolveSonioxLanguageHints(
+      { provider: "cloud", language: "auto", customVocabulary: ["oMLX"] },
+      ["zh", "en"],
+    );
+    expect(emptyHints).toBeUndefined();
+    const cfg = sonioxRealtimeSessionConfig({
+      model: "stt-rt-v6",
+      languageHints: emptyHints,
+      customVocabulary: [
+        "oMLX",
+        "c1\u0085term",
+        "bidi\u202eterm",
+        "isolate\u2066term",
+        "lrm\u200eterm",
+        "alm\u061cterm",
+        "line\u2028sep",
+        "para\u2029sep",
+        "LingerX",
+      ],
+    });
+    expect(cfg).not.toHaveProperty("language_hints");
+    expect(cfg).toHaveProperty("context", { terms: ["oMLX", "LingerX"] });
+
+    // Explicit spoken_languages propagate cleanly.
+    expect(
+      resolveSonioxLanguageHints(
+        { provider: "cloud", spokenLanguages: ["ja", "en"] },
+        ["zh", "en"],
+      ),
+    ).toEqual(["ja", "en"]);
+
+    // Legacy absent speech metadata retains fallback defaults.
+    expect(resolveSonioxLanguageHints(undefined, ["zh", "en"])).toEqual([
+      "zh",
+      "en",
+    ]);
   });
 });
