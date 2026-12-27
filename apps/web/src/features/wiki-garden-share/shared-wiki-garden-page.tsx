@@ -41,27 +41,32 @@ type AskHistoryMessage =
 
 const GARDEN_TOKEN_PATTERN = /^garden_share_[A-Za-z0-9_-]{43}$/u;
 
-const GARDEN_COLLECTION_MESSAGES: Readonly<Record<string, Message<string>>> = {
-  adrs: wikiMessages.adrs,
-  clients: wikiMessages.companies,
-  companies: wikiMessages.companies,
-  contacts: wikiMessages.people,
-  ideas: wikiMessages.ideas,
-  people: wikiMessages.people,
-  projects: wikiMessages.projects,
-  runbooks: wikiMessages.runbooks,
-  topics: wikiMessages.topics,
-};
+const GARDEN_COLLECTION_MESSAGES: ReadonlyMap<
+  string,
+  Message<string>
+> = new Map<string, Message<string>>([
+  ["adrs", wikiMessages.adrs],
+  ["clients", wikiMessages.companies],
+  ["companies", wikiMessages.companies],
+  ["contacts", wikiMessages.people],
+  ["ideas", wikiMessages.ideas],
+  ["people", wikiMessages.people],
+  ["projects", wikiMessages.projects],
+  ["runbooks", wikiMessages.runbooks],
+  ["topics", wikiMessages.topics],
+]);
 
 function formatGardenCollectionLabel(collection: string, t: Translate): string {
   const trimmed = collection.trim();
   if (!trimmed) return "";
   const normalized = trimmed.toLowerCase();
-  const known = GARDEN_COLLECTION_MESSAGES[normalized];
+  const known = GARDEN_COLLECTION_MESSAGES.get(normalized);
   if (known) return t(known);
   if (/^[a-z0-9_-]+$/iu.test(trimmed)) {
     return trimmed
       .replace(/[-_]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim()
       .replace(/\b\w/gu, (char) => char.toUpperCase());
   }
   return trimmed;
@@ -469,15 +474,20 @@ function SharedGardenSurface({ token }: { token: string }) {
                                 page.title.trim()) ||
                                 page.slug}
                             </span>
-                            {typeof page.collection === "string" &&
-                            page.collection.trim() ? (
-                              <span className="mt-0.5 truncate text-[11px] text-app-muted">
-                                {formatGardenCollectionLabel(
-                                  page.collection,
-                                  t,
-                                )}
-                              </span>
-                            ) : null}
+                            {(() => {
+                              const collectionLabel =
+                                typeof page.collection === "string"
+                                  ? formatGardenCollectionLabel(
+                                      page.collection,
+                                      t,
+                                    )
+                                  : "";
+                              return collectionLabel ? (
+                                <span className="mt-0.5 truncate text-[11px] text-app-muted">
+                                  {collectionLabel}
+                                </span>
+                              ) : null;
+                            })()}
                           </button>
                         </li>
                       );
@@ -508,20 +518,23 @@ function SharedGardenSurface({ token }: { token: string }) {
                 ) : null}
                 {activePage ? (
                   <article>
-                    {typeof activePage.collection === "string" &&
-                    activePage.collection.trim() ? (
-                      <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
-                        <span className="inline-flex items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink">
-                          <Icon icon={BookOpen02Icon} size={12} />
-                          <span>
-                            {formatGardenCollectionLabel(
+                    {(() => {
+                      const activeCollectionLabel =
+                        typeof activePage.collection === "string"
+                          ? formatGardenCollectionLabel(
                               activePage.collection,
                               t,
-                            )}
+                            )
+                          : "";
+                      return activeCollectionLabel ? (
+                        <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-app-muted">
+                          <span className="inline-flex items-center gap-1 rounded-md border border-app-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink">
+                            <Icon icon={BookOpen02Icon} size={12} />
+                            <span>{activeCollectionLabel}</span>
                           </span>
-                        </span>
-                      </div>
-                    ) : null}
+                        </div>
+                      ) : null;
+                    })()}
 
                     <SharedWikiGardenMarkdown
                       approvedSlugs={approvedSlugs}

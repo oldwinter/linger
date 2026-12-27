@@ -769,4 +769,155 @@ describe("Bilingual i18n labels regression coverage (Refs #2171)", () => {
       i18nLabelsShard.autoreviewCategories.surfaceTool,
     );
   });
+
+  it("resists Object.prototype keys and delimiter-only inputs without TypeError or function Object leakage", async () => {
+    const prototypeAndDelimiterCategories = [
+      "constructor",
+      "Constructor",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "constructor.foo",
+      "__proto__.bar",
+      "connected_app.linear.constructor",
+      "connected_app.linear.__proto__",
+      "connected_app.constructor.read",
+      "tool.constructor",
+      "tool.toString",
+    ];
+
+    for (const lang of ["en", "zh-CN"] as const) {
+      if (lang === "zh-CN") {
+        await setLanguage("zh-CN");
+      } else {
+        resetLanguageForTest();
+      }
+      for (const raw of prototypeAndDelimiterCategories) {
+        const formatted = formatAutoreviewCategoryLabel(raw, translate);
+        expect(formatted.trim().length).toBeGreaterThan(0);
+        expect(formatted).not.toContain("function Object");
+        expect(formatted).not.toContain("[native code]");
+      }
+      const expectedUnknown =
+        lang === "zh-CN"
+          ? i18nLabelsShard.autoreviewCategories.unknownCategory
+          : "Action category";
+      const expectedShell =
+        lang === "zh-CN"
+          ? i18nLabelsShard.autoreviewCategories.surfaceShell
+          : "Shell";
+      const expectedConnectedApp =
+        lang === "zh-CN"
+          ? i18nLabelsShard.autoreviewCategories.surfaceConnectedApp
+          : "Connected app";
+      expect(formatAutoreviewCategoryLabel("___", translate)).toBe(
+        expectedUnknown,
+      );
+      expect(formatAutoreviewCategoryLabel("---", translate)).toBe(
+        expectedUnknown,
+      );
+      expect(formatAutoreviewCategoryLabel(":::", translate)).toBe(
+        expectedUnknown,
+      );
+      expect(formatAutoreviewCategoryLabel("shell.___", translate)).toBe(
+        expectedShell,
+      );
+      expect(formatAutoreviewCategoryLabel("shell.cmd.___", translate)).toBe(
+        expectedShell,
+      );
+      expect(
+        formatAutoreviewCategoryLabel("connected_app.___.___", translate),
+      ).toBe(expectedConnectedApp);
+    }
+
+    // SharedWikiGardenPage must also safely render prototype-chain and delimiter-only collections.
+    resetLanguageForTest();
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("POST", "/v0/shared-wiki-garden/read", () => ({
+      snapshot: {
+        created_at: NOW,
+        description: "Prototype safety check",
+        guide_enabled: false,
+        id: "snap-proto",
+        page_count: 4,
+        title: "Proto Safety Garden",
+      },
+      pages: [
+        {
+          collection: "constructor",
+          excerpt: "Ctor page",
+          sha256: "a".repeat(64),
+          slug: "ctor-page",
+          title: "Constructor Page",
+        },
+        {
+          collection: "__proto__",
+          excerpt: "Proto page",
+          sha256: "b".repeat(64),
+          slug: "proto-page",
+          title: "Proto Page",
+        },
+        {
+          collection: "toString",
+          excerpt: "ToString page",
+          sha256: "c".repeat(64),
+          slug: "tostring-page",
+          title: "ToString Page",
+        },
+        {
+          collection: "___",
+          excerpt: "Delimiter page",
+          sha256: "d".repeat(64),
+          slug: "delim-page",
+          title: "Delimiter Page",
+        },
+      ],
+      active_page: {
+        backlinks: [],
+        collection: "constructor",
+        sanitized_markdown: "# Constructor Page\n\nSafe body.",
+        sha256: "a".repeat(64),
+        slug: "ctor-page",
+        title: "Constructor Page",
+      },
+      graph: { edges: [], nodes: [] },
+    }));
+
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/s/garden/${VALID_GARDEN_TOKEN}`]}>
+            <Routes>
+              <Route
+                element={<SharedWikiGardenPage />}
+                path="/s/garden/:token"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "Proto Safety Garden" });
+    expect(
+      screen.getByRole("button", { name: /Constructor Page/ }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /Proto Page/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /ToString Page/ })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /Delimiter Page/ }),
+    ).toBeVisible();
+    expect(container.textContent).not.toContain("function Object");
+    expect(container.textContent).not.toContain("[native code]");
+
+    // Filtering with a query also exercises formatGardenCollectionLabel across all pages.
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "proto" },
+    });
+    expect(screen.getByRole("button", { name: /Proto Page/ })).toBeVisible();
+  });
 });
