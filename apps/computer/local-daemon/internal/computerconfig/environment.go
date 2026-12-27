@@ -466,19 +466,19 @@ func RuntimeProxyEnvironmentFromEnv(source map[string]string) map[string]string 
 		}
 		return overrides
 	}
-	lookup := os.Getenv
+	lookupEnv := os.Getenv
 	if source != nil {
-		lookup = func(key string) string {
+		lookupEnv = func(key string) string {
 			return lookupEnvFold(source, key)
 		}
 	}
-	if proxy := lookup("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
+	if proxy := lookupEnv("LINGER_RUNTIME_HTTPS_PROXY"); proxy != "" {
 		overrides["HTTPS_PROXY"] = proxy
 	}
-	if proxy := lookup("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
+	if proxy := lookupEnv("LINGER_RUNTIME_HTTP_PROXY"); proxy != "" {
 		overrides["HTTP_PROXY"] = proxy
 	}
-	if noProxy := lookup("LINGER_RUNTIME_NO_PROXY"); noProxy != "" {
+	if noProxy := lookupEnv("LINGER_RUNTIME_NO_PROXY"); noProxy != "" {
 		overrides["NO_PROXY"] = noProxy
 	}
 	return overrides

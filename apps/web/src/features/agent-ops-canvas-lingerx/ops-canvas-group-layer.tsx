@@ -41,11 +41,16 @@ export function OpsCanvasGroupLayer({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [draftLabel, setDraftLabel] = useState("");
 
-  if (groups.length === 0) return null;
+  const validGroups = groups.filter((group): group is OpsCanvasGroupGeometry =>
+    Boolean(group && typeof group === "object" && typeof group.id === "string"),
+  );
+
+  if (validGroups.length === 0) return null;
 
   const commitRename = (groupId: string, fallback: string) => {
-    const trimmed = draftLabel.trim();
-    if (trimmed && trimmed !== fallback) {
+    const trimmed = (typeof draftLabel === "string" ? draftLabel : "").trim();
+    const safeFallback = typeof fallback === "string" ? fallback : "";
+    if (trimmed && trimmed !== safeFallback) {
       onRenameGroup(groupId, trimmed);
     }
     setEditingGroupId(null);
@@ -53,7 +58,8 @@ export function OpsCanvasGroupLayer({
 
   return (
     <>
-      {groups.map((group) => {
+      {validGroups.map((group) => {
+        const safeLabel = typeof group.label === "string" ? group.label : "";
         const memberCount = Array.isArray(group.nodeIds)
           ? group.nodeIds.length
           : 0;
@@ -61,7 +67,7 @@ export function OpsCanvasGroupLayer({
 
         return (
           <section
-            aria-label={group.label}
+            aria-label={safeLabel || group.id}
             className="absolute rounded-2xl border border-dashed border-app-border-strong bg-app-surface-soft/50 transition-colors"
             data-ops-group-id={group.id}
             data-testid={`ops-canvas-group-${group.id}`}
@@ -73,7 +79,7 @@ export function OpsCanvasGroupLayer({
             }}
           >
             <header
-              aria-label={t(m.groupMoveAria, { label: group.label })}
+              aria-label={t(m.groupMoveAria, { label: safeLabel || group.id })}
               className="flex cursor-grab items-center justify-between gap-2 rounded-t-2xl border-b border-border/70 bg-app-surface/75 px-3.5 py-2 active:cursor-grabbing"
               onPointerDown={(event) => {
                 if (readOnly || isEditing) return;
@@ -92,13 +98,13 @@ export function OpsCanvasGroupLayer({
                     className="h-6 w-44 rounded-md border border-app-border-interactive bg-app-surface px-2 text-xs font-semibold text-app-ink placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
                     data-testid={`ops-canvas-group-input-${group.id}`}
                     maxLength={200}
-                    onBlur={() => commitRename(group.id, group.label)}
+                    onBlur={() => commitRename(group.id, safeLabel)}
                     onChange={(event) => setDraftLabel(event.target.value)}
                     onKeyDown={(event) => {
                       if (isImeComposition(event)) return;
                       if (event.key === "Enter") {
                         event.preventDefault();
-                        commitRename(group.id, group.label);
+                        commitRename(group.id, safeLabel);
                       } else if (event.key === "Escape") {
                         event.preventDefault();
                         setEditingGroupId(null);
@@ -118,11 +124,11 @@ export function OpsCanvasGroupLayer({
                     className="truncate text-xs font-semibold text-app-ink"
                     onDoubleClick={() => {
                       if (readOnly) return;
-                      setDraftLabel(group.label);
+                      setDraftLabel(safeLabel);
                       setEditingGroupId(group.id);
                     }}
                   >
-                    {group.label}
+                    {safeLabel}
                   </span>
                 )}
                 <span className="shrink-0 rounded-full border border-border bg-app-surface px-2 py-0.5 text-2xs font-medium text-app-muted tabular-nums">
@@ -143,7 +149,7 @@ export function OpsCanvasGroupLayer({
                       data-testid={`ops-canvas-group-rename-${group.id}`}
                       data-voice-risk="confirm"
                       onClick={() => {
-                        setDraftLabel(group.label);
+                        setDraftLabel(safeLabel);
                         setEditingGroupId(group.id);
                       }}
                       type="button"
