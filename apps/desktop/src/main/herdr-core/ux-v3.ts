@@ -14,6 +14,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -37,7 +38,25 @@ export const FEATURE_HERDR_CORE_REWIND_V1 = "herdr_core_rewind_v1";
 export const FEATURE_HERDR_CORE_SEARCH_V1 = "herdr_core_search_v1";
 
 export const VALID_ARCHIVE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
-export const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/u;
+export const SAFE_SESSION_ID_RE =
+  /^(?!.{0,126}\.\.)[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+
+const MAX_SYMREF_DEPTH = 16;
+const MAX_GIT_REF_FILE_BYTES = 64 * 1024;
+const MAX_GIT_PACKED_REFS_BYTES = 8 * 1024 * 1024;
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+const ROOT_GIT_PSEUDOREFS = new Set([
+  "HEAD",
+  "FETCH_HEAD",
+  "ORIG_HEAD",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_HEAD",
+]);
 
 const MAX_ARCHIVE_ENTRIES = 512;
 const MAX_PAST_SESSIONS_CACHE = 256;
@@ -49,6 +68,7 @@ const MAX_CHECKPOINT_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_CHECKPOINT_UNTRACKED_FILES = 20_000;
 const MAX_CHECKPOINTS_PER_REPO = 256;
 const MAX_LANDED_CACHE_ENTRIES = 256;
+const MAX_LANDED_DIFF_PATHS = 200;
 const MAX_PARKED_HOLDS = 32;
 const MOBILE_DISCONNECT_GRACE_MS = 15_000;
 const DESKTOP_PARK_TTL_MS = 10 * 60_000;
@@ -259,7 +279,7 @@ export function buildResumeArgv(
     case "claude":
       return ["claude", "--resume", sid];
     case "codex":
-      return ["codex", "resume", sid];
+      return ["codex", "resume", "--", sid];
     case "pi":
       return ["pi", "--resume", sid];
     default:
@@ -272,7 +292,11 @@ export function formatSafeResumeCommand(argv: readonly string[]): string {
   const parts: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (i === 0 || (i === 1 && (arg === "--resume" || arg === "resume"))) {
+    if (
+      i === 0 ||
+      (i === 1 && (arg === "--resume" || arg === "resume")) ||
+      (i === 2 && arg === "--" && argv[0] === "codex" && argv[1] === "resume")
+    ) {
       parts.push(arg);
       continue;
     }
@@ -281,6 +305,12 @@ export function formatSafeResumeCommand(argv: readonly string[]): string {
     parts.push(quoted);
   }
   return parts.join(" ");
+}
+
+function stripOuterSingleQuotes(token: string): string {
+  return token.length >= 2 && token.startsWith("'") && token.endsWith("'")
+    ? token.slice(1, -1)
+    : token;
 }
 
 export function resolveReopenArgv(entry: {
@@ -311,6 +341,21 @@ export function resolveReopenArgv(entry: {
     };
   }
   const fields = rawCmd.split(/\s+/u);
+  if (
+    fields.length === 4 &&
+    fields[0] === "codex" &&
+    fields[1] === "resume" &&
+    fields[2] === "--"
+  ) {
+    const unquotedSid = stripOuterSingleQuotes(fields[3]!);
+    if (!isValidSafeSessionId(unquotedSid)) {
+      return {
+        ok: false,
+        message: "Archive entry resume command contains an unsafe session_id.",
+      };
+    }
+    return { ok: true, argv: ["codex", "resume", "--", unquotedSid] };
+  }
   if (fields.length !== 3) {
     return {
       ok: false,
@@ -318,7 +363,7 @@ export function resolveReopenArgv(entry: {
         "Archive entry resume command is not an allowlisted resume invocation.",
     };
   }
-  const unquotedSid = fields[2]!.replace(/^'+|'+$/gu, "");
+  const unquotedSid = stripOuterSingleQuotes(fields[2]!);
   if (!isValidSafeSessionId(unquotedSid)) {
     return {
       ok: false,
@@ -329,7 +374,7 @@ export function resolveReopenArgv(entry: {
     return { ok: true, argv: ["claude", "--resume", unquotedSid] };
   }
   if (fields[0] === "codex" && fields[1] === "resume") {
-    return { ok: true, argv: ["codex", "resume", unquotedSid] };
+    return { ok: true, argv: ["codex", "resume", "--", unquotedSid] };
   }
   if (fields[0] === "pi" && fields[1] === "--resume") {
     return { ok: true, argv: ["pi", "--resume", unquotedSid] };
@@ -2393,7 +2438,7 @@ export class HerdrCoreUxV3Service {
     absRepo: string,
   ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
     const { commonDir } = await resolveGitDirsAsync(absRepo);
-    const mainObjectsDir = path.join(commonDir, "objects");
+    const mainObjectsDir = await realpath(path.join(commonDir, "objects"));
     const objStat = await stat(mainObjectsDir);
     if (!objStat.isDirectory()) {
       throw new Error("Directory is not a git repository");
@@ -2405,9 +2450,14 @@ export class HerdrCoreUxV3Service {
       .catch(() => false);
     if (!hasHead) {
       await mkdir(shadowDir, { recursive: true, mode: 0o700 });
-      await execFileAsync("git", ["init", "--bare", shadowDir], {
-        windowsHide: true,
-      });
+      await execFileAsync(
+        "git",
+        [...safeGitConfigArgs(), "init", "--bare", shadowDir],
+        {
+          env: buildReadOnlyGitEnv(),
+          windowsHide: true,
+        },
+      );
     }
     const altPath = path.join(shadowDir, "objects", "info", "alternates");
     const wantAlt = `${mainObjectsDir}\n`;
@@ -2806,28 +2856,84 @@ function parseNumstatDiff(
   };
 }
 
-function buildShadowGitEnv(
+function gitDevNullPath(): string {
+  return process.platform === "win32" ? "NUL" : "/dev/null";
+}
+
+export function safeGitConfigArgs(): readonly string[] {
+  return [
+    "--no-pager",
+    "--literal-pathspecs",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    `core.hooksPath=${gitDevNullPath()}`,
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.git.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.https.allow=never",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "credential.helper=",
+  ];
+}
+
+function scrubAmbientGitEnv(): Record<string, string | undefined> {
+  const childEnv: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase().startsWith("GIT_")) {
+      continue;
+    }
+    childEnv[key] = value;
+  }
+  return childEnv;
+}
+
+export function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...scrubAmbientGitEnv(),
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_LITERAL_PATHSPECS: "1",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+  };
+}
+
+export function buildShadowGitEnv(
   shadowDir: string,
   absRepo: string,
 ): NodeJS.ProcessEnv {
-  const childEnv: Record<string, string | undefined> = { ...process.env };
-  for (const key of [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  ]) {
-    delete childEnv[key];
-  }
   return {
-    ...childEnv,
+    ...scrubAmbientGitEnv(),
     GIT_DIR: shadowDir,
     GIT_WORK_TREE: absRepo,
     GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_LITERAL_PATHSPECS: "1",
+    GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",
     GIT_AUTHOR_EMAIL: "shadow@linger.local",
     GIT_COMMITTER_NAME: "Linger Shadow Checkpoint",
     GIT_COMMITTER_EMAIL: "shadow@linger.local",
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
   };
 }
 
@@ -2836,26 +2942,189 @@ async function runShadowGitAsync(
   absRepo: string,
   args: readonly string[],
 ): Promise<string> {
-  const { stdout } = await execFileAsync("git", [...args], {
-    cwd: absRepo,
-    env: buildShadowGitEnv(shadowDir, absRepo),
-    maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-    windowsHide: true,
-  });
+  const { stdout } = await execFileAsync(
+    "git",
+    [...safeGitConfigArgs(), ...args],
+    {
+      cwd: absRepo,
+      env: buildShadowGitEnv(shadowDir, absRepo),
+      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+      windowsHide: true,
+    },
+  );
   return stdout;
 }
 
 async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
   try {
-    const { stdout } = await execFileAsync("git", ["ls-files", "-z"], {
-      cwd: absRepo,
-      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-      windowsHide: true,
-    });
+    const { stdout } = await execFileAsync(
+      "git",
+      [...safeGitConfigArgs(), "ls-files", "-z"],
+      {
+        cwd: absRepo,
+        env: buildReadOnlyGitEnv(),
+        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
+      },
+    );
     return new Set(stdout.split("\0").filter(Boolean));
   } catch {
     return new Set();
   }
+}
+
+function isPathWithinDir(realBaseDir: string, candidatePath: string): boolean {
+  const rel = path.relative(realBaseDir, candidatePath);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isValidGitRefName(ref: string): boolean {
+  if (!ref || ref.length > 1024) return false;
+  if (
+    ref === "@" ||
+    ref.startsWith("-") ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.includes("//") ||
+    ref.includes("..") ||
+    ref.includes("@{")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+    const ch = ref[i]!;
+    if (
+      ch === "~" ||
+      ch === "^" ||
+      ch === ":" ||
+      ch === "?" ||
+      ch === "*" ||
+      ch === "[" ||
+      ch === "\\"
+    ) {
+      return false;
+    }
+  }
+  for (const seg of ref.split("/")) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readBoundedRegularFileUtf8(
+  fullPath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const linfo = await lstat(fullPath).catch(() => null);
+  if (!linfo) return null;
+  if (linfo.isSymbolicLink()) {
+    throw new Error("Unexpected symlink while reading git ref file");
+  }
+  if (!linfo.isFile()) return null;
+  if (linfo.size > maxBytes) {
+    throw new Error("Git ref file exceeds maximum allowed size");
+  }
+  const flags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
+  const fh = await open(fullPath, flags);
+  try {
+    const finfo = await fh.stat();
+    if (!finfo.isFile() || finfo.ino !== linfo.ino || finfo.dev !== linfo.dev) {
+      throw new Error("Git ref file changed during read");
+    }
+    if (finfo.size > maxBytes) {
+      throw new Error("Git ref file exceeds maximum allowed size");
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(maxBytes + 1, 64 * 1024);
+    for (;;) {
+      const remaining = maxBytes + 1 - total;
+      const buf = Buffer.alloc(Math.min(chunkSize, remaining));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error("Git ref file exceeds maximum allowed size");
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+async function readContainedRefFile(
+  realBaseDir: string,
+  relRefPath: string,
+  maxBytes: number = MAX_GIT_REF_FILE_BYTES,
+): Promise<string | null> {
+  const fullPath = path.resolve(realBaseDir, ...relRefPath.split("/"));
+  if (!isPathWithinDir(realBaseDir, fullPath)) {
+    throw new Error("Git ref path escapes repository git directory");
+  }
+  let realTarget: string;
+  try {
+    realTarget = await realpath(fullPath);
+  } catch {
+    return null;
+  }
+  if (!isPathWithinDir(realBaseDir, realTarget)) {
+    throw new Error("Git ref symlink escapes repository git directory");
+  }
+  return readBoundedRegularFileUtf8(realTarget, maxBytes);
+}
+
+async function isResolvedDirectory(
+  realBaseDir: string,
+  relName: string,
+): Promise<boolean> {
+  const fullPath = path.resolve(realBaseDir, relName);
+  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
+  const realTarget = await realpath(fullPath).catch(() => null);
+  if (!realTarget) return false;
+  const targetInfo = await stat(realTarget).catch(() => null);
+  return Boolean(targetInfo?.isDirectory());
+}
+
+async function hasContainedRegularFile(
+  realBaseDir: string,
+  relName: string,
+  maxBytes: number,
+): Promise<boolean> {
+  const fullPath = path.resolve(realBaseDir, relName);
+  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
+  const realTarget = await realpath(fullPath).catch(() => null);
+  if (!realTarget || !isPathWithinDir(realBaseDir, realTarget)) return false;
+  const linfo = await lstat(realTarget).catch(() => null);
+  return Boolean(
+    linfo &&
+    !linfo.isSymbolicLink() &&
+    linfo.isFile() &&
+    linfo.size <= maxBytes,
+  );
+}
+
+async function isPlausibleCommonGitDir(realDir: string): Promise<boolean> {
+  const dirInfo = await stat(realDir).catch(() => null);
+  if (!dirInfo?.isDirectory()) return false;
+  if (!(await isResolvedDirectory(realDir, "objects"))) return false;
+  if (await hasContainedRegularFile(realDir, "HEAD", MAX_GIT_REF_FILE_BYTES)) {
+    return true;
+  }
+  return hasContainedRegularFile(
+    realDir,
+    "packed-refs",
+    MAX_GIT_PACKED_REFS_BYTES,
+  );
 }
 
 async function resolveGitDirsAsync(
@@ -2865,31 +3134,50 @@ async function resolveGitDirsAsync(
   const info = await lstat(dotGit);
   let gitDir = dotGit;
   if (info.isFile()) {
-    const raw = (await readFile(dotGit, "utf8")).trim();
+    const rawFile = await readBoundedRegularFileUtf8(
+      dotGit,
+      MAX_GIT_REF_FILE_BYTES,
+    );
+    const raw = rawFile?.trim() ?? "";
     if (!raw.startsWith("gitdir:")) throw new Error("Not a git repository");
     const target = raw.slice("gitdir:".length).trim();
+    if (!target) throw new Error("Not a git repository");
     gitDir = path.isAbsolute(target) ? target : path.resolve(repoRoot, target);
   }
-  let commonDir = gitDir;
-  const rawCommon = await readFile(
-    path.join(gitDir, "commondir"),
-    "utf8",
-  ).catch(() => "");
-  if (rawCommon.trim()) {
-    commonDir = path.isAbsolute(rawCommon.trim())
-      ? rawCommon.trim()
-      : path.resolve(gitDir, rawCommon.trim());
+  const realGitDir = await realpath(gitDir);
+  const gitDirInfo = await stat(realGitDir).catch(() => null);
+  if (
+    !gitDirInfo?.isDirectory() ||
+    !(await hasContainedRegularFile(realGitDir, "HEAD", MAX_GIT_REF_FILE_BYTES))
+  ) {
+    throw new Error("Not a valid git directory");
   }
-  return { gitDir, commonDir };
+  let realCommonDir = realGitDir;
+  const rawCommon = await readContainedRefFile(realGitDir, "commondir");
+  if (rawCommon?.trim()) {
+    const commonTarget = rawCommon.trim();
+    const resolvedCommon = path.isAbsolute(commonTarget)
+      ? commonTarget
+      : path.resolve(realGitDir, commonTarget);
+    realCommonDir = await realpath(resolvedCommon);
+  }
+  if (!(await isPlausibleCommonGitDir(realCommonDir))) {
+    throw new Error("Not a valid git common directory");
+  }
+  return { gitDir: realGitDir, commonDir: realCommonDir };
 }
 
 async function readHeadBranchAsync(gitDir: string): Promise<string> {
-  const head = (await readFile(path.join(gitDir, "HEAD"), "utf8")).trim();
+  const realGitDir = await realpath(gitDir);
+  const rawHead = await readContainedRefFile(realGitDir, "HEAD");
+  if (rawHead === null) throw new Error("Git HEAD not found");
+  const head = rawHead.trim();
   if (head.startsWith("ref:")) {
-    return head
-      .slice("ref:".length)
-      .trim()
-      .replace(/^refs\/heads\//u, "");
+    const target = head.slice("ref:".length).trim();
+    if (!isValidGitRefName(target)) {
+      throw new Error("Invalid symbolic HEAD ref");
+    }
+    return target.replace(/^refs\/heads\//u, "");
   }
   return head;
 }
@@ -2917,37 +3205,70 @@ async function resolveRefAsync(
   gitDir: string,
   commonDir: string,
   ref: string,
+  depth = 0,
+  visited: Set<string> = new Set(),
 ): Promise<string> {
+  if (depth > MAX_SYMREF_DEPTH) {
+    throw new Error("Symbolic ref resolution exceeded maximum depth");
+  }
   const trimmed = ref.trim();
   if (isHexOid(trimmed)) return trimmed.toLowerCase();
-  const candidates = trimmed.startsWith("refs/")
+  if (!isValidGitRefName(trimmed)) {
+    throw new Error("Invalid git ref name");
+  }
+  if (visited.has(trimmed)) {
+    throw new Error("Cyclic symbolic ref detected");
+  }
+  visited.add(trimmed);
+
+  const realGitDir = await realpath(gitDir);
+  const realCommonDir =
+    commonDir === gitDir ? realGitDir : await realpath(commonDir);
+  const dirs =
+    realCommonDir === realGitDir ? [realGitDir] : [realGitDir, realCommonDir];
+
+  const candidates = ROOT_GIT_PSEUDOREFS.has(trimmed)
     ? [trimmed]
-    : [
-        trimmed,
-        `refs/heads/${trimmed}`,
-        `refs/remotes/${trimmed}`,
-        `refs/tags/${trimmed}`,
-      ];
+    : trimmed.startsWith("refs/")
+      ? [trimmed]
+      : [
+          `refs/heads/${trimmed}`,
+          `refs/remotes/${trimmed}`,
+          `refs/tags/${trimmed}`,
+        ];
 
   for (const cand of candidates) {
-    for (const dir of [gitDir, commonDir]) {
-      const raw = await readFile(path.join(dir, cand), "utf8").catch(() => "");
+    for (const dir of dirs) {
+      const raw = await readContainedRefFile(dir, cand);
+      if (raw === null) continue;
       const val = raw.trim();
       if (!val) continue;
       if (val.startsWith("ref:")) {
+        visited.add(cand);
+        const target = val.slice("ref:".length).trim();
+        if (!isValidGitRefName(target)) {
+          throw new Error("Invalid symbolic ref target");
+        }
+        if (visited.has(target)) {
+          throw new Error("Cyclic symbolic ref detected");
+        }
         return resolveRefAsync(
-          gitDir,
-          commonDir,
-          val.slice("ref:".length).trim(),
+          realGitDir,
+          realCommonDir,
+          target,
+          depth + 1,
+          visited,
         );
       }
       if (isHexOid(val)) return val.toLowerCase();
     }
   }
-  const packed = await readFile(
-    path.join(commonDir, "packed-refs"),
-    "utf8",
-  ).catch(() => "");
+  const packed =
+    (await readContainedRefFile(
+      realCommonDir,
+      "packed-refs",
+      MAX_GIT_PACKED_REFS_BYTES,
+    )) ?? "";
   for (const line of packed.split("\n")) {
     const clean = line.trim();
     if (!clean || clean.startsWith("#") || clean.startsWith("^")) continue;
@@ -2956,7 +3277,60 @@ async function resolveRefAsync(
       return oid.toLowerCase();
     }
   }
-  throw new Error(`Ref not found: ${ref}`);
+  throw new Error(`Ref not found: ${trimmed}`);
+}
+
+function parseDiffTreeNameStatusZ(
+  raw: Buffer,
+):
+  | { readonly ok: true; readonly paths: readonly string[] }
+  | { readonly ok: false } {
+  if (raw.length === 0) return { ok: true, paths: [] };
+  const tokens: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === 0) {
+      tokens.push(raw.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < raw.length) {
+    tokens.push(raw.subarray(start));
+  }
+  const decodeStrict = (buf: Buffer): string | null => {
+    try {
+      return STRICT_UTF8_DECODER.decode(buf);
+    } catch {
+      return null;
+    }
+  };
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const statusBuf = tokens[i]!;
+    i += 1;
+    if (statusBuf.length === 0) continue;
+    const status = decodeStrict(statusBuf);
+    if (status === null) return { ok: false };
+    const firstBuf = tokens[i];
+    i += 1;
+    if (!firstBuf || firstBuf.length === 0) break;
+    const firstPath = decodeStrict(firstBuf);
+    if (firstPath === null) return { ok: false };
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const secondBuf = tokens[i];
+      i += 1;
+      if (status.startsWith("R")) paths.push(firstPath);
+      if (secondBuf && secondBuf.length > 0) {
+        const secondPath = decodeStrict(secondBuf);
+        if (secondPath === null) return { ok: false };
+        paths.push(secondPath);
+      }
+    } else {
+      paths.push(firstPath);
+    }
+  }
+  return { ok: true, paths };
 }
 
 async function gitReadOnlyOutput(
@@ -2964,11 +3338,16 @@ async function gitReadOnlyOutput(
   args: readonly string[],
 ): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", [...args], {
-      cwd,
-      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-      windowsHide: true,
-    });
+    const { stdout } = await execFileAsync(
+      "git",
+      [...safeGitConfigArgs(), ...args],
+      {
+        cwd,
+        env: buildReadOnlyGitEnv(),
+        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
+      },
+    );
     return stdout.trim();
   } catch {
     return "";
@@ -2983,8 +3362,14 @@ async function isGitAncestorAsync(
   try {
     await execFileAsync(
       "git",
-      ["merge-base", "--is-ancestor", ancestor, descendant],
-      { cwd, windowsHide: true },
+      [
+        ...safeGitConfigArgs(),
+        "merge-base",
+        "--is-ancestor",
+        ancestor,
+        descendant,
+      ],
+      { cwd, env: buildReadOnlyGitEnv(), windowsHide: true },
     );
     return true;
   } catch {
@@ -3001,25 +3386,48 @@ async function evaluateSquashZeroWriteAsync(
   readonly status: HerdrCoreLandedResult["status"];
   readonly conflictFiles?: string[];
 }> {
-  const diffOut = await gitReadOnlyOutput(repoRoot, [
-    "diff-tree",
-    "--no-commit-id",
-    "-r",
-    "--name-status",
-    mergeBase,
-    branchOid,
-  ]);
-  const lines = diffOut
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return { status: "squashed" };
+  let diffOut: Buffer;
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      [
+        ...safeGitConfigArgs(),
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-commit-id",
+        "-r",
+        "--name-status",
+        "-z",
+        mergeBase,
+        branchOid,
+      ],
+      {
+        cwd: repoRoot,
+        env: buildReadOnlyGitEnv(),
+        encoding: "buffer",
+        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+        windowsHide: true,
+      },
+    );
+    diffOut = stdout;
+  } catch {
+    return { status: "unknown" };
+  }
+  const parsedDiff = parseDiffTreeNameStatusZ(diffOut);
+  if (!parsedDiff.ok) {
+    return { status: "unknown" };
+  }
+  const filePaths = parsedDiff.paths;
+  if (filePaths.length === 0) return { status: "squashed" };
+  if (filePaths.length > MAX_LANDED_DIFF_PATHS) {
+    return { status: "unknown" };
+  }
 
   let allLanded = true;
+  let hasUnresolved = false;
   const conflicts: string[] = [];
-  for (const line of lines.slice(0, 200)) {
-    const parts = line.split("\t");
-    const filePath = parts[parts.length - 1];
+  for (const filePath of filePaths) {
     if (!filePath) continue;
     const ancBlob = await gitReadOnlyOutput(repoRoot, [
       "rev-parse",
@@ -3039,6 +3447,11 @@ async function evaluateSquashZeroWriteAsync(
       "--quiet",
       `${baseOid}:${filePath}`,
     ]);
+    if (!ancBlob && !branchBlob && !baseBlob) {
+      allLanded = false;
+      hasUnresolved = true;
+      continue;
+    }
     if (!branchBlob) {
       if (baseBlob) {
         allLanded = false;
@@ -3059,23 +3472,35 @@ async function evaluateSquashZeroWriteAsync(
     try {
       const { stdout: merged } = await execFileAsync(
         "git",
-        ["merge-file", "-p", "--object-id", baseBlob, ancBlob, branchBlob],
+        [
+          ...safeGitConfigArgs(),
+          "merge-file",
+          "-p",
+          "--object-id",
+          baseBlob,
+          ancBlob,
+          branchBlob,
+        ],
         {
           cwd: repoRoot,
+          env: buildReadOnlyGitEnv(),
+          encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,
         },
       );
       const { stdout: baseContent } = await execFileAsync(
         "git",
-        ["cat-file", "blob", baseBlob],
+        [...safeGitConfigArgs(), "cat-file", "blob", baseBlob],
         {
           cwd: repoRoot,
+          env: buildReadOnlyGitEnv(),
+          encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,
         },
       );
-      if (merged !== baseContent) allLanded = false;
+      if (!merged.equals(baseContent)) allLanded = false;
     } catch {
       allLanded = false;
       conflicts.push(filePath);
@@ -3083,6 +3508,9 @@ async function evaluateSquashZeroWriteAsync(
   }
   if (conflicts.length > 0) {
     return { status: "diverged", conflictFiles: conflicts.sort() };
+  }
+  if (hasUnresolved) {
+    return { status: "unknown" };
   }
   return { status: allLanded ? "squashed" : "not_landed" };
 }

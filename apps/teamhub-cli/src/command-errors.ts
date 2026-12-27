@@ -7,12 +7,32 @@ import {
 } from "./errors.js";
 import { accountIdentityText, displayText } from "./display-text.js";
 
+export type ErrorNextAction =
+  | "wait_for_approval"
+  | "retry_with_operation_id"
+  | "check_capabilities"
+  | "narrow_scope"
+  | "switch_context"
+  | "reauthenticate"
+  | "fix_arguments"
+  | "retry_later"
+  | "inspect_error";
+
+export interface ErrorRecoveryGuidance {
+  readonly next_action: ErrorNextAction;
+  readonly suggested_command?: string;
+  readonly retryable: boolean;
+}
+
 export interface CommandError {
   code: string;
   message: string;
   command?: string;
   target?: CommandTarget;
   details?: Record<string, unknown>;
+  next_action: ErrorNextAction;
+  suggested_command?: string;
+  retryable: boolean;
 }
 const singleLine = (value: string) =>
   value
@@ -259,6 +279,233 @@ export const knownErrorCodes = Object.keys(exitCodes) as ErrorCode[];
 /** Every code TeamHub can send with a template; the closed-set test reads it. */
 export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 
+const SAFE_SUGGESTED_COMMAND_RE =
+  /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u;
+
+export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return SAFE_SUGGESTED_COMMAND_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function classifyErrorRecovery(
+  error: CliError,
+  sanitizedNextCommand?: string,
+): ErrorRecoveryGuidance {
+  const httpStatus =
+    typeof error.details.http_status === "number"
+      ? error.details.http_status
+      : undefined;
+  const reason =
+    typeof error.details.reason === "string" ? error.details.reason : undefined;
+  const code = error.code;
+
+  if (
+    error.details.exit_code === 6 ||
+    error.details.status === "pending_confirmation" ||
+    reason === "cli_action_confirmation" ||
+    code === "authorization_required" ||
+    code === "provider_key_required" ||
+    code === "search_key_requested" ||
+    code === "login_site_requested"
+  ) {
+    return {
+      next_action: "wait_for_approval",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: false,
+    };
+  }
+
+  if (code === "page_unreadable") {
+    return {
+      next_action: "inspect_error",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: false,
+    };
+  }
+
+  if (code === "context_identity_invalid") {
+    return {
+      next_action: "switch_context",
+      suggested_command:
+        sanitizedNextCommand ?? "teamhub whoami --capabilities --json",
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 401 ||
+    code === "unauthenticated" ||
+    code === "agent_credential_invalid" ||
+    code === "configuration_error" ||
+    code === "provider_auth_failed" ||
+    code === "connection_not_active" ||
+    code === "app_not_connected"
+  ) {
+    return {
+      next_action: "reauthenticate",
+      suggested_command: sanitizedNextCommand ?? "teamhub doctor --json",
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 403 ||
+    code === "forbidden" ||
+    code === "operation_forbidden" ||
+    reason === "read_only_sweep" ||
+    reason === "external_taint" ||
+    reason === "external_non_owner" ||
+    reason === "task_context"
+  ) {
+    return {
+      next_action: "check_capabilities",
+      suggested_command:
+        sanitizedNextCommand ?? "teamhub whoami --capabilities --json",
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 409 ||
+    code === "conflict" ||
+    code === "idempotency_conflict" ||
+    code === "version_conflict" ||
+    code === "artifact_path_conflict" ||
+    code === "artifact_version_conflict" ||
+    code === "profile_revision_conflict" ||
+    code === "tracking_item_conflict" ||
+    code === "path_conflict" ||
+    code === "sharing_conflict" ||
+    code === "task_finish_conflict" ||
+    code === "work_item_has_open_work" ||
+    code === "duplicate_message" ||
+    code === "agent_configuration_updating" ||
+    code === "jury_busy"
+  ) {
+    const staticCmd =
+      code === "profile_revision_conflict"
+        ? "teamhub personal-profile show --json"
+        : code === "tracking_item_conflict"
+          ? "teamhub tracking-items list --json"
+          : code === "task_finish_conflict"
+            ? "teamhub task check --json"
+            : undefined;
+    const suggested = sanitizedNextCommand ?? staticCmd;
+    return {
+      next_action: "retry_with_operation_id",
+      ...(suggested ? { suggested_command: suggested } : {}),
+      retryable: true,
+    };
+  }
+
+  if (code === "outcome_unknown") {
+    if (error.details.retryable === false) {
+      return {
+        next_action: "inspect_error",
+        ...(sanitizedNextCommand
+          ? { suggested_command: sanitizedNextCommand }
+          : {}),
+        retryable: false,
+      };
+    }
+    return {
+      next_action: "retry_with_operation_id",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: true,
+    };
+  }
+
+  if (
+    httpStatus === 413 ||
+    code === "payload_too_large" ||
+    code === "too_large" ||
+    code === "target_ambiguous" ||
+    code === "account_ambiguous" ||
+    code === "multi_local_model_blocked" ||
+    code === "sensitive_verdict_blocked"
+  ) {
+    return {
+      next_action: "narrow_scope",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 400 ||
+    httpStatus === 422 ||
+    code === "usage" ||
+    code === "invalid_input" ||
+    code === "invalid_request" ||
+    code === "invalid_tool_arguments" ||
+    code === "artifact_reference_invalid" ||
+    code === "team_md_document_invalid" ||
+    code === "profile_document_invalid" ||
+    code === "profile_module_empty" ||
+    code === "cursor_mismatch" ||
+    code === "unsupported_combination" ||
+    code === "passphrase_required" ||
+    code === "invalid_passphrase"
+  ) {
+    return {
+      next_action: "fix_arguments",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 408 ||
+    httpStatus === 429 ||
+    (httpStatus !== undefined && httpStatus >= 500) ||
+    code === "connection_failed" ||
+    code === "rate_limited" ||
+    code === "provider_rate_limited" ||
+    code === "provider_unavailable" ||
+    code === "dependency_unavailable" ||
+    code === "internal_error" ||
+    code === "service_upgrading" ||
+    code === "outbound_circuit_open" ||
+    code === "latest_not_ready" ||
+    code === "unavailable" ||
+    code === "file_transfer_failed" ||
+    code === "projection_pending" ||
+    code === "herdr_ask_gated"
+  ) {
+    return {
+      next_action: "retry_later",
+      ...(sanitizedNextCommand
+        ? { suggested_command: sanitizedNextCommand }
+        : {}),
+      retryable: true,
+    };
+  }
+
+  const fallbackCmd =
+    code === "tracking_item_not_found"
+      ? "teamhub tracking-items list --json"
+      : code === "task_limit_reached"
+        ? "teamhub task check --json"
+        : undefined;
+  const suggested = sanitizedNextCommand ?? fallbackCmd;
+  return {
+    next_action: "inspect_error",
+    ...(suggested ? { suggested_command: suggested } : {}),
+    retryable: false,
+  };
+}
+
 export function formatCommandError(
   error: CliError,
   context: { command?: string; target?: CommandTarget; usage?: string[] },
@@ -340,28 +587,35 @@ export function formatCommandError(
     delete details.dispatched;
   }
   if (Object.hasOwn(details, "next_command")) {
-    const rawNext = details.next_command;
-    if (
-      typeof rawNext === "string" &&
-      /^teamhub [A-Za-z0-9][^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>()\\]{0,500}$/u.test(
-        rawNext.trim(),
-      )
-    ) {
-      details.next_command = rawNext.trim();
+    const cleanNext = sanitizeSuggestedCommand(details.next_command);
+    if (cleanNext !== undefined) {
+      details.next_command = cleanNext;
     } else {
       delete details.next_command;
     }
   }
   if (context.usage?.length) details.usage = context.usage;
+  const recovery = classifyErrorRecovery(
+    error,
+    typeof details.next_command === "string" ? details.next_command : undefined,
+  );
   return {
     code: error.code,
     message,
     ...(context.command ? { command: context.command } : {}),
     ...(context.target ? { target: context.target } : {}),
     ...(Object.keys(details).length ? { details } : {}),
+    next_action: recovery.next_action,
+    ...(recovery.suggested_command
+      ? { suggested_command: recovery.suggested_command }
+      : {}),
+    retryable: recovery.retryable,
   };
 }
-export function renderCommandError(error: CommandError): string {
+export function renderCommandError(
+  error: Omit<CommandError, "next_action" | "retryable"> &
+    Partial<Pick<CommandError, "next_action" | "retryable">>,
+): string {
   return [
     `teamhub: ${singleLine(error.code)}: ${error.message}`,
     error.command ? `Command: teamhub ${error.command}` : "",

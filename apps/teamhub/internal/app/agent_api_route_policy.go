@@ -349,6 +349,9 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 	http.MethodGet + " /api/agent/v1/briefing/audio":             actionRoutePolicy("briefing_audio"),
 	http.MethodPost + " /api/agent/v1/briefing/transcribe":       actionRoutePolicy("briefing_transcribe"),
 	http.MethodPost + " /api/agent/v1/briefing/dj/speak":         actionRoutePolicy("briefing_dj_speak"),
+
+	// Agent self-introspection.
+	http.MethodGet + " /api/agent/v1/whoami/capabilities": actionRoutePolicy("whoami_capabilities"),
 }
 
 func (p agentAPIRoutePolicy) allowsReadOnlySweep() bool {

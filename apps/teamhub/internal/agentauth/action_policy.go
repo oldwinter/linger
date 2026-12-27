@@ -1597,4 +1597,13 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"briefing_audio":       {Tier: ActionTierA},
 	"briefing_transcribe":  {Tier: ActionTierB, Stage1SensitiveWrite: true},
 	"briefing_dj_speak":    {Tier: ActionTierB, Stage1SensitiveWrite: true},
+
+	// Wave 2: Agent self-introspection.
+	"whoami_capabilities": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 }
