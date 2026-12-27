@@ -122,7 +122,6 @@ type OMLXStallDetector struct {
 	stallTimeout                  time.Duration
 	stalledElapsed                time.Duration
 	lastObserved                  time.Time
-	maxObserved                   time.Time
 	lastCompletedRequests         uint64
 	lastGeneratedTokens           uint64
 	lastOldestActiveSeconds       float64
@@ -201,6 +200,13 @@ func cloneOMLXActivitySnapshot(src *OMLXActivitySnapshot) *OMLXActivitySnapshot 
 	return &copied
 }
 
+func isWaitingOnlyOMLXActivity(activity OMLXActivitySnapshot) bool {
+	return activity.WaitingRequests > 0 &&
+		activity.PrefillingRequests == 0 &&
+		activity.GeneratingRequests == 0 &&
+		activity.ActiveRequests <= activity.WaitingRequests
+}
+
 func omlxActivityPhaseStage(activity OMLXActivitySnapshot) int {
 	switch {
 	case activity.GeneratingRequests > 0:
@@ -223,9 +229,8 @@ func omlxExecutingOldestActiveSeconds(activity OMLXActivitySnapshot, stage int) 
 }
 
 func (d *OMLXStallDetector) syncClockLocked(now time.Time) {
-	d.lastObserved = now
-	if d.maxObserved.IsZero() || now.After(d.maxObserved) {
-		d.maxObserved = now
+	if d.lastObserved.IsZero() || now.After(d.lastObserved) {
+		d.lastObserved = now
 	}
 }
 
@@ -236,34 +241,18 @@ func (d *OMLXStallDetector) resetTimerLocked(now time.Time) {
 
 func (d *OMLXStallDetector) advanceClockLocked(now time.Time) {
 	if d.lastObserved.IsZero() {
-		d.syncClockLocked(now)
+		d.lastObserved = now
 		return
 	}
-	switch {
-	case now.Before(d.lastObserved):
-		// Backward wall-clock step: do not advance stall time, and keep
-		// maxObserved at the prior high-water mark so a recovery jump forward
-		// does not fabricate the backward gap as stall time.
-		d.lastObserved = now
-	case d.lastObserved.Before(d.maxObserved) && !now.Before(d.maxObserved):
-		// Clock stepped back to or past maxObserved: only count elapsed time
-		// beyond the prior high-water clock.
-		d.stalledElapsed = addClampedDuration(d.stalledElapsed, now.Sub(d.maxObserved))
-		d.lastObserved = now
-		d.maxObserved = now
-	default:
+	if now.After(d.lastObserved) {
 		d.stalledElapsed = addClampedDuration(d.stalledElapsed, now.Sub(d.lastObserved))
 		d.lastObserved = now
-		if now.After(d.maxObserved) {
-			d.maxObserved = now
-		}
 	}
 }
 
 func (d *OMLXStallDetector) resetLocked() {
 	d.stalledElapsed = 0
 	d.lastObserved = time.Time{}
-	d.maxObserved = time.Time{}
 	d.lastCompletedRequests = 0
 	d.lastGeneratedTokens = 0
 	d.lastOldestActiveSeconds = 0
@@ -281,7 +270,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		return false, 0
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = time.Now()
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -310,7 +299,6 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		d.lastObserved = now
-		d.maxObserved = now
 		// Only explicit idle age since last token/activity may trigger stall
 		// on the first poll; wall-clock OldestActiveSeconds must never false-kill
 		// a healthy long-running generation.
@@ -326,12 +314,13 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	// - CompletedRequests strictly increases (unambiguous completion; re-arms rollover)
 	// - TotalGeneratedTokens strictly increases (re-arms rollover once tokens
 	//   exceed the pre-rollover watermark or advance monotonically twice)
-	// - Executing-work rollover (TotalGeneratedTokens drops or executing oldest
-	//   age drops by >1s while stage > 0) is accepted at most once while
-	//   rolloverArmed is true so oscillating counters cannot mask stalls.
+	// - Bounded turn rollover (token drop when not waiting-only, or executing
+	//   oldest-active drop by >1s while stage > 0) is accepted at most once
+	//   while rolloverArmed is true so oscillating counters cannot mask stalls.
+	waitingOnly := isWaitingOnlyOMLXActivity(activity)
 	completedIncreased := activity.CompletedRequests > d.lastCompletedRequests
 	tokensIncreased := activity.TotalGeneratedTokens > d.lastGeneratedTokens
-	tokensDropped := stage > 0 && d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
+	tokensDropped := !waitingOnly && d.lastGeneratedTokens > 0 && activity.TotalGeneratedTokens < d.lastGeneratedTokens
 	oldestDropped := stage > 0 && curExecOldest > 0 && d.lastOldestActiveSeconds > 0 &&
 		curExecOldest+omlxRolloverOldestDropThresholdSeconds < d.lastOldestActiveSeconds
 
@@ -605,15 +594,16 @@ func (c *OMLXTelemetryClient) FetchActivity(ctx context.Context) (OMLXActivitySn
 // (HTTP 404/501), /health 200 remains authoritative; if activity indicates a
 // stalled inference loop, AssessHealth reports Healthy=false and Stalled=true.
 func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssessment {
-	now := time.Now().UTC()
+	rawNow := time.Now()
 	if c != nil && c.now != nil {
-		now = c.now().UTC()
+		rawNow = c.now()
 	}
+	observedAt := rawNow.UTC()
 	if c == nil {
 		return OMLXHealthAssessment{
 			Healthy:    false,
 			Reason:     OMLXHealthReasonInvalidEndpoint,
-			ObservedAt: now,
+			ObservedAt: observedAt,
 		}
 	}
 	_, statusCode, err := c.getLoopback(ctx, c.baseURL+"/health")
@@ -622,7 +612,7 @@ func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssess
 		return OMLXHealthAssessment{
 			Healthy:    false,
 			Reason:     OMLXHealthReasonUnreachable,
-			ObservedAt: now,
+			ObservedAt: observedAt,
 		}
 	}
 	if statusCode != http.StatusOK {
@@ -630,7 +620,7 @@ func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssess
 		return OMLXHealthAssessment{
 			Healthy:    false,
 			Reason:     OMLXHealthReasonHTTPError,
-			ObservedAt: now,
+			ObservedAt: observedAt,
 		}
 	}
 
@@ -638,14 +628,14 @@ func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssess
 		Healthy:          true,
 		HealthEndpointOK: true,
 		Reason:           OMLXHealthReasonOK,
-		ObservedAt:       now,
+		ObservedAt:       observedAt,
 	}
 
 	activity, actErr := c.FetchActivity(ctx)
 	if actErr == nil {
 		assessment.ActivityChecked = true
 		assessment.Activity = &activity
-		stalled, stallDur := c.detector.Observe(activity, now)
+		stalled, stallDur := c.detector.Observe(activity, rawNow)
 		if stalled {
 			assessment.Healthy = false
 			assessment.Stalled = true
@@ -1215,10 +1205,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 	sumActive := snap.WaitingRequests + snap.PrefillingRequests + snap.GeneratingRequests
 	snap.ActiveRequests = max(raw.ActiveRequests, nestedActive, sumActive, len(raw.Requests), 0)
 
-	waitingOnly := snap.WaitingRequests > 0 &&
-		snap.PrefillingRequests == 0 &&
-		snap.GeneratingRequests == 0 &&
-		snap.ActiveRequests <= snap.WaitingRequests
+	waitingOnly := isWaitingOnlyOMLXActivity(snap)
 
 	switch {
 	case hasExecOldestAge:
