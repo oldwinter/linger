@@ -44,7 +44,7 @@ export function Roster({
   const { language, t } = useTranslation();
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
-  const current = useRef<HTMLButtonElement>(null);
+  const current = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(index);
@@ -153,21 +153,30 @@ export function Roster({
       {!active && <p className="py-5 text-center">{t(m.empty)}</p>}
       <div
         role="listbox"
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
         aria-label={t(m.roster)}
         id={listId}
         className="grid min-h-0 auto-rows-max gap-x-4 overflow-y-auto overscroll-contain pb-3 @[570px]:grid-cols-2 @[850px]:grid-cols-3 @[1150px]:grid-cols-4"
       >
+        {/* The combobox owns focus via aria-activedescendant. Native buttons
+            would become dialog focus targets even with tabIndex=-1. */}
         {matches.map((item) => (
-          <button
-            type="button"
-            tabIndex={-1}
+          <div
             key={item.id}
             id={listId + "-" + item.index}
             role="option"
-            onKeyDown={onKeyDown}
+            tabIndex={-1}
             aria-selected={active === item}
             ref={active === item ? current : null}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => onSelect(item.index)}
+            onKeyDown={(e) => {
+              if (isImeComposition(e) || (e.key !== "Enter" && e.key !== " "))
+                return;
+              e.preventDefault();
+              onSelect(item.index);
+            }}
             className="flex min-h-16 cursor-pointer items-center gap-3 border-b px-2 py-1.5 text-left hover:bg-white/10"
             style={{
               borderColor: "#eed39533",
@@ -183,7 +192,7 @@ export function Roster({
                 {t(family(item.id))}
               </span>
             </span>
-          </button>
+          </div>
         ))}
       </div>
     </div>
