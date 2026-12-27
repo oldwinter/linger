@@ -158,6 +158,19 @@ function unexpectedFailure(error: unknown, operationId?: string): CliError {
   );
 }
 
+/** Invokes an optional diagnostic observer without affecting execution or error state. */
+function notifyObserver<T>(
+  observer: ((value: T) => void) | undefined,
+  value: T,
+): void {
+  if (!observer) return;
+  try {
+    observer(value);
+  } catch {
+    // Observer callbacks are diagnostic-only and must never alter execution.
+  }
+}
+
 export async function runCli(
   args: readonly string[],
   dependencies: CliDependencies,
@@ -242,7 +255,7 @@ export async function runCli(
         );
       }
       const input = { ...(command.body.input as Record<string, unknown>) };
-      dependencies.onExecute?.(input);
+      notifyObserver(dependencies.onExecute, input);
       const result = await selected.offlineExecute(input, {
         cwd: dependencies.cwd,
         env: dependencies.env,
@@ -261,7 +274,7 @@ export async function runCli(
       });
       if (selected.streaming) return 0;
       const projected = selected.project ? selected.project(result) : result;
-      dependencies.onResult?.(projected);
+      notifyObserver(dependencies.onResult, projected);
       const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
       const output = emitJson
         ? formatJsonWithBudget(projected, command.outputBudget)
@@ -380,7 +393,7 @@ export async function runCli(
         const projected = selected!.project
           ? selected!.project(result)
           : result;
-        dependencies.onResult?.(projected);
+        notifyObserver(dependencies.onResult, projected);
         const pendingConfirmation =
           !selected!.readOnly && isPendingConfirmationResult(projected);
         const dryRunPlan = !selected!.readOnly && isDryRunPlanResult(projected);
@@ -400,7 +413,7 @@ export async function runCli(
       if (selected!.fileRoute) {
         const { executeFileCommand } = await import("./file-executor.js");
         let fileExitCode = 0;
-        dependencies.onExecute?.(input);
+        notifyObserver(dependencies.onExecute, input);
         await executeFileCommand(
           { route: selected!.fileRoute, body: input },
           client,
@@ -479,8 +492,8 @@ export async function runCli(
         (selected!.allowUnknownReplay ?? toolName !== "execute_app_tool") ===
           false;
       let result: Record<string, unknown>;
+      notifyObserver(dependencies.onExecute, input);
       dispatched = operationId;
-      dependencies.onExecute?.(input);
       try {
         result = await execute();
       } catch (error) {

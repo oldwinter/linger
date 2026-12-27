@@ -499,7 +499,8 @@ describe("teamhub skills preflight governance command", () => {
       ),
     ).toBe(true);
 
-    // AnotherMe outside Task Context passes linger://pulse/goals and linger://brief/today.
+    // AnotherMe outside Task Context passes linger://pulse/goals and linger://brief/today
+    // when allowed_tiers includes "legacy" (get_personal_goals is ActionTierLegacy).
     const anotherMeFixture = createOnlineFixture({
       actor: {
         kind: "anotherme",
@@ -512,7 +513,7 @@ describe("teamhub skills preflight governance command", () => {
         mode: "default",
         read_only_sweep: false,
         external_taint: false,
-        allowed_tiers: ["tier_a", "tier_b", "tier_c"],
+        allowed_tiers: ["tier_a", "tier_b", "tier_c", "legacy"],
         allowed_action_count: 100,
         restricted_reasons: [],
       },
@@ -802,7 +803,7 @@ describe("teamhub skills preflight governance command", () => {
         mode: "default",
         read_only_sweep: false,
         external_taint: true,
-        allowed_tiers: ["tier_a"],
+        allowed_tiers: ["tier_a", "legacy"],
         allowed_action_count: 10,
         restricted_reasons: ["external_taint"],
       },
@@ -1643,6 +1644,183 @@ describe("teamhub skills preflight governance command", () => {
         "policy:briefing context",
         "policy:briefing latest",
         "policy:briefing audio",
+      ],
+    });
+  });
+
+  it("matches server legacy/sweep/external_taint policy for message read, linger://rooms/{roomId}/recent, web connect, and siblings (Round 2 P2-1)", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    // 1. allowed_tiers: ["tier_a"] alone MUST block legacy sweep-eligible reads
+    //    (message read, linger://rooms/{roomId}/recent, linger://docs/{docId},
+    //    linger://pulse/goals, web search, web connect) while allowing true Tier A reads.
+    const tierAOnlyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_tier_a_only",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_tiers: ["tier_a"],
+        allowed_action_count: 35,
+        restricted_reasons: [],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const tierABlockedRes = await tierAOnlyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "message read,web search,web connect,agent suggest",
+      "--mcp-tools",
+      "linger://rooms/{roomId}/recent,linger://docs/{docId},linger://pulse/goals",
+      "--json",
+    ]);
+    expect(tierABlockedRes.code).toBe(0);
+    const tierABlockedBody = JSON.parse(tierABlockedRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(validate(tierABlockedBody), ajv.errorsText(validate.errors)).toBe(
+      true,
+    );
+    expect(tierABlockedBody.preflight_status).toBe("blocked");
+    expect(tierABlockedBody.missing_capabilities).toEqual([
+      "policy:message read",
+      "policy:web search",
+      "policy:web connect",
+      "policy:agent suggest",
+      "policy:linger://rooms/{roomId}/recent",
+      "policy:linger://docs/{docId}",
+      "policy:linger://pulse/goals",
+    ]);
+
+    // 2. read_only_sweep: true with allowed_tiers: ["tier_a", "legacy"] MUST allow
+    //    message read, linger://rooms/{roomId}/recent, linger://docs/{docId},
+    //    linger://pulse/goals, web search, and agent suggest, while blocking web connect.
+    const sweepLegacyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_sweep_legacy_reads",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "read_only_sweep",
+        read_only_sweep: true,
+        external_taint: false,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 45,
+        restricted_reasons: ["read_only_sweep"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const sweepAllowedLegacy = await sweepLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "message read,web search,web open,web list,agent suggest",
+      "--mcp-tools",
+      "linger://rooms/{roomId}/recent,linger://docs/{docId},linger://pulse/goals",
+      "--json",
+    ]);
+    expect(sweepAllowedLegacy.code).toBe(0);
+    const sweepAllowedLegacyBody = JSON.parse(sweepAllowedLegacy.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(
+      validate(sweepAllowedLegacyBody),
+      ajv.errorsText(validate.errors),
+    ).toBe(true);
+    expect(sweepAllowedLegacyBody.preflight_status).toBe("ready");
+    expect(sweepAllowedLegacyBody.missing_capabilities).toEqual([]);
+
+    const sweepBlocksWebConnect = await sweepLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "web connect",
+      "--json",
+    ]);
+    expect(sweepBlocksWebConnect.code).toBe(0);
+    expect(JSON.parse(sweepBlocksWebConnect.stdout)).toMatchObject({
+      preflight_status: "blocked",
+      missing_capabilities: ["policy:web connect"],
+    });
+
+    // 3. external_taint: true with allowed_tiers: ["tier_a", "legacy"] MUST allow
+    //    web connect (and web open/list, automation/routine show, apps cancel-confirmation)
+    //    matching server web_search/list_routines/execute_app_tool policy, while blocking
+    //    message read and linger://rooms/{roomId}/recent (ExternalNonOwnerAllowed: false).
+    const taintedLegacyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_am_tainted_web_connect",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: true,
+        allowed_tiers: ["tier_a", "legacy"],
+        allowed_action_count: 25,
+        restricted_reasons: ["external_taint"],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const taintedAllowedWebConnect = await taintedLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "web connect,web open,web list,automation show,routine show,apps cancel-confirmation",
+      "--json",
+    ]);
+    expect(taintedAllowedWebConnect.code).toBe(0);
+    const taintedAllowedBody = JSON.parse(taintedAllowedWebConnect.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(validate(taintedAllowedBody), ajv.errorsText(validate.errors)).toBe(
+      true,
+    );
+    expect(taintedAllowedBody.preflight_status).toBe("ready");
+    expect(taintedAllowedBody.missing_capabilities).toEqual([]);
+
+    const taintedBlocksRoomReads = await taintedLegacyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "message read",
+      "--mcp-tools",
+      "linger://rooms/{roomId}/recent,linger://docs/{docId}",
+      "--json",
+    ]);
+    expect(taintedBlocksRoomReads.code).toBe(0);
+    expect(JSON.parse(taintedBlocksRoomReads.stdout)).toMatchObject({
+      preflight_status: "blocked",
+      missing_capabilities: [
+        "policy:message read",
+        "policy:linger://rooms/{roomId}/recent",
+        "policy:linger://docs/{docId}",
       ],
     });
   });
