@@ -1628,6 +1628,8 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		blockNext = true
 		blockMu.Unlock()
 
+		unblockPublish := sync.OnceFunc(func() { close(release) })
+		defer unblockPublish()
 		phaseDone := make(chan struct{})
 		go func() {
 			defer close(phaseDone)
@@ -1641,7 +1643,6 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		select {
 		case <-publishCalled:
 		case <-time.After(5 * time.Second):
-			close(release)
 			t.Fatal("timed out waiting for phaseStarted to reach Publish")
 		}
 
@@ -1651,21 +1652,17 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 				t.Error("Snapshot returned nil")
 			}
 		})
-		// Verify refreshMu was released before Publish by checking Refresh
-		// does not block waiting on phaseStarted's Publish (using a canceled ctx
-		// which acquires and immediately releases refreshMu).
+		// Background Kit sync can briefly hold refreshMu. Require the lock
+		// acquisition to complete while phaseStarted is still blocked in Publish.
 		assertCompletes(t, "Refresh lock acquisition during phaseStarted", func() {
-			if !lib.refreshMu.TryLock() {
-				t.Error("expected refreshMu to be unlocked during Publish")
-				return
-			}
+			lib.refreshMu.Lock()
 			lib.refreshMu.Unlock()
 		})
 		assertCompletes(t, "Close during phaseStarted", func() {
 			lib.Close()
 		})
 
-		close(release)
+		unblockPublish()
 		select {
 		case <-phaseDone:
 		case <-time.After(2 * time.Second):
