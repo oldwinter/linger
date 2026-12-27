@@ -2893,6 +2893,14 @@ components:
           $ref: "#/components/schemas/AgentId"
         owner_actor_id:
           $ref: "#/components/schemas/AgentId"
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        length_mode:
+          $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        force:
+          type: boolean
     MeetingSummaryRegenerateResult:
       $ref: ../components/memory-browser.yaml#/components/schemas/MeetingSummaryRegenerateResult
     MemoryEntry:

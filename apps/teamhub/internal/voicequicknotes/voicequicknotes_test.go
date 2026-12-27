@@ -42,3 +42,36 @@ func TestParseClipsLongTextByRuneAndRejectsEmptyNotes(t *testing.T) {
 		}
 	}
 }
+
+func TestQuickNotesLanguage(t *testing.T) {
+	const fallback = "meeting's own language"
+	if !strings.Contains(quickNotesInstructions(""), fallback) {
+		t.Fatal("unset preference should follow the transcript")
+	}
+	for _, language := range []string{"en", "zh-CN"} {
+		got := quickNotesInstructions(language)
+		if !strings.Contains(got, "title, section headings and all bullets in "+language+",") || strings.Contains(got, fallback) {
+			t.Fatalf("ambiguous instructions for %s: %s", language, got)
+		}
+	}
+}
+
+func TestParseWithBoundsHonorsConciseAndDetailedLengthModes(t *testing.T) {
+	raw := []byte(`{"title":"Architecture Review","sections":[
+		{"heading":"S1","bullets":["B1","B2","B3","B4","B5","B6"]},
+		{"heading":"S2","bullets":["B1","B2","B3"]},
+		{"heading":"S3","bullets":["B1"]},
+		{"heading":"S4","bullets":["B1"]},
+		{"heading":"S5","bullets":["B1"]},
+		{"heading":"S6","bullets":["B1"]},
+		{"heading":"S7","bullets":["B1"]}
+	]}`)
+	concise, err := ParseWithBounds(raw, 2, 2)
+	if err != nil || len(concise.Sections) != 2 || len(concise.Sections[0].Bullets) != 2 {
+		t.Fatalf("concise=%+v err=%v", concise, err)
+	}
+	detailed, err := ParseWithBounds(raw, 6, 5)
+	if err != nil || len(detailed.Sections) != 6 || len(detailed.Sections[0].Bullets) != 5 {
+		t.Fatalf("detailed=%+v err=%v", detailed, err)
+	}
+}

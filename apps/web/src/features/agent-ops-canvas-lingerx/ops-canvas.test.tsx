@@ -20,7 +20,7 @@ import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import { formatOpsCanvasError } from "./ops-canvas-conflict-bar";
+import { formatOpsCanvasError } from "./ops-canvas-handoff-model";
 import {
   detectLocalCycle,
   generateQueueOperationId,
@@ -772,7 +772,7 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
     renderCanvas({ runtime });
     await screen.findByTestId("ops-canvas-conflict-radar");
 
-    // Ports only on completable nodes (task, agent, automation), never on room/side_chat/approval
+    // Ports on all connectable nodes (task, agent, automation, room, side_chat), never on approval
     expect(screen.getByTestId("ops-canvas-port-task:wi-1")).toBeInTheDocument();
     expect(
       screen.getByTestId("ops-canvas-port-agent:agent-1"),
@@ -780,8 +780,12 @@ describe("Agent Ops Canvas (Track A Wave A1)", () => {
     expect(
       screen.getByTestId("ops-canvas-port-automation:rtn-1"),
     ).toBeInTheDocument();
-    expect(screen.queryByTestId("ops-canvas-port-room:room-1")).toBeNull();
-    expect(screen.queryByTestId("ops-canvas-port-side_chat:side-1")).toBeNull();
+    expect(
+      screen.getByTestId("ops-canvas-port-room:room-1"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("ops-canvas-port-side_chat:side-1"),
+    ).toBeInTheDocument();
     expect(screen.queryByTestId("ops-canvas-port-approval:dec-1")).toBeNull();
 
     // Zero eager Room message fetches before expanding
