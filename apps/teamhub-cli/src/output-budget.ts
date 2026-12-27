@@ -291,38 +291,63 @@ function normalizeStringWellFormed(text: string): string {
   return text.isWellFormed() ? text : text.toWellFormed();
 }
 
-function unwrapObjectForJson(obj: object, key: string): unknown {
-  if ("toJSON" in obj && typeof obj.toJSON === "function") {
-    const fn = obj.toJSON as (this: object, key: string) => unknown;
-    return fn.call(obj, key);
-  }
-  if (
-    obj instanceof Number ||
-    obj instanceof String ||
-    obj instanceof Boolean
-  ) {
-    return obj.valueOf();
-  }
-  return obj;
+function isObjectOrFunction(value: unknown): value is object {
+  return (
+    (typeof value === "object" && value !== null) || typeof value === "function"
+  );
 }
+
+function unboxJsonPrimitive(value: object): unknown {
+  if (value instanceof Number) return Number(value);
+  if (value instanceof String) return String(value);
+  if (value instanceof Boolean) return Boolean(value);
+  if (value instanceof BigInt) return value.valueOf();
+  return value;
+}
+
+type ResolvedJsonValue =
+  | { readonly done: true; readonly value: unknown; readonly omit?: boolean }
+  | {
+      readonly done: false;
+      readonly source: object;
+      readonly trackedAncestors: readonly object[];
+    };
 
 function resolveJsonPrimitiveOrContainer(
   raw: unknown,
   key: string,
   ancestors: ReadonlySet<object>,
-):
-  | { readonly done: true; readonly value: unknown; readonly omit?: boolean }
-  | { readonly done: false; readonly source: object } {
-  let curr = raw;
-  if (curr !== null && typeof curr === "object") {
-    if (ancestors.has(curr)) {
-      return { done: true, value: "[Circular]" };
-    }
-    const unwrapped = unwrapObjectForJson(curr, key);
-    if (unwrapped !== curr) {
-      curr = unwrapped;
+): ResolvedJsonValue {
+  let curr: unknown = raw;
+  const rawObj: object | null = isObjectOrFunction(raw) ? raw : null;
+
+  // Follow ECMA-262 SerializeJSONProperty order:
+  // 1. Invoke toJSON(key) at most once on any non-null object or function.
+  if (rawObj !== null) {
+    try {
+      const toJson = (rawObj as { toJSON?: unknown }).toJSON;
+      if (typeof toJson === "function") {
+        curr = (toJson as (this: object, k: string) => unknown).call(
+          rawObj,
+          key,
+        );
+      }
+    } catch {
+      return { done: true, value: "[Unserializable]" };
     }
   }
+
+  // 2. Unbox boxed primitives (including those returned by toJSON()).
+  if (curr !== null && typeof curr === "object") {
+    try {
+      curr = unboxJsonPrimitive(curr);
+    } catch {
+      return { done: true, value: "[Unserializable]" };
+    }
+  }
+
+  // 3. Emit/omit primitives immediately (supports key-aware toJSON returning a
+  //    primitive on nested keys without false cycle detection).
   if (typeof curr === "bigint") {
     return { done: true, value: curr.toString() };
   }
@@ -339,10 +364,108 @@ function resolveJsonPrimitiveOrContainer(
   if (curr === null || typeof curr !== "object") {
     return { done: true, value: curr };
   }
-  if (ancestors.has(curr)) {
+
+  // 4. Track both raw input object/function and resolved container as active
+  //    ancestors so toJSON() returning a fresh wrapper object referencing an
+  //    ancestor terminates immediately instead of spinning.
+  if ((rawObj !== null && ancestors.has(rawObj)) || ancestors.has(curr)) {
     return { done: true, value: "[Circular]" };
   }
-  return { done: false, source: curr };
+
+  const trackedAncestors: object[] =
+    rawObj !== null && rawObj !== curr ? [rawObj, curr] : [curr];
+  return { done: false, source: curr, trackedAncestors };
+}
+
+const PRE_SCAN_MAX_DEPTH = 512;
+
+function needsIterativeJsonStringify(value: unknown): boolean {
+  if (typeof value === "bigint") return true;
+  if (!isObjectOrFunction(value)) return false;
+
+  const hasCustomToJson = (obj: object): boolean => {
+    const toJson = (obj as { toJSON?: unknown }).toJSON;
+    return typeof toJson === "function" && toJson !== Date.prototype.toJSON;
+  };
+
+  try {
+    if (hasCustomToJson(value)) return true;
+    if (typeof value === "function") return false;
+
+    const ancestors = new Set<object>([value]);
+    const safeVisited = new Set<object>();
+    type ScanFrame =
+      | {
+          readonly kind: "array";
+          readonly source: readonly unknown[];
+          index: number;
+        }
+      | {
+          readonly kind: "object";
+          readonly source: Record<string, unknown>;
+          readonly keys: readonly string[];
+          index: number;
+        };
+
+    const stack: ScanFrame[] = [
+      Array.isArray(value)
+        ? { kind: "array", source: value, index: 0 }
+        : {
+            kind: "object",
+            source: value as Record<string, unknown>,
+            keys: Object.keys(value),
+            index: 0,
+          },
+    ];
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      let child: unknown;
+      if (frame.kind === "array") {
+        if (frame.index >= frame.source.length) {
+          ancestors.delete(frame.source);
+          safeVisited.add(frame.source);
+          stack.pop();
+          continue;
+        }
+        child = frame.source[frame.index];
+        frame.index += 1;
+      } else {
+        if (frame.index >= frame.keys.length) {
+          ancestors.delete(frame.source);
+          safeVisited.add(frame.source);
+          stack.pop();
+          continue;
+        }
+        const key = frame.keys[frame.index]!;
+        frame.index += 1;
+        child = frame.source[key];
+      }
+
+      if (typeof child === "bigint") return true;
+      if (!isObjectOrFunction(child)) continue;
+      if (hasCustomToJson(child)) return true;
+      if (typeof child === "function") continue;
+      if (ancestors.has(child)) return true;
+      if (safeVisited.has(child)) continue;
+      if (stack.length >= PRE_SCAN_MAX_DEPTH) return true;
+
+      ancestors.add(child);
+      if (Array.isArray(child)) {
+        stack.push({ kind: "array", source: child, index: 0 });
+      } else {
+        stack.push({
+          kind: "object",
+          source: child as Record<string, unknown>,
+          keys: Object.keys(child),
+          index: 0,
+        });
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function serializeResolvedPrimitive(value: unknown): string {
@@ -368,43 +491,49 @@ function stringifyJsonIterative(value: unknown): string {
     | {
         readonly kind: "array";
         readonly source: readonly unknown[];
+        readonly trackedAncestors: readonly object[];
         index: number;
       }
     | {
         readonly kind: "object";
         readonly source: Record<string, unknown>;
         readonly keys: readonly string[];
+        readonly trackedAncestors: readonly object[];
         index: number;
         emitted: boolean;
       };
 
   const parts: string[] = [];
   const stack: StringifyFrame[] = [];
-  const pushContainer = (obj: object): void => {
-    ancestors.add(obj);
+  const pushContainer = (
+    obj: object,
+    trackedAncestors: readonly object[],
+  ): void => {
+    for (const anc of trackedAncestors) ancestors.add(anc);
     if (Array.isArray(obj)) {
       parts.push("[");
-      stack.push({ kind: "array", source: obj, index: 0 });
+      stack.push({ kind: "array", source: obj, trackedAncestors, index: 0 });
     } else {
       parts.push("{");
       stack.push({
         kind: "object",
         source: obj as Record<string, unknown>,
         keys: Object.keys(obj),
+        trackedAncestors,
         index: 0,
         emitted: false,
       });
     }
   };
 
-  pushContainer(rootResolved.source);
+  pushContainer(rootResolved.source, rootResolved.trackedAncestors);
 
   while (stack.length > 0) {
     const frame = stack[stack.length - 1]!;
     if (frame.kind === "array") {
       if (frame.index >= frame.source.length) {
         parts.push("]");
-        ancestors.delete(frame.source);
+        for (const anc of frame.trackedAncestors) ancestors.delete(anc);
         stack.pop();
         continue;
       }
@@ -419,19 +548,28 @@ function stringifyJsonIterative(value: unknown): string {
       if (resolved.done) {
         parts.push(serializeResolvedPrimitive(resolved.value));
       } else {
-        pushContainer(resolved.source);
+        pushContainer(resolved.source, resolved.trackedAncestors);
       }
     } else {
       if (frame.index >= frame.keys.length) {
         parts.push("}");
-        ancestors.delete(frame.source);
+        for (const anc of frame.trackedAncestors) ancestors.delete(anc);
         stack.pop();
         continue;
       }
       const key = frame.keys[frame.index]!;
       frame.index += 1;
+      let propValue: unknown;
+      try {
+        propValue = frame.source[key];
+      } catch {
+        if (frame.emitted) parts.push(",");
+        frame.emitted = true;
+        parts.push(JSON.stringify(key), ':"[Unserializable]"');
+        continue;
+      }
       const resolved = resolveJsonPrimitiveOrContainer(
-        frame.source[key],
+        propValue,
         key,
         ancestors,
       );
@@ -448,7 +586,7 @@ function stringifyJsonIterative(value: unknown): string {
         if (frame.emitted) parts.push(",");
         frame.emitted = true;
         parts.push(JSON.stringify(key), ":");
-        pushContainer(resolved.source);
+        pushContainer(resolved.source, resolved.trackedAncestors);
       }
     }
   }
@@ -468,6 +606,7 @@ function normalizeForJsonIterative(value: unknown): unknown {
         readonly kind: "array";
         readonly source: readonly unknown[];
         readonly target: unknown[];
+        readonly trackedAncestors: readonly object[];
         index: number;
       }
     | {
@@ -475,11 +614,12 @@ function normalizeForJsonIterative(value: unknown): unknown {
         readonly source: Record<string, unknown>;
         readonly keys: readonly string[];
         readonly target: Record<string, unknown>;
+        readonly trackedAncestors: readonly object[];
         index: number;
       };
 
   const rootObject = rootResolved.source;
-  ancestors.add(rootObject);
+  for (const anc of rootResolved.trackedAncestors) ancestors.add(anc);
   const rootOut: unknown[] | Record<string, unknown> = Array.isArray(rootObject)
     ? []
     : {};
@@ -489,6 +629,7 @@ function normalizeForJsonIterative(value: unknown): unknown {
           kind: "array",
           source: rootObject,
           target: rootOut as unknown[],
+          trackedAncestors: rootResolved.trackedAncestors,
           index: 0,
         }
       : {
@@ -496,6 +637,7 @@ function normalizeForJsonIterative(value: unknown): unknown {
           source: rootObject as Record<string, unknown>,
           keys: Object.keys(rootObject),
           target: rootOut as Record<string, unknown>,
+          trackedAncestors: rootResolved.trackedAncestors,
           index: 0,
         },
   ];
@@ -504,7 +646,7 @@ function normalizeForJsonIterative(value: unknown): unknown {
     const frame = stack[stack.length - 1]!;
     if (frame.kind === "array") {
       if (frame.index >= frame.source.length) {
-        ancestors.delete(frame.source);
+        for (const anc of frame.trackedAncestors) ancestors.delete(anc);
         stack.pop();
         continue;
       }
@@ -524,13 +666,14 @@ function normalizeForJsonIterative(value: unknown): unknown {
           ? []
           : {};
         frame.target[idx] = childOut;
-        ancestors.add(resolved.source);
+        for (const anc of resolved.trackedAncestors) ancestors.add(anc);
         stack.push(
           Array.isArray(resolved.source)
             ? {
                 kind: "array",
                 source: resolved.source,
                 target: childOut as unknown[],
+                trackedAncestors: resolved.trackedAncestors,
                 index: 0,
               }
             : {
@@ -538,20 +681,28 @@ function normalizeForJsonIterative(value: unknown): unknown {
                 source: resolved.source as Record<string, unknown>,
                 keys: Object.keys(resolved.source),
                 target: childOut as Record<string, unknown>,
+                trackedAncestors: resolved.trackedAncestors,
                 index: 0,
               },
         );
       }
     } else {
       if (frame.index >= frame.keys.length) {
-        ancestors.delete(frame.source);
+        for (const anc of frame.trackedAncestors) ancestors.delete(anc);
         stack.pop();
         continue;
       }
       const key = frame.keys[frame.index]!;
       frame.index += 1;
+      let propValue: unknown;
+      try {
+        propValue = frame.source[key];
+      } catch {
+        safeSetProperty(frame.target, key, "[Unserializable]");
+        continue;
+      }
       const resolved = resolveJsonPrimitiveOrContainer(
-        frame.source[key],
+        propValue,
         key,
         ancestors,
       );
@@ -566,13 +717,14 @@ function normalizeForJsonIterative(value: unknown): unknown {
           ? []
           : {};
         safeSetProperty(frame.target, key, childOut);
-        ancestors.add(resolved.source);
+        for (const anc of resolved.trackedAncestors) ancestors.add(anc);
         stack.push(
           Array.isArray(resolved.source)
             ? {
                 kind: "array",
                 source: resolved.source,
                 target: childOut as unknown[],
+                trackedAncestors: resolved.trackedAncestors,
                 index: 0,
               }
             : {
@@ -580,6 +732,7 @@ function normalizeForJsonIterative(value: unknown): unknown {
                 source: resolved.source as Record<string, unknown>,
                 keys: Object.keys(resolved.source),
                 target: childOut as Record<string, unknown>,
+                trackedAncestors: resolved.trackedAncestors,
                 index: 0,
               },
         );
@@ -601,12 +754,15 @@ function serializeJsonInput(value: unknown): {
       usedIterative: false,
     };
   }
-  if (
-    value === undefined ||
-    typeof value === "function" ||
-    typeof value === "symbol"
-  ) {
+  if (value === undefined || typeof value === "symbol") {
     return { serialized: "null", normalized: true, usedIterative: false };
+  }
+  if (needsIterativeJsonStringify(value)) {
+    return {
+      serialized: stringifyJsonIterative(value),
+      normalized: true,
+      usedIterative: true,
+    };
   }
   try {
     const raw = JSON.stringify(value);

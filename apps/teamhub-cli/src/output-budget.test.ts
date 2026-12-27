@@ -1179,5 +1179,128 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       expect(mixedParsed["\ud800"]).toBe("a\ufffdb");
       expect(mixedParsed["\ufffd"]).toBe("1");
     });
+
+    it("terminates cyclic toJSON() wrappers, unboxes boxed primitives, supports function.toJSON, and preserves shared toJSON objects (Round 3 P2/P3)", () => {
+      // Cyclic toJSON() returning a fresh wrapper object referencing this.self must terminate in <= 2 calls.
+      let rootCalls = 0;
+      const cyclicRoot: Record<string, unknown> = {
+        id: "i",
+        toJSON() {
+          rootCalls += 1;
+          return { id: this.id, self: this.self };
+        },
+      };
+      cyclicRoot.self = cyclicRoot;
+
+      const t0 = performance.now();
+      const rootOut = applyMaxTokens(cyclicRoot, 64);
+      const rootMs = performance.now() - t0;
+      expect(rootCalls).toBeLessThanOrEqual(2);
+      expect(rootMs).toBeLessThan(50);
+      expect(JSON.parse(rootOut.serialized)).toEqual({
+        id: "i",
+        self: "[Circular]",
+      });
+      expect(estimateTokens(rootOut.serialized)).toBeLessThanOrEqual(64);
+
+      let nestedCalls = 0;
+      const cyclicNested: Record<string, unknown> = {
+        id: "i",
+        toJSON() {
+          nestedCalls += 1;
+          return { id: this.id, self: this.self };
+        },
+      };
+      cyclicNested.self = cyclicNested;
+
+      const t1 = performance.now();
+      const nestedOut = applyMaxTokens({ n: 1n, item: cyclicNested }, 64);
+      const nestedMs = performance.now() - t1;
+      expect(nestedCalls).toBeLessThanOrEqual(2);
+      expect(nestedMs).toBeLessThan(50);
+      expect(JSON.parse(nestedOut.serialized)).toEqual({
+        n: "1",
+        item: { id: "i", self: "[Circular]" },
+      });
+      expect(estimateTokens(nestedOut.serialized)).toBeLessThanOrEqual(64);
+
+      // Key-aware toJSON(key) returning { child: this } at "" and "leaf" at "child".
+      const keyAware = {
+        toJSON(key: string) {
+          return key === "" ? { child: this } : "leaf";
+        },
+      };
+      expect(applyMaxTokens(keyAware, 64).serialized).toBe('{"child":"leaf"}');
+
+      // toJSON() returning boxed primitives unboxes them per ECMA-262 (never {}).
+      const boxed = {
+        num: { toJSON: () => new Number(42) },
+        str: { toJSON: () => new String("ok") },
+        bool: { toJSON: () => new Boolean(true) },
+        big: { toJSON: () => Object(42n) },
+      };
+      expect(JSON.parse(applyMaxTokens(boxed, 64).serialized)).toEqual({
+        num: 42,
+        str: "ok",
+        bool: true,
+        big: "42",
+      });
+
+      // Functions carrying a .toJSON property serialize via toJSON(key), matching JSON.stringify.
+      const fnWithToJson = Object.assign(() => undefined, {
+        toJSON(key: string) {
+          return key === "" ? 42 : `fn:${key}`;
+        },
+      });
+      expect(applyMaxTokens(fnWithToJson, 64).serialized).toBe("42");
+      expect(
+        JSON.parse(
+          applyMaxTokens({ a: fnWithToJson, b: () => undefined }, 64)
+            .serialized,
+        ),
+      ).toEqual({ a: "fn:a" });
+      expect(
+        JSON.parse(
+          applyMaxTokens([fnWithToJson, () => undefined], 64).serialized,
+        ),
+      ).toEqual(["fn:0", null]);
+
+      // Non-cyclic shared object with toJSON() serializes both copies without false "[Circular]".
+      const shared = {
+        id: "s1",
+        toJSON() {
+          return { id: this.id, ok: true };
+        },
+      };
+      expect(
+        JSON.parse(
+          applyMaxTokens({ a: shared, b: shared, n: 1n }, 64).serialized,
+        ),
+      ).toEqual({
+        a: { id: "s1", ok: true },
+        b: { id: "s1", ok: true },
+        n: "1",
+      });
+
+      // Single-step toJSON (ECMA-262: do not call toJSON recursively on its return value) and throwing toJSON.
+      const inner = { v: 1, toJSON: () => 999 };
+      const outer = { toJSON: () => inner };
+      expect(JSON.parse(applyMaxTokens(outer, 64).serialized)).toEqual({
+        v: 1,
+      });
+
+      const throwing = {
+        ok: true,
+        bad: {
+          toJSON() {
+            throw new Error("boom");
+          },
+        },
+      };
+      expect(JSON.parse(applyMaxTokens(throwing, 64).serialized)).toEqual({
+        ok: true,
+        bad: "[Unserializable]",
+      });
+    });
   });
 });
