@@ -228,6 +228,7 @@ export default function PocketAlbum({
         )}
         <div
           hidden={roster}
+          inert={roster}
           className={
             expanded
               ? "flex min-h-0 flex-1"
@@ -320,6 +321,7 @@ export default function PocketAlbum({
         </div>
         <footer
           hidden={roster}
+          inert={roster}
           className={
             "grid shrink-0 gap-2 border-t pt-2 " +
             (short

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { AGENT_FIGURE_NAMES } from "@/features/rooms/members/agent-avatar";
 import { figureUrl } from "../figures";
 import PocketAlbum from "./album";
@@ -154,6 +155,73 @@ it("keeps IME confirmation local, supports empty search recovery and consumes on
   expect(fireEvent.keyDown(roster, { key: "Escape" })).toBe(true);
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it.each([false, true])(
+  "wraps both ends of the roster in the modal focus trap (notification: %s)",
+  (notify) => {
+    const close = vi.fn();
+    const play = vi.fn();
+    render(
+      <ModalDialog ariaLabel="Group portrait" trapFocus onClose={close}>
+        {notify && (
+          <button type="button" onClick={close}>
+            Back to desk
+          </button>
+        )}
+        <PocketAlbum guest="beat_12" onClose={close} onPlay={play} />
+      </ModalDialog>,
+    );
+
+    const button = (name: string) => screen.getByRole("button", { name });
+    const roster = button("Roster");
+    fireEvent.click(roster);
+    const search = screen.getByRole("combobox");
+    expect(search).toHaveFocus();
+    const first = notify ? button("Back to desk") : roster;
+
+    // jsdom has no native Tab traversal. Exercise the two transitions
+    // intercepted by the real dialog, leaving interior stops to the browser.
+    function expectLoop(last: HTMLElement) {
+      first.focus();
+      expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(
+        false,
+      );
+      expect(last).toHaveFocus();
+      expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+      expect(first).toHaveFocus();
+    }
+
+    expectLoop(search);
+    for (const query of ["Guitar", "no results"]) {
+      search.focus();
+      fireEvent.change(search, { target: { value: query } });
+      expect(fireEvent.keyDown(search, { key: "Tab" })).toBe(true);
+      expectLoop(button("Clear search"));
+    }
+    fireEvent.click(button("Clear search"));
+    expect(search).toHaveFocus();
+    expectLoop(search);
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    const choice = screen.getByRole("option", { selected: true });
+    expect(search).toHaveAttribute("aria-activedescendant", choice.id);
+    expect(search).toHaveFocus();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(roster).toHaveFocus();
+    fireEvent.click(roster);
+    const option = screen.getByRole("option", { name: /Sunshine/ });
+    option.focus();
+    expect(option).toHaveFocus();
+    fireEvent.keyDown(option, { key: " " });
+    expect(roster).toHaveFocus();
+    expect(
+      screen.getByRole("slider", { name: "Group portrait" }),
+    ).toHaveAttribute("aria-valuenow", "80");
+    expectLoop(button("Play with Sunshine"));
+    expect(close).not.toHaveBeenCalled();
+    expect(play).not.toHaveBeenCalled();
+  },
+);
 
 it("keeps the selected seat while inspecting a larger still without WebGL", () => {
   const { photo } = openAlbum("band_01");
