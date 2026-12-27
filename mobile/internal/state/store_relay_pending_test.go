@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -96,13 +97,14 @@ func (g *pendingTestGateway) approveLive() {
 	}
 }
 
-func (g *pendingTestGateway) dropAllSockets() {
+func (g *pendingTestGateway) dropAllSockets() int {
 	g.mu.Lock()
 	conns := append([]*pendingGatewayConn(nil), g.sessions...)
 	g.mu.Unlock()
 	for _, c := range conns {
 		c.wire.Close(websocket.CloseGoingAway, "network blip")
 	}
+	return len(conns)
 }
 
 func (g *pendingTestGateway) approveOfflineAndDropSockets() {
@@ -795,41 +797,136 @@ func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
 			}
 
 			// Re-verify RefreshActiveHost path when host refuses resume with RefusedError{code}:
-			// reconnect fresh, drop socket, set refusedCode so next dial fails on handshake, then RefreshActiveHost.
+			// pause background SSE before reconnecting so SSE cannot race and prematurely
+			// expire the workspace before RefreshActiveHost dials.
+			store.SetSuspended(true)
 			gw.mu.Lock()
 			gw.refusedCode = ""
 			gw.mu.Unlock()
 			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
 				t.Fatalf("second ConnectHost: %v", err)
 			}
+			// Drain initial background sidebar-organization pull so no background RPC
+			// can trigger a reconnect while we drop the socket for RefreshActiveHost.
+			store.orgSyncWG.Wait()
 			savedProf, _ = cfgStore.Host(profile.ID)
 			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
 				t.Fatal("expected workspace proof after second connect")
 			}
+			store.mu.RLock()
+			liveClient := store.client
+			store.mu.RUnlock()
+			if liveClient == nil || liveClient.RelayTransport() == nil {
+				t.Fatal("expected active relay client after second connect")
+			}
+			oldSess := liveClient.RelayTransport().Session()
+			if oldSess == nil {
+				t.Fatal("expected live relay session before dropping sockets")
+			}
+
 			gw.mu.Lock()
 			gw.refusedCode = code
 			gw.mu.Unlock()
-			gw.dropAllSockets()
-			dropDeadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(dropDeadline) {
-				store.mu.RLock()
-				c := store.client
-				store.mu.RUnlock()
-				if c == nil || c.RelayTransport() == nil || c.RelayTransport().Session() == nil {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
+			if dropped := gw.dropAllSockets(); dropped == 0 {
+				t.Fatal("expected at least 1 active gateway socket to drop")
+			}
+			select {
+			case <-oldSess.Closed():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for relay session to close after drop (%s)", code)
+			}
+			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("workspace proof cleared prematurely before RefreshActiveHost(%s)", code)
+			}
+			if gotPhase := store.Snapshot().Phase; gotPhase == PhaseExpired {
+				t.Fatalf("workspace expired prematurely before RefreshActiveHost(%s): phase=%q", code, gotPhase)
 			}
 
 			err = store.RefreshActiveHost(context.Background())
-			if err == nil {
-				t.Fatalf("expected RefreshActiveHost to fail on %s", code)
+			var refused *relaytransport.RefusedError
+			if !errors.As(err, &refused) || refused.Code != code {
+				t.Fatalf("RefreshActiveHost(%s) err = %v, want RefusedError{%s}", code, err, code)
 			}
 			if store.Snapshot().Phase != PhaseExpired {
 				t.Fatalf("expected PhaseExpired after RefreshActiveHost(%s), got %q", code, store.Snapshot().Phase)
 			}
 			if cfgStore.CanResumeWorkspace(savedProf, binding) {
 				t.Fatalf("workspace proof survived RefreshActiveHost(%s)", code)
+			}
+
+			// Also verify RefreshActiveHost's own revokeRefresh fallback (store_refresh.go)
+			// directly when a Relay client does not pre-expire via OnRelayRevoked.
+			gw.mu.Lock()
+			gw.refusedCode = ""
+			gw.mu.Unlock()
+			fbCfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			if err := fbCfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := fbCfg.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+			if err := fbCfg.SetActiveHost(profile.ID); err != nil {
+				t.Fatal(err)
+			}
+			fbClient, err := api.NewClient(api.ClientConfig{
+				Mode:            api.AuthModeRelay,
+				HostPublicKey:   profile.HostPublicKey,
+				PhonePrivateKey: phoneKey.Private,
+				LANNoiseURLs:    []string{wsURL},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fbStore := NewAppStore(Options{ConfigStore: fbCfg, DataDir: t.TempDir()})
+			fbStore.mu.Lock()
+			fbStore.client = fbClient
+			fbStore.identityHostID = profile.ID
+			fbStore.profileAddedAt = profile.AddedAt
+			fbStore.workspaceKey = binding
+			fbStore.connGen = 1
+			fbStore.phase = PhaseConnected
+			fbStore.mu.Unlock()
+			defer fbStore.Close()
+
+			if err := fbStore.RefreshActiveHost(context.Background()); err != nil {
+				t.Fatalf("initial fallback RefreshActiveHost(%s): %v", code, err)
+			}
+			fbStore.orgSyncWG.Wait()
+			fbProf, _ := fbCfg.Host(profile.ID)
+			if !fbCfg.CanResumeWorkspace(fbProf, binding) {
+				t.Fatalf("expected workspace proof after fallback refresh (%s)", code)
+			}
+			fbSess := fbClient.RelayTransport().Session()
+			if fbSess == nil {
+				t.Fatalf("expected live relay session for fallback store (%s)", code)
+			}
+
+			gw.mu.Lock()
+			gw.refusedCode = code
+			gw.mu.Unlock()
+			if dropped := gw.dropAllSockets(); dropped == 0 {
+				t.Fatalf("expected at least 1 active gateway socket to drop for fallback store (%s)", code)
+			}
+			select {
+			case <-fbSess.Closed():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for fallback relay session to close (%s)", code)
+			}
+			if !fbCfg.CanResumeWorkspace(fbProf, binding) || fbStore.Snapshot().Phase == PhaseExpired {
+				t.Fatalf("fallback workspace expired prematurely before RefreshActiveHost(%s)", code)
+			}
+
+			err = fbStore.RefreshActiveHost(context.Background())
+			refused = nil
+			if !errors.As(err, &refused) || refused.Code != code {
+				t.Fatalf("fallback RefreshActiveHost(%s) err = %v, want RefusedError{%s}", code, err, code)
+			}
+			if fbStore.Snapshot().Phase != PhaseExpired {
+				t.Fatalf("expected PhaseExpired after fallback RefreshActiveHost(%s), got %q", code, fbStore.Snapshot().Phase)
+			}
+			if fbCfg.CanResumeWorkspace(fbProf, binding) {
+				t.Fatalf("fallback workspace proof survived RefreshActiveHost(%s)", code)
 			}
 		})
 	}
