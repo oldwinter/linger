@@ -14,6 +14,7 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomContextTelemetryList,
   TeamHubTenantUsageSummary,
+  TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import usageInsightsZhCN from "@/i18n/locales/lingerx/usage-insights.zh-CN.json";
@@ -24,6 +25,7 @@ import {
   normalizeTokenComposition,
 } from "../usage-telemetry-normalize";
 import { UsageTelemetryView } from "../usage-telemetry-view";
+import { ActivityHeatmapCard } from "./activity-heatmap";
 import {
   clearSidebarQuotaBadgePreference,
   readSidebarQuotaBadgeMode,
@@ -31,6 +33,7 @@ import {
 } from "./sidebar-quota-preference";
 import { SidebarQuotaTail } from "./sidebar-quota-tail";
 import { SidebarQuotaTailSetting } from "./sidebar-quota-tail-setting";
+import { TokenCompositionCard } from "./token-composition-card";
 import { usageInsightsMessages } from "./usage-insights.messages";
 
 function makeHeatmapDays(count: number, endDateIso = "2026-12-26") {
@@ -99,7 +102,13 @@ function makeRichSummary(
   };
 }
 
-function renderGaugeWithTelemetry(response: TeamHubRoomContextTelemetryList) {
+function renderGaugeWithTelemetry(
+  response: TeamHubRoomContextTelemetryList,
+  options?: {
+    readonly agentWorking?: boolean;
+    readonly liveUsage?: TeamHubUsageUpdatedEvent;
+  },
+) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on(
     "GET",
@@ -109,18 +118,28 @@ function renderGaugeWithTelemetry(response: TeamHubRoomContextTelemetryList) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
+  const renderElement = (nextOptions = options) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <ComposerContextGauge
           agentActorId="actor-agent-1"
+          agentWorking={nextOptions?.agentWorking}
           client={runtime.client}
+          liveUsage={nextOptions?.liveUsage}
           roomId="room-1"
           tenantId="tenant-1"
         />
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const result = render(renderElement());
+  return {
+    ...result,
+    rerenderWithOptions: (nextOptions?: {
+      readonly agentWorking?: boolean;
+      readonly liveUsage?: TeamHubUsageUpdatedEvent;
+    }) => result.rerender(renderElement(nextOptions)),
+  };
 }
 
 describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
@@ -353,6 +372,134 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         screen.queryByTestId("composer-context-prompt-cache-card"),
       ).not.toBeInTheDocument();
     });
+
+    it("immediately clears stale warm-cache countdown on zero-cache or local/unknown live usage events", async () => {
+      const expiresAt = new Date(Date.now() + 45_000).toISOString();
+      const warmTelemetry: TeamHubRoomContextTelemetryList = {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "claude",
+            model: "claude-sonnet-4-5",
+            availability: "exact",
+            context_window: 200_000,
+            compaction_count: 0,
+            instruction_tier: "full",
+            is_local: false,
+            prompt_cache_expires_at: expiresAt,
+            prompt_cache_estimated: false,
+            prompt_cache_tokens: 90_000,
+            prompt_cache_ttl_seconds: 300,
+            last_usage: {
+              input: 5_000,
+              cache_read: 90_000,
+              cache_write: 0,
+              output: 1_500,
+              context_used_tokens: 96_500,
+              occupancy_pct: 48.25,
+              cache_hit_pct: 94.7,
+            },
+          },
+        ],
+      };
+
+      const { rerenderWithOptions } = renderGaugeWithTelemetry(warmTelemetry);
+      const trigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        screen.getByTestId("composer-cache-expiry-pill"),
+      ).toBeInTheDocument();
+      fireEvent.click(trigger);
+      expect(
+        screen.getByTestId("composer-context-prompt-cache-card"),
+      ).toBeInTheDocument();
+
+      // Case 1: Subsequent live usage event with cache_read=0 & cache_write=0
+      // clears stale countdown while active AND when idle.
+      const zeroCacheLiveUsage: TeamHubUsageUpdatedEvent = {
+        type: "usage.updated",
+        model: "claude-sonnet-4-5",
+        is_local: false,
+        request_count: 1,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        responded_at_unix_ms: Date.now(),
+        last_usage: {
+          input: 12_000,
+          cache_read: 0,
+          cache_write: 0,
+          output: 2_000,
+        },
+        cumulative_usage: {
+          input: 17_000,
+          cache_read: 90_000,
+          cache_write: 0,
+          output: 3_500,
+        },
+      };
+      rerenderWithOptions({
+        agentWorking: true,
+        liveUsage: zeroCacheLiveUsage,
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+
+      rerenderWithOptions({
+        agentWorking: false,
+        liveUsage: zeroCacheLiveUsage,
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+
+      // Restore warm state (no live event), then switch to a local model live usage event.
+      rerenderWithOptions({});
+      expect(
+        screen.getByTestId("composer-cache-expiry-pill"),
+      ).toBeInTheDocument();
+
+      const localModelLiveUsage: TeamHubUsageUpdatedEvent = {
+        type: "usage.updated",
+        is_local: true,
+        request_count: 1,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        responded_at_unix_ms: Date.now(),
+        last_usage: {
+          input: 4_000,
+          cache_read: 40_000,
+          cache_write: 0,
+          output: 1_000,
+        },
+        cumulative_usage: {
+          input: 9_000,
+          cache_read: 130_000,
+          cache_write: 0,
+          output: 2_500,
+        },
+      };
+      rerenderWithOptions({
+        agentWorking: true,
+        liveUsage: localModelLiveUsage,
+      });
+      expect(
+        screen.queryByTestId("composer-cache-expiry-pill"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("composer-context-prompt-cache-card"),
+      ).not.toBeInTheDocument();
+    });
   });
 
   describe("UsageTelemetryView 53-week heatmap, 5-way composition & null guards", () => {
@@ -388,8 +535,10 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
       expect(screen.getByTestId("usage-composition-input")).toHaveTextContent(
         "45K",
       );
+      // Output card shows non-reasoning output (35K - 12K = 23K) so 5-way shares
+      // are mutually exclusive with zero double counting.
       expect(screen.getByTestId("usage-composition-output")).toHaveTextContent(
-        "35K",
+        "23K",
       );
       expect(
         screen.getByTestId("usage-composition-reasoning"),
@@ -403,6 +552,57 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
       expect(
         screen.getByTestId("usage-cache-savings-amount"),
       ).toHaveTextContent("$0.57");
+
+      // Sum of the five displayed shares must be exactly 100% with reasoning > 0.
+      const shareIds = [
+        "usage-composition-share-input",
+        "usage-composition-share-output",
+        "usage-composition-share-reasoning",
+        "usage-composition-share-cache_read",
+        "usage-composition-share-cache_write",
+      ] as const;
+      const shareSum = shareIds.reduce((acc, testId) => {
+        const text = screen.getByTestId(testId).textContent ?? "";
+        const match = /^(\d+)%$/u.exec(text.trim());
+        return acc + (match ? Number(match[1]) : 0);
+      }, 0);
+      expect(shareSum).toBe(100);
+    });
+
+    it("keeps 5-way token composition shares strictly <= 100% without double counting reasoning tokens", () => {
+      render(
+        <TokenCompositionCard
+          composition={{
+            input_tokens: 146,
+            output_tokens: 562,
+            reasoning_tokens: 416,
+            cache_read_tokens: 146,
+            cache_write_tokens: 146,
+            cache_savings_usd: null,
+          }}
+        />,
+      );
+
+      expect(screen.getByTestId("usage-composition-output")).toHaveTextContent(
+        "146",
+      );
+      expect(
+        screen.getByTestId("usage-composition-reasoning"),
+      ).toHaveTextContent("416");
+      const shareIds = [
+        "usage-composition-share-input",
+        "usage-composition-share-output",
+        "usage-composition-share-reasoning",
+        "usage-composition-share-cache_read",
+        "usage-composition-share-cache_write",
+      ] as const;
+      const shares = shareIds.map((testId) => {
+        const text = screen.getByTestId(testId).textContent ?? "";
+        const match = /^(\d+)%$/u.exec(text.trim());
+        return match ? Number(match[1]) : 0;
+      });
+      const totalShare = shares.reduce((a, b) => a + b, 0);
+      expect(totalShare).toBe(100);
     });
 
     it("renders honest unavailable savings when cache_savings_usd is null and guards malformed payloads", async () => {
@@ -594,13 +794,41 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
       }
 
       await setLanguage("zh-CN");
-      render(<SidebarQuotaTailSetting />);
+      render(
+        <>
+          <SidebarQuotaTailSetting />
+          <ActivityHeatmapCard days={makeHeatmapDays(371, "2026-12-26")} />
+        </>,
+      );
       expect(screen.getByTestId("sidebar-quota-option-off")).toHaveTextContent(
         "\u4e0d\u663e\u793a",
       );
       expect(
         screen.getByTestId("sidebar-quota-option-today_tokens"),
       ).toHaveTextContent("\u4eca\u65e5 Token");
+
+      // Verify heatmap month axis uses localized Chinese months with zero English leaks.
+      const monthAxisText =
+        screen.getByTestId("usage-heatmap-month-axis").textContent ?? "";
+      for (let month = 1; month <= 12; month++) {
+        expect(monthAxisText).toContain(`${month}\u6708`);
+      }
+      for (const englishMonth of [
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+      ]) {
+        expect(monthAxisText).not.toContain(englishMonth);
+      }
     });
   });
 });

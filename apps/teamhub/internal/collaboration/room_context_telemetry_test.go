@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -450,6 +451,105 @@ func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {
 	}
 	if got.Kpi.LocalTokens != 3200 || got.Kpi.TotalRuns != 1 || got.Kpi.SucceededRuns != 1 {
 		t.Fatalf("unexpected KPIs: %+v", got.Kpi)
+	}
+}
+
+func TestTenantUsageSummaryFallbackQueries371DayHeatmapAndScopesRangeKPIs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	wantSinceHeatmap := todayStart.AddDate(0, 0, -(agentruntimestate.TenantUsageHeatmapDays - 1))
+	day120Ago := now.AddDate(0, 0, -120)
+	day400Ago := now.AddDate(0, 0, -400)
+
+	db := &roomContextTelemetryFakeDB{
+		// Pre-migration tenant: 0 durable agent_usage_buckets rows -> fallback path.
+		tenantUsageRows: [][]any{
+			{
+				"run_recent",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":1000,"cache_read":4000,"cache_write":0,"output":500}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+			},
+			{
+				"run_120d",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":2000,"cache_read":8000,"cache_write":0,"output":1000}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: day120Ago, Valid: true},
+				pgtype.Timestamptz{Time: day120Ago, Valid: true},
+				pgtype.Timestamptz{Time: day120Ago.Add(time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: day120Ago.Add(time.Minute), Valid: true},
+			},
+			{
+				"run_400d",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"claude",
+				"claude-sonnet-4-5",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"claude-sonnet-4-5","provider":"anthropic","input":50000,"cache_read":0,"cache_write":0,"output":1000}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: day400Ago, Valid: true},
+				pgtype.Timestamptz{Time: day400Ago, Valid: true},
+				pgtype.Timestamptz{Time: day400Ago.Add(time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: day400Ago.Add(time.Minute), Valid: true},
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_pre_migration", httpapi.TenantUsageSummaryRange7d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(7d fallback) returned error: %v", err)
+	}
+	if len(db.lastUsageArgs) != 5 {
+		t.Fatalf("expected fallback query args, got %#v", db.lastUsageArgs)
+	}
+	sinceArg, ok := db.lastUsageArgs[2].(pgtype.Timestamptz)
+	if !ok || !sinceArg.Valid || !sinceArg.Time.UTC().Equal(wantSinceHeatmap) {
+		t.Fatalf("fallback Since arg = %#v, want %s", db.lastUsageArgs[2], wantSinceHeatmap.Format(time.RFC3339))
+	}
+	// 7d KPIs must reflect only run_recent (5,500 tokens, 1 run).
+	if got.Kpi.TotalRuns != 1 || got.Kpi.TotalTokens != 5_500 {
+		t.Fatalf("expected 7d KPIs scoped to last 7 days, got %+v", got.Kpi)
+	}
+	if got.ActivityHeatmap == nil || len(*got.ActivityHeatmap) != agentruntimestate.TenantUsageHeatmapDays {
+		t.Fatalf("expected %d heatmap days, got %v", agentruntimestate.TenantUsageHeatmapDays, got.ActivityHeatmap)
+	}
+	key120 := day120Ago.UTC().Format("2006-01-02")
+	var found120 bool
+	var totalHeatmapTokens int64
+	for _, cell := range *got.ActivityHeatmap {
+		totalHeatmapTokens += cell.Tokens
+		if cell.Date == key120 {
+			found120 = true
+			if cell.Tokens != 11_000 || cell.Runs != 1 {
+				t.Fatalf("unexpected 120d-ago heatmap cell: %+v", cell)
+			}
+		}
+	}
+	if !found120 {
+		t.Fatalf("expected 120d-ago run (%s) in 371-day heatmap", key120)
+	}
+	if totalHeatmapTokens != 16_500 {
+		t.Fatalf("expected 400d-ago run excluded from heatmap, total tokens = %d, want 16500", totalHeatmapTokens)
 	}
 }
 

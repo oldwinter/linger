@@ -502,6 +502,7 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		now = time.Now().UTC()
 	}
 	rangeVal := NormalizeTenantUsageRange(input.Range)
+	rangeSinceDay := StartOfUTCDay(now).AddDate(0, 0, -(TenantUsageRangeDays(rangeVal) - 1))
 	daily, dailyIndex := initDailyBuckets(now, rangeVal)
 	heatmap, heatmapIndex := initHeatmapDays(now)
 	heatmapCosts := make([]float64, len(heatmap))
@@ -521,6 +522,59 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 	recentRuns := make([]httpapi.TenantUsageRecentRun, 0, maxTenantUsageRecentRuns)
 
 	for _, run := range input.Runs {
+		runTS := runRowTimestamp(run, now)
+		runDayUTC := StartOfUTCDay(runTS.UTC())
+		runDayKey := runDayUTC.Format("2006-01-02")
+		heatmapIdx, inHeatmapWindow := heatmapIndex[runDayKey]
+		inSelectedRange := !runDayUTC.Before(rangeSinceDay)
+		if !inHeatmapWindow && !inSelectedRange {
+			continue
+		}
+
+		if inHeatmapWindow {
+			heatmap[heatmapIdx].Runs++
+		}
+
+		byOp := decodeRunUsageMap(run.Usage)
+		if !inSelectedRange {
+			if inHeatmapWindow {
+				for _, opID := range sortedUsageKeys(byOp) {
+					for _, entry := range byOp[opID] {
+						inTok := max(entry.Input, 0)
+						cacheRead := max(entry.CacheRead, 0)
+						cacheWrite := max(entry.CacheWrite, 0)
+						outTok := max(entry.Output, 0)
+						entryTotal := inTok + cacheRead + cacheWrite + outTok
+
+						modelName := strings.TrimSpace(entry.Model)
+						if modelName == "" {
+							modelName = strings.TrimSpace(run.RuntimeModel)
+						}
+						if modelName == "" {
+							modelName = "unknown"
+						}
+						providerName := strings.TrimSpace(entry.Provider)
+						if providerName == "" {
+							providerName = strings.TrimSpace(run.RuntimeType)
+						}
+						if providerName == "" {
+							providerName = "unknown"
+						}
+						isLocal := isUsageEntryLocal(providerName, modelName, run.RuntimeType, run.RuntimeModel)
+
+						var cloudCost float64
+						if !isLocal {
+							pricingMatch := ResolveCloudPricing(providerName, modelName)
+							cloudCost, _, _ = estimateTokenCostBreakdownUSD(pricingMatch.Rates, inTok, cacheRead, cacheWrite, outTok)
+						}
+						heatmap[heatmapIdx].Tokens += entryTotal
+						heatmapCosts[heatmapIdx] += cloudCost
+					}
+				}
+			}
+			continue
+		}
+
 		kpi.TotalRuns++
 		switch run.Status {
 		case "succeeded":
@@ -531,18 +585,12 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 			kpi.CanceledRuns++
 		}
 
-		runTS := runRowTimestamp(run, now)
-		runDayKey := runTS.UTC().Format("2006-01-02")
 		dayIdx, inDailyWindow := dailyIndex[runDayKey]
 		if inDailyWindow {
 			daily[dayIdx].Runs++
 			if run.Status == "failed" {
 				daily[dayIdx].Failures++
 			}
-		}
-		heatmapIdx, inHeatmapWindow := heatmapIndex[runDayKey]
-		if inHeatmapWindow {
-			heatmap[heatmapIdx].Runs++
 		}
 
 		var failureCode string
@@ -577,7 +625,6 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 
 		var runPromptTokens, runOutputTokens int64
 		seenModelsInRun := make(map[string]struct{})
-		byOp := decodeRunUsageMap(run.Usage)
 		for _, opID := range sortedUsageKeys(byOp) {
 			for _, entry := range byOp[opID] {
 				inTok := max(entry.Input, 0)

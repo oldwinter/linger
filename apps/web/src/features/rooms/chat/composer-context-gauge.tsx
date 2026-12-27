@@ -657,16 +657,22 @@ function applyLiveUsageToEntry(
   );
 
   // Overlay live tokens when actively running or when persisted telemetry has
-  // no usage yet; otherwise still propagate Pi KV diagnostics cleanly.
+  // no usage yet; otherwise still propagate Pi KV diagnostics and prompt-cache
+  // updates/invalidations cleanly.
   if (
     !agentWorking &&
     sanitizedEntry.availability === "exact" &&
     sanitizedEntry.last_usage
   ) {
     const hasPromptCacheUpdate =
-      promptCacheFields.prompt_cache_expires_at !== undefined &&
       promptCacheFields.prompt_cache_expires_at !==
-        sanitizedEntry.prompt_cache_expires_at;
+        sanitizedEntry.prompt_cache_expires_at ||
+      promptCacheFields.prompt_cache_estimated !==
+        sanitizedEntry.prompt_cache_estimated ||
+      promptCacheFields.prompt_cache_tokens !==
+        sanitizedEntry.prompt_cache_tokens ||
+      promptCacheFields.prompt_cache_ttl_seconds !==
+        sanitizedEntry.prompt_cache_ttl_seconds;
     if (
       kvHitRatio === sanitizedEntry.last_usage.kv_hit_ratio &&
       cumulativeKvHitRatio ===

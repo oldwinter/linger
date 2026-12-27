@@ -13,24 +13,9 @@ export interface ActivityHeatmapCardProps {
 
 interface HeatmapWeekColumn {
   readonly key: string;
-  readonly monthLabel: string | null;
+  readonly monthIndex: number | null;
   readonly cells: ReadonlyArray<TeamHubTenantUsageHeatmapDay | null>;
 }
-
-const MONTH_SHORT_NAMES = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
 
 const LEVEL_BG_CLASS: Record<0 | 1 | 2 | 3 | 4, string> = {
   0: "bg-muted/85 border-border/60 dark:bg-muted/55 dark:border-border/50",
@@ -96,13 +81,13 @@ function buildHeatmapColumns(
   let lastMonth = -1;
   for (let colStart = 0; colStart < padded.length; colStart += 7) {
     const slice = padded.slice(colStart, colStart + 7);
-    let monthLabel: string | null = null;
+    let monthIndex: number | null = null;
     for (const cell of slice) {
       if (!cell) continue;
       const parts = parseUtcDateParts(cell.date);
       if (!parts) continue;
       if (parts.month !== lastMonth) {
-        monthLabel = MONTH_SHORT_NAMES[parts.month] ?? null;
+        monthIndex = parts.month;
         lastMonth = parts.month;
       }
       break;
@@ -110,7 +95,7 @@ function buildHeatmapColumns(
     const firstNonNull = slice.find((item) => item !== null);
     columns.push({
       key: firstNonNull?.date ?? `week-${colStart}`,
-      monthLabel,
+      monthIndex,
       cells: slice,
     });
   }
@@ -145,6 +130,21 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
     t(m.heatmapDayThu),
     t(m.heatmapDayFri),
     t(m.heatmapDaySat),
+  ] as const;
+
+  const monthLabels = [
+    t(m.heatmapMonthJan),
+    t(m.heatmapMonthFeb),
+    t(m.heatmapMonthMar),
+    t(m.heatmapMonthApr),
+    t(m.heatmapMonthMay),
+    t(m.heatmapMonthJun),
+    t(m.heatmapMonthJul),
+    t(m.heatmapMonthAug),
+    t(m.heatmapMonthSep),
+    t(m.heatmapMonthOct),
+    t(m.heatmapMonthNov),
+    t(m.heatmapMonthDec),
   ] as const;
 
   const describeDay = (day: TeamHubTenantUsageHeatmapDay): string => {
@@ -200,13 +200,18 @@ export function ActivityHeatmapCard({ days }: ActivityHeatmapCardProps) {
           role="region"
         >
           {/* Month axis */}
-          <div className="flex items-center pl-7 text-[10px] leading-none text-muted-foreground">
+          <div
+            className="flex items-center pl-7 text-[10px] leading-none text-muted-foreground"
+            data-testid="usage-heatmap-month-axis"
+          >
             {columns.map((column) => (
               <span
                 className="w-[13px] shrink-0 overflow-visible whitespace-nowrap"
                 key={`month-${column.key}`}
               >
-                {column.monthLabel ?? ""}
+                {column.monthIndex !== null
+                  ? (monthLabels[column.monthIndex] ?? "")
+                  : ""}
               </span>
             ))}
           </div>

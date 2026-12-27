@@ -18,10 +18,63 @@ function formatUsdValue(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
-function formatSharePct(part: number, total: number): string {
-  if (total <= 0 || part <= 0) return "0%";
-  const pct = (part / total) * 100;
-  return pct < 1 ? "<1%" : `${Math.round(pct)}%`;
+function formatPartitionShares(
+  values: readonly number[],
+  total: number,
+): string[] {
+  if (total <= 0) {
+    return values.map(() => "0%");
+  }
+  const labels = values.map(() => "0%");
+  const roundedIndices: Array<{
+    readonly index: number;
+    readonly floor: number;
+    readonly remainder: number;
+  }> = [];
+  let sumFloors = 0;
+  let subOneExactTotal = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i] ?? 0;
+    if (value <= 0) {
+      labels[i] = "0%";
+      continue;
+    }
+    const exactPct = (value / total) * 100;
+    if (exactPct < 1) {
+      labels[i] = "<1%";
+      subOneExactTotal += exactPct;
+      continue;
+    }
+    const floor = Math.floor(exactPct);
+    sumFloors += floor;
+    roundedIndices.push({
+      index: i,
+      floor,
+      remainder: exactPct - floor,
+    });
+  }
+
+  // Distribute remaining percentage points by largest remainder so displayed
+  // integer shares stay strictly <= 100% and sum to 100% when all active
+  // buckets are >= 1%.
+  const targetSum = Math.min(100, Math.round(100 - subOneExactTotal));
+  const extra = Math.max(0, targetSum - sumFloors);
+  const byRemainder = [...roundedIndices].sort(
+    (a, b) => b.remainder - a.remainder || a.index - b.index,
+  );
+  const adjusted = new Map<number, number>();
+  for (const item of roundedIndices) {
+    adjusted.set(item.index, item.floor);
+  }
+  for (let i = 0; i < extra && i < byRemainder.length; i++) {
+    const pick = byRemainder[i]!;
+    adjusted.set(pick.index, (adjusted.get(pick.index) ?? 0) + 1);
+  }
+  for (const [idx, pct] of adjusted.entries()) {
+    labels[idx] = `${pct}%`;
+  }
+  return labels;
 }
 
 /**
@@ -32,37 +85,40 @@ export function TokenCompositionCard({
   composition,
 }: TokenCompositionCardProps) {
   const t = useT();
-  const nonReasoningOutput = Math.max(
-    0,
-    composition.output_tokens - composition.reasoning_tokens,
-  );
+  const inputTokens = Math.max(0, composition.input_tokens);
+  const cacheReadTokens = Math.max(0, composition.cache_read_tokens);
+  const cacheWriteTokens = Math.max(0, composition.cache_write_tokens);
+  const totalOutputTokens = Math.max(0, composition.output_tokens);
+  const reasoningTokens = Math.max(0, composition.reasoning_tokens);
+  const nonReasoningOutput = Math.max(0, totalOutputTokens - reasoningTokens);
   const totalTokens =
-    composition.input_tokens +
-    composition.cache_read_tokens +
-    composition.cache_write_tokens +
-    composition.output_tokens;
+    inputTokens +
+    cacheReadTokens +
+    cacheWriteTokens +
+    nonReasoningOutput +
+    reasoningTokens;
 
   const segments: SegmentedBarSegment[] = [
     {
       id: "cache-read",
       label: t(m.compositionCacheRead),
-      value: composition.cache_read_tokens,
+      value: cacheReadTokens,
       color: "var(--telemetry-weights)",
-      formattedValue: formatCompactTokens(composition.cache_read_tokens),
+      formattedValue: formatCompactTokens(cacheReadTokens),
     },
     {
       id: "input",
       label: t(m.compositionInput),
-      value: composition.input_tokens,
+      value: inputTokens,
       color: "var(--telemetry-kv)",
-      formattedValue: formatCompactTokens(composition.input_tokens),
+      formattedValue: formatCompactTokens(inputTokens),
     },
     {
       id: "cache-write",
       label: t(m.compositionCacheWrite),
-      value: composition.cache_write_tokens,
+      value: cacheWriteTokens,
       color: "var(--telemetry-apps)",
-      formattedValue: formatCompactTokens(composition.cache_write_tokens),
+      formattedValue: formatCompactTokens(cacheWriteTokens),
     },
     {
       id: "output",
@@ -74,47 +130,56 @@ export function TokenCompositionCard({
     {
       id: "reasoning",
       label: t(m.compositionReasoning),
-      value: composition.reasoning_tokens,
+      value: reasoningTokens,
       color: "var(--telemetry-warn)",
-      formattedValue: formatCompactTokens(composition.reasoning_tokens),
+      formattedValue: formatCompactTokens(reasoningTokens),
     },
   ].filter((segment) => segment.value > 0);
+
+  const metricValues = [
+    inputTokens,
+    nonReasoningOutput,
+    reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+  ] as const;
+  const metricShares = formatPartitionShares(metricValues, totalTokens);
 
   const metrics = [
     {
       id: "input",
       color: "var(--telemetry-kv)",
       label: t(m.compositionInput),
-      value: composition.input_tokens,
-      share: formatSharePct(composition.input_tokens, totalTokens),
+      value: inputTokens,
+      share: metricShares[0]!,
     },
     {
       id: "output",
       color: "var(--telemetry-compute)",
       label: t(m.compositionOutput),
-      value: composition.output_tokens,
-      share: formatSharePct(composition.output_tokens, totalTokens),
+      value: nonReasoningOutput,
+      share: metricShares[1]!,
     },
     {
       id: "reasoning",
       color: "var(--telemetry-warn)",
       label: t(m.compositionReasoning),
-      value: composition.reasoning_tokens,
-      share: formatSharePct(composition.reasoning_tokens, totalTokens),
+      value: reasoningTokens,
+      share: metricShares[2]!,
     },
     {
       id: "cache_read",
       color: "var(--telemetry-weights)",
       label: t(m.compositionCacheRead),
-      value: composition.cache_read_tokens,
-      share: formatSharePct(composition.cache_read_tokens, totalTokens),
+      value: cacheReadTokens,
+      share: metricShares[3]!,
     },
     {
       id: "cache_write",
       color: "var(--telemetry-apps)",
       label: t(m.compositionCacheWrite),
-      value: composition.cache_write_tokens,
-      share: formatSharePct(composition.cache_write_tokens, totalTokens),
+      value: cacheWriteTokens,
+      share: metricShares[4]!,
     },
   ] as const;
 
@@ -197,7 +262,10 @@ export function TokenCompositionCard({
               <span className="font-mono text-xs font-semibold text-foreground">
                 {formatCompactTokens(metric.value)}
               </span>
-              <span className="text-[10.5px] text-muted-foreground">
+              <span
+                className="text-[10.5px] text-muted-foreground"
+                data-testid={`usage-composition-share-${metric.id}`}
+              >
                 {metric.share}
               </span>
             </div>
@@ -205,10 +273,10 @@ export function TokenCompositionCard({
         ))}
       </div>
 
-      {composition.reasoning_tokens > 0 ? (
+      {reasoningTokens > 0 ? (
         <p className="mt-2 text-[11px] text-muted-foreground tabular-nums">
           {t(m.compositionReasoningIncludedNote, {
-            tokens: formatCompactTokens(composition.reasoning_tokens),
+            tokens: formatCompactTokens(totalOutputTokens),
           })}
         </p>
       ) : null}

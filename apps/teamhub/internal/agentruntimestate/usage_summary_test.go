@@ -404,4 +404,114 @@ func TestBuildTenantUsageSummary53WeekHeatmapAndFiveWayComposition(t *testing.T)
 	}
 }
 
+func TestBuildTenantUsageSummaryFallback371DayHeatmapAndRangeIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	dayToday := now.Add(-1 * time.Hour)
+	day120Ago := now.AddDate(0, 0, -120)
+	day400Ago := now.AddDate(0, 0, -400)
+
+	makeUsage := func(inTok, cacheRead, outTok int64) []byte {
+		raw, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {{
+				Model:          "claude-sonnet-4-5",
+				Provider:       "anthropic",
+				RunTokenCounts: RunTokenCounts{Input: inTok, CacheRead: cacheRead, Output: outTok},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	summary := BuildTenantUsageSummary(TenantUsageSummaryInput{
+		TenantID: "tenant_fallback",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Runs: []TenantUsageRunRow{
+			{
+				RunID:            "run_recent",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Architect",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(10_000, 40_000, 5_000),
+				CreatedAt:        pgtype.Timestamptz{Time: dayToday, Valid: true},
+			},
+			{
+				// Outside 7d KPI range, inside 371d heatmap window.
+				RunID:            "run_120d_ago",
+				AgentActorID:     "agent_old",
+				AgentDisplayName: "Legacy",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "failed",
+				Terminal:         []byte(`{"type":"failed","failure":{"code":"rate_limited"}}`),
+				Usage:            makeUsage(20_000, 80_000, 10_000),
+				CreatedAt:        pgtype.Timestamptz{Time: day120Ago, Valid: true},
+			},
+			{
+				// Outside both 7d KPI range AND 371d heatmap window (>371d ago).
+				RunID:            "run_400d_ago",
+				AgentActorID:     "agent_ancient",
+				AgentDisplayName: "Ancient",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(99_000, 1_000, 1_000),
+				CreatedAt:        pgtype.Timestamptz{Time: day400Ago, Valid: true},
+			},
+		},
+	})
+
+	if summary.Kpi.TotalRuns != 1 || summary.Kpi.TotalTokens != 55_000 || summary.Kpi.FailedRuns != 0 {
+		t.Fatalf("7d KPIs leaked out-of-range runs: %+v", summary.Kpi)
+	}
+	if summary.TokenComposition == nil || summary.TokenComposition.InputTokens != 10_000 || summary.TokenComposition.CacheReadTokens != 40_000 {
+		t.Fatalf("7d TokenComposition leaked out-of-range runs: %+v", summary.TokenComposition)
+	}
+	if len(summary.ByAgent) != 1 || summary.ByAgent[0].AgentActorId != "agent_1" {
+		t.Fatalf("ByAgent leaked out-of-range runs: %+v", summary.ByAgent)
+	}
+	if len(summary.ByFailureCode) != 0 {
+		t.Fatalf("ByFailureCode leaked out-of-range failure: %+v", summary.ByFailureCode)
+	}
+	if summary.RecentRuns == nil || len(*summary.RecentRuns) != 1 || (*summary.RecentRuns)[0].RunId != "run_recent" {
+		t.Fatalf("RecentRuns leaked out-of-range runs: %+v", summary.RecentRuns)
+	}
+
+	if summary.ActivityHeatmap == nil || len(*summary.ActivityHeatmap) != TenantUsageHeatmapDays {
+		t.Fatalf("expected %d heatmap days, got %v", TenantUsageHeatmapDays, summary.ActivityHeatmap)
+	}
+	want120Key := day120Ago.UTC().Format("2006-01-02")
+	wantTodayKey := dayToday.UTC().Format("2006-01-02")
+	want400Key := day400Ago.UTC().Format("2006-01-02")
+	var found120, foundToday, found400 bool
+	var heatmapTokenSum int64
+	for _, cell := range *summary.ActivityHeatmap {
+		heatmapTokenSum += cell.Tokens
+		switch cell.Date {
+		case want120Key:
+			found120 = true
+			if cell.Tokens != 110_000 || cell.Runs != 1 || cell.Level < 1 {
+				t.Fatalf("unexpected 120d-ago heatmap cell: %+v", cell)
+			}
+		case wantTodayKey:
+			foundToday = true
+			if cell.Tokens != 55_000 || cell.Runs != 1 || cell.Level < 1 {
+				t.Fatalf("unexpected today heatmap cell: %+v", cell)
+			}
+		case want400Key:
+			found400 = true
+		}
+	}
+	if !found120 || !foundToday {
+		t.Fatalf("expected 120d-ago and today cells in heatmap (120=%v today=%v)", found120, foundToday)
+	}
+	if found400 || heatmapTokenSum != 165_000 {
+		t.Fatalf("expected >371d run excluded from heatmap (found400=%v sum=%d)", found400, heatmapTokenSum)
+	}
+}
+
 func int64Ptr(v int64) *int64 { return &v }

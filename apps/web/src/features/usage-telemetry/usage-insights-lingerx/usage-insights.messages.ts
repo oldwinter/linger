@@ -36,6 +36,18 @@ export const usageInsightsMessages = defineMessages("usageInsights", {
   heatmapDayThu: "Thu",
   heatmapDayFri: "Fri",
   heatmapDaySat: "Sat",
+  heatmapMonthJan: "Jan",
+  heatmapMonthFeb: "Feb",
+  heatmapMonthMar: "Mar",
+  heatmapMonthApr: "Apr",
+  heatmapMonthMay: "May",
+  heatmapMonthJun: "Jun",
+  heatmapMonthJul: "Jul",
+  heatmapMonthAug: "Aug",
+  heatmapMonthSep: "Sep",
+  heatmapMonthOct: "Oct",
+  heatmapMonthNov: "Nov",
+  heatmapMonthDec: "Dec",
 
   // 5-way token composition & prompt cache savings card.
   compositionTitle: "Token Composition & Cache Savings",
@@ -52,7 +64,7 @@ export const usageInsightsMessages = defineMessages("usageInsights", {
   compositionSavingsSubline:
     "Saved vs. full uncached input rates on catalog-priced cloud models.",
   compositionReasoningIncludedNote:
-    "{tokens} reasoning tokens included within output",
+    "Output excludes reasoning tokens ({tokens} total completion output)",
 
   // Opt-in minimal sidebar quota tail (default OFF).
   sidebarQuotaTitle: "Sidebar Usage Indicator",

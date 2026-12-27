@@ -270,20 +270,26 @@ export function resolvePromptCacheStateFromEntry(
   };
 }
 
+export interface PromptCacheTelemetryPatch {
+  readonly prompt_cache_expires_at: string | undefined;
+  readonly prompt_cache_estimated: boolean | undefined;
+  readonly prompt_cache_tokens: number | undefined;
+  readonly prompt_cache_ttl_seconds: number | undefined;
+}
+
+const CLEARED_PROMPT_CACHE_FIELDS: PromptCacheTelemetryPatch = {
+  prompt_cache_expires_at: undefined,
+  prompt_cache_estimated: undefined,
+  prompt_cache_tokens: undefined,
+  prompt_cache_ttl_seconds: undefined,
+};
+
 export function resolveLivePromptCacheFields(
   entry: TeamHubRoomAgentContextTelemetry,
   liveUsage: TeamHubUsageUpdatedEvent,
-): Partial<
-  Pick<
-    TeamHubRoomAgentContextTelemetry,
-    | "prompt_cache_expires_at"
-    | "prompt_cache_estimated"
-    | "prompt_cache_tokens"
-    | "prompt_cache_ttl_seconds"
-  >
-> {
+): PromptCacheTelemetryPatch {
   const effectiveModel = liveUsage.model ?? entry.model;
-  const effectiveIsLocal = liveUsage.is_local === true || entry.is_local;
+  const effectiveIsLocal = liveUsage.is_local ?? entry.is_local;
   if (
     isLocalPromptCacheModel(
       effectiveIsLocal,
@@ -291,13 +297,13 @@ export function resolveLivePromptCacheFields(
       entry.runtime_type,
     )
   ) {
-    return {};
+    return CLEARED_PROMPT_CACHE_FIELDS;
   }
   const cachedTokens =
     Math.max(0, liveUsage.last_usage.cache_read) +
     Math.max(0, liveUsage.last_usage.cache_write);
   if (cachedTokens <= 0) {
-    return {};
+    return CLEARED_PROMPT_CACHE_FIELDS;
   }
   if (
     typeof liveUsage.prompt_cache_expires_at === "string" &&
@@ -334,5 +340,5 @@ export function resolveLivePromptCacheFields(
       prompt_cache_ttl_seconds: CONSERVATIVE_CLOUD_MIN_TTL_SECONDS,
     };
   }
-  return {};
+  return CLEARED_PROMPT_CACHE_FIELDS;
 }

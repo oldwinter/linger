@@ -58,76 +58,63 @@ export function usePromptCacheCountdown(
   popoverOpen: boolean,
 ): PromptCacheCountdownSnapshot {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pageVisible, setPageVisible] = useState(
+    () =>
+      typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
   const expiresAtMs = cache?.expiresAtMs ?? null;
   const ttlSeconds = cache?.ttlSeconds;
   const warningWindowSeconds =
     resolvePromptCacheWarningWindowSeconds(ttlSeconds);
 
   useEffect(() => {
-    if (expiresAtMs === null) return;
-    let intervalId: ReturnType<typeof setInterval> | null = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-    const clearTimers = () => {
-      if (intervalId !== null) {
-        clearInterval(intervalId);
-        intervalId = null;
-      }
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-    };
-
-    const schedule = () => {
-      clearTimers();
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      const current = Date.now();
-      setNowMs(current);
-      const remainingMs = expiresAtMs - current;
-      if (remainingMs <= 0) {
-        return;
-      }
-      const warningWindowMs = warningWindowSeconds * 1000;
-      if (!popoverOpen && remainingMs > warningWindowMs) {
-        const delayMs = Math.max(25, remainingMs - warningWindowMs + 25);
-        timeoutId = setTimeout(() => {
-          schedule();
-        }, delayMs);
-        return;
-      }
-      intervalId = setInterval(() => {
-        const tick = Date.now();
-        setNowMs(tick);
-        if (tick >= expiresAtMs) {
-          clearTimers();
-        }
-      }, 1000);
-    };
-
-    schedule();
+    if (typeof document === "undefined") return;
     const handleVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        clearTimers();
-      } else {
-        schedule();
+      const visible = document.visibilityState !== "hidden";
+      setPageVisible(visible);
+      if (visible) {
+        setNowMs(Date.now());
       }
     };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleVisibility);
-    }
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
-      clearTimers();
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibility);
-      }
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [expiresAtMs, popoverOpen, warningWindowSeconds]);
+  }, []);
 
-  return computeSnapshot(cache, nowMs);
+  const snapshot = computeSnapshot(cache, nowMs);
+  const needsTick =
+    expiresAtMs !== null &&
+    pageVisible &&
+    !snapshot.expired &&
+    (popoverOpen || snapshot.inWarningWindow);
+  const needsBoundaryWakeup =
+    expiresAtMs !== null &&
+    pageVisible &&
+    !snapshot.expired &&
+    !popoverOpen &&
+    !snapshot.inWarningWindow;
+
+  useEffect(() => {
+    if (!needsBoundaryWakeup || expiresAtMs === null) return;
+    const remainingMs = expiresAtMs - Date.now();
+    const delayMs = Math.max(
+      25,
+      remainingMs - warningWindowSeconds * 1000 + 25,
+    );
+    const timeoutId = setTimeout(() => {
+      setNowMs(Date.now());
+    }, delayMs);
+    return () => clearTimeout(timeoutId);
+  }, [expiresAtMs, needsBoundaryWakeup, warningWindowSeconds]);
+
+  useEffect(() => {
+    if (!needsTick || expiresAtMs === null) return;
+    const intervalId = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(intervalId);
+  }, [expiresAtMs, needsTick]);
+
+  return snapshot;
 }

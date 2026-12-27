@@ -497,7 +497,7 @@ func (s *Service) TenantUsageSummary(
 	rows, err := s.queries.ListTenantUsageRunsForAccount(ctx, store.ListTenantUsageRunsForAccountParams{
 		AccountID:    accountID,
 		TenantID:     tenantID,
-		Since:        pgtype.Timestamptz{Time: since, Valid: true},
+		Since:        pgtype.Timestamptz{Time: sinceHeatmap, Valid: true},
 		AgentActorID: trimmedAgent,
 		RoomID:       trimmedRoom,
 	})
