@@ -1161,10 +1161,15 @@ describe("soak probe error budget", () => {
       | "rotate" = "big-header";
     let rotateIdx = 0;
     const srv = createServer(async (req, res) => {
-      for await (const _chunk of req) {
-        // Drain request body before replying.
+      try {
+        for await (const _chunk of req) {
+          // Drain request body before replying.
+        }
+      } catch {
+        return;
       }
       if (req.url === "/v1/models" && req.method === "GET") {
+        rotateIdx = 0;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
@@ -1183,10 +1188,29 @@ describe("soak probe error budget", () => {
         );
         return;
       }
-      const active =
-        mode === "rotate"
-          ? (["big-header", "zstd", "br"] as const)[rotateIdx++ % 3]
-          : mode;
+      let active: "big-header" | "big-trailer" | "zstd" | "br" | "redirect";
+      if (mode === "rotate") {
+        const idx = rotateIdx++;
+        if (idx >= 3) {
+          if (res.destroyed || res.writableEnded) return;
+          // Hold after draining the multipart request body so probeUntil's
+          // deadline abort lands once undici's FormData body stream has closed
+          // rather than mid-upload (Node 26.5 undici extractBody only checks
+          // isErrored on cancel, causing an unhandled ERR_INVALID_STATE).
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 1_000);
+            timer.unref();
+            res.once("close", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+          if (res.destroyed || res.writableEnded) return;
+        }
+        active = (["big-header", "zstd", "br"] as const)[idx % 3];
+      } else {
+        active = mode;
+      }
       if (active === "big-header") {
         res.socket?.write(
           `HTTP/1.1 200 OK\r\nX-Big: ${"a".repeat(40_000)}\r\nContent-Length: 2\r\n\r\n{}`,
