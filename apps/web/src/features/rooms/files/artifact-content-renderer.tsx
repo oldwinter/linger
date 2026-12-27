@@ -61,7 +61,7 @@ export function ArtifactContentRenderer({
       return (
         <Suspense
           fallback={
-            previewUrl ? (
+            previewUrl && !versionId && !documentId ? (
               <PreviewZoom key={`${previewUrl}:${previewRefreshKey ?? 0}`}>
                 <iframe
                   className="block h-full min-h-0 w-full border-0 bg-app-surface"

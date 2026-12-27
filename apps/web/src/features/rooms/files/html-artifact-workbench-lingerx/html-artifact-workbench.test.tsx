@@ -778,6 +778,10 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
 
     await waitFor(() => {
       const frame = screen.getByTitle("Preview fetched.html");
+      expect(frame).toHaveAttribute(
+        "src",
+        "https://preview.example.test/v0/fetched/index.html",
+      );
       expect(frame.getAttribute("srcdoc")).toContain("<h1>Fetched</h1>");
     });
     unmount();

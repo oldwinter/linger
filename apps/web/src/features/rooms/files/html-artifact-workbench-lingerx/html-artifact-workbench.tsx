@@ -1038,6 +1038,7 @@ function WorkbenchStage({
                   className="block h-full min-h-0 w-full border-0 bg-white"
                   ref={iframeRef}
                   sandbox="allow-scripts"
+                  src={previewUrl}
                   srcDoc={instrumentedSrcDoc}
                   title={t(filePreviewMessages.previewFile, { name: filename })}
                 />
