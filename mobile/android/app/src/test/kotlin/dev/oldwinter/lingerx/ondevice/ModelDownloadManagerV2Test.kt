@@ -21,6 +21,7 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -36,6 +37,7 @@ class ModelDownloadManagerV2Test {
         val method: String,
         val path: String,
         val headers: Map<String, String>,
+        val rawTarget: String = path,
     )
 
     private class LocalHttpFixture(
@@ -54,7 +56,8 @@ class ModelDownloadManagerV2Test {
                         val line0 = reader.readLine() ?: return@use
                         val parts = line0.split(' ')
                         val method = parts.getOrElse(0) { "GET" }
-                        val path = parts.getOrElse(1) { "/" }.substringBefore('?')
+                        val rawTarget = parts.getOrElse(1) { "/" }
+                        val path = rawTarget.substringBefore('?')
                         val headers = mutableMapOf<String, String>()
                         while (true) {
                             val line = reader.readLine() ?: break
@@ -66,7 +69,7 @@ class ModelDownloadManagerV2Test {
                             }
                         }
                         val out = conn.getOutputStream()
-                        handler(Req(method, path, headers), out)
+                        handler(Req(method, path, headers, rawTarget), out)
                         out.flush()
                     }
                 }.apply { isDaemon = true }.start()
@@ -1155,5 +1158,215 @@ class ModelDownloadManagerV2Test {
                 dir.deleteRecursively()
             }
         }
+    }
+
+    @Test
+    fun `validateDownloadUrl rejects private, link-local, ULA, metadata, and IPv4-mapped numeric IPs on HTTPS while allowing public IPs`() {
+        // Public HTTPS IPv4 and IPv6 literals MUST pass.
+        assertEquals(
+            "93.184.216.34",
+            OnDeviceModelStorage.validateDownloadUrl("https://93.184.216.34/model.gguf", allowLoopbackHttpForTest = false).host,
+        )
+        assertEquals(
+            "[2606:2800:220:1::1]",
+            OnDeviceModelStorage.validateDownloadUrl("https://[2606:2800:220:1::1]/model.gguf", allowLoopbackHttpForTest = false).host,
+        )
+        assertEquals(
+            "[2606:2800:220:1:248:1893:25c8:1946]",
+            OnDeviceModelStorage.validateDownloadUrl(
+                "https://[2606:2800:220:1:248:1893:25c8:1946]/model.gguf",
+                allowLoopbackHttpForTest = false,
+            ).host,
+        )
+
+        // Private, loopback, CGNAT, link-local/metadata, multicast, reserved, ULA, and embedded private IPv6 literals MUST fail closed.
+        val blockedHttpsUrls = listOf(
+            "https://10.0.0.1/model.gguf",
+            "https://172.16.0.5/model.gguf",
+            "https://192.168.1.10/model.gguf",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/model.gguf",
+            "https://0.0.0.1/model.gguf",
+            "https://0.0.0.0/model.gguf",
+            "https://127.0.0.1/model.gguf",
+            "https://224.0.0.1/model.gguf",
+            "https://240.0.0.1/model.gguf",
+            "https://0x7f000001/model.gguf",
+            "https://2130706433/model.gguf",
+            "https://0177.0.0.1/model.gguf",
+            "https://[fc00::1]/model.gguf",
+            "https://[fd00::1]/model.gguf",
+            "https://[fd12:3456::1]/model.gguf",
+            "https://[fe80::1]/model.gguf",
+            "https://[fe80::1%25eth0]/model.gguf",
+            "https://[fec0::1]/model.gguf",
+            "https://[ff02::1]/model.gguf",
+            "https://[::]/model.gguf",
+            "https://[::1]/model.gguf",
+            "https://[::ffff:192.168.1.1]/model.gguf",
+            "https://[::ffff:10.0.0.1]/model.gguf",
+            "https://[::ffff:169.254.169.254]/model.gguf",
+            "https://[::ffff:0a00:0001]/model.gguf",
+            "https://[::10.0.0.1]/model.gguf",
+            "https://[64:ff9b::10.0.0.1]/model.gguf",
+            "https://localhost/model.gguf",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        )
+        for (badUrl in blockedHttpsUrls) {
+            for (allowLoopback in listOf(false, true)) {
+                val err = runCatching {
+                    OnDeviceModelStorage.validateDownloadUrl(badUrl, allowLoopbackHttpForTest = allowLoopback)
+                }.exceptionOrNull()
+                assertTrue(
+                    "Blocked HTTPS URL '$badUrl' (allowLoopback=$allowLoopback) must throw IOException, got $err",
+                    err is IOException,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `downloadModel rejects 302 redirects to private HTTPS IPv4 and IPv6 literals and preserves filename on query-only relative redirects`() = runBlocking {
+        val payload = ByteArray(2048) { i -> ((i * 7) % 251).toByte() }
+        val expectedHash = sha256(payload)
+        val observedTargets = CopyOnWriteArrayList<String>()
+
+        val privateRedirectTargets = mapOf(
+            "/redir-v4-10" to "https://10.0.0.1/secret.gguf",
+            "/redir-v4-172" to "https://172.16.0.5/secret.gguf",
+            "/redir-v4-192" to "https://192.168.1.10/secret.gguf",
+            "/redir-v4-imds" to "https://169.254.169.254/latest/meta-data",
+            "/redir-v4-cgnat" to "https://100.64.0.1/secret.gguf",
+            "/redir-v4-zero" to "https://0.0.0.1/secret.gguf",
+            "/redir-v6-fc00" to "https://[fc00::1]/secret.gguf",
+            "/redir-v6-fd00" to "https://[fd00::1]/secret.gguf",
+            "/redir-v6-fe80" to "https://[fe80::1]/secret.gguf",
+            "/redir-v6-unspec" to "https://[::]/secret.gguf",
+            "/redir-v6-v4mapped" to "https://[::ffff:192.168.1.1]/secret.gguf",
+        )
+
+        LocalHttpFixture { req, out ->
+            observedTargets.add(req.rawTarget)
+            val privateLoc = privateRedirectTargets[req.path]
+            when {
+                privateLoc != null -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to privateLoc),
+                )
+                req.rawTarget == "/models/model.gguf" -> respond(
+                    out,
+                    302,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "?download=1"),
+                )
+                req.rawTarget == "/models/model.gguf?download=1" -> respond(
+                    out,
+                    200,
+                    payload,
+                    extraHeaders = mapOf("ETag" to "\"q-ok\""),
+                )
+                else -> respond(out, 404, ByteArray(0))
+            }
+        }.use { server ->
+            val dir = Files.createTempDirectory("linger-dl-private-and-query-redir").toFile()
+            try {
+                fun makeSpec(id: String) = OnDeviceModelSpec(
+                    id = id,
+                    displayName = "Guard $id",
+                    family = "Test",
+                    fileName = "$id.gguf",
+                    expectedSizeBytes = payload.size.toLong(),
+                    estimatedRamMb = 1024,
+                    defaultContextTokens = 4096,
+                    quantization = "Q4_K_M",
+                    tier = ModelTierBadge.ULTRA_FAST,
+                    sha256 = expectedHash,
+                )
+
+                val storage = OnDeviceModelStorage(
+                    dir,
+                    availableStorageProvider = { Long.MAX_VALUE },
+                    allowLoopbackHttpForTest = true,
+                )
+
+                // Every 302 redirect to a private/ULA/link-local/metadata numeric HTTPS IP MUST fail closed.
+                for (path in privateRedirectTargets.keys) {
+                    val err = runCatching {
+                        storage.downloadModel(
+                            spec = makeSpec("priv-${path.hashCode()}"),
+                            mirror = DownloadMirrorSource.HUGGINGFACE,
+                            onProgress = {},
+                            urlResolver = { m, _ ->
+                                if (m == DownloadMirrorSource.HUGGINGFACE) "http://127.0.0.1:${server.port}$path" else ""
+                            },
+                        )
+                    }.exceptionOrNull()
+                    assertTrue("Redirect $path must throw IOException, got $err", err is IOException)
+                    assertTrue(
+                        "Redirect $path error must mention refusing insecure redirect, got ${err?.message}",
+                        err?.message.orEmpty().contains("Refusing insecure redirect"),
+                    )
+                }
+
+                // Query-only relative redirect (?download=1) MUST preserve /models/model.gguf (not /models/?download=1).
+                observedTargets.clear()
+                val okFile = storage.downloadModel(
+                    spec = makeSpec("query-redir-ok"),
+                    mirror = DownloadMirrorSource.HUGGINGFACE,
+                    onProgress = {},
+                    urlResolver = { m, _ ->
+                        if (m == DownloadMirrorSource.HUGGINGFACE) {
+                            "http://127.0.0.1:${server.port}/models/model.gguf"
+                        } else {
+                            ""
+                        }
+                    },
+                )
+                assertEquals(expectedHash, OnDeviceModelStorage.computeFileSha256(okFile))
+                assertEquals(
+                    listOf("/models/model.gguf", "/models/model.gguf?download=1"),
+                    observedTargets.toList(),
+                )
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `resolveRedirectUri follows RFC 3986 section 5_2_2 for query-only, fragment-only, and path relative redirects`() {
+        val base = URI("https://cdn.example.com/models/model.gguf")
+        assertEquals(
+            "https://cdn.example.com/models/model.gguf?download=1",
+            OnDeviceModelStorage.resolveRedirectUri(base, "?download=1").toASCIIString(),
+        )
+
+        val baseWithQuery = URI("https://cdn.example.com/models/model.gguf?old=1&sig=abc#top")
+        assertEquals(
+            "https://cdn.example.com/models/model.gguf?download=1",
+            OnDeviceModelStorage.resolveRedirectUri(baseWithQuery, "?download=1").toASCIIString(),
+        )
+        assertEquals(
+            "https://cdn.example.com/models/model.gguf?old=1&sig=abc#part2",
+            OnDeviceModelStorage.resolveRedirectUri(baseWithQuery, "#part2").toASCIIString(),
+        )
+
+        val encodedBase = URI("https://cdn.example.com:8443/models/my%20model.gguf?old=1")
+        assertEquals(
+            "https://cdn.example.com:8443/models/my%20model.gguf?download=1&token=a%2Fb",
+            OnDeviceModelStorage.resolveRedirectUri(encodedBase, "?download=1&token=a%2Fb").toASCIIString(),
+        )
+
+        // Regular relative and absolute path redirects continue to resolve cleanly.
+        assertEquals(
+            "https://cdn.example.com/v2/model.gguf",
+            OnDeviceModelStorage.resolveRedirectUri(base, "../v2/model.gguf").toASCIIString(),
+        )
+        assertEquals(
+            "https://cdn.example.com/alt/model.gguf?download=1",
+            OnDeviceModelStorage.resolveRedirectUri(base, "/alt/model.gguf?download=1").toASCIIString(),
+        )
     }
 }

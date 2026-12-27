@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import dev.oldwinter.lingerx.core.WorldRadioUrlGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -21,6 +22,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
@@ -1392,7 +1394,7 @@ class OnDeviceModelStorage(
                         throw IOException("Redirect response missing Location header")
                     }
                     val resolvedUri = try {
-                        currentUri.resolve(location)
+                        resolveRedirectUri(currentUri, location)
                     } catch (err: IllegalArgumentException) {
                         throw IOException("Refusing insecure redirect with invalid Location header", err)
                     }
@@ -1431,10 +1433,49 @@ class OnDeviceModelStorage(
         private val SHARD_SUFFIX_REGEX = Regex("-(\\d{5})-of-(\\d{5})\\.gguf$", RegexOption.IGNORE_CASE)
 
         /**
-         * Strictly validates a model download URL using both [URI] and [URL] parsing:
+         * Resolves a redirect `Location` reference against [base] per RFC 3986 §5.2.2.
+         *
+         * Java's [URI.resolve] drops the last path segment when resolving query-only references
+         * (e.g. `https://cdn.example.com/models/model.gguf` + `?download=1` becomes
+         * `https://cdn.example.com/models/?download=1`), so `?query` and `#fragment` relative
+         * references preserve [base]'s scheme, raw authority, and raw path explicitly.
+         */
+        internal fun resolveRedirectUri(base: URI, location: String): URI {
+            val trimmed = location.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Redirect Location header is empty")
+            }
+            if (trimmed.startsWith("?") || trimmed.startsWith("#")) {
+                val scheme = base.scheme
+                    ?: throw IllegalArgumentException("Base redirect URI is missing scheme")
+                val rawAuthority = base.rawAuthority
+                    ?: throw IllegalArgumentException("Base redirect URI is missing authority")
+                val rawPath = base.rawPath.orEmpty()
+                val assembled = if (trimmed.startsWith("?")) {
+                    "$scheme://$rawAuthority$rawPath$trimmed"
+                } else {
+                    val querySuffix = base.rawQuery?.let { "?$it" }.orEmpty()
+                    "$scheme://$rawAuthority$rawPath$querySuffix$trimmed"
+                }
+                return try {
+                    URI(assembled)
+                } catch (err: URISyntaxException) {
+                    throw IllegalArgumentException("Malformed relative redirect URI", err)
+                }
+            }
+            return base.resolve(trimmed)
+        }
+
+        /**
+         * Strictly validates a model download URL using both [URI] and [URL] parsing plus
+         * offline syntactic host/IP validation (zero DNS lookups):
          * - Rejects malformed URLs, control/backslash characters, missing hosts, invalid ports,
-         *   and any embedded `userInfo` credentials (including `@` authority confusion tricks).
-         * - Allows `https` with a valid non-blank host.
+         *   percent-encoded authorities, and any embedded `userInfo` credentials (including `@`
+         *   authority confusion tricks).
+         * - Allows `https` ONLY for public hosts (rejecting private/loopback/CGNAT/link-local/
+         *   metadata/multicast/reserved numeric IPv4 literals, non-canonical numeric IPv4 forms,
+         *   ULA/link-local/unspecified/loopback/IPv4-mapped/IPv4-compatible/NAT64 IPv6 literals,
+         *   and local/internal/metadata hostnames).
          * - Allows plaintext `http` ONLY when [allowLoopbackHttpForTest] is true AND `host == "127.0.0.1"`.
          */
         internal fun validateDownloadUrl(
@@ -1452,8 +1493,12 @@ class OnDeviceModelStorage(
             }
             val uri = runCatching { URI(trimmed) }.getOrNull()
                 ?: throw IOException("Malformed model download URL")
-            if (uri.userInfo != null || uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true) {
+            val rawAuthority = uri.rawAuthority.orEmpty()
+            if (uri.userInfo != null || uri.rawUserInfo != null || rawAuthority.contains('@')) {
                 throw IOException("Model download URL must not contain userInfo credentials")
+            }
+            if (rawAuthority.contains('%')) {
+                throw IOException("Model download URL authority must not contain percent-encoding or zone IDs")
             }
             val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
             val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
@@ -1472,7 +1517,12 @@ class OnDeviceModelStorage(
                 throw IOException("Model download URL failed strict URI/URL consistency check")
             }
             when (scheme) {
-                "https" -> return uri
+                "https" -> {
+                    if (!WorldRadioUrlGuard.isPublicHostSyntax(host)) {
+                        throw IOException("Model download URL must target a public host")
+                    }
+                    return uri
+                }
                 "http" -> {
                     if (allowLoopbackHttpForTest && host == "127.0.0.1") {
                         return uri

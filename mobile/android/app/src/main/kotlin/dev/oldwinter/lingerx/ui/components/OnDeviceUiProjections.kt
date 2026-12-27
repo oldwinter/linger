@@ -542,7 +542,7 @@ object OnDeviceUiProjections {
         targetEngineVersion: String = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
     ): HexagonPackGuidanceProjection {
         val fallbackBackend = resolveHonestNonHtpBackend(hardware, engineFamily)
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val targetVer = stripSingleLeadingV(targetEngineVersion)
         val errorKind = mapNativePackErrorKind(hexagonPack.errorCode)
 
         if (!hardware.isQualcomm) {
@@ -585,7 +585,7 @@ object OnDeviceUiProjections {
 
         val detectedArch = resolveDetectedHtpArch(hardware)
         val htpActive = isHexagonHtpActive(hardware, hexagonPack, activeBackend)
-        val installedVer = hexagonPack.engineVersion.trim().removePrefix("v").removePrefix("V")
+        val installedVer = stripSingleLeadingV(hexagonPack.engineVersion)
         val status = when {
             hexagonPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
                 if (hexagonPack.errorCode == NativePackErrorCode.UNSUPPORTED_SOC) {
@@ -815,7 +815,8 @@ object OnDeviceUiProjections {
         inferPack: NativePackUiState?,
         targetEngineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
     ): EngramOffloadProjection {
-        val targetVer = targetEngineVersion.trim().removePrefix("v").removePrefix("V")
+        val rawTarget = targetEngineVersion.trim()
+        val targetVer = stripSingleLeadingV(rawTarget)
         if (!supportsNativeIq4NlEngramOffload(spec)) {
             return EngramOffloadProjection(
                 status = EngramOffloadUiStatus.NOT_APPLICABLE,
@@ -836,8 +837,9 @@ object OnDeviceUiProjections {
                 targetEngineVersion = targetVer,
             )
         }
-        val installedVer = inferPack.engineVersion.trim().removePrefix("v").removePrefix("V").ifBlank { "0.1.0" }
-        return if (compareSemver(installedVer, targetVer) >= 0) {
+        val rawInstalled = inferPack.engineVersion.trim()
+        val installedVer = stripSingleLeadingV(rawInstalled).ifBlank { "0.1.0" }
+        return if (isEngineVersionAtLeast(rawInstalled, rawTarget)) {
             EngramOffloadProjection(
                 status = EngramOffloadUiStatus.ACTIVE_ABI_V3,
                 isApplicable = true,
@@ -856,6 +858,21 @@ object OnDeviceUiProjections {
                 targetEngineVersion = targetVer,
             )
         }
+    }
+
+    private fun stripSingleLeadingV(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.isNotEmpty() && (trimmed[0] == 'v' || trimmed[0] == 'V')) {
+            trimmed.substring(1)
+        } else {
+            trimmed
+        }
+    }
+
+    private fun isEngineVersionAtLeast(rawInstalled: String, rawTarget: String): Boolean {
+        val parsedInstalled = parseStrictSemver(rawInstalled) ?: return false
+        val parsedTarget = parseStrictSemver(rawTarget) ?: return false
+        return compareParsedSemver(parsedInstalled, parsedTarget) >= 0
     }
 
     /**
@@ -935,7 +952,10 @@ object OnDeviceUiProjections {
         if (pa == null && pb == null) return 0
         if (pa == null) return -1
         if (pb == null) return 1
+        return compareParsedSemver(pa, pb)
+    }
 
+    private fun compareParsedSemver(pa: ParsedSemver, pb: ParsedSemver): Int {
         val majorCmp = compareUnsignedDecimalStrings(pa.major, pb.major)
         if (majorCmp != 0) return majorCmp
         val minorCmp = compareUnsignedDecimalStrings(pa.minor, pb.minor)
@@ -976,16 +996,8 @@ object OnDeviceUiProjections {
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
         val rawInstalled = inferPack.engineVersion.trim()
         val rawTarget = targetEngineVersion.trim()
-        val installedVer = if (rawInstalled.isNotEmpty() && (rawInstalled[0] == 'v' || rawInstalled[0] == 'V')) {
-            rawInstalled.substring(1)
-        } else {
-            rawInstalled
-        }
-        val targetVer = if (rawTarget.isNotEmpty() && (rawTarget[0] == 'v' || rawTarget[0] == 'V')) {
-            rawTarget.substring(1)
-        } else {
-            rawTarget
-        }
+        val installedVer = stripSingleLeadingV(rawInstalled)
+        val targetVer = stripSingleLeadingV(rawTarget)
 
         val status = when {
             apiBelowMin || inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
@@ -998,12 +1010,10 @@ object OnDeviceUiProjections {
             inferPack.phase == NativePackPhase.ERROR ->
                 InferPackUpgradeStatus.ERROR
             inferPack.isReady -> {
-                val parsedInstalled = parseStrictSemver(rawInstalled)
-                val parsedTarget = parseStrictSemver(rawTarget)
-                if (parsedInstalled == null || parsedTarget == null || compareSemver(rawInstalled, rawTarget) < 0) {
-                    InferPackUpgradeStatus.UPGRADE_AVAILABLE
-                } else {
+                if (isEngineVersionAtLeast(rawInstalled, rawTarget)) {
                     InferPackUpgradeStatus.UP_TO_DATE
+                } else {
+                    InferPackUpgradeStatus.UPGRADE_AVAILABLE
                 }
             }
             else -> InferPackUpgradeStatus.NOT_INSTALLED

@@ -2048,4 +2048,62 @@ class OnDeviceUiProjectionsTest {
         assertTrue(OnDeviceUiProjections.compareSemver("0.3.0-0a", "0.3.0") < 0)
         assertEquals(0, OnDeviceUiProjections.compareSemver("0.3.0+001", "0.3.0"))
     }
+
+    @Test
+    fun `projectEngramOffload and projectInferPackGuidance agree on strict raw SemVer validation without double v-prefix stripping`() {
+        val hw = DeviceHardwareProfile(
+            totalRamBytes = gib(16),
+            availableRamBytes = gib(10),
+            androidApiLevel = 35,
+            supportsFastGgmlEngine = true,
+        )
+        val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
+        val basePack = NativePackUiState(
+            packId = NativePackSpec.INFER_PACK_BASE_ARM64.id,
+            splitName = NativePackSpec.INFER_PACK_BASE_ARM64.splitName,
+            phase = NativePackPhase.READY,
+            installSource = NativePackInstallSource.SPLIT_INSTALLED,
+            engineVersion = "0.3.0",
+            installedSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+
+        // Valid single-or-no v-prefix versions yield ACTIVE_ABI_V3 and UP_TO_DATE consistently.
+        for (validVer in listOf("0.3.0", "v0.3.0", "V0.3.0")) {
+            val pack = basePack.copy(engineVersion = validVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Valid version '$validVer' must activate Engram ABI v3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.ACTIVE_ABI_V3,
+                engram.status,
+            )
+            assertTrue(engram.isActive)
+            assertFalse(engram.needsUpgradeToV3)
+            assertEquals(
+                "Valid version '$validVer' must report UP_TO_DATE",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE,
+                guidance.status,
+            )
+        }
+
+        // Double v-prefix, pre-release, and malformed versions MUST NEVER report ACTIVE_ABI_V3 or UP_TO_DATE.
+        for (badVer in listOf("vv0.3.0", "vV0.3.0", "Vv0.3.0", "0.3.0-rc.1", "0.3.x", "0.3", "")) {
+            val pack = basePack.copy(engineVersion = badVer)
+            val engram = OnDeviceUiProjections.projectEngramOffload(qwen4, pack, targetEngineVersion = "0.3.0")
+            val guidance = OnDeviceUiProjections.projectInferPackGuidance(hw, pack, targetEngineVersion = "0.3.0")
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must NOT report ACTIVE_ABI_V3",
+                OnDeviceUiProjections.EngramOffloadUiStatus.UPGRADE_FOR_IQ4_NL,
+                engram.status,
+            )
+            assertFalse(engram.isActive)
+            assertTrue(engram.needsUpgradeToV3)
+            assertEquals(
+                "Malformed/pre-release version '$badVer' must report UPGRADE_AVAILABLE consistently",
+                OnDeviceUiProjections.InferPackUpgradeStatus.UPGRADE_AVAILABLE,
+                guidance.status,
+            )
+            assertTrue(guidance.needsUpgrade)
+        }
+    }
 }
