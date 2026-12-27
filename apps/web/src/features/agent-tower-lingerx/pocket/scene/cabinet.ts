@@ -285,10 +285,63 @@ const trio = [
   ["note_01", 0.4, -0.042, 0.432, 0.05],
 ] as const;
 
+// The raised lid separates the players from the cafe counter's stripes.
+// Keep this relief outside the raycast group and out of the shadow pass.
+function distantRelief(parent: T.Group) {
+  const relief = new T.Group();
+  parent.add(relief);
+  const b = new Batch(relief);
+  const lid = (y: number, z: number, w: number, h: number, color: string) =>
+    b.box(0.74, y, z, w, h, 0.035, color, 0, "dark");
+  lid(0.592, -0.272, 1.345, 0.554, "#53261f");
+  lid(0.581, -0.249, 1.276, 0.501, gold);
+  lid(0.567, -0.226, 1.225, 0.459, "#381f31");
+  for (const [, x] of trio)
+    b.rod(
+      [0.74 + x, 0.56, -0.206],
+      [0.74 + x, 0.56, -0.185],
+      0.147,
+      "#cb7641",
+      "dark",
+    );
+  b.box(-0.99, 0.426, -0.55, 0.749, 0.722, 0.013, gold, 0, "dark");
+  b.box(-0.99, 0.423, -0.538, 0.693, 0.668, 0.013, "#122838", 0, "dark");
+  b.rod(
+    [-0.99, 0.478, -0.528],
+    [-0.99, 0.478, -0.512],
+    0.224,
+    "#df9442",
+    "dark",
+  );
+  b.rod([-0.99, 0.478, -0.508], [-0.99, 0.478, -0.498], 0.175, ink, "dark");
+  b.rod(
+    [-0.99, 0.478, -0.496],
+    [-0.99, 0.478, -0.484],
+    0.071,
+    "#ffac53",
+    "dark",
+  );
+  b.box(-0.99, 0.207, -0.512, 0.464, 0.034, 0.024, cream, 0, "dark");
+  b.rod([-0.238, 0.287, -0.18], [-0.475, 0.295, 0.182], 0.026, gold, "dark");
+  b.box(0.74, 0.18, 0.36, 1.06, 0.084, 0.014, ink, 0, "dark");
+  for (const x of [-0.355, 0, 0.355])
+    b.box(0.74 + x, 0.18, 0.369, 0.24, 0.064, 0.014, gold, 0, "dark");
+  b.finish();
+  return relief;
+}
+
+function trim(batch: Batch, close = false) {
+  const finish = close ? "brass" : "matte";
+  for (const s of [-1, 1])
+    batch.box(s * 0.222, -0.54, 0.73, 0.214, 0.028, 0.044, gold, 0.013, finish);
+  batch.box(0, -0.147, 0.656, 3.24, 0.012, 0.012, brass, 0.005, finish);
+}
+
 export class Cabinet {
   readonly root = new T.Group();
   readonly wide = new T.Group();
   private distant = new T.Group();
+  private relief = distantRelief(this.root);
   private close = new T.Group();
   readonly sleeve = jacket(this.close);
   readonly box = new T.Group();
@@ -308,30 +361,18 @@ export class Cabinet {
     const oak = new Batch(this.wide);
     oak.box(0, -0.56, 0, 3.4, 1.12, 1.32, p.oak, 0.09);
     oak.box(0, -0.62, 0.657, 3.16, 0.82, 0.052, p.trim, 0.021);
-    for (const s of [-1, 1]) {
+    for (const s of [-1, 1])
       oak.box(s * 0.788, -0.62, 0.69, 1.543, 0.769, 0.062, p.oak, 0.022);
-      oak.box(
-        s * 0.222,
-        -0.54,
-        0.73,
-        0.214,
-        0.028,
-        0.044,
-        gold,
-        0.013,
-        "brass",
-      );
-    }
-    oak.box(0, -0.147, 0.656, 3.24, 0.012, 0.012, brass, 0.005, "brass");
     oak.finish();
-    // Only three batches at building scale. The mechanism, grooves and
-    // physical cast are not needed to pick the cabinet from a distance.
+    // At floor scale the sub-pixel trim shares the prop batch, keeping the
+    // cabinet at three draws including its non-interactive relief.
     this.wide.add(this.distant);
     const far = new Batch(this.distant);
+    trim(far);
     far.box(-0.795, 0.085, 0, 1.57, 0.17, 0.96, p.trim, 0.07);
     far.tube(-0.795, 0.197, 0, 0.44, 0.055, ink);
     far.tube(-0.795, 0.236, 0, 0.13, 0.019, "#ff9145");
-    far.box(-0.99, 0.41, -0.57, 0.818, 0.818, 0.03, jade);
+    far.box(-0.99, 0.41, -0.57, 0.818, 0.818, 0.03, ink);
     far.box(0.74, 0.18, 0.031, 1.32, 0.34, 0.62, "#87472c", 0.04);
     far.box(0.74, 0.33, 0.031, 1.33, 0.063, 0.64, jade, 0.02);
     far.box(0.74, 0.18, 0.35, 1.1, 0.1, 0.018, gold);
@@ -344,6 +385,9 @@ export class Cabinet {
     this.close.visible = false;
   }
   private detail() {
+    const rail = new Batch(this.close);
+    trim(rail, true);
+    rail.finish();
     this.record = turntable(this.close, this.p);
     this.box.position.set(0.739, 0, 0.031);
     this.close.add(this.box);
@@ -392,6 +436,7 @@ export class Cabinet {
     if (this.record) this.record.rotation.z = spin;
     this.close.visible = close;
     this.distant.visible = !close;
+    this.relief.visible = !close;
     if (close && cover && !this.photo) {
       const art = new T.TextureLoader().load(cover, () => this.invalidate());
       art.colorSpace = T.SRGBColorSpace;
