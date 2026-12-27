@@ -311,9 +311,11 @@ func (s *Service) CreateZone(ctx context.Context, scope Scope, input CreateProje
 	return s.zones.Create(ctx, scope, input, visible)
 }
 
-// UpdateZone atomically updates an active Project Context Zone owned by scope.AccountID.
+// UpdateZone atomically updates an active Project Context Zone owned by
+// scope.AccountID and cancels pending zone handoff runs for any members
+// removed by the update.
 func (s *Service) UpdateZone(ctx context.Context, scope Scope, zoneID string, input UpdateProjectZoneInput) (ProjectZone, error) {
-	if s == nil || s.reader == nil || s.zones == nil {
+	if s == nil || s.reader == nil || s.zones == nil || s.handoff == nil {
 		return ProjectZone{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
@@ -323,19 +325,62 @@ func (s *Service) UpdateZone(ctx context.Context, scope Scope, zoneID string, in
 	if err != nil {
 		return ProjectZone{}, err
 	}
-	return s.zones.Update(ctx, scope, zoneID, input, visible)
+	updated, removedRoomIDs, removedAgentIDs, err := s.zones.Update(ctx, scope, zoneID, input, visible)
+	if err != nil {
+		return ProjectZone{}, err
+	}
+	if len(removedRoomIDs) > 0 || len(removedAgentIDs) > 0 {
+		if _, _, _, cancelErr := s.handoff.CancelPendingForZoneWithReason(
+			ctx,
+			scope,
+			updated.ZoneID,
+			"zone_member_removed",
+			removedRoomIDs,
+			removedAgentIDs,
+			nil,
+		); cancelErr != nil && s.logger != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.update_zone_cancel_handoffs_failed",
+				"tenant_id", scope.TenantID,
+				"zone_id", updated.ZoneID,
+				"error", cancelErr,
+			)
+		}
+	}
+	return updated, nil
 }
 
-// DeleteZone deletes a Project Context Zone owned by scope.AccountID and
-// immediately revokes all mounted context slots contributed by that zone.
+// DeleteZone deletes a Project Context Zone owned by scope.AccountID,
+// immediately revokes all mounted context slots contributed by that zone, and
+// cancels pending handoff runs touching active zone members.
 func (s *Service) DeleteZone(ctx context.Context, scope Scope, zoneID string) (DeleteProjectZoneResult, error) {
-	if s == nil || s.zones == nil {
+	if s == nil || s.zones == nil || s.handoff == nil {
 		return DeleteProjectZoneResult{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return DeleteProjectZoneResult{}, err
 	}
-	return s.zones.Delete(ctx, scope, zoneID)
+	res, removed, err := s.zones.Delete(ctx, scope, zoneID)
+	if err != nil {
+		return DeleteProjectZoneResult{}, err
+	}
+	if !removed.IsArchived() && (len(removed.MemberRoomIDs) > 0 || len(removed.MemberAgentIDs) > 0) {
+		if _, _, _, cancelErr := s.handoff.CancelPendingForZoneWithReason(
+			ctx,
+			scope,
+			removed.ZoneID,
+			"zone_deleted",
+			removed.MemberRoomIDs,
+			removed.MemberAgentIDs,
+			nil,
+		); cancelErr != nil && s.logger != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.delete_zone_cancel_handoffs_failed",
+				"tenant_id", scope.TenantID,
+				"zone_id", removed.ZoneID,
+				"error", cancelErr,
+			)
+		}
+	}
+	return res, nil
 }
 
 // AddZoneMember drags a visible Room or Agent into an active zone and
@@ -354,16 +399,48 @@ func (s *Service) AddZoneMember(ctx context.Context, scope Scope, zoneID string,
 	return s.zones.AddMember(ctx, scope, zoneID, input, visible)
 }
 
-// RemoveZoneMember drags a Room or Agent out of a zone and immediately revokes
-// 100% of context slots contributed by that zone (zero residue).
+// RemoveZoneMember drags a Room or Agent out of a zone, immediately revokes
+// 100% of context slots contributed by that zone (zero residue), and cancels
+// pending handoff runs touching the removed member.
 func (s *Service) RemoveZoneMember(ctx context.Context, scope Scope, zoneID string, input ZoneMemberMutationInput) (ZoneMemberMutationResult, error) {
-	if s == nil || s.zones == nil {
+	if s == nil || s.zones == nil || s.handoff == nil {
 		return ZoneMemberMutationResult{}, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return ZoneMemberMutationResult{}, err
 	}
-	return s.zones.RemoveMember(ctx, scope, zoneID, input)
+	res, err := s.zones.RemoveMember(ctx, scope, zoneID, input)
+	if err != nil {
+		return ZoneMemberMutationResult{}, err
+	}
+	if res.Changed {
+		memberID := strings.TrimSpace(input.ID)
+		var roomIDs, agentIDs []string
+		switch input.Kind {
+		case ZoneMemberKindRoom:
+			roomIDs = []string{memberID}
+		case ZoneMemberKindAgent:
+			agentIDs = []string{memberID}
+		}
+		if _, _, _, cancelErr := s.handoff.CancelPendingForZoneWithReason(
+			ctx,
+			scope,
+			res.Zone.ZoneID,
+			"zone_member_removed",
+			roomIDs,
+			agentIDs,
+			nil,
+		); cancelErr != nil && s.logger != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.remove_zone_member_cancel_handoffs_failed",
+				"tenant_id", scope.TenantID,
+				"zone_id", res.Zone.ZoneID,
+				"member_kind", string(input.Kind),
+				"member_id", memberID,
+				"error", cancelErr,
+			)
+		}
+	}
+	return res, nil
 }
 
 // PauseZone marks an active zone paused, cancels pending queued and
@@ -445,23 +522,26 @@ func (s *Service) ArchiveZone(ctx context.Context, scope Scope, zoneID string) (
 	if err := validateScope(scope); err != nil {
 		return ProjectZoneArchiveResult{}, err
 	}
-	res, err := s.zones.Archive(ctx, scope, zoneID)
+	res, mutated, err := s.zones.Archive(ctx, scope, zoneID)
 	if err != nil {
 		return ProjectZoneArchiveResult{}, err
 	}
-	if _, _, _, cancelErr := s.handoff.CancelPendingForZone(
-		ctx,
-		scope,
-		res.Zone.ZoneID,
-		res.Zone.MemberRoomIDs,
-		res.Zone.MemberAgentIDs,
-		nil,
-	); cancelErr != nil {
-		s.logger.WarnContext(ctx, "ops_canvas.archive_zone_cancel_handoffs_failed",
-			"tenant_id", scope.TenantID,
-			"zone_id", res.Zone.ZoneID,
-			"error", cancelErr,
-		)
+	if mutated && (len(res.Zone.MemberRoomIDs) > 0 || len(res.Zone.MemberAgentIDs) > 0) {
+		if _, _, _, cancelErr := s.handoff.CancelPendingForZoneWithReason(
+			ctx,
+			scope,
+			res.Zone.ZoneID,
+			"zone_archived",
+			res.Zone.MemberRoomIDs,
+			res.Zone.MemberAgentIDs,
+			nil,
+		); cancelErr != nil && s.logger != nil {
+			s.logger.WarnContext(ctx, "ops_canvas.archive_zone_cancel_handoffs_failed",
+				"tenant_id", scope.TenantID,
+				"zone_id", res.Zone.ZoneID,
+				"error", cancelErr,
+			)
+		}
 	}
 	return res, nil
 }
@@ -486,18 +566,31 @@ func (s *Service) GetMountedContext(ctx context.Context, scope Scope, kind ZoneM
 	if !isZoneMemberVisible(visible, kind, targetID) {
 		return MountedContextResult{}, fmt.Errorf("%w: %s:%s", ErrNodeNotFound, kind, targetID)
 	}
-	return s.zones.ResolveMountedContext(ctx, scope.TenantID, scope.AccountID, kind, targetID)
+	return s.zones.ResolveMountedContext(ctx, scope, kind, targetID)
 }
 
 // ResolveMountedZoneContextForAgent resolves live read-only Project Context Zone
-// slots currently mounted on agentActorID inside tenantID for AgentIdentity /
-// runtime prompt assembly. Removing the agent from a zone or archiving/deleting
-// the zone immediately returns 0 slots / 0 bytes for that zone.
-func (s *Service) ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, agentActorID string) ([]MountedContextSlot, error) {
+// slots currently mounted on agentActorID inside tenantID strictly for
+// accountID (for AgentIdentity / runtime prompt assembly). It fails closed
+// whenever tenantID, accountID, or agentActorID is empty so cross-account zones
+// are never mixed on shared Agents. Removing the agent from a zone or
+// archiving/deleting the zone immediately returns 0 slots / 0 bytes for that zone.
+func (s *Service) ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, accountID, agentActorID string) ([]MountedContextSlot, error) {
 	if s == nil || s.zones == nil {
 		return nil, nil
 	}
-	res, err := s.zones.ResolveMountedContext(ctx, tenantID, "", ZoneMemberKindAgent, agentActorID)
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	agentActorID = strings.TrimSpace(agentActorID)
+	if tenantID == "" || accountID == "" || agentActorID == "" {
+		return nil, nil
+	}
+	res, err := s.zones.ResolveMountedContext(
+		ctx,
+		Scope{TenantID: tenantID, AccountID: accountID},
+		ZoneMemberKindAgent,
+		agentActorID,
+	)
 	if err != nil {
 		return nil, err
 	}

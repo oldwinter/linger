@@ -30,20 +30,22 @@ const (
 
 // Hard safety limits for Project Context Zones and Mobile Outline payloads.
 const (
-	MaxProjectZonesPerTenant     = 200
-	MaxArchivedZonesRetained     = 200
-	MaxZoneTitleRunes            = 120
-	MaxZoneSharedWikiRefs        = 50
-	MaxZoneMemberRooms           = 200
-	MaxZoneMemberAgents          = 200
-	MaxZoneWikiPageKeyRunes      = 512
-	MaxZoneExcerptRunes          = 950
-	MaxZoneRenderedContextRunes  = 12000
-	MaxZoneMountedSlots          = 50
-	MaxMobileOutlineApprovals    = 50
-	MaxMobileOutlineZones        = 50
-	MaxMobileOutlineItemsPerZone = 25
-	MaxMobileOutlineActiveItems  = 50
+	MaxProjectZonesPerTenant           = 200
+	MaxProjectZonesPerAccount          = 50
+	MaxArchivedZonesRetained           = 200
+	MaxArchivedZonesRetainedPerAccount = 50
+	MaxZoneTitleRunes                  = 120
+	MaxZoneSharedWikiRefs              = 50
+	MaxZoneMemberRooms                 = 200
+	MaxZoneMemberAgents                = 200
+	MaxZoneWikiPageKeyRunes            = 512
+	MaxZoneExcerptRunes                = 950
+	MaxZoneRenderedContextRunes        = 12000
+	MaxZoneMountedSlots                = 50
+	MaxMobileOutlineApprovals          = 50
+	MaxMobileOutlineZones              = 50
+	MaxMobileOutlineItemsPerZone       = 25
+	MaxMobileOutlineActiveItems        = 50
 )
 
 // Project Context Zone sentinel errors mapped to stable TeamHub HTTP error codes.
@@ -51,7 +53,7 @@ var (
 	ErrZoneNotFound      = errors.New("project context zone not found")
 	ErrZoneArchived      = errors.New("project context zone is archived and cannot be modified")
 	ErrZonePaused        = errors.New("project context zone is paused")
-	ErrZoneLimitExceeded = errors.New("tenant active project context zone limit exceeded")
+	ErrZoneLimitExceeded = errors.New("active project context zone limit exceeded")
 	ErrWikiRefNotFound   = errors.New("referenced shared wiki or document was not found or is not authorized")
 )
 

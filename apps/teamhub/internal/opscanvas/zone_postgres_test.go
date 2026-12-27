@@ -180,8 +180,8 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		Now:                     func() time.Time { return now },
 	})
 	agentSvc := agentregistry.New(pool, nil, nil, nil, nil)
-	agentSvc.SetZoneContextProvider(func(innerCtx context.Context, tenantID, agentActorID string) ([]agentregistry.ZoneKnowledgeSource, error) {
-		slots, err := ocSvc.ResolveMountedZoneContextForAgent(innerCtx, tenantID, agentActorID)
+	agentSvc.SetZoneContextProvider(func(innerCtx context.Context, tenantID, accountID, agentActorID string) ([]agentregistry.ZoneKnowledgeSource, error) {
+		slots, err := ocSvc.ResolveMountedZoneContextForAgent(innerCtx, tenantID, accountID, agentActorID)
 		if err != nil {
 			return nil, err
 		}
@@ -255,13 +255,30 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 		t.Fatalf("expected ErrZoneNotFound for non-owner DeleteZone, got %v", err)
 	}
 
+	// Cross-account isolation on shared agentA1: otherInA mounts their own private
+	// wiki doc onto shared agentA1, which MUST NOT inject into ownerA's AgentIdentity
+	// and MUST NOT expose ownerA's private docs when resolved for otherInA or blank account.
+	otherZoneRes, err := ocSvc.CreateZone(ctx, scopeOtherInA, CreateProjectZoneInput{
+		Title: "Other Account Shared Agent Zone",
+		SharedWikiRefs: []ZoneWikiRefInput{
+			{Kind: ZoneWikiRefKindDocument, DocumentID: docOtherInA},
+		},
+		MemberAgentIDs: []string{agentA1},
+	})
+	if err != nil {
+		t.Fatalf("CreateZone OtherInA: %v", err)
+	}
+	defer func() {
+		_, _ = ocSvc.DeleteZone(ctx, scopeOtherInA, otherZoneRes.Zone.ZoneID)
+	}()
+
 	// 3. REAL AgentIdentity Drag-In -> Cross-Zone Isolation -> Drag-Out Zero-Residue Verification!
 	idBefore, err := agentSvc.AgentIdentity(ctx, agentA1)
 	if err != nil {
 		t.Fatalf("AgentIdentity before drag-in: %v", err)
 	}
 	if idBefore.KnowledgeSources != nil && len(*idBefore.KnowledgeSources) != 0 {
-		t.Fatalf("expected 0 knowledge sources before drag-in, got %+v", *idBefore.KnowledgeSources)
+		t.Fatalf("expected 0 knowledge sources before ownerA drag-in (otherInA zone must be isolated), got %+v", *idBefore.KnowledgeSources)
 	}
 
 	// Drag-in agentA1 to Zone A -> AgentIdentity immediately includes BOTH docAlpha & projects/alpha!
@@ -282,6 +299,28 @@ func TestProjectContextZoneAndMobileOutlineEndToEndPostgres(t *testing.T) {
 	}
 	if strings.Contains(string(rawInA), "PG_BETA_DOC_SECRET_222") {
 		t.Fatalf("CROSS-ZONE LEAKAGE: Agent A1 in Zone A saw Zone B doc: %s", string(rawInA))
+	}
+	if strings.Contains(string(rawInA), "OTHER_USER_PRIVATE_444") {
+		t.Fatalf("CROSS-ACCOUNT PROMPT INJECTION: ownerA AgentIdentity saw otherInA doc: %s", string(rawInA))
+	}
+
+	// Resolving for otherInA MUST NOT leak ownerA's private docs or wiki page.
+	otherSlots, err := ocSvc.ResolveMountedZoneContextForAgent(ctx, tenantA, otherInA, agentA1)
+	if err != nil {
+		t.Fatalf("ResolveMountedZoneContextForAgent otherInA: %v", err)
+	}
+	otherRendered := renderMountedZoneContextBlock(otherSlots)
+	if strings.Contains(otherRendered, "PG_ALPHA_DOC_SECRET_111") || strings.Contains(otherRendered, "PG_ALPHA_WIKI_SECRET_333") {
+		t.Fatalf("CROSS-ACCOUNT LEAK: otherInA saw ownerA private zone content: %s", otherRendered)
+	}
+	if !strings.Contains(otherRendered, "OTHER_USER_PRIVATE_444") {
+		t.Fatalf("expected otherInA own zone content, got %s", otherRendered)
+	}
+
+	// Resolving with empty accountID MUST fail closed with 0 slots.
+	blankSlots, err := ocSvc.ResolveMountedZoneContextForAgent(ctx, tenantA, "", agentA1)
+	if err != nil || len(blankSlots) != 0 {
+		t.Fatalf("expected 0 slots for empty accountID, got %+v err=%v", blankSlots, err)
 	}
 
 	// Drag-in agentA1 to Zone B too -> sees BOTH Zone A and Zone B.

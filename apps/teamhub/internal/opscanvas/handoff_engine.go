@@ -2144,8 +2144,27 @@ func (e *handoffWireEngine) CancelPendingForZone(
 	roomIDs, agentIDs []string,
 	refreshLiveRunning func(ctx context.Context, target HandoffEndpoint) (int, error),
 ) (matchedWires int, cancelledPending int, untouchedRunning int, err error) {
-	if e == nil || e.store == nil {
+	return e.CancelPendingForZoneWithReason(ctx, scope, zoneID, "zone_paused", roomIDs, agentIDs, refreshLiveRunning)
+}
+
+// CancelPendingForZoneWithReason transitions all pending queued and
+// awaiting_approval handoff runs on wires owned by scope.AccountID touching
+// the zone members to cancelled with the given reasonCode while leaving
+// currently running executions untouched and truthfully counted.
+func (e *handoffWireEngine) CancelPendingForZoneWithReason(
+	ctx context.Context,
+	scope Scope,
+	zoneID string,
+	reasonCode string,
+	roomIDs, agentIDs []string,
+	refreshLiveRunning func(ctx context.Context, target HandoffEndpoint) (int, error),
+) (matchedWires int, cancelledPending int, untouchedRunning int, err error) {
+	if e == nil || e.store == nil || (len(roomIDs) == 0 && len(agentIDs) == 0) {
 		return 0, 0, 0, nil
+	}
+	reasonCode = strings.TrimSpace(reasonCode)
+	if reasonCode == "" {
+		reasonCode = "zone_paused"
 	}
 	mutated := false
 	err = e.store.withWireLock(scope.TenantID, func() error {
@@ -2164,12 +2183,13 @@ func (e *handoffWireEngine) CancelPendingForZone(
 			wireCancelled := 0
 			var lastOpID, lastChainID string
 			var lastHop int
+			runMsg, _ := zoneCancelMessages(zoneID, reasonCode, 0)
 			for j := range w.Runs {
 				r := &w.Runs[j]
 				if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
 					r.Status = HandoffRunStatusCancelled
-					r.ReasonCode = "zone_paused"
-					r.Message = SanitizeSingleLine(fmt.Sprintf("Cancelled because project zone %s was paused", zoneID), MaxSummaryRunes)
+					r.ReasonCode = reasonCode
+					r.Message = SanitizeSingleLine(runMsg, MaxSummaryRunes)
 					r.CancelledAt = &now
 					r.UpdatedAt = now
 					r.ClaimToken = ""
@@ -2183,13 +2203,14 @@ func (e *handoffWireEngine) CancelPendingForZone(
 				}
 			}
 			if wireCancelled > 0 {
+				_, receiptMsg := zoneCancelMessages(zoneID, reasonCode, wireCancelled)
 				rec := HandoffRunReceipt{
 					OperationID: lastOpID,
 					Status:      HandoffRunStatusCancelled,
 					HopCount:    lastHop,
 					ChainID:     lastChainID,
-					ReasonCode:  "zone_paused",
-					Message:     SanitizeSingleLine(fmt.Sprintf("Zone %s paused: cancelled %d pending handoff(s)", zoneID, wireCancelled), MaxSummaryRunes),
+					ReasonCode:  reasonCode,
+					Message:     SanitizeSingleLine(receiptMsg, MaxSummaryRunes),
 					UpdatedAt:   now,
 				}
 				w.LastRunReceipt = &rec
@@ -2219,4 +2240,21 @@ func (e *handoffWireEngine) CancelPendingForZone(
 		e.publishUpdate(ctx, scope.TenantID)
 	}
 	return matchedWires, cancelledPending, untouchedRunning, nil
+}
+
+func zoneCancelMessages(zoneID, reasonCode string, cancelledCount int) (runMsg, receiptMsg string) {
+	switch reasonCode {
+	case "zone_deleted":
+		return fmt.Sprintf("Cancelled because project zone %s was deleted", zoneID),
+			fmt.Sprintf("Zone %s deleted: cancelled %d pending handoff(s)", zoneID, cancelledCount)
+	case "zone_archived":
+		return fmt.Sprintf("Cancelled because project zone %s was archived", zoneID),
+			fmt.Sprintf("Zone %s archived: cancelled %d pending handoff(s)", zoneID, cancelledCount)
+	case "zone_member_removed":
+		return fmt.Sprintf("Cancelled because member was removed from project zone %s", zoneID),
+			fmt.Sprintf("Zone %s member removed: cancelled %d pending handoff(s)", zoneID, cancelledCount)
+	default:
+		return fmt.Sprintf("Cancelled because project zone %s was paused", zoneID),
+			fmt.Sprintf("Zone %s paused: cancelled %d pending handoff(s)", zoneID, cancelledCount)
+	}
 }

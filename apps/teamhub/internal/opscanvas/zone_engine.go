@@ -129,13 +129,20 @@ func (e *projectZoneEngine) Create(
 			}
 		}
 
-		activeCount := 0
+		activeTenantCount := 0
+		activeAccountCount := 0
 		for _, z := range state.Zones {
 			if z.ArchivedAt == nil {
-				activeCount++
+				activeTenantCount++
+				if z.AccountID == scope.AccountID {
+					activeAccountCount++
+				}
 			}
 		}
-		if activeCount >= MaxProjectZonesPerTenant {
+		if activeAccountCount >= MaxProjectZonesPerAccount {
+			return fmt.Errorf("%w: account has reached %d active project zones", ErrZoneLimitExceeded, MaxProjectZonesPerAccount)
+		}
+		if activeTenantCount >= MaxProjectZonesPerTenant {
 			return fmt.Errorf("%w: tenant has reached %d active project zones", ErrZoneLimitExceeded, MaxProjectZonesPerTenant)
 		}
 
@@ -173,21 +180,22 @@ func (e *projectZoneEngine) Create(
 }
 
 // Update atomically updates metadata, sharedWikiRefs, or member lists on an
-// active non-archived Project Context Zone owned by scope.AccountID.
+// active non-archived Project Context Zone owned by scope.AccountID and
+// returns any room or agent member IDs removed by the update.
 func (e *projectZoneEngine) Update(
 	ctx context.Context,
 	scope Scope,
 	zoneID string,
 	input UpdateProjectZoneInput,
 	visibleNodes map[string]Node,
-) (ProjectZone, error) {
+) (ProjectZone, []string, []string, error) {
 	zoneID = strings.TrimSpace(zoneID)
 	if !validEndpointRawID(zoneID) {
-		return ProjectZone{}, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
+		return ProjectZone{}, nil, nil, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
 	}
 	if input.Title == nil && input.Color == nil && input.SharedWikiRefs == nil &&
 		input.MemberRoomIDs == nil && input.MemberAgentIDs == nil {
-		return ProjectZone{}, fmt.Errorf("%w: at least one field must be provided for zone update", ErrInvalidInput)
+		return ProjectZone{}, nil, nil, fmt.Errorf("%w: at least one field must be provided for zone update", ErrInvalidInput)
 	}
 
 	var (
@@ -200,40 +208,44 @@ func (e *projectZoneEngine) Update(
 	if input.Title != nil {
 		v, err := validateZoneTitle(*input.Title)
 		if err != nil {
-			return ProjectZone{}, err
+			return ProjectZone{}, nil, nil, err
 		}
 		nextTitle = &v
 	}
 	if input.Color != nil {
 		v, err := validateZoneColor(*input.Color)
 		if err != nil {
-			return ProjectZone{}, err
+			return ProjectZone{}, nil, nil, err
 		}
 		nextColor = &v
 	}
 	if input.MemberRoomIDs != nil {
 		v, err := normalizeAndCheckZoneMembers(ZoneMemberKindRoom, *input.MemberRoomIDs, MaxZoneMemberRooms, visibleNodes)
 		if err != nil {
-			return ProjectZone{}, err
+			return ProjectZone{}, nil, nil, err
 		}
 		nextRoomIDs = &v
 	}
 	if input.MemberAgentIDs != nil {
 		v, err := normalizeAndCheckZoneMembers(ZoneMemberKindAgent, *input.MemberAgentIDs, MaxZoneMemberAgents, visibleNodes)
 		if err != nil {
-			return ProjectZone{}, err
+			return ProjectZone{}, nil, nil, err
 		}
 		nextAgentIDs = &v
 	}
 	if input.SharedWikiRefs != nil {
 		v, err := e.authorizeZoneWikiRefs(ctx, scope, *input.SharedWikiRefs)
 		if err != nil {
-			return ProjectZone{}, err
+			return ProjectZone{}, nil, nil, err
 		}
 		nextRefs = &v
 	}
 
-	var updated ProjectZone
+	var (
+		updated         ProjectZone
+		removedRoomIDs  []string
+		removedAgentIDs []string
+	)
 	err := e.store.withZoneLock(scope.TenantID, func() error {
 		state, err := e.store.readZonesStateUnlocked(scope.TenantID)
 		if err != nil {
@@ -257,9 +269,11 @@ func (e *projectZoneEngine) Update(
 			z.SharedWikiRefs = *nextRefs
 		}
 		if nextRoomIDs != nil {
+			removedRoomIDs = diffRemovedStrings(z.MemberRoomIDs, *nextRoomIDs)
 			z.MemberRoomIDs = *nextRoomIDs
 		}
 		if nextAgentIDs != nil {
+			removedAgentIDs = diffRemovedStrings(z.MemberAgentIDs, *nextAgentIDs)
 			z.MemberAgentIDs = *nextAgentIDs
 		}
 		z.UpdatedAt = e.now().UTC()
@@ -270,21 +284,25 @@ func (e *projectZoneEngine) Update(
 		return nil
 	})
 	if err != nil {
-		return ProjectZone{}, err
+		return ProjectZone{}, nil, nil, err
 	}
 	e.publishUpdate(ctx, scope.TenantID)
-	return updated, nil
+	return updated, removedRoomIDs, removedAgentIDs, nil
 }
 
 // Delete removes a Project Context Zone owned by scope.AccountID, immediately
 // revoking all shared context slots contributed by the zone while preserving
-// 100% of underlying rooms, messages, agents, and memory records.
-func (e *projectZoneEngine) Delete(ctx context.Context, scope Scope, zoneID string) (DeleteProjectZoneResult, error) {
+// 100% of underlying rooms, messages, agents, and memory records. It also
+// returns the deleted zone snapshot so callers can cancel pending handoffs.
+func (e *projectZoneEngine) Delete(ctx context.Context, scope Scope, zoneID string) (DeleteProjectZoneResult, ProjectZone, error) {
 	zoneID = strings.TrimSpace(zoneID)
 	if !validEndpointRawID(zoneID) {
-		return DeleteProjectZoneResult{}, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
+		return DeleteProjectZoneResult{}, ProjectZone{}, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
 	}
-	var res DeleteProjectZoneResult
+	var (
+		res     DeleteProjectZoneResult
+		removed ProjectZone
+	)
 	err := e.store.withZoneLock(scope.TenantID, func() error {
 		state, err := e.store.readZonesStateUnlocked(scope.TenantID)
 		if err != nil {
@@ -294,12 +312,13 @@ func (e *projectZoneEngine) Delete(ctx context.Context, scope Scope, zoneID stri
 		if idx < 0 {
 			return ErrZoneNotFound
 		}
-		removed := state.Zones[idx]
+		target := state.Zones[idx]
+		removed = target.toDomain(scope.TenantID)
 		revokedMembers := 0
 		revokedSlots := 0
-		if removed.ArchivedAt == nil {
-			revokedMembers = len(removed.MemberRoomIDs) + len(removed.MemberAgentIDs)
-			revokedSlots = revokedMembers * effectiveZoneRefsPerMember(len(removed.SharedWikiRefs))
+		if target.ArchivedAt == nil {
+			revokedMembers = len(target.MemberRoomIDs) + len(target.MemberAgentIDs)
+			revokedSlots = revokedMembers * effectiveZoneRefsPerMember(len(target.SharedWikiRefs))
 		}
 		state.Zones = append(state.Zones[:idx], state.Zones[idx+1:]...)
 		if err := e.store.writeZonesStateUnlocked(scope.TenantID, state); err != nil {
@@ -314,10 +333,10 @@ func (e *projectZoneEngine) Delete(ctx context.Context, scope Scope, zoneID stri
 		return nil
 	})
 	if err != nil {
-		return DeleteProjectZoneResult{}, err
+		return DeleteProjectZoneResult{}, ProjectZone{}, err
 	}
 	e.publishUpdate(ctx, scope.TenantID)
-	return res, nil
+	return res, removed, nil
 }
 
 // AddMember drags a visible Room or Agent into an active non-archived zone,
@@ -513,10 +532,10 @@ func (e *projectZoneEngine) SetPaused(ctx context.Context, scope Scope, zoneID s
 // pause state so archived zones never trap routines or wires in an unresumable
 // paused state, immediately revokes 100% of mounted context slots, and
 // preserves 100% of underlying rooms, messages, agents, work items, and memory.
-func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID string) (ProjectZoneArchiveResult, error) {
+func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID string) (ProjectZoneArchiveResult, bool, error) {
 	zoneID = strings.TrimSpace(zoneID)
 	if !validEndpointRawID(zoneID) {
-		return ProjectZoneArchiveResult{}, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
+		return ProjectZoneArchiveResult{}, false, fmt.Errorf("%w: invalid zoneId", ErrInvalidInput)
 	}
 	var res ProjectZoneArchiveResult
 	var mutated bool
@@ -556,12 +575,12 @@ func (e *projectZoneEngine) Archive(ctx context.Context, scope Scope, zoneID str
 		return nil
 	})
 	if err != nil {
-		return ProjectZoneArchiveResult{}, err
+		return ProjectZoneArchiveResult{}, false, err
 	}
 	if mutated {
 		e.publishUpdate(ctx, scope.TenantID)
 	}
-	return res, nil
+	return res, mutated, nil
 }
 
 // IsHandoffPausedByZone reports whether a handoff wire owned by accountID with
@@ -649,18 +668,20 @@ func (e *projectZoneEngine) IsRoutinePausedByZone(ctx context.Context, tenantID,
 }
 
 // ResolveMountedContext dynamically resolves all live read-only Project Context
-// Zone slots currently mounted on (kind, targetID) for active non-archived zones.
-// When ownerAccountFilter is non-empty, only zones owned by that account are included
-// (used by public inspection endpoints); when empty (used by AgentIdentity runtime),
-// all active non-archived zones in the tenant containing that member are included
-// and each ref is re-authorized against its zone owner's scope!
+// Zone slots currently mounted on (kind, targetID) for active non-archived zones
+// owned by callerScope.AccountID inside callerScope.TenantID.
+// It fails closed (0 slots, 0 bytes) whenever TenantID or AccountID is empty,
+// and authorizes every sharedWikiRef strictly under callerScope rather than any
+// persisted zone owner metadata.
 func (e *projectZoneEngine) ResolveMountedContext(
 	ctx context.Context,
-	tenantID string,
-	ownerAccountFilter string,
+	callerScope Scope,
 	kind ZoneMemberKind,
 	targetID string,
 ) (MountedContextResult, error) {
+	tenantID := strings.TrimSpace(callerScope.TenantID)
+	accountID := strings.TrimSpace(callerScope.AccountID)
+	humanActorID := strings.TrimSpace(callerScope.HumanActorID)
 	targetID = strings.TrimSpace(targetID)
 	out := MountedContextResult{
 		TargetKind:           kind,
@@ -670,7 +691,7 @@ func (e *projectZoneEngine) ResolveMountedContext(
 		RenderedContextBlock: "",
 		RenderedByteCount:    0,
 	}
-	if e == nil || e.store == nil || strings.TrimSpace(tenantID) == "" || !ValidZoneMemberKind(kind) || targetID == "" {
+	if e == nil || e.store == nil || tenantID == "" || accountID == "" || !ValidZoneMemberKind(kind) || targetID == "" {
 		return out, nil
 	}
 
@@ -685,7 +706,7 @@ func (e *projectZoneEngine) ResolveMountedContext(
 			if z.ArchivedAt != nil {
 				continue
 			}
-			if ownerAccountFilter != "" && z.AccountID != ownerAccountFilter {
+			if strings.TrimSpace(z.AccountID) != accountID {
 				continue
 			}
 			if !zoneContainsMember(z, kind, targetID) {
@@ -709,17 +730,17 @@ func (e *projectZoneEngine) ResolveMountedContext(
 		return matchedZones[i].ZoneID < matchedZones[j].ZoneID
 	})
 
+	authScope := Scope{
+		AccountID:    accountID,
+		TenantID:     tenantID,
+		HumanActorID: humanActorID,
+	}
 	activeZoneIDs := make([]string, 0, len(matchedZones))
 	slots := make([]MountedContextSlot, 0)
 	seenSlotKeys := make(map[string]struct{})
 
 	for _, z := range matchedZones {
 		activeZoneIDs = append(activeZoneIDs, z.ZoneID)
-		zoneScope := Scope{
-			AccountID:    z.AccountID,
-			TenantID:     tenantID,
-			HumanActorID: z.HumanActorID,
-		}
 		for _, ref := range z.SharedWikiRefs {
 			if len(slots) >= MaxZoneMountedSlots {
 				break
@@ -730,27 +751,29 @@ func (e *projectZoneEngine) ResolveMountedContext(
 			}
 			seenSlotKeys[dedupKey] = struct{}{}
 
-			resolvedRef := ref
+			if e.resolver == nil {
+				// Fail closed when no live authorization resolver is configured.
+				continue
+			}
+			loaded, ok, err := e.resolver.LoadAuthorizedWikiRefContent(ctx, authScope, ref)
+			if err != nil {
+				e.logger.WarnContext(ctx, "ops_canvas.zone_ref_load_failed",
+					"tenant_id", tenantID,
+					"account_id", accountID,
+					"zone_id", z.ZoneID,
+					"ref_id", ref.RefID,
+					"error", err,
+				)
+				continue
+			}
+			if !ok {
+				// Fail-closed: if authorization was revoked or doc deleted, emit 0 bytes.
+				continue
+			}
+			resolvedRef := loaded.Ref
 			excerpt := ""
-			if e.resolver != nil {
-				loaded, ok, err := e.resolver.LoadAuthorizedWikiRefContent(ctx, zoneScope, ref)
-				if err != nil {
-					e.logger.WarnContext(ctx, "ops_canvas.zone_ref_load_failed",
-						"tenant_id", tenantID,
-						"zone_id", z.ZoneID,
-						"ref_id", ref.RefID,
-						"error", err,
-					)
-					continue
-				}
-				if !ok {
-					// Fail-closed: if authorization was revoked or doc deleted, emit 0 bytes.
-					continue
-				}
-				resolvedRef = loaded.Ref
-				if trimmed := strings.TrimSpace(loaded.Content); trimmed != "" {
-					excerpt = SanitizeMultiline(trimmed, MaxZoneExcerptRunes)
-				}
+			if trimmed := strings.TrimSpace(loaded.Content); trimmed != "" {
+				excerpt = SanitizeMultiline(trimmed, MaxZoneExcerptRunes)
 			}
 			resolvedRef.ReadOnly = true
 			title := SanitizeSingleLine(resolvedRef.Title, MaxTitleRunes)
@@ -888,7 +911,7 @@ func normalizeAndCheckZoneMembers(kind ZoneMemberKind, rawIDs []string, maxCount
 
 func isZoneMemberVisible(visibleNodes map[string]Node, kind ZoneMemberKind, id string) bool {
 	if visibleNodes == nil {
-		return true
+		return false
 	}
 	switch kind {
 	case ZoneMemberKindRoom:
@@ -973,6 +996,23 @@ func removeString(items []string, target string) ([]string, bool) {
 		out = append(out, item)
 	}
 	return out, removed
+}
+
+func diffRemovedStrings(before, after []string) []string {
+	if len(before) == 0 {
+		return nil
+	}
+	afterSet := make(map[string]struct{}, len(after))
+	for _, item := range after {
+		afterSet[item] = struct{}{}
+	}
+	var removed []string
+	for _, item := range before {
+		if _, kept := afterSet[item]; !kept {
+			removed = append(removed, item)
+		}
+	}
+	return removed
 }
 
 func sortProjectZones(zones []ProjectZone) {
