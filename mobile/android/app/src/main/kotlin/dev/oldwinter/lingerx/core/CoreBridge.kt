@@ -264,7 +264,7 @@ object CoreBridge {
 // authentication request may run before the owner has been established.
 internal fun LingerUiState.allowsNativeAction(type: String): Boolean = when (type) {
     "host.disconnect", "voice.endSession", "lifecycle.setSuspended", "lifecycle.setBiometricLocked",
-    "lifecycle.setOnline", "discovery.stop" -> true
+    "lifecycle.setNotificationPrivacyEpoch", "lifecycle.setOnline", "discovery.stop" -> true
     "prefs.setBiometric" -> !restricted
     "pair.withPin", "pair.withUri", "pair.withRelayUri", "auth.loginDirect", "host.connect", "demo.enable",
     "discovery.start" ->

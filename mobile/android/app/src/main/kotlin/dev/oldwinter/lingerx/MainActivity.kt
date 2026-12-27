@@ -102,6 +102,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
+import dev.oldwinter.lingerx.core.AppShortcutsPolicy
+import dev.oldwinter.lingerx.core.LaunchIntentGuard
+import dev.oldwinter.lingerx.core.NotificationActionBridge
+import dev.oldwinter.lingerx.core.NotificationActionPolicy
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -490,7 +494,13 @@ class MainActivity : FragmentActivity() {
             true
         }.getOrDefault(false)
         PushBridgeHost.ensureChannels(this)
-        handleIncomingIntent(intent)
+        if (LaunchIntentGuard.shouldConsumeLaunchIntent(
+                isRestoredInstance = savedInstanceState != null,
+                intentFlags = intent?.flags ?: 0,
+            )
+        ) {
+            handleIncomingIntent(intent)
+        }
         syncLockScreenVoiceWindowFlags()
 
         // Observe voice/route/lock changes continuously (even while stopped / screen-off)
@@ -891,7 +901,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -915,10 +924,46 @@ class MainActivity : FragmentActivity() {
             }
             return
         }
+        if (intent == null) return
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
+        val shortcutRaw = intent.getStringExtra(AppShortcutsPolicy.EXTRA_SHORTCUT_ACTION)
+        val shortcutHostId = intent.getStringExtra(NotificationActionPolicy.EXTRA_HOST_ID)
+        val shortcutWorkspaceKey = intent.getStringExtra(NotificationActionPolicy.EXTRA_WORKSPACE_KEY)
+        intent.removeExtra(AppShortcutsPolicy.EXTRA_SHORTCUT_ACTION)
+        val shortcutTarget = AppShortcutsPolicy.parseShortcutAction(
+            rawAction = shortcutRaw,
+            rawHostKey = shortcutHostId,
+            rawWorkspaceKey = shortcutWorkspaceKey,
+        )
+        val trustedInternalTap = PushBridgeHost.hasValidInternalTapNonce(intent)
         val tap = PushBridgeHost.extractNotificationTap(intent)
-        if (tap.pushPayloadJson != null) viewModel.notifyPushOpened(tap.pushPayloadJson)
-        else tap.deepLinkUri?.let(viewModel::handleDeepLink)
+        // Strip consumed extras and data URI so configuration changes or Recents restore never replay.
+        setIntent(Intent(Intent.ACTION_MAIN))
+
+        when {
+            tap.prefillRoomId != null && tap.prefillReplyText != null -> {
+                viewModel.handleNotificationReplyFallback(
+                    roomId = tap.prefillRoomId,
+                    replyText = tap.prefillReplyText,
+                    authGeneration = tap.authGeneration,
+                    hostId = tap.prefillHostId,
+                    workspaceKey = tap.prefillWorkspaceKey,
+                    pendingReplyId = tap.pendingReplyId,
+                    notificationTag = tap.pendingNotificationTag,
+                    notificationId = tap.pendingNotificationId,
+                    roomTitle = tap.prefillRoomTitle,
+                    recoveryDisposition = tap.recoveryDisposition,
+                )
+            }
+            shortcutTarget != null -> {
+                viewModel.handleShortcutAction(shortcutTarget)
+            }
+            trustedInternalTap && (tap.pushPayloadJson != null || tap.deepLinkUri != null) -> {
+                viewModel.handleTrustedNotificationTap(tap)
+            }
+            tap.pushPayloadJson != null -> viewModel.notifyPushOpened(tap.pushPayloadJson)
+            tap.deepLinkUri != null -> viewModel.handleDeepLink(tap.deepLinkUri)
+        }
         resumeVoiceRoomId?.let(viewModel::handleVoicePackResume)
     }
 
@@ -1276,6 +1321,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         refreshCameraPermission(); biometricAvailable = BiometricLock.isAvailable(this)
         refreshKeyguardLockedState()
+        viewModel.retryPendingNotificationCleanup()
         viewModel.setVoiceForeground(true)
         if (viewModel.biometricPromptTracker.isAwaitingCredentialReturn()) {
             val awaitingAttemptId = viewModel.biometricPromptTracker.activeAttemptId
@@ -2269,8 +2315,31 @@ private fun RenderRoomChatDestination(
             }
         }
         val stopControl = if (state.canViewRoomStopControl(roomId)) rememberRunStopControl(detail, state, viewModel) else null
+        val currentAuthGen = NotificationActionBridge.currentAuthGeneration(LocalContext.current)
+        val currentHostId = state.core.activeHost?.id?.trim()
+        val currentWorkspaceKey = NotificationActionPolicy.buildAuthoritativeWorkspaceKey(
+            nativeWorkspaceScope = state.core.workspaceScope,
+            tenantId = state.core.tenantId ?: state.core.activeHost?.tenantId,
+            accountId = state.core.identity?.account?.id ?: state.core.activeHost?.accountId,
+        )
+        val visiblePendingDirectReply = if (writable) {
+            state.pendingDirectReplyConfirmation?.takeIf { pending ->
+                pending.matchesRoom(
+                    currentAuthGeneration = currentAuthGen,
+                    currentHostId = currentHostId,
+                    currentWorkspaceScope = currentWorkspaceKey,
+                    currentRoomId = roomId,
+                    biometricLocked = state.core.biometricLocked,
+                )
+            }
+        } else {
+            null
+        }
         RoomChatScreen(
             detail = detail,
+            pendingDirectReply = visiblePendingDirectReply,
+            onConfirmDirectReply = { replyId -> viewModel.confirmSendPendingDirectReply(replyId) },
+            onDiscardDirectReply = { replyId -> viewModel.discardPendingDirectReply(replyId) },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,
@@ -2405,6 +2474,7 @@ private fun RenderLiveDestination(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
 ) {
+    val approvalFocus by viewModel.liveApprovalFocus.collectAsState()
     LocalTabStates.current.SaveableStateProvider("live") {
         LiveApprovalsScreen(
             onHost = { viewModel.openConnect(returnTo = state.route) },
@@ -2438,6 +2508,11 @@ private fun RenderLiveDestination(
             errorMessage = state.core.statusMessage?.takeIf {
                 !state.core.demoMode && (!state.core.online || state.core.phase == "error")
             },
+            liveHydrated = state.liveHydratedForAlerts || state.core.demoMode,
+            liveHydrationRevision = if (state.core.demoMode) Long.MAX_VALUE else state.liveHydrationRevision,
+            focusRequest = approvalFocus,
+            onFocusConsumed = { token -> viewModel.consumeLiveApprovalFocus(token) },
+            onActiveFilterChanged = { filter -> viewModel.onLiveSubTabChanged(filter) },
         )
     }
 }

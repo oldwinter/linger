@@ -26,6 +26,7 @@ sealed interface DeepLinkDestination {
     data object None : DeepLinkDestination
     data object Pair : DeepLinkDestination
     data object Approvals : DeepLinkDestination
+    data object Rooms : DeepLinkDestination
     data class Room(val roomId: String) : DeepLinkDestination
     data object Helpers : DeepLinkDestination
     data class Helper(val helperId: String) : DeepLinkDestination
@@ -50,6 +51,7 @@ object DeepLinkRoutes {
         if (segments.isEmpty()) return DeepLinkDestination.None
         return when (segments[0].lowercase(java.util.Locale.ROOT)) {
             "pair" -> DeepLinkDestination.Pair
+            "rooms" -> DeepLinkDestination.Rooms
             "room" -> segments.getOrNull(1)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { DeepLinkDestination.Room(it) }
@@ -62,6 +64,56 @@ object DeepLinkRoutes {
                 ?: DeepLinkDestination.None
             else -> DeepLinkDestination.None
         }
+    }
+
+    /**
+     * Extracts raw values for a query parameter (e.g. `host_id`, `room_id`, `decision_id`) from a
+     * `linger(x)://` deep-link URI, aligned with Go's `deeplink.BuildApprovalURI` / `BuildRoomURI` (#8).
+     */
+    fun extractQueryParams(uri: String, vararg keys: String): List<String> {
+        val trimmed = uri.trim()
+        val lower = trimmed.lowercase(java.util.Locale.ROOT)
+        if (!lower.startsWith("lingerx://") && !lower.startsWith("linger://")) return emptyList()
+        val query = trimmed.substringAfter('?', "").substringBefore('#')
+        if (query.isEmpty()) return emptyList()
+        val wanted = keys.map { it.lowercase(java.util.Locale.ROOT) }.toSet()
+        val out = mutableListOf<String>()
+        for (pair in query.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val key = pair.substring(0, idx).lowercase(java.util.Locale.ROOT)
+            if (key in wanted) {
+                val rawVal = pair.substring(idx + 1).trim()
+                val decoded = runCatching {
+                    java.net.URLDecoder.decode(rawVal, java.nio.charset.StandardCharsets.UTF_8.name())
+                }.getOrDefault(rawVal).trim()
+                if (decoded.isNotEmpty()) out += decoded
+            }
+        }
+        return out
+    }
+
+    /**
+     * Extracts an optional target decision/approval ID from an approval deep-link URI such as
+     * `lingerx://approval/<decisionId>` or `lingerx://approvals?decision_id=<decisionId>`.
+     */
+    fun extractApprovalDecisionId(uri: String): String? {
+        val trimmed = uri.trim()
+        val lower = trimmed.lowercase(java.util.Locale.ROOT)
+        val scheme = when {
+            lower.startsWith("lingerx://") -> "lingerx://"
+            lower.startsWith("linger://") -> "linger://"
+            else -> return null
+        }
+        val rest = trimmed.substring(scheme.length)
+        val path = rest.substringBefore('?').substringBefore('#').trimEnd('/')
+        val segments = path.split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return null
+        val head = segments[0].lowercase(java.util.Locale.ROOT)
+        if (head != "approval" && head != "approvals") return null
+        segments.getOrNull(1)?.trim()?.takeIf(NotificationActionPolicy::isValidEntityId)?.let { return it }
+        return extractQueryParams(trimmed, "decision_id", "approval_id")
+            .firstOrNull(NotificationActionPolicy::isValidEntityId)
     }
 }
 

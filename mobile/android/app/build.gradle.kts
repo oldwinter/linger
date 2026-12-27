@@ -225,9 +225,11 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            resValue("string", "shortcut_target_package", "dev.oldwinter.lingerx.mobile.debug")
             isMinifyEnabled = false
         }
         release {
+            resValue("string", "shortcut_target_package", "dev.oldwinter.lingerx.mobile")
             isMinifyEnabled = true
             isShrinkResources = true
             signingConfig = if (hasReleaseKeystore) {

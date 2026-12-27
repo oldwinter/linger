@@ -737,6 +737,20 @@ fun MoreScreen(
                                                 stringResource(R.string.ux_pref_flip_to_mute_subtitle),
                                             )
                                         }
+                                        PreferenceItem.LOCK_SCREEN_PRIVACY -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.lockScreenPrivateNotifications,
+                                                { enabled ->
+                                                    uxStore?.setLockScreenPrivateNotifications(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_lock_screen_privacy_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.RETURN_SENDS -> SettingsToggleRow(
                                             item.icon, label, core.composerReturnSends || core.prefs.composerReturnSends,
                                             { controller.setComposerReturnSends(it) }, stringResource(R.string.settings_return_sends_hint),

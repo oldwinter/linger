@@ -715,6 +715,184 @@ class DeepLinkSecurityControllerTest {
     }
 
     @Test
+    fun `rooms deep links defer while locked and deliver exactly once after unlock`() {
+        val deferredRoomsUris = listOf(
+            "lingerx://rooms" to "lingerx://rooms",
+            "lingerx://rooms?host_id=host_existing" to "lingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&" to "lingerx://rooms?host_id=host_existing&",
+            "lingerx://rooms?&host_id=host_existing" to "lingerx://rooms?&host_id=host_existing",
+            "lingerx://rooms?&" to "lingerx://rooms?&",
+            "\u0085lingerx://rooms?host_id=host_existing\u0085" to "lingerx://rooms?host_id=host_existing",
+            "\u00A0lingerx://rooms?host_id=host_existing\u00A0" to "lingerx://rooms?host_id=host_existing",
+            "\u3000lingerx://rooms?host_id=host_existing\u3000" to "lingerx://rooms?host_id=host_existing",
+        )
+        for ((roomsUri, expectedUri) in deferredRoomsUris) {
+            assertTrue(PairUriPreviewParser.isAcceptableDeepLink(roomsUri))
+            val h = Harness(
+                LingerUiState(
+                    nativeCoreActive = true,
+                    core = connected.copy(
+                        biometricLocked = true,
+                        prefs = AppPreferencesDto(biometricLock = true),
+                    ),
+                ),
+            )
+
+            h.controller.handleDeepLink(roomsUri)
+            assertEquals(expectedUri, h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+
+            // Flushing while still locked must keep the rooms deep link queued.
+            h.controller.flushPendingIfReady()
+            assertEquals(expectedUri, h.controller.pendingDeepLink)
+            assertTrue(h.routedLinks.isEmpty())
+            assertTrue(h.dispatched.isEmpty())
+
+            // Biometric unlock releases the queued rooms deep link exactly once.
+            h.settings.reportBiometricLocked(false)
+            repeat(2) { h.controller.flushPendingIfReady() }
+
+            assertNull(h.controller.pendingDeepLink)
+            assertEquals(listOf(expectedUri), h.routedLinks)
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.openUrl" })
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingDeepLink" })
+            assertNull(h.state.pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+            assertTrue(h.bannerErrors.isEmpty())
+        }
+    }
+
+    @Test
+    fun `malformed rooms deep links are rejected while locked without overwriting valid deferred link`() {
+        val validRoomsUris = listOf(
+            "lingerx://rooms",
+            "lingerx://rooms/",
+            "lingerx://rooms?",
+            "lingerx://rooms?&",
+            "lingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&",
+            "lingerx://rooms?&host_id=host_existing",
+            "lingerx://rooms?&&host_id=host_existing&&",
+            "linger://rooms?host_id=host_mac-1",
+            "lingerx://rooms/?host_id=${"a".repeat(128)}",
+            "lingerx://rooms?host_id=" + "+".repeat(2044) + "%E3%80%80a",
+            "lingerx://rooms?host_id=" + "\u3000".repeat(682) + "a" + "&".repeat(2025),
+            "lingerx://rooms?host_id=%C2%A0host_1%C2%A0",
+            "lingerx://rooms?host_id=%E2%80%AFhost_1%E2%80%AF",
+            "lingerx://rooms?%68ost_id=host_existing",
+            "\u0085lingerx://rooms?host_id=host_existing\u0085",
+            "\u00A0lingerx://rooms?host_id=host_existing\u00A0",
+            "\u2028lingerx://rooms?host_id=host_existing\u2028",
+            "\t\nlingerx://rooms?host_id=host_existing\r\n",
+        )
+        for (valid in validRoomsUris) {
+            assertTrue("Expected valid rooms URI to be accepted: $valid", PairUriPreviewParser.isAcceptableDeepLink(valid))
+        }
+
+        val malformedRoomsUris = listOf(
+            "lingerx://rooms/room_1",
+            "lingerx://rooms//",
+            "lingerx://rooms/room_1?host_id=host_existing",
+            "lingerx://rooms?room_id=room_1",
+            "lingerx://rooms?HOST_ID=host_existing",
+            "lingerx://rooms?host_id=",
+            "lingerx://rooms?host_id",
+            "lingerx://rooms?host_id=%20%20",
+            "lingerx://rooms?host_id=%E3%80%80",
+            "lingerx://rooms?=foo",
+            "lingerx://rooms?host_id=host_1&=foo",
+            "lingerx://rooms?host_id=host_1&host_id=host_2",
+            "lingerx://rooms?host_id=host_1&HOST_ID=host_2",
+            "lingerx://rooms?host_id=host_1&room_id=room_1",
+            "lingerx://rooms?host_id=-bad",
+            "lingerx://rooms?host_id=_bad",
+            "lingerx://rooms?host_id=bad.host",
+            "lingerx://rooms?host_id=a+b",
+            "lingerx://rooms?host_id=%ZZ",
+            "lingerx://rooms?host_id=host_1%ZZ",
+            "lingerx://rooms?host_id=a%",
+            "lingerx://rooms?host_id=%FFa",
+            "lingerx://rooms?host_id=%09host_1",
+            "lingerx://rooms?host_id=host_1%0A",
+            "lingerx://rooms?host_id=%C2%85host_1",
+            "lingerx://rooms?host_id=%E2%80%A8host_1",
+            "lingerx://rooms?host_id=a;b=c",
+            "lingerx://rooms?host_id=a&;b=c",
+            "lingerx://rooms?host_id=host_1;foo=bar",
+            "lingerx://rooms?host_id=${"a".repeat(129)}",
+            "lingerx://rooms?host_id=" + "+".repeat(2046) + "%E3%80%80a",
+            "lingerx://rooms?host_id=" + "\u3000".repeat(682) + "a" + "&".repeat(2026),
+            "lingerx://rooms?host_id=host_existing&\u001C",
+            "\u001Clingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&\u0000",
+            "lingerx://rooms?host_id=host_existing\u0085&",
+            "\u001C",
+            "\u0085",
+        )
+        for (bad in malformedRoomsUris) {
+            assertFalse("Expected malformed rooms URI to be rejected: $bad", PairUriPreviewParser.isAcceptableDeepLink(bad))
+        }
+
+        for (validDeferred in listOf("lingerx://room/room_valid", "lingerx://rooms?host_id=host_existing")) {
+            val h = Harness(
+                LingerUiState(
+                    nativeCoreActive = true,
+                    core = connected.copy(
+                        biometricLocked = true,
+                        prefs = AppPreferencesDto(biometricLock = true),
+                    ),
+                ),
+            )
+
+            h.controller.handleDeepLink(validDeferred)
+            assertEquals(validDeferred, h.controller.pendingDeepLink)
+
+            for (bad in malformedRoomsUris) {
+                h.controller.handleDeepLink(bad)
+                assertEquals(
+                    "Malformed rooms URI must not overwrite pending deferred link: $bad",
+                    validDeferred,
+                    h.controller.pendingDeepLink,
+                )
+                assertTrue(h.routedLinks.isEmpty())
+                assertTrue(h.dispatched.isEmpty())
+            }
+
+            // Unlock delivers the preserved valid deferred link exactly once.
+            h.settings.reportBiometricLocked(false)
+            repeat(2) { h.controller.flushPendingIfReady() }
+
+            assertNull(h.controller.pendingDeepLink)
+            assertEquals(listOf(validDeferred), h.routedLinks)
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.openUrl" })
+            assertEquals(1, h.dispatched.count { it.first == "lifecycle.consumePendingDeepLink" })
+            assertNull(h.state.pendingPairConfirmation)
+            assertTrue(h.confirmedPairs.isEmpty())
+            assertTrue(h.bannerErrors.isEmpty())
+        }
+
+        // With no prior deferred link, malformed rooms URIs leave pending empty across unlock.
+        val emptyHarness = Harness(
+            LingerUiState(
+                nativeCoreActive = true,
+                core = connected.copy(
+                    biometricLocked = true,
+                    prefs = AppPreferencesDto(biometricLock = true),
+                ),
+            ),
+        )
+        for (bad in malformedRoomsUris) {
+            emptyHarness.controller.handleDeepLink(bad)
+            assertNull(emptyHarness.controller.pendingDeepLink)
+        }
+        emptyHarness.settings.reportBiometricLocked(false)
+        assertTrue(emptyHarness.routedLinks.isEmpty())
+        assertEquals(0, emptyHarness.dispatched.count { it.first == "lifecycle.openUrl" })
+        assertEquals(0, emptyHarness.dispatched.count { it.first == "lifecycle.consumePendingDeepLink" })
+    }
+
+    @Test
     fun `core queued pending pair uri respects biometric lock and requires confirmation`() {
         val pairUri = lanPairUri()
         val h = Harness(

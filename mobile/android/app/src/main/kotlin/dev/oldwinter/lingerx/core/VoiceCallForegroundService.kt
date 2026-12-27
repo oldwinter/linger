@@ -41,6 +41,7 @@ interface VoiceCallControlCallbacks {
     fun onEndCallFromService(token: Long, sessionId: String)
     fun onServiceForegroundFailed(token: Long) {}
     fun onServiceNotificationUpdateFailed(token: Long) {}
+    fun onServiceNotificationPosted(token: Long, lockScreenPrivate: Boolean) {}
 }
 
 /**
@@ -104,6 +105,14 @@ object VoiceCallControlBridge {
         invokeOnMain(dispatcher) { it.onServiceNotificationUpdateFailed(token) }
     }
 
+    internal fun dispatchNotificationPosted(
+        token: Long,
+        lockScreenPrivate: Boolean,
+        dispatcher: ((() -> Unit) -> Unit)? = null,
+    ) {
+        invokeOnMain(dispatcher) { it.onServiceNotificationPosted(token, lockScreenPrivate) }
+    }
+
     private fun invokeOnMain(
         dispatcher: ((() -> Unit) -> Unit)?,
         action: (VoiceCallControlCallbacks) -> Unit,
@@ -144,6 +153,7 @@ class VoiceCallForegroundService : Service() {
     private var stopRequested: Boolean = false
     private var currentServiceToken: Long = 0L
     private var currentSessionId: String = ""
+    private var lastPostedPrivate: Boolean = false
     private var lastState: VoiceCallNotificationState = VoiceCallNotificationState(active = false)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -175,26 +185,36 @@ class VoiceCallForegroundService : Service() {
                         speakerOn = intent.getBooleanExtra(EXTRA_SPEAKER_ON, true),
                         connected = intent.getBooleanExtra(EXTRA_CONNECTED, false),
                         reconnecting = intent.getBooleanExtra(EXTRA_RECONNECTING, false),
+                        lockScreenPrivate = intent.getBooleanExtra(EXTRA_LOCK_SCREEN_PRIVATE, true),
                     ),
                     fallbackCallerName = fallbackCaller,
                 )
                 currentSessionId = incoming.sessionId
-                lastState = incoming
                 ensureNotificationChannel(this)
                 val notification = buildCallNotification(incoming, currentServiceToken)
                 val wasAlreadyForeground = inForeground
+                val previousPostedPrivate = lastPostedPrivate
                 if (!enterOrUpdateForeground(notification)) {
                     val failedToken = currentServiceToken
-                    if (wasAlreadyForeground) {
-                        // FGS is still running; report update failure so coordinator clears
-                        // lastCommittedState for retry while keeping serviceRunning=true.
-                        VoiceCallControlBridge.dispatchNotificationUpdateFailed(failedToken)
-                    } else {
+                    // R12 Fix #1: Whenever initial foreground start OR ANY private/redacted update
+                    // fails inside notify(), immediately fail-closed STOP the service and cancel
+                    // NOTIFICATION_ID so a previous PUBLIC caller/actions notification NEVER lingers!
+                    if (VoiceCallServicePolicy.shouldFailClosedStopOnNotifyFailure(
+                            wasAlreadyForeground = wasAlreadyForeground,
+                            previousPostedPrivate = previousPostedPrivate,
+                            incomingLockScreenPrivate = incoming.lockScreenPrivate,
+                        )
+                    ) {
                         VoiceCallControlBridge.dispatchForegroundFailed(failedToken)
                         stopCallService(startId)
+                    } else {
+                        VoiceCallControlBridge.dispatchNotificationUpdateFailed(failedToken)
                     }
                     return START_NOT_STICKY
                 }
+                lastState = incoming
+                lastPostedPrivate = incoming.lockScreenPrivate
+                VoiceCallControlBridge.dispatchNotificationPosted(currentServiceToken, incoming.lockScreenPrivate)
                 ensureMediaSession()
                 return START_NOT_STICKY
             }
@@ -277,6 +297,7 @@ class VoiceCallForegroundService : Service() {
         stopRequested = false
         currentServiceToken = 0L
         currentSessionId = ""
+        lastPostedPrivate = false
         lastState = VoiceCallNotificationState(active = false)
         if (unexpectedTeardown) {
             VoiceCallControlBridge.dispatchForegroundFailed(destroyedToken)
@@ -285,26 +306,35 @@ class VoiceCallForegroundService : Service() {
     }
 
     private fun enterOrUpdateForeground(notification: Notification): Boolean {
-        if (inForeground) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
-            return runCatching {
-                nm.notify(NOTIFICATION_ID, notification)
-                true
-            }.getOrDefault(false)
-        }
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else {
             0
         }
-        val started = runCatching {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-            true
-        }.getOrDefault(false)
-        if (started) {
-            inForeground = true
-        }
-        return started
+        val applied = VoiceCallServicePolicy.applyForegroundNotificationUpdate(
+            inForeground = inForeground,
+            onNotifyUpdate = {
+                // P2-M: Never swallow null NotificationManager or notify() exception while already
+                // foreground — failing closed prevents a stale PUBLIC notification from lingering.
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return@applyForegroundNotificationUpdate false
+                runCatching {
+                    nm.notify(NOTIFICATION_ID, notification)
+                    true
+                }.getOrDefault(false)
+            },
+            onStartForeground = {
+                val started = runCatching {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                    true
+                }.getOrDefault(false)
+                if (started) {
+                    inForeground = true
+                }
+                started
+            },
+        )
+        return applied
     }
 
     private fun stopCallService(startId: Int? = null) {
@@ -316,6 +346,10 @@ class VoiceCallForegroundService : Service() {
         }
         currentServiceToken = 0L
         currentSessionId = ""
+        lastPostedPrivate = false
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NOTIFICATION_ID)
+        }
         lastState = VoiceCallNotificationState(active = false)
         if (startId != null) {
             stopSelf(startId)
@@ -397,20 +431,41 @@ class VoiceCallForegroundService : Service() {
         )
         val speakerIcon = if (actionState.speakerActionShowsEarpiece) R.drawable.ic_town_speaker_off else R.drawable.ic_town_speaker
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val visibility = VoiceCallServicePolicy.resolveLockScreenVisibility(state.lockScreenPrivate)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_town_phone)
             .setContentTitle(state.callerName)
             .setContentText(statusText)
             .setContentIntent(contentPendingIntent)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(visibility)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endPendingIntent))
             .addAction(muteIcon, muteLabel, mutePendingIntent)
             .addAction(speakerIcon, speakerLabel, speakerPendingIntent)
-            .build()
+
+        if (state.lockScreenPrivate) {
+            val publicContent = VoiceCallServicePolicy.resolvePublicNotificationContent(
+                fallbackCallerName = getString(R.string.voice_call_notif_fallback_caller),
+                genericStatusText = getString(R.string.voice_call_notif_ongoing_status),
+            )
+            // Strictly generic lock-screen public version: zero caller/room name, zero call actions.
+            val publicNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_town_phone)
+                .setContentTitle(publicContent.title)
+                .setContentText(publicContent.body)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .build()
+            builder.setPublicVersion(publicNotification)
+        }
+
+        return builder.build()
     }
 
     private fun buildServiceActionPendingIntent(
@@ -476,6 +531,7 @@ class VoiceCallForegroundService : Service() {
         const val EXTRA_SPEAKER_ON: String = "dev.oldwinter.lingerx.voice.EXTRA_SPEAKER_ON"
         const val EXTRA_CONNECTED: String = "dev.oldwinter.lingerx.voice.EXTRA_CONNECTED"
         const val EXTRA_RECONNECTING: String = "dev.oldwinter.lingerx.voice.EXTRA_RECONNECTING"
+        const val EXTRA_LOCK_SCREEN_PRIVATE: String = "dev.oldwinter.lingerx.voice.EXTRA_LOCK_SCREEN_PRIVATE"
         const val EXTRA_SERVICE_TOKEN: String = "dev.oldwinter.lingerx.voice.EXTRA_SERVICE_TOKEN"
         const val EXTRA_CALL_SESSION_ID: String = "dev.oldwinter.lingerx.voice.EXTRA_CALL_SESSION_ID"
         const val EXTRA_OPEN_VOICE: String = "dev.oldwinter.lingerx.voice.EXTRA_OPEN_VOICE"
@@ -542,6 +598,7 @@ class VoiceCallForegroundService : Service() {
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
             mgr.createNotificationChannel(channel)
         }
@@ -575,6 +632,7 @@ class VoiceCallForegroundService : Service() {
                 putExtra(EXTRA_SPEAKER_ON, state.speakerOn)
                 putExtra(EXTRA_CONNECTED, state.connected)
                 putExtra(EXTRA_RECONNECTING, state.reconnecting)
+                putExtra(EXTRA_LOCK_SCREEN_PRIVATE, state.lockScreenPrivate)
                 putExtra(EXTRA_SERVICE_TOKEN, serviceToken)
                 putExtra(EXTRA_CALL_SESSION_ID, state.sessionId)
             }
@@ -593,6 +651,9 @@ class VoiceCallForegroundService : Service() {
             val app = context.applicationContext
             runCatching {
                 app.stopService(Intent(app, VoiceCallForegroundService::class.java))
+            }
+            runCatching {
+                (app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NOTIFICATION_ID)
             }
         }
     }
