@@ -54,10 +54,32 @@ func (s *Service) buildGoalRecommendations(
 		ideaModels = append(ideaModels, ideaFromRow(row))
 	}
 
-	recs := computeDeterministicGoalRecommendations(existingGoals, ideaModels, workItems, routineRuns, wikiProposals, locale, now)
+	// Build suppression gate so muted/dismissed topics never surface as Goal recommendations.
+	var gate *SuppressionGate
+	if supRows, supErr := s.queries.ListPersonalPulseSuppressionsByOwner(ctx, store.ListPersonalPulseSuppressionsByOwnerParams{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		LimitRows:    100,
+	}); supErr == nil {
+		miniFabric := &ContextFabric{Ideas: ideaModels}
+		for _, sr := range supRows {
+			miniFabric.Suppressions = append(miniFabric.Suppressions, suppressionFromRow(sr))
+		}
+		if curRow, curErr := s.queries.GetPersonalPulseCuration(ctx, store.GetPersonalPulseCurationParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); curErr == nil {
+			miniFabric.Curation = curationFromRow(curRow)
+		}
+		gate = buildSuppressionGate(miniFabric, now)
+	}
+
+	recs := computeDeterministicGoalRecommendationsWithGate(existingGoals, ideaModels, workItems, routineRuns, wikiProposals, gate, locale, now)
 	mode := SynthesisModeDeterministic
+	// Lift the AllowRuntimeFallback deadlock: allow runtime synthesis cleanly
+	// whenever a synthesizer is wired (and local oMLX is absent).
 	if s.synthesizer != nil && len(recs) > 0 {
-		if refined, usedLLM := refineGoalRecommendationsWithLLM(ctx, s.synthesizer, tenantID, ownerActorID, locale, recs, allowRuntimeLLM); usedLLM {
+		if refined, usedLLM := refineGoalRecommendationsWithLLM(ctx, s.synthesizer, tenantID, ownerActorID, locale, recs, true); usedLLM {
 			recs = refined
 			mode = SynthesisModeLLM
 		}
@@ -73,6 +95,19 @@ func computeDeterministicGoalRecommendations(
 	workItems []store.ListRecentOwnerWorkItemsForPulseRow,
 	routineRuns []store.ListRecentOwnerRoutineRunsForPulseRow,
 	wikiProposals []store.ListPendingOwnerWikiProposalsForPulseRow,
+	locale Locale,
+	now time.Time,
+) []GoalRecommendation {
+	return computeDeterministicGoalRecommendationsWithGate(existingGoals, ideas, workItems, routineRuns, wikiProposals, nil, locale, now)
+}
+
+func computeDeterministicGoalRecommendationsWithGate(
+	existingGoals []Goal,
+	ideas []Idea,
+	workItems []store.ListRecentOwnerWorkItemsForPulseRow,
+	routineRuns []store.ListRecentOwnerRoutineRunsForPulseRow,
+	wikiProposals []store.ListPendingOwnerWikiProposalsForPulseRow,
+	gate *SuppressionGate,
 	locale Locale,
 	now time.Time,
 ) []GoalRecommendation {
@@ -158,7 +193,7 @@ func computeDeterministicGoalRecommendations(
 			SourceKey: "idea:" + idea.ID,
 			Title:     truncateRunes(idea.Title, 140),
 			Outcome:   truncateRunes(outcome, 800),
-			Rationale: truncateRunes(fmt.Sprintf(c.goalRecFromIdeaRationale, localizeOriginWord(locale, idea.OriginKind), idea.Confidence, rationaleDetail), 400),
+			Rationale: truncateRunes(fmt.Sprintf(c.goalRecFromIdeaRationale, localizeOriginWord(locale, idea.OriginKind), rationaleDetail), 400),
 			Cadence:   cadence,
 			Checkpoints: []string{
 				truncateRunes(firstStep, 180),
@@ -322,6 +357,12 @@ func computeDeterministicGoalRecommendations(
 	for _, rec := range candidates {
 		if len(out) >= MaxGoalRecommendations {
 			break
+		}
+		if gate != nil {
+			sig := computeSemanticTopicSignature(rec.Title, nil, nil)
+			if suppressed, _ := gate.IsSuppressed(sig, nil, rec.Title, rec.Outcome+" "+rec.Rationale, ""); suppressed {
+				continue
+			}
 		}
 		toks := tokenizeSignalText(rec.Title + " " + rec.Outcome)
 		dup := false

@@ -643,6 +643,20 @@ fun MoreScreen(
                                             ),
                                             core.prefs.theme.ifBlank { "system" }, onSelectTheme,
                                         )
+                                        PreferenceItem.OLED_TRUE_BLACK -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.oledTrueBlackEnabled,
+                                                { enabled ->
+                                                    uxStore?.setOledTrueBlackEnabled(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_oled_true_black_subtitle),
+                                            )
+                                        }
                                         PreferenceItem.LANGUAGE -> PreferenceChoice(
                                             item.icon, label,
                                             listOf(
@@ -735,6 +749,20 @@ fun MoreScreen(
                                                     haptics?.tick()
                                                 },
                                                 stringResource(R.string.ux_pref_flip_to_mute_subtitle),
+                                            )
+                                        }
+                                        PreferenceItem.LOCK_SCREEN_PRIVACY -> {
+                                            val uxPrefs = TownTheme.uxPrefs
+                                            val uxStore = LocalTownUxPrefsStore.current
+                                            SettingsToggleRow(
+                                                item.icon,
+                                                label,
+                                                uxPrefs.lockScreenPrivateNotifications,
+                                                { enabled ->
+                                                    uxStore?.setLockScreenPrivateNotifications(enabled)
+                                                    haptics?.tick()
+                                                },
+                                                stringResource(R.string.ux_pref_lock_screen_privacy_subtitle),
                                             )
                                         }
                                         PreferenceItem.RETURN_SENDS -> SettingsToggleRow(

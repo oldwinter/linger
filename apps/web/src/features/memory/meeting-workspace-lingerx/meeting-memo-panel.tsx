@@ -18,6 +18,7 @@ import {
   isWorkspaceErrorCode,
 } from "./meeting-workspace-api";
 import {
+  coerceWorkspaceString,
   MAX_MEMO_MARKDOWN_LENGTH,
   type MeetingMemo,
 } from "./meeting-workspace-contract";
@@ -60,6 +61,9 @@ export function MeetingMemoPanel({
   const mountedRef = useRef(true);
   const scopeKeyRef = useRef(scopeKey);
   const saveSeqRef = useRef(0);
+  const saveInFlightTokenRef = useRef<number | null>(null);
+  const saveLockSeqRef = useRef(0);
+  const overwriteInFlightRef = useRef(false);
   const knownVersionRef = useRef(knownVersion);
   const knownUpdatedAtRef = useRef(knownUpdatedAt);
   const saveRef = useRef<
@@ -78,11 +82,15 @@ export function MeetingMemoPanel({
     mountedRef.current = true;
     scopeKeyRef.current = scopeKey;
     saveSeqRef.current += 1;
+    saveInFlightTokenRef.current = null;
+    overwriteInFlightRef.current = false;
     knownVersionRef.current = 0;
     knownUpdatedAtRef.current = undefined;
     window.clearTimeout(debounceRef.current);
     return () => {
       mountedRef.current = false;
+      saveInFlightTokenRef.current = null;
+      overwriteInFlightRef.current = false;
       window.clearTimeout(debounceRef.current);
     };
   }, [scopeKey]);
@@ -96,8 +104,13 @@ export function MeetingMemoPanel({
   // Hydrate initial server memo once per meeting scope without overwriting active edits.
   if (memoQuery.data && hydratedKey !== scopeKey) {
     setHydratedKey(scopeKey);
-    setDraft(memoQuery.data.memo_markdown);
-    setKnownVersion(memoQuery.data.version);
+    setDraft(coerceWorkspaceString(memoQuery.data.memo_markdown));
+    setKnownVersion(
+      typeof memoQuery.data.version === "number" &&
+        Number.isFinite(memoQuery.data.version)
+        ? memoQuery.data.version
+        : 0,
+    );
     setKnownUpdatedAt(memoQuery.data.updated_at);
     setDirty(false);
     setConflictActive(false);
@@ -132,13 +145,16 @@ export function MeetingMemoPanel({
       const boundScope = `${boundTenantId}:${boundCaptureId}`;
       window.clearTimeout(debounceRef.current);
       if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
+      if (saveInFlightTokenRef.current !== null) return;
+      const token = ++saveLockSeqRef.current;
+      saveInFlightTokenRef.current = token;
       setErrorText(null);
       try {
         const saved = await saveMutation.mutateAsync({
           tenantId: boundTenantId,
           captureId: boundCaptureId,
           body: {
-            memo_markdown: nextDraft,
+            memo_markdown: coerceWorkspaceString(nextDraft),
             expected_version: expectedVersion,
             ...(expectedUpdatedAt
               ? { expected_updated_at: expectedUpdatedAt }
@@ -176,6 +192,10 @@ export function MeetingMemoPanel({
           return;
         }
         setErrorText(formatMeetingWorkspaceError(error, t));
+      } finally {
+        if (saveInFlightTokenRef.current === token) {
+          saveInFlightTokenRef.current = null;
+        }
       }
     },
     [client, saveMutation, t],
@@ -211,10 +231,14 @@ export function MeetingMemoPanel({
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      if (!saveMutation.isPending && !conflictActive) {
+      if (
+        saveInFlightTokenRef.current === null &&
+        !saveMutation.isPending &&
+        !conflictActive
+      ) {
         const requestSeq = ++saveSeqRef.current;
         void commitSave(
-          draft,
+          coerceWorkspaceString(draft),
           knownVersionRef.current,
           knownUpdatedAtRef.current,
           requestSeq,
@@ -266,7 +290,7 @@ export function MeetingMemoPanel({
       }
       knownVersionRef.current = latest.version;
       knownUpdatedAtRef.current = latest.updated_at;
-      setDraft(latest.memo_markdown);
+      setDraft(coerceWorkspaceString(latest.memo_markdown));
       setKnownVersion(latest.version);
       setKnownUpdatedAt(latest.updated_at);
       setDirty(false);
@@ -281,6 +305,10 @@ export function MeetingMemoPanel({
   }
 
   async function handleOverwriteSave() {
+    if (overwriteInFlightRef.current || saveInFlightTokenRef.current !== null) {
+      return;
+    }
+    overwriteInFlightRef.current = true;
     const boundScope = scopeKey;
     const boundTenantId = tenantId;
     const boundCaptureId = captureId;
@@ -295,7 +323,7 @@ export function MeetingMemoPanel({
       setKnownVersion(latest.version);
       setKnownUpdatedAt(latest.updated_at);
       await commitSave(
-        draft,
+        coerceWorkspaceString(draft),
         latest.version,
         latest.updated_at,
         requestSeq,
@@ -305,6 +333,8 @@ export function MeetingMemoPanel({
     } catch (error) {
       if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorText(formatMeetingWorkspaceError(error, t));
+    } finally {
+      overwriteInFlightRef.current = false;
     }
   }
 
@@ -318,6 +348,11 @@ export function MeetingMemoPanel({
       </section>
     );
   }
+
+  const safeDraft = coerceWorkspaceString(draft);
+  const serverLatestMarkdown = coerceWorkspaceString(
+    serverLatest?.memo_markdown,
+  );
 
   const statusLabel = saveMutation.isPending
     ? t(m.memoStatusSaving)
@@ -351,9 +386,16 @@ export function MeetingMemoPanel({
             data-voice-risk="confirm"
             disabled={saveMutation.isPending || conflictActive || !dirty}
             onClick={() => {
+              if (
+                saveInFlightTokenRef.current !== null ||
+                conflictActive ||
+                !dirty
+              ) {
+                return;
+              }
               const requestSeq = ++saveSeqRef.current;
               void commitSave(
-                draft,
+                safeDraft,
                 knownVersionRef.current,
                 knownUpdatedAtRef.current,
                 requestSeq,
@@ -427,8 +469,8 @@ export function MeetingMemoPanel({
                 })}
               </p>
               <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs leading-5 text-app-ink">
-                {serverLatest.memo_markdown.trim()
-                  ? serverLatest.memo_markdown
+                {serverLatestMarkdown.trim()
+                  ? serverLatestMarkdown
                   : t(m.memoConflictEmptyServer)}
               </pre>
             </div>
@@ -451,12 +493,12 @@ export function MeetingMemoPanel({
         onChange={(event) => handleDraftChange(event.target.value)}
         onKeyDown={handleKeyDown}
         placeholder={t(m.memoPlaceholder)}
-        value={draft}
+        value={safeDraft}
       />
 
       <div className="flex items-center justify-end text-[11px] tabular-nums text-app-muted">
         {t(m.memoCharCount, {
-          count: draft.length,
+          count: safeDraft.length,
           max: MAX_MEMO_MARKDOWN_LENGTH,
         })}
       </div>

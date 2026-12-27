@@ -5,13 +5,15 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
 import type { AgentPackageBlockedResponse } from "./agent-package-api";
+import { isPlainRecord, safeString } from "./agent-package-guards";
 import { agentPackageMessages as m } from "./agent-package.messages";
 
 function resolveFindingSeverityLabel(
   severity: string | undefined,
   t: ReturnType<typeof useT>,
 ): string {
-  switch (severity?.toLowerCase()) {
+  if (typeof severity !== "string") return "";
+  switch (severity.toLowerCase()) {
     case "critical":
       return t(m.findingSeverityCritical);
     case "high":
@@ -37,7 +39,9 @@ export function AgentPackageBlockedAlert({
   response: AgentPackageBlockedResponse;
 }) {
   const t = useT();
-  const findings = Array.isArray(response.findings) ? response.findings : [];
+  const findings = Array.isArray(response?.findings)
+    ? response.findings.filter((finding) => isPlainRecord(finding))
+    : [];
   return (
     <div
       className="space-y-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"
@@ -62,37 +66,52 @@ export function AgentPackageBlockedAlert({
 
       {findings.length > 0 ? (
         <ul className="space-y-2">
-          {findings.map((finding, idx) => (
-            <li
-              className="space-y-1.5 rounded-lg border border-(--app-status-danger-border)/70 bg-background/80 p-2.5"
-              key={`${finding.file}-${finding.line}-${finding.column}-${finding.rule}-${idx}`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0 break-all font-mono text-[11px] tabular-nums text-foreground">
-                  {t(m.findingLocation, {
-                    file: finding.file,
-                    line: finding.line,
-                    column: finding.column,
-                    rule: finding.rule,
-                  })}
-                </span>
-                <span
-                  className="inline-block shrink-0 rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-danger-text)"
-                  data-testid="agent-package-finding-severity"
-                >
-                  {resolveFindingSeverityLabel(finding.severity, t)}
-                </span>
-              </div>
-              {finding.redacted_snippet ? (
-                <pre
-                  className="overflow-x-auto rounded-md border border-border/70 bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-foreground"
-                  data-testid="agent-package-redacted-snippet"
-                >
-                  {finding.redacted_snippet}
-                </pre>
-              ) : null}
-            </li>
-          ))}
+          {findings.map((finding, idx) => {
+            const findingFile = safeString(finding.file);
+            const findingRule = safeString(finding.rule);
+            const findingLine =
+              typeof finding.line === "number" ||
+              typeof finding.line === "string"
+                ? finding.line
+                : "";
+            const findingColumn =
+              typeof finding.column === "number" ||
+              typeof finding.column === "string"
+                ? finding.column
+                : "";
+            const redactedSnippet = safeString(finding.redacted_snippet);
+            return (
+              <li
+                className="space-y-1.5 rounded-lg border border-(--app-status-danger-border)/70 bg-background/80 p-2.5"
+                key={`${findingFile}-${findingLine}-${findingColumn}-${findingRule}-${idx}`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="min-w-0 break-all font-mono text-[11px] tabular-nums text-foreground">
+                    {t(m.findingLocation, {
+                      file: findingFile,
+                      line: findingLine,
+                      column: findingColumn,
+                      rule: findingRule,
+                    })}
+                  </span>
+                  <span
+                    className="inline-block shrink-0 rounded border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-danger-text)"
+                    data-testid="agent-package-finding-severity"
+                  >
+                    {resolveFindingSeverityLabel(finding.severity, t)}
+                  </span>
+                </div>
+                {redactedSnippet ? (
+                  <pre
+                    className="overflow-x-auto rounded-md border border-border/70 bg-muted/45 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-foreground"
+                    data-testid="agent-package-redacted-snippet"
+                  >
+                    {redactedSnippet}
+                  </pre>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       ) : null}
 

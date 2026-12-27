@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
@@ -96,6 +97,38 @@ func marshalAgentEventLine(item agentEventStreamItem) ([]byte, error) {
 	return append(encoded, '\n'), nil
 }
 
+func agentEventStreamWorkExpired(streamCtx context.Context, streamWorkDeadline, now time.Time) bool {
+	return streamCtx.Err() != nil || !now.Before(streamWorkDeadline)
+}
+
+var agentEventStreamHeaderKeys = [...]string{
+	http.CanonicalHeaderKey(gzhttp.HeaderNoCompression),
+	"Content-Type",
+	"Cache-Control",
+	"X-Accel-Buffering",
+	"X-Content-Type-Options",
+}
+
+func snapshotAgentEventStreamHeaders(h http.Header) map[string][]string {
+	prev := make(map[string][]string, len(agentEventStreamHeaderKeys))
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := h[key]; ok {
+			prev[key] = slices.Clone(vals)
+		}
+	}
+	return prev
+}
+
+func restoreAgentEventStreamHeaders(h http.Header, prev map[string][]string) {
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := prev[key]; ok {
+			h[key] = vals
+			continue
+		}
+		h.Del(key)
+	}
+}
+
 func (a *App) streamAgentEvents(c *gin.Context) {
 	params := contractParams[teamhubagentapi.StreamAgentEventsParams](c)
 
@@ -125,6 +158,16 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	defer cancelBaseStream()
 	streamCtx, cancelStream := context.WithDeadline(baseStreamCtx, streamWorkDeadline)
 	defer cancelStream()
+	// Check the monotonic streamWorkDeadline synchronously alongside
+	// streamCtx.Err() and StopStreams so scheduler lag in context.WithDeadline
+	// or context.AfterFunc goroutines can never commit HTTP 200 or write a
+	// subsequent frame past streamWorkDeadline.
+	streamWorkExpired := func() bool {
+		return reqCtx.Err() != nil ||
+			(a.streamsDone != nil && a.streamsDone.Err() != nil) ||
+			baseStreamCtx.Err() != nil ||
+			agentEventStreamWorkExpired(streamCtx, streamWorkDeadline, time.Now())
+	}
 
 	if reqCtx.Err() != nil {
 		return
@@ -210,7 +253,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	if reqCtx.Err() != nil {
 		return
 	}
-	if baseStreamCtx.Err() != nil || streamCtx.Err() != nil {
+	if streamWorkExpired() {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
 		return
 	}
@@ -273,20 +316,24 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	}
 
 	// Single atomic gate BEFORE committing HTTP 200 headers: require streamCtx
-	// (deadline = streamDeadline - writeCutoff) to be live AND the first write
-	// slot to be prepared within streamDeadline. Re-check cancellation AFTER
-	// prepareWriteUntil (which calls SetWriteDeadline) so a concurrent
-	// StopStreams or streamWorkDeadline expiry during SetWriteDeadline returns
-	// HTTP 503 cleanly instead of committing HTTP 200 headers.
+	// (deadline = streamDeadline - writeCutoff) and the synchronous wall clock
+	// to be before streamWorkDeadline AND the first write slot to be prepared
+	// within streamDeadline. Re-check cancellation and streamWorkDeadline AFTER
+	// prepareWriteUntil (which calls SetWriteDeadline) AND again right after
+	// response header preparation immediately before committing HTTP 200, so a
+	// concurrent StopStreams or streamWorkDeadline expiry during SetWriteDeadline
+	// or header preparation returns HTTP 503 cleanly instead of HTTP 200 even if
+	// context.WithDeadline's async timer goroutine has not yet fired.
 	if reqCtx.Err() != nil {
 		writer.detach()
 		return
 	}
-	if baseStreamCtx.Err() != nil || streamCtx.Err() != nil || !writer.prepareWriteUntil(streamDeadline) {
-		writer.detach()
+	if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
 		if reqCtx.Err() != nil {
+			writer.detach()
 			return
 		}
+		writer.detachForError()
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
 		return
 	}
@@ -294,37 +341,63 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		writer.detach()
 		return
 	}
-	if baseStreamCtx.Err() != nil || streamCtx.Err() != nil {
-		writer.detach()
+	if streamWorkExpired() {
 		if reqCtx.Err() != nil {
+			writer.detach()
 			return
 		}
+		writer.detachForError()
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
 		return
 	}
-	defer writer.Close()
 
-	// Bypass gzhttp compression buffering and emit the prepared initial
-	// heartbeat frame so gzhttp and proxies deliver HTTP 200 headers promptly.
+	// Bypass gzhttp compression buffering and stage streaming response headers
+	// before the final pre-commit deadline check so expiry during header prep
+	// restores headers and returns HTTP 503 instead of committing HTTP 200.
+	priorHeaders := snapshotAgentEventStreamHeaders(c.Writer.Header())
 	sendAsStored(c)
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Accel-Buffering", "no")
 	c.Header("X-Content-Type-Options", "nosniff")
+	if reqCtx.Err() != nil {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		writer.detach()
+		return
+	}
+	if streamWorkExpired() {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		if reqCtx.Err() != nil {
+			writer.detach()
+			return
+		}
+		writer.detachForError()
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
+	defer writer.Close()
+
 	c.Status(http.StatusOK)
 	if !writer.writePreparedLine(initLine) {
 		return
 	}
 
 	writeItem := func(item agentEventStreamItem) bool {
-		if streamCtx.Err() != nil {
+		if streamWorkExpired() {
 			return false
 		}
 		encoded, err := marshalAgentEventLine(item)
 		if err != nil {
 			return false
 		}
-		return writer.writeLineUntil(encoded, streamDeadline)
+		if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
+			return false
+		}
+		if streamWorkExpired() {
+			writer.finishWrite()
+			return false
+		}
+		return writer.writePreparedLine(encoded)
 	}
 
 	heartbeat := time.NewTimer(heartbeatDur)
@@ -333,7 +406,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	flushHeartbeatIfDue := func() bool {
 		select {
 		case <-heartbeat.C:
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return false
 			}
 			if !writeItem(agentEventStreamItem{
@@ -383,7 +456,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	}
 
 	armRetryTimer := func(escalate bool) {
-		if !hasPendingRetry() || streamCtx.Err() != nil {
+		if !hasPendingRetry() || streamWorkExpired() {
 			stopRetryTimer()
 			return
 		}
@@ -428,7 +501,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		}
 		scanCursor := afterSeq
 		for scanCursor < throughSeq {
-			if streamCtx.Err() != nil || emitted >= maxEvents {
+			if streamWorkExpired() || emitted >= maxEvents {
 				return false, false
 			}
 			if !flushHeartbeatIfDue() {
@@ -443,13 +516,13 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				agentEventStreamMaxRoomBatchSize,
 			)
 			if readErr != nil {
-				if streamCtx.Err() != nil {
+				if streamWorkExpired() {
 					return false, false
 				}
 				tracker.setPendingTarget(roomID, state, throughSeq)
 				return true, true
 			}
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return false, false
 			}
 			now := time.Now().UTC()
@@ -462,7 +535,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			}
 			progressed := false
 			for _, row := range rows {
-				if streamCtx.Err() != nil {
+				if streamWorkExpired() {
 					return false, false
 				}
 				if row.RoomSeq > scanCursor {
@@ -505,7 +578,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		forwardHint int64,
 		fullReconcile bool,
 	) bool {
-		if streamCtx.Err() != nil {
+		if streamWorkExpired() {
 			return false
 		}
 		if filterRoomID != "" && roomID != filterRoomID {
@@ -568,7 +641,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	}
 
 	runReconcile := func(roomWakes map[string][]int64, roomForwardHints map[string]int64) bool {
-		if streamCtx.Err() != nil {
+		if streamWorkExpired() {
 			return false
 		}
 		now := time.Now().UTC()
@@ -588,7 +661,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			if wmErr == nil {
 				var toRevoke []string
 				for roomID, st := range tracker.rooms {
-					if streamCtx.Err() != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					if !st.revoked {
@@ -599,7 +672,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				}
 				slices.Sort(toRevoke)
 				for _, roomID := range toRevoke {
-					if streamCtx.Err() != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					tracker.markRevoked(roomID, now)
@@ -607,7 +680,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			}
 		}
 		if wmErr != nil {
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return false
 			}
 			pendingReconcile = true
@@ -634,7 +707,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	}
 
 	retryPending := func() bool {
-		if streamCtx.Err() != nil {
+		if streamWorkExpired() {
 			return false
 		}
 		if pendingReconcile {
@@ -646,7 +719,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		}
 		baselines, wmErr := reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, pendingRooms)
 		if wmErr != nil {
-			return streamCtx.Err() == nil
+			return !streamWorkExpired()
 		}
 		now := time.Now().UTC()
 		for _, roomID := range pendingRooms {
@@ -750,12 +823,12 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			slices.Sort(roomsToQuery)
 
 			if len(roomsToQuery) > 0 {
-				if streamCtx.Err() != nil {
+				if streamWorkExpired() {
 					return false
 				}
 				burstBaselines, wmErr := reader.AgentRoomEventBaselines(streamCtx, tenantID, agentActorID, roomsToQuery)
 				if wmErr != nil {
-					if streamCtx.Err() != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					for _, roomID := range roomsToQuery {
@@ -789,7 +862,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		}
 
 		for _, hint := range invalidations {
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return false
 			}
 			switch hint.Resource {
@@ -800,7 +873,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				}
 				authorized, authErr := reader.IsAgentAuthorizedEventRoom(streamCtx, tenantID, agentActorID, roomID)
 				if authErr != nil {
-					if streamCtx.Err() != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					continue
@@ -828,7 +901,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				}
 				authorized, authErr := reader.IsAgentAuthorizedEventRoom(streamCtx, tenantID, agentActorID, roomID)
 				if authErr != nil {
-					if streamCtx.Err() != nil {
+					if streamWorkExpired() {
 						return false
 					}
 					continue
@@ -879,7 +952,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		case <-subscription.Done():
 			return
 		case <-heartbeat.C:
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return
 			}
 			if !writeItem(agentEventStreamItem{
@@ -892,7 +965,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 			heartbeat.Reset(heartbeatDur)
 		case <-retryCh:
 			retryCh = nil
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return
 			}
 			if !retryPending() {
@@ -904,7 +977,7 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 				stopRetryTimer()
 			}
 		case wake := <-subscription.Events():
-			if streamCtx.Err() != nil {
+			if streamWorkExpired() {
 				return
 			}
 			if !handleBurst(subscription.Drain(wake)) {

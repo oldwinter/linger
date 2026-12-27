@@ -161,39 +161,71 @@ func (s *AppStore) ClearLiveHandoff(hostID string) {
 }
 
 func (s *AppStore) authorizeLiveActivity(payload pushbridge.LiveActivityPushPayload) (uint64, bool) {
+	stamp, ok := s.authorizeLiveActivitySession(payload)
+	return stamp.WorkspaceGeneration, ok
+}
+
+func (s *AppStore) authorizeLiveActivitySession(payload pushbridge.LiveActivityPushPayload) (pushbridge.LiveActivitySessionStamp, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.authorizeLiveActivityLocked(payload)
+	return s.authorizeLiveActivitySessionLocked(payload)
 }
 
 func (s *AppStore) authorizeLiveActivityLocked(payload pushbridge.LiveActivityPushPayload) (uint64, bool) {
+	stamp, ok := s.authorizeLiveActivitySessionLocked(payload)
+	return stamp.WorkspaceGeneration, ok
+}
+
+// SetNotificationPrivacyEpoch monotonically advances the producer notification privacy epoch
+// stamped onto Android ongoing progress upserts and cancels.
+func (s *AppStore) SetNotificationPrivacyEpoch(epoch uint64) {
+	s.mu.Lock()
+	advanced := epoch > s.notificationPrivacyEpoch
+	if advanced {
+		s.notificationPrivacyEpoch = epoch
+		s.liveHandoff = nil
+	}
+	pushMgr := s.pushMgr
+	s.mu.Unlock()
+	if advanced && pushMgr != nil {
+		pushMgr.ResetLiveActivityState()
+	}
+}
+
+func (s *AppStore) authorizeLiveActivitySessionLocked(payload pushbridge.LiveActivityPushPayload) (pushbridge.LiveActivitySessionStamp, bool) {
 	if s.biometricLocked || s.phase == PhaseExpired {
-		return 0, false
+		return pushbridge.LiveActivitySessionStamp{}, false
 	}
 	session := s.outboxSessionLocked()
 	if s.workspaceGen == 0 || session.Generation == 0 || session.Generation != s.workspaceGen ||
 		session.Scope == "" || session.Scope != s.workspaceScope || !session.Verified {
-		return 0, false
+		return pushbridge.LiveActivitySessionStamp{}, false
 	}
 	if s.cfg == nil {
-		return 0, false
+		return pushbridge.LiveActivitySessionStamp{}, false
 	}
 	ah, ok := s.cfg.ActiveHost()
 	if !ok || s.identityHostID != ah.ID || session.hostID != ah.ID {
-		return 0, false
+		return pushbridge.LiveActivitySessionStamp{}, false
 	}
 	payloadHost := strings.TrimSpace(payload.HostID)
 	if payloadHost == "" {
-		return 0, false
+		return pushbridge.LiveActivitySessionStamp{}, false
+	}
+	stamp := pushbridge.LiveActivitySessionStamp{
+		WorkspaceGeneration: session.Generation,
+		WorkspaceScope:      session.Scope,
+		HostProfileID:       ah.ID,
+		PrivacyEpoch:        s.notificationPrivacyEpoch,
 	}
 	if ah.ID == payloadHost {
-		return session.Generation, true
+		return stamp, true
 	}
 	resolved := pushbridge.ResolveHostID(ah)
 	if resolved != "" && strings.EqualFold(resolved, payloadHost) {
-		return session.Generation, true
+		return stamp, true
 	}
-	return 0, false
+	return pushbridge.LiveActivitySessionStamp{}, false
 }
 
 func (s *AppStore) liveHandoffAllowedLocked(next *pushbridge.LiveHandoffState) bool {

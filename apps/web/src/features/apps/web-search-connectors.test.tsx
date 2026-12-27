@@ -50,8 +50,14 @@ describe("Web search connectors", () => {
     expect(
       screen.queryByRole("region", { name: "Application connections" }),
     ).toBeNull();
-    expect(screen.queryByRole("heading", { level: 2 })).toBeNull();
+    expect(
+      screen.queryByRole("heading", { level: 2, name: "Web search" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("heading", { level: 2, name: "Mail & Calendar" }),
+    ).toBeNull();
     const searchOnly = screen.getByRole("region", { name: "Web search" });
+    expect(within(searchOnly).queryByRole("heading", { level: 2 })).toBeNull();
     expect(cardNames(searchOnly)).toHaveLength(4);
     fireEvent.click(
       within(card(searchOnly, "Exa")).getByRole("button", {

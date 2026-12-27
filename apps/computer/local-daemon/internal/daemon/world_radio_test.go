@@ -75,6 +75,10 @@ type wrFakeModels struct {
 	snap *wire.LocalModelsSnapshot
 }
 
+func (f *wrFakeModels) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+
 func (f *wrFakeModels) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
 	return nil, true
 }

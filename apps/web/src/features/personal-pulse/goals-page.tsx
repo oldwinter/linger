@@ -2573,10 +2573,21 @@ function CreateGoalModal({
   const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
   const [notes, setNotes] = useState("");
   const [lockContract, setLockContract] = useState(true);
+  const submitInFlightRef = useRef(false);
+
+  useEffect(() => {
+    submitInFlightRef.current = false;
+    return () => {
+      submitInFlightRef.current = false;
+    };
+  }, []);
 
   async function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!title.trim()) return;
+    if (submitInFlightRef.current || isSubmitting) return;
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) return;
+    submitInFlightRef.current = true;
     const lines = checkpointsText
       .split("\n")
       .map((l) => l.trim())
@@ -2588,20 +2599,24 @@ function CreateGoalModal({
           : ("work_item" as const),
       title: line,
     }));
-    await onSubmit({
-      boundaries: {
-        budget_cap: budgetCap.trim() || undefined,
-        notes: notes.trim() || undefined,
-        quiet_hours: quietHours.trim() || undefined,
-        write_policy: writePolicy.trim() || undefined,
-      },
-      cadence,
-      checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
-      contract_locked: lockContract,
-      outcome: outcome.trim() || undefined,
-      target_date: targetDate.trim() || undefined,
-      title: title.trim(),
-    });
+    try {
+      await onSubmit({
+        boundaries: {
+          budget_cap: budgetCap.trim() || undefined,
+          notes: notes.trim() || undefined,
+          quiet_hours: quietHours.trim() || undefined,
+          write_policy: writePolicy.trim() || undefined,
+        },
+        cadence,
+        checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
+        contract_locked: lockContract,
+        outcome: outcome.trim() || undefined,
+        target_date: targetDate.trim() || undefined,
+        title: trimmedTitle,
+      });
+    } finally {
+      submitInFlightRef.current = false;
+    }
   }
 
   return (

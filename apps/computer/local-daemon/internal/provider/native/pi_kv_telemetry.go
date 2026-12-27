@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/kitpolicy"
 )
 
 // piKVCacheStatusKey names the fire-and-forget extension status update carrying
@@ -57,7 +59,6 @@ type piTurnKVCacheDegradation struct {
 	consecutiveLowHitTurns int
 	deferredToolsChanged   bool
 }
-
 type piTurnKVCacheObservation struct {
 	operationID                string
 	turnIndex                  int
@@ -107,7 +108,7 @@ func normalizePiLocalEngine(engine string) string {
 	case "llama.cpp", "llamacpp", "llama-cpp", "llama":
 		return "llama.cpp"
 	default:
-		return ""
+		return kitpolicy.Current().Family(engine)
 	}
 }
 
@@ -185,7 +186,6 @@ func piLoadProviderEndpoints(agentDir string) map[string]piProviderEndpointMeta 
 	}
 	return out
 }
-
 func piSplitProviderModel(rawProvider, rawModel, fallbackQualified string) (string, string) {
 	provider := strings.TrimSpace(rawProvider)
 	model := strings.TrimSpace(rawModel)
@@ -296,7 +296,7 @@ func piClassifyEngine(provider, localEngine, baseURL, api string, strataPinActiv
 		return normalizedLocal
 	}
 	normalizedProvider := strings.ToLower(strings.TrimSpace(provider))
-	if IsByokPiProvider(normalizedProvider) {
+	if piIsByokProvider(normalizedProvider) {
 		return normalizedProvider
 	}
 	if piIsExternalGatewayProvider(normalizedProvider) {
@@ -500,9 +500,7 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	}
 	provider, model := piSplitProviderModel(rawProvider, rawModel, fallbackModel)
 
-	strataPinActive := t.strataPinActive ||
-		(t.proc != nil && t.proc.strataPinActive) ||
-		(kvMeta != nil && kvMeta.StrataPinActive)
+	strataPinActive := kvMeta != nil && kvMeta.StrataPinActive
 	var endpoint piProviderEndpointMeta
 	if endpoints != nil {
 		endpoint = endpoints[strings.ToLower(provider)]
@@ -526,7 +524,6 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	kvHitRatio := piKVCacheHitRatio(count.CacheRead, promptTokens)
 	requestIndex := t.kvRequestIndex
 	t.kvRequestIndex++
-
 	hist := &t.kvHistory
 	hist.cumulativePromptTokens = piSaturatingAddInt64(hist.cumulativePromptTokens, promptTokens)
 	hist.cumulativeCacheRead = piSaturatingAddInt64(hist.cumulativeCacheRead, count.CacheRead)
@@ -591,7 +588,6 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	hist.prevKVHitRatio = kvHitRatio
 	hist.prevCacheReadTokens = count.CacheRead
 	hist.prevDeferredLoaded = deferredLoaded
-
 	return piTurnKVCacheObservation{
 		operationID:                t.operationID,
 		turnIndex:                  turnIndex,

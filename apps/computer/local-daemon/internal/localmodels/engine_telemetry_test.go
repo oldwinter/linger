@@ -644,6 +644,33 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 		}
 	})
 
+	t.Run("wall_clock_long_generation_is_not_stalled", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e"}]}`))
+			case "/admin/api/activity":
+				_, _ = w.Write([]byte(`{"active_requests":1,"generating":1,"oldest_active_seconds":75}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		status, models := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !status.Healthy || status.Stalled || status.Reason != OMLXHealthReasonOK {
+			t.Fatalf("wall-clock oldest_active_seconds=75 without last_activity_age_seconds must stay healthy, got %+v", status)
+		}
+		if status.Activity == nil || status.Activity.OldestActiveSeconds != 75 || status.Activity.LastActivityAgeSeconds != nil {
+			t.Fatalf("expected OldestActiveSeconds=75 and nil LastActivityAgeSeconds, got %+v", status.Activity)
+		}
+		if len(models) != 1 {
+			t.Fatalf("expected 1 model, got %+v", models)
+		}
+	})
+
 	t.Run("oversized_and_stalled_activity", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -652,7 +679,7 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 			case "/v1/models":
 				_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e"}]}`))
 			case "/admin/api/activity":
-				_, _ = w.Write([]byte(`{"active_requests":1,"generating":1,"oldest_active_seconds":95}`))
+				_, _ = w.Write([]byte(`{"active_requests":1,"generating":1,"oldest_active_seconds":95,"last_activity_age_seconds":65}`))
 			case "/admin/api/stats":
 				_, _ = w.Write(make([]byte, maxEngineTelemetryBody+16))
 			default:
@@ -663,10 +690,86 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 
 		status, models := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
 		if status.Healthy || !status.Stalled || status.Reason != OMLXHealthReasonActivityStalled {
-			t.Fatalf("expected stalled detection, got %+v", status)
+			t.Fatalf("expected stalled detection from explicit last_activity_age_seconds=65, got %+v", status)
+		}
+		if status.Activity == nil || status.Activity.OldestActiveSeconds != 95 || status.Activity.LastActivityAgeSeconds == nil || *status.Activity.LastActivityAgeSeconds != 65 {
+			t.Fatalf("unexpected activity snapshot: %+v", status.Activity)
 		}
 		if len(models) != 1 || models[0].MetricsAvailable || models[0].MetricsReason != "response_too_large" {
 			t.Fatalf("expected oversized stats rejected, got %+v", models)
+		}
+	})
+
+	t.Run("nested_executing_idle_age_vs_waiting_queue_and_sanitization", func(t *testing.T) {
+		var activityBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e"}]}`))
+			case "/admin/api/activity":
+				_, _ = w.Write([]byte(activityBody))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		// Healthy generating request with a long-queued waiting request must stay healthy.
+		activityBody = `{
+			"active_models": {
+				"models": [{
+					"id": "Qwen3.5-9B-oQ4e",
+					"active_requests": 2,
+					"waiting_requests": 1,
+					"generating": [{"elapsed_seconds": 120.0, "last_activity_age_seconds": 0.5}],
+					"waiting": [{"elapsed_seconds": 95.0, "last_activity_age_seconds": 95.0}]
+				}]
+			}
+		}`
+		status, _ := ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !status.Healthy || status.Stalled || status.Reason != OMLXHealthReasonOK {
+			t.Fatalf("waiting queue idle age must not stall healthy generating request, got %+v", status)
+		}
+		if status.Activity == nil || status.Activity.LastActivityAgeSeconds == nil || *status.Activity.LastActivityAgeSeconds != 0.5 {
+			t.Fatalf("expected executing LastActivityAgeSeconds=0.5, got %+v", status.Activity)
+		}
+
+		// Explicit stall on an executing request triggers Stalled=true, Healthy=false.
+		activityBody = `{
+			"active_models": {
+				"models": [{
+					"id": "Qwen3.5-9B-oQ4e",
+					"active_requests": 1,
+					"generating": [{"elapsed_seconds": 120.0, "last_activity_age_seconds": 65.0}]
+				}]
+			}
+		}`
+		status, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if status.Healthy || !status.Stalled || status.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("expected stalled detection on executing request idle age=65, got %+v", status)
+		}
+
+		// Negative idle age is safely ignored and never triggers false stall.
+		activityBody = `{"active_requests":1,"generating":1,"oldest_active_seconds":120,"last_activity_age_seconds":-10}`
+		status, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if !status.Healthy || status.Stalled || status.Reason != OMLXHealthReasonOK {
+			t.Fatalf("negative idle age must be ignored, got %+v", status)
+		}
+
+		// Huge finite idle age clamps cleanly without overflow and reports stalled.
+		activityBody = `{"active_requests":1,"generating":1,"last_activity_age_seconds":1e30}`
+		status, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL})
+		if status.Healthy || !status.Stalled || status.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("huge finite idle age must report stalled without overflow, got %+v", status)
+		}
+
+		// Custom StallTimeout is respected.
+		activityBody = `{"active_requests":1,"generating":1,"last_activity_age_seconds":35}`
+		status, _ = ProbeOMLXEngineTelemetry(context.Background(), OMLXConfig{BaseURL: srv.URL, StallTimeout: 30 * time.Second})
+		if status.Healthy || !status.Stalled || status.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("expected custom 30s StallTimeout to flag 35s idle age, got %+v", status)
 		}
 	})
 
@@ -849,6 +952,113 @@ func TestProbeOMLXEngineTelemetryFastFailAndSecurityBoundaries(t *testing.T) {
 		}
 		if len(st.LoadedRetrievalModels) != 1 || st.LoadedRetrievalModels[0] != "qwen3-reranker-0.6b" {
 			t.Fatalf("expected valid loaded retrieval model ID to be retained, got %+v", st.LoadedRetrievalModels)
+		}
+	})
+}
+
+func TestOMLXEngineTelemetryAggregateAndSelectedStallTimeout(t *testing.T) {
+	t.Run("aggregate_honors_custom_and_default_stall_timeout", func(t *testing.T) {
+		makeModels := func(idleAge float64) []EngineModelTelemetry {
+			return []EngineModelTelemetry{{
+				ID:             "qwen35-9b:oq4e",
+				Engine:         EngineOMLX,
+				BaseURL:        "http://127.0.0.1:8000",
+				SlotsAvailable: true,
+				OMLX: &EngineOMLXModelTelemetry{
+					Activity: &OMLXActivitySnapshot{
+						ActiveRequests:         1,
+						GeneratingRequests:     1,
+						OldestActiveSeconds:    90,
+						LastActivityAgeSeconds: floatPtr(idleAge),
+					},
+				},
+			}}
+		}
+
+		// Custom 30s StallTimeout flags 35s idle age as stalled.
+		st30 := aggregateOMLXRuntimeStatus(nil, makeModels(35), 30*time.Second)
+		if st30 == nil || st30.Healthy || !st30.Stalled || st30.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("custom 30s timeout with 35s idle age = %+v, want stalled", st30)
+		}
+
+		// Custom 120s StallTimeout keeps 75s idle age healthy.
+		st120 := aggregateOMLXRuntimeStatus(nil, makeModels(75), 120*time.Second)
+		if st120 == nil || !st120.Healthy || st120.Stalled || st120.Reason != OMLXHealthReasonOK {
+			t.Fatalf("custom 120s timeout with 75s idle age = %+v, want healthy", st120)
+		}
+
+		// Non-positive StallTimeout falls back to defaultOMLXStallTimeout (60s).
+		stDefaultOK := aggregateOMLXRuntimeStatus(nil, makeModels(35), 0)
+		if stDefaultOK == nil || !stDefaultOK.Healthy || stDefaultOK.Stalled || stDefaultOK.Reason != OMLXHealthReasonOK {
+			t.Fatalf("default timeout with 35s idle age = %+v, want healthy", stDefaultOK)
+		}
+		stDefaultStalled := aggregateOMLXRuntimeStatus(nil, makeModels(65), 0)
+		if stDefaultStalled == nil || stDefaultStalled.Healthy || !stDefaultStalled.Stalled || stDefaultStalled.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("default timeout with 65s idle age = %+v, want stalled", stDefaultStalled)
+		}
+	})
+
+	t.Run("scrape_with_selected_omlx_honors_custom_stall_timeout", func(t *testing.T) {
+		var idleAge atomic.Int64
+		idleAge.Store(35)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"data":[{"id":"mlx-community/Qwen3.5-9B-oQ4e"}]}`))
+			case "/admin/api/activity":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"active_requests":           1,
+					"generating":                1,
+					"oldest_active_seconds":     90,
+					"last_activity_age_seconds": float64(idleAge.Load()),
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		shortBackend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:      srv.URL,
+			StallTimeout: 30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend short: %v", err)
+		}
+		t.Cleanup(func() { _ = shortBackend.Close(context.Background()) })
+
+		longBackend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:      srv.URL,
+			StallTimeout: 120 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend long: %v", err)
+		}
+		t.Cleanup(func() { _ = longBackend.Close(context.Background()) })
+
+		lib := New(Options{Tool: nil})
+		t.Cleanup(lib.Close)
+
+		// 35s idle age stalls under 30s custom StallTimeout.
+		snapShort, err := lib.ScrapeEngineTelemetryWithSelectedOMLX(context.Background(), shortBackend)
+		if err != nil {
+			t.Fatalf("ScrapeEngineTelemetryWithSelectedOMLX short: %v", err)
+		}
+		if snapShort.OMLX == nil || snapShort.OMLX.Healthy || !snapShort.OMLX.Stalled || snapShort.OMLX.Reason != OMLXHealthReasonActivityStalled {
+			t.Fatalf("selected 30s StallTimeout with 35s idle age = %+v, want stalled", snapShort.OMLX)
+		}
+
+		// 75s idle age remains healthy under 120s custom StallTimeout.
+		idleAge.Store(75)
+		snapLong, err := lib.ScrapeEngineTelemetryWithSelectedOMLX(context.Background(), longBackend)
+		if err != nil {
+			t.Fatalf("ScrapeEngineTelemetryWithSelectedOMLX long: %v", err)
+		}
+		if snapLong.OMLX == nil || !snapLong.OMLX.Healthy || snapLong.OMLX.Stalled || snapLong.OMLX.Reason != OMLXHealthReasonOK {
+			t.Fatalf("selected 120s StallTimeout with 75s idle age = %+v, want healthy", snapLong.OMLX)
 		}
 	})
 }

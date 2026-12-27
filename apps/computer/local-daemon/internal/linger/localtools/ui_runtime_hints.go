@@ -14,29 +14,40 @@ func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.
 		resolver = pidAppIdentity
 	}
 	canonicalID := extractCanonicalAppID(ctx, u.targetOS(), callArgs, result, resolver)
-	windowTitle, appName, browserURL, isPrivate := extractWindowTitleFromToolCall(callArgs, result)
+	parsed := parseObservedToolCallPayload(callArgs, result)
+	windowTitle := parsed.title
 
 	// Record a lightweight read-only boundary summary for #44 human takeover
-	// synthesis (0 keystrokes, 0 clipboard, secure fields stripped).
+	// synthesis (0 keystrokes, 0 clipboard, secure fields stripped) in a single
+	// streaming pass that computes one precomputed privacy verdict and a bounded
+	// display slice reused by all downstream consumers.
 	if u.manager != nil && (canonicalID != "" || windowTitle != "") {
-		elements, isSecureFocused := parseObservedAXElementsFromResult(result)
 		opID := ""
 		if u.humanTakeoverOp != nil {
-			opID = u.humanTakeoverOp.humanTakeoverOpID()
+			opID = strings.TrimSpace(u.humanTakeoverOp.humanTakeoverOpID())
 		}
-		boundary := uiruntime.TakeoverBoundarySnapshot{
-			AppBundleID:      canonicalID,
-			AppName:          appName,
-			WindowTitle:      windowTitle,
-			Elements:         elements,
-			IsSecureFocused:  isSecureFocused,
-			HasSecureElement: isSecureFocused,
-			IsPrivateWindow:  isPrivate,
-			BrowserURL:       browserURL,
-		}
-		u.manager.recordObservedTakeoverBoundary(opID, boundary)
-		if u.humanTakeover != nil && opID != "" {
-			u.humanTakeover.CompleteTakeoverCapsuleWithObservation(opID, boundary)
+		if opID != "" {
+			var exclusions []uiruntime.PrivacyExclusionRule
+			if u.humanTakeover != nil {
+				exclusions = u.humanTakeover.EffectivePrivacyExclusions()
+			}
+			boundary := buildObservedTakeoverBoundaryFromBody(
+				uiruntime.TakeoverBoundarySnapshot{
+					AppBundleID:      canonicalID,
+					AppName:          parsed.appName,
+					WindowTitle:      windowTitle,
+					IsSecureFocused:  parsed.isSecureFocused,
+					HasSecureElement: parsed.isSecureFocused,
+					IsPrivateWindow:  parsed.isPrivate,
+					BrowserURL:       parsed.browserURL,
+				},
+				parsed.body,
+				exclusions,
+			)
+			u.manager.storeObservedTakeoverBoundary(opID, boundary)
+			if u.humanTakeover != nil {
+				u.humanTakeover.CompleteTakeoverCapsuleWithObservation(opID, boundary)
+			}
 		}
 	}
 

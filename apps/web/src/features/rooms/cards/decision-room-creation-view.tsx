@@ -90,6 +90,9 @@ export function RoomCreationDecisionView({
           }}
           values={{
             names: (Array.isArray(view.member_ids) ? view.member_ids : [])
+              .filter(
+                (actorId): actorId is string => typeof actorId === "string",
+              )
               .map((actorId) => actorDisplayNames[actorId] ?? actorId)
               .join(t(cardsMessages.listSeparator)),
           }}

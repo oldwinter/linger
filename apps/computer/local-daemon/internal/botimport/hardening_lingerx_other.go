@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package botimport
 
@@ -10,4 +10,19 @@ func openRootFileNonBlocking(root *os.Root, relSlash string) (*os.File, error) {
 
 func isSymlinkLoopErr(error) bool {
 	return false
+}
+
+func hasMultipleHardLinks(os.FileInfo) bool {
+	return false
+}
+
+func hasMultipleHardLinksPreOpen(info os.FileInfo) bool {
+	return hasMultipleHardLinks(info)
+}
+
+func verifyOpenedFileHandle(_ *os.File, info os.FileInfo) error {
+	if hasMultipleHardLinks(info) {
+		return ErrHardlinkBlocked
+	}
+	return nil
 }

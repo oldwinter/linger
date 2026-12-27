@@ -1,6 +1,22 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 
+const rawConfig = JSON.parse(
+  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
+);
+const isPlainObject =
+  rawConfig !== null &&
+  typeof rawConfig === "object" &&
+  !Array.isArray(rawConfig);
+const isEnvelope =
+  isPlainObject &&
+  (Object.keys(rawConfig).length === 0 ||
+    "schema" in rawConfig ||
+    "messages" in rawConfig ||
+    "reasoning_budget_tokens" in rawConfig ||
+    "temperature" in rawConfig ||
+    "max_tokens" in rawConfig ||
+    "disable_thinking" in rawConfig);
 const {
   schema,
   messages,
@@ -8,9 +24,7 @@ const {
   temperature,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
-} = JSON.parse(
-  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
-);
+} = isEnvelope ? rawConfig : { schema: rawConfig };
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 const omlxCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
@@ -304,8 +318,10 @@ export default function registerStructuredOutputExtension(pi) {
       ensureListeners();
     };
   }
+  let warmup;
   pi.on("before_provider_request", (event, ctx) => {
     startTracking?.(event, ctx);
+    warmup = undefined;
     if (!event?.payload || typeof event.payload !== "object") {
       return undefined;
     }
@@ -377,6 +393,15 @@ export default function registerStructuredOutputExtension(pi) {
       nextPayload.enable_thinking = false;
       delete nextPayload.reasoning_effort;
     }
+    // A warm-up only needs the model to read the prompt. It starts this
+    // process, so its request is the first one. The environment holds the mark
+    // because Pi reloads this module for every new session.
+    if (process.env.LINGER_PI_WARMUP_READ_ONLY === "1") {
+      delete process.env.LINGER_PI_WARMUP_READ_ONLY;
+      delete nextPayload.max_completion_tokens;
+      nextPayload.max_tokens = 1;
+      warmup = "capped";
+    }
     if (schema && typeof schema === "object") {
       nextPayload.response_format = {
         type: "json_schema",
@@ -388,5 +413,27 @@ export default function registerStructuredOutputExtension(pi) {
       };
     }
     return nextPayload;
+  });
+
+  // Pi can mistake a length stop below the model's output limit for context
+  // overflow. Only the intentional one-token stop should skip its retry.
+  pi.on("message_end", ({ message }) => {
+    if (warmup !== "capped" || message?.role !== "assistant") return;
+    warmup =
+      message.stopReason === "length" && message.usage?.output === 1
+        ? "truncated"
+        : undefined;
+  });
+  pi.on("session_before_compact", ({ reason, willRetry }) => {
+    if (warmup === "truncated" && reason === "overflow" && willRetry) {
+      warmup = undefined;
+      return { cancel: true };
+    }
+    return undefined;
+  });
+  pi.on("agent_settled", () => {
+    warmup = undefined;
+    // A warm-up can settle without a request. Its mark must not cap a real turn.
+    delete process.env.LINGER_PI_WARMUP_READ_ONLY;
   });
 }

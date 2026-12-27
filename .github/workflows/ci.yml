@@ -218,10 +218,10 @@ jobs:
           go: false
       - uses: actions/cache/restore@v6
         with:
-          path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          path: .cache/web-eslintcache-v2
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
           restore-keys: |
-            web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
+            web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-
       - name: Lint @linger/web
         shell: bash
         run: |
@@ -233,12 +233,12 @@ jobs:
             *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
           esac
           mkdir -p .cache
-          make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+          WEB_LINT_CONCURRENCY=2 make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache-v2 --cache-strategy content"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          path: .cache/web-eslintcache-v2
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
 
   web-typecheck-doctor:
     name: web typecheck & doctor
@@ -1043,11 +1043,9 @@ jobs:
           restore-keys: |
             go-computer-go-${{ runner.os }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-
             go-computer-go-${{ runner.os }}-
-      # The Codex and Claude Code the pinned localmodels kit installs, so a
-      # Daemon change or a kit pin that breaks the managed Runtimes fails this
-      # required check. The daily canaries cover the newest releases.
+      # Exercise the versions embedded in the daemon. Daily canaries cover newer releases.
       - id: pins
-        run: jq -r '.localmodelsTool.runtimeVersions | "codex=\(.codex)", "claude=\(.claude)"' apps/desktop/distribution/linux-x64.json >>"$GITHUB_OUTPUT"
+        run: jq -er '.versions | "codex=\(.codex)", "claude=\(.claude)"' apps/computer/local-daemon/internal/runtimesetup/subscription-lock.json >>"$GITHUB_OUTPUT"
       - uses: ./.github/actions/native-runtimes
         id: runtimes
         with:

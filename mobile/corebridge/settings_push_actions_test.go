@@ -14,6 +14,7 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -563,5 +564,107 @@ func TestStampedPushAndRotateTokenActionsRejectWorkspaceSwitch(t *testing.T) {
 	}
 	if secB, _ := rt.cfgStore.LoadSecret(hostB.ID); secB != origTokenB {
 		t.Fatalf("canceled in-flight host.rotateToken polluted Host B secret: got %q want %q", secB, origTokenB)
+	}
+}
+
+type progressRecordingHost struct {
+	mu   sync.Mutex
+	reqs []HostCallRequest
+}
+
+func (h *progressRecordingHost) OnEvent([]byte) {}
+
+func (h *progressRecordingHost) CallHost(reqJSON []byte) ([]byte, error) {
+	var req HostCallRequest
+	_ = json.Unmarshal(reqJSON, &req)
+	h.mu.Lock()
+	h.reqs = append(h.reqs, req)
+	h.mu.Unlock()
+	raw, _ := json.Marshal(HostCallResponse{V: 1, OK: true})
+	return raw, nil
+}
+
+func TestHostAndroidProgressNotifierForwardsSourceSessionStamp(t *testing.T) {
+	t.Parallel()
+
+	host := &progressRecordingHost{}
+	notifier := hostAndroidProgressNotifier{host: host}
+	err := notifier.ShowOrUpdate(pushbridge.AndroidProgressNotification{
+		ChannelID:      "lingerx_progress",
+		Ongoing:        true,
+		DeepLinkURI:    "lingerx://room/room_1",
+		SessionEpoch:   9,
+		WorkspaceScope: "scope_beta",
+		HostProfileID:  "relay_0123456789ab",
+		PrivacyEpoch:   4,
+		Payload: pushbridge.LiveActivityPushPayload{
+			HostID: "0123456789abcdef0123456789abcdef",
+			RoomID: "room_1",
+			State:  "working",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ShowOrUpdate: %v", err)
+	}
+	if err := notifier.CancelStamped(pushbridge.AndroidProgressCancelRequest{
+		HostID:         "0123456789abcdef0123456789abcdef",
+		SessionEpoch:   9,
+		WorkspaceScope: "scope_beta",
+		HostProfileID:  "relay_0123456789ab",
+		PrivacyEpoch:   4,
+	}); err != nil {
+		t.Fatalf("CancelStamped: %v", err)
+	}
+
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if len(host.reqs) != 2 || host.reqs[0].Op != "notify.androidProgress" || host.reqs[1].Op != "notify.androidProgress" {
+		t.Fatalf("expected 2 notify.androidProgress host ops, got %+v", host.reqs)
+	}
+	upsertArgs := host.reqs[0].Args
+	if upsertArgs["action"] != "upsert" {
+		t.Fatalf("expected action=upsert, got %v", upsertArgs["action"])
+	}
+	if epoch, ok := upsertArgs["session_epoch"].(float64); !ok || uint64(epoch) != 9 {
+		t.Fatalf("expected session_epoch=9, got %#v", upsertArgs["session_epoch"])
+	}
+	if upsertArgs["workspace_scope"] != "scope_beta" {
+		t.Fatalf("expected workspace_scope=scope_beta, got %#v", upsertArgs["workspace_scope"])
+	}
+	if upsertArgs["host_profile_id"] != "relay_0123456789ab" {
+		t.Fatalf("expected host_profile_id=relay_0123456789ab, got %#v", upsertArgs["host_profile_id"])
+	}
+	if pEpoch, ok := upsertArgs["privacy_epoch"].(float64); !ok || uint64(pEpoch) != 4 {
+		t.Fatalf("expected privacy_epoch=4 on upsert, got %#v", upsertArgs["privacy_epoch"])
+	}
+
+	cancelArgs := host.reqs[1].Args
+	if cancelArgs["action"] != "cancel" || cancelArgs["host_id"] != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("unexpected cancel args: %+v", cancelArgs)
+	}
+	if epoch, ok := cancelArgs["session_epoch"].(float64); !ok || uint64(epoch) != 9 {
+		t.Fatalf("expected session_epoch=9 on cancel, got %#v", cancelArgs["session_epoch"])
+	}
+	if cancelArgs["workspace_scope"] != "scope_beta" || cancelArgs["host_profile_id"] != "relay_0123456789ab" {
+		t.Fatalf("expected workspace_scope & host_profile_id on cancel, got %+v", cancelArgs)
+	}
+	if pEpoch, ok := cancelArgs["privacy_epoch"].(float64); !ok || uint64(pEpoch) != 4 {
+		t.Fatalf("expected privacy_epoch=4 on cancel, got %#v", cancelArgs["privacy_epoch"])
+	}
+
+	// Verify lifecycle.setNotificationPrivacyEpoch action dispatches cleanly through Runtime
+	// BOTH when unlocked AND while biometricLocked == true (R10 Fix #2)!
+	rt := startDemoSettingsDepthRuntime(t)
+	lockResp, _, _, lockErr := dispatchSettingsDepthJSON(t, rt, "lifecycle.setBiometricLocked", map[string]any{
+		"locked": true,
+	})
+	if lockErr != nil || !lockResp.OK {
+		t.Fatalf("lifecycle.setBiometricLocked failed: err=%v resp=%+v", lockErr, lockResp)
+	}
+	resp, _, _, dErr := dispatchSettingsDepthJSON(t, rt, "lifecycle.setNotificationPrivacyEpoch", map[string]any{
+		"privacy_epoch": 5,
+	})
+	if dErr != nil || !resp.OK {
+		t.Fatalf("lifecycle.setNotificationPrivacyEpoch while biometricLocked failed: err=%v resp=%+v", dErr, resp)
 	}
 }

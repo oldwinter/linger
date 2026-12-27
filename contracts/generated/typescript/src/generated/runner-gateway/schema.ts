@@ -415,11 +415,13 @@ export const runnerGatewayEnvelopeSchema = {
         "google_direct",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "remote_audio_metadata",
         "windows_git_bash",
         "local_models_kit_update",
         "local_models_kit_current_engines",
         "local_models_kit_auto_update",
         "local_models_engine_upgrade",
+        "local_models_inactive",
         "byok_concurrency",
         "byok_display_name",
         "local_gateway_v1",
@@ -5744,8 +5746,8 @@ export const runnerGatewayEnvelopeSchema = {
     },
     LocalModelsUnavailableCode: {
       description:
-        "Why a Computer reports no model library: TOOL_NOT_INSTALLED when the Computer config names no localmodels tool, TOOL_FAILED when the tool did not answer library status.",
-      enum: ["TOOL_NOT_INSTALLED", "TOOL_FAILED"],
+        "TOOL_NOT_INSTALLED means there is no Kit. TOOL_INACTIVE means an installed Kit is idle until requested. TOOL_FAILED means setup or library status failed.",
+      enum: ["TOOL_NOT_INSTALLED", "TOOL_INACTIVE", "TOOL_FAILED"],
     },
     LocalModelActionRefusalCode: {
       description:
@@ -7816,6 +7818,10 @@ export const runnerGatewayEnvelopeSchema = {
       additionalProperties: false,
       required: ["available", "observed_at", "models"],
       properties: {
+        remote: {
+          type: "boolean",
+          description: "The remote Kit host manages this deployment.",
+        },
         available: {
           type: "boolean",
         },
@@ -8530,6 +8536,10 @@ export const runnerGatewayEnvelopeSchema = {
       additionalProperties: false,
       required: ["available", "observed_at", "models"],
       properties: {
+        remote: {
+          type: "boolean",
+          description: "The remote Kit host manages this deployment.",
+        },
         available: {
           type: "boolean",
         },

@@ -440,7 +440,7 @@ func listSafeSubdirectories(realHome, parent string) []string {
 		if strings.HasPrefix(name, ".") || IsSensitiveDirectoryName(name) {
 			continue
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !entry.IsDir() {
 			continue
 		}
 		full := filepath.Join(parent, name)
@@ -562,7 +562,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		if readErr != nil {
 			cleanErr := sanitizeReadError(readErr)
 			switch {
-			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked):
+			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked), errors.Is(readErr, ErrHardlinkBlocked):
 				appendSkipped(slashRel)
 				appendWarning(fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, cleanErr))
 			default:
@@ -801,6 +801,9 @@ func snippetOf(text string) string {
 }
 
 func mergeSortedStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return []string{}
+	}
 	combined := append(slices.Clone(a), b...)
 	slices.Sort(combined)
 	return slices.Compact(combined)

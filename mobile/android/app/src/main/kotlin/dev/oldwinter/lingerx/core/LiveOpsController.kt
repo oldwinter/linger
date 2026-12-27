@@ -11,6 +11,78 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
 
+/** Targeted navigation request switching Live directly to Needs You and focusing a specific approval card (P2-G, #11, P2-5). */
+data class LiveApprovalFocusRequest(
+    val decisionId: String? = null,
+    val roomId: String? = null,
+    val requestToken: Long = 0L,
+    val requestedAtLiveRev: Long = 0L,
+)
+
+internal enum class LiveApprovalFocusAction {
+    WAIT_FOR_HYDRATION,
+    FOCUS_ITEM,
+    CONSUME_NO_MATCH,
+}
+
+internal data class LiveApprovalFocusDecision(
+    val action: LiveApprovalFocusAction,
+    val targetIndex: Int = -1,
+    val switchToNeedsYou: Boolean = true,
+)
+
+/**
+ * Pure approval focus resolver (#11, P2-5):
+ * - Never fires scroll/consume while `isRefreshing == true`;
+ * - Never consumes a warm miss (`CONSUME_NO_MATCH`) until a fresh post-request live hydration
+ *   completes (`liveHydrationRevision > request.requestedAtLiveRev && !isRefreshing`);
+ * - Matches BOTH `roomId` (when specified) AND `decisionId` cleanly;
+ * - Keyed by exact list item IDs (`roomId:decisionId`, never `.size`) so same-size replacements still focus!
+ */
+internal object LiveApprovalFocusResolver {
+    fun resolve(
+        request: LiveApprovalFocusRequest,
+        visibleDecisions: List<PendingDecisionDto>,
+        liveHydrated: Boolean,
+        isRefreshing: Boolean,
+        liveHydrationRevision: Long = Long.MAX_VALUE,
+    ): LiveApprovalFocusDecision {
+        val targetDecisionId = request.decisionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return LiveApprovalFocusDecision(
+                action = LiveApprovalFocusAction.CONSUME_NO_MATCH,
+                switchToNeedsYou = true,
+            )
+        val targetRoomId = request.roomId?.trim()?.takeIf { it.isNotEmpty() }
+        val matchIdx = visibleDecisions.indexOfFirst { item ->
+            item.card.decisionId == targetDecisionId &&
+                (targetRoomId == null || item.roomId == targetRoomId)
+        }
+        if (matchIdx >= 0) {
+            if (isRefreshing) {
+                return LiveApprovalFocusDecision(
+                    action = LiveApprovalFocusAction.WAIT_FOR_HYDRATION,
+                    switchToNeedsYou = true,
+                )
+            }
+            return LiveApprovalFocusDecision(
+                action = LiveApprovalFocusAction.FOCUS_ITEM,
+                targetIndex = matchIdx,
+                switchToNeedsYou = true,
+            )
+        }
+        if (!liveHydrated || isRefreshing || liveHydrationRevision <= request.requestedAtLiveRev) {
+            return LiveApprovalFocusDecision(
+                action = LiveApprovalFocusAction.WAIT_FOR_HYDRATION,
+                switchToNeedsYou = true,
+            )
+        }
+        return LiveApprovalFocusDecision(
+            action = LiveApprovalFocusAction.CONSUME_NO_MATCH,
+            switchToNeedsYou = true,
+        )
+    }
+}
+
 /** Needs You item kinds accepted by inbox.snooze / inbox.unsnooze (api.NeedsYouItemKind*). */
 object NeedsYouItemKind {
     const val DECISION: String = "decision"

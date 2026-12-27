@@ -621,16 +621,30 @@ func BuildSnapshotWithWiresAndZones(now time.Time, raw RawState, rules []QueueRu
 		}
 
 		for _, pending := range copied.PendingRuns {
-			if pending.Status != HandoffRunStatusAwaitingApproval || strings.TrimSpace(pending.ApprovalRequestID) == "" {
+			if strings.TrimSpace(pending.ApprovalRequestID) == "" {
+				continue
+			}
+			var apTitle, apSummary string
+			switch pending.Status {
+			case HandoffRunStatusAwaitingApproval:
+				apTitle = "Handoff approval required"
+				apSummary = "Awaiting owner approval for live handoff"
+			case HandoffRunStatusAwaitingReview:
+				apTitle = "Review required before handoff"
+				apSummary = "Awaiting owner review (approve or send back)"
+			case HandoffRunStatusNeedsYouEscalated:
+				apTitle = "Review send-back limit reached"
+				apSummary = "Send-back circuit breaker tripped; manual owner decision required"
+			default:
 				continue
 			}
 			apNodeID := ApprovalNodeID(pending.ApprovalRequestID)
 			apNode := Node{
 				ID:         apNodeID,
 				Kind:       NodeKindApproval,
-				Title:      "Handoff approval required",
+				Title:      apTitle,
 				Status:     NodeStatusNeedsYou,
-				Summary:    "Awaiting owner approval for live handoff",
+				Summary:    apSummary,
 				RoomID:     dstNode.RoomID,
 				AgentID:    dstNode.AgentID,
 				ApprovalID: pending.ApprovalRequestID,

@@ -1602,7 +1602,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     platforms: ["desktop", "web"],
     tier: "core",
     activityModule: "computers",
-    action: { kind: "route", pathSuffix: "/settings/tools/computer-use" },
+    action: { kind: "route", pathSuffix: "/settings/computers" },
   },
   {
     id: "markdown-inline-preview-editor-v013",
@@ -2664,7 +2664,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     tier: "desktop",
     recentDelta: true,
     activityModule: "computers",
-    action: { kind: "route", pathSuffix: "/settings/tools/browser" },
+    action: { kind: "route", pathSuffix: "/settings/computers" },
   },
   {
     id: "agent-cli-diagnostics-dryrun-v015",

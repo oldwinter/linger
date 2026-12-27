@@ -7,8 +7,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -446,13 +448,61 @@ func isSweepSymlinkPath(target string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
+// windowsErrorInvalidName is Win32 ERROR_INVALID_NAME (0x7B = 123), returned by
+// Windows stat calls when a path segment contains glob wildcards ('*' or '?').
+// Defined via syscall.Errno so this file compiles cleanly on darwin, linux, and
+// windows.
+const windowsErrorInvalidName = syscall.Errno(123)
+
+func hasWindowsGlobWildcard(p string) bool {
+	trimmed := strings.TrimPrefix(p, `\\?\`)
+	return strings.ContainsAny(trimmed, "*?")
+}
+
+func lastPathSegment(p string) string {
+	trimmed := strings.TrimPrefix(p, `\\?\`)
+	trimmed = strings.TrimRight(trimmed, `/\`)
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+func isWindowsWildcardInvalidNameErr(goos, cur string, err error) bool {
+	if goos != "windows" || !errors.Is(err, windowsErrorInvalidName) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		return strings.ContainsAny(lastPathSegment(pathErr.Path), "*?")
+	}
+	return hasWindowsGlobWildcard(cur)
+}
+
 func evalSweepSymlinksWithMissingTail(target string) (string, error) {
+	return evalSweepSymlinksWithMissingTailUsing(target, runtime.GOOS, filepath.EvalSymlinks)
+}
+
+func evalSweepSymlinksWithMissingTailUsing(target, goos string, evalSymlinks func(string) (string, error)) (string, error) {
 	cleaned := filepath.Clean(target)
 	var missing []string
 	cur := cleaned
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		resolved, err := evalSymlinks(cur)
 		if err == nil {
+			if len(missing) > 0 {
+				// On Windows, syscall.ENOTDIR aliases ERROR_PATH_NOT_FOUND, which
+				// satisfies errors.Is(err, os.ErrNotExist). Verify that the deepest
+				// existing ancestor is actually a directory before rejoining
+				// missing child segments onto it.
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", syscall.ENOTDIR
+				}
+			}
 			parts := make([]string, 0, len(missing)+1)
 			parts = append(parts, resolved)
 			for i := len(missing) - 1; i >= 0; i-- {
@@ -460,7 +510,7 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 			}
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) && !isWindowsWildcardInvalidNameErr(goos, cur, err) {
 			return "", err
 		}
 		if isSweepSymlinkPath(cur) {
@@ -925,7 +975,7 @@ func confineGitOperand(arg, workspace, baseDir string) string {
 	if reason := checkSingle(arg); reason != "" {
 		return reason
 	}
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break
@@ -1112,7 +1162,7 @@ func checkGitProtectedOperand(arg, workspace string) string {
 	}
 	// Guard rev:path, :stage:path, and -L range:path specs (for example
 	// HEAD:.env, :0:.env, :func:.env, or main:.ssh/id_rsa).
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break
@@ -1153,11 +1203,21 @@ func isWindowsDrivePath(s string) bool {
 		(len(s) == 2 || s[2] == '/' || s[2] == '\\')
 }
 
+// gitSpecColonRemainder strips a leading Windows drive prefix (for example
+// "C:/" or "C:\") so the drive colon is not treated as a git rev:path
+// separator while any later colons remain checked.
+func gitSpecColonRemainder(arg string) string {
+	if isWindowsDrivePath(arg) && len(arg) >= 2 {
+		return arg[2:]
+	}
+	return arg
+}
+
 func isGitExternalPathOperand(arg, workspace string) bool {
 	if arg == "" {
 		return false
 	}
-	for rest := arg; ; {
+	for rest := gitSpecColonRemainder(arg); ; {
 		_, pathPart, ok := strings.Cut(rest, ":")
 		if !ok || pathPart == "" {
 			break

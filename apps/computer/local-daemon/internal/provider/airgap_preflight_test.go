@@ -109,3 +109,72 @@ func TestAirgapModelPreflightRefusesCloudAndAllowsLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestAirgapRefusesRemoteKitPiEvenWithLocalEngineAndAllowsLoopbackKit(t *testing.T) {
+	_, _ = airgap.SetEnabled(true, "test", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(false, "test", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	const (
+		remoteProv    = "localmodels-lib-remote.0123456789abcdef01234567"
+		loopbackProv  = "localmodels-lib-remote.fedcba9876543210fedcba98"
+		remoteModel   = remoteProv + "/qwen3-8b"
+		loopbackModel = loopbackProv + "/qwen3-8b"
+	)
+	piDir := t.TempDir()
+	raw, _ := json.Marshal(map[string]any{
+		"providers": map[string]any{
+			remoteProv:   map[string]any{"baseUrl": "https://remote-kit.example.com/v1"},
+			loopbackProv: map[string]any{"baseUrl": "http://127.0.0.1:41234/v1"},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(piDir, "models.json"), raw, 0o600); err != nil {
+		t.Fatalf("write models.json: %v", err)
+	}
+	piEnv := map[string]string{"PI_CODING_AGENT_DIR": piDir}
+
+	// 1. Remote non-loopback Kit must fail preflight even when LocalEngine is populated.
+	if err := CheckAirgapModelPreflight("pi", piEnv, remoteModel, false, networkactivity.Scope{}); err == nil {
+		t.Fatal("expected remote Kit Pi model to be blocked in Air-Gapped Mode")
+	}
+	execReal := Executor{}
+	execution, err := execReal.Start(context.Background(), OperationSpec{
+		Provider:         "pi",
+		Model:            remoteModel,
+		LocalEngine:      "llama.cpp",
+		ExecutablePath:   "/nonexistent/pi",
+		WorkingDirectory: t.TempDir(),
+		Environment:      piEnv,
+		ScopeID:          `["meta","a1","room","room-1"]`,
+		AgentID:          "a1",
+		ExecutionRunRef:  "run-remote-kit",
+	}, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatalf("Executor.Start returned error instead of structured failure: %v", err)
+	}
+	res := <-execution.Result
+	if res.Status != "failed" || res.FailureCode != airgap.FailureCodeCloudModelBlocked {
+		t.Fatalf("remote Kit Executor.Start result = %+v, want failure_code=%s", res, airgap.FailureCodeCloudModelBlocked)
+	}
+
+	// 2. Model invocation path (invokeWithAirgapGuard) must also reject remote Kit.
+	invRes := invokeWithAirgapGuard(
+		context.Background(),
+		ModelInvoker{},
+		ModelInvokeRequest{RuntimeType: "pi", Model: remoteModel},
+		ModelInvokeRuntime{Environment: piEnv, Version: "0.0.0-test"},
+	)
+	if invRes.Outcome != ModelInvokeFailed || !strings.Contains(invRes.Reason, airgap.ErrorCodeCloudModelBlocked) {
+		t.Fatalf("remote Kit invokeWithAirgapGuard = %+v, want %s", invRes, airgap.ErrorCodeCloudModelBlocked)
+	}
+
+	// 3. Loopback Kit model must continue passing Air-Gapped Mode preflight.
+	if err := CheckAirgapModelPreflight("pi", piEnv, loopbackModel, false, networkactivity.Scope{}); err != nil {
+		t.Fatalf("expected loopback Kit model to pass Air-Gapped Mode preflight, got %v", err)
+	}
+}

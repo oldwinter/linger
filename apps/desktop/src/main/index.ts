@@ -149,6 +149,8 @@ import { openWithXdg } from "./open-url.js";
 import { createDesktopOptionalPacksRuntime } from "./optional-packs/index.js";
 import { wirePointChat } from "./point-chat/wire.js";
 import { wireTeachTask } from "./teach-task/wire.js";
+import { wireGlobalDictation } from "./global-dictation-lingerx/wire.js";
+import { wireMeetingCallDetector } from "./meeting-call-detector-lingerx/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import {
@@ -422,6 +424,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const localServer = new LocalServerModule({
     home,
     fetch: outboundFetch,
+    isOnline: () => net.isOnline(),
     daemonDirectory,
     rearviewDirectory:
       process.env.LINGER_REARVIEW_DIR?.trim() ||
@@ -813,13 +816,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // a matching version without depending on LingerX.app / LingerX.exe.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,
     defaultDisplayName,
-    env: daemonEnv(
-      loginShell,
-      effectiveRuntimeRefs,
-      initialDaemon.appVersion || shellVersion,
-      initialCliNodePath,
-    ),
+    env: Promise.all([
+      daemonEnv(
+        loginShell,
+        effectiveRuntimeRefs,
+        initialDaemon.appVersion || shellVersion,
+        initialCliNodePath,
+      ),
+      localServer.initialRuntimeReady,
+    ]).then(([env]) => env),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    localmodelsKit: localServer,
     reconcileLocalmodelsRuntime: async (ctx, env) => {
       await localServer.reconcileLocalmodelsRuntimeEnvironment({ ctx, env });
     },
@@ -894,6 +901,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     target: bundleTarget,
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
+    maintainsLocalModels: () => localServer.maintainsLocalModels(),
     fetch: observeDesktop(bundleUpdateFetch),
     getSourceGeneration: () => updater.sourceGeneration(),
     onShellUpgradeRequired: async ({
@@ -1442,9 +1450,33 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       };
     },
   });
+  const globalDictation = wireGlobalDictation({
+    here,
+    config,
+    daemonDirectory,
+    sessionCookie: webSessionCookie,
+    isMeetingRecordingActive: () => windows.hasActiveMeetingRecording(),
+    ...(desktopPermissions ? { permissions: desktopPermissions } : {}),
+    fetchImpl: outboundFetch,
+    log,
+  });
+  const meetingCallDetector = wireMeetingCallDetector({
+    config,
+    daemonDirectory,
+    sessionCookie: webSessionCookie,
+    isMeetingRecordingActive: () => windows.hasActiveMeetingRecording(),
+    isGlobalDictationActive: () => {
+      const state = globalDictation.getState().state;
+      return state === "listening" || state === "transcribing";
+    },
+    fetchImpl: outboundFetch,
+    log,
+  });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
     haptics.disposeSync();
+    globalDictation.zeroizeAndDispose();
+    void meetingCallDetector.dispose();
   });
   const modules: Module[] = [
     {
@@ -1494,6 +1526,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       permissions: desktopPermissions,
     }),
     wireTeachTask({ here }),
+    globalDictation,
+    meetingCallDetector,
     pinnedCards,
     new PocketHandoffModule({
       screenLock: electronScreenLock(),
@@ -1683,6 +1717,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // busy-quit confirmation, so cancelling quit preserves sleep blocking).
       dockVisibility.prepareQuit();
       haptics.prepareQuit();
+      globalDictation.zeroizeAndDispose();
+      void meetingCallDetector.dispose();
       powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
@@ -1764,7 +1800,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   requestQuit = () => quitGuard.requestQuit();
   app.on("before-quit", (event) => {
+    // Immediately wipe any RAM-only dictation buffer on before-quit without
+    // permanently disposing the controller if busy-quit confirmation is cancelled.
+    globalDictation.clearLastDictation();
     quitGuard.handleBeforeQuit(event);
+  });
+  app.on("will-quit", () => {
+    globalDictation.zeroizeAndDispose();
+    void meetingCallDetector.dispose();
   });
   try {
     await host.start();

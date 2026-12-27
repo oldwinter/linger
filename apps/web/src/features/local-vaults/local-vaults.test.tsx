@@ -126,6 +126,9 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     expect(resolveSettingsSectionPath("ten_1", "knowledge-vaults")).toBe(
       "/t/ten_1/settings/knowledge-vaults",
     );
+    expect(resolveSettingsSectionPath("ten_1", "tools")).toBe(
+      "/t/ten_1/settings/tools",
+    );
     expect(buildLingerVaultDeepLink("lvlt_obsidian_demo_01")).toBe(
       "linger://vault/lvlt_obsidian_demo_01",
     );

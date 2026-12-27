@@ -8,7 +8,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -49,490 +48,6 @@ var windowsReservedDeviceNames = map[string]bool{
 	"lpt7": true,
 	"lpt8": true,
 	"lpt9": true,
-}
-
-var pemEscapedDetector = secretDetector{
-	kind:    "pem_private_key_escaped",
-	pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\\r)?\\n[A-Za-z0-9+/= \t:,.-]{4,})+`),
-}
-
-var extraSecretDetectors = []secretDetector{
-	{
-		kind:    "huggingface_token",
-		pattern: regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`),
-	},
-	{
-		kind:    "groq_api_key",
-		pattern: regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}\b`),
-	},
-	{
-		kind:    "perplexity_api_key",
-		pattern: regexp.MustCompile(`\bpplx-[A-Za-z0-9]{20,}\b`),
-	},
-	{
-		kind:    "npm_token",
-		pattern: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`),
-	},
-	{
-		kind:    "pypi_token",
-		pattern: regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{20,}`),
-	},
-	{
-		kind:    "sendgrid_api_key",
-		pattern: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`),
-	},
-	{
-		kind:    "linear_api_key",
-		pattern: regexp.MustCompile(`\blin_api_[A-Za-z0-9]{20,}\b`),
-	},
-	{
-		kind:    "slack_webhook",
-		pattern: regexp.MustCompile(`https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}`),
-	},
-	{
-		kind:    "discord_webhook",
-		pattern: regexp.MustCompile(`https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{16,20}/[A-Za-z0-9_-]{30,}`),
-	},
-	{
-		kind:    "age_secret_key",
-		pattern: regexp.MustCompile(`\bAGE-SECRET-KEY-1[A-Z0-9]{40,}\b`),
-	},
-	{
-		kind:    "auth_header_token",
-		pattern: regexp.MustCompile(`(?i)\bAuthorization\s*:\s*(?:Token|ApiKey|Api-Key)\s+[A-Za-z0-9._~+/-]{12,}=*`),
-	},
-	{
-		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)(?:["'](?:[A-Za-z0-9_-]+[_-])?(?:token|secret)["']\s*[:=]|(?:[A-Za-z0-9_-]+[_-])(?:token|secret)\s*[:=]|\b(?:token|secret)\s*=|["']?(?:(?:[A-Za-z0-9_-]*?[_-])?(?:encryption[_-]?key|master[_-]?key|signing[_-]?key|passphrase))["']?\s*[:=])\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;]{8,})`),
-	},
-	{
-		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?im)^[ \t]*(?:-[ \t]+)?["']?(?:token|secret)["']?[ \t]*:[ \t]*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|` + "`[^`\\r\\n]{8,}`" + `|[^\s"'\x60,;()\[\]{}<>#]{8,})[ \t]*(?:#[^\r\n]*)?\r?$`),
-	},
-}
-
-type guardedSecretDetector struct {
-	secretDetector
-	mayMatch func(string) bool
-	validate func(string) bool
-}
-
-var combinedSecretDetectors = buildCombinedSecretDetectors()
-
-var nonSecretConstants = map[string]bool{
-	"true":      true,
-	"false":     true,
-	"null":      true,
-	"none":      true,
-	"nil":       true,
-	"undefined": true,
-	"required":  true,
-	"optional":  true,
-	"disabled":  true,
-	"enabled":   true,
-	"string":    true,
-	"number":    true,
-	"boolean":   true,
-}
-
-var yamlDocSchemaWords = map[string]bool{
-	"documentation":   true,
-	"verification":    true,
-	"authentication":  true,
-	"authorization":   true,
-	"configuration":   true,
-	"description":     true,
-	"explanation":     true,
-	"confidential":    true,
-	"confidentiality": true,
-	"information":     true,
-	"environment":     true,
-	"production":      true,
-	"development":     true,
-	"unspecified":     true,
-	"unavailable":     true,
-	"recommended":     true,
-	"deprecated":      true,
-	"inherited":       true,
-	"automatic":       true,
-	"generated":       true,
-	"encrypted":       true,
-	"plaintext":       true,
-	"anonymous":       true,
-	"unchanged":       true,
-}
-
-var pascalPlaceholderWords = map[string]bool{
-	"my":          true,
-	"your":        true,
-	"the":         true,
-	"this":        true,
-	"new":         true,
-	"old":         true,
-	"example":     true,
-	"sample":      true,
-	"demo":        true,
-	"test":        true,
-	"fake":        true,
-	"dummy":       true,
-	"mock":        true,
-	"placeholder": true,
-	"default":     true,
-	"custom":      true,
-	"api":         true,
-	"app":         true,
-	"auth":        true,
-	"access":      true,
-	"bot":         true,
-	"client":      true,
-	"user":        true,
-	"service":     true,
-	"bearer":      true,
-	"oauth":       true,
-	"jwt":         true,
-	"session":     true,
-	"signing":     true,
-	"master":      true,
-	"private":     true,
-	"public":      true,
-	"encryption":  true,
-	"webhook":     true,
-	"secret":      true,
-	"token":       true,
-	"key":         true,
-	"keys":        true,
-	"pass":        true,
-	"password":    true,
-	"passwd":      true,
-	"passphrase":  true,
-	"credential":  true,
-	"credentials": true,
-	"value":       true,
-	"val":         true,
-	"here":        true,
-	"string":      true,
-	"text":        true,
-	"id":          true,
-}
-
-func isPascalCasePlaceholder(val string) bool {
-	if len(val) < 2 || val[0] < 'A' || val[0] > 'Z' {
-		return false
-	}
-	hasLower := false
-	words := make([]string, 0, 4)
-	start := 0
-	for i := range len(val) {
-		c := val[i]
-		switch {
-		case c >= 'A' && c <= 'Z':
-			if i > start {
-				words = append(words, strings.ToLower(val[start:i]))
-				start = i
-			}
-		case c >= 'a' && c <= 'z':
-			hasLower = true
-		default:
-			return false
-		}
-	}
-	if !hasLower {
-		return false
-	}
-	words = append(words, strings.ToLower(val[start:]))
-	if len(words) < 2 {
-		return false
-	}
-	for _, w := range words {
-		if !pascalPlaceholderWords[w] {
-			return false
-		}
-	}
-	return true
-}
-
-func isPlaceholderOrNonSecretValue(rawVal string, quoted bool) bool {
-	trimmed := strings.TrimSpace(rawVal)
-	if !quoted {
-		if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.ContainsAny(trimmed, "()[]{}<>") {
-			return true
-		}
-		lowerRef := strings.ToLower(trimmed)
-		for _, prefix := range []string{"process.env.", "env.", "os.", "config.", "cfg.", "ctx.", "req.", "opts.", "self.", "this."} {
-			if strings.HasPrefix(lowerRef, prefix) {
-				return true
-			}
-		}
-	}
-	val := trimmed
-	if quoted && len(val) >= 2 {
-		val = val[1 : len(val)-1]
-	}
-	if len(val) < 8 || strings.Contains(val, "[REDACTED:") {
-		return true
-	}
-	lower := strings.ToLower(strings.TrimSpace(val))
-	if nonSecretConstants[lower] {
-		return true
-	}
-	for _, marker := range []string{
-		"placeholder", "example", "sample", "dummy",
-		"changeme", "change_me", "change-me",
-		"replaceme", "replace_me", "replace-me",
-		"insert_here", "insert-here", "redacted",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	if strings.HasPrefix(lower, "your_") || strings.HasPrefix(lower, "your-") ||
-		strings.HasPrefix(lower, "todo_") || strings.HasPrefix(lower, "todo-") ||
-		strings.HasSuffix(lower, "_todo") || strings.HasSuffix(lower, "-todo") {
-		return true
-	}
-	return isPascalCasePlaceholder(val)
-}
-
-func isShortPlainWord(val string) bool {
-	if len(val) >= 20 {
-		return false
-	}
-	var upperCount, lowerCount int
-	for i := range len(val) {
-		c := val[i]
-		switch {
-		case c >= 'a' && c <= 'z':
-			lowerCount++
-		case c >= 'A' && c <= 'Z':
-			upperCount++
-		default:
-			return false
-		}
-	}
-	return !(upperCount >= 2 && lowerCount >= 2)
-}
-
-func validateAuthHeaderMatch(match string) bool {
-	fields := strings.Fields(match)
-	if len(fields) == 0 {
-		return false
-	}
-	val := fields[len(fields)-1]
-	if isPlaceholderOrNonSecretValue(val, false) {
-		return false
-	}
-	return !isShortPlainWord(val)
-}
-
-func extractAssignmentValue(match string) (val string, quoted bool, ok bool) {
-	cleaned := strings.TrimRight(match, "\r")
-	idx := strings.IndexAny(cleaned, ":=")
-	if idx < 0 || idx+1 >= len(cleaned) {
-		return "", false, false
-	}
-	rhs := strings.TrimSpace(cleaned[idx+1:])
-	if rhs == "" {
-		return "", false, false
-	}
-	quote := rhs[0]
-	if quote == '"' || quote == '\'' || quote == '`' {
-		end := strings.IndexByte(rhs[1:], quote)
-		if end < 0 {
-			return "", false, false
-		}
-		return rhs[:end+2], true, true
-	}
-	if commentIdx := strings.Index(rhs, " #"); commentIdx >= 0 {
-		rhs = strings.TrimSpace(rhs[:commentIdx])
-	} else if commentIdx := strings.Index(rhs, "\t#"); commentIdx >= 0 {
-		rhs = strings.TrimSpace(rhs[:commentIdx])
-	}
-	return rhs, false, rhs != ""
-}
-
-func validateHighConfidenceAssignmentMatch(match string) bool {
-	val, quoted, ok := extractAssignmentValue(match)
-	if !ok {
-		return false
-	}
-	return !isPlaceholderOrNonSecretValue(val, quoted)
-}
-
-func validateYAMLAssignmentMatch(match string) bool {
-	val, quoted, ok := extractAssignmentValue(match)
-	if !ok {
-		return false
-	}
-	if isPlaceholderOrNonSecretValue(val, quoted) {
-		return false
-	}
-	if !quoted && yamlDocSchemaWords[strings.ToLower(val)] {
-		return false
-	}
-	return true
-}
-
-func applySecretDetector(current string, detector guardedSecretDetector) (string, int) {
-	if detector.mayMatch != nil && !detector.mayMatch(current) {
-		return current, 0
-	}
-	matches := detector.pattern.FindAllStringIndex(current, -1)
-	if len(matches) == 0 {
-		return current, 0
-	}
-	replacement := "[REDACTED:" + detector.kind + "]"
-	if detector.validate == nil {
-		return detector.pattern.ReplaceAllString(current, replacement), len(matches)
-	}
-	var b strings.Builder
-	last := 0
-	replaced := 0
-	for _, m := range matches {
-		if !detector.validate(current[m[0]:m[1]]) {
-			continue
-		}
-		if replaced == 0 {
-			b.Grow(len(current))
-		}
-		b.WriteString(current[last:m[0]])
-		b.WriteString(replacement)
-		last = m[1]
-		replaced++
-	}
-	if replaced == 0 {
-		return current, 0
-	}
-	b.WriteString(current[last:])
-	return b.String(), replaced
-}
-
-func containsASCIIFold(s, lowerNeedle string) bool {
-	n := len(lowerNeedle)
-	if n == 0 || len(s) < n {
-		return false
-	}
-	first := lowerNeedle[0]
-	firstUpper := first
-	if first >= 'a' && first <= 'z' {
-		firstUpper = first - ('a' - 'A')
-	}
-	limit := len(s) - n
-	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c != first && c != firstUpper {
-			continue
-		}
-		matched := true
-		for j := 1; j < n; j++ {
-			b := s[i+j]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if b != lowerNeedle[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
-		}
-	}
-	return false
-}
-
-func detectorPrefilter(kind string) func(string) bool {
-	switch kind {
-	case "pem_private_key", "pem_private_key_unclosed", "pem_private_key_escaped", "pem_private_key_header":
-		return func(s string) bool { return strings.Contains(s, "PRIVATE KEY") }
-	case "url_credentials":
-		return func(s string) bool { return strings.Contains(s, "://") && strings.IndexByte(s, '@') >= 0 }
-	case "anthropic_key":
-		return func(s string) bool { return strings.Contains(s, "sk-ant-") }
-	case "openai_key":
-		return func(s string) bool { return strings.Contains(s, "sk-") }
-	case "stripe_key":
-		return func(s string) bool {
-			return strings.Contains(s, "sk_live_") || strings.Contains(s, "rk_live_") || strings.Contains(s, "whsec_")
-		}
-	case "github_token":
-		return func(s string) bool { return strings.Contains(s, "gh") || strings.Contains(s, "github_pat_") }
-	case "gitlab_token":
-		return func(s string) bool { return strings.Contains(s, "glpat-") }
-	case "slack_token":
-		return func(s string) bool { return strings.Contains(s, "xox") || strings.Contains(s, "xapp-") }
-	case "aws_access_key":
-		return func(s string) bool { return strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA") }
-	case "google_api_key":
-		return func(s string) bool { return strings.Contains(s, "AIza") }
-	case "telegram_bot_token":
-		return func(s string) bool { return strings.IndexByte(s, ':') >= 0 }
-	case "jwt":
-		return func(s string) bool { return strings.Contains(s, "eyJ") }
-	case "bearer_token":
-		return func(s string) bool { return containsASCIIFold(s, "bearer") }
-	case "basic_auth":
-		return func(s string) bool { return containsASCIIFold(s, "basic") }
-	case "huggingface_token":
-		return func(s string) bool { return strings.Contains(s, "hf_") }
-	case "groq_api_key":
-		return func(s string) bool { return strings.Contains(s, "gsk_") }
-	case "perplexity_api_key":
-		return func(s string) bool { return strings.Contains(s, "pplx-") }
-	case "npm_token":
-		return func(s string) bool { return strings.Contains(s, "npm_") }
-	case "pypi_token":
-		return func(s string) bool { return strings.Contains(s, "pypi-") }
-	case "sendgrid_api_key":
-		return func(s string) bool { return strings.Contains(s, "SG.") }
-	case "linear_api_key":
-		return func(s string) bool { return strings.Contains(s, "lin_api_") }
-	case "slack_webhook":
-		return func(s string) bool { return strings.Contains(s, "hooks.slack.com/services/") }
-	case "discord_webhook":
-		return func(s string) bool { return strings.Contains(s, "/api/webhooks/") }
-	case "age_secret_key":
-		return func(s string) bool { return strings.Contains(s, "AGE-SECRET-KEY-1") }
-	case "auth_header_token":
-		return func(s string) bool { return strings.IndexByte(s, ':') >= 0 && containsASCIIFold(s, "authorization") }
-	case "inline_secret_assignment":
-		return func(s string) bool { return strings.ContainsAny(s, ":=") }
-	default:
-		return nil
-	}
-}
-
-func buildCombinedSecretDetectors() []guardedSecretDetector {
-	extraTokens := extraSecretDetectors[:len(extraSecretDetectors)-2]
-	extraInline := extraSecretDetectors[len(extraSecretDetectors)-2:]
-
-	out := make([]guardedSecretDetector, 0, len(secretDetectors)+len(extraSecretDetectors)+1)
-	appendDetector := func(det secretDetector, validate func(string) bool) {
-		out = append(out, guardedSecretDetector{
-			secretDetector: det,
-			mayMatch:       detectorPrefilter(det.kind),
-			validate:       validate,
-		})
-	}
-	for _, det := range secretDetectors {
-		if det.kind == "pem_private_key_header" {
-			appendDetector(pemEscapedDetector, nil)
-		}
-		if det.kind == "inline_secret_assignment" {
-			for _, extra := range extraTokens {
-				var v func(string) bool
-				if extra.kind == "auth_header_token" {
-					v = validateAuthHeaderMatch
-				}
-				appendDetector(extra, v)
-			}
-			appendDetector(det, nil)
-			appendDetector(extraInline[0], validateHighConfidenceAssignmentMatch)
-			appendDetector(extraInline[1], validateYAMLAssignmentMatch)
-			continue
-		}
-		appendDetector(det, nil)
-	}
-	return out
 }
 
 func isASCII(s string) bool {
@@ -604,10 +119,17 @@ func isWindowsReservedDeviceName(seg string) bool {
 	if seg == "" {
 		return false
 	}
-	stem := seg
+	stem := normalizeSensitiveToken(seg)
+	if stem == "" {
+		return false
+	}
+	if idx := strings.IndexByte(stem, ':'); idx >= 0 {
+		stem = stem[:idx]
+	}
 	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
 		stem = stem[:dot]
 	}
+	stem = strings.TrimRight(stem, " .")
 	return windowsReservedDeviceNames[stem]
 }
 
@@ -679,7 +201,7 @@ func isSensitivePathHardened(relPath string) bool {
 		if normPart == ".." {
 			return true
 		}
-		if strings.Contains(normPart, "::$data") {
+		if strings.Contains(normPart, ":") {
 			return true
 		}
 		cleaned := stripNTFSStreamAndTrailingDots(normPart)
@@ -732,6 +254,7 @@ func sanitizeReadError(err error) error {
 	switch {
 	case errors.Is(err, ErrSensitivePathBlocked),
 		errors.Is(err, ErrSymlinkEscapeBlocked),
+		errors.Is(err, ErrHardlinkBlocked),
 		errors.Is(err, ErrFileTooLarge),
 		errors.Is(err, ErrBinaryFile):
 		return err
@@ -782,6 +305,9 @@ func inspectFailedAncestorSymlink(roots []string, matchedRoot, rel string, visit
 		aInfo, aErr := os.Lstat(prefix)
 		if aErr != nil {
 			return "", nil, false //nolint:nilerr // missing ancestor stops scan so caller handles original error
+		}
+		if aInfo.Mode()&os.ModeIrregular != 0 {
+			return "", ErrSymlinkEscapeBlocked, true
 		}
 		if aInfo.Mode()&os.ModeSymlink == 0 {
 			continue
@@ -861,6 +387,9 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			return sanitizeReadError(cause)
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			if info.Mode()&os.ModeIrregular != 0 {
+				return ErrSymlinkEscapeBlocked
+			}
 			if !info.Mode().IsRegular() {
 				return ErrSensitivePathBlocked
 			}
@@ -914,6 +443,9 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		if seg == "" || seg == "." || seg == ".." {
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
+		if strings.ContainsRune(seg, ':') {
+			return nil, nil, nil, ErrSensitivePathBlocked
+		}
 	}
 
 	curRoot, err := os.OpenRoot(realRoot)
@@ -927,7 +459,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 			_ = curRoot.Close()
 			return nil, nil, nil, sanitizeReadError(lerr)
 		}
-		if segInfo.Mode()&os.ModeSymlink != 0 {
+		if segInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			_ = curRoot.Close()
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
@@ -963,13 +495,17 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSymlinkEscapeBlocked
 	}
 	if !linfo.Mode().IsRegular() {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
+	}
+	if hasMultipleHardLinksPreOpen(linfo) {
+		_ = curRoot.Close()
+		return nil, nil, nil, ErrHardlinkBlocked
 	}
 	if linfo.Size() > maxBytes {
 		_ = curRoot.Close()
@@ -991,6 +527,11 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = file.Close()
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
+	}
+	if err := verifyOpenedFileHandle(file, info); err != nil {
+		_ = file.Close()
+		_ = curRoot.Close()
+		return nil, nil, nil, err
 	}
 	if info.Size() > maxBytes {
 		_ = file.Close()

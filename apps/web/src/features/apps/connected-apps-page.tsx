@@ -1,6 +1,7 @@
 import "@/app/library-surface.css";
 import {
   Cancel01Icon,
+  LayoutTwoColumnIcon,
   Search01Icon,
   WebhookIcon,
 } from "@hugeicons/core-free-icons";
@@ -24,6 +25,9 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
+import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -39,6 +43,7 @@ import {
 import { webSearchBackendDescription } from "@/features/web-search/web-search-backend-text";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { AppLogo } from "./app-logo";
@@ -82,6 +87,14 @@ const LazyWebhooksManagementSection = lazy(() =>
   import("@/features/webhooks/webhooks-management-section").then((module) => ({
     default: module.WebhooksManagementSection,
   })),
+);
+
+// Lazy-loaded so Local Search and deployment-wide Public Webpage Reading
+// settings mount only when the Web search tab is active.
+const LazyWebSearchPreferencesSections = lazy(() =>
+  import("@/features/web-search/web-search-preferences-sections").then(
+    (module) => ({ default: module.WebSearchPreferencesSections }),
+  ),
 );
 
 function matchesWebhooksShortcutQuery(
@@ -140,6 +153,9 @@ export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
   const { tenantId } = useParams();
   const t = useT();
+  const mode = useWorkspaceMode();
+  const isEverydayMode =
+    resolveLayoutPolicyFromContext(mode).layoutKind === "everyday";
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
   const pendingAppOpenRef = useRef<TeamHubExternalAppKey | null>(null);
@@ -191,12 +207,15 @@ export function ConnectedAppsPage() {
     );
   });
   // One filter row: "all" shows every section, a group id shows that group's
-  // apps, Web search shows the search backends, and Webhooks opens inbound webhooks.
+  // apps, Web search shows the search backends, and Webhooks opens inbound
+  // webhooks (Engineering Mode only).
   const filters = [
     { id: "all", label: t(m.filterAll) },
     ...groups.map(({ group }) => ({ id: group.id, label: t(group.title) })),
     { id: WEB_SEARCH_FILTER.id, label: t(WEB_SEARCH_FILTER.label) },
-    { id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) },
+    ...(!isEverydayMode
+      ? [{ id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) }]
+      : []),
   ];
   const activeGroupEntry = requestedTab
     ? groups.find((entry) => entry.group.id === requestedTab)
@@ -204,7 +223,7 @@ export function ConnectedAppsPage() {
   const effectiveFilter =
     requestedTab === WEB_SEARCH_FILTER.id
       ? WEB_SEARCH_FILTER.id
-      : requestedTab === WEBHOOKS_FILTER.id
+      : !isEverydayMode && requestedTab === WEBHOOKS_FILTER.id
         ? WEBHOOKS_FILTER.id
         : activeGroupEntry
           ? activeGroupEntry.group.id
@@ -270,14 +289,25 @@ export function ConnectedAppsPage() {
     directGoogleMatchesTab &&
     (!hasSearch || matchesGoogleDirectQuery(normalizedQuery, t));
   const showWebhooksShortcut =
+    !isEverydayMode &&
     !webhooksFilter &&
     effectiveFilter === "all" &&
     hasSearch &&
     matchesWebhooksShortcutQuery(normalizedQuery, t);
   const composioKeySource = apps.data?.provider_key?.source;
   const composioConfigured =
-    composioKeySource !== undefined && composioKeySource !== "none";
+    apps.data?.provider_configured === true ||
+    (composioKeySource !== undefined && composioKeySource !== "none");
+  const canSaveComposioKey = apps.data?.provider_key?.can_save === true;
+  const showEverydayUnconfiguredNotice =
+    isEverydayMode &&
+    !webhooksFilter &&
+    !searchFilter &&
+    !connectedOnly &&
+    Boolean(apps.data) &&
+    !composioConfigured;
   const showConnectorProvider =
+    !isEverydayMode &&
     effectiveFilter === "all" &&
     (!connectedOnly || composioConfigured) &&
     (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
@@ -424,16 +454,19 @@ export function ConnectedAppsPage() {
   }
 
   return (
-    <main className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]">
+    <main
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
+      data-apps-mode={isEverydayMode ? "everyday" : "engineering"}
+    >
       <div className="workspace-file-browser">
         <DesktopBarTitle>
           <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">
             {t(m.title)}
           </h1>
         </DesktopBarTitle>
-        {apps.isPending || connections.isPending ? (
+        {!searchFilter && (apps.isPending || connections.isPending) ? (
           <PageMessage busy>{t(m.loadingConnectors)}</PageMessage>
-        ) : apps.error || connections.error ? (
+        ) : !searchFilter && (apps.error || connections.error) ? (
           <div className="py-10 text-center" role="alert">
             <p className="text-sm text-app-danger">
               {apps.error?.message ??
@@ -532,6 +565,44 @@ export function ConnectedAppsPage() {
                 })}
               </div>
             </div>
+            {showEverydayUnconfiguredNotice ? (
+              <div
+                className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-app-surface-soft px-4 py-3 text-xs text-foreground"
+                data-testid="everyday-apps-setup-banner"
+                role="status"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5 text-app-muted">
+                  <Icon
+                    className="mt-0.5 shrink-0"
+                    icon={LayoutTwoColumnIcon}
+                    size={14}
+                  />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {t(dm.everydayConnectorsSetupTitle)}
+                    </p>
+                    <p className="mt-0.5 text-muted-foreground">
+                      {t(
+                        canSaveComposioKey
+                          ? dm.everydayConnectorsSetupDescriptionAdmin
+                          : dm.everydayConnectorsSetupDescriptionReadOnly,
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {canSaveComposioKey && mode ? (
+                  <Button
+                    data-testid="everyday-apps-setup-switch-engineering"
+                    onClick={() => mode.choose("expert")}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(lm.engineeringRouteCta)}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
             {!showApps ? null : filteredApps ? (
               filteredApps.length ? (
                 <section
@@ -608,6 +679,15 @@ export function ConnectedAppsPage() {
                 heading={!searchFilter}
                 list={webSearch}
               />
+            ) : null}
+            {searchFilter ? (
+              <Suspense fallback={null}>
+                <LazyWebSearchPreferencesSections
+                  className="mt-7"
+                  tenantId={tenantId}
+                  webSearch={webSearch}
+                />
+              </Suspense>
             ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection

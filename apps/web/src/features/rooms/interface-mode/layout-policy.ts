@@ -79,7 +79,7 @@ const ENGINEERING_ALLOWED_PANEL_SET: ReadonlySet<PanelTabKind> = new Set(
  * - Appearance & Habits: `general`, `shortcuts`
  * - AI & Voice: `models`, `voice`, `my-rules`
  * - Devices, Files & Privacy: `channels` (aliases `phones`), `system` (aliases
- *   `resources` and `privacy-router`), `about`
+ *   `resources` and `privacy-router`), `about` (aliases `data`)
  */
 export const EVERYDAY_SETTINGS_PRIMARY_SEGMENTS = [
   "general",
@@ -97,6 +97,7 @@ export const EVERYDAY_SETTINGS_ALLOWED_SEGMENTS: ReadonlySet<string> = new Set([
   "phones",
   "resources",
   "privacy-router",
+  "data",
 ]);
 
 export function isEngineeringOnlySettingsSegment(
@@ -171,7 +172,7 @@ const EVERYDAY_POLICY: InterfaceLayoutPolicy = {
   showTurnCodeDiffDrawer: false,
   showLiveRunCliDetails: false,
   simplifyApprovalCards: true,
-  allowEverydayLabsEntries: true,
+  allowEverydayLabsEntries: false,
 };
 
 const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
@@ -331,17 +332,46 @@ export function resolvePrimaryNavForPolicy(
   };
 }
 
+const ENGINEERING_ONLY_ROUTE_PREFIXES = [
+  "/apps/webhooks/",
+  "/computers/",
+] as const;
+
+function isEngineeringAppsSearch(search: string): boolean {
+  if (!search) return false;
+  const params = new URLSearchParams(search);
+  const tab = params.get("tab")?.trim().toLowerCase();
+  const category = params.get("category")?.trim().toLowerCase();
+  return tab === "webhooks" || category === "webhooks";
+}
+
 /**
- * Returns true when an Everyday user has landed directly on an Engineering-only
- * route (for example developer connectors) via deep link
- * or bookmark.
+ * Returns true when an Everyday user has landed directly on a non-Labs
+ * Engineering-only route (such as developer webhooks — including `/apps/webhooks`
+ * and its redirect target `/apps?tab=webhooks` / `?category=webhooks` — or
+ * computers) via deep link or bookmark. Plain `/apps` is Everyday-accessible,
+ * and Labs routes (`/studio`, `/briefing`, `/radio`, `/library/life-alchemy`)
+ * are already handled by `ExperimentalRouteGate` so they stay excluded here to
+ * avoid stacking duplicate top banners.
  */
 export function isEngineeringOnlyRoute(
   pathname: string,
   tenantId: string,
+  search = "",
 ): boolean {
-  // Match the full connectors segment, including direct links to its children.
-  return [tenantId, encodeURIComponent(tenantId)].some((id) =>
-    (pathname + "/").startsWith("/t/" + id + "/apps/"),
+  const normalized = pathname.endsWith("/") ? pathname : `${pathname}/`;
+  const tenantIds = [tenantId, encodeURIComponent(tenantId)];
+  if (
+    tenantIds.some((id) =>
+      ENGINEERING_ONLY_ROUTE_PREFIXES.some((prefix) =>
+        normalized.startsWith(`/t/${id}${prefix}`),
+      ),
+    )
+  ) {
+    return true;
+  }
+  return (
+    isEngineeringAppsSearch(search) &&
+    tenantIds.some((id) => normalized === `/t/${id}/apps/`)
   );
 }

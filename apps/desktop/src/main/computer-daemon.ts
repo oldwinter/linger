@@ -98,6 +98,7 @@ import {
   localmodelsToolFromEnvironment,
   type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
+import { localmodelsStateDirectory } from "@linger/local-installation/localmodels-tool";
 import { windowsTreeTermination } from "@linger/local-installation/process";
 import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-proxy";
 
@@ -264,8 +265,13 @@ export interface ComputerDaemonOptions {
   readonly cuaDaemonHosted?: boolean;
   // Platform override for unit tests; defaults to process.platform.
   readonly platform?: NodeJS.Platform;
-  // Reconciles persisted localmodels runtimeEnvironment against distribution.json
-  // and active.json before writing computer/config.json on daemon launch/restart.
+  readonly localmodelsKit?: {
+    readonly home: string;
+    prepareLocalmodelsKit(): Promise<
+      { python: string; module_dir: string } | undefined
+    >;
+  };
+  // Reconcile persisted Kit paths before writing computer/config.json on launch.
   readonly reconcileLocalmodelsRuntime?: (
     ctx: ModuleContext,
     env: Readonly<Record<string, string>>,
@@ -345,7 +351,6 @@ const SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS = 5;
 const SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS = 100;
 const DETACHED_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DETACHED_LOG_MAX_ROTATIONS = 3;
-
 interface PermissionRequest {
   readonly id: string;
   readonly op: unknown;
@@ -922,6 +927,88 @@ function extractDesktopRuntimeProxy(
 
 const DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON =
   "desktop bridge socket connect timeout";
+const PID_EXIT_POLL_INTERVAL_MS = 20;
+
+type DaemonInstanceKind = "standalone" | "managed";
+
+export interface DaemonInstanceSnapshot {
+  readonly generation: number;
+  readonly connected: boolean;
+  readonly kind?: DaemonInstanceKind;
+  readonly state: RuntimeState;
+  readonly mode?: "full" | "gateway_only";
+  readonly modeEpoch: number;
+}
+
+interface TrackedStandaloneChild {
+  readonly child: DaemonChild;
+  readonly origin: "spawned" | "attached";
+  pid: number | undefined;
+  readonly requireVerifiedProcessExit: boolean;
+  bridgeClosed: boolean;
+  exited: boolean;
+  unconfirmedExit: boolean;
+  terminating: Promise<boolean> | undefined;
+}
+
+interface UnconfirmedStandaloneAttach {
+  readonly reason: string;
+  readonly pid: number | undefined;
+  readonly hasProcessExitHook: boolean;
+  exited: boolean;
+}
+
+interface PendingStandaloneOperation {
+  readonly promise: Promise<void>;
+  readonly kind: "attach" | "launch";
+}
+
+type RestartAttemptOrigin =
+  | "computer_changed"
+  | "config_reload"
+  | "binary_reload"
+  | "binary_rotation"
+  | "upgrade_readiness";
+
+interface RestartAttemptToken {
+  readonly id: number;
+  readonly origin: RestartAttemptOrigin;
+  cancelled: boolean;
+  settled: boolean;
+  readonly cancelPromise: Promise<void>;
+  readonly cancel: () => void;
+  readonly markSettled: () => void;
+  launchGeneration?: number;
+}
+
+type LaunchOutcome =
+  | { readonly kind: "launched"; readonly pid?: number }
+  | { readonly kind: "attached" }
+  | { readonly kind: "skipped" };
+
+function isProcessExited(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "ESRCH";
+  }
+}
+
+function signalProcess(
+  pid: number,
+  signal: "SIGTERM" | "SIGKILL",
+): "sent" | "esrch" | "failed" {
+  try {
+    process.kill(pid, signal);
+    return "sent";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ESRCH") return "esrch";
+    return "failed";
+  }
+}
 
 // Runs the Go daemon as a child while this computer is enrolled, restarts it
 // with exponential backoff after a crash, and restarts it when the Computer,
@@ -936,6 +1023,21 @@ export class ComputerDaemonModule implements Module {
   #extraEnv: Readonly<Record<string, string>> | undefined;
   #ctx: ModuleContext | undefined;
   #child: DaemonChild | undefined;
+  #childKind: DaemonInstanceKind | undefined;
+  #daemonInstanceGeneration = 0;
+  #observedDaemonMode: "full" | "gateway_only" | undefined;
+  #observedDaemonModeEpoch = 0;
+  readonly #standaloneChildren = new Map<DaemonChild, TrackedStandaloneChild>();
+  readonly #unconfirmedStandaloneAttaches =
+    new Set<UnconfirmedStandaloneAttach>();
+  readonly #pendingStandaloneOps = new Set<PendingStandaloneOperation>();
+  readonly #backgroundStandaloneCleanups = new Set<Promise<void>>();
+  readonly #abortPendingAttachStatusWaits = new Set<() => void>();
+  #standaloneStopActive = 0;
+  #standaloneStopReason: string | undefined;
+  #activeTermination: Promise<void> | undefined;
+  #nextRestartAttemptId = 0;
+  readonly #pendingRestartAttempts = new Map<number, RestartAttemptToken>();
   readonly networkActivity = new NetworkActivityBridge((message) =>
     this.#send(this.#child, message),
   );
@@ -949,6 +1051,7 @@ export class ComputerDaemonModule implements Module {
     (ack: {
       readonly ok: boolean;
       readonly mode?: string;
+      readonly daemonGeneration?: number;
       readonly running?: number;
       readonly modelInvokes?: number;
       readonly errorCode?:
@@ -982,19 +1085,29 @@ export class ComputerDaemonModule implements Module {
   #failures = 0;
   #startedAt = 0;
   #retry: NodeJS.Timeout | undefined;
+  #retryKind: DaemonInstanceKind | undefined;
   #stopping = false;
   #pendingShutdownReason: string | undefined;
   #pendingReloadShutdownReason: string | undefined;
   #restartPending = false;
+  #pendingImmediateRestartOrigin: RestartAttemptOrigin | undefined;
+  #flushPendingImmediateRestart:
+    | ((adoptAsUpgradeOwned?: boolean) => RestartAttemptToken | undefined)
+    | undefined;
+  #cancelPendingImmediateRestart: (() => void) | undefined;
   #cancelIdleRestart?: () => void;
   #restarting: Promise<void> = Promise.resolve();
   #env: Readonly<Record<string, string>> | undefined;
+  #activeLocalmodelsKit: ComputerDaemonOptions["localmodelsKit"];
   #launchedKitChannel: KitChannel | undefined;
   #failure: string | undefined;
   // Consecutive launches that never reported a status.
   #startFailures = 0;
   // Invalidates in-flight async launches when a restart or stop overtakes them.
   #launchGeneration = 0;
+  // Invalidates only in-flight standalone attaches/launches without cancelling
+  // concurrent managed daemon launches or restarts.
+  #standaloneGeneration = 0;
   // Set when attached to a live Daemon whose binary/version differs from this
   // Desktop shell; cleared once rotated to the new binary at idle.
   #pendingBinaryRotation = false;
@@ -1048,6 +1161,51 @@ export class ComputerDaemonModule implements Module {
 
   state(): RuntimeState {
     return this.#state;
+  }
+
+  /**
+   * Monotonic daemon instance generation ID, incremented on every child spawn,
+   * attach, exit, detach, or termination so callers can detect mid-flight swaps.
+   */
+  daemonInstanceGeneration(): number {
+    return this.#daemonInstanceGeneration;
+  }
+
+  /**
+   * Synchronous snapshot of the currently live daemon instance's monotonic
+   * generation, ownership kind, readiness, and last observed mode.
+   */
+  daemonInstanceSnapshot(): DaemonInstanceSnapshot {
+    return {
+      generation: this.#daemonInstanceGeneration,
+      connected: this.#child !== undefined,
+      ...(this.#childKind ? { kind: this.#childKind } : {}),
+      state: this.#state,
+      ...(this.#observedDaemonMode ? { mode: this.#observedDaemonMode } : {}),
+      modeEpoch: this.#observedDaemonModeEpoch,
+    };
+  }
+
+  /**
+   * Records an externally read-back authoritative mode (e.g. GET /v1/daemon-mode)
+   * ONLY if the exact daemon generation and mode epoch are still active.
+   */
+  confirmObservedDaemonMode(
+    generation: number,
+    mode: "full" | "gateway_only",
+    expectedModeEpoch?: number,
+  ): boolean {
+    if (
+      !this.#child ||
+      this.#daemonInstanceGeneration !== generation ||
+      (expectedModeEpoch !== undefined &&
+        this.#observedDaemonModeEpoch !== expectedModeEpoch)
+    ) {
+      return false;
+    }
+    this.#observedDaemonMode = mode;
+    this.#observedDaemonModeEpoch += 1;
+    return true;
   }
 
   // True when attached to a pre-update Daemon waiting for active operations to
@@ -1172,13 +1330,16 @@ export class ComputerDaemonModule implements Module {
   async rotateToExpectedBinaryNow(): Promise<DaemonRestartResult> {
     if (this.#stopping || !this.#ctx)
       throw new Error("Local Computer Daemon is not running");
+    if (this.#cancelPendingImmediateRestart) {
+      this.#cancelPendingImmediateRestart();
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
       this.#restartPending = false;
     }
     this.#pendingBinaryRotation = true;
-    return this.#restart(true);
+    return this.#restart({ propagateError: true, origin: "binary_rotation" });
   }
 
   // Where the Go daemon stores its control socket / named pipe discovery
@@ -1541,11 +1702,14 @@ export class ComputerDaemonModule implements Module {
       this.#expectedBinarySha256Override = options.binarySha256;
     this.#pendingBinaryRotation = false;
     this.#pendingReloadShutdownReason = options.shutdownReason;
-    this.#requestRestart(options.whenIdle ?? true);
+    this.#requestRestart(options.whenIdle ?? true, { origin: "binary_reload" });
   }
   refreshRuntimeEnvironment(extraEnv: Readonly<Record<string, string>>): void {
     this.#extraEnv = { ...(this.#extraEnv ?? {}), ...extraEnv };
-    this.#requestRestart(true, { waitForModelInvokes: true });
+    this.#requestRestart(true, {
+      waitForModelInvokes: true,
+      origin: "config_reload",
+    });
   }
 
   // The localmodels --base-dir the daemon runs with, read from the same
@@ -1588,19 +1752,27 @@ export class ComputerDaemonModule implements Module {
       { ...this.#env, ...(this.#extraEnv ?? {}) },
     );
     if (this.#launchedKitChannel === nextChannel) return;
-    this.#requestRestart(true);
+    this.#requestRestart(true, { origin: "config_reload" });
   }
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#unsubscribe.push(
       // A different (or no) computer identity applies at once.
-      ctx.bus.on("computer.changed", () => this.#requestRestart(false)),
+      ctx.bus.on("computer.changed", () =>
+        this.#requestRestart(false, { origin: "computer_changed" }),
+      ),
       // New folders, a new name, or a release-channel change wait for running
       // tasks instead of cancelling them.
-      ctx.bus.on("grants.changed", () => this.#requestRestart(true)),
-      ctx.bus.on("computer.renamed", () => this.#requestRestart(true)),
-      ctx.bus.on("computer.runtime", () => this.#requestRestart(true)),
+      ctx.bus.on("grants.changed", () =>
+        this.#requestRestart(true, { origin: "config_reload" }),
+      ),
+      ctx.bus.on("computer.renamed", () =>
+        this.#requestRestart(true, { origin: "config_reload" }),
+      ),
+      ctx.bus.on("computer.runtime", () =>
+        this.#requestRestart(true, { origin: "config_reload" }),
+      ),
       ctx.bus.on("update.channel_changed", () =>
         this.#onUpdateChannelChanged(),
       ),
@@ -1615,6 +1787,7 @@ export class ComputerDaemonModule implements Module {
       : Promise.resolve(env);
     this.#envReady = envReady;
 
+    const initialStandaloneGen = this.#standaloneGeneration;
     // Attempt detached socket attach immediately without waiting for loginShell
     // so BundleStore and LocalServer learn about active surviving tasks within
     // a few milliseconds on Shell restart.
@@ -1647,8 +1820,15 @@ export class ComputerDaemonModule implements Module {
             !this.#stopping &&
             !this.#child &&
             !this.#restartPending &&
+            generation === this.#launchGeneration &&
             (outcome === "fallback" || outcome === "attached")
           ) {
+            if (
+              this.#isStandaloneGatewayMode(ctx.config.get()) &&
+              initialStandaloneGen !== this.#standaloneGeneration
+            ) {
+              return;
+            }
             void this.#launch({ allowAttach: false });
             return;
           }
@@ -1668,7 +1848,10 @@ export class ComputerDaemonModule implements Module {
             !this.#restartPending &&
             !this.#stopping
           ) {
-            this.#requestRestart(true, { waitForModelInvokes: true });
+            this.#requestRestart(true, {
+              waitForModelInvokes: true,
+              origin: "binary_rotation",
+            });
           }
         },
       );
@@ -1683,6 +1866,13 @@ export class ComputerDaemonModule implements Module {
     }
     void envReady.then((resolved) => {
       this.#env = resolved;
+      if (
+        this.#stopping ||
+        (this.#isStandaloneGatewayMode(ctx.config.get()) &&
+          initialStandaloneGen !== this.#standaloneGeneration)
+      ) {
+        return;
+      }
       void this.#launch();
     });
   }
@@ -1691,23 +1881,643 @@ export class ComputerDaemonModule implements Module {
     return isStandaloneGatewayInstall(config) && config.appMode === "gateway";
   }
 
-  /**
-   * Stops and terminates an un-enrolled standalone gateway daemon process so a
-   * failed or timed-out standalone startup never leaves an orphan process
-   * holding the state instance lease.
-   */
-  async stopStandaloneGateway(reason = "standalone_rollback"): Promise<void> {
+  #clearRetry(onlyKind?: DaemonInstanceKind): boolean {
+    if (this.#retry === undefined) return false;
+    if (onlyKind !== undefined && this.#retryKind !== onlyKind) return false;
     clearTimeout(this.#retry);
-    this.#restartPending = false;
-    const config = this.#ctx?.config.get();
-    if (config?.computerId) {
+    this.#retry = undefined;
+    this.#retryKind = undefined;
+    return true;
+  }
+
+  #beginPendingStandalone(kind: "attach" | "launch"): {
+    readonly op: PendingStandaloneOperation;
+    readonly finish: () => void;
+  } {
+    let settled = false;
+    let resolvePending!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolvePending = resolve;
+    });
+    const op: PendingStandaloneOperation = { promise, kind };
+    this.#pendingStandaloneOps.add(op);
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      this.#pendingStandaloneOps.delete(op);
+      resolvePending();
+    };
+    return { op, finish };
+  }
+
+  #abortAllPendingAttachStatusWaits(): void {
+    for (const abort of [...this.#abortPendingAttachStatusWaits]) {
+      abort();
+    }
+    this.#abortPendingAttachStatusWaits.clear();
+  }
+
+  #createRestartAttempt(origin: RestartAttemptOrigin): RestartAttemptToken {
+    const id = ++this.#nextRestartAttemptId;
+    let resolveCancel!: () => void;
+    const cancelPromise = new Promise<void>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const token: RestartAttemptToken = {
+      id,
+      origin,
+      cancelled: false,
+      settled: false,
+      cancelPromise,
+      cancel: () => {
+        if (token.cancelled || token.settled) return;
+        token.cancelled = true;
+        if (
+          token.launchGeneration !== undefined &&
+          this.#launchGeneration === token.launchGeneration
+        ) {
+          this.#launchGeneration += 1;
+        }
+        resolveCancel();
+      },
+      markSettled: () => {
+        token.settled = true;
+      },
+    };
+    this.#pendingRestartAttempts.set(id, token);
+    return token;
+  }
+
+  #cancelAllPendingRestartAttempts(): void {
+    for (const attempt of [...this.#pendingRestartAttempts.values()]) {
+      attempt.cancel();
+    }
+  }
+
+  #startBackgroundStandaloneCleanup(reason: string): Promise<void> {
+    const cleanup = this.stopStandaloneGateway(reason)
+      .catch(() => undefined)
+      .finally(() => {
+        this.#backgroundStandaloneCleanups.delete(cleanup);
+      });
+    this.#backgroundStandaloneCleanups.add(cleanup);
+    return cleanup;
+  }
+
+  async #awaitAndDrainPendingStandaloneForManaged(options: {
+    readonly shutdownReason: string;
+    readonly isCancelled?: () => boolean;
+    readonly cancelSignal?: Promise<void>;
+  }): Promise<"clear" | "cancelled"> {
+    if (
+      this.#pendingStandaloneOps.size > 0 ||
+      this.#standaloneChildren.size > 0
+    ) {
+      this.#standaloneGeneration += 1;
+      if (this.#standaloneStopActive === 0) {
+        this.#standaloneStopReason = options.shutdownReason;
+      }
+    }
+    while (true) {
+      if (this.#stopping || options.isCancelled?.()) return "cancelled";
+      const pending = [...this.#pendingStandaloneOps].map((op) => op.promise);
+      if (pending.length > 0) {
+        const waitAll = Promise.allSettled(pending);
+        if (options.cancelSignal) {
+          await Promise.race([waitAll, options.cancelSignal]);
+          if (this.#stopping || options.isCancelled?.()) return "cancelled";
+        } else {
+          await waitAll;
+        }
+        continue;
+      }
+      this.#reconcileStandaloneBarrier({ allowActiveStandalone: true });
+      const activeEntries = [...this.#standaloneChildren.values()].filter(
+        (entry) => !entry.exited && !entry.unconfirmedExit,
+      );
+      if (activeEntries.length === 0) break;
+      for (const entry of activeEntries) {
+        if (this.#stopping || options.isCancelled?.()) return "cancelled";
+        const term = this.#terminateStandaloneEntry(
+          entry,
+          options.shutdownReason,
+        ).catch(() => undefined);
+        if (options.cancelSignal) {
+          await Promise.race([term, options.cancelSignal]);
+          if (this.#stopping || options.isCancelled?.()) return "cancelled";
+        } else {
+          await term;
+        }
+      }
+    }
+    return "clear";
+  }
+
+  #resolvePendingDaemonModeAcksLost(): void {
+    if (this.#pendingDaemonModeAcks.size === 0) return;
+    const lost = {
+      ok: false,
+      errorCode: "ACK_LOST" as const,
+      error:
+        "Local Computer Daemon bridge closed before acknowledging mode change.",
+    };
+    for (const resolve of [...this.#pendingDaemonModeAcks.values()]) {
+      resolve(lost);
+    }
+    this.#pendingDaemonModeAcks.clear();
+  }
+
+  #clearActiveChildIdentity(): void {
+    this.#child = undefined;
+    this.#childKind = undefined;
+    this.#attachedPid = undefined;
+    this.#observedDaemonMode = undefined;
+    this.#daemonInstanceGeneration += 1;
+    this.#observedDaemonModeEpoch += 1;
+  }
+
+  #recordUnconfirmedStandaloneAttach(params: {
+    readonly reason: string;
+    readonly child?: DaemonChild;
+    readonly pid?: number;
+  }): void {
+    const pid = isSafeKillableChildPid(params.pid) ? params.pid : undefined;
+    const hasProcessExitHook =
+      typeof params.child?.onProcessExit === "function";
+    const record: UnconfirmedStandaloneAttach = {
+      reason: params.reason,
+      pid,
+      hasProcessExitHook,
+      exited: false,
+    };
+    this.#unconfirmedStandaloneAttaches.add(record);
+    if (hasProcessExitHook && params.child?.onProcessExit) {
+      params.child.onProcessExit(() => {
+        record.exited = true;
+        this.#unconfirmedStandaloneAttaches.delete(record);
+      });
+    }
+  }
+
+  #reconcileStandaloneBarrier(options?: {
+    readonly allowActiveStandalone?: boolean;
+    readonly ignorePendingOp?: PendingStandaloneOperation;
+  }): string | undefined {
+    for (const [child, entry] of [...this.#standaloneChildren.entries()]) {
+      if (entry.exited) {
+        this.#standaloneChildren.delete(child);
+        continue;
+      }
+      if (
+        typeof child.onProcessExit !== "function" &&
+        entry.pid !== undefined &&
+        isProcessExited(entry.pid)
+      ) {
+        entry.exited = true;
+        entry.unconfirmedExit = false;
+        this.#standaloneChildren.delete(child);
+      }
+    }
+    for (const record of [...this.#unconfirmedStandaloneAttaches]) {
+      if (
+        record.exited ||
+        (!record.hasProcessExitHook &&
+          record.pid !== undefined &&
+          isProcessExited(record.pid))
+      ) {
+        record.exited = true;
+        this.#unconfirmedStandaloneAttaches.delete(record);
+      }
+    }
+    for (const record of this.#unconfirmedStandaloneAttaches) {
+      return record.reason;
+    }
+    for (const entry of this.#standaloneChildren.values()) {
+      if (entry.unconfirmedExit) {
+        return "Previous standalone gateway daemon did not confirm OS process exit.";
+      }
+      if (!options?.allowActiveStandalone && !entry.exited) {
+        return "Standalone gateway daemon is still running without confirmed OS process exit.";
+      }
+    }
+    if (!options?.allowActiveStandalone) {
+      for (const op of this.#pendingStandaloneOps) {
+        if (op !== options?.ignorePendingOp) {
+          return "Standalone gateway attachment is still pending; waiting for teardown and confirmed OS process exit.";
+        }
+      }
+    }
+    return undefined;
+  }
+
+  #trackStandaloneChild(
+    child: DaemonChild,
+    meta?: {
+      readonly origin?: "spawned" | "attached";
+      readonly pid?: number;
+    },
+  ): TrackedStandaloneChild {
+    const existing = this.#standaloneChildren.get(child);
+    if (existing) {
+      if (existing.pid === undefined && isSafeKillableChildPid(meta?.pid)) {
+        existing.pid = meta.pid;
+      }
+      return existing;
+    }
+    const origin = meta?.origin ?? "spawned";
+    const pid = isSafeKillableChildPid(meta?.pid)
+      ? meta.pid
+      : isSafeKillableChildPid(child.pid)
+        ? child.pid
+        : undefined;
+    if (origin === "attached" && pid !== undefined) {
+      // Replacing an earlier bridge-disconnected attached handle for the exact
+      // same OS PID avoids duplicate stop attempts while keeping exit tracking.
+      for (const [otherChild, otherEntry] of [
+        ...this.#standaloneChildren.entries(),
+      ]) {
+        if (
+          otherChild !== child &&
+          otherEntry.origin === "attached" &&
+          otherEntry.bridgeClosed &&
+          otherEntry.pid === pid &&
+          !otherEntry.terminating
+        ) {
+          this.#standaloneChildren.delete(otherChild);
+        }
+      }
+    }
+    const requireVerifiedProcessExit =
+      origin === "attached" ||
+      typeof child.onProcessExit === "function" ||
+      child.mode === "socket";
+    const entry: TrackedStandaloneChild = {
+      child,
+      origin,
+      pid,
+      requireVerifiedProcessExit,
+      bridgeClosed: false,
+      exited: false,
+      unconfirmedExit: false,
+      terminating: undefined,
+    };
+    this.#standaloneChildren.set(child, entry);
+    const onConfirmedExit = (): void => {
+      entry.exited = true;
+      entry.unconfirmedExit = false;
+      this.#standaloneChildren.delete(child);
+    };
+    if (typeof child.onProcessExit === "function") {
+      child.onProcessExit(onConfirmedExit);
+      child.onExit(() => {
+        entry.bridgeClosed = true;
+      });
+    } else if (origin === "attached" || child.mode === "socket") {
+      // Bridge disconnect/close NEVER proves OS process exit for attached or
+      // detached-socket children without an OS onProcessExit hook.
+      child.onExit(() => {
+        entry.bridgeClosed = true;
+        if (entry.pid !== undefined && isProcessExited(entry.pid)) {
+          onConfirmedExit();
+        }
+      });
+    } else {
+      child.onExit(onConfirmedExit);
+    }
+    return entry;
+  }
+
+  async #terminateStandaloneEntry(
+    entry: TrackedStandaloneChild,
+    reason: string,
+  ): Promise<void> {
+    if (
+      !entry.exited &&
+      typeof entry.child.onProcessExit !== "function" &&
+      entry.pid !== undefined &&
+      isProcessExited(entry.pid)
+    ) {
+      entry.exited = true;
+      entry.unconfirmedExit = false;
+    }
+    if (entry.exited) {
+      this.#standaloneChildren.delete(entry.child);
+      if (this.#child === entry.child) {
+        this.#clearActiveChildIdentity();
+      }
       return;
     }
-    this.#launchGeneration += 1;
-    if (this.#child) {
-      await this.#terminate({ shutdownReason: reason });
+    if (entry.terminating) {
+      const exited = await entry.terminating;
+      if (exited) {
+        entry.exited = true;
+        entry.unconfirmedExit = false;
+        this.#standaloneChildren.delete(entry.child);
+      } else if (!entry.exited) {
+        entry.unconfirmedExit = true;
+        throw new Error(
+          "Timed out waiting for standalone gateway daemon to exit.",
+        );
+      }
+      return;
     }
-    this.#setState("stopped");
+    const isActiveChild = this.#child === entry.child;
+    let closingDriver: Promise<void> | undefined;
+    if (isActiveChild) {
+      this.#failPendingLocalmodelsApplies(
+        "daemon_restarting",
+        "Standalone local computer daemon was stopped",
+      );
+      closingDriver = this.#closeDriver();
+      this.#clearActiveChildIdentity();
+      this.#resolvePendingDrainAcksUnconfirmed();
+      this.#resolvePendingDaemonModeAcksLost();
+      this.#resetAllActivity();
+      this.#setComputerUseApps([]);
+      this.#setConnection("disconnected");
+    }
+    const rawTerm = this.#terminateHandle(entry.child, {
+      shutdownReason: reason,
+      requireVerifiedProcessExit: entry.requireVerifiedProcessExit,
+      ...(entry.pid !== undefined ? { attachedPid: entry.pid } : {}),
+      bridgeClosed: entry.bridgeClosed,
+    }).then((res) => res.exited);
+    const termPromise = rawTerm.finally(() => {
+      if (entry.terminating === termPromise) {
+        entry.terminating = undefined;
+      }
+    });
+    entry.terminating = termPromise;
+    const activeTerm = termPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#activeTermination = activeTerm;
+    try {
+      const exited = await termPromise;
+      if (exited) {
+        entry.exited = true;
+        entry.unconfirmedExit = false;
+        this.#standaloneChildren.delete(entry.child);
+      } else if (!entry.exited) {
+        entry.unconfirmedExit = true;
+        throw new Error(
+          "Timed out waiting for standalone gateway daemon to exit.",
+        );
+      }
+    } finally {
+      if (this.#activeTermination === activeTerm) {
+        this.#activeTermination = undefined;
+      }
+      if (isActiveChild) {
+        this.#closeActiveProxy();
+        await this.#waitDriver(closingDriver);
+      }
+    }
+  }
+
+  /**
+   * Stops and terminates any active, pending-attach, or draining standalone
+   * gateway daemon instance by explicit instance ownership (never skipping
+   * merely because `config.computerId` is now populated, and never touching a
+   * managed daemon child or managed crash-retry timer). Throws if a
+   * running/draining standalone child fails to confirm OS exit or if an
+   * in-flight standalone attachment timed out without confirmed exit.
+   */
+  async stopStandaloneGateway(reason = "standalone_rollback"): Promise<void> {
+    this.#standaloneGeneration += 1;
+    this.#standaloneStopReason = reason;
+    this.#standaloneStopActive += 1;
+    let stoppedAny = this.#clearRetry("standalone");
+    try {
+      while (true) {
+        const pending = [...this.#pendingStandaloneOps].map((op) => op.promise);
+        if (pending.length > 0) {
+          await Promise.allSettled(pending);
+          continue;
+        }
+        // Reconcile any OS PIDs that have already exited before iterating.
+        this.#reconcileStandaloneBarrier({ allowActiveStandalone: true });
+        const standaloneEntries: TrackedStandaloneChild[] = [];
+        if (this.#child && this.#childKind === "standalone") {
+          standaloneEntries.push(
+            this.#trackStandaloneChild(this.#child, {
+              pid: this.#attachedPid ?? this.#child.pid,
+            }),
+          );
+        }
+        for (const entry of this.#standaloneChildren.values()) {
+          if (!standaloneEntries.includes(entry)) {
+            standaloneEntries.push(entry);
+          }
+        }
+        if (standaloneEntries.length === 0) break;
+        stoppedAny = true;
+        for (const entry of standaloneEntries) {
+          await this.#terminateStandaloneEntry(entry, reason);
+        }
+      }
+      const unconfirmedReason = this.#reconcileStandaloneBarrier();
+      if (unconfirmedReason) {
+        throw new Error(unconfirmedReason);
+      }
+    } finally {
+      this.#standaloneStopActive -= 1;
+    }
+
+    if (stoppedAny && !this.#child && this.#retryKind !== "managed") {
+      this.#setState("stopped");
+    }
+  }
+
+  /**
+   * Waits boundedly for any pending, restarting, or configured replacement
+   * managed daemon to become ready during a standalone-to-full upgrade so
+   * GatewayModeController can switch it to `"full"` mode and verify the ACK.
+   */
+  async waitForManagedDaemonForUpgrade(
+    timeoutMs = 5_000,
+  ): Promise<"ready" | "not_ready" | "not_configured"> {
+    if (this.#stopping || !this.#ctx) return "not_ready";
+    if (this.#reconcileStandaloneBarrier() !== undefined) return "not_ready";
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const remainingMs = (): number => Math.max(0, deadline - Date.now());
+
+    if (
+      this.#child &&
+      this.#childKind === "managed" &&
+      this.#state === "ready"
+    ) {
+      return "ready";
+    }
+
+    let ownedRestartAttempt: RestartAttemptToken | undefined;
+    if (this.#flushPendingImmediateRestart) {
+      const flushed = this.#flushPendingImmediateRestart(true);
+      if (flushed?.origin === "upgrade_readiness") {
+        ownedRestartAttempt = flushed;
+      }
+    }
+    const cancelOwnedRestart = (): void => {
+      ownedRestartAttempt?.cancel();
+    };
+    const waitForPendingRestarts = async (): Promise<boolean> => {
+      if (this.#pendingRestartAttempts.size === 0) return false;
+      const observedRestartChain = this.#restarting;
+      const restartBudget = remainingMs();
+      if (restartBudget <= 0) return true;
+      let timedOut = false;
+      let restartTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          observedRestartChain,
+          new Promise<void>((resolve) => {
+            restartTimer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, restartBudget);
+            restartTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (restartTimer !== undefined) clearTimeout(restartTimer);
+      }
+      return timedOut;
+    };
+
+    const restartTimedOut = await waitForPendingRestarts();
+    if (restartTimedOut) {
+      cancelOwnedRestart();
+    }
+    if (this.#stopping || !this.#ctx) return "not_ready";
+    if (this.#reconcileStandaloneBarrier() !== undefined) return "not_ready";
+
+    if (this.#child && this.#childKind === "managed") {
+      if (this.#state === "ready") return "ready";
+      if (remainingMs() <= 0) return "not_ready";
+      const ready = await this.waitUntilReady(remainingMs());
+      return ready && this.#childKind === "managed" ? "ready" : "not_ready";
+    }
+    if (restartTimedOut || remainingMs() <= 0) {
+      cancelOwnedRestart();
+      return "not_ready";
+    }
+
+    const config = this.#ctx.config.get();
+    const enrolledComputerId = config.computerId?.trim();
+    const hasValidCredential = Boolean(
+      enrolledComputerId &&
+      config.tenantId &&
+      this.#options.credentials.read()?.computerId === enrolledComputerId,
+    );
+    if (this.#retryKind === "managed" || this.#state === "crashed") {
+      return "not_ready";
+    }
+    if (!hasValidCredential) {
+      return "not_configured";
+    }
+
+    if (!this.#env && this.#envReady) {
+      let envTimer: NodeJS.Timeout | undefined;
+      try {
+        const resolvedEnv = await Promise.race([
+          this.#envReady,
+          new Promise<undefined>((resolve) => {
+            envTimer = setTimeout(() => resolve(undefined), remainingMs());
+            envTimer.unref?.();
+          }),
+        ]);
+        if (resolvedEnv && !this.#env) this.#env = resolvedEnv;
+      } finally {
+        if (envTimer !== undefined) clearTimeout(envTimer);
+      }
+    }
+    if (this.#stopping || !this.#ctx || !this.#env) return "not_ready";
+    if (this.#reconcileStandaloneBarrier() !== undefined) return "not_ready";
+
+    while (!this.#child && this.#pendingRestartAttempts.size > 0) {
+      const lateRestartTimedOut = await waitForPendingRestarts();
+      if (lateRestartTimedOut || this.#stopping || !this.#ctx) {
+        return "not_ready";
+      }
+      if (this.#reconcileStandaloneBarrier() !== undefined) return "not_ready";
+    }
+
+    if (!this.#child) {
+      const budgetBeforeLaunch = remainingMs();
+      if (budgetBeforeLaunch <= 0) return "not_ready";
+      if (
+        this.#cancelPendingImmediateRestart &&
+        this.#pendingImmediateRestartOrigin === "computer_changed" &&
+        Boolean(this.#ctx.config.get().computerId?.trim())
+      ) {
+        this.#cancelPendingImmediateRestart();
+      } else if (this.#flushPendingImmediateRestart) {
+        this.#flushPendingImmediateRestart(false);
+        while (!this.#child && this.#pendingRestartAttempts.size > 0) {
+          const lateFlushedTimedOut = await waitForPendingRestarts();
+          if (lateFlushedTimedOut || this.#stopping || !this.#ctx) {
+            return "not_ready";
+          }
+          if (this.#reconcileStandaloneBarrier() !== undefined) {
+            return "not_ready";
+          }
+        }
+      }
+    }
+
+    if (!this.#child && this.#pendingRestartAttempts.size === 0) {
+      const budgetBeforeLaunch = remainingMs();
+      if (budgetBeforeLaunch <= 0) return "not_ready";
+      let launchCancelled = false;
+      let resolveLaunchCancel!: () => void;
+      const launchCancelSignal = new Promise<void>((resolve) => {
+        resolveLaunchCancel = resolve;
+      });
+      let launchTimedOut = false;
+      let launchTimer: NodeJS.Timeout | undefined;
+      let launchAttemptGen: number | undefined;
+      const launchPromise = this.#launch({
+        allowAttach: true,
+        isCancelled: () => launchCancelled,
+        cancelSignal: launchCancelSignal,
+        onLaunchGeneration: (gen) => {
+          launchAttemptGen = gen;
+        },
+      });
+      try {
+        await Promise.race([
+          launchPromise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            launchTimer = setTimeout(() => {
+              launchTimedOut = true;
+              resolve();
+            }, budgetBeforeLaunch);
+            launchTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (launchTimer !== undefined) clearTimeout(launchTimer);
+      }
+      if (launchTimedOut) {
+        launchCancelled = true;
+        resolveLaunchCancel();
+        if (
+          launchAttemptGen !== undefined &&
+          this.#launchGeneration === launchAttemptGen
+        ) {
+          this.#launchGeneration += 1;
+        }
+        return "not_ready";
+      }
+    }
+    if (this.#stopping || !this.#ctx) return "not_ready";
+    if (!this.#child || this.#childKind !== "managed") return "not_ready";
+    if (this.#state === "ready") return "ready";
+    const budgetBeforeReady = remainingMs();
+    if (budgetBeforeReady <= 0) return "not_ready";
+    const ready = await this.waitUntilReady(budgetBeforeReady);
+    return ready && this.#childKind === "managed" ? "ready" : "not_ready";
   }
 
   /**
@@ -1719,46 +2529,173 @@ export class ComputerDaemonModule implements Module {
     if (this.#stopping || !this.#ctx) return false;
     const config = this.#ctx.config.get();
     if (!this.#isStandaloneGatewayMode(config)) return false;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const remainingMs = (): number => Math.max(0, deadline - Date.now());
     if (!this.#env && this.#envReady) {
-      const resolvedEnv = await this.#envReady;
-      if (!this.#env) this.#env = resolvedEnv;
+      let envTimer: NodeJS.Timeout | undefined;
+      try {
+        const resolvedEnv = await Promise.race([
+          this.#envReady,
+          new Promise<undefined>((resolve) => {
+            envTimer = setTimeout(() => resolve(undefined), remainingMs());
+            envTimer.unref?.();
+          }),
+        ]);
+        if (resolvedEnv && !this.#env) this.#env = resolvedEnv;
+      } finally {
+        if (envTimer !== undefined) clearTimeout(envTimer);
+      }
       if (this.#stopping) return false;
+      if (!this.#env) return false;
     }
     if (!this.#env) {
       this.#env = {};
     }
-    if (this.#child && this.#state === "ready") {
+    if (this.#backgroundStandaloneCleanups.size > 0) {
+      const cleanupBudget = remainingMs();
+      if (cleanupBudget <= 0) return false;
+      let cleanupTimedOut = false;
+      let cleanupTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...this.#backgroundStandaloneCleanups]),
+          new Promise<void>((resolve) => {
+            cleanupTimer = setTimeout(() => {
+              cleanupTimedOut = true;
+              resolve();
+            }, cleanupBudget);
+            cleanupTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+      }
+      if (cleanupTimedOut || this.#stopping || !this.#ctx) return false;
+      if (!this.#isStandaloneGatewayMode(this.#ctx.config.get())) return false;
+    }
+    if (
+      this.#child &&
+      this.#childKind === "standalone" &&
+      this.#state === "ready"
+    ) {
       return true;
     }
-    clearTimeout(this.#retry);
+    if (this.#child && this.#childKind !== "standalone") {
+      return false;
+    }
+    this.#clearRetry("standalone");
     this.#failures = 0;
     this.#startFailures = 0;
     this.#setFailure(undefined);
     let launchedHere = false;
     try {
       if (!this.#child) {
+        const launchBudget = remainingMs();
+        if (launchBudget <= 0) return false;
         launchedHere = true;
-        await this.#launch({ allowAttach: true, throwOnFailure: true });
+        let launchCancelled = false;
+        let resolveLaunchCancel!: () => void;
+        const launchCancelSignal = new Promise<void>((resolve) => {
+          resolveLaunchCancel = resolve;
+        });
+        let launchTimedOut = false;
+        let launchTimer: NodeJS.Timeout | undefined;
+        let launchAttemptGen: number | undefined;
+        const standaloneAttemptGen = this.#standaloneGeneration;
+        const launchPromise = this.#launch({
+          allowAttach: true,
+          throwOnFailure: true,
+          isCancelled: () => launchCancelled,
+          cancelSignal: launchCancelSignal,
+          onLaunchGeneration: (gen) => {
+            launchAttemptGen = gen;
+          },
+        });
+        let launchError: unknown;
+        let hasLaunchError = false;
+        const settledLaunch = launchPromise.catch((error: unknown) => {
+          launchError = error;
+          hasLaunchError = true;
+        });
+        try {
+          await Promise.race([
+            settledLaunch,
+            new Promise<void>((resolve) => {
+              launchTimer = setTimeout(() => {
+                launchTimedOut = true;
+                resolve();
+              }, launchBudget);
+              launchTimer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (launchTimer !== undefined) clearTimeout(launchTimer);
+        }
+        if (launchTimedOut) {
+          launchCancelled = true;
+          resolveLaunchCancel();
+          if (
+            launchAttemptGen !== undefined &&
+            this.#launchGeneration === launchAttemptGen
+          ) {
+            this.#launchGeneration += 1;
+          }
+          if (this.#standaloneGeneration === standaloneAttemptGen) {
+            this.#standaloneGeneration += 1;
+          }
+          // Decouple bounded startup return from stalled attach/teardown while
+          // keeping tracked background cleanup and the standalone barrier armed.
+          void this.#startBackgroundStandaloneCleanup(
+            "standalone_start_timeout",
+          );
+          return false;
+        }
+        if (hasLaunchError) {
+          throw launchError;
+        }
       }
-      if (this.#state === "ready" && this.#child) return true;
-      const ready = await this.waitUntilReady(timeoutMs);
+      if (
+        this.#state === "ready" &&
+        this.#child &&
+        this.#childKind === "standalone"
+      ) {
+        return true;
+      }
+      const readyBudget = remainingMs();
+      const ready =
+        readyBudget > 0 ? await this.waitUntilReady(readyBudget) : false;
       if (!ready) {
         if (
           launchedHere ||
-          (this.#child && !this.#ctx.config.get().computerId)
+          this.#childKind === "standalone" ||
+          this.#standaloneChildren.size > 0 ||
+          this.#pendingStandaloneOps.size > 0
         ) {
-          await this.stopStandaloneGateway("standalone_start_timeout").catch(
-            () => undefined,
+          const cleanup = this.#startBackgroundStandaloneCleanup(
+            "standalone_start_timeout",
           );
+          await Promise.race([
+            cleanup,
+            new Promise<void>((resolve) => setImmediate(resolve)),
+          ]);
         }
         return false;
       }
       return true;
     } catch (error) {
-      if (launchedHere || (this.#child && !this.#ctx.config.get().computerId)) {
-        await this.stopStandaloneGateway("standalone_start_failed").catch(
-          () => undefined,
+      if (
+        launchedHere ||
+        this.#childKind === "standalone" ||
+        this.#standaloneChildren.size > 0 ||
+        this.#pendingStandaloneOps.size > 0
+      ) {
+        const cleanup = this.#startBackgroundStandaloneCleanup(
+          "standalone_start_failed",
         );
+        await Promise.race([
+          cleanup,
+          new Promise<void>((resolve) => setImmediate(resolve)),
+        ]);
       }
       throw error;
     }
@@ -1771,12 +2708,15 @@ export class ComputerDaemonModule implements Module {
   ): Promise<"attached" | "aborted" | "fallback"> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping || this.#child) return "aborted";
+    const standaloneGen = this.#standaloneGeneration;
     const config = ctx.config.get();
     if (this.#isStandaloneGatewayMode(config)) {
       const result = await this.#tryAttachExistingDaemon(
         socketPath,
         STANDALONE_GATEWAY_RUNNER_ID,
         generation,
+        "standalone",
+        standaloneGen,
         onStatusAttached,
       );
       return result.outcome;
@@ -1788,6 +2728,8 @@ export class ComputerDaemonModule implements Module {
       socketPath,
       config.computerId,
       generation,
+      "managed",
+      undefined,
       onStatusAttached,
     );
     return result.outcome;
@@ -1819,7 +2761,10 @@ export class ComputerDaemonModule implements Module {
   prepareStopTasksOnQuit(): void {
     this.#stopping = true;
     this.#pendingShutdownReason = DAEMON_STOP_TASKS_SHUTDOWN_REASON;
-    clearTimeout(this.#retry);
+    this.#clearRetry();
+    if (this.#cancelPendingImmediateRestart) {
+      this.#cancelPendingImmediateRestart();
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
@@ -1848,6 +2793,9 @@ export class ComputerDaemonModule implements Module {
   async detachForUpdate(): Promise<void> {
     this.#stopping = true;
     this.#launchGeneration += 1;
+    this.#standaloneGeneration += 1;
+    this.#cancelAllPendingRestartAttempts();
+    this.#abortAllPendingAttachStatusWaits();
     this.#failPendingLocalmodelsApplies(
       "daemon_restarting",
       "Local computer daemon was detached for update",
@@ -1857,7 +2805,10 @@ export class ComputerDaemonModule implements Module {
     this.#pendingReloadShutdownReason = undefined;
     this.#resolvePendingDrainAcksUnconfirmed();
     for (const off of this.#unsubscribe.splice(0)) off();
-    clearTimeout(this.#retry);
+    this.#clearRetry();
+    if (this.#cancelPendingImmediateRestart) {
+      this.#cancelPendingImmediateRestart();
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
@@ -1875,7 +2826,8 @@ export class ComputerDaemonModule implements Module {
       this.#setState("stopped");
       return;
     }
-    this.#child = undefined;
+    this.#clearActiveChildIdentity();
+    this.#standaloneChildren.delete(child);
     const closingDriver = this.#closeDriver();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
@@ -1902,13 +2854,18 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     this.#stopping = true;
+    this.#cancelAllPendingRestartAttempts();
+    this.#abortAllPendingAttachStatusWaits();
     this.#failPendingLocalmodelsApplies(
       "daemon_stopping",
       "Local computer daemon is stopping",
     );
     this.#pendingBinaryRotation = false;
     for (const off of this.#unsubscribe.splice(0)) off();
-    clearTimeout(this.#retry);
+    this.#clearRetry();
+    if (this.#cancelPendingImmediateRestart) {
+      this.#cancelPendingImmediateRestart();
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
@@ -2012,6 +2969,7 @@ export class ComputerDaemonModule implements Module {
   ): Promise<{
     readonly ok: boolean;
     readonly mode?: string;
+    readonly daemonGeneration?: number;
     readonly running?: number;
     readonly modelInvokes?: number;
     readonly errorCode?:
@@ -2029,6 +2987,7 @@ export class ComputerDaemonModule implements Module {
         error: "Local Computer Daemon is not running.",
       };
     }
+    const expectedGeneration = this.#daemonInstanceGeneration;
     const id = randomBytes(8).toString("hex");
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -2042,6 +3001,19 @@ export class ComputerDaemonModule implements Module {
       timer.unref?.();
       this.#pendingDaemonModeAcks.set(id, (ack) => {
         clearTimeout(timer);
+        if (
+          ack.ok &&
+          ack.daemonGeneration !== undefined &&
+          ack.daemonGeneration !== expectedGeneration
+        ) {
+          resolve({
+            ok: false,
+            errorCode: "ACK_LOST",
+            error:
+              "Local Computer Daemon restarted before acknowledging mode change.",
+          });
+          return;
+        }
         resolve(ack);
       });
       const sent = this.#sendImmediate(this.#child, {
@@ -2068,9 +3040,14 @@ export class ComputerDaemonModule implements Module {
     reason: string = DAEMON_STOP_TASKS_SHUTDOWN_REASON,
   ): Promise<void> {
     this.#stopping = true;
+    this.#cancelAllPendingRestartAttempts();
+    this.#abortAllPendingAttachStatusWaits();
     this.#pendingBinaryRotation = false;
     for (const off of this.#unsubscribe.splice(0)) off();
-    clearTimeout(this.#retry);
+    this.#clearRetry();
+    if (this.#cancelPendingImmediateRestart) {
+      this.#cancelPendingImmediateRestart();
+    }
     if (this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
       this.#cancelIdleRestart = undefined;
@@ -2086,7 +3063,10 @@ export class ComputerDaemonModule implements Module {
   // changes back to back) cause a single restart.
   #requestRestart(
     whenIdle: boolean,
-    options?: { readonly waitForModelInvokes?: boolean },
+    options?: {
+      readonly waitForModelInvokes?: boolean;
+      readonly origin?: RestartAttemptOrigin;
+    },
   ): void {
     if (!whenIdle && this.#cancelIdleRestart) {
       this.#cancelIdleRestart();
@@ -2096,19 +3076,51 @@ export class ComputerDaemonModule implements Module {
     if (!this.#env || this.#restartPending) return;
     this.#restartPending = true;
     const waitForModelInvokes = options?.waitForModelInvokes === true;
+    const origin: RestartAttemptOrigin = options?.origin ?? "config_reload";
     const isIdle = (): boolean =>
       waitForModelInvokes
         ? this.#running + this.#modelInvokes === 0
         : this.#running === 0;
-    const restart = (): void => {
+    const restart = (
+      effectiveOrigin: RestartAttemptOrigin = origin,
+    ): RestartAttemptToken => {
       this.#restartPending = false;
       this.#failures = 0;
       this.#startFailures = 0;
       this.#setFailure(undefined);
-      void this.#restart();
+      return this.#startRestart({
+        propagateError: false,
+        origin: effectiveOrigin,
+      }).token;
     };
     if (!whenIdle || isIdle()) {
-      setImmediate(restart);
+      const timer = setImmediate(() => {
+        this.#pendingImmediateRestartOrigin = undefined;
+        this.#flushPendingImmediateRestart = undefined;
+        this.#cancelPendingImmediateRestart = undefined;
+        restart();
+      });
+      this.#pendingImmediateRestartOrigin = origin;
+      this.#cancelPendingImmediateRestart = () => {
+        clearImmediate(timer);
+        this.#pendingImmediateRestartOrigin = undefined;
+        this.#flushPendingImmediateRestart = undefined;
+        this.#cancelPendingImmediateRestart = undefined;
+        this.#restartPending = false;
+      };
+      this.#flushPendingImmediateRestart = (
+        adoptAsUpgradeOwned?: boolean,
+      ): RestartAttemptToken => {
+        clearImmediate(timer);
+        this.#pendingImmediateRestartOrigin = undefined;
+        this.#flushPendingImmediateRestart = undefined;
+        this.#cancelPendingImmediateRestart = undefined;
+        const canAdopt =
+          adoptAsUpgradeOwned === true &&
+          origin === "computer_changed" &&
+          Boolean(this.#ctx?.config.get().computerId?.trim());
+        return restart(canAdopt ? "upgrade_readiness" : origin);
+      };
       return;
     }
     const checkIdle = (): void => {
@@ -2130,38 +3142,142 @@ export class ComputerDaemonModule implements Module {
   }
 
   // Restarts never overlap: the next daemon starts after the previous exited.
-  #restart(propagateError = false): Promise<DaemonRestartResult> {
+  #restart(options?: {
+    readonly propagateError?: boolean;
+    readonly origin?: RestartAttemptOrigin;
+  }): Promise<DaemonRestartResult> {
+    return this.#startRestart(options).promise;
+  }
+
+  #startRestart(options?: {
+    readonly propagateError?: boolean;
+    readonly origin?: RestartAttemptOrigin;
+  }): {
+    readonly token: RestartAttemptToken;
+    readonly promise: Promise<DaemonRestartResult>;
+  } {
+    const propagateError = options?.propagateError === true;
+    const origin: RestartAttemptOrigin = options?.origin ?? "config_reload";
     let cycleError: Error | undefined;
     let launchedPid: number | undefined;
+    const attempt = this.#createRestartAttempt(origin);
+    const abortIfCancelled = (): boolean => {
+      if (!attempt.cancelled && !this.#stopping) return false;
+      if (propagateError) {
+        throw new Error(
+          this.#stopping
+            ? "Local Computer Daemon is stopping before restart completed"
+            : "Local Computer Daemon restart was cancelled before replacement child launched",
+        );
+      }
+      return true;
+    };
     const cycle = this.#restarting.then(async () => {
-      // An earlier restart can arm a retry while this one is queued.
-      clearTimeout(this.#retry);
-      // Wait for loginShell/protect environment resolution BEFORE terminating
-      // an attached Daemon so `#launch()` never silently returns on `!this.#env`.
-      if (!this.#env && this.#envReady) {
-        const resolvedEnv = await this.#envReady;
-        if (!this.#env) this.#env = resolvedEnv;
-        if (this.#stopping) return;
+      try {
+        if (abortIfCancelled()) return;
+        // An earlier restart can arm a retry while this one is queued.
+        this.#clearRetry();
+        // Wait for loginShell/protect environment resolution BEFORE terminating
+        // an attached Daemon so `#launch()` never silently returns on `!this.#env`.
+        if (!this.#env && this.#envReady) {
+          const resolvedEnv = await Promise.race([
+            this.#envReady,
+            attempt.cancelPromise.then(() => undefined),
+          ]);
+          if (resolvedEnv && !this.#env) this.#env = resolvedEnv;
+          if (abortIfCancelled()) return;
+        }
+        const shutdownReason = this.#pendingBinaryRotation
+          ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
+          : this.#pendingReloadShutdownReason;
+        this.#pendingBinaryRotation = false;
+        this.#pendingReloadShutdownReason = undefined;
+        if (
+          !this.#stopping &&
+          !attempt.cancelled &&
+          shutdownReason !== DAEMON_STOP_TASKS_SHUTDOWN_REASON &&
+          this.#options.waitForGatewayDrain
+        ) {
+          await Promise.race([
+            this.#options.waitForGatewayDrain(10_000).catch(() => undefined),
+            attempt.cancelPromise,
+          ]);
+          if (abortIfCancelled()) return;
+        }
+        await this.#terminate(shutdownReason);
+        if (abortIfCancelled()) return;
+        if (
+          this.#ctx &&
+          !this.#isStandaloneGatewayMode(this.#ctx.config.get())
+        ) {
+          const pendingOutcome =
+            await this.#awaitAndDrainPendingStandaloneForManaged({
+              shutdownReason: shutdownReason ?? "computer_changed",
+              isCancelled: () => attempt.cancelled,
+              cancelSignal: attempt.cancelPromise,
+            });
+          if (
+            pendingOutcome === "cancelled" ||
+            attempt.cancelled ||
+            this.#stopping
+          ) {
+            if (propagateError) {
+              throw new Error(
+                this.#stopping
+                  ? "Local Computer Daemon is stopping before restart completed"
+                  : "Local Computer Daemon restart was cancelled before replacement child launched",
+              );
+            }
+            return;
+          }
+        }
+        const standaloneBlockReason = this.#reconcileStandaloneBarrier();
+        if (standaloneBlockReason) {
+          this.#ctx?.log.warn(
+            "computer_daemon.launch_blocked_unconfirmed_standalone",
+            { reason: standaloneBlockReason },
+          );
+          this.#setConnection("disconnected");
+          this.#setState("stopped");
+          if (propagateError) {
+            throw new Error(standaloneBlockReason);
+          }
+          return;
+        }
+        if (abortIfCancelled()) return;
+        const launchPromise = this.#launch({
+          allowAttach: false,
+          throwOnFailure: propagateError,
+          isCancelled: () => attempt.cancelled,
+          cancelSignal: attempt.cancelPromise,
+          onLaunchGeneration: (gen) => {
+            attempt.launchGeneration = gen;
+          },
+        });
+        // Absorb late rejections if this attempt is cancelled before launchPromise settles.
+        launchPromise.catch(() => undefined);
+        const launchOutcome = await Promise.race([
+          launchPromise,
+          attempt.cancelPromise.then(
+            (): LaunchOutcome => ({ kind: "skipped" }),
+          ),
+        ]);
+        if (abortIfCancelled()) return;
+        if (launchOutcome.kind !== "launched") {
+          if (propagateError) {
+            throw new Error(
+              "Local Computer Daemon restart did not launch a replacement child",
+            );
+          }
+          return;
+        }
+        launchedPid = launchOutcome.pid;
+      } finally {
+        attempt.markSettled();
+        this.#pendingRestartAttempts.delete(attempt.id);
       }
-      const shutdownReason = this.#pendingBinaryRotation
-        ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
-        : this.#pendingReloadShutdownReason;
-      this.#pendingBinaryRotation = false;
-      this.#pendingReloadShutdownReason = undefined;
-      if (
-        !this.#stopping &&
-        shutdownReason !== DAEMON_STOP_TASKS_SHUTDOWN_REASON &&
-        this.#options.waitForGatewayDrain
-      ) {
-        await this.#options.waitForGatewayDrain(10_000).catch(() => undefined);
-      }
-      await this.#terminate(shutdownReason);
-      launchedPid = await this.#launch({
-        allowAttach: false,
-        throwOnFailure: propagateError,
-      });
     });
-    this.#restarting = cycle.catch((error: unknown) => {
+    const settled = cycle.catch((error: unknown) => {
       cycleError = error instanceof Error ? error : new Error(String(error));
       // A cycle that threw must not leave the chain rejected, or every
       // later restart would silently not run.
@@ -2169,13 +3285,16 @@ export class ComputerDaemonModule implements Module {
         error: cycleError.message,
       });
     });
-    return this.#restarting.then(() => {
+    this.#restarting = settled;
+    const promise = settled.then(() => {
       if (propagateError && cycleError !== undefined) throw cycleError;
       return launchedPid !== undefined ? { launchedPid } : undefined;
     });
+    return { token: attempt, promise };
   }
 
   #scheduleRetry(
+    kind: DaemonInstanceKind,
     startFailure: string | undefined,
     log: (delay: number) => void,
   ): void {
@@ -2188,7 +3307,11 @@ export class ComputerDaemonModule implements Module {
       if (this.#startFailures >= FAILED_AFTER_EXITS)
         this.#setFailure(startFailure);
     }
+    this.#clearRetry();
+    this.#retryKind = kind;
     this.#retry = setTimeout(() => {
+      this.#retry = undefined;
+      this.#retryKind = undefined;
       void this.#launch();
     }, delay);
   }
@@ -2198,11 +3321,16 @@ export class ComputerDaemonModule implements Module {
     await this.#closeDriver();
   }
 
-  #closeDriver(): Promise<void> | undefined {
+  #closeDriver(expectedDriver?: HostDriver): Promise<void> | undefined {
     const driver = this.#driver;
-    if (!driver) return this.#closingDriver;
+    if (!driver) {
+      return expectedDriver === undefined ? this.#closingDriver : undefined;
+    }
+    if (expectedDriver !== undefined && driver !== expectedDriver) {
+      return undefined;
+    }
     this.#driver = undefined;
-    this.#closingDriver = driver
+    const closing = driver
       .stop()
       .catch((error: unknown) => {
         this.#ctx?.log.warn("computer_daemon.driver_stop_failed", {
@@ -2210,9 +3338,12 @@ export class ComputerDaemonModule implements Module {
         });
       })
       .finally(() => {
-        this.#closingDriver = undefined;
+        if (this.#closingDriver === closing) {
+          this.#closingDriver = undefined;
+        }
       });
-    return this.#closingDriver;
+    this.#closingDriver = closing;
+    return closing;
   }
 
   async #resolveExpectedBinarySha256(): Promise<string | undefined> {
@@ -2374,529 +3505,919 @@ export class ComputerDaemonModule implements Module {
     socketPath: string,
     computerId: string,
     generation: number,
+    kind: DaemonInstanceKind,
+    standaloneGen: number | undefined,
     onStatusAttached?: () => void,
+    cancellation?: {
+      readonly isCancelled?: () => boolean;
+      readonly cancelSignal?: Promise<void>;
+    },
   ): Promise<
     | { readonly outcome: "attached"; readonly child: DaemonChild }
     | { readonly outcome: "aborted" }
     | { readonly outcome: "fallback" }
   > {
-    const attach = this.#options.attachSocket ?? attachDesktopBridgeSocket;
-    const tokenPath = this.desktopTokenPath(socketPath);
-    let attached: DaemonChild | undefined;
+    const pendingStandalone =
+      kind === "standalone"
+        ? this.#beginPendingStandalone("attach")
+        : undefined;
     try {
-      attached = await attach(socketPath, {
-        features: this.#options.permissions ? DAEMON_FEATURES : [],
-        ...(tokenPath ? { tokenPath } : {}),
-        platform: this.#platform(),
-        ...(this.#activeProxy
-          ? { runtimeProxy: this.#activeProxy.payload }
-          : {}),
-      });
-    } catch (error) {
-      this.#ctx?.log.warn("computer_daemon.attach_failed", {
-        error: String(error),
-      });
-      return { outcome: "fallback" };
-    }
-    if (!attached) return { outcome: "fallback" };
-    if (
-      this.#stopping ||
-      this.#child ||
-      generation !== this.#launchGeneration
-    ) {
-      await attached.detach?.();
-      return { outcome: "aborted" };
-    }
-
-    const buffered: string[] = [];
-    let liveForward = false;
-    let resolveFirst!: (status: ParsedDaemonStatus | undefined) => void;
-    const firstStatusPromise = new Promise<ParsedDaemonStatus | undefined>(
-      (resolve) => {
-        resolveFirst = resolve;
-      },
-    );
-    let settledFirst = false;
-    const finishFirst = (status: ParsedDaemonStatus | undefined): void => {
-      if (settledFirst) return;
-      settledFirst = true;
-      clearTimeout(statusTimer);
-      resolveFirst(status);
-    };
-    const statusTimeoutMs =
-      this.#options.attachStatusTimeoutMs ?? ATTACH_STATUS_TIMEOUT_MS;
-    const statusTimer = setTimeout(
-      () => finishFirst(undefined),
-      statusTimeoutMs,
-    );
-    statusTimer.unref?.();
-
-    attached.onLine((line) => {
-      if (liveForward) {
-        this.#handleChildLine(attached, line);
-        return;
+      const attemptCancelled = (): boolean =>
+        cancellation?.isCancelled?.() === true;
+      const standaloneCancelled = (): boolean =>
+        kind === "standalone" &&
+        standaloneGen !== undefined &&
+        standaloneGen !== this.#standaloneGeneration;
+      const attach = this.#options.attachSocket ?? attachDesktopBridgeSocket;
+      const tokenPath = this.desktopTokenPath(socketPath);
+      let attached: DaemonChild | undefined;
+      try {
+        attached = await attach(socketPath, {
+          features: this.#options.permissions ? DAEMON_FEATURES : [],
+          ...(tokenPath ? { tokenPath } : {}),
+          platform: this.#platform(),
+          ...(this.#activeProxy
+            ? { runtimeProxy: this.#activeProxy.payload }
+            : {}),
+        });
+      } catch (error) {
+        this.#ctx?.log.warn("computer_daemon.attach_failed", {
+          error: String(error),
+        });
+        if (
+          this.#stopping ||
+          attemptCancelled() ||
+          generation !== this.#launchGeneration
+        ) {
+          return { outcome: "aborted" };
+        }
+        return { outcome: "fallback" };
       }
-      buffered.push(line);
-      const parsed = parseStatusFrame(line);
-      if (parsed) finishFirst(parsed);
-    });
-    attached.onExit(() => {
-      if (!settledFirst) finishFirst(undefined);
-    });
-    if (this.#options.permissions && this.#options.attachSocket) {
-      this.#send(attached, { type: "hello", features: DAEMON_FEATURES });
-    }
-
-    const firstStatus = await firstStatusPromise;
-    if (
-      this.#stopping ||
-      this.#child ||
-      generation !== this.#launchGeneration
-    ) {
-      await attached.detach?.();
-      return { outcome: "aborted" };
-    }
-    if (!firstStatus) {
-      this.#ctx?.log.warn("computer_daemon.attach_timeout", {
-        socket: socketPath,
-      });
-      await attached.detach?.();
-      return { outcome: "fallback" };
-    }
-    const reportedComputerId = firstStatus.computer_id?.trim() ?? "";
-    if (!reportedComputerId) {
-      this.#ctx?.log.warn("computer_daemon.attach_missing_computer_id", {
-        expected_computer_id: computerId,
-      });
-      await attached.detach?.();
-      if (this.#stopping || generation !== this.#launchGeneration) {
-        return { outcome: "aborted" };
+      if (!attached) {
+        if (
+          this.#stopping ||
+          attemptCancelled() ||
+          generation !== this.#launchGeneration
+        ) {
+          return { outcome: "aborted" };
+        }
+        return { outcome: "fallback" };
       }
-      return { outcome: "fallback" };
-    }
-    if (reportedComputerId !== computerId) {
-      this.#ctx?.log.info("computer_daemon.attach_computer_mismatch", {
-        daemon_computer_id: reportedComputerId,
-        expected_computer_id: computerId,
-      });
-      await this.#terminateHandle(attached, {
-        shutdownReason: "computer_changed",
-      });
-      if (this.#stopping || generation !== this.#launchGeneration) {
-        return { outcome: "aborted" };
-      }
-      return { outcome: "fallback" };
-    }
-    const minProtocol =
-      this.#options.minBridgeProtocolVersion ??
-      MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION;
-    const reportedProtocol = firstStatus.bridge_protocol_version ?? 0;
-    if (reportedProtocol < minProtocol) {
-      this.#ctx?.log.warn("computer_daemon.attach_protocol_incompatible", {
-        daemon_protocol: reportedProtocol,
-        min_protocol: minProtocol,
-      });
-      await attached.detach?.();
-      if (this.#stopping || generation !== this.#launchGeneration) {
-        return { outcome: "aborted" };
-      }
-      return { outcome: "fallback" };
-    }
-
-    this.#child = attached;
-    this.#startedAt = Date.now();
-    this.#pendingBinaryRotation = false;
-    this.#attachedAppVersion = firstStatus.app_version?.trim() || undefined;
-    this.#attachedExecutablePath = isSafeExecutablePath(
-      firstStatus.executable_path,
-    )
-      ? firstStatus.executable_path
-      : undefined;
-    this.#attachedBridgeProtocolVersion = reportedProtocol;
-    this.#attachedPid = firstStatus.pid;
-    this.#wireChildExit(attached);
-    this.#ctx?.bus.emit("computer.bridge_connected");
-    liveForward = true;
-    for (const line of buffered.splice(0)) {
-      if (this.#child !== attached) break;
-      this.#handleChildLine(attached, line);
-    }
-    if (this.#child !== attached || this.#stopping) {
-      return { outcome: "aborted" };
-    }
-    this.#ctx?.log.info("computer_daemon.attached", {
-      pid: firstStatus.pid,
-      app_version: firstStatus.app_version,
-      active_operations: this.#running,
-      active_model_invokes: this.#modelInvokes,
-      bridge_protocol_version: reportedProtocol,
-    });
-
-    const keptActiveOperations = Math.max(
-      0,
-      Math.trunc(
-        typeof firstStatus.active_operations === "number" &&
-          Number.isFinite(firstStatus.active_operations)
-          ? firstStatus.active_operations
-          : this.#running,
-      ),
-    );
-    this.#lastAttachTelemetry = {
-      attached: true,
-      detachedDaemonsKept: 1,
-      keptActiveOperations,
-      pendingBinaryRotation: false,
-      recordedAt: new Date().toISOString(),
-    };
-    // Notify startup callers (LocalServer / BundleStore) immediately once
-    // live active work counts are known, before hashing the ~80MB binary.
-    onStatusAttached?.();
-
-    // Push a live runtime proxy relay over Desktop Bridge immediately so an
-    // attached daemon surviving a Desktop restart or connect-timeout never
-    // remains pinned to a closed loopback proxy port.
-    if (
-      this.#env !== undefined &&
-      this.#options.resolveProxy &&
-      !isDesktopAirgapEnabled()
-    ) {
-      await this.#syncRuntimeProxyForChild(attached, firstStatus.pid);
+      const shouldInspectStandalone = kind === "standalone" && !this.#stopping;
       if (
-        this.#child !== attached ||
         this.#stopping ||
-        generation !== this.#launchGeneration
+        (!shouldInspectStandalone &&
+          (this.#child ||
+            attemptCancelled() ||
+            generation !== this.#launchGeneration))
       ) {
+        await attached.detach?.();
         return { outcome: "aborted" };
       }
-    }
 
-    const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
-    if (
-      outdated &&
-      this.#child === attached &&
-      !this.#stopping &&
-      generation === this.#launchGeneration
-    ) {
-      this.#pendingBinaryRotation = true;
-      this.#ctx?.log.info("computer_daemon.binary_rotation_pending", {
-        running: this.#running,
-        model_invokes: this.#modelInvokes,
-        daemon_pid: firstStatus.pid,
-        daemon_version: firstStatus.app_version,
-        expected_version: this.#expectedAppVersion,
-      });
-      this.#ctx?.bus.emit("computer.binary_rotation_pending");
-      if (!this.#options.deferBinaryRotationToCoordinator) {
-        this.#requestRestart(true, { waitForModelInvokes: true });
+      const buffered: string[] = [];
+      let liveForward = false;
+      let attachedProcessExited = false;
+      let firstFrameOutcome: "status" | "timeout" | "closed" | undefined;
+      let resolveFirst!: (status: ParsedDaemonStatus | undefined) => void;
+      const firstStatusPromise = new Promise<ParsedDaemonStatus | undefined>(
+        (resolve) => {
+          resolveFirst = resolve;
+        },
+      );
+      let settledFirst = false;
+      const abortOnStop = (): void => {
+        finishFirst(undefined, "closed");
+      };
+      const finishFirst = (
+        status: ParsedDaemonStatus | undefined,
+        outcome: "status" | "timeout" | "closed",
+      ): void => {
+        if (settledFirst) return;
+        settledFirst = true;
+        firstFrameOutcome = outcome;
+        clearTimeout(statusTimer);
+        this.#abortPendingAttachStatusWaits.delete(abortOnStop);
+        resolveFirst(status);
+      };
+      this.#abortPendingAttachStatusWaits.add(abortOnStop);
+      const statusTimeoutMs =
+        this.#options.attachStatusTimeoutMs ?? ATTACH_STATUS_TIMEOUT_MS;
+      const statusTimer = setTimeout(
+        () => finishFirst(undefined, "timeout"),
+        statusTimeoutMs,
+      );
+      statusTimer.unref?.();
+
+      if (typeof attached.onProcessExit === "function") {
+        attached.onProcessExit(() => {
+          attachedProcessExited = true;
+          if (!settledFirst) finishFirst(undefined, "closed");
+        });
       }
+      if (kind === "managed" && cancellation?.cancelSignal) {
+        void cancellation.cancelSignal.then(() => {
+          if (!settledFirst) finishFirst(undefined, "timeout");
+        });
+      }
+
+      attached.onLine((line) => {
+        if (liveForward) {
+          this.#handleChildLine(attached, line);
+          return;
+        }
+        buffered.push(line);
+        const parsed = parseStatusFrame(line);
+        if (parsed) finishFirst(parsed, "status");
+      });
+      attached.onExit(() => {
+        if (!settledFirst) finishFirst(undefined, "closed");
+      });
+      if (this.#options.permissions && this.#options.attachSocket) {
+        this.#send(attached, { type: "hello", features: DAEMON_FEATURES });
+      }
+
+      const isAttachedConfirmedExited = (): boolean => {
+        if (typeof attached.onProcessExit === "function") {
+          return attachedProcessExited;
+        }
+        const knownPid = isSafeKillableChildPid(attached.pid)
+          ? attached.pid
+          : undefined;
+        return knownPid !== undefined && isProcessExited(knownPid);
+      };
+
+      const firstStatus = await firstStatusPromise;
+      if (
+        this.#stopping ||
+        this.#child ||
+        attemptCancelled() ||
+        generation !== this.#launchGeneration ||
+        standaloneCancelled() ||
+        (kind === "standalone" &&
+          this.#ctx !== undefined &&
+          !this.#isStandaloneGatewayMode(this.#ctx.config.get()))
+      ) {
+        const cancelledComputerId = firstStatus?.computer_id?.trim() ?? "";
+        if (
+          !this.#stopping &&
+          cancelledComputerId === STANDALONE_GATEWAY_RUNNER_ID
+        ) {
+          const entry = this.#trackStandaloneChild(attached, {
+            origin: "attached",
+            pid: firstStatus?.pid ?? attached.pid,
+          });
+          if (this.#standaloneStopActive === 0) {
+            await this.#terminateStandaloneEntry(
+              entry,
+              this.#standaloneStopReason ?? "standalone_rollback",
+            ).catch(() => undefined);
+          }
+        } else {
+          if (
+            !this.#stopping &&
+            kind === "standalone" &&
+            !cancelledComputerId &&
+            !isAttachedConfirmedExited()
+          ) {
+            const unconfirmedReason =
+              firstFrameOutcome === "timeout"
+                ? "Timed out waiting for standalone gateway daemon initial status frame; daemon exit is unconfirmed."
+                : "Standalone gateway attachment ended before confirming daemon identity or OS process exit.";
+            this.#ctx?.log.warn(
+              "computer_daemon.standalone_attach_unconfirmed",
+              {
+                socket: socketPath,
+                outcome: firstFrameOutcome,
+              },
+            );
+            this.#recordUnconfirmedStandaloneAttach({
+              reason: unconfirmedReason,
+              child: attached,
+              pid: attached.pid,
+            });
+          }
+          await attached.detach?.();
+        }
+        return { outcome: "aborted" };
+      }
+      if (!firstStatus) {
+        this.#ctx?.log.warn("computer_daemon.attach_timeout", {
+          socket: socketPath,
+        });
+        if (kind === "standalone" && !isAttachedConfirmedExited()) {
+          this.#recordUnconfirmedStandaloneAttach({
+            reason:
+              firstFrameOutcome === "timeout"
+                ? "Timed out waiting for standalone gateway daemon initial status frame; daemon exit is unconfirmed."
+                : "Standalone gateway attachment closed before confirming daemon identity or OS process exit.",
+            child: attached,
+            pid: attached.pid,
+          });
+          await attached.detach?.();
+          return { outcome: "aborted" };
+        }
+        await attached.detach?.();
+        return { outcome: "fallback" };
+      }
+      const reportedComputerId = firstStatus.computer_id?.trim() ?? "";
+      if (!reportedComputerId) {
+        this.#ctx?.log.warn("computer_daemon.attach_missing_computer_id", {
+          expected_computer_id: computerId,
+        });
+        if (kind === "standalone" && !isAttachedConfirmedExited()) {
+          this.#recordUnconfirmedStandaloneAttach({
+            reason:
+              "Standalone gateway attachment received status without computer_id; daemon identity and exit are unconfirmed.",
+            child: attached,
+            pid: firstStatus.pid ?? attached.pid,
+          });
+          await attached.detach?.();
+          return { outcome: "aborted" };
+        }
+        await attached.detach?.();
+        if (
+          this.#stopping ||
+          generation !== this.#launchGeneration ||
+          standaloneCancelled()
+        ) {
+          return { outcome: "aborted" };
+        }
+        return { outcome: "fallback" };
+      }
+      if (reportedComputerId !== computerId) {
+        this.#ctx?.log.info("computer_daemon.attach_computer_mismatch", {
+          daemon_computer_id: reportedComputerId,
+          expected_computer_id: computerId,
+        });
+        if (reportedComputerId === STANDALONE_GATEWAY_RUNNER_ID) {
+          const entry = this.#trackStandaloneChild(attached, {
+            origin: "attached",
+            pid: firstStatus.pid ?? attached.pid,
+          });
+          try {
+            await this.#terminateStandaloneEntry(entry, "computer_changed");
+          } catch (error) {
+            this.#ctx?.log.warn(
+              "computer_daemon.standalone_mismatch_stop_failed",
+              {
+                error: error instanceof Error ? error.message : String(error),
+              },
+            );
+            return { outcome: "aborted" };
+          }
+        } else {
+          await this.#terminateHandle(attached, {
+            shutdownReason: "computer_changed",
+          });
+        }
+        if (
+          this.#stopping ||
+          generation !== this.#launchGeneration ||
+          standaloneCancelled()
+        ) {
+          return { outcome: "aborted" };
+        }
+        return { outcome: "fallback" };
+      }
+      const minProtocol =
+        this.#options.minBridgeProtocolVersion ??
+        MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION;
+      const reportedProtocol = firstStatus.bridge_protocol_version ?? 0;
+      if (reportedProtocol < minProtocol) {
+        this.#ctx?.log.warn("computer_daemon.attach_protocol_incompatible", {
+          daemon_protocol: reportedProtocol,
+          min_protocol: minProtocol,
+        });
+        if (reportedComputerId === STANDALONE_GATEWAY_RUNNER_ID) {
+          const entry = this.#trackStandaloneChild(attached, {
+            origin: "attached",
+            pid: firstStatus.pid ?? attached.pid,
+          });
+          entry.bridgeClosed = true;
+          await attached.detach?.();
+          return { outcome: "aborted" };
+        }
+        await attached.detach?.();
+        if (
+          this.#stopping ||
+          generation !== this.#launchGeneration ||
+          standaloneCancelled()
+        ) {
+          return { outcome: "aborted" };
+        }
+        return { outcome: "fallback" };
+      }
+
+      this.#child = attached;
+      this.#childKind = kind;
+      this.#daemonInstanceGeneration += 1;
+      this.#observedDaemonMode =
+        kind === "standalone" || firstStatus.gateway_state === "gateway_only"
+          ? "gateway_only"
+          : undefined;
+      this.#observedDaemonModeEpoch += 1;
+      if (kind === "standalone") {
+        this.#trackStandaloneChild(attached, {
+          origin: "attached",
+          pid: firstStatus.pid ?? attached.pid,
+        });
+        pendingStandalone?.finish();
+      }
+      this.#startedAt = Date.now();
+      this.#pendingBinaryRotation = false;
+      this.#attachedAppVersion = firstStatus.app_version?.trim() || undefined;
+      this.#attachedExecutablePath = isSafeExecutablePath(
+        firstStatus.executable_path,
+      )
+        ? firstStatus.executable_path
+        : undefined;
+      this.#attachedBridgeProtocolVersion = reportedProtocol;
+      this.#attachedPid = firstStatus.pid;
+      this.#wireChildExit(attached, kind);
+      this.#ctx?.bus.emit("computer.bridge_connected");
+      liveForward = true;
+      for (const line of buffered.splice(0)) {
+        if (this.#child !== attached) break;
+        this.#handleChildLine(attached, line);
+      }
+      if (this.#child !== attached || this.#stopping) {
+        return { outcome: "aborted" };
+      }
+      this.#ctx?.log.info("computer_daemon.attached", {
+        pid: firstStatus.pid,
+        app_version: firstStatus.app_version,
+        active_operations: this.#running,
+        active_model_invokes: this.#modelInvokes,
+        bridge_protocol_version: reportedProtocol,
+      });
+
+      const keptActiveOperations = Math.max(
+        0,
+        Math.trunc(
+          typeof firstStatus.active_operations === "number" &&
+            Number.isFinite(firstStatus.active_operations)
+            ? firstStatus.active_operations
+            : this.#running,
+        ),
+      );
+      this.#lastAttachTelemetry = {
+        attached: true,
+        detachedDaemonsKept: 1,
+        keptActiveOperations,
+        pendingBinaryRotation: false,
+        recordedAt: new Date().toISOString(),
+      };
+      // Notify startup callers (LocalServer / BundleStore) immediately once
+      // live active work counts are known, before hashing the ~80MB binary.
+      onStatusAttached?.();
+
+      // Push a live runtime proxy relay over Desktop Bridge immediately so an
+      // attached daemon surviving a Desktop restart or connect-timeout never
+      // remains pinned to a closed loopback proxy port.
+      if (
+        this.#env !== undefined &&
+        this.#options.resolveProxy &&
+        !isDesktopAirgapEnabled()
+      ) {
+        await this.#syncRuntimeProxyForChild(attached, firstStatus.pid);
+        if (
+          this.#child !== attached ||
+          this.#stopping ||
+          generation !== this.#launchGeneration
+        ) {
+          return { outcome: "aborted" };
+        }
+      }
+
+      const outdated = await this.#isAttachedBinaryOutdated(firstStatus);
+      if (
+        outdated &&
+        this.#child === attached &&
+        !this.#stopping &&
+        generation === this.#launchGeneration
+      ) {
+        this.#pendingBinaryRotation = true;
+        this.#ctx?.log.info("computer_daemon.binary_rotation_pending", {
+          running: this.#running,
+          model_invokes: this.#modelInvokes,
+          daemon_pid: firstStatus.pid,
+          daemon_version: firstStatus.app_version,
+          expected_version: this.#expectedAppVersion,
+        });
+        this.#ctx?.bus.emit("computer.binary_rotation_pending");
+        if (!this.#options.deferBinaryRotationToCoordinator) {
+          this.#requestRestart(true, {
+            waitForModelInvokes: true,
+            origin: "binary_rotation",
+          });
+        }
+      }
+      this.#lastAttachTelemetry = {
+        attached: true,
+        detachedDaemonsKept: 1,
+        keptActiveOperations,
+        pendingBinaryRotation: this.#pendingBinaryRotation,
+        recordedAt: new Date().toISOString(),
+      };
+      return { outcome: "attached", child: attached };
+    } finally {
+      pendingStandalone?.finish();
     }
-    this.#lastAttachTelemetry = {
-      attached: true,
-      detachedDaemonsKept: 1,
-      keptActiveOperations,
-      pendingBinaryRotation: this.#pendingBinaryRotation,
-      recordedAt: new Date().toISOString(),
-    };
-    return { outcome: "attached", child: attached };
   }
 
   async #launch(options?: {
     readonly allowAttach?: boolean;
     readonly throwOnFailure?: boolean;
-  }): Promise<number | undefined> {
+    readonly isCancelled?: () => boolean;
+    readonly cancelSignal?: Promise<void>;
+    readonly onLaunchGeneration?: (generation: number) => void;
+  }): Promise<LaunchOutcome> {
     const generation = ++this.#launchGeneration;
-    if (this.#closingDriver) await this.#closingDriver;
-    if (
-      this.#stopping ||
-      this.#child ||
-      this.#driver ||
-      !this.#env ||
-      generation !== this.#launchGeneration
-    ) {
-      if (options?.throwOnFailure && !this.#child) {
-        throw new Error(
-          this.#stopping
-            ? "Local Computer Daemon is stopping"
-            : "Local Computer Daemon launch preconditions were not satisfied",
-        );
-      }
-      return;
-    }
-    const ctx = this.#ctx!;
-    let child: DaemonChild;
-    let startingDriver: HostDriver | undefined;
-    let closeProxy: (() => void) | undefined;
-    let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
+    options?.onLaunchGeneration?.(generation);
+    const standaloneGen = this.#standaloneGeneration;
+    const isCancelled = (): boolean => options?.isCancelled?.() === true;
+    let pendingStandalone:
+      | {
+          readonly op: PendingStandaloneOperation;
+          readonly finish: () => void;
+        }
+      | undefined =
+      this.#ctx && this.#isStandaloneGatewayMode(this.#ctx.config.get())
+        ? this.#beginPendingStandalone("launch")
+        : undefined;
     try {
-      let config = ctx.config.get();
-      const standalone = this.#isStandaloneGatewayMode(config);
-      let credential: ComputerCredential | undefined;
-      if (!standalone) {
-        if (!config.computerId || !config.tenantId) {
-          this.#setConnection("disconnected");
-          this.#setState("stopped");
-          if (options?.throwOnFailure)
-            throw new Error("Local Computer Daemon is not enrolled");
-          return;
+      if (this.#closingDriver) await this.#closingDriver;
+      if (
+        this.#stopping ||
+        this.#child ||
+        this.#driver ||
+        !this.#env ||
+        isCancelled() ||
+        generation !== this.#launchGeneration
+      ) {
+        if (options?.throwOnFailure && !this.#child) {
+          throw new Error(
+            this.#stopping
+              ? "Local Computer Daemon is stopping"
+              : "Local Computer Daemon launch preconditions were not satisfied",
+          );
         }
-        credential = this.#options.credentials.read();
-        if (credential?.computerId !== config.computerId) {
-          // Reconnecting this computer stores a new credential.
-          ctx.log.warn("computer_daemon.no_credential");
-          this.#setConnection("auth_failed");
-          this.#setState("stopped");
-          if (options?.throwOnFailure)
-            throw new Error(
-              "Local Computer Daemon credentials are unavailable",
-            );
-          return;
-        }
+        return { kind: "skipped" };
       }
-      const socketPath = this.desktopSocketPath();
-      if (socketPath && options?.allowAttach !== false) {
-        const attachId = standalone
-          ? STANDALONE_GATEWAY_RUNNER_ID
-          : config.computerId!;
-        const attached = await this.#tryAttachExistingDaemon(
-          socketPath,
-          attachId,
-          generation,
-        );
-        if (attached.outcome !== "fallback") return;
-      }
-      if (!standalone && this.#options.reconcileLocalmodelsRuntime) {
-        const rawEnv = { ...this.#env, ...(this.#extraEnv ?? {}) };
-        try {
-          await this.#options.reconcileLocalmodelsRuntime(ctx, rawEnv);
-        } catch (error) {
-          ctx.log.warn("computer_daemon.localmodels_reconcile_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
+      const ctx = this.#ctx!;
+      let child: DaemonChild;
+      let kit: ComputerDaemonOptions["localmodelsKit"];
+      let launchKind: DaemonInstanceKind = "managed";
+      let startingDriver: HostDriver | undefined;
+      let closeProxy: (() => void) | undefined;
+      let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
+      let launchedGatewayOnly = false;
+      try {
+        let config = ctx.config.get();
+        let standalone = this.#isStandaloneGatewayMode(config);
+        launchKind = standalone ? "standalone" : "managed";
+        if (standalone && !pendingStandalone) {
+          pendingStandalone = this.#beginPendingStandalone("launch");
+        } else if (!standalone && pendingStandalone) {
+          pendingStandalone.finish();
+          pendingStandalone = undefined;
         }
-        if (
-          this.#stopping ||
-          this.#child ||
-          this.#driver ||
-          generation !== this.#launchGeneration
-        )
-          return;
-        config = ctx.config.get();
-        if (!config.computerId || !config.tenantId) {
-          this.#setConnection("disconnected");
-          this.#setState("stopped");
-          return;
+        if (standalone && standaloneGen !== this.#standaloneGeneration) {
+          return { kind: "skipped" };
         }
-      }
-      let env = this.#launchEnvironment(this.#env, config);
-      this.#launchedKitChannel = resolveConfiguredKitChannel(
-        config.updateChannel,
-        env,
-      );
-      if (isDesktopAirgapEnabled()) {
-        env = applyAirgapChildEnv(env, true) as Record<string, string>;
-      } else if (!standalone && this.#options.resolveProxy && credential) {
-        const startedAt = Date.now();
-        const directUrls = [
-          credential.gatewayUrl,
-          ...(config.serverUrl ? [config.serverUrl] : []),
-        ];
-        const proxy = await openDaemonProxy(
-          env,
-          this.#options.resolveProxy,
-          directUrls,
-        );
-        closeProxy = proxy.close;
-        proxyPayload = extractDesktopRuntimeProxy(proxy.env, env);
-        if (
-          this.#stopping ||
-          this.#child ||
-          this.#driver ||
-          generation !== this.#launchGeneration
-        )
-          return;
-        ctx.log.info("computer_daemon.system_proxy", {
-          source: proxy.source,
-          ms: Date.now() - startedAt,
+        if (!standalone && this.#pendingStandaloneOps.size > 0) {
+          const pendingOutcome =
+            await this.#awaitAndDrainPendingStandaloneForManaged({
+              shutdownReason: "computer_changed",
+              isCancelled: () =>
+                isCancelled() || generation !== this.#launchGeneration,
+              ...(options?.cancelSignal
+                ? { cancelSignal: options.cancelSignal }
+                : {}),
+            });
+          if (
+            pendingOutcome === "cancelled" ||
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            isCancelled() ||
+            generation !== this.#launchGeneration
+          ) {
+            return { kind: "skipped" };
+          }
+          config = ctx.config.get();
+          standalone = this.#isStandaloneGatewayMode(config);
+          launchKind = standalone ? "standalone" : "managed";
+          if (standalone) {
+            return { kind: "skipped" };
+          }
+        }
+        const entryBarrier = this.#reconcileStandaloneBarrier({
+          allowActiveStandalone: standalone,
+          ...(pendingStandalone
+            ? { ignorePendingOp: pendingStandalone.op }
+            : {}),
         });
-        env = mergeCaseInsensitiveEnv(env, proxy.env);
-      }
-      if (this.#options.devLocalmodels) {
-        await ensureDevLocalmodelsDirectories(env);
-        if (
-          this.#stopping ||
-          this.#child ||
-          this.#driver ||
-          generation !== this.#launchGeneration
-        )
-          return;
-      }
-      let activeLingerHome: string | undefined;
-      if (!standalone) {
-        // Resolve activeLingerHome BEFORE starting any embedded driver or writing
-        // config.json, and re-verify launch validity immediately after awaiting
-        // so a stop()/restart arriving during async home resolution never writes
-        // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
-        // path free of extra microtask ticks for synchronous fake-timer callers.
-        const maybeActiveHome = this.#options.resolveLingerHome?.();
-        if (
-          typeof maybeActiveHome === "string" ||
-          maybeActiveHome === undefined
-        ) {
-          activeLingerHome = maybeActiveHome;
-        } else {
-          activeLingerHome = await maybeActiveHome;
+        if (entryBarrier) {
+          ctx.log.warn(
+            "computer_daemon.launch_blocked_unconfirmed_standalone",
+            {
+              reason: entryBarrier,
+            },
+          );
+          this.#setConnection("disconnected");
+          this.#setState("stopped");
+          if (options?.throwOnFailure) {
+            throw new Error(entryBarrier);
+          }
+          return { kind: "skipped" };
+        }
+        let credential: ComputerCredential | undefined;
+        if (!standalone) {
+          if (!config.computerId || !config.tenantId) {
+            this.#setConnection("disconnected");
+            this.#setState("stopped");
+            if (options?.throwOnFailure)
+              throw new Error("Local Computer Daemon is not enrolled");
+            return { kind: "skipped" };
+          }
+          credential = this.#options.credentials.read();
+          if (credential?.computerId !== config.computerId) {
+            // Reconnecting this computer stores a new credential.
+            ctx.log.warn("computer_daemon.no_credential");
+            this.#setConnection("auth_failed");
+            this.#setState("stopped");
+            if (options?.throwOnFailure)
+              throw new Error(
+                "Local Computer Daemon credentials are unavailable",
+              );
+            return { kind: "skipped" };
+          }
+        }
+        const socketPath = this.desktopSocketPath();
+        if (socketPath && options?.allowAttach !== false) {
+          const attachId = standalone
+            ? STANDALONE_GATEWAY_RUNNER_ID
+            : config.computerId!;
+          const attached = await this.#tryAttachExistingDaemon(
+            socketPath,
+            attachId,
+            generation,
+            launchKind,
+            standalone ? standaloneGen : undefined,
+            undefined,
+            {
+              isCancelled,
+              ...(options?.cancelSignal
+                ? { cancelSignal: options.cancelSignal }
+                : {}),
+            },
+          );
+          if (attached.outcome !== "fallback") {
+            return attached.outcome === "attached"
+              ? { kind: "attached" }
+              : { kind: "skipped" };
+          }
           if (
             this.#stopping ||
             this.#child ||
             this.#driver ||
-            generation !== this.#launchGeneration
-          ) {
-            return;
-          }
-          config = ctx.config.get();
-          if (
-            !config.computerId ||
-            !config.tenantId ||
-            this.#options.credentials.read()?.token !== credential!.token
-          ) {
-            return;
-          }
-        }
-        if (this.#options.createEmbeddedDriver) {
-          const selected = (): boolean => {
-            const current = ctx.config.get();
-            return (
-              this.#driver === driver &&
-              !this.#stopping &&
-              current.computerId === config.computerId &&
-              current.tenantId === config.tenantId
-            );
-          };
-          const driver = this.#options.createEmbeddedDriver(selected);
-          startingDriver = driver;
-          this.#driver = driver;
-          await driver.start(ctx);
-          if (this.#driver !== driver) return;
-          if (
-            !selected() ||
+            isCancelled() ||
             generation !== this.#launchGeneration ||
-            this.#options.credentials.read()?.token !== credential!.token
+            (standalone && standaloneGen !== this.#standaloneGeneration)
           ) {
-            await this.#closeDriver();
-            return;
+            return { kind: "skipped" };
           }
         }
-      }
-      const configFile = standalone
-        ? this.#writeStandaloneConfig(config, env)
-        : this.#writeConfig(config, credential!, env, activeLingerHome);
-      this.#setState("starting");
-      this.#setConnection("connecting");
-      this.#startedAt = Date.now();
-      this.#pendingBinaryRotation = false;
-      this.#attachedAppVersion = undefined;
-      this.#attachedExecutablePath = undefined;
-      this.#attachedBridgeProtocolVersion = undefined;
-      this.#attachedPid = undefined;
-      this.#observedExecutablePath = undefined;
-      this.#observedBridgeProtocolVersion = undefined;
-      this.#observedAppVersion = undefined;
-      this.#resolvePendingDrainAcksUnconfirmed();
-      const spawnFn = this.#spawnOverride ?? this.#options.spawn;
-      const launchEnv = standalone
-        ? { ...env }
-        : {
-            ...env,
-            [TOKEN_ENV]: credential!.token,
-          };
-      const tokenPath = socketPath
-        ? this.desktopTokenPath(socketPath)
-        : undefined;
-      const gatewayOnly =
-        standalone ||
-        Boolean(
-          this.#options.initialGatewayOnly?.() ||
-          ctx.config.get().appMode === "gateway",
+        if (!standalone && this.#options.reconcileLocalmodelsRuntime) {
+          const rawEnv = { ...this.#env, ...(this.#extraEnv ?? {}) };
+          try {
+            await this.#options.reconcileLocalmodelsRuntime(ctx, rawEnv);
+          } catch (error) {
+            ctx.log.warn("computer_daemon.localmodels_reconcile_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          if (
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            isCancelled() ||
+            generation !== this.#launchGeneration
+          )
+            return { kind: "skipped" };
+          config = ctx.config.get();
+          if (!config.computerId || !config.tenantId) {
+            this.#setConnection("disconnected");
+            this.#setState("stopped");
+            return { kind: "skipped" };
+          }
+        }
+        let env = this.#launchEnvironment(this.#env, config);
+        this.#launchedKitChannel = resolveConfiguredKitChannel(
+          config.updateChannel,
+          env,
         );
-      child = socketPath
-        ? spawnFn(configFile, launchEnv, {
-            desktopSocket: socketPath,
-            ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
-            ...(gatewayOnly ? { gatewayOnly: true } : {}),
-            ...(standalone ? { standaloneGateway: true } : {}),
-          })
-        : spawnFn(
-            configFile,
-            launchEnv,
-            gatewayOnly || standalone
-              ? {
-                  ...(gatewayOnly ? { gatewayOnly: true } : {}),
-                  ...(standalone ? { standaloneGateway: true } : {}),
-                }
-              : undefined,
+        if (isDesktopAirgapEnabled()) {
+          env = applyAirgapChildEnv(env, true) as Record<string, string>;
+        } else if (!standalone && this.#options.resolveProxy && credential) {
+          const startedAt = Date.now();
+          const directUrls = [
+            credential.gatewayUrl,
+            ...(config.serverUrl ? [config.serverUrl] : []),
+          ];
+          const proxy = await openDaemonProxy(
+            env,
+            this.#options.resolveProxy,
+            directUrls,
           );
-      const childPid = positiveChildPid(child.pid);
-      if (closeProxy) {
-        if (child.onProcessExit) {
-          const ownedClose = closeProxy;
-          const previousProxy = this.#activeProxy;
-          this.#activeProxy = {
-            close: ownedClose,
-            payload: proxyPayload ?? {},
-            ...(childPid !== undefined ? { pid: childPid } : {}),
-          };
-          previousProxy?.close();
-          child.onProcessExit(() => {
+          closeProxy = proxy.close;
+          proxyPayload = extractDesktopRuntimeProxy(proxy.env, env);
+          if (
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            isCancelled() ||
+            generation !== this.#launchGeneration
+          )
+            return { kind: "skipped" };
+          ctx.log.info("computer_daemon.system_proxy", {
+            source: proxy.source,
+            ms: Date.now() - startedAt,
+          });
+          env = mergeCaseInsensitiveEnv(env, proxy.env);
+        }
+        if (this.#options.devLocalmodels) {
+          await ensureDevLocalmodelsDirectories(env);
+          if (
+            this.#stopping ||
+            this.#child ||
+            this.#driver ||
+            isCancelled() ||
+            generation !== this.#launchGeneration ||
+            (standalone && standaloneGen !== this.#standaloneGeneration)
+          )
+            return { kind: "skipped" };
+        }
+        let activeLingerHome: string | undefined;
+        if (!standalone) {
+          // Resolve activeLingerHome BEFORE starting any embedded driver or writing
+          // config.json, and re-verify launch validity immediately after awaiting
+          // so a stop()/restart arriving during async home resolution never writes
+          // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
+          // path free of extra microtask ticks for synchronous fake-timer callers.
+          const maybeActiveHome = this.#options.resolveLingerHome?.();
+          if (
+            typeof maybeActiveHome === "string" ||
+            maybeActiveHome === undefined
+          ) {
+            activeLingerHome = maybeActiveHome;
+          } else {
+            activeLingerHome = await maybeActiveHome;
             if (
-              this.#activeProxy &&
-              (this.#activeProxy.close === ownedClose ||
-                (childPid !== undefined && this.#activeProxy.pid === childPid))
+              this.#stopping ||
+              this.#child ||
+              this.#driver ||
+              isCancelled() ||
+              generation !== this.#launchGeneration
             ) {
+              return { kind: "skipped" };
+            }
+            config = ctx.config.get();
+            if (
+              !config.computerId ||
+              !config.tenantId ||
+              this.#options.credentials.read()?.token !== credential!.token
+            ) {
+              return { kind: "skipped" };
+            }
+          }
+          if (this.#options.createEmbeddedDriver) {
+            if (isCancelled() || generation !== this.#launchGeneration) {
+              return { kind: "skipped" };
+            }
+            const selected = (): boolean => {
+              const current = ctx.config.get();
+              return (
+                this.#driver === driver &&
+                !this.#stopping &&
+                !isCancelled() &&
+                generation === this.#launchGeneration &&
+                current.computerId === config.computerId &&
+                current.tenantId === config.tenantId
+              );
+            };
+            const driver = this.#options.createEmbeddedDriver(selected);
+            startingDriver = driver;
+            this.#driver = driver;
+            await driver.start(ctx);
+            if (this.#driver !== driver) return { kind: "skipped" };
+            if (
+              !selected() ||
+              isCancelled() ||
+              generation !== this.#launchGeneration ||
+              this.#options.credentials.read()?.token !== credential!.token
+            ) {
+              await this.#closeDriver(driver);
+              return { kind: "skipped" };
+            }
+          }
+        }
+        if (
+          this.#stopping ||
+          this.#child ||
+          isCancelled() ||
+          generation !== this.#launchGeneration ||
+          (standalone && standaloneGen !== this.#standaloneGeneration)
+        ) {
+          if (startingDriver) {
+            await this.#closeDriver(startingDriver);
+          }
+          return { kind: "skipped" };
+        }
+        const preSpawnBarrier = this.#reconcileStandaloneBarrier({
+          ...(pendingStandalone
+            ? { ignorePendingOp: pendingStandalone.op }
+            : {}),
+        });
+        if (preSpawnBarrier) {
+          if (startingDriver) {
+            await this.#closeDriver(startingDriver);
+          }
+          ctx.log.warn(
+            "computer_daemon.launch_blocked_unconfirmed_standalone",
+            {
+              reason: preSpawnBarrier,
+            },
+          );
+          this.#setConnection("disconnected");
+          this.#setState("stopped");
+          if (options?.throwOnFailure) {
+            throw new Error(preSpawnBarrier);
+          }
+          return { kind: "skipped" };
+        }
+        // A separately enrolled Computer owns its own model state and signed installer.
+        const state = env.LINGER_LOCALMODELS_STATE;
+        const { localmodelsKit } = this.#options;
+        if (
+          localmodelsKit &&
+          state &&
+          path.isAbsolute(state) &&
+          path.relative(
+            localmodelsStateDirectory(localmodelsKit.home),
+            state,
+          ) === ""
+        ) {
+          kit = localmodelsKit;
+        }
+        const configFile = standalone
+          ? this.#writeStandaloneConfig(config, env)
+          : this.#writeConfig(config, credential!, env, activeLingerHome);
+        this.#setState("starting");
+        this.#setConnection("connecting");
+        this.#startedAt = Date.now();
+        this.#pendingBinaryRotation = false;
+        this.#attachedAppVersion = undefined;
+        this.#attachedExecutablePath = undefined;
+        this.#attachedBridgeProtocolVersion = undefined;
+        this.#attachedPid = undefined;
+        this.#observedExecutablePath = undefined;
+        this.#observedBridgeProtocolVersion = undefined;
+        this.#observedAppVersion = undefined;
+        this.#resolvePendingDrainAcksUnconfirmed();
+        const spawnFn = this.#spawnOverride ?? this.#options.spawn;
+        const launchEnv = standalone
+          ? { ...env }
+          : {
+              ...env,
+              [TOKEN_ENV]: credential!.token,
+            };
+        const tokenPath = socketPath
+          ? this.desktopTokenPath(socketPath)
+          : undefined;
+        const gatewayOnly =
+          standalone ||
+          Boolean(
+            this.#options.initialGatewayOnly?.() ||
+            ctx.config.get().appMode === "gateway",
+          );
+        launchedGatewayOnly = gatewayOnly;
+        child = socketPath
+          ? spawnFn(configFile, launchEnv, {
+              desktopSocket: socketPath,
+              ...(tokenPath ? { desktopTokenPath: tokenPath } : {}),
+              ...(gatewayOnly ? { gatewayOnly: true } : {}),
+              ...(standalone ? { standaloneGateway: true } : {}),
+            })
+          : spawnFn(
+              configFile,
+              launchEnv,
+              gatewayOnly || standalone
+                ? {
+                    ...(gatewayOnly ? { gatewayOnly: true } : {}),
+                    ...(standalone ? { standaloneGateway: true } : {}),
+                  }
+                : undefined,
+            );
+        const childPid = positiveChildPid(child.pid);
+        if (closeProxy) {
+          if (child.onProcessExit) {
+            const ownedClose = closeProxy;
+            const previousProxy = this.#activeProxy;
+            this.#activeProxy = {
+              close: ownedClose,
+              payload: proxyPayload ?? {},
+              ...(childPid !== undefined ? { pid: childPid } : {}),
+            };
+            previousProxy?.close();
+            child.onProcessExit(() => {
+              if (
+                this.#activeProxy &&
+                (this.#activeProxy.close === ownedClose ||
+                  (childPid !== undefined &&
+                    this.#activeProxy.pid === childPid))
+              ) {
+                this.#closeActiveProxy();
+              }
+            });
+          } else {
+            child.onExit(closeProxy);
+          }
+        } else if (child.onProcessExit && childPid !== undefined) {
+          child.onProcessExit(() => {
+            if (this.#activeProxy?.pid === childPid) {
               this.#closeActiveProxy();
             }
           });
-        } else {
-          child.onExit(closeProxy);
         }
-      } else if (child.onProcessExit && childPid !== undefined) {
-        child.onProcessExit(() => {
-          if (this.#activeProxy?.pid === childPid) {
-            this.#closeActiveProxy();
+        closeProxy = undefined;
+      } catch (error) {
+        if (startingDriver) {
+          if (this.#driver !== startingDriver) {
+            return { kind: "skipped" };
           }
+          void this.#closeDriver(startingDriver);
+        }
+        if (
+          this.#stopping ||
+          isCancelled() ||
+          generation !== this.#launchGeneration ||
+          (launchKind === "standalone" &&
+            standaloneGen !== this.#standaloneGeneration)
+        ) {
+          return { kind: "skipped" };
+        }
+        this.#setConnection("disconnected");
+        // Node's invalid argument message can include a credential from env.
+        const reason =
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "ERR_INVALID_ARG_VALUE"
+            ? "Invalid daemon launch argument (ERR_INVALID_ARG_VALUE)"
+            : String(error);
+        this.#scheduleRetry(launchKind, reason, (delay) =>
+          ctx.log.warn("computer_daemon.launch_failed", {
+            error: reason,
+            restart_in_ms: delay,
+          }),
+        );
+        if (options?.throwOnFailure) throw new Error(reason, { cause: error });
+        return { kind: "skipped" };
+      } finally {
+        // Until spawn succeeds, even a superseded launch owns its listener.
+        closeProxy?.();
+      }
+      this.#child = child;
+      this.#childKind = launchKind;
+      this.#activeLocalmodelsKit = kit;
+      this.#daemonInstanceGeneration += 1;
+      this.#observedDaemonMode = launchedGatewayOnly ? "gateway_only" : "full";
+      this.#observedDaemonModeEpoch += 1;
+      if (launchKind === "standalone") {
+        this.#trackStandaloneChild(child, {
+          origin: "spawned",
+          pid: child.pid,
         });
       }
-      closeProxy = undefined;
-    } catch (error) {
-      if (startingDriver && this.#driver !== startingDriver) return;
-      void this.#closeDriver();
-      if (this.#stopping) return;
-      this.#setConnection("disconnected");
-      // Node's invalid argument message can include a credential from env.
-      const reason =
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ERR_INVALID_ARG_VALUE"
-          ? "Invalid daemon launch argument (ERR_INVALID_ARG_VALUE)"
-          : String(error);
-      this.#scheduleRetry(reason, (delay) =>
-        ctx.log.warn("computer_daemon.launch_failed", {
-          error: reason,
-          restart_in_ms: delay,
-        }),
-      );
-      if (options?.throwOnFailure) throw new Error(reason, { cause: error });
-      return;
+      pendingStandalone?.finish();
+      pendingStandalone = undefined;
+      const { permissions } = this.#options;
+      const features = [];
+      if (permissions) features.push("permissions.v1");
+      if (kit) features.push("localmodels.prepare.v1");
+      if (features.length) this.#send(child, { type: "hello", features });
+      child.onLine((line) => this.#handleChildLine(child, line));
+      this.#wireChildExit(child, launchKind);
+      ctx.bus.emit("computer.bridge_connected");
+      const launchedPid = positiveChildPid(child.pid);
+      return launchedPid !== undefined
+        ? { kind: "launched", pid: launchedPid }
+        : { kind: "launched" };
     } finally {
-      // Until spawn succeeds, even a superseded launch owns its listener.
-      closeProxy?.();
+      pendingStandalone?.finish();
     }
-    this.#child = child;
-    if (this.#options.permissions)
-      this.#send(child, { type: "hello", features: DAEMON_FEATURES });
-    child.onLine((line) => this.#handleChildLine(child, line));
-    this.#wireChildExit(child);
-    ctx.bus.emit("computer.bridge_connected");
-    return positiveChildPid(child.pid);
   }
 
   #handleChildLine(child: DaemonChild, line: string): void {
@@ -2924,6 +4445,7 @@ export class ComputerDaemonModule implements Module {
       blocked_count?: unknown;
       ok?: unknown;
       mode?: unknown;
+      daemon_mode?: unknown;
       running?: unknown;
       model_invokes?: unknown;
       version?: unknown;
@@ -2980,11 +4502,18 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     if (status.type === "daemon_mode.ack" && typeof status.id === "string") {
+      const normalizedMode =
+        typeof status.mode === "string" ? status.mode.trim() : "";
+      if (normalizedMode === "full" || normalizedMode === "gateway_only") {
+        this.#observedDaemonMode = normalizedMode;
+        this.#observedDaemonModeEpoch += 1;
+      }
       const resolve = this.#pendingDaemonModeAcks.get(status.id);
       if (resolve) {
         this.#pendingDaemonModeAcks.delete(status.id);
         resolve({
           ok: status.ok === true,
+          daemonGeneration: this.#daemonInstanceGeneration,
           ...(status.ok !== true ? { errorCode: "REJECTED" as const } : {}),
           ...(typeof status.mode === "string" ? { mode: status.mode } : {}),
           ...(typeof status.running === "number"
@@ -3027,6 +4556,23 @@ export class ComputerDaemonModule implements Module {
       }
       return;
     }
+    if (
+      status.type === "localmodels.prepare" &&
+      typeof status.id === "string" &&
+      this.#activeLocalmodelsKit
+    ) {
+      const response = { type: "localmodels.prepared", id: status.id };
+      void this.#activeLocalmodelsKit.prepareLocalmodelsKit().then(
+        (tool) => this.#send(child, { ...response, ok: true, ...tool }),
+        (error) => {
+          this.#ctx?.log.warn("computer_daemon.kit_prepare_failed", {
+            error: String(error),
+          });
+          this.#send(child, { ...response, ok: false });
+        },
+      );
+      return;
+    }
     if (status.type === "permission.request") {
       if (typeof status.id === "string")
         void this.#answer(child, {
@@ -3037,6 +4583,20 @@ export class ComputerDaemonModule implements Module {
       return;
     }
     if (status.type !== "status") return;
+    if (
+      status.daemon_mode === "full" ||
+      status.daemon_mode === "gateway_only"
+    ) {
+      if (this.#observedDaemonMode !== status.daemon_mode) {
+        this.#observedDaemonMode = status.daemon_mode;
+        this.#observedDaemonModeEpoch += 1;
+      }
+    } else if (status.gateway_state === "gateway_only") {
+      if (this.#observedDaemonMode !== "gateway_only") {
+        this.#observedDaemonMode = "gateway_only";
+        this.#observedDaemonModeEpoch += 1;
+      }
+    }
     this.#startFailures = 0;
     this.#setFailure(undefined);
     this.#setState("ready");
@@ -3115,16 +4675,15 @@ export class ComputerDaemonModule implements Module {
     this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
   }
 
-  #wireChildExit(child: DaemonChild): void {
+  #wireChildExit(child: DaemonChild, kind: DaemonInstanceKind): void {
     const ctx = this.#ctx!;
     child.onExit((code, reason) => {
       if (this.#child !== child) return;
-      this.#child = undefined;
+      this.#clearActiveChildIdentity();
       this.#pendingBinaryRotation = false;
       this.#attachedAppVersion = undefined;
       this.#attachedExecutablePath = undefined;
       this.#attachedBridgeProtocolVersion = undefined;
-      this.#attachedPid = undefined;
       if (reason !== DESKTOP_BRIDGE_CONNECT_TIMEOUT_REASON) {
         this.#closeActiveProxy();
       }
@@ -3132,6 +4691,7 @@ export class ComputerDaemonModule implements Module {
       this.#observedBridgeProtocolVersion = undefined;
       this.#observedAppVersion = undefined;
       this.#resolvePendingDrainAcksUnconfirmed();
+      this.#resolvePendingDaemonModeAcksLost();
       this.#failPendingLocalmodelsApplies(
         "daemon_exited",
         reason ?? `Local computer daemon exited (${String(code)})`,
@@ -3146,7 +4706,7 @@ export class ComputerDaemonModule implements Module {
         this.#state === "ready"
           ? undefined
           : (reason ?? `exit code ${String(code)}`);
-      this.#scheduleRetry(startFailure, (delay) =>
+      this.#scheduleRetry(kind, startFailure, (delay) =>
         ctx.log.warn("computer_daemon.exited", {
           code,
           restart_in_ms: delay,
@@ -3254,53 +4814,169 @@ export class ComputerDaemonModule implements Module {
     options?: {
       readonly shutdownReason?: string;
       readonly stopManagedServices?: boolean;
+      readonly requireVerifiedProcessExit?: boolean;
+      readonly attachedPid?: number;
+      readonly bridgeClosed?: boolean;
     },
-  ): Promise<void> {
+  ): Promise<{ readonly exited: boolean }> {
     const stopGraceMs = this.#options.stopGraceMs ?? DAEMON_STOP_GRACE_MS;
     const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
     const shutdownReason = options?.shutdownReason;
     const stopManagedServices = options?.stopManagedServices === true;
-    await new Promise<void>((resolve) => {
+    const requireVerifiedProcessExit =
+      options?.requireVerifiedProcessExit === true;
+    const hasProcessExitHook = typeof child.onProcessExit === "function";
+    const verifiedPid =
+      !hasProcessExitHook && requireVerifiedProcessExit
+        ? isSafeKillableChildPid(options?.attachedPid)
+          ? options.attachedPid
+          : isSafeKillableChildPid(child.pid)
+            ? child.pid
+            : undefined
+        : undefined;
+    if (
+      !hasProcessExitHook &&
+      requireVerifiedProcessExit &&
+      verifiedPid !== undefined &&
+      isProcessExited(verifiedPid)
+    ) {
+      return { exited: true };
+    }
+    return new Promise<{ readonly exited: boolean }>((resolve, reject) => {
       let settled = false;
       let graceTimer: NodeJS.Timeout | undefined;
+      let sigtermTimer: NodeJS.Timeout | undefined;
       let killFallbackTimer: NodeJS.Timeout | undefined;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
+      let pollInterval: NodeJS.Timeout | undefined;
+      let sigtermSent = false;
+      const clearTimers = (): void => {
         if (graceTimer !== undefined) {
           clearTimeout(graceTimer);
           graceTimer = undefined;
+        }
+        if (sigtermTimer !== undefined) {
+          clearTimeout(sigtermTimer);
+          sigtermTimer = undefined;
         }
         if (killFallbackTimer !== undefined) {
           clearTimeout(killFallbackTimer);
           killFallbackTimer = undefined;
         }
-        resolve();
+        if (pollInterval !== undefined) {
+          clearInterval(pollInterval);
+          pollInterval = undefined;
+        }
+      };
+      const finish = (exited: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        resolve({ exited });
+      };
+      const sendSigtermOnce = (): void => {
+        if (sigtermSent || settled || verifiedPid === undefined) return;
+        sigtermSent = true;
+        if (signalProcess(verifiedPid, "SIGTERM") === "esrch") {
+          finish(true);
+        }
       };
       graceTimer = setTimeout(() => {
         graceTimer = undefined;
+        if (verifiedPid !== undefined && isProcessExited(verifiedPid)) {
+          finish(true);
+          return;
+        }
         this.#ctx?.log.warn("computer_daemon.kill");
-        child.kill();
+        try {
+          child.kill();
+        } catch (error) {
+          if (!settled) {
+            settled = true;
+            clearTimers();
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
+          return;
+        }
+        if (verifiedPid !== undefined) {
+          if (signalProcess(verifiedPid, "SIGKILL") === "esrch") {
+            finish(true);
+            return;
+          }
+        }
         killFallbackTimer = setTimeout(() => {
           killFallbackTimer = undefined;
+          if (verifiedPid !== undefined && isProcessExited(verifiedPid)) {
+            finish(true);
+            return;
+          }
           this.#ctx?.log.warn("computer_daemon.kill_timeout", {
             grace_ms: stopGraceMs,
             kill_fallback_ms: killFallbackMs,
           });
-          finish();
+          finish(false);
         }, killFallbackMs);
         killFallbackTimer.unref?.();
       }, stopGraceMs);
       graceTimer.unref?.();
-      child.onExit(finish);
-      if (shutdownReason || stopManagedServices || child.mode === "socket") {
+
+      if (hasProcessExitHook) {
+        child.onProcessExit!(() => finish(true));
+      } else if (requireVerifiedProcessExit) {
+        // Bridge close NEVER proves OS process exit for attached or socket-mode
+        // standalone children; confirm exclusively via OS PID ESRCH probing.
+        child.onExit(() => {
+          if (verifiedPid === undefined) return;
+          if (isProcessExited(verifiedPid)) {
+            finish(true);
+            return;
+          }
+          sendSigtermOnce();
+        });
+        if (verifiedPid !== undefined) {
+          pollInterval = setInterval(() => {
+            if (isProcessExited(verifiedPid)) {
+              finish(true);
+            }
+          }, PID_EXIT_POLL_INTERVAL_MS);
+          pollInterval.unref?.();
+          if (options?.bridgeClosed) {
+            sendSigtermOnce();
+          } else if (stopGraceMs > 0) {
+            const termDelayMs = Math.min(
+              Math.max(10, Math.floor(stopGraceMs / 2)),
+              stopGraceMs,
+            );
+            sigtermTimer = setTimeout(() => {
+              sigtermTimer = undefined;
+              sendSigtermOnce();
+            }, termDelayMs);
+            sigtermTimer.unref?.();
+          }
+        }
+      } else {
+        child.onExit(() => finish(true));
+      }
+
+      if (settled) return;
+      if (
+        !options?.bridgeClosed &&
+        (shutdownReason || stopManagedServices || child.mode === "socket")
+      ) {
         this.#send(child, {
           type: "shutdown",
           ...(shutdownReason ? { reason: shutdownReason } : {}),
           ...(stopManagedServices ? { stop_managed_services: true } : {}),
         });
       }
-      child.stop();
+      try {
+        child.stop();
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          clearTimers();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
     });
   }
 
@@ -3317,25 +4993,102 @@ export class ComputerDaemonModule implements Module {
         ? { shutdownReason: reasonOrOptions }
         : reasonOrOptions;
     this.#launchGeneration += 1;
+    if (
+      this.#stopping ||
+      !this.#ctx ||
+      !this.#isStandaloneGatewayMode(this.#ctx.config.get())
+    ) {
+      this.#standaloneGeneration += 1;
+    }
     this.#failPendingLocalmodelsApplies(
       "daemon_restarting",
       "Local computer daemon was terminated",
     );
     const closingDriver = this.#closeDriver();
     const child = this.#child;
+    const childKind = this.#childKind;
+    const activeAttachedPid = this.#attachedPid;
     if (!child) {
       this.#closeActiveProxy();
+      if (this.#activeTermination) {
+        await this.#activeTermination.catch(() => undefined);
+      }
+      // Also drain any surviving standalone entries (e.g. bridge dropped while
+      // the OS standalone process is still running) before returning.
+      this.#reconcileStandaloneBarrier({ allowActiveStandalone: true });
+      for (const entry of [...this.#standaloneChildren.values()]) {
+        if (!entry.exited && !entry.unconfirmedExit) {
+          await this.#terminateStandaloneEntry(
+            entry,
+            options?.shutdownReason ?? "computer_changed",
+          ).catch(() => undefined);
+        }
+      }
       return this.#waitDriver(closingDriver);
     }
-    this.#child = undefined;
-    this.#attachedPid = undefined;
+    this.#clearActiveChildIdentity();
     this.#resolvePendingDrainAcksUnconfirmed();
+    this.#resolvePendingDaemonModeAcksLost();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
-    await this.#terminateHandle(child, options);
-    this.#closeActiveProxy();
-    await this.#waitDriver(closingDriver);
+    const standaloneEntry =
+      childKind === "standalone"
+        ? this.#trackStandaloneChild(child, {
+            pid: activeAttachedPid ?? child.pid,
+          })
+        : undefined;
+    const rawTerm = this.#terminateHandle(child, {
+      ...options,
+      ...(standaloneEntry
+        ? {
+            requireVerifiedProcessExit:
+              standaloneEntry.requireVerifiedProcessExit,
+            ...(standaloneEntry.pid !== undefined
+              ? { attachedPid: standaloneEntry.pid }
+              : {}),
+            bridgeClosed: standaloneEntry.bridgeClosed,
+          }
+        : {}),
+    }).then((res) => res.exited);
+    const termPromise = standaloneEntry
+      ? rawTerm.finally(() => {
+          if (standaloneEntry.terminating === termPromise) {
+            standaloneEntry.terminating = undefined;
+          }
+        })
+      : rawTerm;
+    if (standaloneEntry) {
+      standaloneEntry.terminating = termPromise;
+    }
+    const activeTerm = termPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#activeTermination = activeTerm;
+    try {
+      const exited = await termPromise;
+      if (standaloneEntry) {
+        if (exited) {
+          standaloneEntry.exited = true;
+          standaloneEntry.unconfirmedExit = false;
+          this.#standaloneChildren.delete(standaloneEntry.child);
+        } else if (!standaloneEntry.exited) {
+          standaloneEntry.unconfirmedExit = true;
+          this.#ctx?.log.warn("computer_daemon.standalone_exit_unconfirmed", {
+            ...(standaloneEntry.pid !== undefined
+              ? { pid: standaloneEntry.pid }
+              : {}),
+          });
+        }
+      }
+    } finally {
+      if (this.#activeTermination === activeTerm) {
+        this.#activeTermination = undefined;
+      }
+      this.#closeActiveProxy();
+      await this.#waitDriver(closingDriver);
+    }
   }
 
   #writeStandaloneConfig(
@@ -3935,12 +5688,28 @@ function spawnDetachedSocketDaemon(
       return true;
     },
     stop: () => {
-      if (detached || exited || stopping) return;
+      if (detached || processExited || stopping) return;
       stopping = true;
-      if (socket && !socket.destroyed && socket.writable) {
+      if (!exited && socket && !socket.destroyed && socket.writable) {
         if (!shutdownSent) {
           shutdownSent = true;
           socket.write(`${JSON.stringify({ type: "shutdown" })}\n`);
+        }
+        return;
+      }
+      if (exited) {
+        // Bridge already disconnected or timed out while the OS process is
+        // still alive: signal SIGTERM directly.
+        try {
+          if (platform !== "win32" && isSafeKillableChildPid(child.pid))
+            process.kill(-child.pid, "SIGTERM");
+          else child.kill("SIGTERM");
+        } catch {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Already exited.
+          }
         }
         return;
       }
@@ -3952,7 +5721,7 @@ function spawnDetachedSocketDaemon(
       }
       preConnectStopTimer = setTimeout(() => {
         preConnectStopTimer = undefined;
-        if (detached || exited || socket) return;
+        if (detached || processExited || socket) return;
         try {
           if (platform !== "win32" && isSafeKillableChildPid(child.pid))
             process.kill(-child.pid, "SIGTERM");
@@ -3968,7 +5737,7 @@ function spawnDetachedSocketDaemon(
       preConnectStopTimer.unref?.();
     },
     kill: () => {
-      if (detached) return;
+      if (detached || processExited) return;
       clearTimers();
       rl?.close();
       if (socket && !socket.destroyed) socket.destroy();

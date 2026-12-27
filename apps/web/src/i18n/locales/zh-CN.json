@@ -1436,6 +1436,10 @@
     "importClientPrefsApplied": "本地界面偏好已应用到此设备。",
     "importCompleteSubtitle": "新导入的 Agent 已显示在侧边栏中。高风险自动化与外部配置默认保持关闭，请按下方清单确认。",
     "importCompleteTitle": "导入完成",
+    "importEmptyPreviewBody": "该文件未包含有效的 Agent 清单或个人工作区配置，请重新选择备份文件或在原设备重新导出。",
+    "importEmptyPreviewTitle": "此预览中未检测到可导入内容",
+    "importInvalidAgentsBody": "此预览中有一个或多个 Agent 缺少有效标识或存在重复标识，请在原设备重新导出后再导入。",
+    "importInvalidAgentsTitle": "预览中的 Agent 标识无效",
     "importLookAroundOption": "主动巡检配置（导入后默认关闭）",
     "importMcpOption": "MCP 服务声明（已剥离密钥）",
     "importMemoryOption": "工作记忆、摘要与月度日志",
@@ -1627,7 +1631,8 @@
     "targetKeeps": "沿用 {summary}。",
     "targetUses": "使用 {summary}。",
     "targetUsesModelMissing": "使用 {summary}。那台电脑上没有 {model}。",
-    "targetUsesReasoningWas": "使用 {summary}。原来的思考深度是{effort}。"
+    "targetUsesReasoningWas": "使用 {summary}。原来的思考深度是{effort}。",
+    "independentKitSource": "独立部署的 Kit"
   },
   "agentTaskSidebar": {
     "activityArchived": "归档了此工作项",
@@ -10556,7 +10561,7 @@
     "libraryToolFailedBody": "这台电脑上的本地模型工具没有响应。请确认它们已安装并能正常工作，然后重新打开这个页面。",
     "libraryToolFailedNoSourceBody": "这台电脑上的本地模型工具没有响应。请确认 LingerX 已安装并更新到最新版本，然后再配置本地模型或 BYOK 并重试。",
     "libraryToolFailedTitle": "无法读取 {computer} 上的本地模型",
-    "libraryToolNotInstalledBody": "在那台电脑的 LingerX 桌面端中运行“快速安装”即可添加。",
+    "libraryToolNotInstalledBody": "电脑所有者可以在这里设置本地模型。LingerX 会按需下载所需工具。",
     "libraryToolNotInstalledNoSourceBody": "请先在那台电脑的 LingerX 桌面端中运行“快速安装”或更新 LingerX，然后再配置本地模型或 BYOK。",
     "libraryToolNotInstalledTitle": "{computer} 上还没有设置本地模型",
     "listModels": "获取模型列表",
@@ -11051,7 +11056,14 @@
     "variantsColVariant": "版本",
     "variantsCurrentBadge": "当前默认",
     "variantsHeading": "量化与引擎版本对比（{count}）",
-    "willSwitch": "{model} 启动后，会把 {agents} 切换过去。"
+    "willSwitch": "{model} 启动后，会把 {agents} 切换过去。",
+    "independentKit": "当前选择了 {model} · 独立部署的 Kit。请在部署 Kit 的设备上管理该模型。",
+    "libraryEnable": "启用本地模型",
+    "libraryInactiveBody": "已安装 Kit。启用本地模型即可打开模型库。",
+    "libraryInactiveTitle": "{computer} 上的本地模型尚未启用",
+    "libraryOnDevice": "{computer} 上的模型",
+    "librarySetup": "设置本地模型",
+    "statusCheckingCapacity": "已加载，正在检测并发能力"
   },
   "localRuntimeMessage": {
     "computerNeedsUpdate": "{computer} 需要更新 LingerX。",
@@ -19354,7 +19366,7 @@
     "ttsUnavailableOfflineTitle": "本地朗读不可用（{name} 已离线）",
     "ttsUnavailableReadOnly": "仅这台电脑的所有者可下载或移除本地 TTS 模型。",
     "ttsUnavailableToolFailed": "这台电脑上的本地 TTS 运行时报错。请尝试刷新。",
-    "ttsUnavailableToolNotInstalled": "这台电脑尚未安装本地模型工具。请检查<link>设置 → 电脑</link>。",
+    "ttsUnavailableToolNotInstalled": "请前往<link>设置 → 模型</link>，为这台电脑设置本地模型。",
     "ttsUnavailableUnsupportedBody": "这台电脑的本地模型工具暂不支持本地 TTS。请在<link>设置 → 电脑</link>中更新。",
     "ttsUnavailableUnsupportedTitle": "本地 TTS 需要更新工具套件",
     "ttsVoiceLabel": "音色",
@@ -19368,14 +19380,17 @@
     "unavailableReadOnly": "只有这台电脑的所有者可以下载或删除本地语音模型。",
     "unavailableSpeechUnsupported": "这台电脑的本地模型工具暂不支持本地语音，请在<link>设置 → 电脑</link>中更新，或切换到云端。",
     "unavailableToolFailed": "这台电脑的本地语音服务报告了错误。请尝试刷新，或切换到云端。",
-    "unavailableToolNotInstalled": "这台电脑尚未安装本地语音工具。请前往<link>设置 → 电脑</link>查看，或切换到云端。",
+    "unavailableToolNotInstalled": "请前往<link>设置 → 模型</link>，为这台电脑设置本地模型，或切换到云端。",
     "voiceCloningDescription": "录制或上传 10 秒本机 WAV 干声，定制你的 Another Me 与通勤早报主播声线。",
     "voiceCloningHeading": "本地音色克隆",
     "voiceCloningOpenAction": "打开音色工坊",
     "voiceCloningTitle": "本地音色克隆工坊",
     "voiceModeLabel": "语音模式",
     "voiceSettingsLink": "语音设置",
-    "xaiDetailCannotSave": "当前服务器尚未配置。请在服务器环境变量中设置 <code>XAI_API_KEY</code> 以开启实时语音通话。"
+    "xaiDetailCannotSave": "当前服务器尚未配置。请在服务器环境变量中设置 <code>XAI_API_KEY</code> 以开启实时语音通话。",
+    "remoteSynthesis": "文本将发送到远端 Kit 合成语音。请在部署 Kit 的设备上管理模型。",
+    "remoteTranscription": "录音将发送到远端 Kit 进行转写。请在部署 Kit 的设备上管理模型。",
+    "remoteUnavailable": "远端 Kit 暂时无法提供此服务，请检查部署或刷新重试。"
   },
   "voiceSpeechSwitch": {
     "switchToLocalModel": "切换到本地语音模型",

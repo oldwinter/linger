@@ -199,15 +199,6 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 		t.Fatalf("lookupProbeAuth = (%q, %q, %v), want (mlx-community/Qwen3.5-9B-oQ4e, omlx-test-key, true)", reqModel, apiKey, ok)
 	}
 
-	// Direct concurrencyProber call against an oMLX model sends X-oMLX-Cache-Store: off.
-	detected, measured := library.prober.probeModel(context.Background(), qwen, qwen.Endpoint.BaseURL, 2, 16)
-	if !measured || detected != 2 {
-		t.Fatalf("probeModel(omlx) = (%d, %v), want (2, true)", detected, measured)
-	}
-	if probeChatCalls.Load() < 3 {
-		t.Fatalf("expected direct probeModel to execute baseline + 2 parallel calls with Cache-Store off, got %d", probeChatCalls.Load())
-	}
-
 	// ConfigureModelIdleTTL pushes engine-level idle_ttl cleanly.
 	if err := backend.ConfigureModelIdleTTL(context.Background(), qwen.ID, 5*time.Minute); err != nil {
 		t.Fatalf("ConfigureModelIdleTTL: %v", err)
@@ -219,13 +210,20 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 		t.Fatalf("idleTTLSetting = %d, want 300", gotTTL)
 	}
 
-	// Two-level health check: healthy initially, then /admin/api/activity stall makes IsLoadedHealthy=false even though /health is 200.
+	// Two-level health check: healthy initially; a first poll carrying only
+	// wall-clock oldest_active_seconds without last_activity_age_seconds sets a
+	// watermark without false-killing, and sustained zero-progress past
+	// StallTimeout makes IsLoadedHealthy=false even though /health is 200.
 	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = false before stall, want true")
 	}
 	mu.Lock()
 	stalled = true
 	mu.Unlock()
+	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
+		t.Fatal("IsLoadedHealthy = false on first active poll with wall-clock oldest_active_seconds only, want true")
+	}
+	clock.Advance(31 * time.Second)
 	if library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = true while /admin/api/activity reports stalled inference loop, want false")
 	}

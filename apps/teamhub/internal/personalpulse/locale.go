@@ -136,7 +136,17 @@ func DetectContentLocale(texts ...string) Locale {
 // precedence: explicit locale parameter > Accept-Language header > detected
 // workspace content language > default English.
 func ResolveLocale(explicitLocale, acceptLanguage string, sampleTexts ...string) Locale {
+	return ResolveLocaleWithAccount(explicitLocale, "", acceptLanguage, sampleTexts...)
+}
+
+// ResolveLocaleWithAccount resolves the target Personal Pulse locale honoring
+// the account's persisted generation_language preference:
+// explicit locale > accounts.generation_language > Accept-Language > content > en.
+func ResolveLocaleWithAccount(explicitLocale, accountLanguage, acceptLanguage string, sampleTexts ...string) Locale {
 	if loc := NormalizeLocale(explicitLocale); loc != "" {
+		return loc
+	}
+	if loc := NormalizeLocale(accountLanguage); loc != "" {
 		return loc
 	}
 	if loc := ParseAcceptLanguage(acceptLanguage); loc != "" {
@@ -148,9 +158,39 @@ func ResolveLocale(explicitLocale, acceptLanguage string, sampleTexts ...string)
 	return LocaleEn
 }
 
+var englishTemplateLeakPrefixes = []string{
+	"good morning.",
+	"good afternoon.",
+	"good evening.",
+	"here is your ",
+	"action needed:",
+	"ready to verify:",
+	"rhythm alert:",
+	"top fresh spark:",
+	"completed recently:",
+	"high-signal ",
+	"cross-source overlap",
+	"ask another me to",
+	"this is pure english",
+	"english leaked",
+	"you have ",
+}
+
+func hasEnglishTemplatePrefix(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	for _, prefix := range englishTemplateLeakPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // OutputMatchesLocale verifies that LLM-generated text actually honors the
-// requested locale so an off-language model reply cannot leak English copy
-// into a Chinese UI (or vice versa).
+// requested locale so an off-language model reply cannot leak English template
+// prose into a Chinese UI (or vice versa), while permitting natural Chinese
+// prose mixed with English technical identifiers (e.g. TypeScript, PostgreSQL,
+// GitHub, LingerX, PR #2645, Notion).
 func OutputMatchesLocale(locale Locale, texts ...string) bool {
 	hanCount := 0
 	latinCount := 0
@@ -161,6 +201,9 @@ func OutputMatchesLocale(locale Locale, texts ...string) bool {
 			continue
 		}
 		nonEmpty++
+		if locale.IsChinese() && hasEnglishTemplatePrefix(trimmed) {
+			return false
+		}
 		for _, r := range trimmed {
 			switch {
 			case unicode.Is(unicode.Han, r):
@@ -174,8 +217,9 @@ func OutputMatchesLocale(locale Locale, texts ...string) bool {
 		return false
 	}
 	if locale.IsChinese() {
-		// Require clear Chinese prose; allow technical identifiers/acronyms alongside Han text.
-		return hanCount >= 2 && hanCount*5 >= latinCount
+		// Allow natural Chinese mixed with English technical terms and PR/repo
+		// identifiers without imposing an artificial Han-to-Latin ratio cap.
+		return hanCount >= 2
 	}
 	// For English output, reject predominantly Chinese responses.
 	return latinCount >= 3 && hanCount*2 <= latinCount

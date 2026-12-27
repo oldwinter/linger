@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -22,6 +23,76 @@ import {
   resolveDaemonControlSocketPath,
   type DaemonControlRequester,
 } from "./local-vaults.js";
+
+const WINDOWS_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
+
+function createTestDaemonControlFixture(
+  prefix: string,
+  platform: NodeJS.Platform = process.platform,
+): {
+  readonly stateDir: string;
+  readonly sockPath: string;
+  readonly cleanup: () => void;
+} {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (platform === "win32") {
+    const lockDir = path.join(stateDir, "daemon.lock");
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(lockDir, "owner.json"),
+      JSON.stringify({ nonce: randomUUID() }),
+      "utf8",
+    );
+  }
+  const sockPath = resolveDaemonControlSocketPath(stateDir, platform);
+  const isNamedPipe = sockPath.startsWith(WINDOWS_NAMED_PIPE_PREFIX);
+  if (!isNamedPipe) {
+    fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+  }
+  return {
+    stateDir,
+    sockPath,
+    cleanup: () => {
+      fs.rmSync(stateDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 20,
+      });
+      if (!isNamedPipe && path.dirname(sockPath) !== stateDir) {
+        fs.rmSync(path.dirname(sockPath), {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 20,
+        });
+      }
+    },
+  };
+}
+
+async function listenControlServer(
+  server: http.Server,
+  sockPath: string,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      reject(err);
+    };
+    server.once("error", onError);
+    server.listen(sockPath, () => {
+      server.off("error", onError);
+      resolve();
+    });
+  });
+}
+
+async function closeControlServer(server: http.Server): Promise<void> {
+  server.closeAllConnections?.();
+  if (server.listening) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe("OpenKitchenBridge & Desktop IPC", () => {
   it("keeps a shared session live until both PiP and the renderer release it", async () => {
@@ -505,9 +576,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
   });
 
   it("dispatches human takeover controls and SSE immediately with zero outbound pack fetches when pack lookup never resolves (P1-11)", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-p1-11-"));
-    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
-    fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+    const fixture = createTestDaemonControlFixture("ok-p1-11-");
+    const { stateDir, sockPath } = fixture;
 
     let sseResponse: http.ServerResponse | undefined;
     const server = http.createServer((req, res) => {
@@ -524,11 +594,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       res.end();
     });
 
-    await new Promise<void>((resolve) => {
-      server.listen(sockPath, () => resolve());
-    });
-
     try {
+      await listenControlServer(server, sockPath);
       let packLookupCount = 0;
       const daemonCalls: string[] = [];
       const bridge = new OpenKitchenBridge({
@@ -660,11 +727,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       bridge.stopEventStream();
     } finally {
       sseResponse?.end();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(stateDir, { recursive: true, force: true });
-      if (path.dirname(sockPath) !== stateDir) {
-        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
-      }
+      await closeControlServer(server);
+      fixture.cleanup();
     }
   });
 
@@ -807,9 +871,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
   });
 
   it("delivers >1 MiB multi-session SSE snapshots, drops out-of-order enrichment, and resets subscriptions on navigation/destroy (#1526)", async () => {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-sse-"));
-    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
-    fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+    const fixture = createTestDaemonControlFixture("ok-sse-");
+    const { stateDir, sockPath } = fixture;
 
     let sseResponse: http.ServerResponse | undefined;
     const server = http.createServer((req, res) => {
@@ -826,11 +889,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       res.end();
     });
 
-    await new Promise<void>((resolve) => {
-      server.listen(sockPath, () => resolve());
-    });
-
     try {
+      await listenControlServer(server, sockPath);
       const pendingPackResolvers: Array<(val: OptionalPackState) => void> = [];
       let enrichCall = 0;
       const bridge = new OpenKitchenBridge({
@@ -988,19 +1048,14 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       cleanup();
     } finally {
       sseResponse?.end();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(stateDir, { recursive: true, force: true });
-      if (path.dirname(sockPath) !== stateDir) {
-        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
-      }
+      await closeControlServer(server);
+      fixture.cleanup();
     }
   });
 
   it("rejects unseen late GET A/98 after live SSE B/1 without retiring B and enforces zero-fetch cold GET (P1-10, P1-11)", async () => {
-    const stateDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "linger-ok-r3-order-"),
-    );
-    const sockPath = resolveDaemonControlSocketPath(stateDir, process.platform);
+    const fixture = createTestDaemonControlFixture("linger-ok-r3-order-");
+    const { stateDir, sockPath } = fixture;
     let sseResponse: http.ServerResponse | undefined;
     const server = http.createServer((req, res) => {
       if (req.url === "/open-kitchen/events") {
@@ -1012,7 +1067,6 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       res.writeHead(404);
       res.end();
     });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
 
     const makeSnap = (id: string, seq: number, paused: boolean) => ({
       available: true,
@@ -1040,6 +1094,7 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     });
 
     try {
+      await listenControlServer(server, sockPath);
       let releaseFirstGet:
         | ((val: { status: number; body: unknown }) => void)
         | undefined;
@@ -1144,11 +1199,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       }
     } finally {
       sseResponse?.end();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(stateDir, { recursive: true, force: true });
-      if (path.dirname(sockPath) !== stateDir) {
-        fs.rmSync(path.dirname(sockPath), { recursive: true, force: true });
-      }
+      await closeControlServer(server);
+      fixture.cleanup();
     }
   });
 
@@ -1749,8 +1801,8 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
     expect(normalized.sessions[0]?.envLabel).toBe("Work");
     expect(normalized.sessions[0]?.vaultFillActive).toBe(true);
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ok-multi-sse-"));
-    const sockPath = resolveDaemonControlSocketPath(tmpDir, "darwin");
+    const fixture = createTestDaemonControlFixture("ok-multi-sse-");
+    const { stateDir: tmpDir, sockPath } = fixture;
     let sseConnections = 0;
     let sseResponse: http.ServerResponse | undefined;
     const server = http.createServer((req, res) => {
@@ -1783,16 +1835,16 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       res.writeHead(404);
       res.end();
     });
-    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
 
     try {
+      await listenControlServer(server, sockPath);
       const bridge = new OpenKitchenBridge({
         requestDaemon: async () => ({
           status: 200,
           body: { ok: true, data: {} },
         }),
         resolveStateDirectory: () => tmpDir,
-        platform: "darwin",
+        platform: process.platform,
         isAirgapEnabled: () => false,
       });
 
@@ -1839,10 +1891,10 @@ describe("OpenKitchenBridge & Desktop IPC", () => {
       expect(rendererEvents).not.toContain(2);
 
       detachPip();
-      sseResponse?.end();
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      sseResponse?.end();
+      await closeControlServer(server);
+      fixture.cleanup();
     }
   });
 
