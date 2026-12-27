@@ -3,6 +3,7 @@ package storagemanager
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -487,4 +488,134 @@ func TestReadDropRulesRejectsHardlinkRulesAndPreservesGuards(t *testing.T) {
 			t.Fatalf("normal single-link _RULES.md: got enabled=%v exists=%v err=%v", got.Enabled, exists, err)
 		}
 	})
+}
+
+func TestDropRulesFailClosedWhenLinkCountUnavailable(t *testing.T) {
+	if isHardlinkDropFile(0, false) != dropNlinkSupported {
+		t.Fatalf("isHardlinkDropFile(0, false)=%v want dropNlinkSupported=%v", isHardlinkDropFile(0, false), dropNlinkSupported)
+	}
+	if isHardlinkDropFile(1, true) {
+		t.Fatal("isHardlinkDropFile(1, true) must be false")
+	}
+	if !isHardlinkDropFile(2, true) {
+		t.Fatal("isHardlinkDropFile(2, true) must be true")
+	}
+	if !dropNlinkSupported {
+		t.Skip("platform does not support link-count inspection")
+	}
+
+	cases := []struct {
+		name         string
+		fileLookup   func(*os.Root, string, fs.FileInfo) (uint64, bool)
+		openedLookup func(*os.File, fs.FileInfo) (uint64, bool)
+	}{
+		{
+			name: "both_path_and_fd_link_count_unavailable",
+			fileLookup: func(*os.Root, string, fs.FileInfo) (uint64, bool) {
+				return 0, false
+			},
+			openedLookup: func(*os.File, fs.FileInfo) (uint64, bool) {
+				return 0, false
+			},
+		},
+		{
+			name: "opened_fd_link_count_unavailable",
+			fileLookup: func(*os.Root, string, fs.FileInfo) (uint64, bool) {
+				return 1, true
+			},
+			openedLookup: func(*os.File, fs.FileInfo) (uint64, bool) {
+				return 0, false
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wsDir := filepath.Join(t.TempDir(), "ws")
+			initial := DefaultDropRules()
+			initial.Enabled = false
+			initial.Instructions = "Original untouched rules."
+			rulesPath, err := EnsureDropInboxScaffold(wsDir, initial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origBytes, err := os.ReadFile(rulesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			origFileLookup := lookupDropFileNlink
+			origOpenedLookup := lookupDropOpenedFileNlink
+			lookupDropFileNlink = tc.fileLookup
+			lookupDropOpenedFileNlink = tc.openedLookup
+			t.Cleanup(func() {
+				lookupDropFileNlink = origFileLookup
+				lookupDropOpenedFileNlink = origOpenedLookup
+			})
+
+			// 1. EnsureDropInboxScaffold must fail closed and leave _RULES.md untouched.
+			if _, err := EnsureDropInboxScaffold(wsDir, DefaultDropRules()); !errors.Is(err, ErrUnsafeWorkspacePath) {
+				t.Fatalf("EnsureDropInboxScaffold with unavailable link count: got err=%v, want ErrUnsafeWorkspacePath", err)
+			}
+			gotBytes, err := os.ReadFile(rulesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotBytes) != string(origBytes) {
+				t.Fatalf("EnsureDropInboxScaffold mutated _RULES.md when link count was unavailable")
+			}
+
+			// 2. replaceDropRules must fail closed, leave _RULES.md untouched, and leave no temp files.
+			inboxRoot, err := openDropInbox(wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inboxRoot.Close()
+			replacement := RenderDropRulesMarkdown(DropRules{Enabled: true, Instructions: "Should never be written."})
+			if err := replaceDropRules(inboxRoot, replacement); !errors.Is(err, ErrUnsafeWorkspacePath) {
+				t.Fatalf("replaceDropRules with unavailable link count: got err=%v, want ErrUnsafeWorkspacePath", err)
+			}
+			gotBytes, err = os.ReadFile(rulesPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotBytes) != string(origBytes) {
+				t.Fatalf("replaceDropRules overwrote _RULES.md when link count was unavailable")
+			}
+			entries, err := os.ReadDir(filepath.Join(wsDir, DropInboxDirName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".rules.") && strings.HasSuffix(entry.Name(), ".tmp") {
+					t.Fatalf("replaceDropRules left behind temp file %q", entry.Name())
+				}
+			}
+
+			// 3. WriteDropRulesEnabled must fail closed and preserve _RULES.md.
+			if _, _, err := WriteDropRulesEnabled(wsDir, true); !errors.Is(err, ErrUnsafeWorkspacePath) {
+				t.Fatalf("WriteDropRulesEnabled with unavailable link count: got err=%v, want ErrUnsafeWorkspacePath", err)
+			}
+
+			// 4. readDropRules / ReadDropRulesFromWorkspace must fail closed.
+			rules, exists, err := ReadDropRulesFromWorkspace(wsDir)
+			if !errors.Is(err, ErrUnsafeWorkspacePath) || exists || rules.Enabled {
+				t.Fatalf("ReadDropRulesFromWorkspace with unavailable link count: got enabled=%v exists=%v err=%v", rules.Enabled, exists, err)
+			}
+
+			// 5. hashRootRegularFile must also fail closed when link count is unavailable.
+			dropFile := filepath.Join(wsDir, DropInboxDirName, "sample.txt")
+			if err := os.WriteFile(dropFile, []byte("hello"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dropInfo, err := inboxRoot.Lstat("sample.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := NewWorkspaceDropWatcher(DropWatcherOptions{})
+			if _, hashErr := w.hashRootRegularFile(context.Background(), inboxRoot, "sample.txt", dropInfo); !errors.Is(hashErr, errDropHardlink) {
+				t.Fatalf("hashRootRegularFile with unavailable link count: got err=%v, want errDropHardlink", hashErr)
+			}
+		})
+	}
 }

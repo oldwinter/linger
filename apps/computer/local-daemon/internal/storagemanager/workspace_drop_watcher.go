@@ -529,7 +529,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			delete(st.pending, name)
 			continue
 		}
-		if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+		if isHardlinkDropFile(lookupDropFileNlink(inboxRoot, name, info)) {
 			if st.rejectedCache[name] != "hardlink_rejected" {
 				st.rejectedCache[name] = "hardlink_rejected"
 				rejectedNow = append(rejectedNow, RejectedDropFile{Name: name, Reason: "hardlink_rejected"})
@@ -842,7 +842,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if !info.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
-	if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropFileNlink(inboxRoot, name, info)) {
 		return "", errDropHardlink
 	}
 	if info.Size() > w.maxFileBytes {
@@ -866,7 +866,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if !fdInfo.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
-	if nlink, ok := dropOpenedFileNlink(f, fdInfo); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropOpenedFileNlink(f, fdInfo)) {
 		return "", errDropHardlink
 	}
 	if !sameDropFile(fdInfo, observed) {
@@ -898,7 +898,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if err != nil {
 		return "", err
 	}
-	if nlink, ok := dropOpenedFileNlink(f, after); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropOpenedFileNlink(f, after)) {
 		return "", errDropHardlink
 	}
 	if written != observed.Size() || !sameDropFile(after, observed) {
