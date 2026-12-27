@@ -1,0 +1,128 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import * as preload from "@/app/vite-preload-recovery";
+import PocketDialog from "./dialog";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function props() {
+  return {
+    view: "album" as const,
+    guest: "band_01",
+    season: "spring" as const,
+    reduce: true,
+    hasDesk: true,
+    notify: false,
+    onClose: vi.fn(),
+    onPlay: vi.fn(),
+  };
+}
+
+function holdImport() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const retry = preload.withLocalPreloadRetry;
+  const load = vi
+    .spyOn(preload, "withLocalPreloadRetry")
+    .mockImplementationOnce(async (request) => {
+      const scene = await retry(request);
+      await gate;
+      return scene;
+    });
+  return {
+    load,
+    reveal: () =>
+      act(async () => {
+        release();
+        await load.mock.results[0]!.value;
+      }),
+  };
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+const photo = () => screen.getByRole("slider", { name: "Group portrait" });
+
+it("reveals the album on resolution using current props and one Strict Mode request", async () => {
+  const pending = holdImport();
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} />, {
+    reactStrictMode: true,
+  });
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Opening the group portrait",
+  );
+  expect(button("Close")).toHaveFocus();
+  const onPlay = vi.fn();
+  rerender(
+    <PocketDialog
+      {...initial}
+      notify
+      figure="beat_12"
+      guest="note_01"
+      onPlay={onPlay}
+    />,
+  );
+  expect(button("Back to desk")).toBeEnabled();
+  await pending.reveal();
+  expect(pending.load).toHaveBeenCalledOnce();
+  expect(photo()).toHaveFocus();
+  expect(photo()).toHaveAttribute("aria-valuenow", "80");
+  expect(button("Headphone Note")).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(button("Play with Headphone Note"));
+  expect(onPlay).toHaveBeenCalledExactlyOnceWith("note_01");
+  expect(initial.onPlay).not.toHaveBeenCalled();
+  fireEvent.click(button("Back to desk"));
+  expect(initial.onClose).toHaveBeenCalledOnce();
+});
+
+it("leaves the opener focused if an import resolves after closing", async () => {
+  const pending = holdImport();
+  render(<button type="button">Open</button>);
+  button("Open").focus();
+  const initial = props();
+  const { unmount } = render(<PocketDialog {...initial} />);
+  fireEvent.click(button("Close"));
+  expect(initial.onClose).toHaveBeenCalledOnce();
+  unmount();
+  await pending.reveal();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(button("Open")).toHaveFocus();
+});
+
+it("ignores a late error from the previous view without moving focus", async () => {
+  let fail!: (error: Error) => void;
+  const late = new Promise<never>((_, reject) => {
+    fail = reject;
+  });
+  vi.spyOn(preload, "withLocalPreloadRetry").mockReturnValueOnce(late);
+  const initial = props();
+  const { rerender } = render(<PocketDialog {...initial} view="theatre" />);
+  expect(screen.getByRole("status")).toHaveTextContent("Opening the music box");
+  rerender(<PocketDialog {...initial} />);
+  await screen.findByRole("slider", { name: "Group portrait" });
+  button("Roster").focus();
+  await act(async () => fail(new Error("The previous scene is unavailable")));
+  expect(button("Roster")).toHaveFocus();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+});
+
+it("retries a failed import locally without removing the notification or replacing the dialog", async () => {
+  const load = vi
+    .spyOn(preload, "withLocalPreloadRetry")
+    .mockRejectedValueOnce(new Error("Scene unavailable"));
+  render(<PocketDialog {...props()} notify hasDesk={false} />, {
+    reactStrictMode: true,
+  });
+  const dialog = screen.getByRole("dialog");
+  const back = button("Back to tower");
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await screen.findByRole("slider", { name: "Group portrait" });
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("dialog")).toBe(dialog);
+  expect(button("Back to tower")).toBe(back);
+  expect(photo()).toHaveFocus();
+});
