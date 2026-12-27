@@ -27,7 +27,6 @@ const (
 	piAbortGroupGrace           = 25 * time.Millisecond
 	piAbortGroupConfirmWait     = 100 * time.Millisecond
 	piAbortPipeDrain            = 50 * time.Millisecond
-	piAbortReleaseWait          = 120 * time.Millisecond
 	piAbortFailedSignalWait     = 25 * time.Millisecond
 	piDetachedReaperProbeBudget = 250 * time.Millisecond
 	piDetachedReaperPollInitial = 25 * time.Millisecond
@@ -596,9 +595,13 @@ func (p *piProcess) stopAfterAbort() bool {
 }
 
 func piUrgentStopWaitCap() time.Duration {
-	waitCap := min(piExitWait, piAbortExitWait) + min(piTermWait, piAbortTermWait) + piAbortKillWait
+	waitCap := min(piExitWait, piAbortExitWait) +
+		min(piTermWait, piAbortTermWait) +
+		piAbortKillWait +
+		min(piGroupGrace, piAbortGroupGrace) +
+		min(piGroupConfirmWait, min(piAbortKillWait, piAbortGroupConfirmWait))
 	if waitCap <= 0 {
-		waitCap = piAbortExitWait + piAbortTermWait + piAbortKillWait
+		waitCap = piAbortExitWait + piAbortTermWait + piAbortKillWait + piAbortGroupGrace + piAbortGroupConfirmWait
 	}
 	return waitCap
 }
@@ -667,29 +670,18 @@ func piWaitClosedOrCancel(ctx context.Context, done <-chan struct{}, budget time
 	}
 }
 
-// runUrgentStop serializes urgent teardown while bounding both overlapping
-// in-flight stop joins and slow post-exit cleanup (lineage reap, pipe drain,
-// and releaseTemp) without cutting off OS signal escalation under load.
-func (p *piProcess) runUrgentStop(tree func(onRelease func()) bool) bool {
+// runUrgentStop serializes urgent teardown behind one absolute caller deadline.
+// If teardown, exit confirmation, and releaseTemp finish before the deadline,
+// the caller gets the confirmed result immediately; otherwise the caller
+// returns unconfirmed while serialized teardown and the detached reaper finish
+// asynchronously.
+func (p *piProcess) runUrgentStop(tree func() bool) bool {
+	return p.runStopWithContext(piCancelledCtx, tree)
+}
+
+func (p *piProcess) runStopWithContext(ctx context.Context, tree func() bool) bool {
 	waitCap := piUrgentStopWaitCap()
-	releaseCap := min(piAbortReleaseWait, waitCap)
-	joinDelay := max(waitCap-releaseCap, time.Millisecond)
-
-	watchCtx, cancelWatch := context.WithCancel(context.Background())
-	defer cancelWatch()
-
-	var treeStarted atomic.Bool
-	joinTimer := time.AfterFunc(joinDelay, func() {
-		if !treeStarted.Load() {
-			cancelWatch()
-		}
-	})
-	defer joinTimer.Stop()
-
-	confirmed := p.res.stopWithContext(watchCtx, releaseCap, func() bool {
-		treeStarted.Store(true)
-		return tree(cancelWatch)
-	})
+	confirmed := p.res.stopWithContext(ctx, waitCap, tree)
 	if !confirmed {
 		if p.exited != nil && !piDone(p.exited) {
 			p.res.unreapedExit.Store(true)
@@ -705,36 +697,18 @@ func (p *piProcess) runUrgentStop(tree func(onRelease func()) bool) bool {
 }
 
 func (p *piProcess) stopAfterAbortIfUnsettled(isSettled func() bool) bool {
-	return p.runUrgentStop(func(onRelease func()) bool {
-		return p.stopTreeUrgent(isSettled, onRelease)
+	return p.runUrgentStop(func() bool {
+		return p.stopTreeUrgent(isSettled)
 	})
 }
 
 func (p *piProcess) stopGracefulBounded(ctx context.Context, isSettled func() bool) bool {
-	if ctx != nil && ctx.Err() != nil {
-		return p.runUrgentStop(func(onRelease func()) bool {
-			return p.stopTreeGracefulBounded(ctx, isSettled, onRelease)
-		})
-	}
-	waitCap := piUrgentStopWaitCap()
-	confirmed := p.res.stopWithContext(ctx, waitCap, func() bool {
-		return p.stopTreeGracefulBounded(ctx, isSettled, nil)
+	return p.runStopWithContext(ctx, func() bool {
+		return p.stopTreeGracefulBounded(ctx, isSettled)
 	})
-	if !confirmed {
-		if p.exited != nil && !piDone(p.exited) {
-			p.res.unreapedExit.Store(true)
-		}
-		if p.res.isConfirmedStopped() {
-			piResidents.forget(p)
-		} else {
-			p.res.urgentUnconfirmed.Store(true)
-			p.startDetachedReaper()
-		}
-	}
-	return confirmed
 }
 
-func (p *piProcess) stopTreeGracefulBounded(ctx context.Context, isSettled func() bool, onRelease func()) bool {
+func (p *piProcess) stopTreeGracefulBounded(ctx context.Context, isSettled func() bool) bool {
 	go func() {
 		if p.stdin != nil {
 			_ = p.stdin.Close()
@@ -817,12 +791,12 @@ func (p *piProcess) stopTreeGracefulBounded(ctx context.Context, isSettled func(
 		groupConfirm = min(piGroupConfirmWait, min(piAbortKillWait, piAbortGroupConfirmWait))
 		pipeDrain = min(piChildPipeDrain, min(piAbortKillWait, piAbortPipeDrain))
 	}
-	if !piTreeGone(p.cmd, groupGrace) {
-		_ = piSignal(p.cmd, syscall.SIGKILL)
-	}
-	confirmed := piTreeGone(p.cmd, groupConfirm)
-	if urgent && onRelease != nil {
-		onRelease()
+	confirmed := piTreeGone(p.cmd, groupGrace)
+	if !confirmed {
+		if piSignal(p.cmd, syscall.SIGKILL) == nil && urgent && piTreeCheck.Load() == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+		confirmed = piTreeGone(p.cmd, groupConfirm)
 	}
 	if p.lineageOpID != "" {
 		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
@@ -859,10 +833,12 @@ func (p *piProcess) stopUrgentTree(probeWait time.Duration) bool {
 		}
 	}
 	if p.cmd != nil {
-		if !piTreeGone(p.cmd, min(piGroupGrace, piAbortGroupGrace)) {
+		confirmed := piTreeGone(p.cmd, min(piGroupGrace, piAbortGroupGrace))
+		if !confirmed {
 			_ = piSignal(p.cmd, syscall.SIGKILL)
+			confirmed = piTreeGone(p.cmd, min(piGroupConfirmWait, piAbortKillWait))
 		}
-		if !piTreeGone(p.cmd, min(piGroupConfirmWait, piAbortKillWait)) {
+		if !confirmed {
 			p.startDetachedReaper()
 			return false
 		}
@@ -875,6 +851,18 @@ func (p *piProcess) stopUrgentTree(probeWait time.Duration) bool {
 }
 
 func (p *piProcess) stopUrgentRetryBounded() bool {
+	p.res.stopMu.Lock()
+	if p.res.confirmed {
+		p.res.stopMu.Unlock()
+		return true
+	}
+	if p.res.inFlight != nil {
+		p.res.stopMu.Unlock()
+		p.startDetachedReaper()
+		return false
+	}
+	p.res.stopMu.Unlock()
+
 	waitCap := min(piAbortExitWait, piAbortKillWait)
 	if waitCap <= 0 {
 		waitCap = piAbortKillWait
@@ -997,7 +985,7 @@ func (p *piProcess) waitDetachedExitConfirmed() bool {
 	return false
 }
 
-func (p *piProcess) stopTreeUrgent(isSettled func() bool, onRelease func()) bool {
+func (p *piProcess) stopTreeUrgent(isSettled func() bool) bool {
 	go func() {
 		if p.stdin != nil {
 			_ = p.stdin.Close()
@@ -1078,12 +1066,12 @@ func (p *piProcess) stopTreeUrgent(isSettled func() bool, onRelease func()) bool
 		p.startDetachedReaper()
 		return false
 	}
-	if !piTreeGone(p.cmd, min(piGroupGrace, piAbortGroupGrace)) {
-		_ = piSignal(p.cmd, syscall.SIGKILL)
-	}
-	confirmed := piTreeGone(p.cmd, min(piGroupConfirmWait, min(piAbortKillWait, piAbortGroupConfirmWait)))
-	if onRelease != nil {
-		onRelease()
+	confirmed := piTreeGone(p.cmd, min(piGroupGrace, piAbortGroupGrace))
+	if !confirmed {
+		if piSignal(p.cmd, syscall.SIGKILL) == nil && piTreeCheck.Load() == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+		confirmed = piTreeGone(p.cmd, min(piGroupConfirmWait, min(piAbortKillWait, piAbortGroupConfirmWait)))
 	}
 	if p.lineageOpID != "" {
 		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
