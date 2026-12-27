@@ -1,6 +1,14 @@
 import { ArrowUpRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -81,6 +89,14 @@ import { speechLanguageOptions } from "./voice-speech-copy";
 import { type VoiceSource, VoiceSourceSwitch } from "./voice-settings-layout";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
+
+const VoiceVocabularyAndLanguagesSection = lazy(() =>
+  import("./vocabulary-languages-lingerx/voice-vocabulary-languages-section").then(
+    (module) => ({
+      default: module.VoiceVocabularyAndLanguagesSection,
+    }),
+  ),
+);
 
 const ENV_CODE_TAGS = {
   code: (text: string) => (
@@ -491,6 +507,15 @@ export function VoiceSettingsPage() {
               </SettingsSection>
             </div>
           )}
+          <Suspense fallback={null}>
+            <VoiceVocabularyAndLanguagesSection
+              key={tenantId}
+              legacyLanguage={settings.language}
+              settings={settings}
+              settingsLoaded={settingsLoaded}
+              tenantId={tenantId}
+            />
+          </Suspense>
         </>
       )}
     </SettingsPage>
