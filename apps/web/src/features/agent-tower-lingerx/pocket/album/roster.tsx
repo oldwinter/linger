@@ -7,6 +7,7 @@ import {
   useState,
   type KeyboardEventHandler,
 } from "react";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Icon } from "@/components/ui/icon";
 import {
   agentAvatarAppearance,
@@ -15,15 +16,9 @@ import {
 import { useTranslation } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 import { AlbumButton } from "./album-button";
-import { m, players } from "./album.messages";
+import { family, m, players } from "./album.messages";
 import PocketMini from "./mini";
-import { cast, type Player } from "./seating";
-
-export function family(id: Player) {
-  if (id.startsWith("band_")) return m.groupBand;
-  if (id.startsWith("beat_")) return m.groupBeat;
-  return m.groupNote;
-}
+import { cast } from "./seating";
 
 const entries = cast.map(({ id }, index) => ({
   id,
@@ -33,11 +28,11 @@ const entries = cast.map(({ id }, index) => ({
 }));
 
 export function Roster({
-  index,
+  initialIndex,
   onSelect,
   onKeyDown,
 }: {
-  index: number;
+  initialIndex: number;
   onSelect: (index: number) => void;
   onKeyDown: KeyboardEventHandler;
 }) {
@@ -47,15 +42,27 @@ export function Roster({
   const current = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
   const [query, setQuery] = useState("");
-  const [cursor, setCursor] = useState(index);
+  // Each opening starts at the photo seat. Browsing then belongs to the search field.
+  const [cursor, setCursor] = useState(initialIndex);
   const [aliases, setAliases] = useState<Record<string, string>>({});
   useEffect(() => {
     // Only the roster needs alternate names in an English session.
-    if (language === "en")
-      void import("@/i18n/locales/lingerx/pocket-album.zh-CN.json").then(
-        ({ default: catalog }) => setAliases(catalog.pocketPlayer),
-        () => {},
-      );
+    if (language !== "en") return;
+    let closed = false;
+    async function loadAliases() {
+      try {
+        const { default: catalog } = await withLocalPreloadRetry(
+          () => import("@/i18n/locales/lingerx/pocket-album.zh-CN.json"),
+        );
+        if (!closed) setAliases(catalog.pocketPlayer);
+      } catch {
+        // Names in the current language, seat numbers and IDs still work.
+      }
+    }
+    void loadAliases();
+    return () => {
+      closed = true;
+    };
   }, [language]);
 
   const key = query.normalize("NFKC").trim().toLowerCase();

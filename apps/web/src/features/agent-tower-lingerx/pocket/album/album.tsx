@@ -13,11 +13,11 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 import { AlbumButton } from "./album-button";
-import { m, players } from "./album.messages";
+import { family, m, players } from "./album.messages";
 import PocketMini from "./mini";
 import { Photograph, type PhotographHandle } from "./photograph";
 import { Portrait } from "./portrait";
-import { Roster, family } from "./roster";
+import { Roster } from "./roster";
 import { cast, leads, step, type Player } from "./seating";
 
 interface AlbumProps {
@@ -98,6 +98,100 @@ function GoldRule() {
         }}
       />
     </div>
+  );
+}
+
+function GuestSelector({
+  lead,
+  hidden,
+  short,
+  onSelect,
+  onPlay,
+}: {
+  lead: Player;
+  hidden: boolean;
+  short: boolean;
+  onSelect: (id: Player) => void;
+  onPlay: AlbumProps["onPlay"];
+}) {
+  const t = useT();
+  return (
+    <footer
+      hidden={hidden}
+      inert={hidden}
+      className={
+        "grid shrink-0 gap-2 border-t pt-2 " +
+        (short
+          ? "grid-cols-[auto_1fr_auto] items-center"
+          : "grid-cols-1 @[700px]:grid-cols-[auto_1fr_auto] @[700px]:items-center @[700px]:gap-3 @[700px]:pt-4")
+      }
+      style={{ borderColor: "#e8c3836e" }}
+    >
+      <div
+        className={
+          short
+            ? "block"
+            : "flex items-baseline justify-between gap-2 @[700px]:block"
+        }
+      >
+        <h3 className="font-serif text-base @[950px]:text-xl">{t(m.invite)}</h3>
+        <p
+          className="text-[11px] tracking-wide @[950px]:text-xs"
+          style={{ color: "#f4d9ab" }}
+        >
+          {t(m.once)}
+        </p>
+      </div>
+      <div
+        role="group"
+        aria-label={t(m.invite)}
+        className="grid grid-cols-3 items-stretch justify-center gap-1.5 @[700px]:mx-auto @[700px]:w-full @[700px]:max-w-xl @[950px]:gap-4"
+      >
+        {leads.map((id) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={lead === id}
+            className={
+              "flex min-h-11 items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-xs leading-tight text-balance hover:bg-white/8 " +
+              (short
+                ? "flex-row"
+                : "flex-col @[1050px]:flex-row @[1050px]:gap-2 @[1050px]:rounded-full @[1050px]:py-2")
+            }
+            style={
+              lead === id
+                ? {
+                    borderColor: "#f4d295",
+                    backgroundColor: "rgb(255 232 189 / 12%)",
+                  }
+                : undefined
+            }
+            onClick={() => onSelect(id)}
+          >
+            <PocketMini
+              figure={id}
+              color={lead === id ? "#f9cf85" : "#d6e1ce"}
+            />
+            {t(players[id])}
+          </button>
+        ))}
+      </div>
+      <button
+        type="button"
+        className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border px-4 text-sm font-semibold hover:brightness-110 active:translate-y-px @[950px]:px-6"
+        style={{
+          borderColor: "#ffe5ad",
+          backgroundImage:
+            "linear-gradient(to bottom in oklab, #ffe6ab, #dfaf66)",
+          color: "#183533",
+          boxShadow: "0 3px 0 #a9793d, 0 5px 8px #061d1e66",
+        }}
+        onClick={() => onPlay(lead)}
+      >
+        <Icon icon={PlayIcon} />
+        {t(m.play, { name: t(players[lead]) })}
+      </button>
+    </footer>
   );
 }
 
@@ -235,7 +329,7 @@ export default function PocketAlbum({
         {roster && (
           <Roster
             onKeyDown={rosterKey}
-            index={index}
+            initialIndex={index}
             onSelect={(i) => {
               select(i);
               closeRoster();
@@ -326,87 +420,16 @@ export default function PocketAlbum({
             </div>
           </div>
         </div>
-        <footer
+        <GuestSelector
+          lead={lead}
           hidden={roster}
-          inert={roster}
-          className={
-            "grid shrink-0 gap-2 border-t pt-2 " +
-            (short
-              ? "grid-cols-[auto_1fr_auto] items-center"
-              : "grid-cols-1 @[700px]:grid-cols-[auto_1fr_auto] @[700px]:items-center @[700px]:gap-3 @[700px]:pt-4")
-          }
-          style={{ borderColor: "#e8c3836e" }}
-        >
-          <div
-            className={
-              short
-                ? "block"
-                : "flex items-baseline justify-between gap-2 @[700px]:block"
-            }
-          >
-            <h3 className="font-serif text-base @[950px]:text-xl">
-              {t(m.invite)}
-            </h3>
-            <p
-              className="text-[11px] tracking-wide @[950px]:text-xs"
-              style={{ color: "#f4d9ab" }}
-            >
-              {t(m.once)}
-            </p>
-          </div>
-          <div
-            role="group"
-            aria-label={t(m.invite)}
-            className="grid grid-cols-3 items-stretch justify-center gap-1.5 @[700px]:mx-auto @[700px]:w-full @[700px]:max-w-xl @[950px]:gap-4"
-          >
-            {leads.map((id) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={lead === id}
-                className={
-                  "flex min-h-11 items-center justify-center gap-1 rounded-lg border border-transparent px-1 py-1 text-xs leading-tight text-balance hover:bg-white/8 " +
-                  (short
-                    ? "flex-row"
-                    : "flex-col @[1050px]:flex-row @[1050px]:gap-2 @[1050px]:rounded-full @[1050px]:py-2")
-                }
-                style={
-                  lead === id
-                    ? {
-                        borderColor: "#f4d295",
-                        backgroundColor: "rgb(255 232 189 / 12%)",
-                      }
-                    : undefined
-                }
-                onClick={() => {
-                  setLead(id);
-                  select(cast.findIndex((s) => s.id === id));
-                }}
-              >
-                <PocketMini
-                  figure={id}
-                  color={lead === id ? "#f9cf85" : "#d6e1ce"}
-                />
-                {t(players[id])}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border px-4 text-sm font-semibold hover:brightness-110 active:translate-y-px @[950px]:px-6"
-            style={{
-              borderColor: "#ffe5ad",
-              backgroundImage:
-                "linear-gradient(to bottom in oklab, #ffe6ab, #dfaf66)",
-              color: "#183533",
-              boxShadow: "0 3px 0 #a9793d, 0 5px 8px #061d1e66",
-            }}
-            onClick={() => onPlay(lead)}
-          >
-            <Icon icon={PlayIcon} />
-            {t(m.play, { name: t(players[lead]) })}
-          </button>
-        </footer>
+          short={short}
+          onSelect={(id) => {
+            setLead(id);
+            select(cast.findIndex((s) => s.id === id));
+          }}
+          onPlay={onPlay}
+        />
       </div>
     </section>
   );
