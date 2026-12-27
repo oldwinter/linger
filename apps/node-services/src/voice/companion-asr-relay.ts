@@ -16,6 +16,7 @@ import {
   hasAsciiControlChars,
   isMultipartFormDataContentType,
   isRedirectResponse,
+  isSelfRelayPathname,
   normalizeLoopbackAsrEndpointUrl,
   readRequestBodyBounded,
   readResponseTextBounded,
@@ -165,7 +166,11 @@ export function resolveCompanionLocalAsrEnv(options: {
   if (explicit && !hasControlChars(explicit)) {
     try {
       const validated = assertLoopbackUrl(explicit);
-      return { VOICE_LOCAL_ASR_URL: validated.toString() };
+      if (
+        !isSelfRelayPathname(validated.pathname, [COMPANION_LOCAL_ASR_PREFIX])
+      ) {
+        return { VOICE_LOCAL_ASR_URL: validated.toString() };
+      }
     } catch {
       // Ignore non-loopback or malformed overrides and fall back to the safe loopback relay.
     }
@@ -182,7 +187,7 @@ export function resolveCompanionLocalAsrEnv(options: {
       // Fall through if host URL is not a valid loopback endpoint.
     }
   }
-  return {};
+  return explicit ? { VOICE_LOCAL_ASR_URL: "" } : {};
 }
 
 interface ResolvedAsrUpstream {

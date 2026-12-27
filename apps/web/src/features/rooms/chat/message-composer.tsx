@@ -159,10 +159,7 @@ import {
   hasOpenForegroundModal,
   useSendShortcutMode,
 } from "./composer-writing-ux-lingerx/send-shortcut-preference";
-import {
-  ComposerExpandWritingButton,
-  SendShortcutToolbarToggle,
-} from "./composer-writing-ux-lingerx/send-shortcut-selector";
+import { ComposerExpandWritingButton } from "./composer-writing-ux-lingerx/send-shortcut-selector";
 import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-optimize-client";
 import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
 import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
@@ -1706,6 +1703,8 @@ function ComposerCommandHints({
   );
 }
 
+const COMPOSER_EXPAND_WRITING_MIN_CHARS = 120;
+
 /** The toolbar with send, attachments, and the lazy Voice Mode controls. */
 function ComposerSendControls({
   controller: {
@@ -1719,6 +1718,7 @@ function ComposerSendControls({
     unresolvedDocuments,
     fileInputRef,
     focusSheetEnabled,
+    focusSheetState,
     handleFiles,
     onCancel,
     openFocusSheet,
@@ -1766,13 +1766,35 @@ function ComposerSendControls({
   );
   const slimVoicePackInstallable =
     voiceOff && voicePackAvailability.installableOnSlim;
+  const hasDraftPayload = Boolean(
+    body.trim() ||
+    blockQuote.quote ||
+    selectedFiles.length > 0 ||
+    documentContexts.length > 0 ||
+    rearviewComposer.attachedEntries.length > 0,
+  );
+  const showDeliveryToggle = Boolean(
+    deliveryMode !== undefined && hasDraftPayload,
+  );
+  const showExpandWritingButton = Boolean(
+    focusSheetEnabled &&
+    (focusSheetState !== null ||
+      body.includes("\n") ||
+      body.length >= COMPOSER_EXPAND_WRITING_MIN_CHARS),
+  );
+  const showPromptOptimizeControls = Boolean(
+    promptOptimize.available &&
+    (body.trim().length > 0 ||
+      promptOptimize.optimizing ||
+      promptOptimize.canUndo),
+  );
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
       deliveryMode={deliveryMode}
       disabled={disabled || submitting || voiceMode.entered}
       fileInputRef={fileInputRef}
-      focusSheetEnabled={focusSheetEnabled}
+      focusSheetEnabled={showExpandWritingButton}
       onDeliveryModeChange={setDeliveryMode}
       onExpandWriting={openFocusSheet}
       onFilesChange={handleFiles}
@@ -1786,7 +1808,7 @@ function ComposerSendControls({
         void send(queueClick ? "queue" : undefined);
       }}
       promptOptimizeControls={
-        promptOptimize.available ? (
+        showPromptOptimizeControls ? (
           <PromptOptimizeControls
             canUndo={promptOptimize.canUndo}
             disabled={promptOptimize.disabled}
@@ -1799,6 +1821,7 @@ function ComposerSendControls({
         ) : undefined
       }
       queueModifierHeld={queueModifierHeld}
+      showDeliveryToggle={showDeliveryToggle}
       submitLabel={submitLabel}
       voiceModeControls={
         voiceModeTarget &&
@@ -1830,11 +1853,7 @@ function ComposerSendControls({
         unresolvedDocuments.length > 0 ||
         body.trim().length > TEAMHUB_MESSAGE_MAX_LENGTH ||
         selectedFiles.some((attachment) => attachment.status !== "ready") ||
-        (!body.trim() &&
-          !blockQuote.quote &&
-          selectedFiles.length === 0 &&
-          documentContexts.length === 0 &&
-          rearviewComposer.attachedEntries.length === 0)
+        !hasDraftPayload
       }
     />
   );
@@ -2385,6 +2404,7 @@ function ComposerToolbar({
   promptOptimizeControls,
   queueModifierHeld,
   sendDisabled,
+  showDeliveryToggle,
   submitLabel,
   voiceModeControls,
   voiceModeEntered,
@@ -2405,6 +2425,7 @@ function ComposerToolbar({
   promptOptimizeControls?: ReactNode;
   queueModifierHeld?: boolean;
   sendDisabled: boolean;
+  showDeliveryToggle?: boolean;
   submitLabel?: string;
   voiceModeControls?: ReactNode;
   voiceModeEntered?: boolean;
@@ -2477,13 +2498,10 @@ function ComposerToolbar({
         ) : (
           <>
             {focusSheetEnabled && onExpandWriting ? (
-              <>
-                <SendShortcutToolbarToggle disabled={disabled} />
-                <ComposerExpandWritingButton
-                  disabled={disabled}
-                  onExpand={onExpandWriting}
-                />
-              </>
+              <ComposerExpandWritingButton
+                disabled={disabled}
+                onExpand={onExpandWriting}
+              />
             ) : null}
             {promptOptimizeControls}
             <ComposerDeliveryControls
@@ -2494,6 +2512,7 @@ function ComposerToolbar({
               onSend={onSend}
               queueModifierHeld={queueModifierHeld}
               sendDisabled={sendDisabled}
+              showDeliveryToggle={showDeliveryToggle}
               showSendButton={!voiceModeControls || Boolean(keepSendWithVoice)}
             />
           </>

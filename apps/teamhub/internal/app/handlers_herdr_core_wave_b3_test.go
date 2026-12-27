@@ -18,6 +18,7 @@ import (
 )
 
 func TestHerdrCoreWaveB3EndpointsAuthZAndOpenAPIParity(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 
 	newTestApp := func(caller *fakeOwnerHerdrCoreCaller, tenantID, actorID string) (*App, *gin.Engine) {

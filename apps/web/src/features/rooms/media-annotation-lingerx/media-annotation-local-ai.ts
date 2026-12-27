@@ -17,6 +17,7 @@ import {
   clampBoxRect,
   computeScaledDimensions,
   isRectFullyCoveredByRedactions,
+  isSafeMediaSeconds,
   type NormalizedBoxRect,
 } from "./media-annotation-model";
 import { computePixelRedactionRect } from "./media-annotation-redaction";
@@ -31,6 +32,88 @@ const MAX_ASR_WINDOWS = 60;
 export const MAX_ASR_DURATION_SECONDS = MAX_ASR_WINDOW_SEC * MAX_ASR_WINDOWS; // 480s (8 min)
 const MAX_DECODED_PCM_SAMPLES = MAX_ASR_DURATION_SECONDS * 96_000;
 const SILENCE_RMS_THRESHOLD = 0.0015;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function asSafeMediaSeconds(value: unknown): number | undefined {
+  return isSafeMediaSeconds(value) ? value : undefined;
+}
+
+function roundFiniteSeconds(value: number, fallback: number): number {
+  if (!isSafeMediaSeconds(value)) return fallback;
+  const rounded = Number(value.toFixed(2));
+  return isSafeMediaSeconds(rounded) ? rounded : fallback;
+}
+
+function clampFiniteSeconds(
+  value: number,
+  minSec: number,
+  maxSec: number,
+  fallback: number,
+): number {
+  const safeFallback = Number.isFinite(fallback)
+    ? Math.min(maxSec, Math.max(minSec, fallback))
+    : minSec;
+  if (!Number.isFinite(value)) {
+    return safeFallback === 0 ? 0 : safeFallback;
+  }
+  const preClamped = Math.min(maxSec, Math.max(minSec, value));
+  const rounded = roundFiniteSeconds(preClamped, safeFallback);
+  const clamped = Math.min(maxSec, Math.max(minSec, rounded));
+  return clamped === 0 ? 0 : clamped;
+}
+
+function parseValidRedactionRect(value: unknown): NormalizedBoxRect | null {
+  if (!isPlainObject(value)) return null;
+  const x = asFiniteNumber(value.x);
+  const y = asFiniteNumber(value.y);
+  const width = asFiniteNumber(value.width);
+  const height = asFiniteNumber(value.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return { height, width, x, y };
+}
+
+function sanitizeRedactionRects(redactions: unknown): NormalizedBoxRect[] {
+  if (Array.isArray(redactions)) {
+    const valid: NormalizedBoxRect[] = [];
+    for (const entry of redactions) {
+      const parsed = parseValidRedactionRect(entry);
+      if (parsed) valid.push(parsed);
+    }
+    return valid;
+  }
+  const single = parseValidRedactionRect(redactions);
+  return single ? [single] : [];
+}
+
+function transcriptSegmentKey(
+  startSec: number,
+  endSec: number,
+  text: string,
+): string {
+  return `${startSec}\u0000${endSec}\u0000${text}`;
+}
 
 export interface StudioLocalOcrSuccess {
   readonly ok: true;
@@ -106,6 +189,7 @@ export interface StudioLocalAsrClipResponse {
     readonly start?: number;
     readonly text?: string;
   }[];
+  readonly text?: string;
   readonly transcript?: string;
 }
 
@@ -149,7 +233,7 @@ export function resolveTenantIdFromLocation(): string | null {
 export function resolveLocalModelsSettingsHref(
   tenantId: string | null | undefined,
 ): string | null {
-  const trimmed = tenantId?.trim();
+  const trimmed = asTrimmedString(tenantId);
   if (!trimmed) return null;
   return `/t/${encodeURIComponent(trimmed)}/settings/models?tab=local`;
 }
@@ -188,10 +272,17 @@ export function cropNormalizedBoxToPngBase64(input: {
       readonly ok: false;
       readonly reason: "cors_restricted" | "crop_failed" | "redacted";
     } {
-  const safeW = Math.max(1, Math.round(input.naturalWidth));
-  const safeH = Math.max(1, Math.round(input.naturalHeight));
+  if (!isPlainObject(input.rect)) {
+    return { ok: false, reason: "crop_failed" };
+  }
+  const rawW = asFiniteNumber(input.naturalWidth);
+  const rawH = asFiniteNumber(input.naturalHeight);
+  const safeW =
+    rawW !== undefined && rawW > 0 ? Math.max(1, Math.round(rawW)) : 1;
+  const safeH =
+    rawH !== undefined && rawH > 0 ? Math.max(1, Math.round(rawH)) : 1;
   const clamped = clampBoxRect(input.rect);
-  const redactions = input.redactions ?? [];
+  const redactions = sanitizeRedactionRects(input.redactions);
 
   if (
     redactions.length > 0 &&
@@ -309,7 +400,7 @@ function classifyLocalOcrError(error: unknown): StudioLocalOcrFailure {
     return { detail: message, ok: false, reason: "computer_offline" };
   }
   if (error instanceof TeamHubError) {
-    switch (error.code.toUpperCase()) {
+    switch (asTrimmedString(error.code).toUpperCase()) {
       case "LOCAL_OCR_UNSUPPORTED":
         return { detail: message, ok: false, reason: "update_required" };
       case "LOCAL_COMPUTER_OFFLINE":
@@ -326,6 +417,42 @@ function classifyLocalOcrError(error: unknown): StudioLocalOcrFailure {
   return { detail: message, ok: false, reason: "request_failed" };
 }
 
+export function normalizeLocalOcrResponse(
+  response: unknown,
+): StudioLocalOcrResult {
+  if (!isPlainObject(response)) {
+    return { ok: false, reason: "request_failed" };
+  }
+
+  const linesArray = Array.isArray(response.lines) ? response.lines : null;
+  const validLineTexts: string[] = [];
+  if (linesArray) {
+    for (const line of linesArray) {
+      if (!isPlainObject(line)) continue;
+      const lineText = asTrimmedString(line.text);
+      if (lineText.length > 0) {
+        validLineTexts.push(lineText);
+      }
+    }
+  }
+
+  const directText = asTrimmedString(response.text);
+  const text = (directText || validLineTexts.join("\n")).trim();
+  const rawLatencyMs = asFiniteNumber(response.latency_ms);
+  const latencyMs =
+    rawLatencyMs !== undefined ? Math.max(0, Math.round(rawLatencyMs)) : 0;
+  const provider = asTrimmedString(response.provider) || "cpu";
+  const lineCount = linesArray ? validLineTexts.length : text ? 1 : 0;
+
+  return {
+    latencyMs,
+    lineCount,
+    ok: true,
+    provider,
+    text,
+  };
+}
+
 /**
  * Runs local-only PP-OCRv6 text recognition on a cropped box region via the
  * Sponsor's connected local Computer (`/v0/.../local-models/ocr`). Strictly
@@ -337,14 +464,18 @@ export async function runStudioLocalOcr(
   if (input.signal?.aborted) {
     return { ok: false, reason: "aborted" };
   }
-  const redactions = input.redactions ?? [];
+  if (!isPlainObject(input.rect)) {
+    return { ok: false, reason: "crop_failed" };
+  }
+  const redactions = sanitizeRedactionRects(input.redactions);
   if (
     redactions.length > 0 &&
     isRectFullyCoveredByRedactions(input.rect, redactions)
   ) {
     return { ok: false, reason: "redacted" };
   }
-  if (!input.client || !input.tenantId) {
+  const tenantId = asTrimmedString(input.tenantId);
+  if (!input.client || !tenantId) {
     return { ok: false, reason: "model_unavailable" };
   }
 
@@ -360,26 +491,34 @@ export async function runStudioLocalOcr(
   }
 
   try {
-    let resolvedComputerId = input.computerId?.trim() || "";
+    let resolvedComputerId = asTrimmedString(input.computerId);
     if (!resolvedComputerId) {
-      const computers = await input.client.listTenantLocalComputers(
-        input.tenantId,
+      const computers: unknown = await input.client.listTenantLocalComputers(
+        tenantId,
         { signal: input.signal },
       );
       if (input.signal?.aborted) {
         return { ok: false, reason: "aborted" };
       }
-      const list = computers.items ?? [];
-      const online = list.find((item) => item.status === "online");
-      resolvedComputerId = online?.computer_id ?? "";
+      const list =
+        isPlainObject(computers) && Array.isArray(computers.items)
+          ? computers.items
+          : [];
+      const online = list.find(
+        (item): item is Record<string, unknown> =>
+          isPlainObject(item) &&
+          item.status === "online" &&
+          asTrimmedString(item.computer_id).length > 0,
+      );
+      resolvedComputerId = online ? asTrimmedString(online.computer_id) : "";
       if (!resolvedComputerId) {
         return { ok: false, reason: "computer_offline" };
       }
     }
 
-    const response = await runLocalComputerOcr(
+    const response: unknown = await runLocalComputerOcr(
       input.client,
-      input.tenantId,
+      tenantId,
       resolvedComputerId,
       {
         image_base64: cropped.base64,
@@ -391,18 +530,7 @@ export async function runStudioLocalOcr(
       return { ok: false, reason: "aborted" };
     }
 
-    const joinedLines = (response.lines ?? [])
-      .map((line) => line.text?.trim() ?? "")
-      .filter((line) => line.length > 0)
-      .join("\n");
-    const text = (response.text?.trim() || joinedLines).trim();
-    return {
-      latencyMs: Math.max(0, Math.round(response.latency_ms ?? 0)),
-      lineCount: response.lines?.length ?? (text ? 1 : 0),
-      ok: true,
-      provider: response.provider ?? "cpu",
-      text,
-    };
+    return normalizeLocalOcrResponse(response);
   } catch (error) {
     return classifyLocalOcrError(error);
   }
@@ -412,7 +540,14 @@ function mixAndResampleAudioBufferTo16k(buffer: AudioBuffer): Float32Array {
   const channels = buffer.numberOfChannels;
   const length = buffer.length;
   const sourceRateHz = buffer.sampleRate;
-  if (channels <= 0 || length <= 0 || sourceRateHz <= 0) {
+  if (
+    !Number.isFinite(channels) ||
+    channels <= 0 ||
+    !Number.isFinite(length) ||
+    length <= 0 ||
+    !Number.isFinite(sourceRateHz) ||
+    sourceRateHz <= 0
+  ) {
     return new Float32Array(0);
   }
   if (channels === 1) {
@@ -462,7 +597,12 @@ export function resampleMonoPcmTo16k(
   samples: Float32Array,
   sourceRateHz: number,
 ): Float32Array {
-  if (sourceRateHz === TARGET_ASR_SAMPLE_RATE_HZ || samples.length === 0) {
+  if (
+    !Number.isFinite(sourceRateHz) ||
+    sourceRateHz <= 0 ||
+    sourceRateHz === TARGET_ASR_SAMPLE_RATE_HZ ||
+    samples.length === 0
+  ) {
     return samples;
   }
   const ratio = sourceRateHz / TARGET_ASR_SAMPLE_RATE_HZ;
@@ -488,7 +628,9 @@ function computeRms(
   let sumSq = 0;
   for (let i = startIndex; i < endIndex; i += 1) {
     const s = samples[i] ?? 0;
-    sumSq += s * s;
+    if (Number.isFinite(s)) {
+      sumSq += s * s;
+    }
   }
   return Math.sqrt(sumSq / count);
 }
@@ -507,12 +649,27 @@ export function extractSpeechWindows(
     readonly maxWindows?: number;
   },
 ): SpeechAudioWindow[] {
-  if (samples.length === 0 || sampleRateHz <= 0) return [];
+  if (
+    samples.length === 0 ||
+    !Number.isFinite(sampleRateHz) ||
+    sampleRateHz <= 0
+  ) {
+    return [];
+  }
+  const rawMaxWindowSec = asFiniteNumber(options?.maxWindowSec);
+  const maxWindowSec =
+    rawMaxWindowSec !== undefined && rawMaxWindowSec > 0
+      ? rawMaxWindowSec
+      : MAX_ASR_WINDOW_SEC;
+  const rawMaxWindows = asFiniteNumber(options?.maxWindows);
+  const maxWindows =
+    rawMaxWindows !== undefined && rawMaxWindows >= 1
+      ? Math.floor(rawMaxWindows)
+      : MAX_ASR_WINDOWS;
   const maxWindowSamples = Math.max(
     sampleRateHz,
-    Math.round((options?.maxWindowSec ?? MAX_ASR_WINDOW_SEC) * sampleRateHz),
+    Math.round(maxWindowSec * sampleRateHz),
   );
-  const maxWindows = Math.max(1, options?.maxWindows ?? MAX_ASR_WINDOWS);
   const frameStep = Math.max(1, Math.round(sampleRateHz * 0.25));
 
   const windows: SpeechAudioWindow[] = [];
@@ -566,9 +723,9 @@ export function extractSpeechWindows(
 
     if (computeRms(samples, cursor, trimmedEnd) >= SILENCE_RMS_THRESHOLD) {
       windows.push({
-        endSec: Number((trimmedEnd / sampleRateHz).toFixed(2)),
+        endSec: trimmedEnd / sampleRateHz,
         pcm: samples.subarray(cursor, trimmedEnd),
-        startSec: Number((cursor / sampleRateHz).toFixed(2)),
+        startSec: cursor / sampleRateHz,
       });
     }
     cursor = cutEnd;
@@ -586,7 +743,7 @@ export function isLocalOrSameOriginVideoUrl(
   rawUrl: string,
   currentOrigin?: string,
 ): boolean {
-  const trimmed = rawUrl.trim();
+  const trimmed = asTrimmedString(rawUrl);
   if (!trimmed) return false;
   const lower = trimmed.toLowerCase();
   if (lower.startsWith("blob:")) return true;
@@ -740,7 +897,11 @@ async function extractBoundedSpeechWindows(input: {
   readonly signal?: AbortSignal;
   readonly videoUrl: string;
 }): Promise<
-  | { readonly ok: true; readonly windows: SpeechAudioWindow[] }
+  | {
+      readonly decodedDurationSec: number;
+      readonly ok: true;
+      readonly windows: SpeechAudioWindow[];
+    }
   | {
       readonly ok: false;
       readonly detail?: string;
@@ -768,10 +929,10 @@ async function extractBoundedSpeechWindows(input: {
       decoded.length > 0
         ? decoded.length / decoded.sampleRate
         : 0;
-    const decodedDurationSec = Math.max(reportedDuration, computedDuration);
+    const maxDecodedDurationSec = Math.max(reportedDuration, computedDuration);
 
     if (
-      decodedDurationSec > MAX_ASR_DURATION_SECONDS ||
+      maxDecodedDurationSec > MAX_ASR_DURATION_SECONDS ||
       decoded.length > MAX_DECODED_PCM_SAMPLES
     ) {
       return {
@@ -782,8 +943,17 @@ async function extractBoundedSpeechWindows(input: {
     }
 
     const pcm16k = mixAndResampleAudioBufferTo16k(decoded);
+    const resampledDuration =
+      pcm16k.length > 0 ? pcm16k.length / TARGET_ASR_SAMPLE_RATE_HZ : 0;
+    const positiveDurations = [
+      reportedDuration,
+      computedDuration,
+      resampledDuration,
+    ].filter((duration) => duration > 0);
+    const decodedDurationSec =
+      positiveDurations.length > 0 ? Math.min(...positiveDurations) : 0;
     const windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
-    return { ok: true, windows };
+    return { decodedDurationSec, ok: true, windows };
   } catch (error) {
     return {
       detail: errorMessageText(error),
@@ -793,6 +963,139 @@ async function extractBoundedSpeechWindows(input: {
   } finally {
     await audioContext?.close?.().catch(() => {});
   }
+}
+
+export function normalizeAsrWindowSegments(
+  response: unknown,
+  windowBounds: {
+    readonly durationSec?: number;
+    readonly endSec: number;
+    readonly startSec: number;
+  },
+  nextId: () => string,
+  seenKeys?: Set<string>,
+): VideoTranscriptSegment[] {
+  if (!isPlainObject(response)) {
+    return [];
+  }
+
+  const rawWinStart = asSafeMediaSeconds(windowBounds.startSec);
+  const rawWinEnd = asSafeMediaSeconds(windowBounds.endSec);
+  const rawDuration = asSafeMediaSeconds(windowBounds.durationSec);
+
+  const winStart =
+    rawWinStart === undefined || rawWinStart === 0 ? 0 : rawWinStart;
+  const winEnd =
+    rawWinEnd === undefined ? winStart : rawWinEnd === 0 ? 0 : rawWinEnd;
+  const exactMaxBound =
+    rawDuration !== undefined
+      ? Math.min(winEnd, rawDuration === 0 ? 0 : rawDuration)
+      : winEnd;
+  if (exactMaxBound < winStart) {
+    return [];
+  }
+
+  const seen = seenKeys ?? new Set<string>();
+  const normalized: VideoTranscriptSegment[] = [];
+  let sawValidSegment = false;
+
+  if (Array.isArray(response.segments)) {
+    for (const sub of response.segments) {
+      if (!isPlainObject(sub)) continue;
+      const text = asTrimmedString(sub.text);
+      if (!text) continue;
+      sawValidSegment = true;
+
+      const rawStart = asSafeMediaSeconds(sub.start);
+      const offsetStart = rawStart ?? 0;
+      const startSec = clampFiniteSeconds(
+        winStart + offsetStart,
+        winStart,
+        exactMaxBound,
+        winStart,
+      );
+
+      const rawEnd = asSafeMediaSeconds(sub.end);
+      const endCandidate =
+        rawEnd !== undefined && rawEnd >= offsetStart
+          ? winStart + rawEnd
+          : exactMaxBound;
+      const endSec = clampFiniteSeconds(
+        endCandidate,
+        startSec,
+        exactMaxBound,
+        exactMaxBound,
+      );
+
+      const key = transcriptSegmentKey(startSec, endSec, text);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      normalized.push({
+        endSec,
+        id: nextId(),
+        startSec,
+        text,
+      });
+    }
+  }
+
+  if (!sawValidSegment) {
+    const fallbackText =
+      asTrimmedString(response.transcript) || asTrimmedString(response.text);
+    if (fallbackText) {
+      const startSec = clampFiniteSeconds(
+        winStart,
+        winStart,
+        exactMaxBound,
+        winStart,
+      );
+      const endSec = clampFiniteSeconds(
+        exactMaxBound,
+        startSec,
+        exactMaxBound,
+        exactMaxBound,
+      );
+      const key = transcriptSegmentKey(startSec, endSec, fallbackText);
+      if (!seen.has(key)) {
+        seen.add(key);
+        normalized.push({
+          endSec,
+          id: nextId(),
+          startSec,
+          text: fallbackText,
+        });
+      }
+    }
+  }
+
+  return normalized;
+}
+
+export function sanitizeVideoTranscriptSegment(
+  segment: unknown,
+): VideoTranscriptSegment | null {
+  if (!isPlainObject(segment)) return null;
+  const id = asTrimmedString(segment.id);
+  const text = asTrimmedString(segment.text);
+  if (!id || !text) return null;
+  const rawStart = asSafeMediaSeconds(segment.startSec);
+  const startSec = rawStart ?? 0;
+  const rawEnd = asSafeMediaSeconds(segment.endSec);
+  const endSec = rawEnd !== undefined && rawEnd >= startSec ? rawEnd : startSec;
+  return { endSec, id, startSec, text };
+}
+
+export function sanitizeVideoTranscriptSegments(
+  segments: unknown,
+): VideoTranscriptSegment[] {
+  if (!Array.isArray(segments)) return [];
+  const result: VideoTranscriptSegment[] = [];
+  for (const segment of segments) {
+    const sanitized = sanitizeVideoTranscriptSegment(segment);
+    if (sanitized) result.push(sanitized);
+  }
+  return result;
 }
 
 /**
@@ -848,7 +1151,25 @@ export async function transcribeVideoUrlLocally(
   if (!extraction.ok) {
     return extraction;
   }
-  const windows = extraction.windows;
+  const inputDurationSec = asSafeMediaSeconds(input.durationSec);
+  const decodedDurationSec =
+    extraction.decodedDurationSec > 0
+      ? asSafeMediaSeconds(extraction.decodedDurationSec)
+      : undefined;
+  const knownDurationSec =
+    inputDurationSec !== undefined && decodedDurationSec !== undefined
+      ? Math.min(inputDurationSec, decodedDurationSec)
+      : (inputDurationSec ?? decodedDurationSec);
+
+  const windows =
+    knownDurationSec !== undefined
+      ? extraction.windows.filter(
+          (win) =>
+            isSafeMediaSeconds(win.startSec) &&
+            isSafeMediaSeconds(win.endSec) &&
+            Math.min(win.endSec, knownDurationSec) >= win.startSec,
+        )
+      : extraction.windows;
 
   if (windows.length === 0) {
     return { ok: false, reason: "no_speech" };
@@ -864,6 +1185,7 @@ export async function transcribeVideoUrlLocally(
       createVoiceCompanionClient().transcribeAudio(clipInput, input.signal));
 
   const segments: VideoTranscriptSegment[] = [];
+  const seenSegmentKeys = new Set<string>();
   let segSeq = 0;
 
   for (let i = 0; i < windows.length; i += 1) {
@@ -875,7 +1197,7 @@ export async function transcribeVideoUrlLocally(
 
     try {
       const wavBytes = encodeMonoPcm16Wav(win.pcm, TARGET_ASR_SAMPLE_RATE_HZ);
-      const response = await transcribeClip({
+      const response: unknown = await transcribeClip({
         audio_wav_base64: bytesToBase64(wavBytes),
         language: input.language,
         mime_type: "audio/wav",
@@ -884,42 +1206,19 @@ export async function transcribeVideoUrlLocally(
         return { ok: false, reason: "aborted" };
       }
 
-      const previousCount = segments.length;
-      if (Array.isArray(response.segments)) {
-        for (const sub of response.segments) {
-          const text = (sub.text ?? "").trim();
-          if (!text) continue;
-          const startSec = Number(
-            (win.startSec + Math.max(0, sub.start ?? 0)).toFixed(2),
-          );
-          const endSec = Number(
-            Math.max(
-              startSec,
-              win.startSec + Math.max(0, sub.end ?? win.endSec - win.startSec),
-            ).toFixed(2),
-          );
-          const segment: VideoTranscriptSegment = {
-            endSec,
-            id: `asr-${++segSeq}`,
-            startSec,
-            text,
-          };
-          segments.push(segment);
-          input.onSegment?.(segment);
-        }
-      }
-      if (segments.length === previousCount) {
-        const text = (response.transcript ?? "").trim();
-        if (text) {
-          const segment: VideoTranscriptSegment = {
-            endSec: win.endSec,
-            id: `asr-${++segSeq}`,
-            startSec: win.startSec,
-            text,
-          };
-          segments.push(segment);
-          input.onSegment?.(segment);
-        }
+      const windowSegments = normalizeAsrWindowSegments(
+        response,
+        {
+          durationSec: knownDurationSec,
+          endSec: win.endSec,
+          startSec: win.startSec,
+        },
+        () => `asr-${++segSeq}`,
+        seenSegmentKeys,
+      );
+      for (const segment of windowSegments) {
+        segments.push(segment);
+        input.onSegment?.(segment);
       }
     } catch (error) {
       if (input.signal?.aborted) {
@@ -945,15 +1244,16 @@ export function filterTranscriptSegments(
   segments: readonly VideoTranscriptSegment[],
   query: string,
 ): readonly VideoTranscriptSegment[] {
-  const normalized = query.trim().toLowerCase();
-  if (!normalized) return segments;
-  return segments.filter((segment) =>
+  const safeSegments = sanitizeVideoTranscriptSegments(segments);
+  const normalized = asTrimmedString(query).toLowerCase();
+  if (!normalized) return safeSegments;
+  return safeSegments.filter((segment) =>
     segment.text.toLowerCase().includes(normalized),
   );
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
+  if (typeof text !== "string" || !text) return false;
   if (
     typeof navigator !== "undefined" &&
     navigator.clipboard &&

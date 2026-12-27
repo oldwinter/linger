@@ -12,55 +12,173 @@ import (
 )
 
 const canHideGalleryDocumentVersion = `-- name: CanHideGalleryDocumentVersion :one
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+target_doc AS MATERIALIZED (
+    SELECT
+        d.id AS document_id,
+        d.tenant_id,
+        d.owner_actor_id,
+        d.owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+    WHERE v.id = $3::text
+      AND v.tenant_id = $2::text
+)
 SELECT (
     EXISTS (
         SELECT 1
-        FROM document_versions v
-        JOIN documents d
-          ON d.id = v.document_id
-         AND d.tenant_id = v.tenant_id
-        JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
-          ON access.tenant_id = v.tenant_id
-         AND access.can_read
-        WHERE v.id = $2::text
-          AND v.tenant_id = $3::text
+        FROM target_doc td
+        JOIN principal p
+          ON p.tenant_id = td.tenant_id
+        WHERE td.owner_actor_id = p.id
+           OR (
+               td.owner_actor_kind = 'agent'
+               AND EXISTS (
+                   SELECT 1
+                   FROM agent_registrations reg
+                   WHERE reg.actor_id = td.owner_actor_id
+                     AND reg.tenant_id = td.tenant_id
+                     AND COALESCE(
+                         reg.user_artifact_owner_actor_id,
+                         reg.represented_human_actor_id,
+                         reg.created_by_actor_id
+                     ) = p.id
+               )
+           )
+           OR EXISTS (
+               SELECT 1
+               FROM document_direct_collaborators collab
+               WHERE collab.document_id = td.document_id
+                 AND collab.tenant_id = td.tenant_id
+                 AND collab.target_actor_id = p.id
+                 AND collab.status = 'active'
+           )
+           OR EXISTS (
+               SELECT 1
+               FROM document_context_bindings binding
+               JOIN rooms room
+                 ON room.id = binding.room_id
+                AND room.tenant_id = binding.tenant_id
+                AND room.deletion_started_at IS NULL
+               JOIN active_room_members member
+                 ON member.room_id = binding.room_id
+                AND member.tenant_id = binding.tenant_id
+                AND member.actor_id = p.id
+               WHERE binding.document_id = td.document_id
+                 AND binding.tenant_id = td.tenant_id
+                 AND binding.status = 'active'
+                 AND binding.binding_kind = 'room'
+           )
+           OR EXISTS (
+               SELECT 1
+               FROM document_context_bindings binding
+               JOIN work_items item
+                 ON item.id = binding.work_item_id
+                AND item.tenant_id = binding.tenant_id
+               WHERE binding.document_id = td.document_id
+                 AND binding.tenant_id = td.tenant_id
+                 AND binding.status = 'active'
+                 AND binding.binding_kind = 'task'
+                 AND (
+                     item.created_by_actor_id = p.id
+                     OR EXISTS (
+                         SELECT 1
+                         FROM work_item_assignments assignment
+                         WHERE assignment.work_item_id = item.id
+                           AND assignment.tenant_id = item.tenant_id
+                           AND assignment.actor_id = p.id
+                     )
+                     OR EXISTS (
+                         SELECT 1
+                         FROM work_item_description_references reference
+                         WHERE reference.work_item_id = item.id
+                           AND reference.tenant_id = item.tenant_id
+                           AND reference.actor_id = p.id
+                     )
+                     OR EXISTS (
+                         SELECT 1
+                         FROM work_item_comment_references reference
+                         WHERE reference.work_item_id = item.id
+                           AND reference.tenant_id = item.tenant_id
+                           AND reference.actor_id = p.id
+                     )
+                     OR EXISTS (
+                         SELECT 1
+                         FROM work_item_access_grants grant_row
+                         WHERE grant_row.work_item_id = item.id
+                           AND grant_row.tenant_id = item.tenant_id
+                           AND grant_row.actor_id = p.id
+                     )
+                 )
+           )
+           OR EXISTS (
+               SELECT 1
+               FROM document_context_bindings binding
+               JOIN personal_wikis wiki
+                 ON wiki.id = binding.wiki_id
+                AND wiki.tenant_id = binding.tenant_id
+                AND wiki.deleted_at IS NULL
+                AND wiki.owner_actor_id = p.id
+               WHERE binding.document_id = td.document_id
+                 AND binding.tenant_id = td.tenant_id
+                 AND binding.status = 'active'
+                 AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+           )
     )
     OR EXISTS (
         SELECT 1
         FROM gallery_hidden_items hidden
         WHERE hidden.account_id = $1::text
-          AND hidden.tenant_id = $3::text
-          AND hidden.document_version_id = $2::text
+          AND hidden.tenant_id = $2::text
+          AND hidden.document_version_id = $3::text
     )
 )::boolean
 `
 
 type CanHideGalleryDocumentVersionParams struct {
 	AccountID         string `json:"account_id"`
-	DocumentVersionID string `json:"document_version_id"`
 	TenantID          string `json:"tenant_id"`
+	DocumentVersionID string `json:"document_version_id"`
 }
 
 func (q *Queries) CanHideGalleryDocumentVersion(ctx context.Context, arg CanHideGalleryDocumentVersionParams) (bool, error) {
-	row := q.db.QueryRow(ctx, canHideGalleryDocumentVersion, arg.AccountID, arg.DocumentVersionID, arg.TenantID)
+	row := q.db.QueryRow(ctx, canHideGalleryDocumentVersion, arg.AccountID, arg.TenantID, arg.DocumentVersionID)
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
 const canRestoreGalleryDocumentVersion = `-- name: CanRestoreGalleryDocumentVersion :one
-SELECT EXISTS (
-    SELECT 1
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $2::text
+      AND actor.tenant_id = $3::text
+      AND actor.kind = 'human'
+),
+target_version AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        d.id AS document_id,
+        d.tenant_id,
+        d.owner_actor_id,
+        d.owner_actor_kind
     FROM document_versions v
     JOIN documents d
       ON d.id = v.document_id
      AND d.tenant_id = v.tenant_id
      AND d.status = 'active'
      AND d.purged_at IS NULL
-    JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
-      ON access.tenant_id = v.tenant_id
-     AND access.can_read
-    WHERE v.id = $2::text
+    WHERE v.id = $4::text
       AND v.tenant_id = $3::text
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
@@ -70,65 +188,170 @@ SELECT EXISTS (
           'image/avif'
       )
       AND lower(v.filename) NOT LIKE '%.svg'
+),
+accessible_target AS MATERIALIZED (
+    SELECT tv.document_version_id, tv.document_id, tv.tenant_id
+    FROM target_version tv
+    JOIN principal p
+      ON p.tenant_id = tv.tenant_id
+    WHERE tv.owner_actor_id = p.id
+       OR (
+           tv.owner_actor_kind = 'agent'
+           AND EXISTS (
+               SELECT 1
+               FROM agent_registrations reg
+               WHERE reg.actor_id = tv.owner_actor_id
+                 AND reg.tenant_id = tv.tenant_id
+                 AND COALESCE(
+                     reg.user_artifact_owner_actor_id,
+                     reg.represented_human_actor_id,
+                     reg.created_by_actor_id
+                 ) = p.id
+           )
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_direct_collaborators collab
+           WHERE collab.document_id = tv.document_id
+             AND collab.tenant_id = tv.tenant_id
+             AND collab.target_actor_id = p.id
+             AND collab.status = 'active'
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN rooms room
+             ON room.id = binding.room_id
+            AND room.tenant_id = binding.tenant_id
+            AND room.deletion_started_at IS NULL
+           JOIN active_room_members member
+             ON member.room_id = binding.room_id
+            AND member.tenant_id = binding.tenant_id
+            AND member.actor_id = p.id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind = 'room'
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN work_items item
+             ON item.id = binding.work_item_id
+            AND item.tenant_id = binding.tenant_id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind = 'task'
+             AND (
+                 item.created_by_actor_id = p.id
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_assignments assignment
+                     WHERE assignment.work_item_id = item.id
+                       AND assignment.tenant_id = item.tenant_id
+                       AND assignment.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_description_references reference
+                     WHERE reference.work_item_id = item.id
+                       AND reference.tenant_id = item.tenant_id
+                       AND reference.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_comment_references reference
+                     WHERE reference.work_item_id = item.id
+                       AND reference.tenant_id = item.tenant_id
+                       AND reference.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_access_grants grant_row
+                     WHERE grant_row.work_item_id = item.id
+                       AND grant_row.tenant_id = item.tenant_id
+                       AND grant_row.actor_id = p.id
+                 )
+             )
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN personal_wikis wiki
+             ON wiki.id = binding.wiki_id
+            AND wiki.tenant_id = binding.tenant_id
+            AND wiki.deleted_at IS NULL
+            AND wiki.owner_actor_id = p.id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+       )
+)
+SELECT EXISTS (
+    SELECT 1
+    FROM accessible_target at
+    JOIN messages m
+      ON m.tenant_id = at.tenant_id
+     AND m.message_kind = 'conversation'
+     AND m.attachments <> '[]'::jsonb
+    JOIN rooms r
+      ON r.id = m.room_id
+     AND r.tenant_id = m.tenant_id
+     AND r.deletion_started_at IS NULL
+     AND r.deleted_at IS NULL
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = m.tenant_id
+     AND arm.actor_id = $1::text
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    WHERE (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
       AND EXISTS (
           SELECT 1
-          FROM messages m
-          JOIN rooms r
-            ON r.id = m.room_id
-           AND r.tenant_id = m.tenant_id
-           AND r.deletion_started_at IS NULL
-           AND r.deleted_at IS NULL
-          LEFT JOIN rooms parent_room
-            ON parent_room.id = r.parent_room_id
-           AND parent_room.tenant_id = r.tenant_id
-          JOIN active_room_members arm
-            ON arm.room_id = collaboration_membership_room_id(r.id)
-           AND arm.tenant_id = m.tenant_id
-           AND arm.actor_id = $4::text
-          JOIN actors author
-            ON author.id = m.author_actor_id
-           AND author.tenant_id = m.tenant_id
-          WHERE m.tenant_id = v.tenant_id
-            AND m.message_kind = 'conversation'
-            AND m.attachments <> '[]'::jsonb
+          FROM jsonb_array_elements(m.attachments) item(value)
+          WHERE item.value->>'document_id' = at.document_id
+            AND item.value->>'document_version_id' = at.document_version_id
+      )
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.segments) segment(value)
+          WHERE segment.value->>'document_id' = at.document_id
             AND (
-                r.parent_room_id IS NULL
-                OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-            )
-            AND EXISTS (
-                SELECT 1
-                FROM jsonb_array_elements(m.attachments) item(value)
-                WHERE item.value->>'document_id' = d.id
-                  AND item.value->>'document_version_id' = v.id
-            )
-            AND EXISTS (
-                SELECT 1
-                FROM jsonb_array_elements(m.segments) segment(value)
-                WHERE segment.value->>'document_id' = d.id
-                  AND (
-                      (segment.value->>'type' = 'file'
-                       AND segment.value->>'document_version_id' = v.id)
-                      OR (segment.value->>'type' = 'document'
-                          AND segment.value->>'presentation' = 'card')
-                  )
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = at.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
             )
       )
 )::boolean
 `
 
 type CanRestoreGalleryDocumentVersionParams struct {
-	AccountID         string `json:"account_id"`
-	DocumentVersionID string `json:"document_version_id"`
-	TenantID          string `json:"tenant_id"`
 	ActorID           string `json:"actor_id"`
+	AccountID         string `json:"account_id"`
+	TenantID          string `json:"tenant_id"`
+	DocumentVersionID string `json:"document_version_id"`
 }
 
 func (q *Queries) CanRestoreGalleryDocumentVersion(ctx context.Context, arg CanRestoreGalleryDocumentVersionParams) (bool, error) {
 	row := q.db.QueryRow(ctx, canRestoreGalleryDocumentVersion,
-		arg.AccountID,
-		arg.DocumentVersionID,
-		arg.TenantID,
 		arg.ActorID,
+		arg.AccountID,
+		arg.TenantID,
+		arg.DocumentVersionID,
 	)
 	var column_1 bool
 	err := row.Scan(&column_1)
@@ -136,88 +359,254 @@ func (q *Queries) CanRestoreGalleryDocumentVersion(ctx context.Context, arg CanR
 }
 
 const clearLibraryGalleryItems = `-- name: ClearLibraryGalleryItems :execrows
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT r.id AS room_id
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+      AND (
+          $4::text = ''
+          OR r.id = $4::text
+          OR r.parent_room_id = $4::text
+      )
+),
+hidden_versions AS MATERIALIZED (
+    SELECT hidden.document_version_id
+    FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+),
+message_attachments AS MATERIALIZED (
+    SELECT
+        m.tenant_id,
+        m.segments,
+        author.kind AS author_actor_kind,
+        item.value->>'document_id' AS document_id,
+        item.value->>'document_version_id' AS document_version_id
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    WHERE m.tenant_id = $2::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+),
+filtered_versions AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        v.document_id,
+        d.owner_actor_id AS document_owner_actor_id,
+        d.owner_actor_kind AS document_owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    LEFT JOIN hidden_versions hv
+      ON hv.document_version_id = v.id
+    WHERE v.tenant_id = $2::text
+      AND hv.document_version_id IS NULL
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT
+        fv.document_version_id,
+        fv.document_id,
+        (
+            fv.document_owner_actor_id = p.id
+            OR (
+                fv.document_owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = fv.document_owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM message_attachments ma
+    JOIN principal p ON true
+    JOIN filtered_versions fv
+      ON fv.document_version_id = ma.document_version_id
+     AND fv.document_id = ma.document_id
+    WHERE EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(ma.segments) segment(value)
+          WHERE segment.value->>'document_id' = fv.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = fv.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+      AND (
+          $5::text = 'all'
+          OR (
+              $5::text = 'generated'
+              AND (fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent')
+          )
+          OR (
+              $5::text = 'uploaded'
+              AND fv.document_owner_actor_kind <> 'agent'
+              AND ma.author_actor_kind <> 'agent'
+          )
+      )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT cr.document_id
+    FROM candidate_rows cr
+    WHERE NOT cr.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+)
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
-SELECT DISTINCT
+SELECT
     $1::text,
     $2::text,
-    v.id
-FROM messages m
-JOIN rooms r
-  ON r.id = m.room_id
- AND r.tenant_id = m.tenant_id
- AND r.deletion_started_at IS NULL
- AND r.deleted_at IS NULL
-LEFT JOIN rooms parent_room
-  ON parent_room.id = r.parent_room_id
- AND parent_room.tenant_id = r.tenant_id
-JOIN active_room_members arm
-  ON arm.room_id = collaboration_membership_room_id(r.id)
- AND arm.tenant_id = m.tenant_id
- AND arm.actor_id = $3::text
-JOIN actors author
-  ON author.id = m.author_actor_id
- AND author.tenant_id = m.tenant_id
-CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
-JOIN documents d
-  ON d.id = item.value->>'document_id'
- AND d.tenant_id = m.tenant_id
- AND d.status = 'active'
- AND d.purged_at IS NULL
-JOIN document_versions v
-  ON v.id = item.value->>'document_version_id'
- AND v.tenant_id = m.tenant_id
- AND v.document_id = d.id
-JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
-  ON access.tenant_id = m.tenant_id
- AND access.can_read
-LEFT JOIN gallery_hidden_items hidden
-  ON hidden.account_id = $1::text
- AND hidden.tenant_id = m.tenant_id
- AND hidden.document_version_id = v.id
-WHERE m.tenant_id = $2::text
-  AND m.message_kind = 'conversation'
-  AND m.attachments <> '[]'::jsonb
-  AND (
-      r.parent_room_id IS NULL
-      OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-  )
-  AND hidden.document_version_id IS NULL
-  AND lower(split_part(v.media_type, ';', 1)) IN (
-      'image/png',
-      'image/jpeg',
-      'image/webp',
-      'image/gif',
-      'image/avif'
-  )
-  AND lower(v.filename) NOT LIKE '%.svg'
-  AND EXISTS (
-      SELECT 1
-      FROM jsonb_array_elements(m.segments) segment(value)
-      WHERE segment.value->>'document_id' = d.id
-        AND (
-            (segment.value->>'type' = 'file'
-             AND segment.value->>'document_version_id' = v.id)
-            OR (segment.value->>'type' = 'document'
-                AND segment.value->>'presentation' = 'card')
-        )
-  )
-  AND (
-      $4::text = ''
-      OR m.room_id = $4::text
-      OR r.parent_room_id = $4::text
-  )
-  AND (
-      $5::text = 'all'
-      OR (
-          $5::text = 'generated'
-          AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
-      )
-      OR (
-          $5::text = 'uploaded'
-          AND d.owner_actor_kind <> 'agent'
-          AND author.kind <> 'agent'
-      )
-  )
+    cr.document_version_id
+FROM candidate_rows cr
+WHERE cr.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = cr.document_id
+   )
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING
 `
 
@@ -244,72 +633,221 @@ func (q *Queries) ClearLibraryGalleryItems(ctx context.Context, arg ClearLibrary
 }
 
 const countLibraryGalleryHiddenImages = `-- name: CountLibraryGalleryHiddenImages :one
-SELECT count(DISTINCT v.id)::bigint
-FROM gallery_hidden_items hidden
-JOIN document_versions v
-  ON v.id = hidden.document_version_id
- AND v.tenant_id = hidden.tenant_id
-JOIN documents d
-  ON d.id = v.document_id
- AND d.tenant_id = v.tenant_id
- AND d.status = 'active'
- AND d.purged_at IS NULL
-JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access
-  ON access.tenant_id = v.tenant_id
- AND access.can_read
-WHERE hidden.account_id = $1::text
-  AND hidden.tenant_id = $2::text
-  AND lower(split_part(v.media_type, ';', 1)) IN (
-      'image/png',
-      'image/jpeg',
-      'image/webp',
-      'image/gif',
-      'image/avif'
-  )
-  AND lower(v.filename) NOT LIKE '%.svg'
-  AND EXISTS (
-      SELECT 1
-      FROM messages m
-      JOIN rooms r
-        ON r.id = m.room_id
-       AND r.tenant_id = m.tenant_id
-       AND r.deletion_started_at IS NULL
-       AND r.deleted_at IS NULL
-      LEFT JOIN rooms parent_room
-        ON parent_room.id = r.parent_room_id
-       AND parent_room.tenant_id = r.tenant_id
-      JOIN active_room_members arm
-        ON arm.room_id = collaboration_membership_room_id(r.id)
-       AND arm.tenant_id = m.tenant_id
-       AND arm.actor_id = $3::text
-      JOIN actors author
-        ON author.id = m.author_actor_id
-       AND author.tenant_id = m.tenant_id
-      WHERE m.tenant_id = v.tenant_id
-        AND m.message_kind = 'conversation'
-        AND m.attachments <> '[]'::jsonb
-        AND (
-            r.parent_room_id IS NULL
-            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-        )
-        AND EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(m.attachments) item(value)
-            WHERE item.value->>'document_id' = d.id
-              AND item.value->>'document_version_id' = v.id
-        )
-        AND EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(m.segments) segment(value)
-            WHERE segment.value->>'document_id' = d.id
-              AND (
-                  (segment.value->>'type' = 'file'
-                   AND segment.value->>'document_version_id' = v.id)
-                  OR (segment.value->>'type' = 'document'
-                      AND segment.value->>'presentation' = 'card')
-              )
-        )
-  )
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+hidden_candidates AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        d.id AS document_id,
+        (
+            d.owner_actor_id = p.id
+            OR (
+                d.owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = d.owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM gallery_hidden_items hidden
+    JOIN principal p
+      ON p.tenant_id = hidden.tenant_id
+    JOIN document_versions v
+      ON v.id = hidden.document_version_id
+     AND v.tenant_id = hidden.tenant_id
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT r.id AS room_id
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
+      AND r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+),
+matched_hidden AS MATERIALIZED (
+    SELECT DISTINCT
+        hc.document_version_id,
+        hc.document_id,
+        hc.is_directly_accessible
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    JOIN hidden_candidates hc
+      ON hc.document_id = item.value->>'document_id'
+     AND hc.document_version_id = item.value->>'document_version_id'
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
+      AND m.tenant_id = $2::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.segments) segment(value)
+          WHERE segment.value->>'document_id' = hc.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = hc.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT mh.document_id
+    FROM matched_hidden mh
+    WHERE NOT mh.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+)
+SELECT count(*)::bigint
+FROM matched_hidden mh
+WHERE mh.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = mh.document_id
+   )
 `
 
 type CountLibraryGalleryHiddenImagesParams struct {
@@ -326,51 +864,102 @@ func (q *Queries) CountLibraryGalleryHiddenImages(ctx context.Context, arg Count
 }
 
 const countLibraryGalleryImages = `-- name: CountLibraryGalleryImages :one
-WITH accessible_images AS (
-    SELECT DISTINCT v.id AS document_version_id
-    FROM messages m
-    JOIN rooms r
-      ON r.id = m.room_id
-     AND r.tenant_id = m.tenant_id
-     AND r.deletion_started_at IS NULL
-     AND r.deleted_at IS NULL
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT
+        r.id AS room_id,
+        r.name AS raw_room_name,
+        COALESCE(parent_room.name, '')::text AS parent_room_name
+    FROM rooms r
     LEFT JOIN rooms parent_room
       ON parent_room.id = r.parent_room_id
      AND parent_room.tenant_id = r.tenant_id
     JOIN active_room_members arm
-      ON arm.room_id = collaboration_membership_room_id(r.id)
-     AND arm.tenant_id = m.tenant_id
-     AND arm.actor_id = $1::text
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+      AND (
+          $4::text = ''
+          OR r.id = $4::text
+          OR r.parent_room_id = $4::text
+      )
+),
+hidden_versions AS MATERIALIZED (
+    SELECT hidden.document_version_id
+    FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+),
+message_attachments AS MATERIALIZED (
+    SELECT
+        m.tenant_id,
+        ar.raw_room_name,
+        ar.parent_room_name,
+        m.segments,
+        author.kind AS author_actor_kind,
+        item.value->>'document_id' AS document_id,
+        item.value->>'document_version_id' AS document_version_id
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
     JOIN actors author
       ON author.id = m.author_actor_id
      AND author.tenant_id = m.tenant_id
     CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
-    JOIN documents d
-      ON d.id = item.value->>'document_id'
-     AND d.tenant_id = m.tenant_id
-     AND d.status = 'active'
-     AND d.purged_at IS NULL
-    JOIN document_versions v
-      ON v.id = item.value->>'document_version_id'
-     AND v.tenant_id = m.tenant_id
-     AND v.document_id = d.id
-    JOIN LATERAL resolve_human_document_access_v2($2::text, d.id) access
-      ON access.tenant_id = m.tenant_id
-     AND access.can_read
-    LEFT JOIN gallery_hidden_items hidden
-      ON hidden.account_id = $2::text
-     AND hidden.tenant_id = m.tenant_id
-     AND hidden.document_version_id = v.id
-    WHERE m.tenant_id = $3::text
+    WHERE (NOT $5::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND m.tenant_id = $2::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+),
+filtered_versions AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        v.document_id,
+        v.filename,
+        d.title AS document_title,
+        d.owner_actor_id AS document_owner_actor_id,
+        d.owner_actor_kind AS document_owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    LEFT JOIN hidden_versions hv
+      ON hv.document_version_id = v.id
+    WHERE (NOT $5::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND v.tenant_id = $2::text
       AND (
-          r.parent_room_id IS NULL
-          OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-      )
-      AND (
-          (NOT $4::boolean AND hidden.document_version_id IS NULL)
-          OR ($4::boolean AND hidden.document_version_id IS NOT NULL)
+          (NOT $5::boolean AND hv.document_version_id IS NULL)
+          OR ($5::boolean AND hv.document_version_id IS NOT NULL)
       )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
@@ -380,62 +969,183 @@ WITH accessible_images AS (
           'image/avif'
       )
       AND lower(v.filename) NOT LIKE '%.svg'
-      AND EXISTS (
+),
+candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT
+        fv.document_version_id,
+        fv.document_id,
+        (
+            fv.document_owner_actor_id = p.id
+            OR (
+                fv.document_owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = fv.document_owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM message_attachments ma
+    JOIN principal p ON true
+    JOIN filtered_versions fv
+      ON fv.document_version_id = ma.document_version_id
+     AND fv.document_id = ma.document_id
+    WHERE EXISTS (
           SELECT 1
-          FROM jsonb_array_elements(m.segments) segment(value)
-          WHERE segment.value->>'document_id' = d.id
+          FROM jsonb_array_elements(ma.segments) segment(value)
+          WHERE segment.value->>'document_id' = fv.document_id
             AND (
                 (segment.value->>'type' = 'file'
-                 AND segment.value->>'document_version_id' = v.id)
+                 AND segment.value->>'document_version_id' = fv.document_version_id)
                 OR (segment.value->>'type' = 'document'
                     AND segment.value->>'presentation' = 'card')
             )
       )
       AND (
-          $5::text = ''
-          OR m.room_id = $5::text
-          OR r.parent_room_id = $5::text
-      )
-      AND (
           $6::text = 'all'
           OR (
               $6::text = 'generated'
-              AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
+              AND (fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent')
           )
           OR (
               $6::text = 'uploaded'
-              AND d.owner_actor_kind <> 'agent'
-              AND author.kind <> 'agent'
+              AND fv.document_owner_actor_kind <> 'agent'
+              AND ma.author_actor_kind <> 'agent'
           )
       )
       AND (
           $7::text = ''
-          OR v.filename ILIKE $7::text ESCAPE '\'
-          OR d.title ILIKE $7::text ESCAPE '\'
-          OR r.name ILIKE $7::text ESCAPE '\'
-          OR COALESCE(parent_room.name, '') ILIKE $7::text ESCAPE '\'
+          OR fv.filename ILIKE $7::text ESCAPE '\'
+          OR fv.document_title ILIKE $7::text ESCAPE '\'
+          OR ma.raw_room_name ILIKE $7::text ESCAPE '\'
+          OR ma.parent_room_name ILIKE $7::text ESCAPE '\'
       )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT cr.document_id
+    FROM candidate_rows cr
+    WHERE NOT cr.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
 )
-SELECT count(*)::bigint FROM accessible_images
+SELECT count(*)::bigint
+FROM candidate_rows cr
+WHERE cr.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = cr.document_id
+   )
 `
 
 type CountLibraryGalleryImagesParams struct {
-	ActorID       string `json:"actor_id"`
 	AccountID     string `json:"account_id"`
 	TenantID      string `json:"tenant_id"`
-	HiddenOnly    bool   `json:"hidden_only"`
+	ActorID       string `json:"actor_id"`
 	RoomIDFilter  string `json:"room_id_filter"`
+	HiddenOnly    bool   `json:"hidden_only"`
 	OriginFilter  string `json:"origin_filter"`
 	SearchPattern string `json:"search_pattern"`
 }
 
 func (q *Queries) CountLibraryGalleryImages(ctx context.Context, arg CountLibraryGalleryImagesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countLibraryGalleryImages,
-		arg.ActorID,
 		arg.AccountID,
 		arg.TenantID,
-		arg.HiddenOnly,
+		arg.ActorID,
 		arg.RoomIDFilter,
+		arg.HiddenOnly,
 		arg.OriginFilter,
 		arg.SearchPattern,
 	)
@@ -466,71 +1176,118 @@ func (q *Queries) HideLibraryGalleryItem(ctx context.Context, arg HideLibraryGal
 }
 
 const listLibraryGalleryImages = `-- name: ListLibraryGalleryImages :many
-WITH accessible_images AS (
-    SELECT DISTINCT ON (v.id)
-        v.id AS document_version_id,
-        d.id AS document_id,
-        m.id AS message_id,
-        m.room_id AS room_id,
-        COALESCE(parent_room.name, r.name)::text AS room_name,
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $2::text
+      AND actor.tenant_id = $3::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT
+        r.id AS room_id,
+        r.name AS raw_room_name,
+        COALESCE(r.parent_room_id, r.id)::text AS group_room_id,
+        COALESCE(parent_room.name, r.name)::text AS display_room_name,
         COALESCE(r.parent_room_id, '')::text AS parent_room_id,
-        COALESCE(NULLIF(v.filename, ''), d.title)::text AS filename,
+        COALESCE(parent_room.name, '')::text AS parent_room_name
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $4::text
+    WHERE r.tenant_id = $3::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+      AND (
+          $5::text = ''
+          OR r.id = $5::text
+          OR r.parent_room_id = $5::text
+      )
+),
+hidden_versions AS MATERIALIZED (
+    SELECT hidden.document_version_id
+    FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $2::text
+      AND hidden.tenant_id = $3::text
+),
+message_attachments AS MATERIALIZED (
+    SELECT
+        m.id AS message_id,
+        m.tenant_id,
+        m.room_id,
+        ar.raw_room_name,
+        ar.group_room_id,
+        ar.display_room_name,
+        ar.parent_room_id,
+        ar.parent_room_name,
+        m.created_at,
+        m.segments,
+        author.id AS author_actor_id,
+        author.kind AS author_actor_kind,
+        author.display_name AS author_display_name,
+        item.value->>'document_id' AS document_id,
+        item.value->>'document_version_id' AS document_version_id
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    WHERE (NOT $6::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND m.tenant_id = $3::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+),
+filtered_versions AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        v.document_id,
+        v.filename,
         lower(split_part(v.media_type, ';', 1))::text AS media_type,
         v.size_bytes,
         v.sha256,
         v.image_width,
         v.image_height,
-        CASE
-            WHEN d.owner_actor_kind = 'agent' OR author.kind = 'agent' THEN 'generated'
-            ELSE 'uploaded'
-        END::text AS origin,
-        author.id AS author_actor_id,
-        author.kind AS author_actor_kind,
-        author.display_name AS author_display_name,
-        m.created_at AS created_at
-    FROM messages m
-    JOIN rooms r
-      ON r.id = m.room_id
-     AND r.tenant_id = m.tenant_id
-     AND r.deletion_started_at IS NULL
-     AND r.deleted_at IS NULL
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
-    JOIN active_room_members arm
-      ON arm.room_id = collaboration_membership_room_id(r.id)
-     AND arm.tenant_id = m.tenant_id
-     AND arm.actor_id = $5::text
-    JOIN actors author
-      ON author.id = m.author_actor_id
-     AND author.tenant_id = m.tenant_id
-    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) WITH ORDINALITY item(value, ordinality)
+        d.title AS document_title,
+        d.owner_actor_id AS document_owner_actor_id,
+        d.owner_actor_kind AS document_owner_actor_kind
+    FROM document_versions v
     JOIN documents d
-      ON d.id = item.value->>'document_id'
-     AND d.tenant_id = m.tenant_id
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
      AND d.status = 'active'
      AND d.purged_at IS NULL
-    JOIN document_versions v
-      ON v.id = item.value->>'document_version_id'
-     AND v.tenant_id = m.tenant_id
-     AND v.document_id = d.id
-    JOIN LATERAL resolve_human_document_access_v2($6::text, d.id) access
-      ON access.tenant_id = m.tenant_id
-     AND access.can_read
-    LEFT JOIN gallery_hidden_items hidden
-      ON hidden.account_id = $6::text
-     AND hidden.tenant_id = m.tenant_id
-     AND hidden.document_version_id = v.id
-    WHERE m.tenant_id = $7::text
-      AND m.message_kind = 'conversation'
-      AND m.attachments <> '[]'::jsonb
+    LEFT JOIN hidden_versions hv
+      ON hv.document_version_id = v.id
+    WHERE (NOT $6::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND v.tenant_id = $3::text
       AND (
-          r.parent_room_id IS NULL
-          OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-      )
-      AND (
-          (NOT $8::boolean AND hidden.document_version_id IS NULL)
-          OR ($8::boolean AND hidden.document_version_id IS NOT NULL)
+          (NOT $6::boolean AND hv.document_version_id IS NULL)
+          OR ($6::boolean AND hv.document_version_id IS NOT NULL)
       )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
@@ -540,82 +1297,283 @@ WITH accessible_images AS (
           'image/avif'
       )
       AND lower(v.filename) NOT LIKE '%.svg'
-      AND EXISTS (
+),
+candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT ON (fv.document_version_id)
+        fv.document_version_id,
+        fv.document_id,
+        (
+            fv.document_owner_actor_id = p.id
+            OR (
+                fv.document_owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = fv.document_owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible,
+        ma.message_id,
+        ma.room_id,
+        ma.group_room_id,
+        ma.display_room_name AS room_name,
+        ma.parent_room_id,
+        COALESCE(NULLIF(fv.filename, ''), fv.document_title)::text AS filename,
+        fv.media_type,
+        fv.size_bytes,
+        fv.sha256,
+        fv.image_width,
+        fv.image_height,
+        CASE
+            WHEN fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent' THEN 'generated'
+            ELSE 'uploaded'
+        END::text AS origin,
+        ma.author_actor_id,
+        ma.author_actor_kind,
+        ma.author_display_name,
+        ma.created_at
+    FROM message_attachments ma
+    JOIN principal p ON true
+    JOIN filtered_versions fv
+      ON fv.document_version_id = ma.document_version_id
+     AND fv.document_id = ma.document_id
+    WHERE EXISTS (
           SELECT 1
-          FROM jsonb_array_elements(m.segments) segment(value)
-          WHERE segment.value->>'document_id' = d.id
+          FROM jsonb_array_elements(ma.segments) segment(value)
+          WHERE segment.value->>'document_id' = fv.document_id
             AND (
                 (segment.value->>'type' = 'file'
-                 AND segment.value->>'document_version_id' = v.id)
+                 AND segment.value->>'document_version_id' = fv.document_version_id)
                 OR (segment.value->>'type' = 'document'
                     AND segment.value->>'presentation' = 'card')
             )
       )
       AND (
-          $9::text = ''
-          OR m.room_id = $9::text
-          OR r.parent_room_id = $9::text
-      )
-      AND (
-          $10::text = 'all'
+          $7::text = 'all'
           OR (
-              $10::text = 'generated'
-              AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
+              $7::text = 'generated'
+              AND (fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent')
           )
           OR (
-              $10::text = 'uploaded'
-              AND d.owner_actor_kind <> 'agent'
-              AND author.kind <> 'agent'
+              $7::text = 'uploaded'
+              AND fv.document_owner_actor_kind <> 'agent'
+              AND ma.author_actor_kind <> 'agent'
           )
       )
       AND (
-          $11::text = ''
-          OR v.filename ILIKE $11::text ESCAPE '\'
-          OR d.title ILIKE $11::text ESCAPE '\'
-          OR r.name ILIKE $11::text ESCAPE '\'
-          OR COALESCE(parent_room.name, '') ILIKE $11::text ESCAPE '\'
+          $8::text = ''
+          OR fv.filename ILIKE $8::text ESCAPE '\'
+          OR fv.document_title ILIKE $8::text ESCAPE '\'
+          OR ma.raw_room_name ILIKE $8::text ESCAPE '\'
+          OR ma.parent_room_name ILIKE $8::text ESCAPE '\'
       )
-    ORDER BY v.id, m.created_at DESC, m.id DESC
+    ORDER BY fv.document_version_id, ma.created_at DESC, ma.message_id DESC
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT cr.document_id
+    FROM candidate_rows cr
+    WHERE NOT cr.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+),
+accessible_images AS (
+    SELECT cr.document_version_id, cr.document_id, cr.is_directly_accessible, cr.message_id, cr.room_id, cr.group_room_id, cr.room_name, cr.parent_room_id, cr.filename, cr.media_type, cr.size_bytes, cr.sha256, cr.image_width, cr.image_height, cr.origin, cr.author_actor_id, cr.author_actor_kind, cr.author_display_name, cr.created_at
+    FROM candidate_rows cr
+    WHERE cr.is_directly_accessible
+       OR EXISTS (
+           SELECT 1
+           FROM granted_unchecked_docs gud
+           WHERE gud.document_id = cr.document_id
+       )
+),
+paged AS (
+    SELECT
+        ai.document_version_id,
+        ai.document_id,
+        ai.message_id,
+        ai.room_id,
+        ai.room_name,
+        ai.parent_room_id,
+        ai.filename,
+        ai.media_type,
+        ai.size_bytes,
+        ai.sha256,
+        ai.image_width,
+        ai.image_height,
+        ai.origin,
+        ai.author_actor_id,
+        ai.author_actor_kind,
+        ai.author_display_name,
+        ai.created_at
+    FROM accessible_images ai
+    WHERE (
+        NOT $9::boolean
+        OR (ai.created_at, ai.document_version_id) < ($10::timestamptz, $11::text)
+    )
+    ORDER BY ai.created_at DESC, ai.document_version_id DESC
+    LIMIT $12::int
+),
+numbered_page AS (
+    SELECT
+        paged.document_version_id, paged.document_id, paged.message_id, paged.room_id, paged.room_name, paged.parent_room_id, paged.filename, paged.media_type, paged.size_bytes, paged.sha256, paged.image_width, paged.image_height, paged.origin, paged.author_actor_id, paged.author_actor_kind, paged.author_display_name, paged.created_at,
+        row_number() OVER (ORDER BY paged.created_at DESC, paged.document_version_id DESC) AS row_num
+    FROM paged
 )
 SELECT
-    document_version_id,
-    document_id,
-    message_id,
-    room_id,
-    room_name,
-    parent_room_id,
-    filename,
-    media_type,
-    size_bytes,
-    sha256,
-    image_width,
-    image_height,
-    origin,
-    author_actor_id,
-    author_actor_kind,
-    author_display_name,
-    created_at
-FROM accessible_images
-WHERE (
-    NOT $1::boolean
-    OR (created_at, document_version_id) < ($2::timestamptz, $3::text)
-)
-ORDER BY created_at DESC, document_version_id DESC
-LIMIT $4::int
+    numbered_page.document_version_id,
+    numbered_page.document_id,
+    numbered_page.message_id,
+    numbered_page.room_id,
+    numbered_page.room_name,
+    numbered_page.parent_room_id,
+    numbered_page.filename,
+    numbered_page.media_type,
+    numbered_page.size_bytes,
+    numbered_page.sha256,
+    numbered_page.image_width,
+    numbered_page.image_height,
+    numbered_page.origin,
+    numbered_page.author_actor_id,
+    numbered_page.author_actor_kind,
+    numbered_page.author_display_name,
+    numbered_page.created_at,
+    CASE
+        WHEN numbered_page.row_num = 1 THEN (SELECT count(*)::bigint FROM accessible_images)
+        ELSE 0::bigint
+    END::bigint AS total_count,
+    CASE
+        WHEN numbered_page.row_num = 1 AND $1::boolean THEN COALESCE(
+            (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'room_id', room_summary.group_room_id,
+                        'room_name', room_summary.room_name,
+                        'image_count', room_summary.image_count
+                    )
+                    ORDER BY room_summary.latest_created_at DESC, room_summary.group_room_id ASC
+                )
+                FROM (
+                    SELECT
+                        ai.group_room_id,
+                        ai.room_name,
+                        count(*)::bigint AS image_count,
+                        max(ai.created_at) AS latest_created_at
+                    FROM accessible_images ai
+                    GROUP BY ai.group_room_id, ai.room_name
+                ) room_summary
+            ),
+            '[]'::jsonb
+        )
+        ELSE '[]'::jsonb
+    END::jsonb AS rooms_json
+FROM numbered_page
+ORDER BY numbered_page.row_num ASC
 `
 
 type ListLibraryGalleryImagesParams struct {
+	IncludeRooms    bool               `json:"include_rooms"`
+	AccountID       string             `json:"account_id"`
+	TenantID        string             `json:"tenant_id"`
+	ActorID         string             `json:"actor_id"`
+	RoomIDFilter    string             `json:"room_id_filter"`
+	HiddenOnly      bool               `json:"hidden_only"`
+	OriginFilter    string             `json:"origin_filter"`
+	SearchPattern   string             `json:"search_pattern"`
 	HasCursor       bool               `json:"has_cursor"`
 	CursorCreatedAt pgtype.Timestamptz `json:"cursor_created_at"`
 	CursorVersionID string             `json:"cursor_version_id"`
 	PageLimit       int32              `json:"page_limit"`
-	ActorID         string             `json:"actor_id"`
-	AccountID       string             `json:"account_id"`
-	TenantID        string             `json:"tenant_id"`
-	HiddenOnly      bool               `json:"hidden_only"`
-	RoomIDFilter    string             `json:"room_id_filter"`
-	OriginFilter    string             `json:"origin_filter"`
-	SearchPattern   string             `json:"search_pattern"`
 }
 
 type ListLibraryGalleryImagesRow struct {
@@ -636,21 +1594,24 @@ type ListLibraryGalleryImagesRow struct {
 	AuthorActorKind   string             `json:"author_actor_kind"`
 	AuthorDisplayName string             `json:"author_display_name"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	TotalCount        int64              `json:"total_count"`
+	RoomsJson         []byte             `json:"rooms_json"`
 }
 
 func (q *Queries) ListLibraryGalleryImages(ctx context.Context, arg ListLibraryGalleryImagesParams) ([]ListLibraryGalleryImagesRow, error) {
 	rows, err := q.db.Query(ctx, listLibraryGalleryImages,
+		arg.IncludeRooms,
+		arg.AccountID,
+		arg.TenantID,
+		arg.ActorID,
+		arg.RoomIDFilter,
+		arg.HiddenOnly,
+		arg.OriginFilter,
+		arg.SearchPattern,
 		arg.HasCursor,
 		arg.CursorCreatedAt,
 		arg.CursorVersionID,
 		arg.PageLimit,
-		arg.ActorID,
-		arg.AccountID,
-		arg.TenantID,
-		arg.HiddenOnly,
-		arg.RoomIDFilter,
-		arg.OriginFilter,
-		arg.SearchPattern,
 	)
 	if err != nil {
 		return nil, err
@@ -677,6 +1638,8 @@ func (q *Queries) ListLibraryGalleryImages(ctx context.Context, arg ListLibraryG
 			&i.AuthorActorKind,
 			&i.AuthorDisplayName,
 			&i.CreatedAt,
+			&i.TotalCount,
+			&i.RoomsJson,
 		); err != nil {
 			return nil, err
 		}
@@ -689,55 +1652,97 @@ func (q *Queries) ListLibraryGalleryImages(ctx context.Context, arg ListLibraryG
 }
 
 const listLibraryGalleryRooms = `-- name: ListLibraryGalleryRooms :many
-WITH accessible_room_images AS (
-    SELECT DISTINCT ON (v.id)
-        COALESCE(r.parent_room_id, r.id)::text AS room_id,
-        COALESCE(parent_room.name, r.name)::text AS room_name,
-        v.id AS document_version_id,
-        m.created_at AS created_at
-    FROM messages m
-    JOIN rooms r
-      ON r.id = m.room_id
-     AND r.tenant_id = m.tenant_id
-     AND r.deletion_started_at IS NULL
-     AND r.deleted_at IS NULL
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT
+        r.id AS room_id,
+        COALESCE(r.parent_room_id, r.id)::text AS group_room_id,
+        COALESCE(parent_room.name, r.name)::text AS display_room_name
+    FROM rooms r
     LEFT JOIN rooms parent_room
       ON parent_room.id = r.parent_room_id
      AND parent_room.tenant_id = r.tenant_id
     JOIN active_room_members arm
-      ON arm.room_id = collaboration_membership_room_id(r.id)
-     AND arm.tenant_id = m.tenant_id
-     AND arm.actor_id = $1::text
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+),
+hidden_versions AS MATERIALIZED (
+    SELECT hidden.document_version_id
+    FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+),
+message_attachments AS MATERIALIZED (
+    SELECT
+        m.id AS message_id,
+        m.tenant_id,
+        ar.group_room_id,
+        ar.display_room_name,
+        m.created_at,
+        m.segments,
+        author.kind AS author_actor_kind,
+        item.value->>'document_id' AS document_id,
+        item.value->>'document_version_id' AS document_version_id
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
     JOIN actors author
       ON author.id = m.author_actor_id
      AND author.tenant_id = m.tenant_id
     CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
-    JOIN documents d
-      ON d.id = item.value->>'document_id'
-     AND d.tenant_id = m.tenant_id
-     AND d.status = 'active'
-     AND d.purged_at IS NULL
-    JOIN document_versions v
-      ON v.id = item.value->>'document_version_id'
-     AND v.tenant_id = m.tenant_id
-     AND v.document_id = d.id
-    JOIN LATERAL resolve_human_document_access_v2($2::text, d.id) access
-      ON access.tenant_id = m.tenant_id
-     AND access.can_read
-    LEFT JOIN gallery_hidden_items hidden
-      ON hidden.account_id = $2::text
-     AND hidden.tenant_id = m.tenant_id
-     AND hidden.document_version_id = v.id
-    WHERE m.tenant_id = $3::text
+    WHERE (NOT $4::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND m.tenant_id = $2::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
+),
+filtered_versions AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        v.document_id,
+        d.owner_actor_id AS document_owner_actor_id,
+        d.owner_actor_kind AS document_owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    LEFT JOIN hidden_versions hv
+      ON hv.document_version_id = v.id
+    WHERE (NOT $4::boolean OR EXISTS (SELECT 1 FROM hidden_versions))
+      AND v.tenant_id = $2::text
       AND (
-          r.parent_room_id IS NULL
-          OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-      )
-      AND (
-          (NOT $4::boolean AND hidden.document_version_id IS NULL)
-          OR ($4::boolean AND hidden.document_version_id IS NOT NULL)
+          (NOT $4::boolean AND hv.document_version_id IS NULL)
+          OR ($4::boolean AND hv.document_version_id IS NOT NULL)
       )
       AND lower(split_part(v.media_type, ';', 1)) IN (
           'image/png',
@@ -747,13 +1752,37 @@ WITH accessible_room_images AS (
           'image/avif'
       )
       AND lower(v.filename) NOT LIKE '%.svg'
-      AND EXISTS (
+),
+candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT ON (fv.document_version_id)
+        ma.group_room_id AS room_id,
+        ma.display_room_name AS room_name,
+        fv.document_version_id,
+        fv.document_id,
+        (
+            fv.document_owner_actor_id = p.id
+            OR (
+                fv.document_owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = fv.document_owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible,
+        ma.created_at
+    FROM message_attachments ma
+    JOIN principal p ON true
+    JOIN filtered_versions fv
+      ON fv.document_version_id = ma.document_version_id
+     AND fv.document_id = ma.document_id
+    WHERE EXISTS (
           SELECT 1
-          FROM jsonb_array_elements(m.segments) segment(value)
-          WHERE segment.value->>'document_id' = d.id
+          FROM jsonb_array_elements(ma.segments) segment(value)
+          WHERE segment.value->>'document_id' = fv.document_id
             AND (
                 (segment.value->>'type' = 'file'
-                 AND segment.value->>'document_version_id' = v.id)
+                 AND segment.value->>'document_version_id' = fv.document_version_id)
                 OR (segment.value->>'type' = 'document'
                     AND segment.value->>'presentation' = 'card')
             )
@@ -762,29 +1791,133 @@ WITH accessible_room_images AS (
           $5::text = 'all'
           OR (
               $5::text = 'generated'
-              AND (d.owner_actor_kind = 'agent' OR author.kind = 'agent')
+              AND (fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent')
           )
           OR (
               $5::text = 'uploaded'
-              AND d.owner_actor_kind <> 'agent'
-              AND author.kind <> 'agent'
+              AND fv.document_owner_actor_kind <> 'agent'
+              AND ma.author_actor_kind <> 'agent'
           )
       )
-    ORDER BY v.id, m.created_at DESC, m.id DESC
+    ORDER BY fv.document_version_id, ma.created_at DESC, ma.message_id DESC
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT cr.document_id
+    FROM candidate_rows cr
+    WHERE NOT cr.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
 )
 SELECT
-    room_id,
-    room_name,
+    cr.room_id,
+    cr.room_name,
     count(*)::bigint AS image_count
-FROM accessible_room_images
-GROUP BY room_id, room_name
-ORDER BY max(created_at) DESC, room_id ASC
+FROM candidate_rows cr
+WHERE cr.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = cr.document_id
+   )
+GROUP BY cr.room_id, cr.room_name
+ORDER BY max(cr.created_at) DESC, cr.room_id ASC
 `
 
 type ListLibraryGalleryRoomsParams struct {
-	ActorID      string `json:"actor_id"`
 	AccountID    string `json:"account_id"`
 	TenantID     string `json:"tenant_id"`
+	ActorID      string `json:"actor_id"`
 	HiddenOnly   bool   `json:"hidden_only"`
 	OriginFilter string `json:"origin_filter"`
 }
@@ -797,9 +1930,9 @@ type ListLibraryGalleryRoomsRow struct {
 
 func (q *Queries) ListLibraryGalleryRooms(ctx context.Context, arg ListLibraryGalleryRoomsParams) ([]ListLibraryGalleryRoomsRow, error) {
 	rows, err := q.db.Query(ctx, listLibraryGalleryRooms,
-		arg.ActorID,
 		arg.AccountID,
 		arg.TenantID,
+		arg.ActorID,
 		arg.HiddenOnly,
 		arg.OriginFilter,
 	)
@@ -846,84 +1979,232 @@ func (q *Queries) ResolveGalleryHumanActor(ctx context.Context, arg ResolveGalle
 const restoreAllLibraryGalleryItems = `-- name: RestoreAllLibraryGalleryItems :one
 WITH deleted AS (
     DELETE FROM gallery_hidden_items hidden
-    WHERE hidden.account_id = $2::text
-      AND hidden.tenant_id = $1::text
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
     RETURNING hidden.document_version_id
+),
+principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+deleted_candidates AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        d.id AS document_id,
+        (
+            d.owner_actor_id = p.id
+            OR (
+                d.owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = d.owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM deleted del
+    JOIN principal p ON true
+    JOIN document_versions v
+      ON v.id = del.document_version_id
+     AND v.tenant_id = p.tenant_id
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    WHERE lower(split_part(v.media_type, ';', 1)) IN (
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+        'image/avif'
+    )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT r.id AS room_id
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE EXISTS (SELECT 1 FROM deleted_candidates)
+      AND r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+),
+matched_deleted AS MATERIALIZED (
+    SELECT DISTINCT
+        dc.document_version_id,
+        dc.document_id,
+        dc.is_directly_accessible
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    JOIN deleted_candidates dc
+      ON dc.document_id = item.value->>'document_id'
+     AND dc.document_version_id = item.value->>'document_version_id'
+    WHERE EXISTS (SELECT 1 FROM deleted_candidates)
+      AND m.tenant_id = $2::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.segments) segment(value)
+          WHERE segment.value->>'document_id' = dc.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = dc.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT md.document_id
+    FROM matched_deleted md
+    WHERE NOT md.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
 )
-SELECT count(DISTINCT v.id)::bigint
-FROM deleted del
-JOIN document_versions v
-  ON v.id = del.document_version_id
- AND v.tenant_id = $1::text
-JOIN documents d
-  ON d.id = v.document_id
- AND d.tenant_id = v.tenant_id
- AND d.status = 'active'
- AND d.purged_at IS NULL
-JOIN LATERAL resolve_human_document_access_v2($2::text, d.id) access
-  ON access.tenant_id = v.tenant_id
- AND access.can_read
-WHERE lower(split_part(v.media_type, ';', 1)) IN (
-    'image/png',
-    'image/jpeg',
-    'image/webp',
-    'image/gif',
-    'image/avif'
-)
-  AND lower(v.filename) NOT LIKE '%.svg'
-  AND EXISTS (
-      SELECT 1
-      FROM messages m
-      JOIN rooms r
-        ON r.id = m.room_id
-       AND r.tenant_id = m.tenant_id
-       AND r.deletion_started_at IS NULL
-       AND r.deleted_at IS NULL
-      LEFT JOIN rooms parent_room
-        ON parent_room.id = r.parent_room_id
-       AND parent_room.tenant_id = r.tenant_id
-      JOIN active_room_members arm
-        ON arm.room_id = collaboration_membership_room_id(r.id)
-       AND arm.tenant_id = m.tenant_id
-       AND arm.actor_id = $3::text
-      JOIN actors author
-        ON author.id = m.author_actor_id
-       AND author.tenant_id = m.tenant_id
-      WHERE m.tenant_id = v.tenant_id
-        AND m.message_kind = 'conversation'
-        AND m.attachments <> '[]'::jsonb
-        AND (
-            r.parent_room_id IS NULL
-            OR (parent_room.id IS NOT NULL AND parent_room.deletion_started_at IS NULL AND parent_room.deleted_at IS NULL)
-        )
-        AND EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(m.attachments) item(value)
-            WHERE item.value->>'document_id' = d.id
-              AND item.value->>'document_version_id' = v.id
-        )
-        AND EXISTS (
-            SELECT 1
-            FROM jsonb_array_elements(m.segments) segment(value)
-            WHERE segment.value->>'document_id' = d.id
-              AND (
-                  (segment.value->>'type' = 'file'
-                   AND segment.value->>'document_version_id' = v.id)
-                  OR (segment.value->>'type' = 'document'
-                      AND segment.value->>'presentation' = 'card')
-              )
-        )
-  )
+SELECT count(*)::bigint
+FROM matched_deleted md
+WHERE md.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = md.document_id
+   )
 `
 
 type RestoreAllLibraryGalleryItemsParams struct {
-	TenantID  string `json:"tenant_id"`
 	AccountID string `json:"account_id"`
+	TenantID  string `json:"tenant_id"`
 	ActorID   string `json:"actor_id"`
 }
 
 func (q *Queries) RestoreAllLibraryGalleryItems(ctx context.Context, arg RestoreAllLibraryGalleryItemsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, restoreAllLibraryGalleryItems, arg.TenantID, arg.AccountID, arg.ActorID)
+	row := q.db.QueryRow(ctx, restoreAllLibraryGalleryItems, arg.AccountID, arg.TenantID, arg.ActorID)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err

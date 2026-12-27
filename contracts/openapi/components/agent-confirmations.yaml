@@ -1,0 +1,75 @@
+components:
+  schemas:
+    AgentConfirmationStatus:
+      type: string
+      description: Normalized lifecycle state of a Sponsor confirmation request.
+      enum:
+        - pending
+        - approved
+        - rejected
+        - expired
+        - cancelled
+      x-enum-varnames:
+        - AgentConfirmationStatusPending
+        - AgentConfirmationStatusApproved
+        - AgentConfirmationStatusRejected
+        - AgentConfirmationStatusExpired
+        - AgentConfirmationStatusCancelled
+    AgentConfirmationExecutionStatus:
+      type: string
+      description: Execution state of an approved confirmation card when an executor applies it.
+      enum:
+        - pending
+        - executing
+        - succeeded
+        - failed
+        - unknown
+      x-enum-varnames:
+        - AgentConfirmationExecutionStatusPending
+        - AgentConfirmationExecutionStatusExecuting
+        - AgentConfirmationExecutionStatusSucceeded
+        - AgentConfirmationExecutionStatusFailed
+        - AgentConfirmationExecutionStatusUnknown
+    AgentConfirmationStatusResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized confirmation status projection for a decision card owned by the
+        authenticated Agent and Sponsor scope. Never includes raw secret arguments
+        or host filesystem paths.
+      required:
+        - request_id
+        - action
+        - status
+        - created_at
+      properties:
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Confirmation decision identifier.
+        action:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Canonical action code or decision kind requested by the Agent.
+        status:
+          $ref: "#/components/schemas/AgentConfirmationStatus"
+        created_at:
+          type: string
+          format: date-time
+          description: RFC 3339 UTC timestamp when the confirmation card was created.
+        decided_at:
+          type: string
+          format: date-time
+          description: RFC 3339 UTC timestamp when the Sponsor decided the confirmation card.
+        expires_at:
+          type: string
+          format: date-time
+          description: RFC 3339 UTC timestamp when the confirmation card expires.
+        execution_status:
+          $ref: "#/components/schemas/AgentConfirmationExecutionStatus"
+        summary:
+          type: string
+          maxLength: 512
+          description: Sanitized summary or outcome excerpt with secrets and host paths redacted.

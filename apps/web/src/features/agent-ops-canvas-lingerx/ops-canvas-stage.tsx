@@ -20,11 +20,18 @@ import type {
   OpsCanvasGroupGeometry,
   OpsCanvasHandoffWireExtension,
   OpsCanvasNodeGeometry,
+  OpsCanvasProjectZone,
   OpsCanvasProjectedNode,
   OpsCanvasStageSize,
   OpsCanvasViewport,
   OpsCanvasWirePreview,
+  OpsCanvasZoneDragFeedback,
 } from "./ops-canvas-types";
+import {
+  computeNodeZoneMembershipDiff,
+  getZonesForNode,
+  nodeToZoneMember,
+} from "./ops-canvas-zone-model";
 import {
   OPS_CANVAS_COMPACT_HEIGHT,
   OPS_CANVAS_COMPACT_WIDTH,
@@ -131,6 +138,7 @@ export interface OpsCanvasStageProps {
   readonly edges: readonly OpsCanvasEdge[];
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
   readonly groups: readonly OpsCanvasGroupGeometry[];
+  readonly activeZones?: readonly OpsCanvasProjectZone[];
   readonly viewport: OpsCanvasViewport;
   readonly selectedNodeId: string | null;
   readonly expandedRoomNodeId: string | null;
@@ -145,7 +153,10 @@ export interface OpsCanvasStageProps {
   readonly onSelectNode: (nodeId: string | null) => void;
   readonly onDragStateChange: (dragging: boolean, committed?: boolean) => void;
   readonly onMoveNode: (nodeId: string, x: number, y: number) => void;
-  readonly onMoveNodeEnd: (nodeId: string) => void;
+  readonly onMoveNodeEnd: (
+    nodeId: string,
+    previousGeometry?: { readonly x: number; readonly y: number },
+  ) => void;
   readonly onMoveGroup: (
     groupId: string,
     groupX: number,
@@ -162,6 +173,7 @@ export interface OpsCanvasStageProps {
   readonly onOpenApproval: (nodeId: string) => void;
   readonly onToggleRoomPreview: (nodeId: string) => void;
   readonly onCancelQueueRule: (ruleId: string) => void;
+  readonly onInspectNodeContext?: (nodeId: string) => void;
 }
 
 /**
@@ -169,6 +181,7 @@ export interface OpsCanvasStageProps {
  * CSS `translate3d`/`scale`, SVG cubic Bezier edges, and viewport AABB culling.
  */
 export function OpsCanvasStage({
+  activeZones,
   cancellingRuleId,
   edges,
   expandedRoomNodeId,
@@ -180,6 +193,7 @@ export function OpsCanvasStage({
   onCompleteWire,
   onDeleteEmptyGroup,
   onDragStateChange,
+  onInspectNodeContext,
   onMoveGroup,
   onMoveGroupEnd,
   onMoveNode,
@@ -206,6 +220,8 @@ export function OpsCanvasStage({
   const [wirePreview, setWirePreview] = useState<OpsCanvasWirePreview | null>(
     null,
   );
+  const [dragHoverZoneFeedback, setDragHoverZoneFeedback] =
+    useState<OpsCanvasZoneDragFeedback | null>(null);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -440,11 +456,35 @@ export function OpsCanvasStage({
       if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
         dragRef.current = { ...session, moved: true };
       }
-      onMoveNode(
-        session.nodeId,
-        clampCoordinate(session.startNodeX + dx),
-        clampCoordinate(session.startNodeY + dy),
-      );
+      const nextX = clampCoordinate(session.startNodeX + dx);
+      const nextY = clampCoordinate(session.startNodeY + dy);
+      onMoveNode(session.nodeId, nextX, nextY);
+
+      if (activeZones && activeZones.length > 0) {
+        const draggedEntry = projectedNodes.find(
+          (entry) => entry.node.id === session.nodeId,
+        );
+        if (draggedEntry && nodeToZoneMember(draggedEntry.node)) {
+          const diff = computeNodeZoneMembershipDiff(
+            draggedEntry.node,
+            {
+              x: nextX + activeCardWidth / 2,
+              y: nextY + activeCardHeight / 2,
+            },
+            activeZones,
+            groups,
+          );
+          if (diff.enteredZoneIds.length > 0 || diff.leftZoneIds.length > 0) {
+            setDragHoverZoneFeedback({
+              enteredZoneIds: diff.enteredZoneIds,
+              leftZoneIds: diff.leftZoneIds,
+              nodeId: session.nodeId,
+            });
+          } else {
+            setDragHoverZoneFeedback(null);
+          }
+        }
+      }
       return;
     }
 
@@ -498,9 +538,13 @@ export function OpsCanvasStage({
     stageRef.current?.releasePointerCapture?.(event.pointerId);
 
     if (session.kind === "node") {
+      setDragHoverZoneFeedback(null);
       onDragStateChange(false, session.moved);
       if (session.moved) {
-        onMoveNodeEnd(session.nodeId);
+        onMoveNodeEnd(session.nodeId, {
+          x: session.startNodeX,
+          y: session.startNodeY,
+        });
       }
       return;
     }
@@ -533,6 +577,7 @@ export function OpsCanvasStage({
     stageRef.current?.releasePointerCapture?.(event.pointerId);
 
     if (session.kind === "node") {
+      setDragHoverZoneFeedback(null);
       if (session.moved) {
         onMoveNode(session.nodeId, session.startNodeX, session.startNodeY);
       }
@@ -580,6 +625,17 @@ export function OpsCanvasStage({
 
   const gridSpacing = Math.max(12, Math.round(28 * viewport.zoom));
 
+  const mergedGroupContextExtension = useMemo<
+    OpsCanvasGroupContextExtension | undefined
+  >(() => {
+    if (!groupContextExtension && !dragHoverZoneFeedback) return undefined;
+    return {
+      ...groupContextExtension,
+      dragHoverFeedback:
+        dragHoverZoneFeedback ?? groupContextExtension?.dragHoverFeedback,
+    };
+  }, [dragHoverZoneFeedback, groupContextExtension]);
+
   return (
     <div
       aria-label={t(m.stageAriaLabel)}
@@ -607,7 +663,7 @@ export function OpsCanvasStage({
         }}
       >
         <OpsCanvasGroupLayer
-          groupContextExtension={groupContextExtension}
+          groupContextExtension={mergedGroupContextExtension}
           groups={groups}
           onDeleteEmptyGroup={onDeleteEmptyGroup}
           onGroupPointerDown={handleGroupPointerDown}
@@ -746,6 +802,10 @@ export function OpsCanvasStage({
         {visibleNodes.map((projected) => {
           const geometry = geometries.get(projected.node.id);
           if (!geometry) return null;
+          const memberZones =
+            activeZones && activeZones.length > 0
+              ? getZonesForNode(activeZones, projected.node)
+              : undefined;
           return (
             <OpsCanvasNodeCard
               cancellingRuleId={cancellingRuleId}
@@ -756,8 +816,10 @@ export function OpsCanvasStage({
                 wirePreview?.hoverTargetNodeId === projected.node.id
               }
               key={projected.node.id}
+              memberZones={memberZones}
               onCancelQueueRule={onCancelQueueRule}
               onDragPointerDown={handleNodePointerDown}
+              onInspectZoneContext={onInspectNodeContext}
               onOpenApproval={onOpenApproval}
               onPortPointerDown={handlePortPointerDown}
               onSelect={(id) => onSelectNode(id)}

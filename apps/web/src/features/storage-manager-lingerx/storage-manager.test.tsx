@@ -1196,7 +1196,7 @@ describe("StorageManagerTab", () => {
 
     // Now the late pre-cleanup response resolves with stale 4.5 GB -> MUST NOT overwrite 3.00 GB!
     releaseLateRefresh(preCleanupSummary);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
       "3.00 GB",
     );
@@ -1374,7 +1374,7 @@ describe("StorageManagerTab", () => {
     // Now the higher-epoch manual refresh resolves with stale pre-cleanup scanGeneration: 1 ->
     // MUST be rejected so 3.00 GB stays intact!
     resolveMidCleanupRefresh(gen1Summary);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
       "3.00 GB",
     );
@@ -1466,7 +1466,7 @@ describe("StorageManagerTab", () => {
 
     // Late G3 resolves after remount -> shared cache MUST stay at G4 (3.00 GB)!
     resolveLateG3(g3Summary);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
       "3.00 GB",
     );

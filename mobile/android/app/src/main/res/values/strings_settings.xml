@@ -89,6 +89,7 @@
     <string name="settings_lock_title">LingerX is locked</string>
     <string name="settings_lock_subtitle">Unlock to continue</string>
     <string name="settings_lock_unlock">Unlock</string>
+    <string name="settings_lock_use_passcode">Use device passcode</string>
     <string name="settings_lock_unavailable_subtitle">Device screen lock is no longer configured.</string>
     <string name="settings_lock_unavailable_body">Set up a PIN, pattern, or biometric screen lock in security settings, or unlock below to turn off App lock.</string>
     <string name="settings_lock_open_security_settings">Open security settings</string>

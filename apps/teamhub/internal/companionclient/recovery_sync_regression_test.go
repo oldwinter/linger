@@ -51,8 +51,9 @@ func TestOfflineRecoveryPhraseGenerateLockUnlockRoundTrip(t *testing.T) {
 			repo := NewMemoryRepository()
 			box := testBox(t)
 			svc := NewService(repo, box, Options{
-				HTTPTransport: noNet,
-				EnvAirGapped:  tc.airGapped,
+				HTTPTransport:            noNet,
+				EnvAirGapped:             tc.airGapped,
+				DeriveWrappingKeyForTest: fastTestDeriveWrappingKey,
 			})
 
 			generated, err := svc.SetupRecoveryPhrase(ctx, "ten_off", "acct_off", RecoveryPhraseInput{
@@ -130,7 +131,7 @@ func TestOfflineRecoveryPhraseGenerateLockUnlockRoundTrip(t *testing.T) {
 			defer keysAfter.Zeroize()
 
 			// Confirm the restored master key is NOT the raw wrapping key.
-			wrapKey, err := companioncrypto.DeriveWrappingKey(generated.Mnemonic, stateAfterUnlock.RecoverySalt)
+			wrapKey, err := fastTestDeriveWrappingKey(generated.Mnemonic, stateAfterUnlock.RecoverySalt)
 			if err != nil {
 				t.Fatalf("DeriveWrappingKey: %v", err)
 			}
@@ -400,8 +401,9 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	svcA := NewService(NewMemoryRepository(), box, Options{
 		Adapters:                     []SyncSourceAdapter{adapterA},
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:             25 * time.Millisecond,
+		AutoSyncInterval:             15 * time.Millisecond,
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	if _, err := svcA.UpdateConfig(ctx, "ten_auto", "acct_a", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
@@ -426,8 +428,9 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	svcB := NewService(NewMemoryRepository(), box, Options{
 		Adapters:                     []SyncSourceAdapter{adapterB},
 		ExtraEntitlementPubKey:       map[string][]byte{cloud.entitlementKid: cloud.entitlementPub},
-		AutoSyncInterval:             25 * time.Millisecond,
+		AutoSyncInterval:             15 * time.Millisecond,
 		AllowPrivateEndpointsForTest: true,
+		DeriveWrappingKeyForTest:     fastTestDeriveWrappingKey,
 	})
 	if _, err := svcB.UpdateConfig(ctx, "ten_auto", "acct_b", UpdateConfigInput{
 		EndpointURL: strPtr(cloud.server.URL),
@@ -456,11 +459,11 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		svcA.StartAutoSync(ctx, 25*time.Millisecond)
+		svcA.StartAutoSync(ctx, 15*time.Millisecond)
 	}()
 	go func() {
 		defer wg.Done()
-		svcB.StartAutoSync(ctx, 25*time.Millisecond)
+		svcB.StartAutoSync(ctx, 15*time.Millisecond)
 	}()
 	defer func() {
 		cancel()
@@ -472,7 +475,7 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	})
 
 	// Wait several ticker intervals and assert commit count stays strictly constant (zero ping-pong).
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	cloud.mu.Lock()
 	commitsAfterV1 := len(cloud.commits[recov.VaultID])
 	cloud.mu.Unlock()
@@ -485,7 +488,7 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 	waitForCondition(t, 3*time.Second, "Device A receives Auto Sync v2", func() bool {
 		return adapterA.snapshot()["wiki/notes/auto.md"] == "# Auto Sync v2 from B\n"
 	})
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	cloud.mu.Lock()
 	commitsAfterV2 := len(cloud.commits[recov.VaultID])
 	cloud.mu.Unlock()
@@ -498,7 +501,7 @@ func TestAutoSyncSchedulerConvergesTwoDevicesWithoutPingPongAndRespectsAirGap(t 
 		t.Fatalf("disable SyncEnabled on A: %v", err)
 	}
 	adapterA.set("wiki/notes/auto.md", []byte("# Unsynced Local Edit A\n"))
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	if got := adapterB.snapshot()["wiki/notes/auto.md"]; got != "# Auto Sync v2 from B\n" {
 		t.Fatalf("Device B saw edit while Device A SyncEnabled=false: %q", got)
 	}

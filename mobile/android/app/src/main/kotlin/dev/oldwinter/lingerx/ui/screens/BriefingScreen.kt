@@ -1,6 +1,5 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import androidx.compose.foundation.background
@@ -32,6 +31,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -62,6 +63,8 @@ import dev.oldwinter.lingerx.core.BriefingContextDto
 import dev.oldwinter.lingerx.core.BriefingManifestDto
 import dev.oldwinter.lingerx.core.BriefingPlaybackHelpers
 import dev.oldwinter.lingerx.core.CompanionSurfacesController
+import dev.oldwinter.lingerx.core.SpeechAudioFocusGuard
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -93,7 +96,11 @@ fun BriefingScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val context = LocalContext.current
     val state by controller.briefing.collectAsState()
+    val focusGuard = remember(context) { SpeechAudioFocusGuard(context) }
+    val pullState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullState)
 
     var bargeInDraft by remember { mutableStateOf("") }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -106,6 +113,14 @@ fun BriefingScreen(
     val latestAutoPlay by rememberUpdatedState(state.autoPlayRequested)
     val audioErrFallback = stringResource(R.string.companion_briefing_err_audio)
 
+    fun pauseForFocusOrNoisy() {
+        val mp = player
+        if (mp != null) {
+            runCatching { if (mp.isPlaying) mp.pause() }
+        }
+        controller.setBriefingPlaying(false)
+    }
+
     LaunchedEffect(Unit) {
         if (!state.loaded && !state.loading) {
             controller.loadBriefingLatest()
@@ -113,22 +128,18 @@ fun BriefingScreen(
     }
 
     // Prepare Android MediaPlayer whenever a cached chapter WAV arrives,
-    // and always release native resources on path change or screen dispose.
-    DisposableEffect(state.audioPath) {
+    // and always release native resources + audio focus on path change or screen dispose.
+    DisposableEffect(state.audioPath, focusGuard) {
         val path = state.audioPath
         if (path.isNullOrBlank()) {
+            focusGuard.abandon()
             controller.setBriefingPlaying(false)
-            onDispose { }
+            onDispose { focusGuard.abandon() }
         } else {
             val mp = MediaPlayer()
             player = mp
             val initResult = runCatching {
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
+                mp.setAudioAttributes(focusGuard.audioAttributes)
                 mp.setDataSource(path)
                 mp.setOnPreparedListener { ready ->
                     prepared = true
@@ -138,15 +149,21 @@ fun BriefingScreen(
                         ready.playbackParams = PlaybackParams().setSpeed(latestRate)
                     }
                     if (latestAutoPlay) {
-                        runCatching {
-                            ready.start()
-                            controller.setBriefingPlaying(true)
-                        }.onFailure { err ->
-                            localPlaybackError = err.localizedMessage ?: audioErrFallback
+                        if (focusGuard.request { pauseForFocusOrNoisy() }) {
+                            runCatching {
+                                ready.start()
+                                controller.setBriefingPlaying(true)
+                            }.onFailure { err ->
+                                focusGuard.abandon()
+                                localPlaybackError = err.localizedMessage ?: audioErrFallback
+                                controller.setBriefingPlaying(false)
+                            }
+                        } else {
                             controller.setBriefingPlaying(false)
                         }
                     } else if (ready.isPlaying) {
                         runCatching { ready.pause() }
+                        focusGuard.abandon()
                         controller.setBriefingPlaying(false)
                     }
                 }
@@ -154,11 +171,13 @@ fun BriefingScreen(
                     positionMs = durationMs
                     val advanced = controller.nextBriefingChapter(autoPlay = true)
                     if (!advanced) {
+                        focusGuard.abandon()
                         controller.setBriefingPlaying(false)
                     }
                 }
                 mp.setOnErrorListener { _, _, _ ->
                     prepared = false
+                    focusGuard.abandon()
                     controller.setBriefingPlaying(false)
                     localPlaybackError = audioErrFallback
                     true
@@ -167,12 +186,14 @@ fun BriefingScreen(
             }
             if (initResult.isFailure) {
                 localPlaybackError = initResult.exceptionOrNull()?.localizedMessage ?: audioErrFallback
+                focusGuard.abandon()
                 runCatching { mp.release() }
                 player = null
                 controller.setBriefingPlaying(false)
             }
             onDispose {
                 prepared = false
+                focusGuard.abandon()
                 controller.setBriefingPlaying(false)
                 runCatching { if (mp.isPlaying) mp.stop() }
                 runCatching { mp.reset() }
@@ -206,8 +227,10 @@ fun BriefingScreen(
             mp.seekTo(0)
             positionMs = 0
             if (state.autoPlayRequested && !mp.isPlaying) {
-                mp.start()
-                controller.setBriefingPlaying(true)
+                if (focusGuard.request { pauseForFocusOrNoisy() }) {
+                    mp.start()
+                    controller.setBriefingPlaying(true)
+                }
             }
         }
     }
@@ -219,6 +242,7 @@ fun BriefingScreen(
             if (mp != null) {
                 runCatching { if (mp.isPlaying) mp.pause() }
             }
+            focusGuard.abandon()
             controller.setBriefingPlaying(false)
         }
     }
@@ -241,13 +265,15 @@ fun BriefingScreen(
         if (mp != null && prepared && !state.audioPath.isNullOrBlank()) {
             if (mp.isPlaying) {
                 runCatching { mp.pause() }
+                focusGuard.abandon()
                 controller.setBriefingPlaying(false)
-            } else {
+            } else if (focusGuard.request { pauseForFocusOrNoisy() }) {
                 runCatching {
                     mp.playbackParams = PlaybackParams().setSpeed(state.playbackRate)
                     mp.start()
                     controller.setBriefingPlaying(true)
                 }.onFailure { err ->
+                    focusGuard.abandon()
                     localPlaybackError = err.localizedMessage ?: audioErrFallback
                 }
             }
@@ -279,6 +305,7 @@ fun BriefingScreen(
         if (mp != null) {
             runCatching { if (mp.isPlaying) mp.pause() }
         }
+        focusGuard.abandon()
         controller.setBriefingPlaying(false)
         bargeInDraft = ""
         controller.submitBriefingBargeIn(text, includeAudio = false)
@@ -346,6 +373,7 @@ fun BriefingScreen(
         PullToRefreshBox(
             isRefreshing = state.loading && (manifest != null || state.context != null),
             onRefresh = { controller.loadBriefingLatest() },
+            state = pullState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),

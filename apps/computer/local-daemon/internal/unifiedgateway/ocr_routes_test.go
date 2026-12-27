@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net"
@@ -54,7 +57,11 @@ func (f *fakeOCRProvider) Recognize(ctx context.Context, req OCRRecognizeInput) 
 }
 
 func minimalValidPNGBytes() []byte {
-	return []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
 }
 
 func newOCRTestService(
@@ -205,7 +212,7 @@ func TestOCREndpointMultipartJSONAndRawBinary(t *testing.T) {
 	}
 
 	// 3. JSON base64 with data URI prefix and response_format=text.
-	jpegBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+	jpegBytes := buildValid1x1JPEG(t)
 	jsonPayload, _ := json.Marshal(map[string]any{
 		"image_base64":    "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpegBytes),
 		"model":           "pp-ocrv6-medium",
@@ -225,7 +232,7 @@ func TestOCREndpointMultipartJSONAndRawBinary(t *testing.T) {
 	}
 
 	// 4. Raw image/webp binary upload.
-	webpBytes := []byte("RIFF\x12\x00\x00\x00WEBPVP8 ")
+	webpBytes := buildValidWebPVP8L1x1()
 	req, _ = http.NewRequest(http.MethodPost, baseURL+"/ocr", bytes.NewReader(webpBytes))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "image/webp")

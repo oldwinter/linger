@@ -132,7 +132,16 @@ const StaticPrefixEndMarker = "<!-- LINGER_STATIC_PREFIX_END -->"
 // PiDaemonStaticGuides returns the trusted Daemon static guides added before
 // StaticPrefixEndMarker for managed Pi Runs, keeping warm-up aligned byte for byte.
 func PiDaemonStaticGuides(serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
-	return daemonStaticGuidesFor("trusted", "pi", runtime.GOOS, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
+	return PiDaemonStaticGuidesForGOOS(runtime.GOOS, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
+}
+
+// PiDaemonStaticGuidesForGOOS returns PiDaemonStaticGuides evaluated for a
+// specific GOOS (defaulting to runtime.GOOS when empty).
+func PiDaemonStaticGuidesForGOOS(goos string, serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return daemonStaticGuidesFor("trusted", "pi", goos, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
 }
 
 func daemonStaticGuidesFor(hostAccess, runtimeType, goos string, serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
@@ -166,15 +175,30 @@ func daemonStaticGuidesForOptions(hostAccess, runtimeType, goos string, serviceC
 	return guides
 }
 
+func assembleStaticSystemPromptSection(staticPart string, daemonStaticGuides []string) string {
+	return joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
+}
+
 // AssembleWarmupSystemPrompt combines a static system-prompt prefix from
 // Agent Service with the Daemon's static guides and terminates them with
 // StaticPrefixEndMarker so PolyStrata pins the exact byte prefix of real Runs.
 func AssembleWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
-	staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
+	staticSection := assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)
 	if staticSection == "" {
 		return ""
 	}
 	return staticSection + "\n\n" + StaticPrefixEndMarker
+}
+
+// AssembleOMLXWarmupSystemPrompt combines a static system-prompt prefix from
+// Agent Service with the Daemon's static guides without appending
+// StaticPrefixEndMarker so oMLX materializes its KV / GDN boundary on the exact
+// static byte slice emitted by assembleResolvedInstructions for live Runs.
+func AssembleOMLXWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
+	if before, _, hasMarker := strings.Cut(staticPart, StaticPrefixEndMarker); hasMarker {
+		staticPart = before
+	}
+	return assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)
 }
 
 func shellToolGuide(runtimeType, goos string, teamHubCLI, windowsGitBash bool) string {
@@ -465,6 +489,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		StaticPrefixBytes:     staticPrefixBytes,
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
 		DeveloperInstructions: request.SessionOptions.DeveloperInstructions,
+		Ephemeral:             request.SessionOptions.Ephemeral,
 		MCPRelays:             append(json.RawMessage(nil), request.RunResources.MCPServers...),
 		LocalVaultIDs:         slices.Clone(request.RunResources.LocalVaultIDs),
 		CodexVersion:          installation.Version,
@@ -738,6 +763,7 @@ type semanticRequest struct {
 		ThreadName            string  `json:"thread_name"`
 		BaseInstructions      *string `json:"base_instructions,omitempty"`
 		DeveloperInstructions *string `json:"developer_instructions,omitempty"`
+		Ephemeral             bool    `json:"ephemeral,omitempty"`
 	} `json:"session_options"`
 	Session         semanticSession `json:"session,omitempty"`
 	PreviousSession *struct {

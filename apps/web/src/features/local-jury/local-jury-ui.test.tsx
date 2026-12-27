@@ -523,7 +523,7 @@ describe("JuryComposerDialog", () => {
 });
 
 describe("ComposerPrivacyShield and dual-view previews", () => {
-  it("stays a quiet icon when idle and expands into a single-card privacy popover when sensitive text appears", async () => {
+  it("hides when idle with no active risk and surfaces immediately into a single-card privacy popover when sensitive text appears", async () => {
     const overview = makeOverview();
     const client = makePrivacyClient(overview);
 
@@ -540,17 +540,17 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       ),
     );
 
-    // Idle state renders a quiet borderless icon with no permanent green pill text.
-    const idleTrigger = await screen.findByRole("button", {
-      name: /Privacy protection status and controls/i,
+    await waitFor(() => {
+      expect(client.getOverview).toHaveBeenCalled();
     });
-    expect(idleTrigger).toHaveAttribute(
-      "data-composer-privacy-shield-state",
-      "ambient",
-    );
-    expect(idleTrigger.textContent).toBe("");
+    // Idle empty chat renders zero hollow shield trigger.
+    expect(
+      screen.queryByRole("button", {
+        name: /Privacy protection status and controls/i,
+      }),
+    ).toBeNull();
 
-    // Typing sensitive content expands the trigger and shows live {{CATEGORY_N}} preview.
+    // Typing sensitive content surfaces the active trigger and shows live {{CATEGORY_N}} preview.
     rerender(
       wrap(
         <ComposerPrivacyShield
@@ -564,13 +564,16 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       ),
     );
 
-    expect(idleTrigger).toHaveAttribute(
+    const activeTrigger = await screen.findByRole("button", {
+      name: /Privacy protection status and controls/i,
+    });
+    expect(activeTrigger).toHaveAttribute(
       "data-composer-privacy-shield-state",
       "active",
     );
-    expect(idleTrigger).toHaveTextContent("2 protected");
+    expect(activeTrigger).toHaveTextContent("2 protected");
 
-    fireEvent.click(idleTrigger);
+    fireEvent.click(activeTrigger);
     expect(screen.getByText("Protecting this chat")).toBeInTheDocument();
     expect(screen.getByText("{{EMAIL_1}}")).toBeInTheDocument();
     expect(screen.getByText("{{COMPANY_1}}")).toBeInTheDocument();
@@ -591,7 +594,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
             channelOverride={{ kind: "direct", runtimeLabel: "Antigravity" }}
             client={client}
             computerId="comp_1"
-            draftBody=""
+            draftBody="Test key sk-proj-abcdefghijklmnop123456"
             onReplaceDraftBody={onReplaceDraftBody}
             roomId="room_direct"
             tenantId="tenant_1"
@@ -611,15 +614,16 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     });
     expect(trigger).toHaveAttribute(
       "data-composer-privacy-shield-state",
-      "ambient-direct",
+      "active",
     );
-    expect(trigger.textContent).toBe("");
 
     fireEvent.click(trigger);
     expect(screen.getByText("Direct via Antigravity")).toBeInTheDocument();
 
     // Direct channel draft bar warns honestly and lets the user mask in place.
-    const maskButton = screen.getByRole("button", { name: "Mask in draft" });
+    const maskButton = document.querySelector<HTMLButtonElement>(
+      '[data-airlock-mask-draft="true"]',
+    )!;
     fireEvent.click(maskButton);
     expect(onReplaceDraftBody).toHaveBeenCalledWith("Test key {{API_KEY_1}}");
 
@@ -852,7 +856,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
           channelOverride={{ kind: "protected", via: "byok" }}
           client={client}
           computerId="comp_1"
-          draftBody=""
+          draftBody="Reach alice@example.com"
           roomId="room_zero"
           tenantId="tenant_1"
         />,
@@ -922,10 +926,14 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
       ),
     );
 
-    const trigger = await screen.findByRole("button", {
-      name: /Privacy protection status and controls/i,
+    await waitFor(() => {
+      expect(client.getOverview).toHaveBeenCalled();
     });
-    expect(trigger).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: /Privacy protection status and controls/i,
+      }),
+    ).toBeNull();
     expect(() =>
       recordSentAirlockPreview({
         messageId: "msg_no_policy",
@@ -946,7 +954,7 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
           channelOverride={{ kind: "direct", runtimeLabel: "Codex" }}
           client={client}
           computerId="comp_1"
-          draftBody=""
+          draftBody="Reach alice@example.com"
           roomId="room_glossary"
           tenantId="tenant_1"
         />,

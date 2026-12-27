@@ -25,6 +25,11 @@ import { useSubmitAirlockDecisionMutation } from "@/features/privacy-router/quer
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import {
+  formatAdaptiveTimestamp,
+  formatDateTime,
+  parseValidTimestamp,
+} from "@/lib/date-format";
 
 import {
   canOfferDecisionAutoResume,
@@ -52,17 +57,6 @@ function formatCloudPartnerName(runtime: string): string {
     default:
       return runtime.trim() || "Cloud";
   }
-}
-
-function formatShortEventTime(timestamp: string, locale: string): string {
-  const parsed = Date.parse(timestamp);
-  if (Number.isNaN(parsed)) return "";
-  return new Intl.DateTimeFormat(locale, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(new Date(parsed));
 }
 
 /**
@@ -200,7 +194,10 @@ export function BackendAirlockEventsList({
           (cat) => (event.entity_counts?.[cat] ?? 0) > 0,
         );
         const isBlocked = event.action === "block";
-        const timeLabel = formatShortEventTime(event.timestamp, locale);
+        const eventDate = parseValidTimestamp(event.timestamp);
+        const timeLabel = eventDate
+          ? formatAdaptiveTimestamp(eventDate, { locale, seconds: true })
+          : "";
 
         return (
           <div
@@ -235,10 +232,14 @@ export function BackendAirlockEventsList({
                   </span>
                 ) : null}
               </div>
-              {timeLabel ? (
-                <span className="shrink-0 font-mono text-[10px] text-app-muted tabular-nums">
+              {eventDate && timeLabel ? (
+                <time
+                  className="shrink-0 font-mono text-[10px] text-app-muted tabular-nums"
+                  dateTime={eventDate.toISOString()}
+                  title={formatDateTime(eventDate, undefined, locale)}
+                >
                   {timeLabel}
-                </span>
+                </time>
               ) : null}
             </div>
             {categories.length > 0 ? (

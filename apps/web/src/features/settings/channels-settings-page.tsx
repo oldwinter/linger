@@ -21,6 +21,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useDesktopIMessage } from "@/features/local-computer/desktop-imessage";
 import { DesktopIMessageDetail } from "@/features/local-computer/desktop-imessage-card";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { anotherMeChannelsMessages } from "@/features/rooms/side-chat/another-me-channels-lingerx/another-me-channels.messages";
@@ -32,6 +33,7 @@ import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
@@ -721,6 +723,8 @@ function WeChatChannelCard({
 /** Settings › Channels: external messaging channels bridged to Another Me. */
 export function ChannelsSettingsPage() {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isEveryday = Boolean(interfaceMode?.simple);
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -892,16 +896,24 @@ export function ChannelsSettingsPage() {
   const showDingTalk = Boolean(supportedProviders?.has("dingtalk"));
   const showMatrix = Boolean(supportedProviders?.has("matrix"));
   const showMattermost = Boolean(supportedProviders?.has("mattermost"));
-  const hasVisibleChannelCard =
+  const nicheChannelCount = Number(showMatrix) + Number(showMattermost);
+  const tuckNicheChannelsInEveryday =
+    isEveryday &&
+    nicheChannelCount > 0 &&
+    !matrixBinding?.enabled &&
+    !mattermostBinding?.enabled &&
+    !openMatrix &&
+    !openMattermost;
+  const hasMainstreamChannelCard =
     Boolean(imessage && imessageStatus) ||
     showWeChat ||
     showTelegram ||
     showDiscord ||
     showFeishu ||
     showSlack ||
-    showDingTalk ||
-    showMatrix ||
-    showMattermost;
+    showDingTalk;
+  const hasVisibleChannelCard =
+    hasMainstreamChannelCard || showMatrix || showMattermost;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -1073,7 +1085,7 @@ export function ChannelsSettingsPage() {
                 loading={channelsQuery.isPending}
               />
             ) : null}
-            {showMatrix ? (
+            {!tuckNicheChannelsInEveryday && showMatrix ? (
               <MatrixChannelCard
                 available={Boolean(data?.available)}
                 binding={matrixBinding}
@@ -1082,7 +1094,7 @@ export function ChannelsSettingsPage() {
                 loading={channelsQuery.isPending}
               />
             ) : null}
-            {showMattermost ? (
+            {!tuckNicheChannelsInEveryday && showMattermost ? (
               <MattermostChannelCard
                 available={Boolean(data?.available)}
                 binding={mattermostBinding}
@@ -1092,6 +1104,39 @@ export function ChannelsSettingsPage() {
               />
             ) : null}
           </SettingsCard>
+        ) : null}
+
+        {tuckNicheChannelsInEveryday ? (
+          <details
+            className="rounded-2xl border border-border/70 bg-card/70 px-4 py-3 shadow-outline"
+            data-testid="channels-more-disclosure"
+          >
+            <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+              {t(dm.channelsMoreSummary, { count: nicheChannelCount })}
+            </summary>
+            <div className="mt-3">
+              <SettingsCard>
+                {showMatrix ? (
+                  <MatrixChannelCard
+                    available={Boolean(data?.available)}
+                    binding={matrixBinding}
+                    defaultOpen={openMatrix}
+                    headerAction={viewChatAction("matrix")}
+                    loading={channelsQuery.isPending}
+                  />
+                ) : null}
+                {showMattermost ? (
+                  <MattermostChannelCard
+                    available={Boolean(data?.available)}
+                    binding={mattermostBinding}
+                    defaultOpen={openMattermost}
+                    headerAction={viewChatAction("mattermost")}
+                    loading={channelsQuery.isPending}
+                  />
+                ) : null}
+              </SettingsCard>
+            </div>
+          </details>
         ) : null}
       </div>
 

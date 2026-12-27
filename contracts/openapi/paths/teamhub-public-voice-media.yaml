@@ -423,6 +423,47 @@ tenantVoiceSettings:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+  patch:
+    tags: [Capture]
+    operationId: patchVoiceSettings
+    summary: Partially update the caller's voice transcription, vocabulary, and language settings in one Tenant.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/voice-media.yaml#/components/schemas/UpdateVoiceSettingsRequest"
+    responses:
+      "200":
+        description: Updated voice transcription settings.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/voice-media.yaml#/components/schemas/VoiceSettings"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantVoiceVocabularyWikiSuggestions:
+  get:
+    tags: [Capture]
+    operationId: listVoiceVocabularyWikiSuggestions
+    summary: Read-only personal vocabulary term suggestions extracted from the caller's Personal Wiki entities.
+    description: Strictly read-only; scans the caller's own Personal Wiki entities (contacts, clients, projects, glossary/topics) within the tenant and never mutates voice_settings or Personal Wiki.
+    responses:
+      "200":
+        description: Bounded, deterministic, deduplicated vocabulary suggestions.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/voice-media.yaml#/components/schemas/VoiceVocabularyWikiSuggestionsResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
 
 voiceProviderKey:
   put:

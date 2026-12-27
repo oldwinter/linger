@@ -46,22 +46,24 @@ type ZoneKnowledgeSource struct {
 }
 
 // ZoneContextProvider resolves live read-only Project Context Zone references
-// dynamically mounted onto an Agent. Removing an Agent from a zone or archiving
-// the zone immediately excludes those references with zero residue.
-type ZoneContextProvider func(ctx context.Context, tenantID, agentActorID string) ([]ZoneKnowledgeSource, error)
+// dynamically mounted onto an Agent strictly for accountID. Removing an Agent
+// from a zone or archiving/deleting the zone immediately excludes those
+// references with zero residue.
+type ZoneContextProvider func(ctx context.Context, tenantID, accountID, agentActorID string) ([]ZoneKnowledgeSource, error)
 
 // Service runs Agent registration commands and reads.
 type Service struct {
-	pool                *pgxpool.Pool
-	queries             *store.Queries
-	artifacts           artifactstore.ObjectStore
-	collaboration       *collaboration.Service
-	agentManagement     roomagent.AgentManagement
-	workItems           HelperWorkItemService
-	logger              *slog.Logger
-	anotherMeState      anotherMePlacementState
-	zoneContextMu       sync.RWMutex
-	zoneContextProvider ZoneContextProvider
+	pool                 *pgxpool.Pool
+	queries              *store.Queries
+	artifacts            artifactstore.ObjectStore
+	collaboration        *collaboration.Service
+	agentManagement      roomagent.AgentManagement
+	workItems            HelperWorkItemService
+	logger               *slog.Logger
+	anotherMeState       anotherMePlacementState
+	zoneContextMu        sync.RWMutex
+	zoneContextProvider  ZoneContextProvider
+	agentSharedRoomCheck func(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error)
 }
 
 // SetZoneContextProvider attaches a live read-only Project Context Zone

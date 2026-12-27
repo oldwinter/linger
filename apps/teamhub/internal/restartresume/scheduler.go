@@ -498,34 +498,7 @@ func (s *Service) recordComputerDispatch(computerID string, now time.Time) {
 }
 
 func (s *Service) scheduleStaggerFollowUp() {
-	s.mu.Lock()
-	if s.closed || s.ctx.Err() != nil || s.pendingWorkSweep {
-		s.mu.Unlock()
-		return
-	}
-	s.pendingWorkSweep = true
-	s.wg.Add(1)
-	s.mu.Unlock()
-
-	delay := s.nextStaggerDelay()
-	if delay <= 0 {
-		delay = time.Second
-	}
-	go func() {
-		defer func() {
-			s.mu.Lock()
-			s.pendingWorkSweep = false
-			s.mu.Unlock()
-			s.wg.Done()
-		}()
-		if !s.sleepCtx(delay) {
-			return
-		}
-		runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-		defer cancel()
-		_, _ = s.Sweep(runCtx)
-		s.runTaskSweep(runCtx)
-	}()
+	s.scheduleWorkSweep("", "", time.Second)
 }
 
 // EvaluateTaskCandidate enforces unified L2 settings (enabled, staleness window,

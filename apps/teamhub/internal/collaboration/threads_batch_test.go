@@ -65,6 +65,7 @@ func (r *threadBatchRows) Scan(dest ...any) error {
 }
 
 func TestHydrateMessageThreadSummariesBatch(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{0, 1, 20} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			db := &threadBatchDB{}
@@ -108,6 +109,7 @@ func TestHydrateMessageThreadSummariesBatch(t *testing.T) {
 }
 
 func TestHydrateMessageThreadSummariesEmptyAndFailures(t *testing.T) {
+	t.Parallel()
 	db := &threadBatchDB{}
 	a := &Service{queries: store.New(db)}
 	if result, err := a.hydrateMessageThreadSummaries(t.Context(), "parent", nil); err != nil || len(result) != 0 || db.calls != 0 {

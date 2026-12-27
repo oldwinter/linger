@@ -36,6 +36,7 @@ done
 	for _, stage := range []string{"catalog", "auth"} {
 		for _, kind := range []string{"deadline", "cancel"} {
 			t.Run(stage+"/"+kind, func(t *testing.T) {
+				t.Parallel()
 				root := t.TempDir()
 				ctx, cancel := context.WithCancelCause(t.Context())
 				defer cancel(nil)

@@ -11,6 +11,7 @@ import (
 )
 
 func TestSelectItemBoundRoomDeterministicPriority(t *testing.T) {
+	t.Parallel()
 	archivedAt := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
 
 	t.Run("prefers active standard Side Chat over origin and non-task work rooms", func(t *testing.T) {

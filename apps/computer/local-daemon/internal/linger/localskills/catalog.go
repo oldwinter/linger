@@ -148,7 +148,7 @@ func Open(options Options) (*Catalog, error) {
 		}
 	}
 	if options.CurrentUID < 0 {
-		options.CurrentUID = os.Getuid()
+		options.CurrentUID = os.Geteuid()
 	}
 	catalog := &Catalog{home: options.HomeDirectory, codexHome: options.CodexHome, piAgentDir: options.PiAgentDir, currentUID: options.CurrentUID, now: options.Now}
 	if catalog.now == nil {

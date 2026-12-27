@@ -125,6 +125,7 @@ describe("SidebarFilterSortMenu and SidebarActiveFilterChip", () => {
     expect(
       within(popover).getByTestId("filter-option-mentions-count"),
     ).toHaveTextContent("1");
+    expect(popover.querySelectorAll("kbd")).toHaveLength(0);
 
     fireEvent.keyDown(popover, { key: "ArrowDown" });
     expect(document.activeElement).toHaveAttribute(

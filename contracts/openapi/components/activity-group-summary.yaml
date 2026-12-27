@@ -1,0 +1,155 @@
+components:
+  schemas:
+    ActivityGroupSummaryEntryKind:
+      type: string
+      x-enum-varnames:
+        - ActivityGroupSummaryEntryKindAgentComm
+        - ActivityGroupSummaryEntryKindAgentDispatch
+        - ActivityGroupSummaryEntryKindAgentProgress
+        - ActivityGroupSummaryEntryKindRoomNotice
+        - ActivityGroupSummaryEntryKindSettledCard
+        - ActivityGroupSummaryEntryKindBackgroundTask
+        - ActivityGroupSummaryEntryKindWorkItem
+        - ActivityGroupSummaryEntryKindMemoryUpdate
+      enum:
+        - agent_comm
+        - agent_dispatch
+        - agent_progress
+        - room_notice
+        - settled_card
+        - background_task
+        - work_item
+        - memory_update
+    ActivityGroupSummaryEntry:
+      type: object
+      additionalProperties: false
+      required: [id, kind]
+      description: >-
+        Minimal-disclosure metadata for one collapsed activity entry. Never
+        carries full tool stdout, file bodies, or stack traces.
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          $ref: "#/components/schemas/ActivityGroupSummaryEntryKind"
+        actor:
+          type: string
+          maxLength: 80
+        action:
+          type: string
+          maxLength: 120
+        subject:
+          type: string
+          maxLength: 220
+        status:
+          type: string
+          maxLength: 48
+        target:
+          type: string
+          maxLength: 120
+    ActivityGroupSummaryItem:
+      type: object
+      additionalProperties: false
+      required: [segment_key, entries]
+      properties:
+        segment_key:
+          type: string
+          minLength: 1
+          maxLength: 96
+        entry_signature:
+          type: string
+          maxLength: 96
+        entries:
+          type: array
+          minItems: 1
+          maxItems: 40
+          items:
+            $ref: "#/components/schemas/ActivityGroupSummaryEntry"
+    ActivityGroupSummaryBatchRequest:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        read_only:
+          type: boolean
+          description: >-
+            When true, return cached summaries only without enqueueing
+            background generation.
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/ActivityGroupSummaryItem"
+    ActivityGroupSummaryValue:
+      type: object
+      additionalProperties: false
+      required: [zh, en]
+      properties:
+        zh:
+          type: string
+        en:
+          type: string
+        model:
+          type: string
+    ActivityGroupSummaryBatchResponse:
+      type: object
+      additionalProperties: false
+      required: [summaries, pending]
+      properties:
+        summaries:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ActivityGroupSummaryValue"
+        pending:
+          type: array
+          items:
+            type: string
+    ActivityGroupSummaryGenerateRequest:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, owner_actor_id, room_id, segment_key, prompt]
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        segment_key:
+          type: string
+          minLength: 1
+          maxLength: 96
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 6000
+        instructions:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        local_only:
+          type: boolean
+          description: >-
+            When true, only a currently loaded trusted local model may answer;
+            if none is available, fail closed with AIRGAP_BLOCKED.
+        timeout_ms:
+          type: integer
+          minimum: 1000
+          maximum: 60000
+    ActivityGroupSummaryGenerateResponse:
+      type: object
+      additionalProperties: false
+      required: [zh, en]
+      properties:
+        zh:
+          type: string
+        en:
+          type: string
+        model:
+          type: string

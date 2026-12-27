@@ -119,6 +119,7 @@ func writeRound6LocalOverlay(t *testing.T, stateDir, runtimeModel string) {
 }
 
 func TestDefaultSelectorLeasePinsConcreteModelAgainstConcurrentDefaultSwitch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		selector string
@@ -215,6 +216,7 @@ func TestDefaultSelectorLeasePinsConcreteModelAgainstConcurrentDefaultSwitch(t *
 }
 
 func TestUnrefreshedUnloadableBackendIdleModelFailsClosedWithoutLease(t *testing.T) {
+	t.Parallel()
 	// Exact Codex R6 P1-4 reproduction:
 	// - unload-only backend (not LoadableBackend) with loaded=false (state="idle")
 	// - local overlay points to that model
@@ -261,6 +263,7 @@ func TestUnrefreshedUnloadableBackendIdleModelFailsClosedWithoutLease(t *testing
 }
 
 func TestNonForceActionUnloadRefusedWhilePiDefaultLeaseActive(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	writeRound6LocalOverlay(t, stateDir, round6ModelAPiID)
 
@@ -382,6 +385,7 @@ func TestNonForceActionUnloadRefusedWhilePiDefaultLeaseActive(t *testing.T) {
 }
 
 func TestLibraryOnlyWakeTrueEmptySelectorWakesAndPinsDefaultLocalModel(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	writeRound6LocalOverlay(t, stateDir, round6ModelAPiID)
 

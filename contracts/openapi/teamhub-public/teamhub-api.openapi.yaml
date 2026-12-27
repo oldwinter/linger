@@ -1836,6 +1836,10 @@ paths:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/getLocalComputerCliToolJob'
   /v0/tenants/{tenantId}/local-computers/{computerId}/cli-tools/jobs/{jobId}/cancel:
     $ref: '../paths/teamhub-public-cli-tools.yaml#/cancelLocalComputerCliToolJob'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/localComputerCuaBlockedApps'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running:
+    $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/listLocalComputerCuaRunningApps'
   /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -4505,6 +4509,39 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '500':
           $ref: '../components/common.yaml#/components/responses/InternalError'
+  /v0/rooms/{roomId}/activity-group-summaries/batch:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    post:
+      tags: [Messages]
+      operationId: batchActivityGroupSummaries
+      summary: Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+      description: >-
+        Non-blocking batch lookup scoped to the authenticated Room member.
+        Returns persisted summaries immediately and queues up to 12 cache misses
+        (newest first) for asynchronous background generation unless read_only
+        is true or Air-Gapped mode has no loaded local model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchRequest'
+      responses:
+        '200':
+          description: Cached summaries and pending segment keys.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/activity-group-summary.yaml#/components/schemas/ActivityGroupSummaryBatchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '500':
+          $ref: '../components/common.yaml#/components/responses/InternalError'
   /v0/rooms/{roomId}/runtime-presentation-runs:
     parameters:
       - $ref: '#/components/parameters/RoomId'
@@ -4641,6 +4678,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-voice-media.yaml#/tenantVoiceSettings'
+  /v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-voice-media.yaml#/tenantVoiceVocabularyWikiSuggestions'
   /v0/voice-provider-keys/{provider}:
     parameters:
       - name: provider

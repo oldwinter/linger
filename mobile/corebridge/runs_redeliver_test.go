@@ -14,6 +14,7 @@ import (
 // undelivered messages" action: runs.redeliver must POST the TeamHub
 // redeliver-unconfirmed-inputs endpoint for the given room and run.
 func TestRunsRedeliverPostsUnconfirmedInputs(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -67,6 +68,7 @@ func TestRunsRedeliverPostsUnconfirmedInputs(t *testing.T) {
 }
 
 func TestRunsRedeliverRequiresRoomAndRun(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)

@@ -142,13 +142,18 @@ export function EditionAudioStrip({
     }
   }
 
+  const trimmedNarration = narration.trim();
   const statusText = unavailable
     ? t(m.listenUnavailable)
     : status === "synthesizing"
       ? t(m.listeningSynthesizing)
       : status === "playing"
         ? t(m.listeningNow)
-        : narration;
+        : trimmedNarration;
+
+  if (!trimmedNarration) {
+    return null;
+  }
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-border bg-muted/40 px-3 py-2.5 sm:flex-nowrap">

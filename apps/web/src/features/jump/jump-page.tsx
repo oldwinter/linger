@@ -8,11 +8,13 @@ import { Icon } from "@/components/ui/icon";
 import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import { useMeetings } from "@/features/memory/memory-queries";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
   anotherMeQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
+import { isSearchPlaceVisibleInSimpleMode } from "@/features/search/global-search-model";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -41,6 +43,7 @@ function JumpPageContent({ tenantId }: { readonly tenantId: string }) {
   const { language, t } = useTranslation();
   const labs = useExperimentalFeaturesControl();
   const coreModules = useCoreModules();
+  const interfaceMode = useInterfaceMode();
   const locale = formatLocale(language);
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
@@ -63,6 +66,8 @@ function JumpPageContent({ tenantId }: { readonly tenantId: string }) {
       tenantId,
     }).filter(
       (place) =>
+        (!interfaceMode?.simple ||
+          isSearchPlaceVisibleInSimpleMode(place.id)) &&
         labs.isJumpPlaceVisible(place.id) &&
         coreModules.isJumpPlaceVisible(place.id),
     ),

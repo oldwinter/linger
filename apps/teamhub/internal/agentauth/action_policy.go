@@ -1597,4 +1597,45 @@ var actionPolicyTable = map[string]ActionPolicy{
 	"briefing_audio":       {Tier: ActionTierA},
 	"briefing_transcribe":  {Tier: ActionTierB, Stage1SensitiveWrite: true},
 	"briefing_dj_speak":    {Tier: ActionTierB, Stage1SensitiveWrite: true},
+
+	// Wave 2: Agent self-introspection.
+	"whoami_capabilities": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+
+	// Wave 4: Event-driven confirmation status & NDJSON event stream.
+	"confirmation_status_get": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"events_stream": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+
+	// Wave 6: Server-side Agent composite views.
+	"brief_today": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"room_catchup": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
 }

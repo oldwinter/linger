@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { jumpPath } from "@/features/jump/jump-path";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
@@ -56,6 +57,7 @@ export function GlobalSearchDialog({
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const interfaceMode = useInterfaceMode();
   const [roomScope, setRoomScope] = useState(room);
   const [kind, setKind] = useState<GlobalSearchTab>("all");
   const t = useT();
@@ -285,7 +287,7 @@ export function GlobalSearchDialog({
         targetContext={targetContext}
       />
       <GlobalSearchFooter
-        jumpHref={jumpPath(tenantId)}
+        jumpHref={interfaceMode?.simple ? undefined : jumpPath(tenantId)}
         onOpenJumpPage={onClose}
         openError={openError}
         recentSelected={effectiveRows[activeRow.activeIndex]?.kind === "query"}

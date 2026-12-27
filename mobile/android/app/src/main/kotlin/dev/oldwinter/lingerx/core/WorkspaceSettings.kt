@@ -7,6 +7,11 @@ internal enum class PreferenceItem(val label: Int, val icon: Int) {
     APPEARANCE(R.string.connect_theme_label, R.drawable.ic_graphite_sun),
     LANGUAGE(R.string.connect_language_label, R.drawable.ic_town_globe),
     HAPTICS(R.string.more_haptics_label, R.drawable.ic_town_waveform),
+    RICH_HAPTICS(R.string.ux_pref_rich_haptics_label, R.drawable.ic_town_sparkles),
+    POWER_SAVE_MOTION_GUARD(R.string.ux_pref_power_save_motion_label, R.drawable.ic_town_flash),
+    SWIPE_TO_REPLY(R.string.ux_pref_swipe_to_reply_label, R.drawable.ic_town_compose),
+    PROXIMITY_EARPIECE(R.string.ux_pref_proximity_earpiece_label, R.drawable.ic_town_phone),
+    FLIP_TO_MUTE(R.string.ux_pref_flip_to_mute_label, R.drawable.ic_town_mic_off),
     RETURN_SENDS(R.string.settings_return_sends_label, R.drawable.ic_town_keyboard),
     LOCK(R.string.settings_biometric_label, R.drawable.ic_town_lock),
 }

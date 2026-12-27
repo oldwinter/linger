@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,7 +35,12 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	systel "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 )
+
+func mainTestNormalHostMemory() systel.HostMemorySnapshot {
+	return systel.HostMemorySnapshot{HasPressure: true, NativePressure: true, Pressure: "normal"}
+}
 
 // Extend the transient protocol failure regression through the real discovery
 // and registration projection used by the daemon, including auth failures.
@@ -193,7 +199,14 @@ func TestPausedRunnerResultUsesLifecycleState(t *testing.T) {
 }
 
 func TestDesktopProxyIsScopedToRuntimeChildren(t *testing.T) {
-	const relay = "http://linger:test@127.0.0.1:1234"
+	computerconfig.ClearRuntimeProxyOverride()
+	t.Cleanup(computerconfig.ClearRuntimeProxyOverride)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	relay := "http://linger:test@" + listener.Addr().String()
 	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
 	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", "")
 	t.Setenv("HTTPS_PROXY", "")
@@ -214,10 +227,25 @@ func TestDesktopProxyIsScopedToRuntimeChildren(t *testing.T) {
 	if base["HTTPS_PROXY"] != "" || host["HTTPS_PROXY"] != "" || host["LINGER_RUNTIME_HTTPS_PROXY"] != "" {
 		t.Fatal("runtime relay leaked to detached jobs or managed services")
 	}
+	// Closing the loopback relay must auto-strip HTTPS_PROXY so dead relays
+	// are never injected into runtime subprocesses.
+	_ = listener.Close()
+	computerconfig.InvalidateLoopbackProxyCache()
+	afterClose := agentRuntimeEnvironment(base, state)
+	if afterClose["HTTPS_PROXY"] != "" {
+		t.Fatalf("expected dead loopback HTTPS_PROXY to be stripped, got %q", afterClose["HTTPS_PROXY"])
+	}
 }
 
 func TestRuntimeProxyReplacesEmptyLowercaseAliases(t *testing.T) {
-	const relay = "http://linger:test@127.0.0.1:1234"
+	computerconfig.ClearRuntimeProxyOverride()
+	t.Cleanup(computerconfig.ClearRuntimeProxyOverride)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	relay := "http://linger:test@" + listener.Addr().String()
 	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
 	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", relay)
 	base := map[string]string{"https_proxy": "", "http_proxy": ""}
@@ -1322,6 +1350,7 @@ done
 			Ledger:             daemon.NewMemoryLedger(),
 			Registrations:      registration.NewMemoryStore(),
 			Assignments:        assignment.NewMemoryStore(),
+			SampleHostMemory:   mainTestNormalHostMemory,
 			Executor: provider.Executor{
 				NewBackend: func(string, native.Profile) (native.Runtime, error) { return backend, nil },
 			},
@@ -1589,6 +1618,7 @@ done
 		Ledger:             daemon.NewMemoryLedger(),
 		Registrations:      registration.NewMemoryStore(),
 		Assignments:        assignment.NewMemoryStore(),
+		SampleHostMemory:   mainTestNormalHostMemory,
 		Executor: provider.Executor{
 			NewBackend: func(string, native.Profile) (native.Runtime, error) {
 				return mainTestCountingPrepareBackend{starts: &freshPrepareStarts}, nil
@@ -1900,6 +1930,7 @@ done
 			Ledger:             daemon.NewMemoryLedger(),
 			Registrations:      registration.NewMemoryStore(),
 			Assignments:        assignment.NewMemoryStore(),
+			SampleHostMemory:   mainTestNormalHostMemory,
 			Executor: provider.Executor{
 				NewBackend: func(string, native.Profile) (native.Runtime, error) { return blockingBackend, nil },
 			},
@@ -2389,6 +2420,7 @@ func TestApplyRuntimeDiscoverySkipsGatewayPublishWhenOnlyExecutionPathOrCheckedA
 		Ledger:              daemon.NewMemoryLedger(),
 		Registrations:       registration.NewMemoryStore(),
 		Assignments:         assignment.NewMemoryStore(),
+		SampleHostMemory:    mainTestNormalHostMemory,
 		Runtimes:            initialRuntimes,
 		RuntimeDiagnostics:  initialDiagnosticsJSON,
 		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(initialResult.Diagnostics), 10),
@@ -2560,6 +2592,7 @@ func TestApplyRuntimeDiscoveryCommitsOnlyAfterGatewayPublishSucceeds(t *testing.
 		Ledger:              daemon.NewMemoryLedger(),
 		Registrations:       registration.NewMemoryStore(),
 		Assignments:         assignment.NewMemoryStore(),
+		SampleHostMemory:    mainTestNormalHostMemory,
 		Runtimes:            initialRuntimes,
 		RuntimeDiagnostics:  initialDiagnosticsJSON,
 		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(initialResult.Diagnostics), 10),

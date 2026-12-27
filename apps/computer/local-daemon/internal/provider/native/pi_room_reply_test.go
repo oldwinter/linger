@@ -19,6 +19,7 @@ import (
 )
 
 func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ output, reason string }{
 		{"NO_REPLY", "explicit_silence"},
 		{`{"action":"NO_REPLY","content":"internal"}`, "explicit_silence"},
@@ -116,6 +117,7 @@ func TestPiDraftRoomReplyOnlyRetriesEmptyOnce(t *testing.T) {
 }
 
 func TestPiDraftRoomReplyStopsOnInterruption(t *testing.T) {
+	t.Parallel()
 	for _, stop := range []string{"cancel", "abort", "unconfirmed", "failed"} {
 		t.Run(stop, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -145,6 +147,7 @@ func TestPiDraftRoomReplyStopsOnInterruption(t *testing.T) {
 }
 
 func TestPiRoomReplyOnlyForLocalModelAndRoomCLI(t *testing.T) {
+	t.Parallel()
 	p := &piProcess{providerEndpoints: map[string]piProviderEndpointMeta{}}
 	turn := &piTurn{proc: p, profile: &Profile{Env: map[string]string{"TEAMHUB_CONFIG": "config"}, TeamHubCLIBin: t.TempDir(), ExecutionRunRef: "run"}}
 	for _, tc := range []struct {
@@ -180,6 +183,7 @@ func TestPiRoomReplyOnlyForLocalModelAndRoomCLI(t *testing.T) {
 }
 
 func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX CLI fixture")
 	}
@@ -235,6 +239,7 @@ func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
 }
 
 func TestPiReplyToRoomRejectsZeroWidthSourceBody(t *testing.T) {
+	t.Parallel()
 	p := &piProcess{
 		lastModel: "localmodels-byok/model",
 		providerEndpoints: map[string]piProviderEndpointMeta{
@@ -316,6 +321,7 @@ func piFakeRoomReply(args []string) int {
 }
 
 func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX CLI fixture")
 	}
@@ -517,6 +523,7 @@ func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
 }
 
 func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
+	t.Parallel()
 	// 1. piSafeTruncatedPublicBody filters private/unsafe/silence payloads.
 	for _, tc := range []struct {
 		raw        string
@@ -649,6 +656,7 @@ func TestPiTruncatedRoomReplyDeliveryAndGuards(t *testing.T) {
 }
 
 func TestPiDriveTruncatedRoomReplyDeliversPartialWithoutContinuation(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX CLI fixture")
 	}

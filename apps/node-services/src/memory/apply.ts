@@ -1,7 +1,12 @@
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
-import { markMemoryChanged, writeTextFile } from "./fs-utils.js";
+import {
+  checkedMemoryFilePath,
+  markMemoryChanged,
+  writeTextFile,
+} from "./fs-utils.js";
 import { normalizeValidMemoryMarkdown } from "./okf-validation.js";
 import { resolveMemoryOutputPath } from "./paths.js";
 import type { MemoryUpdateOutput } from "./types.js";
@@ -73,6 +78,7 @@ export async function validateMemoryUpdate(
     for (const entry of output.memory_log_entries) {
       if (typeof entry.memory_path === "string") {
         assertAllowedPathPrefix(entry.memory_path, options.allowedPathPrefixes);
+        safeMemoryPath(memoryRoot, entry.memory_path);
       }
     }
     groupLogEntriesBySubject(output, allowedSubjectKeys);
@@ -96,7 +102,11 @@ export async function applyMemoryUpdate(
       changedSubjects.add(subjectKey);
       assertAllowedPathPrefix(file.path, options.allowedPathPrefixes);
       if (shouldSkipMemoryPath(file.path)) continue;
-      await writeTextFile(safeMemoryPath(memoryRoot, file.path), file.content);
+      await writeTextFile(
+        safeMemoryPath(memoryRoot, file.path),
+        file.content,
+        memoryRoot,
+      );
     }
 
     for (const relativePath of output.deleted_paths ?? []) {
@@ -109,11 +119,14 @@ export async function applyMemoryUpdate(
         relativePath,
         options.allowedDeletePathPrefixes,
       );
-      await fs.rm(safeMemoryPath(memoryRoot, relativePath), { force: true });
+      await removeMemoryFile(
+        memoryRoot,
+        safeMemoryPath(memoryRoot, relativePath),
+      );
     }
   } catch (error) {
     try {
-      await restoreApplySnapshots(snapshots);
+      await restoreApplySnapshots(memoryRoot, snapshots);
     } catch {
       // Preserve the original apply failure; the snapshot remains diagnostic.
     }
@@ -298,26 +311,53 @@ async function captureApplySnapshots(
   }
   const snapshots = new Map<string, string | null>();
   for (const targetPath of paths) {
-    snapshots.set(targetPath, await readOptionalTextFile(targetPath));
+    snapshots.set(
+      targetPath,
+      await readOptionalTextFile(memoryRoot, targetPath),
+    );
   }
   return snapshots;
 }
 
 async function restoreApplySnapshots(
+  memoryRoot: string,
   snapshots: Map<string, string | null>,
 ): Promise<void> {
   for (const [targetPath, content] of snapshots) {
     if (content === null) {
-      await fs.rm(targetPath, { force: true });
+      await removeMemoryFile(memoryRoot, targetPath);
     } else {
-      await writeTextFile(targetPath, content);
+      await writeTextFile(targetPath, content, memoryRoot);
     }
   }
 }
 
-async function readOptionalTextFile(filePath: string): Promise<string | null> {
+async function removeMemoryFile(
+  memoryRoot: string,
+  filePath: string,
+): Promise<void> {
   try {
-    return await fs.readFile(filePath, "utf8");
+    await fs.unlink(await checkedMemoryFilePath(memoryRoot, filePath));
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) throw error;
+  }
+}
+
+async function readOptionalTextFile(
+  memoryRoot: string,
+  filePath: string,
+): Promise<string | null> {
+  try {
+    const target = await checkedMemoryFilePath(memoryRoot, filePath);
+    const file = await fs.open(
+      target,
+      constants.O_RDONLY | constants.O_NOFOLLOW,
+    );
+    try {
+      return await file.readFile("utf8");
+    } finally {
+      await file.close();
+    }
   } catch (error) {
     if (isNodeError(error, "ENOENT")) {
       return null;
@@ -327,13 +367,13 @@ async function readOptionalTextFile(filePath: string): Promise<string | null> {
 }
 
 function normalizeMemoryPath(relativePath: string): string {
-  return path.normalize(relativePath).split(path.sep).join("/");
+  return path.posix.normalize(relativePath.replaceAll("\\", "/"));
 }
 
 function shouldSkipMemoryPath(relativePath: string): boolean {
-  const parts = path.normalize(relativePath).split(path.sep);
+  const parts = normalizeMemoryPath(relativePath).split("/");
   if (parts.length < 4 || parts[1] !== "evidence") {
     return false;
   }
-  return parts[3] === "events";
+  return parts[3]?.toLowerCase() === "events";
 }

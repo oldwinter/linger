@@ -317,6 +317,7 @@ public final class LingerAppStore {
     public let audioFocusCoordinator: AudioFocusCoordinator
     public let voiceAudioSessionManager: any VoiceAudioSessionManaging
     public private(set) var voiceController: VoiceSessionController
+    internal var activeVoiceWorkspaceLease: ActiveVoiceWorkspaceLease?
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
     public var commuteCreationTarget: (roomId: String, messageId: String)?
@@ -654,19 +655,39 @@ public final class LingerAppStore {
         self.voiceController = VoiceSessionController(
             audioSession: audioMgr,
             audioFocus: focus,
-            tokenRefresher: { [bridge] sessionId in
-                let resp = await bridge.dispatch(
-                    type: "voice.refreshToken",
-                    payload: .object(["session_id": .string(sessionId)])
-                )
+            tokenRefresher: { [weak self, bridge] sessionId in
+                let workspace = await MainActor.run { self?.voiceDispatchLease(for: sessionId) }
+                let resp: ActionResponseDTO
+                if let workspace {
+                    resp = await bridge.dispatch(
+                        type: "voice.refreshToken",
+                        payload: .object(["session_id": .string(sessionId)]),
+                        workspace: workspace
+                    )
+                } else {
+                    resp = await bridge.dispatch(
+                        type: "voice.refreshToken",
+                        payload: .object(["session_id": .string(sessionId)])
+                    )
+                }
                 guard resp.ok else { return nil }
                 return try? resp.data?.decode(VoiceConnectionCredentialDTO.self)
             },
-            endSessionDispatcher: { [bridge] sessionId in
-                _ = await bridge.dispatch(
-                    type: "voice.endSession",
-                    payload: .object(["session_id": .string(sessionId)])
-                )
+            endSessionDispatcher: { [weak self, bridge] sessionId in
+                let workspace = await MainActor.run { self?.voiceDispatchLease(for: sessionId) }
+                if let workspace {
+                    _ = await bridge.dispatch(
+                        type: "voice.endSession",
+                        payload: .object(["session_id": .string(sessionId)]),
+                        workspace: workspace
+                    )
+                } else {
+                    _ = await bridge.dispatch(
+                        type: "voice.endSession",
+                        payload: .object(["session_id": .string(sessionId)])
+                    )
+                }
+                await MainActor.run { self?.clearActiveVoiceWorkspaceLease(for: sessionId) }
             },
             demoTurnsProvider: { [weak self] in
                 Wave8DemoFixtures.demoVoiceTurns(language: self?.languagePreference ?? .system)
@@ -1212,10 +1233,18 @@ public final class LingerAppStore {
 
                 // Reconcile multi-host / multi-account isolation boundary
                 let scopeKey = decodedCore.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
-                let purged = isolation.reconcile(with: scopeKey, biometricLocked: lockController.isLocked)
+                let lockedNow = lockController.isLocked || decodedCore.biometricLocked
+                let purged = isolation.reconcile(with: scopeKey, biometricLocked: lockedNow)
+                let keepActiveVoice = shouldPreserveActiveVoiceAcrossSnapshot(
+                    decodedCore: decodedCore,
+                    scopeKey: scopeKey,
+                    biometricLocked: lockedNow
+                )
                 if purged {
                     clearWave3TransientChatState()
-                    clearWave8VoiceAndCompanionState()
+                    clearWave8VoiceAndCompanionState(preserveActiveVoiceCall: keepActiveVoice)
+                } else if activeVoiceWorkspaceLease != nil && !keepActiveVoice {
+                    clearWave8VoiceAndCompanionState(preserveActiveVoiceCall: false)
                 }
                 if workspaceLease == nil,
                    !decodedCore.biometricLocked,

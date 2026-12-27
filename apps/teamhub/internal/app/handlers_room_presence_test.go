@@ -18,6 +18,7 @@ import (
 )
 
 func TestRoomPresenceThrottle(t *testing.T) {
+	t.Parallel()
 	var throttle roomPresenceThrottle
 	start := time.Unix(1_700_000_000, 0)
 	if !throttle.allow("account\x00room", start) {
@@ -39,6 +40,7 @@ func TestRoomPresenceThrottle(t *testing.T) {
 }
 
 func TestRoomPresenceThrottleStaysBounded(t *testing.T) {
+	t.Parallel()
 	var throttle roomPresenceThrottle
 	now := time.Unix(1_700_000_000, 0)
 	for i := 0; i < roomPresenceCapacity*2; i++ {
@@ -50,6 +52,7 @@ func TestRoomPresenceThrottleStaysBounded(t *testing.T) {
 }
 
 func TestRoomPresenceRecentlyPresent(t *testing.T) {
+	t.Parallel()
 	var throttle roomPresenceThrottle
 	start := time.Unix(1_700_000_000, 0)
 	if throttle.recentlyPresent("room", start) {
@@ -68,6 +71,7 @@ func TestRoomPresenceRecentlyPresent(t *testing.T) {
 }
 
 func TestRoomPresenceIsPerAccount(t *testing.T) {
+	t.Parallel()
 	var throttle roomPresenceThrottle
 	start := time.Unix(1_700_000_000, 0)
 	throttle.allow("alice\x00room", start)
@@ -83,6 +87,7 @@ func TestRoomPresenceIsPerAccount(t *testing.T) {
 }
 
 func TestRoomPresencePresentRoomIDsForAccount(t *testing.T) {
+	t.Parallel()
 	var throttle roomPresenceThrottle
 	start := time.Unix(1_700_000_000, 0)
 
@@ -133,6 +138,7 @@ func TestRoomPresencePresentRoomIDsForAccount(t *testing.T) {
 }
 
 func TestDecodeRoomPresenceIntent(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		name string
 		body string
@@ -220,6 +226,7 @@ func (f *fakeRoomPresencePreparer) PrepareRoomPresenceContextsWithIntent(_ conte
 }
 
 func TestNotifyRoomPresenceHTTPStatusAndIntentRouting(t *testing.T) {
+	t.Parallel()
 
 	cases := []struct {
 		name       string
@@ -276,6 +283,7 @@ func TestNotifyRoomPresenceHTTPStatusAndIntentRouting(t *testing.T) {
 }
 
 func TestRoomComposePresenceThrottleIsIndependentFromBrowse(t *testing.T) {
+	t.Parallel()
 	var app App
 	start := time.Unix(1_700_000_000, 0)
 	key := "account\x00room"

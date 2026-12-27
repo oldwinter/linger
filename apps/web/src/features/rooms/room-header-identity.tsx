@@ -16,6 +16,7 @@ import { cn } from "@/lib/cn";
 
 import { AgentHostTag } from "./agent-computer-badge";
 import type { AgentComputerIdentity } from "./agent-computer-identity";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { ActorAvatar } from "./members/actor-avatar";
 import { AgentStatusDot } from "./members/agent-status";
 import { RoomAvatar } from "./members/room-avatar";
@@ -60,10 +61,21 @@ export function RoomHeaderIdentityPill({
   roomName: string;
 }) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
   const hasAgentMenu = Boolean(
     headerPeer &&
     agentMenuSections &&
     agentMenuSections.some((section) => section.items.length > 0),
+  );
+  // In Everyday Mode, omit healthy personal-machine host badges so the header
+  // stays calm and the Agent name never competes with redundant device pills.
+  const showHostTag = Boolean(
+    headerPeer &&
+    directAgentComputer &&
+    (!interfaceMode?.simple ||
+      !directAgentComputer.computer.online ||
+      directAgentComputer.computer.isRemoteTeammate ||
+      directAgentAvailability?.status === "offline"),
   );
   return (
     <div className="flex min-w-[min(110px,100%)] max-w-full items-center gap-1.5">
@@ -123,9 +135,10 @@ export function RoomHeaderIdentityPill({
           >
             {roomName}
           </h1>
-          {headerPeer && directAgentComputer ? (
+          {showHostTag && directAgentComputer ? (
             <AgentHostTag
-              className="pointer-events-none hidden sm:inline-flex"
+              className="pointer-events-none"
+              hideBelowSm
               identity={directAgentComputer}
             />
           ) : null}

@@ -11,6 +11,7 @@ import (
 )
 
 func TestSpeechLibraryUnloadsBetweenDistinctModelSwitches(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("speech-status.json", map[string]any{
 		"schema":       speechStatusSchema,
@@ -72,6 +73,7 @@ func TestSpeechLibraryUnloadsBetweenDistinctModelSwitches(t *testing.T) {
 }
 
 func TestSpeechLibraryStopsSupersededInFlightLoadBeforeSwitching(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("speech-status.json", map[string]any{
 		"schema":       speechStatusSchema,
@@ -140,6 +142,7 @@ func speechCallSequence(t *testing.T, stateDir string) []string {
 }
 
 func TestSpeechLibraryCoalescesSameModelInFlightRetry(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("speech-status.json", map[string]any{
 		"schema":       speechStatusSchema,
@@ -200,6 +203,7 @@ func TestSpeechLibraryCoalescesSameModelInFlightRetry(t *testing.T) {
 }
 
 func TestSpeechLibraryUnloadFailureOrTimeoutAbortsSwitch(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		setup        func(state string)
@@ -273,6 +277,7 @@ func TestSpeechLibraryUnloadFailureOrTimeoutAbortsSwitch(t *testing.T) {
 }
 
 func TestSpeechLibraryEnsureSidecarDoesNotBlockSwitchAndExpiredSwitchDoesNotKill(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.write("speech-status.json", map[string]any{
 		"schema":       speechStatusSchema,
@@ -369,6 +374,7 @@ func TestSpeechLibraryEnsureSidecarDoesNotBlockSwitchAndExpiredSwitchDoesNotKill
 }
 
 func TestSpeechLibraryUnloadsAfterSlowStartDeadlineMissAndOnUseGPUToggle(t *testing.T) {
+	t.Parallel()
 	t.Run("slow-start deadline miss still unloads before next model", func(t *testing.T) {
 		fake := newFakeTool(t)
 		fake.write("speech-status.json", map[string]any{

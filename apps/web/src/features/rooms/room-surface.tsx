@@ -47,7 +47,6 @@ import {
 } from "react-router";
 
 import type { ActionMenuItem } from "@/components/ui/action-menu";
-import { BackgroundCardSlot } from "@/features/helpers/background-card-lingerx/background-card-slot";
 import type { HelperPurpose } from "@/features/helpers/profile";
 import {
   buildAgentIdentityMenuSections,
@@ -109,6 +108,7 @@ import {
   type RoomOutletContext,
 } from "./room-connectivity";
 import { RoomHeaderMenu } from "./room-header-menu";
+import { privacyMessages } from "./privacy-hold-lingerx/privacy-hold.messages";
 import {
   clearRoomMentionSnooze,
   isRoomMentionMuted,
@@ -966,7 +966,7 @@ function RoomSurfaceContent({
                 tenantId={tenantId}
               />
 
-              {sideChatParentRoomId ? (
+              {sideChatParentRoomId && (!mode?.simple || isSideChat) ? (
                 <SideChatStrip
                   canCreate={canCreateSideChat}
                   creating={createSideChatMutation.isPending}
@@ -992,13 +992,6 @@ function RoomSurfaceContent({
                 />
               ) : null}
 
-              <BackgroundCardSlot
-                accountId={identity.account.id}
-                currentActorId={currentActorId}
-                directAgent={directAgent}
-                room={presentationRoom}
-                tenantId={tenantId}
-              />
               <RoomHelperWorkspaceSlot
                 accountId={identity.account.id}
                 currentActorId={currentActorId}
@@ -1423,7 +1416,7 @@ function RoomHeader({
   const stepOutRoute = stepOutPath(tenantId, roomId);
 
   const conversationActions: ActionMenuItem[] = [
-    ...(onOpenSearch
+    ...(onOpenSearch && (simple || compact)
       ? [
           {
             icon: <Icon icon={Search01Icon} size={14} />,
@@ -1452,6 +1445,24 @@ function RoomHeader({
             id: "room-hand-off",
             label: t(roomSurfaceMessages.handOff),
             onSelect: () => void navigate(handoffRoute),
+          },
+        ]
+      : []),
+    ...(room.supports_chat_sharing &&
+    !room.archived_at &&
+    !room.direct_peer_archived
+      ? [
+          {
+            icon: <Icon icon={Share08Icon} size={14} />,
+            id: "room-contact-share",
+            label: t(privacyMessages.contact),
+            onSelect: () => {
+              window.dispatchEvent(
+                new CustomEvent("linger:room-contact-share", {
+                  detail: { roomId },
+                }),
+              );
+            },
           },
         ]
       : []),
@@ -1609,16 +1620,16 @@ function RoomHeader({
             : []),
         ]
       : []),
-    {
-      icon: <Icon icon={SidebarRightIcon} size={14} />,
-      id: "room-toggle-right-workspace",
-      label: t(
-        panelOpen
-          ? roomSurfaceMessages.collapseRightWorkspace
-          : roomSurfaceMessages.openRightWorkspace,
-      ),
-      onSelect: onTogglePanel,
-    },
+    ...(panelOpen
+      ? [
+          {
+            icon: <Icon icon={SidebarRightIcon} size={14} />,
+            id: "room-toggle-right-workspace",
+            label: t(roomSurfaceMessages.collapseRightWorkspace),
+            onSelect: onTogglePanel,
+          },
+        ]
+      : []),
   ];
 
   const lifecycleActions: ActionMenuItem[] = canManageArchive
@@ -1778,6 +1789,7 @@ function RoomHeader({
             {(ready: { initialRoomSeq: number }) =>
               room.participation !== "left" ? (
                 <RoomRealtimeSync
+                  key={roomId}
                   currentActorId={currentActorId}
                   initialRoomSeq={ready.initialRoomSeq}
                   onAppliedRoomSeq={onAppliedRoomSeq}
@@ -1882,7 +1894,9 @@ function RoomHeader({
             />
           </Button>
         ) : null}
-        <span className="contents" data-history-rail-header-slot="" />
+        {!simple ? (
+          <span className="contents" data-history-rail-header-slot="" />
+        ) : null}
         <RoomHeaderMenu
           conversationActions={conversationActions}
           directAgentActorId={

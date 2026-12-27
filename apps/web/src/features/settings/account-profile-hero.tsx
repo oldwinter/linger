@@ -35,7 +35,6 @@ import { isImeComposition } from "@/lib/ime";
 
 import { accountProfileQueryKey } from "./account-profile-queries";
 import { accountSettingsMessages } from "./account-settings.messages";
-import background from "./profile-background.png";
 import { prepareProfileImage } from "./profile-image";
 import { SettingRow, settingsSurfaceClassName } from "./settings-ui";
 
@@ -180,31 +179,12 @@ export function AccountProfileHero({
     <section
       aria-label={t(accountSettingsMessages.profileAppearance)}
       className={cn(settingsSurfaceClassName, "overflow-hidden")}
+      data-testid="account-profile-hero"
     >
-      {/* Top cover band */}
-      <div className="relative h-28 overflow-hidden border-b border-foreground/5 bg-muted">
-        <img
-          alt=""
-          className="absolute inset-0 size-full object-cover"
-          src={account.background_image || background}
-        />
-        <div className="absolute right-3.5 top-3">
-          <Button
-            tone="surface"
-            disabled={busy}
-            onClick={() => backgroundInput.current?.click()}
-            size="compact"
-          >
-            <Icon icon={Camera01Icon} size={14} />
-            {t(accountSettingsMessages.changeCover)}
-          </Button>
-        </div>
-      </div>
-
-      {/* Identity header: overlapping avatar + display name + modal edit button */}
-      <div className="flex flex-wrap items-end justify-between gap-4 bg-card px-4 pb-5">
-        <div className="flex min-w-0 flex-1 items-end gap-4">
-          <div className="relative -mt-8 shrink-0 rounded-[17px] bg-card p-1 shadow-[0_1px_4px_rgba(26,25,23,0.07),0_0_0_1px_rgba(26,25,23,0.04)]">
+      {/* Compact Linear/Apple-style identity header row (keeps Appearance & Language above the fold) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-card px-4 py-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="relative shrink-0">
             <AvatarEditButton
               disabled={busy}
               label={t(accountSettingsMessages.uploadProfilePhoto)}
@@ -213,7 +193,7 @@ export function AccountProfileHero({
               {account.avatar_image ? (
                 <img
                   alt={t(commonMessages.avatar, { name: accountName })}
-                  className="size-16 rounded-[20%] object-cover"
+                  className="size-11 rounded-[22%] object-cover"
                   src={account.avatar_image}
                 />
               ) : (
@@ -222,13 +202,13 @@ export function AccountProfileHero({
                   kind="human"
                   name={accountName}
                   showTitle={false}
-                  size="lg"
+                  size="md"
                 />
               )}
             </AvatarEditButton>
           </div>
 
-          <div className="min-w-0 flex-1 pt-3 pb-1.5">
+          <div className="min-w-0 flex-1">
             {/* Edited in place as an Agent's name is: Enter or leaving the
                 field saves, Escape cancels. */}
             {editing ? (
@@ -236,7 +216,7 @@ export function AccountProfileHero({
                 // eslint-disable-next-line jsx-a11y/no-autofocus -- the field replaces the name the person just opened
                 autoFocus
                 aria-label={t(accountSettingsMessages.profileDisplayName)}
-                className={`-ml-2 text-xl text-foreground ${inlineNameInputClassName}`}
+                className={`-ml-2 text-base font-semibold text-foreground ${inlineNameInputClassName}`}
                 disabled={busy}
                 maxLength={120}
                 onBlur={saveName}
@@ -260,7 +240,7 @@ export function AccountProfileHero({
               />
             ) : (
               <div className="flex min-w-0 items-center gap-1.5">
-                <h2 className="-ml-2 min-w-0 max-w-full text-xl text-foreground">
+                <h2 className="-ml-2 min-w-0 max-w-full text-base font-semibold text-foreground">
                   <button
                     aria-describedby={editHintId}
                     className={`text-left ${inlineNameButtonClassName}`}
@@ -298,6 +278,18 @@ export function AccountProfileHero({
             )}
           </div>
         </div>
+
+        <Button
+          className="shrink-0 text-muted-foreground hover:text-foreground"
+          disabled={busy}
+          onClick={() => backgroundInput.current?.click()}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
+          <Icon icon={Camera01Icon} size={14} />
+          <span>{t(accountSettingsMessages.changeCover)}</span>
+        </Button>
       </div>
 
       {processing || imageError || update.error ? (
@@ -322,6 +314,7 @@ export function AccountProfileHero({
       {!hideCredentials ? (
         <div className="divide-inset before:mx-4 before:block before:h-px before:bg-border/60">
           <SettingRow
+            controlLayout="stacked"
             description={accountEmail}
             label={t(accountSettingsMessages.loginAccount)}
           >
@@ -348,7 +341,10 @@ export function AccountProfileHero({
               {t(accountSettingsMessages.changeAccount)}
             </Button>
           </SettingRow>
-          <SettingRow label={t(accountSettingsMessages.password)}>
+          <SettingRow
+            controlLayout="stacked"
+            label={t(accountSettingsMessages.password)}
+          >
             <Button
               onClick={onChangePasswordClick}
               size="compact"

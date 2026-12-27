@@ -47,6 +47,10 @@ export const localErrorCodes = [
   "state_unavailable",
   "projection_pending",
   "page_unreadable",
+  "approval_rejected",
+  "approval_cancelled",
+  "approval_expired",
+  "approval_timeout",
 ] as const;
 
 /** The closed set of codes a CLI failure carries. */

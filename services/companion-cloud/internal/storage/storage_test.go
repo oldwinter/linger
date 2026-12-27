@@ -18,6 +18,7 @@ import (
 )
 
 func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "nested", "companion.db")
 	db, err := Open(ctx, "sqlite://"+dbPath)
@@ -35,15 +36,30 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatalf("second migrate should be idempotent: %v", err)
 	}
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = db.Migrate(ctx)
+		}(i)
+	}
+	wg.Wait()
+	for i, mErr := range errs {
+		if mErr != nil {
+			t.Fatalf("concurrent migrate[%d] should be idempotent: %v", i, mErr)
+		}
+	}
 
 	var count int
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if count != 4 {
-		t.Fatalf("applied migrations = %d, want 4", count)
+	if count != 5 {
+		t.Fatalf("applied migrations = %d, want 5", count)
 	}
-	for _, table := range []string{"peer_hosts", "peer_invites", "peer_envelopes", "peer_trust_blocks"} {
+	for _, table := range []string{"peer_hosts", "peer_invites", "peer_envelopes", "peer_trust_blocks", "billing_revocation_tombstones"} {
 		var name string
 		if err := db.QueryRow(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name); err != nil {
 			t.Fatalf("expected table %s after migrate: %v", table, err)
@@ -52,6 +68,7 @@ func TestSQLiteOpenAndMigrateIdempotent(t *testing.T) {
 }
 
 func TestRebindQueryPostgres(t *testing.T) {
+	t.Parallel()
 	q := `SELECT * FROM users WHERE email = ? AND note = 'literal ? mark' AND status = ?`
 	got := RebindQuery(DriverPostgres, q)
 	want := `SELECT * FROM users WHERE email = $1 AND note = 'literal ? mark' AND status = $2`
@@ -64,6 +81,7 @@ func TestRebindQueryPostgres(t *testing.T) {
 }
 
 func TestLocalBlobStoreRoundTripAndTraversalGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := NewLocalBlobStore(filepath.Join(t.TempDir(), "blobs"))
 	if err != nil {
@@ -105,6 +123,7 @@ func TestLocalBlobStoreRoundTripAndTraversalGuard(t *testing.T) {
 }
 
 func TestS3BlobStoreSigV4(t *testing.T) {
+	t.Parallel()
 	var (
 		mu      sync.Mutex
 		objects = map[string][]byte{}
@@ -185,6 +204,7 @@ func TestS3BlobStoreSigV4(t *testing.T) {
 }
 
 func TestMigration00004PerfIndexes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "perf-idx.db")
 	db, err := Open(ctx, "sqlite://"+dbPath)
@@ -260,6 +280,7 @@ func TestMigration00004PerfIndexes(t *testing.T) {
 }
 
 func TestS3BlobStoreMaxBlobBytesCapAndKeepAliveReuse(t *testing.T) {
+	t.Parallel()
 	const limit int64 = 1024
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

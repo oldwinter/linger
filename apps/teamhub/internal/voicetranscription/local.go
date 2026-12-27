@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	agentapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -43,6 +44,8 @@ type LocalTarget struct {
 	ComputerID        string
 	ModelID           string
 	Language          string
+	SpokenLanguages   []string
+	CustomVocabulary  []string
 	UseGPU            *bool
 	KeepLoadedSeconds *int
 }
@@ -172,6 +175,14 @@ func (t *LocalTranscriber) transcribeViaRelay(ctx context.Context, wav []byte, t
 	if language := strings.TrimSpace(t.target.Language); language != "" {
 		body.Language = &language
 	}
+	if len(t.target.SpokenLanguages) > 0 {
+		langs := append([]string(nil), t.target.SpokenLanguages...)
+		body.SpokenLanguages = &langs
+	}
+	if len(t.target.CustomVocabulary) > 0 {
+		vocab := append([]string(nil), t.target.CustomVocabulary...)
+		body.CustomVocabulary = &vocab
+	}
 	resp, err := t.relayClient.TranscribeLocalAsr(ctx, body)
 	if err != nil {
 		return nil, mapProviderTransportError(ctx, err)
@@ -215,8 +226,23 @@ func (t *LocalTranscriber) transcribeDirect(ctx context.Context, wav []byte, tot
 	if err := writer.WriteField("response_format", "verbose_json"); err != nil {
 		return nil, ErrProviderFailure
 	}
-	if lang := strings.TrimSpace(t.target.Language); lang != "" && lang != "auto" {
+	if len(t.target.SpokenLanguages) == 1 {
+		if lang := strings.TrimSpace(t.target.SpokenLanguages[0]); lang != "" && lang != "auto" {
+			if err := writer.WriteField("language", lang); err != nil {
+				return nil, ErrProviderFailure
+			}
+		}
+	} else if len(t.target.SpokenLanguages) > 1 {
+		if err := writer.WriteField("language_hints", strings.Join(t.target.SpokenLanguages, ",")); err != nil {
+			return nil, ErrProviderFailure
+		}
+	} else if lang := strings.TrimSpace(t.target.Language); lang != "" && lang != "auto" {
 		if err := writer.WriteField("language", lang); err != nil {
+			return nil, ErrProviderFailure
+		}
+	}
+	if prompt := formatLocalDirectVocabularyPrompt(model, t.target.CustomVocabulary); prompt != "" {
+		if err := writer.WriteField("prompt", prompt); err != nil {
 			return nil, ErrProviderFailure
 		}
 	}
@@ -441,6 +467,49 @@ func clampInt64(value, low, high int64) int64 {
 		return high
 	}
 	return value
+}
+
+func formatLocalDirectVocabularyPrompt(modelID string, terms []string) string {
+	if len(terms) == 0 {
+		return ""
+	}
+	lowerModel := strings.ToLower(strings.TrimSpace(modelID))
+	if lowerModel == "" ||
+		lowerModel == "default" ||
+		strings.HasPrefix(lowerModel, "sensevoice") ||
+		strings.HasPrefix(lowerModel, "parakeet") ||
+		strings.HasPrefix(lowerModel, "lx-qwen3-asr") ||
+		strings.HasPrefix(lowerModel, "lx-funasr") {
+		return ""
+	}
+	var parts []string
+	totalRunes := 0
+	for _, term := range terms {
+		hasControl := false
+		for _, r := range term {
+			if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.In(r, unicode.Cf) || r == '\u2028' || r == '\u2029' {
+				hasControl = true
+				break
+			}
+		}
+		if hasControl {
+			continue
+		}
+		clean := strings.TrimSpace(term)
+		if clean == "" {
+			continue
+		}
+		termRunes := len([]rune(clean))
+		if totalRunes > 0 && totalRunes+2+termRunes > 1600 {
+			break
+		}
+		parts = append(parts, clean)
+		totalRunes += termRunes + 2
+		if len(parts) >= 200 {
+			break
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 func transcribeRequest(client *http.Client, request *http.Request) (*http.Response, error) {

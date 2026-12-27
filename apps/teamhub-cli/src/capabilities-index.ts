@@ -3,7 +3,10 @@ import type {
   CommandDefinition,
   CommandTier,
 } from "./command-definition.js";
+import { resolveCommandTier } from "./command-manifest.js";
 import zhSynonyms from "./i18n/locales/zh-CN.synonyms.json" with { type: "json" };
+
+export { resolveCommandTier };
 
 export interface CapabilityBridge {
   readonly command: string;
@@ -52,19 +55,6 @@ export interface CapabilitySearchOptions {
 const catalog = zhSynonyms as SynonymsCatalog;
 const HAN_RUN = /\p{Script=Han}+/gu;
 const LATIN_TOKEN = /[a-z0-9][a-z0-9._-]*/gu;
-
-export function resolveCommandTier(
-  definition: Pick<
-    CommandDefinition,
-    "command" | "readOnly" | "approval" | "tier"
-  >,
-  approval: CommandApproval,
-): CommandTier {
-  if (definition.tier) return definition.tier;
-  if (definition.readOnly) return "A";
-  if (approval === "confirm") return "C";
-  return "B";
-}
 
 function splitLatinTokens(text: string): string[] {
   const lower = text.toLowerCase();

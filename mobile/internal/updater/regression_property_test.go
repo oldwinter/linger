@@ -65,6 +65,7 @@ func (p *fakeUpdaterPlatform) InstallAPK(_ context.Context, _ string) error {
 func (p *fakeUpdaterPlatform) OpenURL(_ string) error { return nil }
 
 func TestProperty_SnapshotSelfInstallPlatformGate_1676f4588(t *testing.T) {
+	t.Parallel()
 	statuses := []Status{
 		StatusIdle, StatusChecking, StatusUpToDate, StatusAvailable,
 		StatusDownloading, StatusVerifying, StatusPermissionNeeded,
@@ -107,6 +108,7 @@ func TestProperty_SnapshotSelfInstallPlatformGate_1676f4588(t *testing.T) {
 }
 
 func TestProperty_ValidateURLSafety_5179c6399(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		allowHTTP := rapid.Bool().Draw(t, "allowHTTP")
 		kind := rapid.IntRange(0, 7).Draw(t, "case")
@@ -162,6 +164,7 @@ func TestProperty_ValidateURLSafety_5179c6399(t *testing.T) {
 }
 
 func TestProperty_ParseSHA256SumsAndRedirectDowngradeGuards_5179c6399(t *testing.T) {
+	t.Parallel()
 	hexChar := rapid.SampledFrom([]rune("0123456789abcdef"))
 	digestGen := rapid.Custom(func(t *rapid.T) string {
 		var b strings.Builder
@@ -231,6 +234,7 @@ func TestProperty_ParseSHA256SumsAndRedirectDowngradeGuards_5179c6399(t *testing
 }
 
 func TestProperty_SymlinkAPKReuseGuard_5179c6399(t *testing.T) {
+	t.Parallel()
 	apkBody := []byte("PK\x03\x04fake-android-apk-bytes-for-pbt")
 	sumBytes := sha256.Sum256(apkBody)
 	expectedSHA := hex.EncodeToString(sumBytes[:])
@@ -320,6 +324,7 @@ func TestProperty_SymlinkAPKReuseGuard_5179c6399(t *testing.T) {
 }
 
 func TestProperty_RefreshAppInfoDedupPlatformGateAndErrorReset_c66a1e3d8_1676f4588(t *testing.T) {
+	t.Parallel()
 	rootTmp := t.TempDir()
 	rapid.Check(t, func(t *rapid.T) {
 		cacheDir, err := os.MkdirTemp(rootTmp, "refresh-*")
@@ -421,6 +426,7 @@ func TestProperty_RefreshAppInfoDedupPlatformGateAndErrorReset_c66a1e3d8_1676f45
 }
 
 func TestProperty_ManagerLifecycleConcurrencyAndAtomicReleaseCache_5179c6399(t *testing.T) {
+	t.Parallel()
 	apkBody := []byte("PK\x03\x04concurrent-test-apk")
 	sumBytes := sha256.Sum256(apkBody)
 	apkSHA := hex.EncodeToString(sumBytes[:])

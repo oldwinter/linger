@@ -287,6 +287,8 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	turn.activity = networkactivity.RoomScope(p.profile.ContextKey, p.profile.AgentID, p.profile.ExecutionRunRef)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
+	turn.omlxController = p.profile.OMLXController
+	turn.omlxPrefillEnabled = p.profile.OMLXPrefillProgress
 	turn.contextWindow = liveWindow
 	if turn.contextWindow <= 0 {
 		turn.contextWindow = plan.spec.ContextWindow
@@ -294,6 +296,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	turn.maxTokens = liveMaxTokens
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = plan.spec.PermissionReviewer, plan.spec.Dir, plan.spec.SharedTaskLink
+	turn.runCommunicationBridgeActive = plan.spec.RunCommunicationBridgeActive
 	turn.stopHook = plan.spec.StopHook
 	turn.profile = &p.profile
 	proc.resetStderr()
@@ -432,11 +435,14 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	turn.activity = networkactivity.RoomScope(p.profile.ContextKey, p.profile.AgentID, p.profile.ExecutionRunRef)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
+	turn.omlxController = p.profile.OMLXController
+	turn.omlxPrefillEnabled = p.profile.OMLXPrefillProgress
 	turn.contextWindow = spec.ContextWindow
 	turn.requestedModel = strings.TrimSpace(plan.spec.Model)
 	turn.requestedThinking = plan.thinking
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = spec.PermissionReviewer, spec.Dir, spec.SharedTaskLink
+	turn.runCommunicationBridgeActive = spec.RunCommunicationBridgeActive
 	turn.stopHook = plan.spec.StopHook
 	turn.profile = &p.profile
 	spec.Readiness.spawned()

@@ -5,6 +5,8 @@ package native
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,6 +59,29 @@ func claudeMustComplete(t *testing.T, outcome Outcome) {
 	t.Helper()
 	if outcome.Status != statusCompleted {
 		t.Fatalf("outcome = %+v", outcome)
+	}
+}
+
+func TestClaudePrestartRunCommunicationPlaceholderRebindsWithoutRespawn(t *testing.T) {
+	claudeEnableResidency(t, DefaultResidentCap)
+	home := claudeNewResidentHome(t, nil)
+	placeholder := json.RawMessage(`{"mcpServers":{"linger_run_comm":{"type":"http","url":"http://127.0.0.1:0"}}}`)
+	if out := home.prestart(t, RunSpec{AssignSessionID: claudeTestSession, MCPServers: placeholder}); !out.Parked {
+		t.Fatalf("pre-start = %+v", out)
+	}
+	pids := home.pids(t)
+	data, err := os.ReadFile(filepath.Join(home.dir, fmt.Sprintf("mcp-%d.json", pids[0])))
+	if err != nil || strings.Contains(string(data), "127.0.0.1:0") || !strings.Contains(string(data), "/mcp/") {
+		t.Fatalf("pre-start MCP config=%q err=%v", data, err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer target.Close()
+	real := json.RawMessage(`{"mcpServers":{"linger_run_comm":{"type":"http","url":"` + target.URL + `"}}}`)
+	if _, out := home.turn(t, "hello", RunSpec{AssignSessionID: claudeTestSession, MCPServers: real}); out.Status != statusCompleted {
+		t.Fatalf("adopted run = %+v", out)
+	}
+	if got := len(home.pids(t)); got != 1 {
+		t.Fatalf("spawns=%d, want 1", got)
 	}
 }
 
