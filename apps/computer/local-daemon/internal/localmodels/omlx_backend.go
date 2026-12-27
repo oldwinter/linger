@@ -820,7 +820,8 @@ type OMLXBackend struct {
 	// ID until confirmed terminal settlement, process/generation exit, or
 	// AsyncLoadTimeout expiry. Active tracking outlives the LoadModel
 	// caller's context.
-	asyncLoads map[string]*omlxAsyncLoadOp
+	asyncLoads          map[string]*omlxAsyncLoadOp
+	activeAsyncTrackers atomic.Int32
 	// unconfirmedAsyncTimeouts records models whose HTTP 202 async load
 	// tracker expired without confirmed server termination, scoped to the
 	// processGeneration (and child exit channel) that accepted the load and
@@ -2204,6 +2205,7 @@ func (b *OMLXBackend) acceptAsyncLoad(op *omlxAsyncLoadOp) {
 	if wireID == "" {
 		wireID = op.served
 	}
+	b.activeAsyncTrackers.Add(1)
 	go b.runAsyncLoadTracker(wireID, op)
 }
 
@@ -2981,6 +2983,7 @@ func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
 }
 
 func (b *OMLXBackend) runAsyncLoadTracker(wireID string, op *omlxAsyncLoadOp) {
+	defer b.activeAsyncTrackers.Add(-1)
 	// Ownership release is centralized in settleAsyncOp: every exit path
 	// publishes a caller-visible result (if none yet) and closes done.
 	defer b.settleAsyncOp(op)

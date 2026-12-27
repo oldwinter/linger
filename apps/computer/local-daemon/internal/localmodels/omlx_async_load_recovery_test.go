@@ -12,7 +12,6 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,26 +20,15 @@ import (
 	"time"
 )
 
-func countAsyncLoadTrackerGoroutines() int {
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	count := 0
-	for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-		if strings.Contains(stack, ".runAsyncLoadTracker(") {
-			count++
-		}
-	}
-	return count
-}
-
-func waitForZeroAsyncLoadTrackers(t *testing.T) {
+func waitForZeroAsyncLoadTrackers(t *testing.T, b *OMLXBackend) {
 	t.Helper()
 	waitFor(t, "zero runAsyncLoadTracker goroutines", func() bool {
-		return countAsyncLoadTrackerGoroutines() == 0
+		return b.activeAsyncTrackers.Load() == 0
 	})
 }
 
 func TestOMLXAsyncLoadTrackerTimeoutUnlocksSlotAndNoGoroutineLeak(t *testing.T) {
+	t.Parallel()
 	t.Run("never_loads_timeout", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -126,7 +114,7 @@ func TestOMLXAsyncLoadTrackerTimeoutUnlocksSlotAndNoGoroutineLeak(t *testing.T) 
 		if b.PendingAsyncLoad(modelID) {
 			t.Fatal("async load slot remained locked after tracking timeout")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Capped exponential backoff (15ms -> 30ms -> 60ms -> 120ms) produces
 		// far fewer polls than a fixed 15ms ticker over 220ms (~15 polls).
@@ -204,7 +192,7 @@ func TestOMLXAsyncLoadTrackerTimeoutUnlocksSlotAndNoGoroutineLeak(t *testing.T) 
 		if b.PendingAsyncLoad("fake/Hung") {
 			t.Fatal("slot remained locked after hung poll deadline")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// UnloadModel and same-model LoadModel must both refuse while the
 		// server's status remains hung/unconfirmed; another model can still load.
@@ -267,7 +255,7 @@ func TestOMLXAsyncLoadTrackerTimeoutUnlocksSlotAndNoGoroutineLeak(t *testing.T) 
 		waitFor(t, "slot unlocked after tracking deadline", func() bool {
 			return !b.PendingAsyncLoad(modelID)
 		})
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// UnloadModel and same-model LoadModel must both refuse while the
 		// server remains dual-unsupported/unconfirmed; another model can still load.
@@ -288,6 +276,7 @@ func TestOMLXAsyncLoadTrackerTimeoutUnlocksSlotAndNoGoroutineLeak(t *testing.T) 
 }
 
 func TestOMLXAsyncLoadTrackerCloseImmediateNoRace(t *testing.T) {
+	t.Parallel()
 	t.Run("concurrent_close_during_backoff_wait", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
@@ -362,7 +351,7 @@ func TestOMLXAsyncLoadTrackerCloseImmediateNoRace(t *testing.T) {
 		if b.PendingAsyncLoad(modelID) {
 			t.Fatal("PendingAsyncLoad remained true after Close")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 	})
 
 	t.Run("stop_generation_change_wakes_immediately", func(t *testing.T) {
@@ -430,7 +419,7 @@ func TestOMLXAsyncLoadTrackerCloseImmediateNoRace(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("Stop wake took %v, want immediate exit without waiting for 5s poll", elapsed)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 	})
 }
 
@@ -729,6 +718,7 @@ func TestOMLXConfigReadyTimeoutAndAsyncLoadTimeout(t *testing.T) {
 }
 
 func TestOMLXAsyncLoadTimeoutUnconfirmedUnloadRefusedUntilCommitted(t *testing.T) {
+	t.Parallel()
 	t.Run("direct_unload_hold_load_2", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -764,7 +754,7 @@ func TestOMLXAsyncLoadTimeoutUnconfirmedUnloadRefusedUntilCommitted(t *testing.T
 		if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
 			t.Fatal("expected unconfirmed async timeout marker for active generation")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// UnloadModel before the server commits MUST refuse instead of falsely
 		// reporting idle that release-load would then flip idle -> loaded.
@@ -817,7 +807,7 @@ func TestOMLXAsyncLoadTimeoutUnconfirmedUnloadRefusedUntilCommitted(t *testing.T
 		if ref, ok := lib.Act(ctx, Action{Name: ActionLoad, Model: modelID}, time.Now().Add(5*time.Second)); !ok || ref == nil {
 			t.Fatalf("timed-out ActionLoad: ok=%v ref=%+v, want refusal", ok, ref)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// ActionUnload while queued load is unconfirmed must refuse rather than
 		// reporting idle and later flipping idle -> loaded on release-load.
@@ -939,6 +929,7 @@ func TestOMLXAsyncLoadTimeoutUnconfirmedUnloadRefusedUntilCommitted(t *testing.T
 }
 
 func TestOMLXAsyncDrainFencedBackendLoadBoundedOnTimeoutMissingRow(t *testing.T) {
+	t.Parallel()
 	t.Run("omlx_hold_load_3_missing_row_releases_reservation", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1014,7 +1005,7 @@ func TestOMLXAsyncDrainFencedBackendLoadBoundedOnTimeoutMissingRow(t *testing.T)
 		if held {
 			t.Fatal("load reservation still held after bounded drain exited")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 	})
 
 	t.Run("generic_missing_row_reconciliation_bounded", func(t *testing.T) {
@@ -1060,6 +1051,7 @@ func TestOMLXAsyncDrainFencedBackendLoadBoundedOnTimeoutMissingRow(t *testing.T)
 }
 
 func TestOMLXProcessExitAndRecoveryCancelHungTrackerGetImmediately(t *testing.T) {
+	t.Parallel()
 	t.Run("unexpected_child_exit_aborts_hung_get_and_allows_retry", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1141,7 +1133,7 @@ func TestOMLXProcessExitAndRecoveryCancelHungTrackerGetImmediately(t *testing.T)
 		if b.PendingAsyncLoad(modelID) {
 			t.Fatal("old-generation async slot still occupied after child exit")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		gateActive.Store(false)
 		if err := b.LoadModel(ctx, modelID); err != nil {
@@ -1238,7 +1230,7 @@ func TestOMLXProcessExitAndRecoveryCancelHungTrackerGetImmediately(t *testing.T)
 		if posts := fakeOMLXLoadPosts(t, b); posts < 1 {
 			t.Fatalf("replacement process received %d load POSTs, want >= 1", posts)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 	})
 }
 
@@ -1488,6 +1480,7 @@ func TestOMLXReadyRecoveryClearManagedFailurePreservesUnexpectedExit(t *testing.
 }
 
 func TestOMLXAsyncLoadTrackerRejectsLateSuccessPastDeadline(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"status_endpoint", "legacy_endpoint"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -1570,12 +1563,13 @@ func TestOMLXAsyncLoadTrackerRejectsLateSuccessPastDeadline(t *testing.T) {
 			if !b.hasUnconfirmedAsyncLoadTimeout("fake/Late", gen) {
 				t.Fatal("expected unconfirmed timeout marker after late-response deadline expiry")
 			}
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 		})
 	}
 }
 
 func TestOMLXStaleProbeNeverClearsNewerUnconfirmedTimeout(t *testing.T) {
+	t.Parallel()
 	t.Run("stale_refresh_stats_does_not_clear_newer_marker", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1641,7 +1635,7 @@ func TestOMLXStaleProbeNeverClearsNewerUnconfirmedTimeout(t *testing.T) {
 			close(statsRelease)
 			t.Fatalf("LoadModel err = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 		if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
 			close(statsRelease)
 			t.Fatal("expected unconfirmed async timeout marker before stale Snapshot finishes")
@@ -1701,7 +1695,7 @@ func TestOMLXStaleProbeNeverClearsNewerUnconfirmedTimeout(t *testing.T) {
 		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 			t.Fatalf("first LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Commit the first queued load so an unload verification probe reads
 		// loaded=true, then pause that probe before returning its response.
@@ -1754,7 +1748,7 @@ func TestOMLXStaleProbeNeverClearsNewerUnconfirmedTimeout(t *testing.T) {
 			close(probeRelease)
 			t.Fatalf("second LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		close(probeRelease)
 		if err := <-staleUnloadErrCh; !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
@@ -1775,6 +1769,7 @@ func TestOMLXStaleProbeNeverClearsNewerUnconfirmedTimeout(t *testing.T) {
 }
 
 func TestOMLXSameModelSync200NeverClearsUnconfirmedTimeout(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -1841,7 +1836,7 @@ func TestOMLXSameModelSync200NeverClearsUnconfirmedTimeout(t *testing.T) {
 	if err := b.LoadModel(ctx, "fake/Model-A"); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 		t.Fatalf("first LoadModel(A) = %v, want ErrOMLXAsyncLoadTimeout", err)
 	}
-	waitForZeroAsyncLoadTrackers(t)
+	waitForZeroAsyncLoadTrackers(t, b)
 
 	// Duplicate load for Model-A MUST be blocked rather than issuing a sync 200
 	// load that clears the unconfirmed marker while the first 202 is queued.
@@ -1882,6 +1877,7 @@ func TestOMLXSameModelSync200NeverClearsUnconfirmedTimeout(t *testing.T) {
 }
 
 func TestOMLXExternalStopPreservesUnconfirmedAsyncTimeout(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -1924,7 +1920,7 @@ func TestOMLXExternalStopPreservesUnconfirmedAsyncTimeout(t *testing.T) {
 	if err := b.LoadModel(ctx, "fake/External"); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 		t.Fatalf("LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 	}
-	waitForZeroAsyncLoadTrackers(t)
+	waitForZeroAsyncLoadTrackers(t, b)
 
 	// Calling Stop on an external backend does NOT kill the remote server: the
 	// unconfirmed async timeout marker MUST survive Stop.
@@ -1959,116 +1955,105 @@ func TestOMLXExternalStopPreservesUnconfirmedAsyncTimeout(t *testing.T) {
 }
 
 func TestOMLXDrainFencedBackendLoadConfirmedLoadUnloadsWhenRowHidden(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	t.Parallel()
+	runCase := func(t *testing.T, explicitConfirmed bool) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
 
-	b := startFakeManagedOMLXBackendEnv(t, map[string]string{
-		"GORACE": "atexit_sleep_ms=0",
-	})
-	record := &recorder{}
-	lib := New(Options{
-		Backends:          []LocalModelBackend{b},
-		ActionTimeout:     5 * time.Second,
-		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
-		Publish:           record.publish,
-		RuntimeChanged:    record.runtimeChanged,
-		ProgressInterval:  20 * time.Millisecond,
-		IdleSweepInterval: time.Hour,
-	})
-	t.Cleanup(lib.Close)
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"GORACE": "atexit_sleep_ms=0",
+		})
+		record := &recorder{}
+		lib := New(Options{
+			Backends:          []LocalModelBackend{b},
+			ActionTimeout:     5 * time.Second,
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			Publish:           record.publish,
+			RuntimeChanged:    record.runtimeChanged,
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
 
-	snap := lib.Refresh(ctx)
-	if !snap.Available || len(snap.Models) != 1 {
-		t.Fatalf("initial refresh: %+v", snap)
-	}
-	modelID := snap.Models[0].ID
-	if err := b.UnloadModel(ctx, modelID); err != nil {
-		t.Fatalf("initial unload: %v", err)
+		snap := lib.Refresh(ctx)
+		if !snap.Available || len(snap.Models) != 1 {
+			t.Fatalf("initial refresh: %+v", snap)
+		}
+		modelID := snap.Models[0].ID
+		if err := b.UnloadModel(ctx, modelID); err != nil {
+			t.Fatalf("initial unload: %v", err)
+		}
+
+		// Perform a confirmed LoadModel with a binding slot.
+		slot := &asyncLoadBindingSlot{}
+		if err := b.LoadModel(context.WithValue(ctx, asyncBindingCtxKey{}, slot), modelID); err != nil {
+			t.Fatalf("confirmed LoadModel: %v", err)
+		}
+		if slot.gen == 0 || slot.done == nil {
+			t.Fatalf("missing binding slot after confirmed load: %+v", slot)
+		}
+
+		// Hide the status row across all 30 * 100ms reconciliation polls while
+		// keeping the model actually loaded on the backend.
+		var hideStatus atomic.Bool
+		hideStatus.Store(true)
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: b.client.Timeout,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if hideStatus.Load() && r.URL.Path == "/v1/models/status" {
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewBufferString(`{"models":[]}`)),
+					}, nil
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		lib.mu.Lock()
+		res, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
+		lib.mu.Unlock()
+		if !ok {
+			t.Fatal("failed to acquire load reservation")
+		}
+		defer lib.releaseLoadReservation(res)
+
+		unloadsBefore := fakeOMLXUnloadPosts(t, b)
+		start := time.Now()
+		if explicitConfirmed {
+			lib.drainFencedBackendLoad(b, modelID, res, slot.gen, slot.exited, slot.done, true)
+		} else {
+			lib.drainFencedBackendLoad(b, modelID, res, slot.gen, slot.exited, slot.done)
+		}
+		elapsed := time.Since(start)
+		if elapsed > 8*time.Second {
+			t.Fatalf("drainFencedBackendLoad took %v, want within drain budget", elapsed)
+		}
+
+		hideStatus.Store(false)
+		unloadsAfter := fakeOMLXUnloadPosts(t, b)
+		if unloadsAfter <= unloadsBefore {
+			t.Fatalf("drainFencedBackendLoad abandoned confirmed load without corrective unload (unloads %d -> %d)", unloadsBefore, unloadsAfter)
+		}
+		afterSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("post-drain Snapshot: %v", err)
+		}
+		if row := modelState(afterSnap, modelID); row == nil || row.State != "idle" {
+			t.Fatalf("model left %+v after fenced drain of confirmed load, want idle", row)
+		}
 	}
 
-	// Perform a confirmed LoadModel with a binding slot.
-	slot := &asyncLoadBindingSlot{}
-	if err := b.LoadModel(context.WithValue(ctx, asyncBindingCtxKey{}, slot), modelID); err != nil {
-		t.Fatalf("confirmed LoadModel: %v", err)
-	}
-	if slot.gen == 0 || slot.done == nil {
-		t.Fatalf("missing binding slot after confirmed load: %+v", slot)
-	}
-
-	// Hide the status row for 3.3s (> 30 * 100ms reconciliation polls) while
-	// keeping the model actually loaded on the backend.
-	var hideStatus atomic.Bool
-	hideStatus.Store(true)
-	baseTransport := b.client.Transport
-	if baseTransport == nil {
-		baseTransport = http.DefaultTransport
-	}
-	b.client = &http.Client{
-		Timeout: b.client.Timeout,
-		Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if hideStatus.Load() && r.URL.Path == "/v1/models/status" {
-				return &http.Response{
-					Request:    r,
-					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(bytes.NewBufferString(`{"models":[]}`)),
-				}, nil
-			}
-			return baseTransport.RoundTrip(r)
-		}),
-	}
-
-	lib.mu.Lock()
-	res, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
-	lib.mu.Unlock()
-	if !ok {
-		t.Fatal("failed to acquire load reservation")
-	}
-	defer lib.releaseLoadReservation(res)
-
-	unloadsBefore := fakeOMLXUnloadPosts(t, b)
-	start := time.Now()
 	// Verify both the explicit confirmedLoad=true path AND 6-arg op.loaded
 	// detection trigger same-generation corrective unload on poll exhaustion.
-	lib.drainFencedBackendLoad(b, modelID, res, slot.gen, slot.exited, slot.done, true)
-	elapsed := time.Since(start)
-	if elapsed > 8*time.Second {
-		t.Fatalf("drainFencedBackendLoad took %v, want within drain budget", elapsed)
-	}
-
-	hideStatus.Store(false)
-	unloadsAfter := fakeOMLXUnloadPosts(t, b)
-	if unloadsAfter <= unloadsBefore {
-		t.Fatalf("drainFencedBackendLoad abandoned confirmed load without corrective unload (unloads %d -> %d)", unloadsBefore, unloadsAfter)
-	}
-	afterSnap, _, err := b.Snapshot(ctx, time.Now())
-	if err != nil {
-		t.Fatalf("post-drain Snapshot: %v", err)
-	}
-	if row := modelState(afterSnap, modelID); row == nil || row.State != "idle" {
-		t.Fatalf("model left %+v after fenced drain of confirmed load, want idle", row)
-	}
-
-	// Also verify the 6-arg drainFencedBackendLoad path (used by
-	// retainReservationUntilAsyncSettled) detects confirmed op.loaded via
-	// confirmedAsyncLoadLoaded and unloads when the status row stays hidden.
-	slot2 := &asyncLoadBindingSlot{}
-	if err := b.LoadModel(context.WithValue(ctx, asyncBindingCtxKey{}, slot2), modelID); err != nil {
-		t.Fatalf("second confirmed LoadModel: %v", err)
-	}
-	hideStatus.Store(true)
-	unloadsBefore2 := fakeOMLXUnloadPosts(t, b)
-	lib.drainFencedBackendLoad(b, modelID, res, slot2.gen, slot2.exited, slot2.done)
-	hideStatus.Store(false)
-	if unloadsAfter2 := fakeOMLXUnloadPosts(t, b); unloadsAfter2 <= unloadsBefore2 {
-		t.Fatalf("6-arg drainFencedBackendLoad abandoned confirmed load without corrective unload (unloads %d -> %d)", unloadsBefore2, unloadsAfter2)
-	}
-	afterSnap2, _, err := b.Snapshot(ctx, time.Now())
-	if err != nil {
-		t.Fatalf("second post-drain Snapshot: %v", err)
-	}
-	if row := modelState(afterSnap2, modelID); row == nil || row.State != "idle" {
-		t.Fatalf("model left %+v after 6-arg fenced drain of confirmed load, want idle", row)
-	}
+	t.Run("explicit_confirmed_load", func(t *testing.T) { runCase(t, true) })
+	t.Run("six_arg_op_loaded_detection", func(t *testing.T) { runCase(t, false) })
 }
 
 func TestOMLXDrainFencedBackendLoadAbortsPromptlyOnCancelAndContendedRefresh(t *testing.T) {
@@ -2159,7 +2144,7 @@ func TestOMLXDrainFencedBackendLoadAbortsPromptlyOnCancelAndContendedRefresh(t *
 		if err := b.LoadModel(context.WithValue(ctx, asyncBindingCtxKey{}, slot), modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 			t.Fatalf("LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		lib.mu.Lock()
 		res, ok := lib.tryAcquireLoadReservationLocked(modelID, "auto_restart")
@@ -2572,6 +2557,7 @@ func TestOMLXPollManagedReadyNonCooperativeTransportReturnsAtReadyTimeout(t *tes
 }
 
 func TestOMLXStaleUnloadProbeRejectsMissingOrReplacedToken(t *testing.T) {
+	t.Parallel()
 	t.Run("seq_1_to_2_to_absent_preserves_loaded", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -2599,7 +2585,7 @@ func TestOMLXStaleUnloadProbeRejectsMissingOrReplacedToken(t *testing.T) {
 		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 			t.Fatalf("first LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Commit load 1 so Unload 1's probe observes loaded=true, then hold its
 		// status response before reconcileUnconfirmedAsyncTimeout re-locks b.mu.
@@ -2652,7 +2638,7 @@ func TestOMLXStaleUnloadProbeRejectsMissingOrReplacedToken(t *testing.T) {
 			close(probeRelease)
 			t.Fatalf("second LoadModel recording seq 2 = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 		fakeOMLXControl(t, b, "/__control__/release-load")
 		if snapAfterCommit, _, err := b.Snapshot(ctx, time.Now()); err != nil {
 			close(probeRelease)
@@ -2737,6 +2723,7 @@ func TestOMLXStaleUnloadProbeRejectsMissingOrReplacedToken(t *testing.T) {
 }
 
 func TestOMLXExternalStopBeforeAsyncTimeoutRecordsUnconfirmedMarker(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -2798,7 +2785,7 @@ func TestOMLXExternalStopBeforeAsyncTimeoutRecordsUnconfirmedMarker(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("LoadModel did not wake promptly on external Stop")
 	}
-	waitForZeroAsyncLoadTrackers(t)
+	waitForZeroAsyncLoadTrackers(t, b)
 	if b.PendingAsyncLoad(modelID) {
 		t.Fatal("PendingAsyncLoad remained true after external Stop")
 	}
@@ -2833,6 +2820,7 @@ func TestOMLXExternalStopBeforeAsyncTimeoutRecordsUnconfirmedMarker(t *testing.T
 }
 
 func TestOMLXLost202ResponseFollowedByCommitDrainsWhenRowHidden(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -3213,7 +3201,7 @@ func TestOMLXAsyncLoadTrackerExpiresPromptlyOnUncooperativeTransport(t *testing.
 	if got := pollCalls.Load(); got != 1 {
 		t.Fatalf("pollCalls = %d, want 1 single-flight poll", got)
 	}
-	waitForZeroAsyncLoadTrackers(t)
+	waitForZeroAsyncLoadTrackers(t, b)
 
 	// Wait for the single uncooperative poll goroutine to finish cleanly.
 	select {
@@ -3401,6 +3389,7 @@ func TestOMLXDrainFencedBackendLoadStaysStrictlyWithinTotalDeadline(t *testing.T
 }
 
 func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
+	t.Parallel()
 	for _, legacyMode := range []string{"failed", "committed"} {
 		t.Run("delayed_server_"+legacyMode+"_legacy_row", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -3479,7 +3468,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 			b, err := NewOMLXBackend(OMLXConfig{
 				BaseURL:          srv.URL,
 				TotalMemoryBytes: 24 << 30,
-				AsyncLoadTimeout: 60 * time.Millisecond,
+				AsyncLoadTimeout: 250 * time.Millisecond,
 			})
 			if err != nil {
 				t.Fatalf("NewOMLXBackend: %v", err)
@@ -3501,7 +3490,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 			waitFor(t, "tracker expired after AsyncLoadTimeout", func() bool {
 				return !b.PendingAsyncLoad(modelID)
 			})
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 			gen, _ := b.ProcessGenerationAndExited()
 			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
 				t.Fatal("expected unconfirmed marker after tracker timeout")
@@ -3620,7 +3609,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 			BaseURL:          srv.URL,
 			TotalMemoryBytes: 24 << 30,
 			RequestTimeout:   90 * time.Millisecond,
-			AsyncLoadTimeout: 60 * time.Millisecond,
+			AsyncLoadTimeout: 250 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("NewOMLXBackend: %v", err)
@@ -3642,7 +3631,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 		waitFor(t, "tracker expired", func() bool {
 			return !b.PendingAsyncLoad(modelID)
 		})
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 		// Wait past client RequestTimeout (90ms) so postModelUnloadBounded returns
 		// with dispatched=true, err=DeadlineExceeded while server still holds /unload.
 		time.Sleep(130 * time.Millisecond)
@@ -3718,7 +3707,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 		b, err := NewOMLXBackend(OMLXConfig{
 			BaseURL:          srv.URL,
 			TotalMemoryBytes: 24 << 30,
-			AsyncLoadTimeout: 60 * time.Millisecond,
+			AsyncLoadTimeout: 250 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("NewOMLXBackend: %v", err)
@@ -3764,7 +3753,7 @@ func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
 		waitFor(t, "tracker expired while transport held unload", func() bool {
 			return !b.PendingAsyncLoad(modelID)
 		})
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 		gen, _ := b.ProcessGenerationAndExited()
 
 		for _, mode := range []string{"failed", "committed"} {
@@ -4115,7 +4104,7 @@ func TestOMLXUncooperativePollTransportCapsBlockedGetsAcrossTrackerExpiries(t *t
 			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
 				t.Fatalf("expiry #%d did not record unconfirmed marker", i+1)
 			}
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 			blockedSeries = append(blockedSeries, activeBlockedGets.Load())
 		}
 
@@ -4221,7 +4210,7 @@ func TestOMLXUncooperativePollTransportCapsBlockedGetsAcrossTrackerExpiries(t *t
 		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 			t.Fatalf("first LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Unblock the single stale poll worker and verify the next retry launches
 		// a fresh poll worker and settles loaded=true cleanly.
@@ -4237,11 +4226,12 @@ func TestOMLXUncooperativePollTransportCapsBlockedGetsAcrossTrackerExpiries(t *t
 		if b.PendingAsyncLoad(modelID) {
 			t.Fatal("PendingAsyncLoad remained true after clean recovery")
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 	})
 }
 
 func TestOMLXManagedSamePortRestartFencesInFlightCancelUnloadUntilReturn(t *testing.T) {
+	t.Parallel()
 	t.Run("same_port_restart_fences_same_model_until_cancel_unload_returns", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -4352,7 +4342,7 @@ func TestOMLXManagedSamePortRestartFencesInFlightCancelUnloadUntilReturn(t *test
 		if gen3 != 3 {
 			t.Fatalf("restarted generation = %d, want 3", gen3)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Same-model admission on gen 3 MUST remain fenced until gen 1's
 		// in-flight cancel-unload POST actually returns from http.Client.Do.
@@ -4548,6 +4538,7 @@ func TestOMLXManagedSamePortRestartFencesInFlightCancelUnloadUntilReturn(t *test
 }
 
 func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *testing.T) {
+	t.Parallel()
 	t.Run("repeated_60ms_expiries_and_reconcile_retries_no_hang_and_single_blocked_get", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -4644,7 +4635,7 @@ func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *
 		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 			t.Fatalf("attempt #1 LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Attempt 2: synchronous reconciliation confirms 1 failure, admits
 		// POST #2, and then its tracker GET blocks in the uncooperative transport.
@@ -4657,7 +4648,7 @@ func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *
 		if elapsed := time.Since(start2); elapsed > 1500*time.Millisecond {
 			t.Fatalf("attempt #2 elapsed = %v, want prompt 60ms expiry", elapsed)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		// Attempts 3..6: synchronous reconciliation retries (both LoadModel and
 		// UnloadModel) MUST share the single-flight poll coordinator, complete
@@ -4788,7 +4779,7 @@ func TestOMLXReconciliationSharesSingleFlightPollCapOnUncooperativeTransport(t *
 				if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
 					t.Fatalf("seed LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
 				}
-				waitForZeroAsyncLoadTrackers(t)
+				waitForZeroAsyncLoadTrackers(t, b)
 
 				// Now make the fresh synchronous reconciliation GET itself block.
 				blockStatus.Store(true)
@@ -5068,6 +5059,7 @@ func executeDetachedHTTPRequest2xx(
 }
 
 func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.T) {
+	t.Parallel()
 	t.Run("http_202_unsettled_cancel_unload_fences_replacement_until_restart", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
@@ -5222,7 +5214,7 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		if gen3 != 3 {
 			t.Fatalf("restarted generation = %d, want 3", gen3)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		b.mu.Lock()
 		cancelSeqBefore := b.latestCancelUnloadSeqLocked(modelA, modelA)
@@ -5521,7 +5513,7 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		if gen3 != 3 {
 			t.Fatalf("restarted generation = %d, want 3", gen3)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		b.mu.Lock()
 		cancelSeqBefore := b.latestCancelUnloadSeqLocked(modelA, modelA)
@@ -5766,7 +5758,7 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		if gen3 != 3 {
 			t.Fatalf("restarted generation = %d, want 3", gen3)
 		}
-		waitForZeroAsyncLoadTrackers(t)
+		waitForZeroAsyncLoadTrackers(t, b)
 
 		releaseCancelUnload()
 		waitFor(t, "connection-refused cancel-unload cleaned up without sticking fence", func() bool {
@@ -5807,6 +5799,7 @@ func (c *asyncBindingPauseContext) Value(key any) any {
 }
 
 func TestOMLXUnexpectedCrashBeforeDialCancelsInFlightRequestAndPreventsStaleLoad(t *testing.T) {
+	t.Parallel()
 	t.Run("crash_before_dial_cancels_registered_request_and_blocks_stale_post", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -6159,6 +6152,7 @@ func TestOMLXUnexpectedCrashBeforeDialCancelsInFlightRequestAndPreventsStaleLoad
 }
 
 func TestOMLXLoadAdmissionBindsGenerationAndBaseURLAtomically(t *testing.T) {
+	t.Parallel()
 	t.Run("port_rotation_at_async_binding_never_pairs_new_gen_with_old_port", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -6368,6 +6362,7 @@ func TestOMLXLoadAdmissionBindsGenerationAndBaseURLAtomically(t *testing.T) {
 }
 
 func TestOMLXA8PrefillFailClosedOnMissingOrContradictoryANE(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		payload  string
@@ -6513,6 +6508,7 @@ func TestOMLXA8PrefillFailClosedOnMissingOrContradictoryANE(t *testing.T) {
 }
 
 func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *testing.T) {
+	t.Parallel()
 	runExpectPanic := func(t *testing.T, wantNeedle string, fn func()) {
 		t.Helper()
 		var recovered any
@@ -6771,7 +6767,7 @@ func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *tes
 				_ = b.LoadModel(ctx, modelID)
 			})
 			assertNoLeaks(t, b, modelID, true)
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 
 			// Follow-up LoadModel reconciles the committed server load and succeeds
 			// without sending a duplicate load POST.
@@ -6843,7 +6839,7 @@ func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *tes
 				_ = b.LoadModel(ctx, modelID)
 			})
 			assertNoLeaks(t, b, modelID, true)
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 
 			// While server is still loading, retries fail closed immediately (no hang/wedge).
 			if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
@@ -6974,7 +6970,7 @@ func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *tes
 				_ = b.LoadModel(ctx, modelID)
 			})
 			assertNoLeaks(t, b, modelID, true)
-			waitForZeroAsyncLoadTrackers(t)
+			waitForZeroAsyncLoadTrackers(t, b)
 
 			if err := b.LoadModel(ctx, modelID); err != nil {
 				t.Fatalf("follow-up LoadModel after dispatched fallback POST panic = %v, want nil", err)

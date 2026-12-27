@@ -1,5 +1,6 @@
 """Fetch the pinned Kit modules and runtime data for native Computer tests."""
 
+import compileall
 import hashlib
 import io
 import json
@@ -39,10 +40,25 @@ def unpack(source, archive, destination):
                 target.write_bytes(data.read())
 
 
+def ensure_bytecode(root):
+    # Precompile bytecode for the current Python interpreter so tests that run
+    # localmodels with PYTHONDONTWRITEBYTECODE=1 do not re-parse every module
+    # from source on each subprocess launch.
+    cache_tag = sys.implementation.cache_tag
+    if not cache_tag:
+        return
+    pkg_dir = root / "localmodels"
+    sentinel = pkg_dir / "__pycache__" / f"model_server.{cache_tag}.pyc"
+    if sentinel.is_file():
+        return
+    compileall.compile_dir(str(pkg_dir), quiet=1)
+
+
 def prepare(source, cache):
     # Keep complete runtimes separate from flat module caches for the same pin.
     root = cache / ("runtime-" + source["sha256"])
     if root.is_dir():
+        ensure_bytecode(root)
         return root
     for url in [source["url"], *source.get("mirrors", [])]:
         try:
@@ -53,6 +69,7 @@ def prepare(source, cache):
                 package = staging / "localmodels"
                 package.mkdir(parents=True)
                 unpack(source, archive, package)
+                ensure_bytecode(staging)
                 staging.rename(root)
             return root
         except (OSError, ValueError, tarfile.TarError) as error:
