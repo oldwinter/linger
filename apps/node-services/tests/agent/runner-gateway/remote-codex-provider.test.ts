@@ -939,6 +939,141 @@ describe("RemoteCodexProvider", () => {
     await provider.close();
   });
 
+  it("rejects queued user steer with RunnerOperationInputError(definitely_not_applied, no_active_turn) when run cancels behind withContextView", async () => {
+    const base = new ScriptedDispatcher();
+    const originalStart = base.startOperation.bind(base);
+    let releaseStream!: () => void;
+    const streamHold = new Promise<void>((resolve) => {
+      releaseStream = resolve;
+    });
+    const dispatcher: RunnerOperationDispatcher = {
+      startOperation: async (target: RunnerOperationTarget) => {
+        const operation = await originalStart(target);
+        if (target.request.kind !== "run.start") return operation;
+        let rejectResult!: (error: unknown) => void;
+        const pendingResult = new Promise<OperationResult>((_res, rej) => {
+          rejectResult = rej;
+        });
+        pendingResult.catch(() => undefined);
+        return {
+          ...operation,
+          cancel: async (reason: string) => {
+            await operation.cancel(reason);
+            releaseStream();
+            rejectResult(new ProviderRunInterruptedError(reason));
+          },
+          result: pendingResult,
+          events: (async function* () {
+            yield {
+              type: "run.started" as const,
+              turn_id: "turn-1",
+              session: { threadId: "thread-1" },
+            };
+            await streamHold;
+          })(),
+        };
+      },
+    };
+
+    let blockNextWithContextView = false;
+    let enteredQueuedSteer!: () => void;
+    const steerQueued = new Promise<void>((resolve) => {
+      enteredQueuedSteer = resolve;
+    });
+    let releaseContextView!: () => void;
+    const contextViewBarrier = new Promise<void>((resolve) => {
+      releaseContextView = resolve;
+    });
+    let steerWithContextViewSignal: AbortSignal | undefined;
+
+    const provider = new RemoteCodexProvider({
+      dispatcher,
+      runtime: { type: "codex" },
+      target: {
+        tenantId: "tenant-acme",
+        runnerId: "runner-local",
+        ...contextScope,
+        agentId: "agent-reviewer",
+        workspaceGrantId: "grant-repo",
+      },
+      contextRunResources: {
+        async resolve() {
+          return { mcp_servers: [] };
+        },
+        currentContextViewRef() {
+          return contextScope.contextViewRef;
+        },
+        withContextView: async <T>(
+          operation: () => Promise<T>,
+          viewSignal?: AbortSignal,
+        ): Promise<T> => {
+          if (!blockNextWithContextView) {
+            return await operation();
+          }
+          steerWithContextViewSignal = viewSignal;
+          enteredQueuedSteer();
+          await contextViewBarrier;
+          // Mirror local-backend.ts:557 throwing the raw abort reason before operation runs.
+          viewSignal?.throwIfAborted();
+          return await operation();
+        },
+      },
+    });
+
+    const session = await provider.createSession(sessionOptions());
+    const run = await provider.startRun(
+      session,
+      { type: "text", text: "work" },
+      {
+        runContext: {
+          executionRunRef: "run-queued-steer-cancel",
+          sourceInboxIds: ["room:room-main"],
+        },
+      },
+    );
+    blockNextWithContextView = true;
+
+    const loopSignal = new AbortController().signal;
+    const steering = provider.steer(run, {
+      input: { type: "text", text: "queued user follow-up" },
+      signal: loopSignal,
+    });
+    await steerQueued;
+    expect(steerWithContextViewSignal?.aborted).toBe(false);
+
+    // Watchdog cancels the run while steer() waits behind a context-view refresh.
+    run.cancel("waiting_background_timeout");
+    expect(steerWithContextViewSignal?.aborted).toBe(true);
+    releaseContextView();
+
+    const steerError = await steering.catch((error: unknown) => error);
+    expect(steerError).toBeInstanceOf(RunnerOperationInputError);
+    expect(steerError).toMatchObject({
+      effect: "definitely_not_applied",
+      reason: "no_active_turn",
+    });
+    expect(base.runInputs).toHaveLength(0);
+
+    // Direct steer after cancellation (even when withContextView runs deliver() without throwing)
+    // must also reject with definitely_not_applied / no_active_turn and zero operation.input calls.
+    blockNextWithContextView = false;
+    const directError = await provider
+      .steer(run, {
+        input: { type: "text", text: "post-cancel user follow-up" },
+        signal: loopSignal,
+      })
+      .catch((error: unknown) => error);
+    expect(directError).toBeInstanceOf(RunnerOperationInputError);
+    expect(directError).toMatchObject({
+      effect: "definitely_not_applied",
+      reason: "no_active_turn",
+    });
+    expect(base.runInputs).toHaveLength(0);
+
+    await expect(run.wait()).rejects.toThrow();
+    await provider.close();
+  });
+
   it.each(["create", "restore cold marker"])(
     "defers native session creation to the first run: %s",
     async (mode) => {

@@ -95,19 +95,30 @@ func isDecisionPendingAt(d HumanApprovalDecisionWindow, now time.Time) bool {
 
 // decisionSettledAt returns the timestamp at which human wait ended for a
 // settled decision. connection_auth cards remain human-blocking throughout
-// OAuth authorization until finished_at, whereas regular approval cards end
-// human wait at decided_at so post-approval tool execution is never credited.
+// OAuth authorization until finished_at (or until expires_at if authorization
+// expired before the scheduled expiry job stamped finished_at), whereas
+// regular approval cards end human wait at decided_at so post-approval tool
+// execution is never credited.
 func decisionSettledAt(d HumanApprovalDecisionWindow) (time.Time, bool) {
 	if d.Kind == "connection_auth" {
 		if d.FinishedAt != nil && !d.FinishedAt.IsZero() {
 			return d.FinishedAt.UTC(), true
 		}
+		if d.Status == "pending" || d.Status == "authorizing" {
+			return time.Time{}, false
+		}
 		if d.SettledAt != nil && !d.SettledAt.IsZero() {
 			return d.SettledAt.UTC(), true
+		}
+		if d.Status == "expired" {
+			return time.Time{}, false
 		}
 		if d.DecidedAt != nil && !d.DecidedAt.IsZero() {
 			return d.DecidedAt.UTC(), true
 		}
+		return time.Time{}, false
+	}
+	if d.Status == "pending" {
 		return time.Time{}, false
 	}
 	if d.DecidedAt != nil && !d.DecidedAt.IsZero() {
@@ -139,7 +150,13 @@ func hasFutureDecisionTimestamp(windows []HumanApprovalDecisionWindow, attemptSt
 		if createdUTC.After(nowUTC) {
 			return true
 		}
-		if settledUTC, ok := decisionSettledAt(d); ok && settledUTC.After(nowUTC) {
+		if d.DecidedAt != nil && !d.DecidedAt.IsZero() && d.DecidedAt.UTC().After(nowUTC) {
+			return true
+		}
+		if d.FinishedAt != nil && !d.FinishedAt.IsZero() && d.FinishedAt.UTC().After(nowUTC) {
+			return true
+		}
+		if d.SettledAt != nil && !d.SettledAt.IsZero() && d.SettledAt.UTC().After(nowUTC) {
 			return true
 		}
 	}
@@ -487,13 +504,13 @@ ORDER BY created_at ASC, id ASC`,
 			ts := finishedAt.Time.UTC()
 			item.FinishedAt = &ts
 		}
-		if settledUTC, ok := decisionSettledAt(item); ok {
-			ts := settledUTC
-			item.SettledAt = &ts
-		}
 		if expiresAt.Valid {
 			ts := expiresAt.Time.UTC()
 			item.ExpiresAt = &ts
+		}
+		if settledUTC, ok := decisionSettledAt(item); ok {
+			ts := settledUTC
+			item.SettledAt = &ts
 		}
 		out = append(out, item)
 	}
@@ -684,7 +701,7 @@ func (s *Service) ExtendRunningAttemptDeadlineForHumanDecision(
 	err := s.pool.QueryRow(ctx, `
 SELECT created_at,
        CASE WHEN kind = 'connection_auth'
-         THEN COALESCE(finished_at, decided_at, clock_timestamp())
+         THEN COALESCE(finished_at, CASE WHEN status = 'authorizing' THEN expires_at ELSE decided_at END, clock_timestamp())
          ELSE COALESCE(decided_at, finished_at, clock_timestamp())
        END
 FROM decisions

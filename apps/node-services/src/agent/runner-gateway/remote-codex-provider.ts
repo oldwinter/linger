@@ -1500,29 +1500,44 @@ class RemoteAgentRun implements AgentRun {
     input: RunnerOperationInput["input"],
     signal?: AbortSignal,
   ): Promise<ProviderSteerAck> {
-    const deliver = () => this.#input(input, signal);
-    return this.#withContextView
-      ? this.#withContextView(deliver, signal)
-      : deliver();
-  }
-
-  async #input(
-    input: RunnerOperationInput["input"],
-    signal?: AbortSignal,
-  ): Promise<ProviderSteerAck> {
-    if (this.#streamAbortController.signal.aborted) {
-      throw (
-        this.#streamAbortController.signal.reason ??
-        new Error("RemoteAgentRun aborted")
-      );
+    let dispatched = false;
+    const inputSignal = signal
+      ? signal === this.#streamAbortController.signal
+        ? signal
+        : AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    const deliver = () => {
+      if (this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      signal?.throwIfAborted();
+      const contextViewRef = this.#inputContextViewRef();
+      dispatched = true;
+      return this.#operation.input({
+        expectedTurnId: this.steerTarget.turnId,
+        input,
+        contextViewRef,
+      });
+    };
+    if (!this.#withContextView) {
+      return deliver();
     }
-    signal?.throwIfAborted();
-    const contextViewRef = this.#inputContextViewRef();
-    return this.#operation.input({
-      expectedTurnId: this.steerTarget.turnId,
-      input,
-      contextViewRef,
-    });
+    try {
+      return await this.#withContextView(deliver, inputSignal);
+    } catch (error) {
+      if (!dispatched && this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      throw error;
+    }
   }
 
   async #wait(): Promise<RunResult> {
