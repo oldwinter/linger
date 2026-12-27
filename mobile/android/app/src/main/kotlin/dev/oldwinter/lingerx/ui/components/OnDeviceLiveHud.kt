@@ -7,12 +7,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.InterfaceMode
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
+import dev.oldwinter.lingerx.ondevice.ExpertMemoryParkResult
 import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -48,17 +52,25 @@ import kotlinx.coroutines.delay
  * Module 3: Lightweight Real-Time Performance HUD nestled directly beneath the top
  * source-switcher header in [dev.oldwinter.lingerx.ui.screens.LocalChatScreen].
  *
- * - `InterfaceMode.SIMPLE`: calm fluency dot + concise plain status ("On-device · Works offline"
- *   or thermal steady-speed reassurance "Phone warm · Auto-pacing"), zero technical metrics.
+ * - `InterfaceMode.SIMPLE`: calm fluency dot + concise plain status ("On-device · Works offline",
+ *   thermal reassurance, or gentle memory self-protection "Freed some cache · keeping phone smooth"),
+ *   strictly zero technical jargon.
  * - `InterfaceMode.EXPERT`: single-line collapsible real-time telemetry (`TTFT` · `Prefill / Decode tok/s`
- *   · active backend pill · `TownTelemetryColors` mini RAM/KV bar · expandable MoE cache hit-rate & context detail).
- * - Staged Model Load Feedback: 3-stage progress indicator while `enginePhase == LOADING`.
+ *   · active backend pill · `TownTelemetryColors` mini RAM/KV bar) + expandable panel showing:
+ *   RAM/KV/Context, speculative acceptance rate `%`, and (strictly ONLY when `isElasticMoeActive == true`,
+ *   honoring B4 `isElasticMoeLoaded()` so dense models and `MiniCPM5` never fabricate `"parked"` states)
+ *   Flash-MoE cache hit rate `%`, resident/parked experts `MB`, I/O stall `ms`, `memoryTrimState` /
+ *   `lastParkElapsedMs`, plus a race-guarded manual "Release expert cache now" button.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OnDeviceLiveHudCapsule(
     state: OnDeviceUiState,
     interfaceMode: InterfaceMode,
     modifier: Modifier = Modifier,
+    parkingInProgress: Boolean = false,
+    lastParkResult: ExpertMemoryParkResult? = null,
+    onParkExpertMemory: (() -> Unit)? = null,
 ) {
     if (state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) return
 
@@ -85,6 +97,8 @@ fun OnDeviceLiveHudCapsule(
         val (labelRes, dotColor) = when (status) {
             OnDeviceUiProjections.LiveHudSimpleStatus.OFFLINE_READY ->
                 R.string.ondevice_hud_simple_offline to colors.successDot
+            OnDeviceUiProjections.LiveHudSimpleStatus.MEMORY_SELF_PROTECTED ->
+                R.string.ondevice_hud_simple_memory_protected to colors.warn
             OnDeviceUiProjections.LiveHudSimpleStatus.THERMAL_PACING ->
                 R.string.ondevice_hud_simple_thermal to colors.warn
             OnDeviceUiProjections.LiveHudSimpleStatus.LOADING_MODEL ->
@@ -121,6 +135,7 @@ fun OnDeviceLiveHudCapsule(
 
     // Expert collapsible single-line Live Performance HUD
     val expert = OnDeviceUiProjections.projectLiveHudExpert(state)
+    val parkFeedback = OnDeviceUiProjections.projectManualParkFeedback(lastParkResult, parkingInProgress)
     val toggleA11y = stringResource(R.string.ondevice_hud_expand_a11y)
     Column(
         modifier = modifier
@@ -136,9 +151,10 @@ fun OnDeviceLiveHudCapsule(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Active backend pill
+            // Active backend pill (bounded width so long GPU names never squeeze right-side tok/s)
             Box(
                 modifier = Modifier
+                    .widthIn(max = 112.dp)
                     .clip(RoundedCornerShape(5.dp))
                     .background(colors.muted)
                     .border(0.5.dp, colors.borderHairline, RoundedCornerShape(5.dp))
@@ -149,6 +165,7 @@ fun OnDeviceLiveHudCapsule(
                     style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
                     color = colors.ink,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
@@ -191,41 +208,256 @@ fun OnDeviceLiveHudCapsule(
         }
 
         AnimatedVisibility(visible = expanded) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(colors.surface)
                     .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.ondevice_hud_expert_mem_fmt, expert.rssMb, expert.kvCacheMb),
-                    style = TownTheme.typography.navLabel.tabular(),
-                    color = colors.inkSecondary,
-                )
-                Text(
-                    text = stringResource(
-                        R.string.ondevice_hud_expert_ctx_fmt,
-                        expert.contextUsedTokens,
-                        expert.contextCapacityTokens,
-                    ),
-                    style = TownTheme.typography.navLabel.tabular(),
-                    color = colors.inkMuted,
-                )
-                Text(
-                    text = if (expert.flashMoeHitRatePct != null) {
-                        stringResource(R.string.ondevice_hud_expert_moe_hit_fmt, expert.flashMoeHitRatePct)
-                    } else {
-                        stringResource(R.string.ondevice_hud_expert_moe_reserved)
-                    },
-                    style = TownTheme.typography.navLabel.tabular(),
-                    color = if (expert.flashMoeHitRatePct != null) telemetry.ok else colors.inkSubtle,
-                )
+                // Base telemetry row (real metrics common to all models)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.ondevice_hud_expert_mem_fmt, expert.rssMb, expert.kvCacheMb),
+                        style = TownTheme.typography.navLabel.tabular(),
+                        color = colors.inkSecondary,
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.ondevice_hud_expert_ctx_fmt,
+                            expert.contextUsedTokens,
+                            expert.contextCapacityTokens,
+                        ),
+                        style = TownTheme.typography.navLabel.tabular(),
+                        color = colors.inkMuted,
+                    )
+                    if (expert.specAcceptRatePct != null) {
+                        Text(
+                            text = stringResource(
+                                R.string.ondevice_hud_expert_spec_accept_fmt,
+                                expert.specAcceptRatePct,
+                            ),
+                            style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            color = telemetry.compute,
+                        )
+                    }
+                }
+
+                // Honest Elastic Flash-MoE telemetry section:
+                // ONLY rendered when `expert.isElasticMoeActive == true` (never fabricated for
+                // single-file dense models or MiniCPM5-15B-A2.5B).
+                if (expert.isElasticMoeActive) {
+                    TownHairline(color = colors.borderHairline)
+
+                    Text(
+                        text = stringResource(R.string.ondevice_hud_expert_moe_section),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        expert.flashMoeHitRatePct?.let { hitPct ->
+                            val hitColor = when {
+                                hitPct >= 80 -> telemetry.ok
+                                hitPct >= 55 -> telemetry.warn
+                                else -> telemetry.bad
+                            }
+                            HudMetricPill(
+                                label = stringResource(R.string.ondevice_hud_expert_moe_hit_fmt, hitPct),
+                                accentColor = hitColor,
+                            )
+                        }
+
+                        if (expert.residentExpertsMb != null && expert.parkedExpertsMb != null) {
+                            HudMetricPill(
+                                label = stringResource(
+                                    R.string.ondevice_hud_expert_experts_mem_fmt,
+                                    expert.residentExpertsMb,
+                                    expert.parkedExpertsMb,
+                                ),
+                                accentColor = telemetry.weights,
+                            )
+                        }
+
+                        expert.ioStallMs?.let { stallMs ->
+                            val stallColor = when {
+                                stallMs <= 5.0 -> telemetry.ok
+                                stallMs <= 20.0 -> telemetry.warn
+                                else -> telemetry.bad
+                            }
+                            HudMetricPill(
+                                label = stringResource(R.string.ondevice_hud_expert_io_stall_fmt, stallMs),
+                                accentColor = stallColor,
+                            )
+                        }
+
+                        val trimColor = if (OnDeviceUiProjections.isActiveMemoryTrimProtection(expert.memoryTrimState)) {
+                            telemetry.warn
+                        } else {
+                            telemetry.ok
+                        }
+                        HudMetricPill(
+                            label = stringResource(R.string.ondevice_hud_expert_trim_state_fmt, expert.memoryTrimState),
+                            accentColor = trimColor,
+                        )
+
+                        expert.lastParkElapsedMs?.let { elapsed ->
+                            HudMetricPill(
+                                label = stringResource(R.string.ondevice_hud_expert_last_park_fmt, elapsed),
+                                accentColor = telemetry.compressed,
+                            )
+                        }
+                    }
+
+                    // Resident vs Parked expert cache bar
+                    if (expert.residentExpertsMb != null && expert.parkedExpertsMb != null) {
+                        val totalSlabMb = (expert.residentExpertsMb + expert.parkedExpertsMb).coerceAtLeast(1)
+                        val residentFrac = (expert.residentExpertsMb.toFloat() / totalSlabMb.toFloat()).coerceIn(0f, 1f)
+                        val parkedFrac = (expert.parkedExpertsMb.toFloat() / totalSlabMb.toFloat()).coerceIn(0f, 1f - residentFrac)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(telemetry.ringTrack),
+                        ) {
+                            if (residentFrac > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(residentFrac)
+                                        .height(4.dp)
+                                        .background(telemetry.weights),
+                                )
+                            }
+                            if (parkedFrac > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(parkedFrac)
+                                        .height(4.dp)
+                                        .background(telemetry.compressed),
+                                )
+                            }
+                            val rem = (1f - residentFrac - parkedFrac).coerceAtLeast(0f)
+                            if (rem > 0.01f) {
+                                Box(modifier = Modifier.weight(rem).height(4.dp))
+                            }
+                        }
+                    }
+
+                    // Manual elastic expert cache release button (race-guarded)
+                    if (expert.canManualParkExpertMemory && onParkExpertMemory != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TownCompactButton(
+                                label = stringResource(
+                                    if (parkFeedback.kind == OnDeviceUiProjections.ManualParkFeedbackKind.PARKING) {
+                                        R.string.ondevice_hud_expert_parking_btn
+                                    } else {
+                                        R.string.ondevice_hud_expert_park_btn
+                                    },
+                                ),
+                                loading = parkFeedback.kind == OnDeviceUiProjections.ManualParkFeedbackKind.PARKING,
+                                enabled = parkFeedback.kind != OnDeviceUiProjections.ManualParkFeedbackKind.PARKING,
+                                fillWidth = false,
+                                onClick = onParkExpertMemory,
+                            )
+
+                            val feedbackText = when (parkFeedback.kind) {
+                                OnDeviceUiProjections.ManualParkFeedbackKind.SUCCESS -> {
+                                    if (parkFeedback.freedMb > 0) {
+                                        stringResource(
+                                            R.string.ondevice_hud_expert_park_done_fmt,
+                                            parkFeedback.freedMb,
+                                            parkFeedback.elapsedMs,
+                                            parkFeedback.remainingResidentMb,
+                                        )
+                                    } else {
+                                        stringResource(
+                                            R.string.ondevice_hud_expert_park_noop_fmt,
+                                            parkFeedback.elapsedMs,
+                                            parkFeedback.remainingResidentMb,
+                                        )
+                                    }
+                                }
+                                OnDeviceUiProjections.ManualParkFeedbackKind.ERROR -> {
+                                    stringResource(
+                                        R.string.ondevice_hud_expert_park_error_fmt,
+                                        parkFeedback.errorMessage.orEmpty(),
+                                    )
+                                }
+                                else -> null
+                            }
+                            if (!feedbackText.isNullOrBlank()) {
+                                Text(
+                                    text = feedbackText,
+                                    style = TownTheme.typography.navLabel.tabular(),
+                                    color = if (parkFeedback.kind == OnDeviceUiProjections.ManualParkFeedbackKind.ERROR) {
+                                        telemetry.bad
+                                    } else {
+                                        telemetry.ok
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                } else if (OnDeviceUiProjections.isActiveMemoryTrimProtection(expert.memoryTrimState)) {
+                    // Non-elastic model received genuine OS running trim (never a fabricated "parked" state)
+                    Text(
+                        text = stringResource(R.string.ondevice_hud_expert_trim_state_fmt, expert.memoryTrimState),
+                        style = TownTheme.typography.navLabel.tabular(),
+                        color = telemetry.warn,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun HudMetricPill(
+    label: String,
+    accentColor: androidx.compose.ui.graphics.Color,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(colors.canvas)
+            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(5.dp))
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(accentColor),
+        )
+        Text(
+            text = label,
+            style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.Medium),
+            color = colors.inkSecondary,
+            maxLines = 1,
+        )
     }
 }
 

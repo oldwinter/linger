@@ -686,6 +686,7 @@ describe("UnifiedGatewayPage", () => {
           openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
           audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
           audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+          imagesGenerations: "http://127.0.0.1:23333/v1/images/generations",
           models: "http://127.0.0.1:23333/v1/models",
         },
       }),
@@ -727,6 +728,20 @@ describe("UnifiedGatewayPage", () => {
           engine: "kokoro-onnx",
           kind: "tts",
           capabilities: ["audio_speech"],
+          vision: false,
+          reasoning: false,
+          maxConcurrency: 1,
+          exposed: true,
+          activeRequests: 0,
+        },
+        {
+          id: "z-image-turbo",
+          name: "Z-Image Turbo",
+          piModel: "z-image-turbo",
+          state: "idle",
+          engine: "mflux",
+          kind: "image_generation",
+          capabilities: ["image_generation"],
           vision: false,
           reasoning: false,
           maxConcurrency: 1,
@@ -776,9 +791,22 @@ describe("UnifiedGatewayPage", () => {
     expect(screen.getByTestId("gateway-endpoint-speech")).toHaveTextContent(
       "http://127.0.0.1:23333/v1/audio/speech",
     );
+    expect(screen.getByTestId("gateway-endpoint-images")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1/images/generations",
+    );
     expect(screen.getByText("Embedding")).toBeVisible();
     expect(screen.getByText("Speech ASR")).toBeVisible();
     expect(screen.getByText("Speech TTS")).toBeVisible();
+    expect(screen.getByText("Image Generation")).toBeVisible();
+
+    // Open API Docs drawer and verify previous_response_id + /v1/images/generations snippets.
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    await screen.findByTestId("unified-gateway-docs-dialog");
+    fireEvent.click(screen.getByTestId("gateway-docs-tab-curl"));
+    const curlCode = screen.getByTestId("gateway-docs-code").textContent ?? "";
+    expect(curlCode).toContain("previous_response_id");
+    expect(curlCode).toContain("/v1/images/generations");
+    fireEvent.keyDown(document, { key: "Escape" });
 
     fireEvent.click(screen.getByTestId("unified-gateway-enter-mode-btn"));
     await screen.findByText("Switch to Gateway Mode while tasks are active?");
@@ -788,5 +816,184 @@ describe("UnifiedGatewayPage", () => {
       screen.getByRole("button", { name: "Switch to Gateway Mode" }),
     );
     await waitFor(() => expect(enter).toHaveBeenCalledWith({ force: true }));
+  });
+
+  it("renders cleanly with fallback URLs when status.endpoints is null and does not crash API Docs", async () => {
+    const partialStatus = {
+      ...sampleStatus({ running: true, port: 24567, baseUrl: "" }),
+      endpoints: null,
+    } as unknown as DesktopUnifiedGatewayStatus;
+    createMockBridge({ status: partialStatus });
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    const expectedBase = "http://127.0.0.1:24567/v1";
+    expect(screen.getByTestId("gateway-endpoint-base")).toHaveTextContent(
+      expectedBase,
+    );
+    expect(screen.getByTestId("gateway-endpoint-openai")).toHaveTextContent(
+      `${expectedBase}/chat/completions`,
+    );
+    expect(screen.getByTestId("gateway-endpoint-responses")).toHaveTextContent(
+      `${expectedBase}/responses`,
+    );
+    expect(screen.getByTestId("gateway-endpoint-anthropic")).toHaveTextContent(
+      `${expectedBase}/messages`,
+    );
+    expect(screen.getByTestId("gateway-endpoint-embeddings")).toHaveTextContent(
+      `${expectedBase}/embeddings`,
+    );
+    expect(
+      screen.getByTestId("gateway-endpoint-transcriptions"),
+    ).toHaveTextContent(`${expectedBase}/audio/transcriptions`);
+    expect(screen.getByTestId("gateway-endpoint-speech")).toHaveTextContent(
+      `${expectedBase}/audio/speech`,
+    );
+    expect(
+      screen.getByTestId("unified-gateway-endpoints-card").textContent,
+    ).not.toContain("undefined");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-api-docs-btn"));
+    const docsDialog = await screen.findByTestId("unified-gateway-docs-dialog");
+    expect(docsDialog.textContent).toContain(`${expectedBase}/models`);
+    expect(docsDialog.textContent).not.toContain("undefined");
+  });
+
+  it("falls back cleanly without undefined substrings when status.endpoints is an empty object", async () => {
+    const partialStatus = {
+      ...sampleStatus({
+        running: true,
+        port: 23333,
+        baseUrl: "http://127.0.0.1:23333/v1/",
+      }),
+      endpoints: {},
+    } as unknown as DesktopUnifiedGatewayStatus;
+    createMockBridge({ status: partialStatus });
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    const expectedBase = "http://127.0.0.1:23333/v1";
+    expect(screen.getByTestId("gateway-endpoint-base")).toHaveTextContent(
+      expectedBase,
+    );
+    expect(screen.getByTestId("gateway-endpoint-embeddings")).toHaveTextContent(
+      `${expectedBase}/embeddings`,
+    );
+    expect(
+      screen.getByTestId("gateway-endpoint-transcriptions"),
+    ).toHaveTextContent(`${expectedBase}/audio/transcriptions`);
+    expect(screen.getByTestId("gateway-endpoint-speech")).toHaveTextContent(
+      `${expectedBase}/audio/speech`,
+    );
+    expect(
+      screen.getByTestId("unified-gateway-endpoints-card").textContent,
+    ).not.toContain("undefined");
+  });
+
+  it("survives partial status payloads with Go-nil slices and invalid port values", async () => {
+    const partialStatus = {
+      ...sampleStatus({
+        running: true,
+        lanEnabled: true,
+        lanEffective: true,
+      }),
+      port: null,
+      boundPort: 0,
+      baseUrl: null,
+      endpoints: null,
+      lanAddresses: null,
+      lanBaseUrls: null,
+    } as unknown as DesktopUnifiedGatewayStatus;
+    const api = createMockBridge({ status: partialStatus });
+    vi.mocked(api.listModels).mockResolvedValueOnce(
+      null as unknown as readonly DesktopUnifiedGatewayModelEntry[],
+    );
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    expect(screen.getByTestId("gateway-endpoint-base")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1",
+    );
+    expect(
+      screen.getByTestId("unified-gateway-lan-unbound-notice"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("unified-gateway-models-empty"),
+    ).toBeInTheDocument();
+  });
+
+  it("ignores IME composition Enter on the port input and submits cleanly on real Enter without double-submit", async () => {
+    const api = createMockBridge({ status: sampleStatus({ port: 23333 }) });
+    let resolveUpdate!: (val: {
+      ok: true;
+      data: DesktopUnifiedGatewayStatus;
+    }) => void;
+    vi.mocked(api.updateConfig).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    const portInput = screen.getByTestId("unified-gateway-port-input");
+    fireEvent.change(portInput, { target: { value: "24680" } });
+
+    // Chinese IME composition Enter with isComposing: true must NOT save.
+    fireEvent.compositionStart(portInput);
+    fireEvent.keyDown(portInput, {
+      key: "Enter",
+      isComposing: true,
+      keyCode: 229,
+    });
+    // Safari post-compositionend confirming Enter (isComposing: false, keyCode: 229) must NOT save.
+    fireEvent.compositionEnd(portInput);
+    fireEvent.keyDown(portInput, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 229,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(api.updateConfig).not.toHaveBeenCalled();
+
+    // Real Enter submits once; rapid second Enter while in flight is ignored.
+    fireEvent.keyDown(portInput, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 13,
+    });
+    fireEvent.keyDown(portInput, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 13,
+    });
+    await waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+    expect(api.updateConfig).toHaveBeenCalledWith({ port: 24680 });
+
+    resolveUpdate({
+      ok: true,
+      data: sampleStatus({ port: 24680 }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("unified-gateway-port-input")).toHaveValue(
+        "24680",
+      ),
+    );
+
+    // Subsequent Enter after settlement unlocks and saves the next port cleanly.
+    fireEvent.change(portInput, { target: { value: "24681" } });
+    fireEvent.keyDown(portInput, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 13,
+    });
+    await waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(2));
+    expect(api.updateConfig).toHaveBeenLastCalledWith({ port: 24681 });
   });
 });

@@ -14,6 +14,7 @@ import (
 )
 
 func TestBatchModelExactDiscoveryAndNoFallback(t *testing.T) {
+	t.Parallel()
 	var posts atomic.Int32
 	var removed atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

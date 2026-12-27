@@ -54,6 +54,8 @@ export interface DesktopMobileCompanionState {
   readonly addresses: {
     readonly lan: readonly string[];
     readonly tailscale: readonly string[];
+    readonly vpn?: readonly string[];
+    readonly dns?: readonly string[];
   };
   readonly reachableUrls?: readonly string[];
   readonly listenPort?: number;
@@ -112,20 +114,106 @@ export function desktopMobileCompanion():
   return candidate;
 }
 
+function normalizeStringList(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (entry): entry is string => typeof entry === "string" && entry.length > 0,
+  );
+}
+
+/** Normalizes companion address buckets when IPC payloads contain null or partial shapes. */
+export function normalizeCompanionAddresses(
+  addresses: DesktopMobileCompanionState["addresses"] | null | undefined,
+): {
+  readonly lan: readonly string[];
+  readonly tailscale: readonly string[];
+  readonly vpn: readonly string[];
+  readonly dns: readonly string[];
+} {
+  const raw = addresses as
+    | {
+        readonly lan?: unknown;
+        readonly tailscale?: unknown;
+        readonly vpn?: unknown;
+        readonly dns?: unknown;
+      }
+    | null
+    | undefined;
+  return {
+    lan: normalizeStringList(raw?.lan),
+    tailscale: normalizeStringList(raw?.tailscale),
+    vpn: normalizeStringList(raw?.vpn),
+    dns: normalizeStringList(raw?.dns),
+  };
+}
+
+/** Normalizes paired device lists when IPC payloads return null or non-array values. */
+export function normalizeCompanionDevices(
+  devices: DesktopMobileCompanionState["devices"] | null | undefined,
+): readonly DesktopMobileCompanionDeviceState[] {
+  if (!Array.isArray(devices)) return [];
+  return devices.filter((device): device is DesktopMobileCompanionDeviceState =>
+    Boolean(device && typeof device === "object"),
+  );
+}
+
+/** Normalizes a Desktop Mobile Companion IPC state snapshot to safe runtime defaults. */
+export function normalizeCompanionState(
+  state: DesktopMobileCompanionState,
+): DesktopMobileCompanionState {
+  const rawConfig = state.config as
+    | Partial<DesktopMobileCompanionConfigState>
+    | null
+    | undefined;
+  const normalizedAddresses = normalizeCompanionAddresses(state.addresses);
+  return {
+    ...state,
+    addresses: {
+      lan: normalizedAddresses.lan,
+      tailscale: normalizedAddresses.tailscale,
+      ...(normalizedAddresses.vpn.length > 0
+        ? { vpn: normalizedAddresses.vpn }
+        : {}),
+      ...(normalizedAddresses.dns.length > 0
+        ? { dns: normalizedAddresses.dns }
+        : {}),
+    },
+    reachableUrls: Array.isArray(state.reachableUrls)
+      ? normalizeStringList(state.reachableUrls)
+      : undefined,
+    config: {
+      enabled: rawConfig?.enabled ?? false,
+      port: rawConfig?.port ?? 48210,
+      advertiseMdns: rawConfig?.advertiseMdns ?? true,
+      tls: rawConfig?.tls ?? true,
+      ...(rawConfig?.customHost ? { customHost: rawConfig.customHost } : {}),
+    },
+    devices: normalizeCompanionDevices(state.devices),
+  };
+}
+
 /** Builds deduplicated https/http URLs from customHost, LAN, and Tailscale addresses. */
 export function computeCompanionReachableUrls(
-  state: DesktopMobileCompanionState,
+  state: DesktopMobileCompanionState | null | undefined,
 ): readonly string[] {
+  if (!state) return [];
   if (Array.isArray(state.reachableUrls)) {
-    return state.reachableUrls;
+    return normalizeStringList(state.reachableUrls);
   }
-  const port = state.listenPort ?? state.config.port;
+  const config = state.config as
+    | Partial<DesktopMobileCompanionConfigState>
+    | null
+    | undefined;
+  const port = state.listenPort ?? config?.port;
   if (!port) return [];
-  const scheme = state.config.tls ? "https" : "http";
+  const scheme = config?.tls ? "https" : "http";
+  const addresses = normalizeCompanionAddresses(state.addresses);
   const hosts = [
-    ...(state.config.customHost ? [state.config.customHost] : []),
-    ...state.addresses.lan,
-    ...state.addresses.tailscale,
+    ...(config?.customHost ? [config.customHost] : []),
+    ...addresses.lan,
+    ...addresses.tailscale,
+    ...addresses.vpn,
+    ...addresses.dns,
   ];
   const seen = new Set<string>();
   const urls: string[] = [];

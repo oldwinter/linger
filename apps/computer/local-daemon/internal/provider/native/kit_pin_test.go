@@ -14,6 +14,7 @@ import (
 // Daemon must accept both, or a desktop install gets, or keeps, a Runtime the
 // Daemon refuses.
 func TestDesktopKitInstallsRuntimesTheDaemonAccepts(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("../../../../../desktop/distribution/*.json")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("desktop distributions: %v %v", files, err)

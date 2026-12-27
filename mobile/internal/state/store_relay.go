@@ -497,7 +497,8 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 	// Hydrate workspace asynchronously after the atomic Connected transition so
 	// mobile UIs leave the confirmation screen immediately and never drop the
 	// transition on an intermediate RefreshActiveHost notification.
-	go func(bgCtx context.Context, prof config.HostProfile) {
+	s.bgWG.Go(func() {
+		bgCtx, prof := sessCtx, profile
 		if err := s.RefreshActiveHost(bgCtx); err != nil {
 			if bgCtx.Err() != nil {
 				return
@@ -516,7 +517,7 @@ func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint
 		if prof.PushEnabled {
 			_, _ = s.SyncPushGrant(bgCtx)
 		}
-	}(sessCtx, profile)
+	})
 
 	s.startRealtime(client, myGen)
 }
@@ -560,11 +561,11 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
 	s.mu.Unlock()
 	s.startRealtime(client, myGen)
-	go s.drainOutboxes(sessCtx)
+	s.bgWG.Go(func() { s.drainOutboxes(sessCtx) })
 	if profile.PushEnabled {
-		go func() {
+		s.bgWG.Go(func() {
 			_, _ = s.SyncPushGrant(sessCtx)
-		}()
+		})
 	}
 	s.notify()
 	return nil

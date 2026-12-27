@@ -16,6 +16,7 @@ import type { SidebarSection } from "./sidebar-organization";
 
 export function SidebarSectionHeader({
   dropActive = false,
+  needsYouBadge,
   onDelete,
   onDragLeave,
   onDragOver,
@@ -27,6 +28,7 @@ export function SidebarSectionHeader({
   trailing,
 }: {
   dropActive?: boolean;
+  needsYouBadge?: ReactNode;
   onDelete?: () => void;
   onDragLeave?: (event: DragEvent<HTMLDivElement>) => void;
   onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
@@ -40,8 +42,9 @@ export function SidebarSectionHeader({
   const t = useT();
   const { collapsed, kind, summary } = section;
   const isCustom = kind === "custom";
-  const showCollapsedRunning = collapsed && summary.activeWorkCount > 0;
-  const showCollapsedUnread = collapsed && summary.unreadCount > 0;
+  const showCollapsedRunning =
+    !isCustom && collapsed && summary.activeWorkCount > 0;
+  const showCollapsedUnread = !isCustom && collapsed && summary.unreadCount > 0;
 
   return (
     <div
@@ -70,9 +73,18 @@ export function SidebarSectionHeader({
         />
         {kind === "running" ? <CalmStatusDot tone="running" /> : null}
         <span className="min-w-0 truncate">{title}</span>
+        {isCustom ? (
+          <span
+            aria-hidden="true"
+            className="shrink-0 text-2xs leading-none font-normal text-app-muted tabular-nums"
+            data-testid={`custom-folder-member-count-${section.customSectionId ?? section.id}`}
+          >
+            {section.rooms.length}
+          </span>
+        ) : null}
       </button>
 
-      {!collapsed && trailing ? trailing : null}
+      {!isCustom && !collapsed && trailing ? trailing : null}
 
       {showCollapsedRunning || showCollapsedUnread ? (
         <span className="flex shrink-0 items-center gap-1">
@@ -122,7 +134,10 @@ export function SidebarSectionHeader({
       ) : null}
 
       {isCustom && onRename && onDelete ? (
-        <div className="flex shrink-0 items-center transition-opacity duration-150 md:-ml-1 md:w-0 md:overflow-hidden md:opacity-0 md:group-hover/section:ml-0 md:group-hover/section:w-5 md:group-hover/section:opacity-100 md:group-focus-within/section:ml-0 md:group-focus-within/section:w-5 md:group-focus-within/section:opacity-100 md:has-[[aria-expanded='true']]:ml-0 md:has-[[aria-expanded='true']]:w-5 md:has-[[aria-expanded='true']]:opacity-100">
+        <div
+          className="flex size-5 shrink-0 items-center justify-center transition-opacity duration-150 md:opacity-0 md:group-hover/section:opacity-100 md:group-focus-within/section:opacity-100 md:has-[[aria-expanded='true']]:opacity-100"
+          data-testid={`custom-folder-menu-slot-${section.customSectionId ?? section.id}`}
+        >
           <ActionMenu
             buttonClassName="flex size-5 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/5 hover:text-foreground aria-expanded:bg-foreground/5 aria-expanded:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             items={[
@@ -143,6 +158,15 @@ export function SidebarSectionHeader({
             label={t(m.sectionActions, { name: title })}
             placement="right-start"
           />
+        </div>
+      ) : null}
+
+      {isCustom && needsYouBadge ? (
+        <div
+          className="flex shrink-0 items-center"
+          data-testid={`custom-folder-needs-you-slot-${section.customSectionId ?? section.id}`}
+        >
+          {needsYouBadge}
         </div>
       ) : null}
     </div>

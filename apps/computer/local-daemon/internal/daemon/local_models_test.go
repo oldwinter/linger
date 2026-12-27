@@ -109,6 +109,7 @@ func (f *fakeLocalModels) PiSpecForModel(piModel string) (localmodels.DirectPiMo
 }
 
 func TestLocalModelsCommandAnswersAcceptedOrRefused(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{}
 	d := &Daemon{computerID: "computer", localModels: library, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	expires := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
@@ -186,6 +187,7 @@ func TestLocalModelsCommandAnswersAcceptedOrRefused(t *testing.T) {
 }
 
 func TestLocalModelsCommandTheToolDidNotDecideInTimeGetsNoAnswer(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{unanswered: true}
 	d := &Daemon{computerID: "computer", localModels: library, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	payload, _ := json.Marshal(map[string]any{
@@ -204,6 +206,7 @@ func TestLocalModelsCommandTheToolDidNotDecideInTimeGetsNoAnswer(t *testing.T) {
 }
 
 func TestExpiredLocalModelsCommandIsNotStarted(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{}
 	d := &Daemon{computerID: "computer", localModels: library, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	payload, _ := json.Marshal(map[string]any{
@@ -223,6 +226,7 @@ func TestExpiredLocalModelsCommandIsNotStarted(t *testing.T) {
 // A Computer without the tool reports available:false on connect through the
 // real library.
 func TestConnectedComputerWithoutTheToolReportsToolNotInstalled(t *testing.T) {
+	t.Parallel()
 	stream := &browserEventStream{}
 	d := &Daemon{computerID: "computer", protocolVersion: protocol.Version, diagnosticsStream: stream, localModelsStream: stream}
 	library := localmodels.New(localmodels.Options{JobDirectory: filepath.Join(t.TempDir(), "jobs"), Publish: d.PublishLocalModels})
@@ -272,6 +276,7 @@ func (f *publishingLocalModels) Refresh(context.Context) wire.LocalModelsSnapsho
 // runner.local_models: that service closes the connection on the frame.
 // Only a welcome whose service_features names local_models opens the family.
 func TestLocalModelsFramesFollowTheWelcomeServiceFeatures(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name     string
 		features []string
@@ -379,6 +384,7 @@ func (f *fakeLocalModels) PiModelEffectiveContextWindow(string) int {
 }
 
 func TestPublishLocalModelsDowngradesDiagnosticsForOlderServices(t *testing.T) {
+	t.Parallel()
 	need, have := uint64(16<<30), uint64(8<<30)
 	conc, hostRAM := uint64(1), uint64(19<<30)
 	rich := wire.LocalModelsSnapshot{
@@ -501,6 +507,7 @@ func TestPublishLocalModelsDowngradesDiagnosticsForOlderServices(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesExternalHolders(t *testing.T) {
+	t.Parallel()
 	snapshot := wire.LocalModelsSnapshot{
 		Pools: []wire.LocalModelPool{
 			{ID: "gpu:0", Kind: "gpu", ExternalHolders: []wire.LocalModelPoolExternalHolder{{Name: "msedge", Bytes: 10}}},
@@ -543,6 +550,7 @@ func TestPublishLocalModelsGatesExternalHolders(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesStorageFields(t *testing.T) {
+	t.Parallel()
 	exists := true
 	storage := &wire.LocalModelStorage{
 		Dir:          "/home/alice/.simplexai/runtime/localmodels/models/models",
@@ -617,6 +625,7 @@ func TestPublishLocalModelsGatesStorageFields(t *testing.T) {
 }
 
 func TestLocalModelsForceLoadAndAdmissionV2Gating(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{}
 	d := &Daemon{computerID: "computer", protocolVersion: protocol.Version, localModels: library, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	expires := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
@@ -740,6 +749,7 @@ func TestLocalModelsForceLoadAndAdmissionV2Gating(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesCatalogV2(t *testing.T) {
+	t.Parallel()
 	rank, score, bits, speed, fits, best := uint64(1), uint64(53), 3.5, 95.0, true, true
 	snapshot := wire.LocalModelsSnapshot{
 		Models: []wire.LocalModel{{
@@ -794,6 +804,7 @@ func TestPublishLocalModelsGatesCatalogV2(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesBestForTier(t *testing.T) {
+	t.Parallel()
 	best := true
 	snapshot := wire.LocalModelsSnapshot{
 		Models: []wire.LocalModel{{
@@ -836,6 +847,7 @@ func TestPublishLocalModelsGatesBestForTier(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesForwardCompatEngineAndCatalogCap(t *testing.T) {
+	t.Parallel()
 	models := make([]wire.LocalModel, 0, 260)
 	for i := 0; i < 258; i++ {
 		models = append(models, wire.LocalModel{
@@ -894,6 +906,7 @@ func TestPublishLocalModelsGatesForwardCompatEngineAndCatalogCap(t *testing.T) {
 }
 
 func TestPublishLocalModelsOMLXForwardCompatAndMultimodalArbiterPreservation(t *testing.T) {
+	t.Parallel()
 	var unloadHits atomic.Int32
 	var loaded atomic.Bool
 	loaded.Store(true)
@@ -1094,6 +1107,7 @@ func (s *blockingSendStream) Send(ctx context.Context, _ protocol.Event) error {
 func (s *blockingSendStream) Close() error { return nil }
 
 func TestPublishLocalModelsUsesBoundedSendTimeout(t *testing.T) {
+	t.Parallel()
 	stream := &blockingSendStream{}
 	d := &Daemon{
 		computerID:        "computer-1",
@@ -1127,6 +1141,7 @@ func TestPublishLocalModelsUsesBoundedSendTimeout(t *testing.T) {
 }
 
 func TestPublishLocalModelsGatesEngineUpdate(t *testing.T) {
+	t.Parallel()
 	dl := uint64(120_000_000)
 	reuses := true
 	snapshot := wire.LocalModelsSnapshot{
@@ -1179,6 +1194,7 @@ func TestPublishLocalModelsGatesEngineUpdate(t *testing.T) {
 }
 
 func TestLocalModelsCommandRoutesUpgradeEngineAndGatesRefusals(t *testing.T) {
+	t.Parallel()
 	library := &fakeLocalModels{}
 	d := &Daemon{computerID: "computer", localModels: library, owners: []ComputerOwner{{TenantID: "tenant", OwnerActorID: "owner"}}}
 	d.localModelsEngineUpgrade.Store(true)

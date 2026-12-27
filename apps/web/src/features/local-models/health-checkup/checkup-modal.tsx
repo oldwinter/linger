@@ -81,6 +81,10 @@ export function LocalModelCheckupModal({
   const lastReportIdRef = useRef<string | null>(null);
   const viewedReportIdRef = useRef<string | null>(null);
   const stageTimersRef = useRef<number[]>([]);
+  const runInFlightRef = useRef(false);
+  const applyInFlightRef = useRef(false);
+  const dismissInFlightRef = useRef(false);
+  const rollbackInFlightRef = useRef(false);
 
   const overviewQuery = useQuery({
     ...localHealthOverviewQueryOptions(client, tenantId, computerId),
@@ -178,6 +182,9 @@ export function LocalModelCheckupModal({
   const runMutation = useMutation({
     mutationFn: () =>
       runLocalHealthCheckup(client, tenantId, computerId, { force: true }),
+    onSettled: () => {
+      runInFlightRef.current = false;
+    },
     onSuccess: (response) => {
       queryClient.setQueryData(
         localHealthCheckupQueryKey(tenantId, computerId),
@@ -218,11 +225,17 @@ export function LocalModelCheckupModal({
         ];
       }
     },
+    onSettled: () => {
+      applyInFlightRef.current = false;
+    },
     onSuccess: (response, appliedIds) => {
       clearStageTimers();
       setApplyStage("idle");
       setApplyPendingSingleId(null);
-      setDeferredAgentCount(response.pending_agent_switches.length);
+      const pendingSwitches = Array.isArray(response?.pending_agent_switches)
+        ? response.pending_agent_switches
+        : [];
+      setDeferredAgentCount(pendingSwitches.length);
       setSelectedIds((prev) => {
         const appliedSet = new Set(appliedIds);
         let changed = false;
@@ -271,15 +284,24 @@ export function LocalModelCheckupModal({
     onMutate: () => {
       setRollbackError(null);
     },
+    onSettled: () => {
+      rollbackInFlightRef.current = false;
+    },
     onSuccess: (response) => {
       setRollbackConflict(null);
       setRollbackError(null);
+      const skippedKeys = Array.isArray(response?.skipped_keys)
+        ? response.skipped_keys
+        : [];
+      const restoredKeys = Array.isArray(response?.restored_keys)
+        ? response.restored_keys
+        : [];
       showToast({
         message:
-          response.skipped_keys.length > 0
+          skippedKeys.length > 0
             ? t(m.rollbackPartialToast, {
-                restored: response.restored_keys.length,
-                skipped: response.skipped_keys.length,
+                restored: restoredKeys.length,
+                skipped: skippedKeys.length,
               })
             : t(m.rollbackSuccessToast),
         tone: "success",
@@ -319,6 +341,9 @@ export function LocalModelCheckupModal({
     onMutate: (input) => {
       setDismissPendingId(input.findingId);
     },
+    onSettled: () => {
+      dismissInFlightRef.current = false;
+    },
     onSuccess: (_res, input) => {
       setDismissPendingId(null);
       setSelectedIds((prev) => {
@@ -351,11 +376,21 @@ export function LocalModelCheckupModal({
   async function handleRollback(
     options: RollbackRequestOptions,
   ): Promise<boolean> {
+    if (
+      effectiveOffline ||
+      rollbackInFlightRef.current ||
+      rollbackMutation.isPending
+    ) {
+      return false;
+    }
+    rollbackInFlightRef.current = true;
     try {
       await rollbackMutation.mutateAsync(options);
       return true;
     } catch {
       return false;
+    } finally {
+      rollbackInFlightRef.current = false;
     }
   }
 
@@ -364,12 +399,72 @@ export function LocalModelCheckupModal({
     setRollbackError(null);
   }
 
+  function triggerRunCheckup() {
+    if (
+      effectiveOffline ||
+      runInFlightRef.current ||
+      runMutation.isPending ||
+      applyInFlightRef.current ||
+      applyMutation.isPending
+    ) {
+      return;
+    }
+    runInFlightRef.current = true;
+    try {
+      runMutation.mutate();
+    } catch (error) {
+      runInFlightRef.current = false;
+      throw error;
+    }
+  }
+
+  function triggerApply(findingIds: readonly string[]) {
+    if (
+      effectiveOffline ||
+      findingIds.length === 0 ||
+      applyInFlightRef.current ||
+      applyMutation.isPending
+    ) {
+      return;
+    }
+    applyInFlightRef.current = true;
+    try {
+      applyMutation.mutate(findingIds);
+    } catch (error) {
+      applyInFlightRef.current = false;
+      throw error;
+    }
+  }
+
+  function triggerDismiss(input: {
+    findingId: string;
+    ruleId: LocalHealthFinding["rule_id"];
+    dedupFingerprint: string;
+  }) {
+    if (
+      effectiveOffline ||
+      dismissInFlightRef.current ||
+      dismissMutation.isPending ||
+      applyInFlightRef.current ||
+      applyMutation.isPending
+    ) {
+      return;
+    }
+    dismissInFlightRef.current = true;
+    try {
+      dismissMutation.mutate(input);
+    } catch (error) {
+      dismissInFlightRef.current = false;
+      throw error;
+    }
+  }
+
   function handleApplySimpleCard(card: SimpleCheckupActionCard) {
-    applyMutation.mutate([card.findingId]);
+    triggerApply([card.findingId]);
   }
 
   function handleDismissSimpleCard(card: SimpleCheckupActionCard) {
-    dismissMutation.mutate({
+    triggerDismiss({
       dedupFingerprint: card.dedupFingerprint,
       findingId: card.findingId,
       ruleId: card.ruleId,
@@ -391,7 +486,7 @@ export function LocalModelCheckupModal({
     );
     const ids = [...selectedIds].filter((id) => actionableIds.has(id));
     if (ids.length === 0) return;
-    applyMutation.mutate(ids);
+    triggerApply(ids);
   }
 
   return (
@@ -425,7 +520,7 @@ export function LocalModelCheckupModal({
             onApplyCard={handleApplySimpleCard}
             onClearRollbackState={clearRollbackState}
             onDismissCard={handleDismissSimpleCard}
-            onRefreshCheckup={() => runMutation.mutate()}
+            onRefreshCheckup={triggerRunCheckup}
             onRollback={handleRollback}
             onShowTechnicalDetails={() => setExpandExpert(true)}
             overview={overview}
@@ -447,14 +542,14 @@ export function LocalModelCheckupModal({
             onBackToSimple={() => setExpandExpert(false)}
             onClearRollbackState={clearRollbackState}
             onDismissFinding={(finding) =>
-              dismissMutation.mutate({
+              triggerDismiss({
                 dedupFingerprint: finding.dedup_fingerprint,
                 findingId: finding.finding_id,
                 ruleId: finding.rule_id,
               })
             }
             onRollback={handleRollback}
-            onRunCheckup={() => runMutation.mutate()}
+            onRunCheckup={triggerRunCheckup}
             onToggleFinding={toggleFinding}
             overview={overview}
             readOnlyExternal={effectiveExternal}

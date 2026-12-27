@@ -78,6 +78,7 @@ func startFakeSidecarServer(t *testing.T, subdir, expectedToken string) (*httpte
 }
 
 func TestStopAllDirectSidecarHTTPAndFullShutdown(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	speechSrv, speechHits := startFakeSidecarServer(t, "speech", "speech-secret-1")
 	ttsSrv, ttsHits := startFakeSidecarServer(t, "tts", "tts-secret-2")
@@ -128,7 +129,7 @@ func TestStopAllDirectSidecarHTTPAndFullShutdown(t *testing.T) {
 	var runtimeChanged atomic.Int32
 	lib := New(Options{
 		Tool:         &fake.tool,
-		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		JobDirectory: filepath.Join(t.TempDir(), "jobs"),
 		Publish: func(s wire.LocalModelsSnapshot) {
 			publishedMu.Lock()
@@ -147,7 +148,7 @@ func TestStopAllDirectSidecarHTTPAndFullShutdown(t *testing.T) {
 	}
 	lib.mu.Unlock()
 
-	speech := NewSpeech(SpeechOptions{Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}})
+	speech := NewSpeech(SpeechOptions{Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}})
 	defer speech.Close()
 	speech.mu.Lock()
 	speech.sidecarBaseURL = speechSrv.URL
@@ -158,7 +159,7 @@ func TestStopAllDirectSidecarHTTPAndFullShutdown(t *testing.T) {
 	}
 	speech.mu.Unlock()
 
-	tts := NewTts(TtsOptions{Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}})
+	tts := NewTts(TtsOptions{Tool: &fake.tool, Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}})
 	defer tts.Close()
 	tts.mu.Lock()
 	tts.sidecarBaseURL = ttsSrv.URL
@@ -216,6 +217,7 @@ func TestStopAllDirectSidecarHTTPAndFullShutdown(t *testing.T) {
 }
 
 func TestStopAllLegacyDev106FallbackWithPartialFailureIsolation(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// Pin kit version <= dev106 on disk via tool.json so we go straight to fallback
 	// (zero wasted --all forks!).
@@ -283,7 +285,7 @@ func TestStopAllLegacyDev106FallbackWithPartialFailureIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}, StopOptions{
+	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}, StopOptions{
 		Timeout:          20 * time.Second,
 		CancelPollEvery:  20 * time.Millisecond,
 		CancelWaitMax:    2 * time.Second,
@@ -337,6 +339,7 @@ func TestStopAllLegacyDev106FallbackWithPartialFailureIsolation(t *testing.T) {
 }
 
 func TestStopAllUnknownFlagFallsBackAutomatically(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	// No tool.json version -> tries stack down --all -> gets exit 2 unrecognized flag
 	// -> tries library unload --all -> gets exit 2 unrecognized flag -> falls back to legacy status/unload.
@@ -345,7 +348,7 @@ func TestStopAllUnknownFlagFallsBackAutomatically(t *testing.T) {
 		Lines: []fakeLine{{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"result","ok":true}`)}},
 	})
 
-	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}, StopOptions{
+	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}, StopOptions{
 		Timeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -360,6 +363,7 @@ func TestStopAllUnknownFlagFallsBackAutomatically(t *testing.T) {
 }
 
 func TestStopAllStackDownBudgetReservation(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	if err := os.WriteFile(filepath.Join(fake.tool.ModuleDirectory, "tool.json"), []byte(`{"version":"0.1.0.dev106"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -374,7 +378,7 @@ func TestStopAllStackDownBudgetReservation(t *testing.T) {
 
 	// Total budget 2s with 1.8s reserved for stack down -> remaining pre-step budget
 	// is 0.2s < minStepBudget, so library status is skipped and stack down still runs.
-	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}, StopOptions{
+	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}, StopOptions{
 		Timeout:          2 * time.Second,
 		StackDownReserve: 1800 * time.Millisecond,
 	})
@@ -391,6 +395,7 @@ func TestStopAllStackDownBudgetReservation(t *testing.T) {
 }
 
 func TestStopAllPreservesPendingResumeListAcrossChainedIdleStop(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	if err := os.WriteFile(filepath.Join(fake.tool.ModuleDirectory, "tool.json"), []byte(`{"version":"0.1.0.dev106"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -401,7 +406,7 @@ func TestStopAllPreservesPendingResumeListAcrossChainedIdleStop(t *testing.T) {
 	// Chained stop (e.g. setup --stop after quit) sees models already idle.
 	fake.write("status.json", status(model("qwen3-4b:Q4_K_M", "idle")))
 
-	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1"}, StopOptions{
+	res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"}, StopOptions{
 		Timeout: 10 * time.Second,
 	})
 	if err != nil {
@@ -417,6 +422,7 @@ func TestStopAllPreservesPendingResumeListAcrossChainedIdleStop(t *testing.T) {
 }
 
 func TestIsConnectionRefused(t *testing.T) {
+	t.Parallel()
 	if !isConnectionRefused(fmt.Errorf("dial tcp 127.0.0.1:1: %w", syscall.ECONNREFUSED)) {
 		t.Fatal("expected syscall.ECONNREFUSED to be recognized")
 	}
@@ -429,6 +435,7 @@ func TestIsConnectionRefused(t *testing.T) {
 }
 
 func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	var (
 		llmMu      sync.Mutex
@@ -441,7 +448,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 	)
 	lib := New(Options{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		Publish: func(snap wire.LocalModelsSnapshot) {
 			llmMu.Lock()
 			llmSnaps = append(llmSnaps, snap)
@@ -455,7 +462,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 
 	speech := NewSpeech(SpeechOptions{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		Publish: func(snap wire.LocalSpeechSnapshot) {
 			speechMu.Lock()
 			copied := cloneJSON(snap)
@@ -467,7 +474,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 
 	tts := NewTts(TtsOptions{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		Publish: func(snap wire.LocalTtsSnapshot) {
 			ttsMu.Lock()
 			copied := cloneJSON(snap)
@@ -517,7 +524,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 	// Also verify deterministic state transition without concurrent Close.
 	speech2 := NewSpeech(SpeechOptions{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		Publish: func(snap wire.LocalSpeechSnapshot) {
 			speechMu.Lock()
 			copied := cloneJSON(snap)
@@ -538,7 +545,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 
 	tts2 := NewTts(TtsOptions{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 		Publish: func(snap wire.LocalTtsSnapshot) {
 			ttsMu.Lock()
 			copied := cloneJSON(snap)
@@ -585,6 +592,7 @@ func TestResetStateAfterStopSerializesPublishesAndResetsSidecars(t *testing.T) {
 }
 
 func TestStopAllLegacyBifrostEnvStrippingAndTeardown(t *testing.T) {
+	t.Parallel()
 	t.Run("full_shutdown_injects_local_bifrost_dir_and_strips_inherited_env", func(t *testing.T) {
 		fake := newFakeTool(t)
 		runtimeDir := filepath.Dir(fake.state)
@@ -607,6 +615,7 @@ func TestStopAllLegacyBifrostEnvStrippingAndTeardown(t *testing.T) {
 		})
 		res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{
 			"LOCALMODELS_FAKE_TOOL":    "1",
+			"GORACE":                   "atexit_sleep_ms=0",
 			"LOCALMODELS_BIFROST_DIR":  "/inherited/other/bifrost",
 			"LOCALMODELS_BIFROST_ADDR": "http://127.0.0.1:9999",
 		}, StopOptions{Timeout: 10 * time.Second})
@@ -641,6 +650,7 @@ func TestStopAllLegacyBifrostEnvStrippingAndTeardown(t *testing.T) {
 
 		res, err := StopAllOffline(context.Background(), &fake.tool, map[string]string{
 			"LOCALMODELS_FAKE_TOOL":    "1",
+			"GORACE":                   "atexit_sleep_ms=0",
 			"LOCALMODELS_BIFROST_DIR":  "/inherited/bifrost",
 			"LOCALMODELS_BIFROST_ADDR": "http://127.0.0.1:9999",
 		}, StopOptions{Timeout: 10 * time.Second})
@@ -672,6 +682,7 @@ func TestStopAllLegacyBifrostEnvStrippingAndTeardown(t *testing.T) {
 }
 
 func TestStopAllSkipsPythonOnUntouchedHome(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	untouchedHome := t.TempDir()
 	untouchedState := filepath.Join(untouchedHome, "runtime", "localmodels", "state")
@@ -681,6 +692,7 @@ func TestStopAllSkipsPythonOnUntouchedHome(t *testing.T) {
 
 	res, err := StopAllOffline(context.Background(), &tool, map[string]string{
 		"LOCALMODELS_FAKE_TOOL": "1",
+		"GORACE":                "atexit_sleep_ms=0",
 	}, StopOptions{
 		Timeout:        5 * time.Second,
 		StateDirectory: untouchedState,
@@ -708,6 +720,7 @@ func writeDiskModelJSON(t *testing.T, dir, name string, doc map[string]any) {
 }
 
 func TestAcquireOfflineLifecycleLockChild(t *testing.T) {
+	t.Parallel()
 	dir := os.Getenv("LINGER_LOCALMODELS_LIFECYCLE_LOCK_CHILD")
 	if dir == "" {
 		return
@@ -724,6 +737,7 @@ func TestAcquireOfflineLifecycleLockChild(t *testing.T) {
 }
 
 func TestAcquireOfflineLifecycleLockReleasesOnHardKill(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	binary, err := os.Executable()
 	if err != nil {
@@ -782,6 +796,7 @@ func TestAcquireOfflineLifecycleLockReleasesOnHardKill(t *testing.T) {
 }
 
 func TestStopAllCancelsAndFencesPreLaunchStartLoad(t *testing.T) {
+	t.Parallel()
 	t.Run("act_load_preempted_during_reset_unload", func(t *testing.T) {
 		fake := newFakeTool(t)
 		failedRow := model(testModel, "failed")
@@ -958,10 +973,11 @@ func TestStopAllCancelsAndFencesPreLaunchStartLoad(t *testing.T) {
 }
 
 func TestActRefreshDuringStopBeforeFirstSnapshotDoesNotPanic(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	lib := New(Options{
 		Tool:        &fake.tool,
-		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		Environment: map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0"},
 	})
 	t.Cleanup(lib.Close)
 	end := lib.beginStopAll()
@@ -985,6 +1001,7 @@ func TestActRefreshDuringStopBeforeFirstSnapshotDoesNotPanic(t *testing.T) {
 }
 
 func TestTryDirectSidecarShutdownSkipsStoppedRuntimeAndUsesRuntimeIndex(t *testing.T) {
+	t.Parallel()
 	stoppedDir := t.TempDir()
 	var hits atomic.Int32
 	stoppedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1030,6 +1047,7 @@ func TestTryDirectSidecarShutdownSkipsStoppedRuntimeAndUsesRuntimeIndex(t *testi
 }
 
 func TestStopAllInFlightLoadChild(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("LINGER_LOCALMODELS_INFLIGHT_LOAD_CHILD") == "" {
 		return
 	}
@@ -1039,6 +1057,7 @@ func TestStopAllInFlightLoadChild(t *testing.T) {
 }
 
 func TestStopAllKillsInFlightSidecarLoad(t *testing.T) {
+	t.Parallel()
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

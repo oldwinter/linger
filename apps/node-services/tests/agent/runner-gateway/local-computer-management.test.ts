@@ -1,9 +1,32 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parseLocalPlacement } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import {
+  FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
+  isComputerVersionAtLeast,
+  parseLocalPlacement,
+} from "../../../src/agent/runner-gateway/local-computer-management.js";
 import {
   RUNNER_GATEWAY_PROTOCOL_VERSION,
   parseAgentToDaemonEnvelope,
 } from "@linger/wire-contracts/runner-gateway/validator";
+
+const computerPackage = JSON.parse(
+  readFileSync(
+    new URL("../../../../computer/package.json", import.meta.url),
+    "utf8",
+  ),
+) as { version?: unknown };
+
+describe("Computer release gates", () => {
+  it("ships a Daemon version that arms the initial diagnostics barrier", () => {
+    expect(
+      isComputerVersionAtLeast(
+        computerPackage.version,
+        FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
+      ),
+    ).toBe(true);
+  });
+});
 
 describe("Local placement admission", () => {
   const placement = {

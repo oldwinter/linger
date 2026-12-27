@@ -22,6 +22,7 @@ import {
   AgentActivityGroup,
   AgentActivitySingleRow,
 } from "./activity-group/agent-activity-group";
+import { isActivityGroupSettled } from "./activity-group/summary-lingerx/payload-builder";
 import type { TenantRunningTask } from "../use-room-activity";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
@@ -244,6 +245,8 @@ interface MessageTimelineProps {
     | import("./local-model-message-metrics").LocalModelMetricsTarget
     | undefined;
   roomCreatedAt?: string;
+  roomId?: string;
+  roomWorking?: boolean;
 }
 
 export function MessageTimeline({
@@ -329,6 +332,8 @@ export function MessageTimeline({
       ...context,
     }),
   roomCreatedAt,
+  roomId,
+  roomWorking = false,
 }: MessageTimelineProps) {
   const translation = useTranslation();
   const { t } = translation;
@@ -930,10 +935,19 @@ export function MessageTimeline({
                   onNavigateWebSearch={onNavigateWebSearch}
                   onOpenDirectChat={onOpenDirectChat}
                   onOpenProfile={onOpenProfile}
+                  roomId={roomId}
+                  settled={isActivityGroupSettled(
+                    leadingSupplemental.entries,
+                    false,
+                  )}
                 />
               ) : null;
               const activityBlock = activityGroupLayout.starts.get(index);
               if (activityBlock) {
+                const isLatestTimelineBlock =
+                  activityBlock.endMessageIndex >=
+                    candidateMessages.length - 1 &&
+                  !activityGroupLayout.trailing;
                 return (
                   <Fragment key={activityBlock.key}>
                     {renderLeadingSupplemental}
@@ -954,6 +968,11 @@ export function MessageTimeline({
                         onNavigateWebSearch={onNavigateWebSearch}
                         onOpenDirectChat={onOpenDirectChat}
                         onOpenProfile={onOpenProfile}
+                        roomId={roomId}
+                        settled={isActivityGroupSettled(
+                          activityBlock.entries,
+                          isLatestTimelineBlock && roomWorking,
+                        )}
                       />
                     ) : (
                       <AgentActivitySingleRow
@@ -1088,6 +1107,11 @@ export function MessageTimeline({
                 onNavigateWebSearch={onNavigateWebSearch}
                 onOpenDirectChat={onOpenDirectChat}
                 onOpenProfile={onOpenProfile}
+                roomId={roomId}
+                settled={isActivityGroupSettled(
+                  activityGroupLayout.trailing.entries,
+                  roomWorking,
+                )}
               />
             ) : null}
             {safePendingMessages.map((message, index) => {

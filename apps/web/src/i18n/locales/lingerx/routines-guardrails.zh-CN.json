@@ -1,0 +1,23 @@
+{
+  "routinesGuardrails": {
+    "quotaGuardBadge": "额度保护暂缓",
+    "quotaGuardDetailFallback": "已触发额度保护并自动暂缓本次运行，额度重置后将自动恢复。",
+    "quotaGuardDetailNoReset": "当前额度已用 {used}%（≥{threshold}% 保护线），已自动暂缓本次运行。",
+    "quotaGuardDetailRetry": "当前额度已用 {used}%（≥{threshold}% 保护线），已自动暂缓本次运行，将在 {reset} 重试。",
+    "quotaGuardDetailUnrescheduled": "当前额度已用 {used}%（≥{threshold}% 保护线），本次运行已跳过，未自动重新排期。",
+    "quotaGuardDetailUnrescheduledFallback": "已触发额度保护并跳过本次运行，未自动重新排期。",
+    "quotaGuardDetailWithReset": "当前额度已用 {used}%（≥{threshold}% 保护线），已自动暂缓本次运行，将在 {reset} 额度重置后自动恢复。",
+    "quotaGuardDialogNote": "内置额度保护：仅对上报实时额度占比的账号生效，额度接近上限时自动暂缓至重置后恢复；本地模型及未上报实时占比的账号不受影响。",
+    "quotaGuardSkippedBadge": "额度保护已跳过",
+    "reasonAgentArchived": "助手已归档 — 恢复该助手后可运行自动化",
+    "reasonAgentInactive": "助手已停用 — 重新启用后可接收自动化",
+    "reasonLeftRoom": "你已离开该对话 — 重新加入后可安排自动化",
+    "reasonRoomArchived": "已归档 — 恢复该对话后可安排自动化",
+    "reasonThreadRoom": "这是子对话 — 请在主对话中创建并选择“在新子对话运行”",
+    "skippedPendingApprovalBadge": "等待确认中",
+    "skippedPendingApprovalSummary": "当前对话仍有待你确认的请求，已跳过本次触发以避免重复；等待你确认期间不会计入超时。",
+    "unavailableSectionHint": "当前没有可直接安排自动化的对话，可在下方查看具体原因。",
+    "unavailableSectionTitle": "暂不可选的对话（{count}）",
+    "waitingApprovalNoTimeout": "等待你确认期间不会计入超时。"
+  }
+}

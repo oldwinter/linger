@@ -140,6 +140,7 @@ func TestOMLXRuntimeControllerDynamicBackendSwapScrapesLiveStatusWithoutRestart(
 		"",
 	)
 	t.Cleanup(stopCollector)
+	collector.SetSyntheticUnifiedHost(24 << 30)
 	snap, err := collector.Sample(context.Background())
 	if err != nil {
 		t.Fatalf("collector.Sample: %v", err)
@@ -270,6 +271,7 @@ func TestOMLXSelectedBackendOverridesRecoveredStartupAttachedBackend(t *testing.
 		"",
 	)
 	t.Cleanup(stopCollector)
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	// 1. Both status and Hardware Monitor must report B's 750 MB measured and make 0 calls to A.
 	statusPayload := svc.StatusPayloadContext(context.Background())
@@ -314,6 +316,7 @@ func TestOMLXSelectedBackendOverridesRecoveredStartupAttachedBackend(t *testing.
 		"",
 	)
 	t.Cleanup(stopCollectorFail)
+	collectorFail.SetSyntheticUnifiedHost(24 << 30)
 	monFailSnap, err := collectorFail.Sample(context.Background())
 	if err != nil {
 		t.Fatalf("collectorFail.Sample: %v", err)
@@ -423,6 +426,7 @@ func TestStalledOMLXHealthHonorsShortCallerDeadlineAndSkipsRedundantMonitorProbe
 		"",
 	)
 	t.Cleanup(stopCollector)
+	collector.SetSyntheticUnifiedHost(24 << 30)
 
 	monCtx, cancelMon := context.WithTimeoutCause(t.Context(), 35*time.Millisecond, health.cause)
 	monStart := time.Now()

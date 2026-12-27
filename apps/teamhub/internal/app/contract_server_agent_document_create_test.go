@@ -24,6 +24,7 @@ func (f fakeAgentDocumentCreateService) Create(ctx context.Context, token string
 }
 
 func TestAgentDocumentCreateMapsCanonicalReplayAndRejectsOverride(t *testing.T) {
+	t.Parallel()
 	service := fakeAgentDocumentCreateService{create: func(_ context.Context, token string, input agentdocument.CreateInput) (agentdocument.CreateResult, error) {
 		if token != "th_agent_"+strings.Repeat("A", 43) ||
 			input.InvocationID != "agent-invocation-sha256:"+strings.Repeat("b", 64) ||
@@ -60,6 +61,7 @@ func TestAgentDocumentCreateMapsCanonicalReplayAndRejectsOverride(t *testing.T) 
 }
 
 func TestAgentDocumentCreateMapsFailClosedErrors(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		err    error
 		status int

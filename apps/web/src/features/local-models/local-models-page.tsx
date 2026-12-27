@@ -295,7 +295,7 @@ export function ModelsPage({
   );
   const desktop = useDesktopComputer();
   const [searchParams, setSearchParams] = useSearchParams();
-  const computers = inventory.items;
+  const computers = Array.isArray(inventory?.items) ? inventory.items : [];
   const linkedId = inlineComputer ?? searchParams.get("computer");
   const requestedTab = initialTab ?? parseModelsTab(searchParams.get("tab"));
   const linkedOwned = linkedId
@@ -1437,10 +1437,13 @@ function Library({
   const offline = computerOffline || view.computer?.status === "offline";
   const readOnly = !view.viewer_is_owner;
   const canManageAgents = !readOnly;
+  const computerRuntimes = Array.isArray(computer?.runtimes)
+    ? computer.runtimes
+    : [];
   const piReady =
     !computer ||
-    computer.runtimes.some(
-      (runtime) => runtime.type === "pi" && runtime.status === "ready",
+    computerRuntimes.some(
+      (runtime) => runtime?.type === "pi" && runtime.status === "ready",
     );
   const canSwitchAgents =
     !offline &&
@@ -1477,8 +1480,11 @@ function Library({
     ...tenantAgentAvailabilityQueryOptions(client, tenantId),
     enabled: canManageAgents,
   });
-  const currentActorId = identityQuery.data?.actors.find(
-    (candidate) => candidate.tenant_id === tenantId,
+  const identityActors = Array.isArray(identityQuery.data?.actors)
+    ? identityQuery.data.actors
+    : [];
+  const currentActorId = identityActors.find(
+    (candidate) => candidate?.tenant_id === tenantId,
   )?.id;
   const assignableAgents = useMemo(
     () =>
@@ -1666,10 +1672,11 @@ function Library({
           current
             ? {
                 ...current,
-                items: current.items.map((item) =>
-                  item.actor.id === updated.actor.id
-                    ? { ...item, ...updated }
-                    : item,
+                items: (Array.isArray(current.items) ? current.items : []).map(
+                  (item) =>
+                    item?.actor?.id === updated.actor?.id
+                      ? { ...item, ...updated }
+                      : item,
                 ),
               }
             : current,
@@ -1679,21 +1686,27 @@ function Library({
         (current: LocalModelsView | undefined) => {
           if (!current?.available) return current;
           const placement =
-            updated.runtime.placement?.type === "local"
+            updated.runtime?.placement?.type === "local"
               ? updated.runtime.placement
               : undefined;
           const onThisComputerPi =
             placement?.computer_id === computerId &&
             placement.runtime_type === "pi";
+          const currentModels = Array.isArray(current.models)
+            ? current.models
+            : [];
           return {
             ...current,
-            models: current.models.map((item) => {
-              const without = item.used_by.filter(
-                (user) => user.agent_id !== updated.agent_management_id,
+            models: currentModels.map((item) => {
+              const existingUsedBy = Array.isArray(item.used_by)
+                ? item.used_by
+                : [];
+              const without = existingUsedBy.filter(
+                (user) => user?.agent_id !== updated.agent_management_id,
               );
               const matches =
                 onThisComputerPi &&
-                sameLocalPiModel(item.model.pi_model, updated.runtime.model);
+                sameLocalPiModel(item.model.pi_model, updated.runtime?.model);
               return {
                 ...item,
                 used_by: matches
@@ -1701,7 +1714,7 @@ function Library({
                       ...without,
                       {
                         agent_id: updated.agent_management_id,
-                        name: updated.actor.display_name,
+                        name: updated.actor?.display_name ?? "",
                       },
                     ]
                   : without,

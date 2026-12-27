@@ -18,6 +18,7 @@ import (
 )
 
 func TestDaemonRecordsBoundedToolOutputBeforeReplay(t *testing.T) {
+	t.Parallel()
 	device, err := transport.GenerateIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -25,7 +26,7 @@ func TestDaemonRecordsBoundedToolOutputBeforeReplay(t *testing.T) {
 	ledger := NewMemoryLedger()
 	// JSON escaping, multibyte characters and envelope overhead all count toward
 	// the wire budget; the provider's original output must remain untouched.
-	output := strings.Repeat("€✓🙂\"\\\n<", 500_000)
+	output := strings.Repeat("€✓🙂\"\\\n<", 320_000)
 	messages := make(chan native.Event, 1)
 	messages <- native.Event{Kind: native.EventToolOutput, InvocationID: "call-large", ToolName: "exec_command", Output: output}
 	close(messages)
@@ -94,6 +95,7 @@ func TestDaemonRecordsBoundedToolOutputBeforeReplay(t *testing.T) {
 }
 
 func TestReplayBoundsLegacyToolCallAtPersistedSequence(t *testing.T) {
+	t.Parallel()
 	ledger, identity := begunLedger(t, "legacy-call")
 	event := operationEventFromIdentity(identity)
 	event.Type = protocol.EventOperationEvent

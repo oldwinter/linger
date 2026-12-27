@@ -140,6 +140,24 @@ export function registerGatewayModeIpcHandlers(
   });
 
   // Console-exclusive IPC (restricted solely to `app://shell/gateway.html`).
+  handleGatewayOnly(GATEWAY_MODE_IPC.upgradeStandaloneToFull, () => {
+    if (!controller) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Gateway Mode is unavailable.",
+        state: {
+          appMode: "full",
+          phase: "full",
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          estimatedSavedBytes: 0,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    }
+    return controller.upgradeStandaloneToFull();
+  });
   handleGatewayOnly(GATEWAY_MODE_IPC.consoleGetSettings, () =>
     options.getConsoleSettings(),
   );

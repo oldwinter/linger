@@ -104,5 +104,8 @@ internal fun RenderCompanionConnectDestination(
         onDecodeQrFrame = { width, height, luma ->
             viewModel.decodeQrFrame(width, height, luma)
         },
+        onDiscoveryActiveChange = { active ->
+            viewModel.setDiscoveryActive(active)
+        },
     )
 }

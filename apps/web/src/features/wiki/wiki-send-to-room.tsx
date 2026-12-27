@@ -67,8 +67,9 @@ export function WikiSendToRoom({
     onSuccess: (_messageId, room) =>
       setSent({ roomId: room.id, roomName: room.name }),
   });
-  const sendableRooms = (rooms.data?.items ?? []).filter(
-    (room) => room.kind !== "thread",
+  const rawRooms = Array.isArray(rooms.data?.items) ? rooms.data.items : [];
+  const sendableRooms = rawRooms.filter(
+    (room) => Boolean(room) && room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
     ? [{ disabled: true, label: t(wikiTimelineMessages.loadingRooms) }]

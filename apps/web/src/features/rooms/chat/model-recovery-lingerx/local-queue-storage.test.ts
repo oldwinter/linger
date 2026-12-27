@@ -12,6 +12,7 @@ import {
   clearAllLocalQueuedPrompts,
   clearLocalQueueScope,
   enqueueLocalQueueItem,
+  getLocalQueueRuntimeState,
   getLocalQueueSnapshot,
   LOCAL_QUEUE_MAX_ITEM_CHARS,
   LOCAL_QUEUE_MAX_ITEMS,
@@ -27,6 +28,7 @@ import {
   setLocalQueuePauseReason,
   tryRemoveLocalQueueItem,
   updateLocalQueueItem,
+  updateLocalQueueRuntimeState,
 } from "./local-queue-storage";
 
 const SCOPE_MAIN: LocalQueueScope = {
@@ -684,5 +686,134 @@ describe("local-queue-storage", () => {
       "Seeded A",
       "Added B",
     ]);
+  });
+
+  it("clears editingSessionId across runtime normalization and every storage exit path (follow-up #2385)", () => {
+    // 1. Runtime normalization strips stale editingSessionId whenever editingItemId becomes null.
+    const seeded = enqueueLocalQueueItem(SCOPE_MAIN, { body: "First task" });
+    const second = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Second task" });
+    if (!seeded.ok || !second.ok) throw new Error("expected ok");
+
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: "Edited first",
+      editingItemId: seeded.item.id,
+      editingSessionId: seeded.item.id,
+    }));
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId).toBe(
+      seeded.item.id,
+    );
+
+    // Clearing editingItemId without explicitly unsetting editingSessionId must still normalize it to undefined.
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: "",
+      editingItemId: null,
+    }));
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
+
+    // Even an explicit stale editingSessionId paired with editingItemId: null normalizes to undefined.
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingItemId: null,
+      editingSessionId: "stale-session-id",
+    }));
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
+
+    // 2. Removing the edited item (including after a committed retry re-keyed editingItemId !== editingSessionId) clears editingSessionId.
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: "Modified before commit",
+      editingItemId: seeded.item.id,
+      editingSessionId: seeded.item.id,
+    }));
+    const preserved = reconcileCommittedLocalQueueItem(
+      SCOPE_MAIN,
+      seeded.item.id,
+    );
+    expect(preserved.ok && preserved.preservedEditedDraft).toBe(true);
+    const rekeyedRuntime = getLocalQueueRuntimeState(SCOPE_MAIN);
+    expect(rekeyedRuntime.editingItemId).not.toBeNull();
+    expect(rekeyedRuntime.editingItemId).not.toBe(seeded.item.id);
+    expect(rekeyedRuntime.editingSessionId).toBe(seeded.item.id);
+
+    const removed = tryRemoveLocalQueueItem(
+      SCOPE_MAIN,
+      rekeyedRuntime.editingItemId!,
+    );
+    expect(removed.ok).toBe(true);
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingDraft).toBe("");
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
+
+    // 3. Committing the edited item without an unsaved modified draft clears editingSessionId.
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: second.item.body,
+      editingItemId: second.item.id,
+      editingSessionId: "session-before-commit",
+    }));
+    const committed = reconcileCommittedLocalQueueItem(
+      SCOPE_MAIN,
+      second.item.id,
+    );
+    expect(committed.ok && !committed.preservedEditedDraft).toBe(true);
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingDraft).toBe("");
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
+
+    // 4. External storage replacement/removal of the edited item while another item remains clears editingSessionId.
+    const third = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Third task" });
+    const fourth = enqueueLocalQueueItem(SCOPE_MAIN, { body: "Fourth task" });
+    if (!third.ok || !fourth.ok) throw new Error("expected ok");
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: "Local edit on third",
+      editingItemId: third.item.id,
+      editingSessionId: "session-third",
+    }));
+    const key = localQueueStorageKey(SCOPE_MAIN);
+    const storedRecord = JSON.parse(window.localStorage.getItem(key)!);
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({
+        ...storedRecord,
+        items: storedRecord.items.filter(
+          (item: { id: string }) => item.id !== third.item.id,
+        ),
+      }),
+    );
+    expect(getLocalQueueSnapshot(SCOPE_MAIN).items.map((i) => i.id)).toEqual([
+      fourth.item.id,
+    ]);
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingDraft).toBe("");
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
+
+    // 5. Clearing the queue scope resets runtime editingSessionId to undefined.
+    updateLocalQueueRuntimeState(SCOPE_MAIN, (current) => ({
+      ...current,
+      editingDraft: "Editing fourth",
+      editingItemId: fourth.item.id,
+      editingSessionId: "session-fourth",
+    }));
+    expect(clearLocalQueueScope(SCOPE_MAIN)).toBe(true);
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingItemId).toBeNull();
+    expect(getLocalQueueRuntimeState(SCOPE_MAIN).editingDraft).toBe("");
+    expect(
+      getLocalQueueRuntimeState(SCOPE_MAIN).editingSessionId,
+    ).toBeUndefined();
   });
 });

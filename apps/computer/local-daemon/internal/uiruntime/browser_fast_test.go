@@ -8,6 +8,7 @@ import (
 )
 
 func TestBrowserFastSkipObserveDeterministicContract(t *testing.T) {
+	t.Parallel()
 	initialSnapBytes, _ := json.Marshal(map[string]any{
 		"content": []map[string]string{{
 			"type": "text",
@@ -28,7 +29,7 @@ func TestBrowserFastSkipObserveDeterministicContract(t *testing.T) {
 	// 1. 4-step ref-addressed form flow: 0 intermediate snapshots, v.expect auto-observes.
 	var calls []string
 	var snapshots int
-	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	r := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"browser_fast": true}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		calls = append(calls, c.Method+":"+string(c.Arguments))
 		switch c.Method {
 		case "navigate":
@@ -44,7 +45,6 @@ func TestBrowserFastSkipObserveDeterministicContract(t *testing.T) {
 			return json.RawMessage(initialSnap), nil
 		}
 	}, Limits{})
-	r.opts.Features = map[string]bool{"browser_fast": true}
 
 	out := execute(t, r, `
 let v = await ui.page("https://example.com/form");
@@ -81,7 +81,7 @@ return { textErr, roleErr, pressErr, scrollErr, ok: Boolean(exp && exp.text && e
 
 	// 2. Bot wall / navigation redirect aborts immediately with 0 post-redirect dispatches.
 	var botCalls int
-	rBot := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	rBot := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"browser_fast": true}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		switch c.Method {
 		case "navigate":
 			return json.RawMessage(initialSnap), nil
@@ -95,7 +95,6 @@ return { textErr, roleErr, pressErr, scrollErr, ok: Boolean(exp && exp.text && e
 			return json.RawMessage(initialSnap), nil
 		}
 	}, Limits{})
-	rBot.opts.Features = map[string]bool{"browser_fast": true}
 	_, err := rBot.Exec(t.Context(), t.Context(), `
 let v = await ui.page("https://example.com/form");
 v = await v.click("e6", { observe: false });
@@ -111,11 +110,10 @@ return true;
 
 	// 3. Rollback flag browser_fast=false disables scope:none and always captures normal snapshot.
 	var offCalls []string
-	rOff := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	rOff := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"browser_fast": false}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		offCalls = append(offCalls, c.Method+":"+string(c.Arguments))
 		return json.RawMessage(initialSnap), nil
 	}, Limits{})
-	rOff.opts.Features = map[string]bool{"browser_fast": false}
 	outOff := execute(t, rOff, `
 let v = await ui.page("https://example.com/form");
 v = await v.click("e6", { observe: false });
@@ -132,7 +130,7 @@ return { skipped: Boolean(v.snapshotSkipped), hasText: v.text.includes("Save") }
 func TestQuickJSSaveReceiptAndMemoNamespacesAndHumanPageRejectsObserveFalse(t *testing.T) {
 	t.Parallel()
 	var seenNamespaces []string
-	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+	r := nodeRuntimeForPlatformWithFeatures(t, "darwin", map[string]bool{"mask": true, "save_v2": true, "browser_fast": true}, func(_ context.Context, c Call) (json.RawMessage, error) {
 		seenNamespaces = append(seenNamespaces, c.Namespace+"."+c.Method)
 		switch c.Namespace {
 		case "memo":
@@ -146,7 +144,6 @@ func TestQuickJSSaveReceiptAndMemoNamespacesAndHumanPageRejectsObserveFalse(t *t
 			return json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`), nil
 		}
 	}, Limits{})
-	r.opts.Features = map[string]bool{"mask": true, "save_v2": true, "browser_fast": true}
 
 	out := execute(t, r, `
 const m = await ui.memo("total", 5192);

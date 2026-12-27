@@ -1,11 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { readBriefingMeasurements } from "./briefing-measurements";
-import TearOffCard from "./tear-off-card";
+import TearOffCard, { setTearOffPreviewDelayMsForTest } from "./tear-off-card";
+
+beforeEach(() => {
+  setTearOffPreviewDelayMsForTest(0);
+});
 
 describe("commute measurements", () => {
   it.each([

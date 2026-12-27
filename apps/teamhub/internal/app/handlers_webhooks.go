@@ -85,7 +85,7 @@ func (a *App) createTenantWebhook(c *gin.Context) {
 		return
 	}
 	var request httpapi.WebhookCreateRequest
-	if decodeJSON(c, &request) != nil {
+	if decodeJSONWithNumbers(c, &request) != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook input is invalid")
 		return
 	}
@@ -129,7 +129,7 @@ func (a *App) updateTenantWebhook(c *gin.Context) {
 		return
 	}
 	var request httpapi.WebhookUpdateRequest
-	if decodeStrictJSON(bytes.NewReader(payload), &request, "request body must contain one JSON object") != nil {
+	if decodeStrictJSONWithNumbers(bytes.NewReader(payload), &request, "request body must contain one JSON object") != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook update input is invalid")
 		return
 	}
@@ -200,7 +200,7 @@ func (a *App) createAgentWebhook(c *gin.Context) {
 		return
 	}
 	var request teamhubapi.WebhookCreateRequest
-	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes), &request, "one webhook create object is required") != nil {
+	if decodeStrictJSONWithNumbers(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes), &request, "one webhook create object is required") != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook create request is invalid")
 		return
 	}
@@ -296,7 +296,7 @@ func (a *App) updateAgentWebhook(c *gin.Context) {
 		return
 	}
 	var request teamhubapi.AgentWebhookUpdateRequest
-	if decodeStrictJSON(bytes.NewReader(payload), &request, "one webhook update object is required") != nil {
+	if decodeStrictJSONWithNumbers(bytes.NewReader(payload), &request, "one webhook update object is required") != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook update request is invalid")
 		return
 	}
@@ -434,7 +434,7 @@ func (a *App) checkAgentWebhookWithRunner(c *gin.Context, auth webhook.Authority
 		return
 	}
 	var request teamhubapi.AgentWebhookCheckRequest
-	if decodeStrictJSON(bytes.NewReader(rawBody), &request, "one webhook check object is required") != nil {
+	if decodeStrictJSONWithNumbers(bytes.NewReader(rawBody), &request, "one webhook check object is required") != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook check request is invalid")
 		return
 	}
@@ -713,7 +713,7 @@ func parseWebhookFilterPatch(payload []byte) (*webhook.FilterPatch, bool, error)
 			patch.Where = &empty
 		} else {
 			var rules []httpapi.WebhookWhereRule
-			if err := json.Unmarshal(rawWhere, &rules); err != nil {
+			if err := decodeStrictJSONWithNumbers(bytes.NewReader(rawWhere), &rules, "filter_patch.where must be one JSON array"); err != nil {
 				return nil, false, webhook.ErrInvalid
 			}
 			domainRules := make([]webhook.WhereRule, 0, len(rules))

@@ -2414,6 +2414,55 @@ Options:
 {"command":["docs","update"],"description":"Edit the title, text or selected blocks of a Native Document.","read_only":false,"input_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["document_id","command","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"append"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","pattern","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"str_replace"},"content":{"type":"string","minLength":0,"maxLength":262144,"pattern":"^[^\\\\r\\\\n]*$"},"pattern":{"type":"string","minLength":1,"maxLength":262144,"pattern":"^[^\\\\r\\\\n]+$"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","content","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_insert_before"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","content","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_insert_after"},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_replace"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_delete"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","start_block_id","end_block_id","content"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_replace"},"start_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"end_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"content":{"type":"string","minLength":1,"maxLength":262144,"pattern":"\\\\S"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","start_block_id","end_block_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"block_delete"},"start_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"end_block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}}}},{"type":"object","additionalProperties":false,"required":["document_id","command","title"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"set_title"},"title":{"type":"string","minLength":1,"maxLength":255}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","asset_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"image_insert_after"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"asset_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"caption":{"type":"string","maxLength":1000,"pattern":"^[^\\\\r\\\\n]*$"}}},{"type":"object","additionalProperties":false,"required":["document_id","command","block_id","asset_id"],"properties":{"document_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},"command":{"const":"image_replace"},"block_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"asset_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","not":{"const":"0"}},"caption":{"type":"string","maxLength":1000,"pattern":"^[^\\\\r\\\\n]*$"}}}],"description":"One action per operation. Body flags --content/--file are exclusive; --file reads bounded UTF-8 or stdin. Operation JSON and converted block batches are bounded to 256 KiB; converted content allows at most 2048 blocks."},"output_schema":{"type":"object","additionalProperties":false,"required":["semantic_mutation_id","status","duplicate_request"],"properties":{"semantic_mutation_id":{"type":"string"},"status":{"enum":["applied","conflicted"]},"revision_id":{"type":"string"},"history_entry_id":{"type":"string"},"conflict_reason":{"type":"string"},"duplicate_request":{"type":"boolean"},"reason":{"type":"string","minLength":1}},"allOf":[{"if":{"properties":{"duplicate_request":{"const":true}}},"then":{"required":["reason"]},"else":{"not":{"required":["reason"]}}}]},"cli":{"usage":["<document-id> --command <action> [flags]"],"arguments":["<document-id>  Remote Native Document ID."],"options":{"--command":{"description":"Required action: append, str_replace, block_insert_before, block_insert_after, block_replace, block_delete, set_title, image_insert_after, image_replace."},"--content":{"description":"Inline Markdown body; outside code, \\\\n, \\\\t and \\\\\\\\ are decoded. Exclusive with --file, which is never decoded."},"--file":{"description":"Read the UTF-8 body from a regular file or - for stdin."},"--pattern":{"description":"Exact nonempty single-line text for str_replace."},"--pattern-file":{"description":"Read the exact single-line str_replace pattern from a UTF-8 file or - for stdin. Exclusive with --pattern."},"--block-id":{"description":"One real block target or anchor."},"--start-block-id":{"description":"First block of a contiguous sibling range."},"--end-block-id":{"description":"Last block of the same sibling range."},"--title":{"description":"New title for set_title."},"--asset-id":{"description":"Image commands: an Asset of this Document (see docs image put)."},"--caption":{"description":"Image commands: optional one-line caption."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "doctor": {
+    "help": "exit 0
+teamhub doctor [--offline] [flags]
+Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.
+
+Options:
+  --offline  Run local offline diagnostics only without probing TeamHub.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always works offline with zero credentials and never prints token values or secret file paths.
+When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout.
+Examples:
+teamhub doctor --json
+teamhub doctor --offline --json
+teamhub doctor --compact --json
+",
+    "schema": "exit 0
+{"command":["doctor"],"description":"Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"offline":{"type":"boolean","description":"Skip live TeamHub API probing and run local diagnostics only."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","cli_version","node_version","offline_mode","config","capabilities_index","live_probe","api_reachable","policy_mode","read_only_sweep","sandbox_passport_enforced","checks"],"properties":{"status":{"enum":["ok","warn","fail"]},"cli_version":{"type":"string","minLength":1},"node_version":{"type":"string","minLength":1},"offline_mode":{"type":"boolean"},"config":{"type":"object","additionalProperties":false,"required":["configured","source","auth_present","token_kind","base_url_configured","base_url_origin","scope_kind"],"properties":{"configured":{"type":"boolean"},"source":{"enum":["env","file","none"]},"auth_present":{"type":"boolean"},"token_kind":{"enum":["run_token","agent_token","none"]},"base_url_configured":{"type":"boolean"},"base_url_origin":{"anyOf":[{"type":"string"},{"type":"null"}]},"scope_kind":{"anyOf":[{"enum":["room","task","document","thread","look_around"]},{"type":"null"}]}}},"capabilities_index":{"type":"object","additionalProperties":false,"required":["healthy","command_count"],"properties":{"healthy":{"type":"boolean"},"command_count":{"type":"integer","minimum":0}}},"live_probe":{"type":"object","additionalProperties":false,"required":["attempted","api_reachable","policy_mode","read_only_sweep","external_taint","sandbox_passport_enforced","actor_kind","allowed_action_count","error_code"],"properties":{"attempted":{"type":"boolean"},"api_reachable":{"type":"boolean"},"policy_mode":{"anyOf":[{"enum":["default","read_only_sweep"]},{"type":"null"}]},"read_only_sweep":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"external_taint":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"sandbox_passport_enforced":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"actor_kind":{"anyOf":[{"enum":["anotherme","general"]},{"type":"null"}]},"allowed_action_count":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]},"error_code":{"anyOf":[{"type":"string"},{"type":"null"}]}}},"api_reachable":{"type":"boolean"},"policy_mode":{"anyOf":[{"enum":["default","read_only_sweep"]},{"type":"null"}]},"read_only_sweep":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"sandbox_passport_enforced":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","status","summary"],"properties":{"name":{"type":"string","minLength":1},"status":{"enum":["ok","warn","fail"]},"summary":{"type":"string","minLength":1},"next_action":{"enum":["wait_for_approval","retry_with_operation_id","check_capabilities","narrow_scope","switch_context","reauthenticate","fix_arguments","retry_later","inspect_error"]},"suggested_command":{"type":"string"}}}}}},"cli":{"usage":["[--offline] [flags]"],"arguments":[],"options":{"--offline":{"description":"Run local offline diagnostics only without probing TeamHub.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Always works offline with zero credentials and never prints token values or secret file paths.","When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout."]}}
+",
+  },
+  "events tail": {
+    "help": "exit 0
+teamhub events tail [--room-id <id>] [--types <csv>] [--format <ndjson|text>] [--until-idle <dur>] [--max-events <n>] [--timeout <dur>] [--include-heartbeats] [flags]
+Stream real-time sanitized workspace events as NDJSON or single-line text without polling loops.
+
+Options:
+  --room-id <value>  Filter events to one authorized Room ID.
+  --types <value>  Comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+  --format <value>  Line output format: ndjson or text (defaults to ndjson with --json, else readable text).
+  --until-idle <value>  Exit cleanly with code 0 when no non-heartbeat event arrives for this duration (100ms..5m).
+  --max-events <value>  Maximum non-heartbeat events to emit before exiting cleanly (default 100, range 1..500).
+  --timeout <value>  Maximum stream duration before closing cleanly (default 60s, range 1s..5m).
+  --include-heartbeats  Emit heartbeat frames in addition to workspace events (default false).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Emits one self-contained line per event as it arrives; --fields and --compact apply per NDJSON event line.
+Heartbeat frames are suppressed by default and never count toward --max-events or reset --until-idle.
+Examples:
+teamhub events tail --room-id room_one --format ndjson --max-events 10
+teamhub events tail --types message.created,confirmation.updated --until-idle 10s --json --fields seq,type,resource_id,status
+",
+    "schema": "exit 0
+{"command":["events","tail"],"description":"Stream real-time sanitized workspace events as NDJSON or single-line text without polling loops.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Optional Room ID filter; membership is verified fail-closed by TeamHub before streaming."},"types":{"type":"array","minItems":1,"maxItems":5,"items":{"enum":["message.created","run.updated","confirmation.updated","work_item.updated","room.updated"]},"description":"Optional allowlisted event types to stream."},"format":{"enum":["ndjson","text"],"description":"Output line format (defaults to ndjson when --json is set, else readable single-line text)."},"until_idle_ms":{"type":"integer","minimum":100,"maximum":300000,"description":"Exit cleanly with code 0 when no non-heartbeat event arrives for this duration in milliseconds."},"max_events":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum non-heartbeat events to emit before exiting (default 100, range 1..500)."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000,"description":"Maximum stream duration in milliseconds (default 60000, range 1000..300000)."},"include_heartbeats":{"type":"boolean","description":"Emit heartbeat frames on stdout in addition to workspace events (default false)."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["seq","type","occurred_at"],"properties":{"seq":{"type":"integer","minimum":0},"type":{"enum":["message.created","run.updated","confirmation.updated","work_item.updated","room.updated","heartbeat"]},"occurred_at":{"type":"string","format":"date-time"},"room_id":{"type":"string","minLength":1,"maxLength":128},"actor_id":{"type":"string","minLength":1,"maxLength":128},"resource_id":{"type":"string","minLength":1,"maxLength":128},"status":{"type":"string","minLength":1,"maxLength":64},"excerpt":{"type":"string","maxLength":240}}},"cli":{"usage":["[--room-id <id>] [--types <csv>] [--format <ndjson|text>] [--until-idle <dur>] [--max-events <n>] [--timeout <dur>] [--include-heartbeats] [flags]"],"arguments":[],"options":{"--room-id":{"description":"Filter events to one authorized Room ID."},"--types":{"description":"Comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated)."},"--format":{"description":"Line output format: ndjson or text (defaults to ndjson with --json, else readable text)."},"--until-idle":{"description":"Exit cleanly with code 0 when no non-heartbeat event arrives for this duration (100ms..5m)."},"--max-events":{"description":"Maximum non-heartbeat events to emit before exiting cleanly (default 100, range 1..500)."},"--timeout":{"description":"Maximum stream duration before closing cleanly (default 60s, range 1s..5m)."},"--include-heartbeats":{"description":"Emit heartbeat frames in addition to workspace events (default false).","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Emits one self-contained line per event as it arrives; --fields and --compact apply per NDJSON event line.","Heartbeat frames are suppressed by default and never count toward --max-events or reset --until-idle."]}}
+",
+  },
   "feishu-mail archive": {
     "help": "exit 0
 Move a message out of the inbox and keep the message.
@@ -4182,6 +4231,33 @@ Options:
 ",
     "schema": "exit 0
 {"command":["mcp","list"],"description":"List external MCP servers available to this Agent (metadata and masked secret previews only).","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["inherit_shared_mcps","servers"],"properties":{"inherit_shared_mcps":{"type":"boolean"},"servers":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["teamhub mcp list"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "mcp serve": {
+    "help": "exit 0
+teamhub mcp serve [--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]
+Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.
+
+Options:
+  --transport <value>  MCP transport: stdio (default) or loopback http.
+  --host <value>  Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost).
+  --port <value>  Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr).
+  --auth-token <value>  HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set).
+  --read-only  Locally restrict invoke_capability to Tier A read-only commands before any API call.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.
+Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.
+HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store.
+Examples:
+teamhub mcp serve --transport stdio
+teamhub mcp serve --transport stdio --read-only
+TEAMHUB_MCP_AUTH_TOKEN=<token> teamhub mcp serve --transport http --host 127.0.0.1 --port 0
+",
+    "schema": "exit 0
+{"command":["mcp","serve"],"description":"Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"transport":{"enum":["stdio","http"],"description":"MCP transport protocol: stdio (default) or loopback http."},"host":{"enum":["127.0.0.1","::1","localhost"],"description":"Loopback bind host for HTTP transport (default 127.0.0.1; non-loopback hosts are rejected)."},"port":{"type":"integer","minimum":0,"maximum":65535,"description":"Loopback listen port for HTTP transport (0 for ephemeral port, or 1-65535)."},"auth_token":{"type":"string","minLength":8,"maxLength":512,"description":"Bearer token for HTTP transport (8-512 printable ASCII chars; required for http unless TEAMHUB_MCP_AUTH_TOKEN is set)."},"read_only":{"type":"boolean","description":"Locally restrict invoke_capability to Tier A read-only commands only."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["jsonrpc","id"],"properties":{"jsonrpc":{"const":"2.0"},"id":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"null"}]},"result":{"type":"object"},"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"data":{}}}}},"cli":{"usage":["[--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]"],"arguments":[],"options":{"--transport":{"description":"MCP transport: stdio (default) or loopback http."},"--host":{"description":"Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost)."},"--port":{"description":"Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr)."},"--auth-token":{"description":"HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set)."},"--read-only":{"description":"Locally restrict invoke_capability to Tier A read-only commands before any API call.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.","Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.","HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store."]}}
 ",
   },
   "meetings list": {
@@ -6325,9 +6401,30 @@ Options:
 {"command":["profile","skill","publish"],"description":"Publish a deterministic Skill package from an existing folder.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["folder_path"],"properties":{"folder_path":{"type":"string","minLength":1,"description":"Local skill folder containing SKILL.md."}}},"output_schema":{"type":"object","additionalProperties":true,"required":["status","skill_id","name","manifest_version","binding_version","replayed"],"properties":{"status":{"enum":["published","unchanged"]},"skill_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"manifest_version":{"type":"string","minLength":1},"binding_version":{"type":"integer","minimum":1},"replayed":{"type":"boolean"}}},"cli":{"usage":["teamhub profile skill publish [flags]"],"arguments":["<folder>"],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "pulse goals": {
+    "help": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
+",
+    "schema": "exit 0
+{"command":["pulse","goals"],"description":"Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["all","active","paused","achieved","archived"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["goals"],"properties":{"goals":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","outcome","status","health","cadence","contract_locked","contract_revision","progress_percent","checkpoints","boundaries","linked_work_item_ids"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"outcome":{"type":"string"},"status":{"type":"string"},"health":{"type":"string"},"health_reason":{"type":"string"},"cadence":{"type":"string"},"target_date":{"type":"string"},"contract_locked":{"type":"boolean"},"contract_revision":{"type":"integer"},"progress_percent":{"type":"integer"},"checkpoints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","title","kind","verified"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string"},"verified":{"type":"boolean"},"ready_to_verify":{"type":"boolean"},"work_item_id":{"type":"string"},"evidence_note":{"type":"string"}}}},"boundaries":{"type":"object","additionalProperties":false,"properties":{"write_policy":{"type":"string"},"budget_cap":{"type":"string"},"quiet_hours":{"type":"string"},"notes":{"type":"string"}}},"linked_work_item_ids":{"type":"array","items":{"type":"string"}}}}}}},"cli":{"usage":["[--status <all|active|paused|achieved|archived>] [flags]"],"arguments":[],"options":{"--status":{"description":"Filter goals by status: all, active (default), paused, achieved, or archived."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).","Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI."]}}
+",
+  },
   "room archive": {
     "help": "exit 0
-teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
+teamhub room archive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
 Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).
 
 Arguments:
@@ -6335,6 +6432,8 @@ Arguments:
 
 Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -6342,12 +6441,14 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.
 Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room archive room_123 --json
+teamhub room archive room_123 --dry-run --json
+teamhub room archive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room archive --json
 ",
     "schema": "exit 0
-{"command":["room","archive"],"description":"Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":true}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.","Work Rooms, Threads, and active Direct Rooms cannot be archived directly."]}}
+{"command":["room","archive"],"description":"Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":true},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.","Work Rooms, Threads, and active Direct Rooms cannot be archived directly.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift)."]}}
 ",
   },
   "room collaborate": {
@@ -6396,7 +6497,7 @@ Options:
   },
   "room delete": {
     "help": "exit 0
-teamhub room delete <room-id> [--rationale <reason>] [flags]
+teamhub room delete <room-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -6404,6 +6505,8 @@ Arguments:
 
 Options:
   --rationale <value>  Optional short reason shown on the Sponsor confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -6411,11 +6514,13 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.
 Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub room delete room_old --rationale "Project completed and archived" --json
+teamhub room delete room_old --dry-run --json
+teamhub room delete room_old --rationale "Project completed and archived" --expected-version roomv1:0123456789abcdef --json
 ",
     "schema": "exit 0
-{"command":["room","delete"],"description":"Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["room_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<room-id> [--rationale <reason>] [flags]"],"arguments":["<room-id>  Explicit Room ID to permanently delete (never defaults to the current Room)."],"options":{"--rationale":{"description":"Optional short reason shown on the Sponsor confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.","Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card."]}}
+{"command":["room","delete"],"description":"Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["room_id"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","minLength":1,"maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<room-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<room-id>  Explicit Room ID to permanently delete (never defaults to the current Room)."],"options":{"--rationale":{"description":"Optional short reason shown on the Sponsor confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.","Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.","Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU."]}}
 ",
   },
   "room get": {
@@ -6518,7 +6623,7 @@ Options:
   },
   "room unarchive": {
     "help": "exit 0
-teamhub room unarchive [<room-id>] [--room-id <room-id>] [flags]
+teamhub room unarchive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
 Restore an archived Room for its owner (defaults to the current Room).
 
 Arguments:
@@ -6526,23 +6631,27 @@ Arguments:
 
 Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Idempotent: restoring an active Room returns its current state.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room unarchive room_123 --json
+teamhub room unarchive room_123 --dry-run --json
+teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room unarchive --json
 ",
     "schema": "exit 0
-{"command":["room","unarchive"],"description":"Restore an archived Room for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":false}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: restoring an active Room returns its current state."]}}
+{"command":["room","unarchive"],"description":"Restore an archived Room for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["archived"],"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"archived":{"const":false},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Idempotent: restoring an active Room returns its current state.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift)."]}}
 ",
   },
   "room update": {
     "help": "exit 0
-teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]
+teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [--dry-run] [--expected-version <token>] [flags]
 Rename a Room or update its description for its owner (defaults to the current Room).
 
 Arguments:
@@ -6552,18 +6661,22 @@ Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
   --name <value>  New Room display name (1-120 characters).
   --description <value>  New Room description (0-2000 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomupd1:0123456789abcdef --json
 teamhub room update --name "Sprint Planning" --json
 ",
     "schema": "exit 0
-{"command":["room","update"],"description":"Rename a Room or update its description for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","minLength":1,"maxLength":120},"description":{"type":"string","maxLength":2000}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--name":{"description":"New Room display name (1-120 characters)."},"--description":{"description":"New Room description (0-2000 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed."]}}
+{"command":["room","update"],"description":"Rename a Room or update its description for its owner (defaults to the current Room).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","minLength":1,"maxLength":120},"description":{"type":"string","maxLength":2000},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","tenant_id","name","kind","archived","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"name":{"type":"string","maxLength":200},"description":{"type":"string","maxLength":2000},"kind":{"enum":["room","direct","thread"]},"archived":{"type":"boolean"},"archived_at":{"type":"string","format":"date-time"},"parent_room_id":{"type":"string","minLength":1,"maxLength":128},"root_message_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"type":"string","maxLength":32},"channel":{"type":"string","maxLength":64},"participation":{"type":"string","maxLength":32},"created_by":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer":{"type":"object","additionalProperties":false,"required":["id","kind","display_name"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":32},"display_name":{"type":"string","maxLength":200}}},"direct_peer_active":{"type":"boolean"},"direct_peer_archived":{"type":"boolean"},"snapshot_room_seq":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--name":{"description":"New Room display name (1-120 characters)."},"--description":{"description":"New Room description (0-2000 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift)."]}}
 ",
   },
   "routine cancel-run": {
@@ -7876,6 +7989,30 @@ LEARN MORE
 {"command":["video-gen"],"description":"Start a video generation job, look up model prices, or check a job and save its result.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["provider","type","mode"],"properties":{"provider":{"enum":["fal","higgsfield","local"]},"type":{"enum":["image","video"]},"mode":{"enum":["generate","price","job"]},"model":{"type":"string","minLength":1},"parameters":{"type":"object","additionalProperties":true},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["field","path"],"properties":{"field":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}}}},"jobIds":{"type":"array","items":{"type":"string","minLength":1}},"output":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"cursor":{"type":"string","minLength":1},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"anyOf":[{"anyOf":[{"type":"object","additionalProperties":false,"required":["account","models","hasMore","pricingStatus"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"models":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["modelId","outputType"],"properties":{"modelId":{"type":"string","minLength":1},"name":{"type":"string"},"outputType":{"enum":["image","video"]},"description":{"type":"string"},"price":{"type":"object","additionalProperties":false,"required":["unitPrice"],"properties":{"unitPrice":{"type":"number","minimum":0},"unit":{"type":"string"},"currency":{"type":"string"}}},"inputs":{"type":"array","items":{"type":"object","additionalProperties":true}},"outputs":{"type":"array","items":{"type":"object","additionalProperties":true}},"parameters":{"type":"array","items":{"type":"object","additionalProperties":true}},"medias":{"type":"array","items":{"type":"object","additionalProperties":true}},"aspectRatios":{"type":"array","items":{}},"durations":{"type":"array","items":{}},"durationRange":{"type":"object","additionalProperties":true},"supportsUnlimited":{"type":"boolean"},"docsUrl":{"type":"string"}}}},"hasMore":{"type":"boolean"},"nextCursor":{"type":"string","minLength":1},"pricingStatus":{"enum":["available","partial","unavailable"]},"warning":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","requestId","model","status"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"requestId":{"type":"string","minLength":1},"model":{"type":"string","minLength":1},"status":{"enum":["queued","running","completed","failed"]},"queuePosition":{"type":"integer","minimum":0},"error":{"type":"string"},"outputs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string","minLength":1},"contentType":{"type":"string"},"fileName":{"type":"string"},"sizeBytes":{"type":"integer"}}}},"result":{"type":"object","additionalProperties":true},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"},"warning":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","jobs"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"jobs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["jobId","status"],"properties":{"jobId":{"type":"string","minLength":1},"type":{"type":"string"},"model":{"type":"string"},"status":{"enum":["queued","running","completed","failed"]},"error":{"type":"string"},"url":{"type":"string"},"thumbnailUrl":{"type":"string"}}}},"rejected":{"type":"object","additionalProperties":false,"required":[],"properties":{"error":{"type":"string"},"reason":{"type":"string"},"recoveryTool":{"type":"string"}}},"unlimitedChoice":{},"inputs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","mediaId"],"properties":{"source":{"type":"string","minLength":1},"mediaId":{"type":"string","minLength":1}}}},"adjustments":{"type":"object","additionalProperties":true},"warning":{"type":"string"},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["account","requestId","model","status"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"requestId":{"type":"string","minLength":1},"modality":{"enum":["image","video"]},"model":{"type":"string","minLength":1},"status":{"enum":["queued","running","completed","failed"]},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"fps":{"type":"integer","minimum":1},"durationSeconds":{"type":"integer","minimum":1},"numFrames":{"type":"integer","minimum":1},"steps":{"type":"integer","minimum":1},"seed":{"type":"integer","minimum":0},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"contentType":{"type":"string"},"artifactPath":{"type":"string"},"arbiterStrategy":{"enum":["coexist","soft_yield","exclusive_lease"]},"yieldedModels":{"type":"array","items":{"type":"string"}},"yieldReason":{"type":"string"},"durationMs":{"type":"integer","minimum":0},"error":{"type":"string"},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["url","path","sizeBytes","sha256"],"properties":{"url":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sizeBytes":{"type":"integer","minimum":0},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"warning":{"type":"string"}}}},"nextCommand":{"type":"string"},"warning":{"type":"string"}}}]},{"type":"object","additionalProperties":false,"required":["account","result"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"result":{"type":"object","additionalProperties":false,"required":["action","confirmation"],"properties":{"action":{"const":"confirmation_requested"},"confirmation":{"type":"object","additionalProperties":false,"required":["status","interactionId","messageId","roomId"],"properties":{"status":{"const":"pending"},"interactionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1},"roomId":{"type":"string","minLength":1}}}}}}}]},"cli":{"usage":["teamhub video-gen --provider <provider> --model <model-id> (--prompt <text> | --prompt-file <path|->) [flags]","teamhub video-gen --provider <provider> --price [--model <model-id>] [flags]","teamhub video-gen --provider <provider> --model <model-id> --job <job-id> [flags]"],"arguments":[],"options":{"--provider":{"description":"fal, higgsfield, or local; required."},"--model":{"description":"Provider model ID; required for fal/higgsfield generation and job lookup (local defaults to wan2.1-t2v-1.3b)."},"--prompt":{"description":"What to generate; required for generation."},"--prompt-file":{"description":"Read the UTF-8 generation prompt from a file or - for stdin; exclusive with --prompt."},"--price":{"description":"Read model prices without starting a job; --model selects one model and its parameters.","boolean":true},"--job":{"description":"Check an existing job once without submitting again; repeatable for Higgsfield.","repeatable":true},"--set":{"description":"Model parameter as field=value; repeatable. JSON values keep their types.","repeatable":true},"--params-file":{"description":"Read a JSON object of model parameters from a file or - for stdin; preserves nested JSON types."},"--file":{"description":"Reference input as field=local-path; repeatable. Use a fal input field or a Higgsfield media role.","repeatable":true},"--output":{"description":"Where finished results are saved: one to a new file, several to a new directory. Saved by the --job check that finds the job finished; never overwrites."},"--limit":{"description":"Price-list page size, 1-100, default 20."},"--cursor":{"description":"Continue the previous price-list page with the same provider and account."},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Generation with fal or Higgsfield spends the selected connected account's balance. --provider local runs zero-cost Wan2.1-T2V-1.3B MLX short-clip video generation on the user's Local Computer under an ExclusiveLease (unitPrice: 0, no fal/Higgsfield account or paid approval card required; defaults to wan2.1-t2v-1.3b, rejects 14B OOM models).","Generation returns as soon as the provider accepts the job; it does not wait for the result. Run the returned nextCommand later to check the job once; it saves to --output when the job has finished. Never repeat a paid submission after an unknown outcome.","--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.","A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "wait approval": {
+    "help": "exit 0
+teamhub wait approval <request-id> [--timeout <dur>] [--interval <dur>] [flags]
+Wait until a Sponsor confirmation card settles (approved, rejected, cancelled, or expired) without manual polling loops.
+
+Arguments:
+  <request-id>  Confirmation request ID returned by a Tier C exit code 6 receipt.
+
+Options:
+  --timeout <value>  Maximum duration to wait before timing out (default 10m, max 30m).
+  --interval <value>  Initial polling interval with adaptive backoff (default 2s, min 500ms, max 30s).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exits 0 when approved, returns structured non-zero errors on rejected/cancelled/expired/timeout, and composes with --json, --fields, --compact, and --max-tokens.
+Examples:
+teamhub wait approval dec_0123456789abcdef --json
+teamhub wait approval dec_0123456789abcdef --timeout 5m --interval 1s --fields request_id,status,execution_status
+",
+    "schema": "exit 0
+{"command":["wait","approval"],"description":"Wait until a Sponsor confirmation card settles (approved, rejected, cancelled, or expired) without manual polling loops.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["request_id"],"properties":{"request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Confirmation request ID returned by a Tier C pending_confirmation receipt."},"timeout_ms":{"type":"integer","minimum":1,"maximum":1800000,"description":"Maximum wait duration in milliseconds before timing out (default 600000, max 1800000)."},"interval_ms":{"type":"integer","minimum":500,"maximum":30000,"description":"Initial polling interval in milliseconds with adaptive backoff (default 2000, range 500..30000)."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["request_id","action","status","created_at"],"properties":{"request_id":{"type":"string","minLength":1,"maxLength":128},"action":{"type":"string","minLength":1,"maxLength":128},"status":{"enum":["pending","approved","rejected","expired","cancelled"]},"created_at":{"type":"string","format":"date-time"},"decided_at":{"type":"string","format":"date-time"},"expires_at":{"type":"string","format":"date-time"},"execution_status":{"enum":["pending","executing","succeeded","failed","unknown"]},"summary":{"type":"string","maxLength":512}}},"cli":{"usage":["<request-id> [--timeout <dur>] [--interval <dur>] [flags]"],"arguments":["<request-id>  Confirmation request ID returned by a Tier C exit code 6 receipt."],"options":{"--timeout":{"description":"Maximum duration to wait before timing out (default 10m, max 30m)."},"--interval":{"description":"Initial polling interval with adaptive backoff (default 2s, min 500ms, max 30s)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Exits 0 when approved, returns structured non-zero errors on rejected/cancelled/expired/timeout, and composes with --json, --fields, --compact, and --max-tokens."]}}
+",
+  },
   "web config": {
     "help": "exit 0
 teamhub web config [--enabled true|false] [--sources google,bing,baidu] [--free-sources duckduckgo,you|none] [--limit 1-20]
@@ -8191,6 +8328,28 @@ JSON fields of --filters and --filters-file:
 {"command":["webhook","update"],"description":"Update name, target Room/Agent, filters, rate limit, or enabled state of a webhook endpoint.","read_only":false,"input_schema":{"type":"object","required":["webhook_id"],"properties":{"webhook_id":{"type":"string","pattern":"^wh_[a-f0-9]{16,32}$"},"name":{"type":"string","minLength":1,"maxLength":120},"target_room_id":{"type":["string","null"]},"target_agent_id":{"type":["string","null"]},"rate_limit_per_hour":{"type":"integer","minimum":1,"maximum":10000},"enabled":{"type":"boolean"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256},"contains":{"type":"string","minLength":1,"maxLength":512}},"additionalProperties":false},"filter_patch":{"type":"object","properties":{"where":{"type":["array","null"],"items":{"type":"object"}},"pick":{"type":["array","null"],"items":{"type":"string"}},"subject_from":{"type":["string","null"]},"contains":{"type":["string","null"]}},"additionalProperties":false}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","name","ingest_path","adapter","secret_epoch","rate_limit_per_hour","enabled"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"owner_actor_id":{"type":"string"},"name":{"type":"string"},"ingest_path":{"type":"string"},"target_room_id":{"type":"string"},"target_agent_id":{"type":"string"},"adapter":{"enum":["standard","github","sentry","linear","pagerduty","stripe"]},"secret_epoch":{"type":"integer"},"filters":{"type":"object","properties":{"where":{"type":"array","maxItems":32,"items":{"type":"object","required":["path","op"],"properties":{"path":{"type":"string","minLength":1,"maxLength":256},"op":{"enum":["eq","neq","in","contains","exists","not_exists"]},"value":{},"values":{"type":"array","minItems":1,"maxItems":64}},"additionalProperties":false}},"pick":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":256}},"subject_from":{"type":"string","minLength":1,"maxLength":256},"contains":{"type":"string","minLength":1,"maxLength":512}},"additionalProperties":false},"rate_limit_per_hour":{"type":"integer"},"enabled":{"type":"boolean"},"created_by_actor_id":{"type":"string"},"created_at":{"type":"string"},"updated_at":{"type":"string"}}},"cli":{"usage":["teamhub webhook update <hook-id> [flags]"],"arguments":["<hook-id>  Webhook endpoint ID (wh_...)."],"options":{"--name":{"description":"New endpoint name (1-120 characters)."},"--target-room":{"description":"Set target Room ID."},"--clear-target-room":{"description":"Clear the target Room binding.","boolean":true},"--target-agent":{"description":"Set target Agent Actor ID."},"--clear-target-agent":{"description":"Clear the target Agent binding.","boolean":true},"--rate-limit":{"description":"Hourly delivery quota (1-10000)."},"--on":{"description":"Enable the webhook endpoint.","boolean":true},"--off":{"description":"Disable the webhook endpoint.","boolean":true},"--where":{"description":"Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, path:!exists, or \\"headers.x-github-event eq release\\". Repeatable.","repeatable":true},"--pick":{"description":"Dot-separated JSON path to keep in the delivery summary and fenced payload. Repeatable.","repeatable":true},"--subject-from":{"description":"Dot-separated JSON path used to derive a stable folding subject key."},"--contains":{"description":"Optional case-insensitive full-text substring matched against the serialized webhook body (1-512 chars)."},"--filters":{"description":"Declarative filter JSON object ({where, pick, subject_from, contains})."},"--filters-file":{"description":"Read filter JSON from a file or - for stdin."},"--no-contains":{"description":"Clear the full-text contains filter.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "whoami": {
+    "help": "exit 0
+teamhub whoami [--capabilities] [flags]
+Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.
+
+Options:
+  --capabilities  Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.
+Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified.
+Examples:
+teamhub whoami --json
+teamhub whoami --capabilities --json
+teamhub whoami --capabilities --fields actor.kind,policy.mode --compact --json
+",
+    "schema": "exit 0
+{"command":["whoami"],"description":"Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"capabilities":{"type":"boolean","description":"Show detailed policy tiers, restriction reasons, SandboxPassport, and supported output controls."}}},"output_schema":{"type":"object","additionalProperties":false,"required":["actor","policy","sandbox_passport","output_controls"],"properties":{"actor":{"type":"object","additionalProperties":false,"required":["kind","agent_id","tenant_id","task_context","sponsor_bound"],"properties":{"kind":{"enum":["anotherme","general"]},"agent_id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"room_id":{"type":"string","minLength":1,"maxLength":128},"task_context":{"type":"boolean"},"sponsor_bound":{"type":"boolean"}}},"policy":{"type":"object","additionalProperties":false,"required":["mode","read_only_sweep","external_taint","allowed_tiers","allowed_action_count","restricted_reasons"],"properties":{"mode":{"enum":["default","read_only_sweep"]},"read_only_sweep":{"type":"boolean"},"external_taint":{"type":"boolean"},"allowed_tiers":{"type":"array","items":{"enum":["tier_a","tier_b","tier_c","legacy"]}},"allowed_action_count":{"type":"integer","minimum":0},"restricted_reasons":{"type":"array","items":{"enum":["read_only_sweep","external_taint","task_context","general_agent","unbound_sponsor","unbound_human_owner","document_context"]}}}},"sandbox_passport":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["backend","enforced","read_only_sweep","network_mode","writable_scope_labels","denied_categories","git_gateway_repos"],"properties":{"backend":{"enum":["none","seatbelt","landlock","bubblewrap","windows-dacl-job"]},"enforced":{"type":"boolean"},"read_only_sweep":{"type":"boolean"},"network_mode":{"enum":["outbound_allowed","loopback_only","airgap_blocked"]},"writable_scope_labels":{"type":"array","items":{"type":"string"}},"denied_categories":{"type":"array","items":{"type":"string"}},"git_gateway_repos":{"type":"array","items":{"type":"string"}},"degraded_reason":{"enum":["enforcement_unverified","sandbox_unavailable","nested_sandbox","helper_missing","unsupported_kernel","unsupported_os"]}}}]},"output_controls":{"type":"object","additionalProperties":false,"required":["supported_flags"],"properties":{"supported_flags":{"type":"array","items":{"enum":["fields","compact","max_tokens"]}}}}}},"cli":{"usage":["[--capabilities] [flags]"],"arguments":[],"options":{"--capabilities":{"description":"Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.","Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified."]}}
+",
+  },
   "widgets create": {
     "help": "exit 0
 teamhub widgets create --room-id <room-id> --message-id <message-id> --title <title> (--html <fragment> | --html-file <path>) [--size <compact|medium|wide>] [--desktop-pinned] [--summary-json <json>] [--rationale <reason>] [flags]
@@ -8221,7 +8380,7 @@ teamhub widgets create --room-id room_1 --message-id msg_1 --title "Sprint Statu
   },
   "widgets delete": {
     "help": "exit 0
-teamhub widgets delete <widget-id> [--rationale <reason>] [flags]
+teamhub widgets delete <widget-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -8229,17 +8388,21 @@ Arguments:
 
 Options:
   --rationale <value>  Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub widgets delete pwid_123 --rationale "Sprint finished" --json
+teamhub widgets delete pwid_123 --dry-run --json
+teamhub widgets delete pwid_123 --rationale "Sprint finished" --expected-version pwidv1:0123456789abcdef --json
 ",
     "schema": "exit 0
-{"command":["widgets","delete"],"description":"Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["widget_id"],"properties":{"widget_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<widget-id> [--rationale <reason>] [flags]"],"arguments":["<widget-id>  Explicit pinned widget ID to delete."],"options":{"--rationale":{"description":"Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6)."]}}
+{"command":["widgets","delete"],"description":"Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["widget_id"],"properties":{"widget_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<widget-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<widget-id>  Explicit pinned widget ID to delete."],"options":{"--rationale":{"description":"Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).","Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU."]}}
 ",
   },
   "widgets list": {
@@ -8316,7 +8479,7 @@ teamhub wiki annotations add --page projects/lingerx --kind pinned_fact --sectio
   },
   "wiki annotations delete": {
     "help": "exit 0
-teamhub wiki annotations delete <annotation-id> [--rationale <reason>] [flags]
+teamhub wiki annotations delete <annotation-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request Personal Wiki annotation deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -8324,17 +8487,21 @@ Arguments:
 
 Options:
   --rationale <value>  Optional reason displayed on the Sponsor's Wiki annotation confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires explicit Sponsor approval on a cli_action_confirmation card before deleting the annotation (exits with code 6).
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --json
+teamhub wiki annotations delete wanno_123 --dry-run --json
+teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --expected-version wannov1:0123456789abcdef --json
 ",
     "schema": "exit 0
-{"command":["wiki","annotations","delete"],"description":"Request Personal Wiki annotation deletion behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["annotation_id"],"properties":{"annotation_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<annotation-id> [--rationale <reason>] [flags]"],"arguments":["<annotation-id>  Explicit Wiki annotation ID to delete."],"options":{"--rationale":{"description":"Optional reason displayed on the Sponsor's Wiki annotation confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card before deleting the annotation (exits with code 6)."]}}
+{"command":["wiki","annotations","delete"],"description":"Request Personal Wiki annotation deletion behind a Sponsor confirmation card (Tier C, exits with code 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["annotation_id"],"properties":{"annotation_id":{"type":"string","minLength":1,"maxLength":128},"rationale":{"type":"string","minLength":1,"maxLength":240},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<annotation-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<annotation-id>  Explicit Wiki annotation ID to delete."],"options":{"--rationale":{"description":"Optional reason displayed on the Sponsor's Wiki annotation confirmation card (1-240 characters)."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires explicit Sponsor approval on a cli_action_confirmation card before deleting the annotation (exits with code 6).","Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU."]}}
 ",
   },
   "wiki annotations list": {
@@ -8359,7 +8526,7 @@ teamhub wiki annotations list --page projects/lingerx --json
   },
   "wiki annotations update": {
     "help": "exit 0
-teamhub wiki annotations update <annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [flags]
+teamhub wiki annotations update <annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [--dry-run] [--expected-version <token>] [flags]
 Update an existing Personal Wiki annotation's kind, target section, or content.
 
 Arguments:
@@ -8370,17 +8537,21 @@ Options:
   --section <value>  Updated target Markdown section heading (0-200 characters; pass empty string to clear).
   --content <value>  Updated annotation body text (1-2000 characters).
   --content-file <value>  Read updated annotation content from a UTF-8 file or - for stdin.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Provide at least one of --kind, --section, --content, or --content-file.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --json
+teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --dry-run --json
+teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --expected-version wannov1:0123456789abcdef --json
 ",
     "schema": "exit 0
-{"command":["wiki","annotations","update"],"description":"Update an existing Personal Wiki annotation's kind, target section, or content.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["annotation_id"],"properties":{"annotation_id":{"type":"string","minLength":1,"maxLength":128},"kind":{"enum":["pinned_fact","correction","archive_exclude"]},"target_section":{"type":"string","maxLength":200},"content":{"type":"string","minLength":1,"maxLength":2000}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","owner_actor_id","page_key","kind","target_section","content","created_by_actor_id","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"owner_actor_id":{"type":"string","minLength":1,"maxLength":128},"page_key":{"type":"string","minLength":1,"maxLength":512},"kind":{"enum":["pinned_fact","correction","archive_exclude"]},"target_section":{"type":"string","maxLength":200},"content":{"type":"string","minLength":1,"maxLength":2000},"created_by_actor_id":{"type":"string","minLength":1,"maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["<annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [flags]"],"arguments":["<annotation-id>  Existing Wiki annotation ID to update."],"options":{"--kind":{"description":"Updated annotation kind: pinned_fact, correction, or archive_exclude."},"--section":{"description":"Updated target Markdown section heading (0-200 characters; pass empty string to clear)."},"--content":{"description":"Updated annotation body text (1-2000 characters)."},"--content-file":{"description":"Read updated annotation content from a UTF-8 file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Provide at least one of --kind, --section, --content, or --content-file."]}}
+{"command":["wiki","annotations","update"],"description":"Update an existing Personal Wiki annotation's kind, target section, or content.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["annotation_id"],"properties":{"annotation_id":{"type":"string","minLength":1,"maxLength":128},"kind":{"enum":["pinned_fact","correction","archive_exclude"]},"target_section":{"type":"string","maxLength":200},"content":{"type":"string","minLength":1,"maxLength":2000},"dry_run":{"type":"boolean","description":"When true, authorize and return a canonical dry-run plan without mutating state or creating a confirmation card."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Optimistic-concurrency state version token from a prior --dry-run plan."}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","tenant_id","owner_actor_id","page_key","kind","target_section","content","created_by_actor_id","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"owner_actor_id":{"type":"string","minLength":1,"maxLength":128},"page_key":{"type":"string","minLength":1,"maxLength":512},"kind":{"enum":["pinned_fact","correction","archive_exclude"]},"target_section":{"type":"string","maxLength":200},"content":{"type":"string","minLength":1,"maxLength":2000},"created_by_actor_id":{"type":"string","minLength":1,"maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},{"type":"object","additionalProperties":false,"required":["dry_run","action","tier","requires_confirmation","affected_count","expected_state_version","risk_flags","frozen_diff"],"properties":{"dry_run":{"const":true,"description":"Always true on a canonical dry-run execution plan."},"action":{"type":"string","minLength":1,"maxLength":128,"description":"Authoritative server_action key from TeamHub actionPolicyTable."},"tier":{"enum":["B","C"],"description":"Security tier of the planned write operation (Tier B bounded write or Tier C Sponsor-confirmed write)."},"requires_confirmation":{"type":"boolean","description":"True when applying this change opens a Sponsor cli_action_confirmation card."},"affected_count":{"type":"integer","minimum":0,"description":"Number of records that would be mutated by real execution."},"expected_state_version":{"type":"string","minLength":1,"maxLength":256,"description":"Deterministic state version token to pass via --expected-version on apply."},"risk_flags":{"type":"array","maxItems":16,"items":{"enum":["destructive","irreversible","confirmation_required","multi_item","archive_state_change","security_downgrade","external_side_effect","metadata_change"]},"description":"Sanitized machine-readable risk codes for this plan."},"frozen_diff":{"type":"object","additionalProperties":false,"required":["resource_type","target_id","summary","changes"],"properties":{"resource_type":{"type":"string","minLength":1,"maxLength":64},"target_id":{"type":"string","minLength":1,"maxLength":128},"target_name":{"type":"string","maxLength":200},"state_before":{"type":"string","maxLength":64},"state_after":{"type":"string","maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":320},"changes":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["field"],"properties":{"field":{"type":"string","minLength":1,"maxLength":64},"before":{"type":"string","maxLength":240},"after":{"type":"string","maxLength":240}}}}}}}}]},"cli":{"usage":["<annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [--dry-run] [--expected-version <token>] [flags]"],"arguments":["<annotation-id>  Existing Wiki annotation ID to update."],"options":{"--kind":{"description":"Updated annotation kind: pinned_fact, correction, or archive_exclude."},"--section":{"description":"Updated target Markdown section heading (0-200 characters; pass empty string to clear)."},"--content":{"description":"Updated annotation body text (1-2000 characters)."},"--content-file":{"description":"Read updated annotation content from a UTF-8 file or - for stdin."},"--dry-run":{"description":"Plan and verify the change without mutating data or creating a confirmation card.","boolean":true},"--expected-version":{"description":"Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Provide at least one of --kind, --section, --content, or --content-file.","Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift)."]}}
 ",
   },
   "wiki export-garden": {
@@ -8755,6 +8926,8 @@ Commands:
   computer
   crew
   docs
+  doctor
+  events
   feishu-mail
   figma
   gcal
@@ -8778,6 +8951,7 @@ Commands:
   privacy
   proactive
   profile
+  pulse
   room
   routine
   side-chat
@@ -8788,8 +8962,10 @@ Commands:
   task
   tracking-items
   video-gen
+  wait
   web
   webhook
+  whoami
   widgets
   wiki
   work-item
@@ -10417,6 +10593,45 @@ Options:
 Examples:
 teamhub docs file get document_example block_proposal -o ./proposal.pdf
 ",
+  "doctor": "exit 0
+teamhub doctor [--offline] [flags]
+Run safe offline environment diagnostics and optional live TeamHub capability probing without exposing secrets.
+
+Options:
+  --offline  Run local offline diagnostics only without probing TeamHub.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Always works offline with zero credentials and never prints token values or secret file paths.
+When credentials and base URL are configured (unless --offline is passed), probes GET /api/agent/v1/whoami/capabilities with a short timeout.
+Examples:
+teamhub doctor --json
+teamhub doctor --offline --json
+teamhub doctor --compact --json
+",
+  "events": "exit 0
+teamhub events tail [--room-id <id>] [--types <csv>] [--format <ndjson|text>] [--until-idle <dur>] [--max-events <n>] [--timeout <dur>] [--include-heartbeats] [flags]
+Stream real-time sanitized workspace events as NDJSON or single-line text without polling loops.
+
+Options:
+  --room-id <value>  Filter events to one authorized Room ID.
+  --types <value>  Comma-separated allowlisted event types (message.created,run.updated,confirmation.updated,work_item.updated,room.updated).
+  --format <value>  Line output format: ndjson or text (defaults to ndjson with --json, else readable text).
+  --until-idle <value>  Exit cleanly with code 0 when no non-heartbeat event arrives for this duration (100ms..5m).
+  --max-events <value>  Maximum non-heartbeat events to emit before exiting cleanly (default 100, range 1..500).
+  --timeout <value>  Maximum stream duration before closing cleanly (default 60s, range 1s..5m).
+  --include-heartbeats  Emit heartbeat frames in addition to workspace events (default false).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Emits one self-contained line per event as it arrives; --fields and --compact apply per NDJSON event line.
+Heartbeat frames are suppressed by default and never count toward --max-events or reset --until-idle.
+Examples:
+teamhub events tail --room-id room_one --format ndjson --max-events 10
+teamhub events tail --types message.created,confirmation.updated --until-idle 10s --json --fields seq,type,resource_id,status
+",
   "feishu-mail": "exit 0
 feishu-mail common operations.
 
@@ -10742,6 +10957,27 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+
+teamhub mcp serve [--transport <stdio|http>] [--host <127.0.0.1|::1|localhost>] [--port <0..65535>] [--auth-token <token>] [--read-only]
+Run the unified local MCP server over stdio or loopback HTTP with 3 progressive-discovery meta-tools and read-only linger:// resources.
+
+Options:
+  --transport <value>  MCP transport: stdio (default) or loopback http.
+  --host <value>  Loopback bind address for HTTP transport (default 127.0.0.1; only 127.0.0.1, ::1, or localhost).
+  --port <value>  Loopback listen port for HTTP transport (default 0 for ephemeral, or 1-65535; bound URL printed to stderr).
+  --auth-token <value>  HTTP Bearer token (8-512 printable ASCII chars; required for --transport http unless TEAMHUB_MCP_AUTH_TOKEN is set).
+  --read-only  Locally restrict invoke_capability to Tier A read-only commands before any API call.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exposes exactly 3 progressive-discovery tools (discover_capabilities, describe_capability, invoke_capability) and read-only linger:// resources.
+Stdio mode emits strictly line-delimited JSON-RPC 2.0 frames on stdout; diagnostics go to stderr only.
+HTTP mode binds strictly to loopback interfaces and enforces Bearer auth (timingSafeEqual), Host/Origin checks, 1 MiB body limit, and Cache-Control: no-store.
+Examples:
+teamhub mcp serve --transport stdio
+teamhub mcp serve --transport stdio --read-only
+TEAMHUB_MCP_AUTH_TOKEN=<token> teamhub mcp serve --transport http --host 127.0.0.1 --port 0
 ",
   "meetings": "exit 0
 teamhub meetings list [flags]
@@ -11817,6 +12053,22 @@ Options:
   -h  Show help.
   --schema  Show offline input and output schemas.
 ",
+  "pulse": "exit 0
+teamhub pulse goals [--status <all|active|paused|achieved|archived>] [flags]
+Read your Sponsor's Personal Goals, host-locked acceptance checkpoints, and execution boundaries (read-only; AnotherMe only).
+
+Options:
+  --status <value>  Filter goals by status: all, active (default), paused, achieved, or archived.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Read-only AnotherMe query backed by POST /api/agent/v1/personal-pulse/goals/query (queryAgentPersonalGoals).
+Creating, editing, locking, or deleting Personal Goals remains strictly human-only in the UI.
+Examples:
+teamhub pulse goals --json
+teamhub pulse goals --status all --json
+",
   "room": "exit 0
 teamhub room create [flags]
 Create a collaboration Room with its members and first message; your sponsor owns it.
@@ -11918,7 +12170,7 @@ Examples:
 teamhub room get --json
 teamhub room get room_123 --json
 
-teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [flags]
+teamhub room update [<room-id>] [--room-id <room-id>] [--name <name>] [--description <desc>] [--dry-run] [--expected-version <token>] [flags]
 Rename a Room or update its description for its owner (defaults to the current Room).
 
 Arguments:
@@ -11928,17 +12180,21 @@ Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
   --name <value>  New Room display name (1-120 characters).
   --description <value>  New Room description (0-2000 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires Room owner authority; Direct Rooms, Channel Rooms, and Threads cannot have their metadata changed.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --dry-run --json
+teamhub room update room_123 --name "Release Ops" --description "Daily release checklist" --expected-version roomupd1:0123456789abcdef --json
 teamhub room update --name "Sprint Planning" --json
 
-teamhub room archive [<room-id>] [--room-id <room-id>] [flags]
+teamhub room archive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
 Archive a Room for its owner so it becomes read-only and leaves the active list (defaults to the current Room).
 
 Arguments:
@@ -11946,6 +12202,8 @@ Arguments:
 
 Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -11953,11 +12211,13 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Idempotent: archiving an already-archived Room preserves its original archived_at timestamp.
 Work Rooms, Threads, and active Direct Rooms cannot be archived directly.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room archive room_123 --json
+teamhub room archive room_123 --dry-run --json
+teamhub room archive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room archive --json
 
-teamhub room unarchive [<room-id>] [--room-id <room-id>] [flags]
+teamhub room unarchive [<room-id>] [--room-id <room-id>] [--dry-run] [--expected-version <token>] [flags]
 Restore an archived Room for its owner (defaults to the current Room).
 
 Arguments:
@@ -11965,17 +12225,21 @@ Arguments:
 
 Options:
   --room-id <value>  Target Room ID (defaults to the current Room context).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Idempotent: restoring an active Room returns its current state.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub room unarchive room_123 --json
+teamhub room unarchive room_123 --dry-run --json
+teamhub room unarchive room_123 --expected-version roomarc1:0123456789abcdef --json
 teamhub room unarchive --json
 
-teamhub room delete <room-id> [--rationale <reason>] [flags]
+teamhub room delete <room-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request irreversible Room deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -11983,6 +12247,8 @@ Arguments:
 
 Options:
   --rationale <value>  Optional short reason shown on the Sponsor confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
@@ -11990,8 +12256,10 @@ Options:
   --operation-id <value>  Stable operation identity for recovery.
 Always requires explicit Sponsor approval via a cli_action_confirmation card and exits with code 6.
 Pre-flight checks reject non-owners, Work Rooms, Threads, active Direct/Channel Rooms, and Rooms with pending creation cards before posting a card.
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub room delete room_old --rationale "Project completed and archived" --json
+teamhub room delete room_old --dry-run --json
+teamhub room delete room_old --rationale "Project completed and archived" --expected-version roomv1:0123456789abcdef --json
 ",
   "routine": "exit 0
 teamhub routine trigger-options
@@ -12807,6 +13075,25 @@ LEARN MORE
   teamhub  --help
   teamhub video-gen --schema --json
 ",
+  "wait": "exit 0
+teamhub wait approval <request-id> [--timeout <dur>] [--interval <dur>] [flags]
+Wait until a Sponsor confirmation card settles (approved, rejected, cancelled, or expired) without manual polling loops.
+
+Arguments:
+  <request-id>  Confirmation request ID returned by a Tier C exit code 6 receipt.
+
+Options:
+  --timeout <value>  Maximum duration to wait before timing out (default 10m, max 30m).
+  --interval <value>  Initial polling interval with adaptive backoff (default 2s, min 500ms, max 30s).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Exits 0 when approved, returns structured non-zero errors on rejected/cancelled/expired/timeout, and composes with --json, --fields, --compact, and --max-tokens.
+Examples:
+teamhub wait approval dec_0123456789abcdef --json
+teamhub wait approval dec_0123456789abcdef --timeout 5m --interval 1s --fields request_id,status,execution_status
+",
   "web": "exit 0
 web common operations.
 
@@ -12847,6 +13134,23 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub webhook create --help
+",
+  "whoami": "exit 0
+teamhub whoami [--capabilities] [flags]
+Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported output controls.
+
+Options:
+  --capabilities  Show detailed policy tiers, restriction reasons, SandboxPassport, and output controls.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Strictly scoped to the caller's own authenticated Agent credential; never accepts tenant or account overrides.
+Always responds with Cache-Control: no-store and fails closed to sandbox_passport: null when local enforcement cannot be verified.
+Examples:
+teamhub whoami --json
+teamhub whoami --capabilities --json
+teamhub whoami --capabilities --fields actor.kind,policy.mode --compact --json
 ",
   "widgets": "exit 0
 teamhub widgets list [--include-html] [flags]
@@ -12907,7 +13211,7 @@ Requires explicit Sponsor confirmation with TOCTOU state verification (exits wit
 Examples:
 teamhub widgets update pwid_123 --size wide --desktop-pinned --rationale "Monitor release metrics" --json
 
-teamhub widgets delete <widget-id> [--rationale <reason>] [flags]
+teamhub widgets delete <widget-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request irreversible deletion of a pinned live card behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -12915,14 +13219,18 @@ Arguments:
 
 Options:
   --rationale <value>  Optional reason shown on the Sponsor widget deletion confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires explicit Sponsor approval on a cli_action_confirmation card with TOCTOU verification (exits with code 6).
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub widgets delete pwid_123 --rationale "Sprint finished" --json
+teamhub widgets delete pwid_123 --dry-run --json
+teamhub widgets delete pwid_123 --rationale "Sprint finished" --expected-version pwidv1:0123456789abcdef --json
 ",
   "wiki": "exit 0
 teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]
@@ -13117,7 +13425,7 @@ Scoped strictly to your Sponsor's Personal Wiki; capped at 1000 annotations per 
 Examples:
 teamhub wiki annotations add --page projects/lingerx --kind pinned_fact --section "Architecture" --content "Always use Thin Agent API Facade." --json
 
-teamhub wiki annotations update <annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [flags]
+teamhub wiki annotations update <annotation-id> [--kind <pinned_fact|correction|archive_exclude>] [--section <heading>] [--content <text> | --content-file <path>] [--dry-run] [--expected-version <token>] [flags]
 Update an existing Personal Wiki annotation's kind, target section, or content.
 
 Arguments:
@@ -13128,16 +13436,20 @@ Options:
   --section <value>  Updated target Markdown section heading (0-200 characters; pass empty string to clear).
   --content <value>  Updated annotation body text (1-2000 characters).
   --content-file <value>  Read updated annotation content from a UTF-8 file or - for stdin.
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Provide at least one of --kind, --section, --content, or --content-file.
+Supports Plan -> Verify -> Apply via --dry-run and --expected-version (returns HTTP 409 version_conflict on state drift).
 Examples:
-teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --json
+teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --dry-run --json
+teamhub wiki annotations update wanno_123 --content "Confirmed production invariant." --expected-version wannov1:0123456789abcdef --json
 
-teamhub wiki annotations delete <annotation-id> [--rationale <reason>] [flags]
+teamhub wiki annotations delete <annotation-id> [--rationale <reason>] [--dry-run] [--expected-version <token>] [flags]
 Request Personal Wiki annotation deletion behind a Sponsor confirmation card (Tier C, exits with code 6).
 
 Arguments:
@@ -13145,14 +13457,18 @@ Arguments:
 
 Options:
   --rationale <value>  Optional reason displayed on the Sponsor's Wiki annotation confirmation card (1-240 characters).
+  --dry-run  Plan and verify the change without mutating data or creating a confirmation card.
+  --expected-version <value>  Require live state to match the expected_state_version token from a prior --dry-run plan (fails with HTTP 409 version_conflict on drift).
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 Requires explicit Sponsor approval on a cli_action_confirmation card before deleting the annotation (exits with code 6).
+Use --dry-run to inspect the deletion plan and state version without creating a confirmation card (exits with code 0); pass --expected-version on apply to enforce TOCTOU.
 Examples:
-teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --json
+teamhub wiki annotations delete wanno_123 --dry-run --json
+teamhub wiki annotations delete wanno_123 --rationale "Superseded by newer ADR" --expected-version wannov1:0123456789abcdef --json
 ",
   "work-item": "exit 0
 teamhub work-item list [--state open|in_progress|waiting|resolved] [--kind issue|task] [--parent <id>] [--archived] [--limit <n>] [--cursor <token>]

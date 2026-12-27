@@ -834,3 +834,168 @@ export function isAllowedHostHeader(
 
   return false;
 }
+
+export type ListenerAddressFamily = "ipv4" | "ipv6" | "dual";
+
+const IPV6_UNAVAILABLE_ERRNOS = new Set([
+  "EAFNOSUPPORT",
+  "EADDRNOTAVAIL",
+  "EPROTONOSUPPORT",
+  "EINVAL",
+]);
+
+function stripIpBrackets(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+}
+
+export function isIpv6WildcardHost(host: string): boolean {
+  const bare = stripIpBrackets(host).toLowerCase();
+  if (!net.isIPv6(bare)) return false;
+  if (bare === "::") return true;
+  const parts = bare.split("::");
+  if (parts.length === 2) {
+    const left = parts[0] ? parts[0].split(":") : [];
+    const right = parts[1] ? parts[1].split(":") : [];
+    return [...left, ...right].every((group) => /^0{1,4}$/u.test(group));
+  }
+  const groups = bare.split(":");
+  return (
+    groups.length === 8 && groups.every((group) => /^0{1,4}$/u.test(group))
+  );
+}
+
+export function isIpv6UnavailableError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || !("code" in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && IPV6_UNAVAILABLE_ERRNOS.has(code);
+}
+
+/**
+ * Resolves the effective listener address family for a bound (or configured)
+ * bind host. An omitted bind host uses dual-stack `::` (falling back to
+ * `0.0.0.0` only when IPv6 is unavailable on the host).
+ */
+export function resolveListenerAddressFamily(
+  bindHost: string | undefined,
+  boundAddress?: { readonly address?: string; readonly family?: string } | null,
+  ipv6Only = false,
+): ListenerAddressFamily {
+  const address = boundAddress?.address ?? bindHost?.trim();
+  if (!address) return "dual";
+  const bare = stripIpBrackets(address);
+  if (isIpv6WildcardHost(bare)) {
+    return ipv6Only ? "ipv6" : "dual";
+  }
+  if (net.isIPv6(bare) || boundAddress?.family === "IPv6") {
+    return "ipv6";
+  }
+  if (net.isIPv4(bare) || boundAddress?.family === "IPv4") {
+    return "ipv4";
+  }
+  return "dual";
+}
+
+/**
+ * Returns whether an advertised host (IPv4 literal, IPv6 literal, or DNS name)
+ * is reachable on a listener bound to the given address family.
+ */
+export function isHostCompatibleWithListenerFamily(
+  host: string,
+  family: ListenerAddressFamily,
+): boolean {
+  if (family === "dual") return true;
+  const bare = stripIpBrackets(host);
+  if (!bare) return false;
+  if (net.isIPv6(bare)) return family === "ipv6";
+  if (net.isIPv4(bare)) return family === "ipv4";
+  return true;
+}
+
+export interface DualStackListenServer {
+  once(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "listening", listener: () => void): unknown;
+  off(event: "error", listener: (error: Error) => void): unknown;
+  off(event: "listening", listener: () => void): unknown;
+  listen(port: number, host: string, listeningListener?: () => void): unknown;
+  address(): string | net.AddressInfo | null;
+}
+
+/**
+ * Binds a TCP/HTTP(S) server with dual-stack IPv6+IPv4 (`::`, default
+ * `ipv6Only: false`) when no explicit `bindHost` is requested, falling back
+ * cleanly to `0.0.0.0` only if the host does not support IPv6 sockets.
+ * Explicit `bindHost` values are honored verbatim without fallback.
+ */
+export async function listenWithDualStackFallback(
+  server: DualStackListenServer,
+  options: {
+    readonly port: number;
+    readonly bindHost?: string;
+    readonly onIpv6Fallback?: (error: Error) => void;
+  },
+): Promise<{
+  readonly port: number;
+  readonly bindHost: string;
+  readonly family: ListenerAddressFamily;
+}> {
+  const attempt = (
+    port: number,
+    host: string,
+  ): Promise<net.AddressInfo | null> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      const onError = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        if (settled) return;
+        settled = true;
+        server.off("error", onError);
+        server.off("listening", onListening);
+        const addr = server.address();
+        resolve(addr && typeof addr === "object" ? addr : null);
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, host, onListening);
+    });
+
+  const explicitBindHost = options.bindHost?.trim() || undefined;
+  if (explicitBindHost !== undefined) {
+    const bare = stripIpBrackets(explicitBindHost);
+    const addr = await attempt(options.port, bare);
+    return {
+      port: addr?.port ?? options.port,
+      bindHost: addr?.address ?? bare,
+      family: resolveListenerAddressFamily(bare, addr, false),
+    };
+  }
+
+  try {
+    const addr = await attempt(options.port, "::");
+    return {
+      port: addr?.port ?? options.port,
+      bindHost: addr?.address ?? "::",
+      family: resolveListenerAddressFamily("::", addr, false),
+    };
+  } catch (error) {
+    if (!isIpv6UnavailableError(error)) {
+      throw error;
+    }
+    options.onIpv6Fallback?.(
+      error instanceof Error ? error : new Error(String(error)),
+    );
+    const addr = await attempt(options.port, "0.0.0.0");
+    return {
+      port: addr?.port ?? options.port,
+      bindHost: addr?.address ?? "0.0.0.0",
+      family: resolveListenerAddressFamily("0.0.0.0", addr, false),
+    };
+  }
+}
