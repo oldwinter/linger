@@ -444,6 +444,11 @@
         "GIT_CONFIG_NOSYSTEM",
         "LINGER_GIT_GATEWAY_AUTH_HEADER_FILE"
       ]
+    },
+    "daemon-test-gorace": {
+      "owner": "out-of-env",
+      "description": "Go race detector runtime option (GORACE) read only by the test-only helper apps/computer/local-daemon/internal/testgorace to propagate atexit_sleep_ms=0 into sanitized fake os.Executable() test subprocesses without altering production environment sanitizers. Not part of .env.",
+      "names": ["GORACE"]
     }
   }
 }
