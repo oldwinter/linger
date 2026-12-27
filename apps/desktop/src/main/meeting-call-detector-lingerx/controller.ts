@@ -40,6 +40,7 @@ const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const COUNTDOWN_TICK_MS = 1_000;
 const AUTO_STOP_TICK_MS = 1_000;
 const ATTRIBUTION_TEARDOWN_DRAIN_MS = 50;
+const CAPABILITY_STOP_DRAIN_MS = 500;
 
 function raceWithAbort<T>(
   promise: Promise<T>,
@@ -245,6 +246,7 @@ export class MeetingCallDetectorController implements Module {
   #pendingPollPromise: Promise<MeetingCallDetectorStateSnapshot> | null = null;
   #activeProbeAbort: AbortController | null = null;
   #activeProbePromise: Promise<void> | null = null;
+  #activeCapabilityPromise: Promise<void> | null = null;
   #activeAttribution: ActiveAttributionLookup | null = null;
   #attributionGeneration = 0;
   readonly #trackedAttributionTasks = new Set<TrackedAttributionTask>();
@@ -256,6 +258,7 @@ export class MeetingCallDetectorController implements Module {
   #subscriptionsEpoch: number | null = null;
   #activeStartSession: ActiveStartSession | null = null;
   #probeDisposePromise: Promise<void> | null = null;
+  readonly #disposeAbort = new AbortController();
   #disposePromise: Promise<void> | null = null;
   #disposed = false;
 
@@ -454,17 +457,37 @@ export class MeetingCallDetectorController implements Module {
   ): Promise<void> {
     const myEpoch = session.epoch;
     const startAbort = session.abortController;
-    if (
-      this.#disposed ||
-      myEpoch !== this.#lifecycleEpoch ||
-      startAbort.signal.aborted ||
-      session.waiters.size === 0
-    ) {
+    const isStillActive = (): boolean =>
+      !this.#disposed &&
+      myEpoch === this.#lifecycleEpoch &&
+      !startAbort.signal.aborted &&
+      session.waiters.size > 0;
+
+    if (!isStillActive()) {
       return;
     }
     if (this.#started) {
       return;
     }
+
+    // Collect subscriptions strictly in a per-start local array and check
+    // cancellation after EVERY step so a synchronous abort/stop/dispose inside
+    // any subscribe() call immediately drains all registered handles without
+    // continuing registration or touching a newer start's subscriptions.
+    const localUnsubs: (() => void)[] = [];
+    const drainLocalUnsubs = (): void => {
+      for (const off of localUnsubs.splice(0)) {
+        try {
+          off();
+        } catch {
+          // Ignore unsubscribe failures on rollback.
+        }
+      }
+    };
+    const rollbackThisStart = (): void => {
+      drainLocalUnsubs();
+      this.#rollbackFailedStart(myEpoch);
+    };
 
     try {
       this.#ctx = ctx;
@@ -476,8 +499,17 @@ export class MeetingCallDetectorController implements Module {
       this.#dictationActive =
         this.#dictationMonitor?.isGlobalDictationActive() ?? false;
 
+      if (!this.#collectStartSubscriptions(ctx, localUnsubs, isStillActive)) {
+        rollbackThisStart();
+        return;
+      }
+
+      // Publish the collected subscriptions only after all steps succeeded and
+      // this start attempt is still active.
+      this.#clearSubscriptions();
+      this.#subscriptionsEpoch = myEpoch;
+      this.#unsubscribe.push(...localUnsubs.splice(0));
       session.registered = true;
-      this.#registerSubscriptions(ctx, myEpoch);
 
       let rawCapability: Promise<MeetingCallDetectorPlatformCapability>;
       try {
@@ -489,6 +521,17 @@ export class MeetingCallDetectorController implements Module {
           error instanceof Error ? error : new Error(String(error)),
         );
       }
+      const settledCapability = rawCapability
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+        .finally(() => {
+          if (this.#activeCapabilityPromise === settledCapability) {
+            this.#activeCapabilityPromise = null;
+          }
+        });
+      this.#activeCapabilityPromise = settledCapability;
 
       try {
         const capOutcome = await raceWithAbort(
@@ -496,18 +539,13 @@ export class MeetingCallDetectorController implements Module {
           startAbort.signal,
         );
         if (capOutcome.aborted) {
-          this.#rollbackFailedStart(myEpoch);
+          rollbackThisStart();
           return;
         }
         this.#capability = capOutcome.value;
       } catch {
-        if (
-          this.#disposed ||
-          myEpoch !== this.#lifecycleEpoch ||
-          startAbort.signal.aborted ||
-          session.waiters.size === 0
-        ) {
-          this.#rollbackFailedStart(myEpoch);
+        if (!isStillActive()) {
+          rollbackThisStart();
           return;
         }
         this.#capability = {
@@ -518,13 +556,8 @@ export class MeetingCallDetectorController implements Module {
         };
       }
 
-      if (
-        this.#disposed ||
-        myEpoch !== this.#lifecycleEpoch ||
-        startAbort.signal.aborted ||
-        session.waiters.size === 0
-      ) {
-        this.#rollbackFailedStart(myEpoch);
+      if (!isStillActive()) {
+        rollbackThisStart();
         return;
       }
 
@@ -532,14 +565,8 @@ export class MeetingCallDetectorController implements Module {
       this.#syncLifecycleState();
       this.#emitState();
 
-      if (
-        this.#disposed ||
-        !this.#started ||
-        myEpoch !== this.#lifecycleEpoch ||
-        startAbort.signal.aborted ||
-        session.waiters.size === 0
-      ) {
-        this.#rollbackFailedStart(myEpoch);
+      if (!this.#started || !isStillActive()) {
+        rollbackThisStart();
         return;
       }
 
@@ -555,11 +582,10 @@ export class MeetingCallDetectorController implements Module {
         void this.pollNow();
       }
     } catch (error) {
-      if (session.registered) {
-        this.#rollbackFailedStart(myEpoch);
-      }
+      rollbackThisStart();
       throw error;
     } finally {
+      drainLocalUnsubs();
       session.finalizing = false;
       this.#detachStartWaiterListeners(session);
       if (this.#activeStartSession === session) {
@@ -568,42 +594,79 @@ export class MeetingCallDetectorController implements Module {
     }
   }
 
-  #registerSubscriptions(ctx: ModuleContext, epoch: number): void {
-    this.#clearSubscriptions();
-    this.#subscriptionsEpoch = epoch;
+  #collectStartSubscriptions(
+    ctx: ModuleContext,
+    localUnsubs: (() => void)[],
+    isStillActive: () => boolean,
+  ): boolean {
+    const registerStep = (subscribeFn: () => () => void): boolean => {
+      if (!isStillActive()) return false;
+      const off = subscribeFn();
+      localUnsubs.push(off);
+      return isStillActive();
+    };
 
     if (this.#recordingMonitor?.subscribe) {
-      this.#unsubscribe.push(
-        this.#recordingMonitor.subscribe((active) => {
-          this.#handleExternalRecordingChange(active);
-        }),
+      const subscribe = this.#recordingMonitor.subscribe.bind(
+        this.#recordingMonitor,
       );
+      if (
+        !registerStep(() =>
+          subscribe((active) => {
+            this.#handleExternalRecordingChange(active);
+          }),
+        )
+      ) {
+        return false;
+      }
     }
     if (this.#dictationMonitor?.subscribe) {
-      this.#unsubscribe.push(
-        this.#dictationMonitor.subscribe((active) => {
-          this.#handleDictationChange(active);
-        }),
+      const subscribe = this.#dictationMonitor.subscribe.bind(
+        this.#dictationMonitor,
       );
+      if (
+        !registerStep(() =>
+          subscribe((active) => {
+            this.#handleDictationChange(active);
+          }),
+        )
+      ) {
+        return false;
+      }
     }
     if (this.#screenMonitor) {
-      this.#unsubscribe.push(
-        this.#screenMonitor.subscribe((event) => {
-          this.#handleScreenEvent(event);
-        }),
-      );
+      const subscribe = this.#screenMonitor.subscribe.bind(this.#screenMonitor);
+      if (
+        !registerStep(() =>
+          subscribe((event) => {
+            this.#handleScreenEvent(event);
+          }),
+        )
+      ) {
+        return false;
+      }
     }
-
-    this.#unsubscribe.push(
-      ctx.bus.on("meeting-recording.changed", (active) => {
-        this.#handleExternalRecordingChange(active);
-      }),
-      ctx.bus.on("global-dictation.changed", (snapshot) => {
-        const busy =
-          snapshot.state === "listening" || snapshot.state === "transcribing";
-        this.#handleDictationChange(busy);
-      }),
-    );
+    if (
+      !registerStep(() =>
+        ctx.bus.on("meeting-recording.changed", (active) => {
+          this.#handleExternalRecordingChange(active);
+        }),
+      )
+    ) {
+      return false;
+    }
+    if (
+      !registerStep(() =>
+        ctx.bus.on("global-dictation.changed", (snapshot) => {
+          const busy =
+            snapshot.state === "listening" || snapshot.state === "transcribing";
+          this.#handleDictationChange(busy);
+        }),
+      )
+    ) {
+      return false;
+    }
+    return isStillActive();
   }
 
   #clearSubscriptions(expectedEpoch?: number): void {
@@ -716,6 +779,7 @@ export class MeetingCallDetectorController implements Module {
   dispose(): Promise<void> {
     if (this.#disposePromise) return this.#disposePromise;
     this.#disposed = true;
+    this.#disposeAbort.abort();
     const disposeEpoch = ++this.#lifecycleEpoch;
 
     // Publish #disposePromise synchronously BEFORE firing abort listeners or
@@ -748,9 +812,14 @@ export class MeetingCallDetectorController implements Module {
     this.#abortInFlightForTeardown(reason, teardownEpoch);
 
     const activeProbe = this.#activeProbePromise;
+    const activeCapability =
+      !disposeProbe && !this.#disposed ? this.#activeCapabilityPromise : null;
     const attributionTasks = [...this.#trackedAttributionTasks];
     await Promise.allSettled([
       ...(activeProbe ? [activeProbe] : []),
+      ...(activeCapability
+        ? [this.#drainCapabilityOnStop(activeCapability)]
+        : []),
       ...(attributionTasks.length > 0
         ? [this.#drainAttributionCleanup(attributionTasks)]
         : []),
@@ -778,6 +847,36 @@ export class MeetingCallDetectorController implements Module {
     if (disposeProbe || !this.#disposed) {
       this.#state = "disabled";
       this.#reason = disposeProbe ? "disposed" : reason;
+    }
+  }
+
+  async #drainCapabilityOnStop(capability: Promise<void>): Promise<void> {
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const onDispose = (): void => {
+      resolveStopWait();
+    };
+    let resolveStopWait!: () => void;
+    const boundedWait = new Promise<void>((resolve) => {
+      resolveStopWait = resolve;
+      drainTimer = setTimeout(resolve, CAPABILITY_STOP_DRAIN_MS);
+    });
+    if (this.#disposeAbort.signal.aborted) {
+      if (drainTimer) clearTimeout(drainTimer);
+      return;
+    }
+    this.#disposeAbort.signal.addEventListener("abort", onDispose, {
+      once: true,
+    });
+    try {
+      await Promise.race([capability, boundedWait]);
+    } finally {
+      this.#disposeAbort.signal.removeEventListener("abort", onDispose);
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+      }
+      if (this.#activeCapabilityPromise === capability) {
+        this.#activeCapabilityPromise = null;
+      }
     }
   }
 

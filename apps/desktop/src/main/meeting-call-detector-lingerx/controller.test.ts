@@ -3533,4 +3533,196 @@ describe("MeetingCallDetectorController state machine", () => {
       expect(probeDisposeCalls).toBe(1);
     }
   });
+
+  it("drains local per-start subscriptions with 0 leaks when recordingMonitor.subscribe aborts ctx.signal before returning off", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      let activeSubscriptions = 0;
+      const screenListeners = new Set<
+        (event: "lock-screen" | "unlock-screen" | "suspend" | "resume") => void
+      >();
+      const bus = new EventBus();
+      const origOn = bus.on.bind(bus);
+      bus.on = <K extends keyof BusEvents>(
+        event: K,
+        listener: (...args: BusEvents[K]) => void,
+      ) => {
+        const off = origOn(event, listener);
+        if (
+          event === "meeting-recording.changed" ||
+          event === "global-dictation.changed"
+        ) {
+          activeSubscriptions += 1;
+        }
+        let removed = false;
+        return () => {
+          if (removed) return;
+          removed = true;
+          if (
+            event === "meeting-recording.changed" ||
+            event === "global-dictation.changed"
+          ) {
+            activeSubscriptions -= 1;
+          }
+          off();
+        };
+      };
+
+      const ac = new AbortController();
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: async () => undefined,
+        },
+        recordingMonitor: {
+          isMeetingRecordingActive: () => false,
+          subscribe: () => {
+            activeSubscriptions += 1;
+            // Synchronously abort ctx.signal BEFORE returning the unsubscribe handle!
+            ac.abort();
+            let removed = false;
+            return () => {
+              if (removed) return;
+              removed = true;
+              activeSubscriptions -= 1;
+            };
+          },
+        },
+        dictationMonitor: {
+          isGlobalDictationActive: () => false,
+          subscribe: () => {
+            activeSubscriptions += 1;
+            let removed = false;
+            return () => {
+              if (removed) return;
+              removed = true;
+              activeSubscriptions -= 1;
+            };
+          },
+        },
+        screenMonitor: {
+          subscribe: (listener) => {
+            activeSubscriptions += 1;
+            screenListeners.add(listener);
+            let removed = false;
+            return () => {
+              if (removed) return;
+              removed = true;
+              screenListeners.delete(listener);
+              activeSubscriptions -= 1;
+            };
+          },
+        },
+      });
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      await controller.start({
+        config,
+        log,
+        bus,
+        signal: ac.signal,
+        get: () => {
+          throw new Error("Unused");
+        },
+      });
+
+      expect(activeSubscriptions).toBe(0);
+      expect(screenListeners.size).toBe(0);
+      // Verify lock-screen is NOT delivered to any leaked listener.
+      for (const listener of screenListeners) listener("lock-screen");
+      expect(controller.getState().screenLocked).toBe(false);
+
+      await controller.dispose();
+    }
+  });
+
+  it("drains delayed-exit capability probe on reversible stop() before queued start() with 0 child overlap while keeping dispose() immediate", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      let inFlightCapabilities = 0;
+      let maxConcurrentCapabilities = 0;
+      let capCalls = 0;
+
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: (signal) => {
+            capCalls += 1;
+            const callIndex = capCalls;
+            inFlightCapabilities += 1;
+            maxConcurrentCapabilities = Math.max(
+              maxConcurrentCapabilities,
+              inFlightCapabilities,
+            );
+            return new Promise((resolve, reject) => {
+              if (callIndex === 1) {
+                // Simulate a real OS child taking 70ms to exit after SIGTERM on abort.
+                signal?.addEventListener(
+                  "abort",
+                  () => {
+                    setTimeout(() => {
+                      inFlightCapabilities -= 1;
+                      reject(new CallProbeAbortedError());
+                    }, 70);
+                  },
+                  { once: true },
+                );
+                return;
+              }
+              setTimeout(() => {
+                inFlightCapabilities -= 1;
+                resolve({
+                  supported: true,
+                  platform: "linux",
+                  mode: "linux_pipewire_pulse_probe",
+                });
+              }, 5);
+            });
+          },
+          probe: async () => ({
+            micActive: false,
+            activeApps: [],
+            dndActive: false,
+            rawClientCount: 0,
+          }),
+          dispose: async () => undefined,
+        },
+        pollIntervalMs: 60_000,
+      });
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const ctx: ModuleContext = {
+        config,
+        log,
+        bus,
+        get: () => {
+          throw new Error("Unused");
+        },
+      };
+
+      const p1 = controller.start(ctx);
+      const pStop = controller.stop();
+      const p2 = controller.start(ctx);
+      await Promise.all([p1, pStop, p2]);
+
+      expect(capCalls).toBe(2);
+      expect(maxConcurrentCapabilities).toBe(1);
+      expect(inFlightCapabilities).toBe(0);
+      expect(controller.getCapability().supported).toBe(true);
+
+      await controller.dispose();
+    }
+  });
 });
