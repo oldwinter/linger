@@ -16,7 +16,11 @@ func preparePlatform(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = new(syscall.SysProcAttr)
 	}
-	cmd.SysProcAttr.Setpgid = true
+	// A session leader (Setsid) already becomes its own process group leader;
+	// setting both Setsid and Setpgid returns EINVAL on Unix.
+	if !cmd.SysProcAttr.Setsid {
+		cmd.SysProcAttr.Setpgid = true
+	}
 }
 func (*platformResource) create(*exec.Cmd, runOptions) error { return nil }
 func (r *platformResource) attach(cmd *exec.Cmd) error       { r.group = cmd.Process.Pid; return nil }

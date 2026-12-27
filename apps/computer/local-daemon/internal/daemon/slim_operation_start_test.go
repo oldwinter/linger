@@ -39,12 +39,16 @@ func (b *slimRecordingBackend) Close() error { return nil }
 type slimTestOperationResolver struct {
 	homeDir    string
 	piAgentDir string
+	workDir    string
 }
 
 func (r slimTestOperationResolver) Resolve(ctx context.Context, command protocol.Command, request json.RawMessage) (provider.OperationSpec, error) {
 	spec, err := fakeOperationResolver{}.Resolve(ctx, command, request)
 	if err != nil {
 		return provider.OperationSpec{}, err
+	}
+	if r.workDir != "" {
+		spec.WorkingDirectory = r.workDir
 	}
 	spec.Environment = map[string]string{
 		"HOME":                r.homeDir,
@@ -58,6 +62,7 @@ func (slimTestOperationResolver) ValidateAgentRunner(context.Context, protocol.C
 }
 
 func TestOperationStartSucceedsWithoutManagedBrowserTools(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +92,7 @@ func TestOperationStartSucceedsWithoutManagedBrowserTools(t *testing.T) {
 				ComputerID:        "computer-1",
 				ControlPlane:      fakeControlPlane{stream: stream},
 				IdentityStore:     fakeStore{},
-				OperationResolver: slimTestOperationResolver{homeDir: homeDir, piAgentDir: piAgentDir},
+				OperationResolver: slimTestOperationResolver{homeDir: homeDir, piAgentDir: piAgentDir, workDir: t.TempDir()},
 				LocalTools:        slimManager,
 				Executor: provider.Executor{
 					RuntimeHomeRoot: t.TempDir(),
@@ -130,6 +135,7 @@ func TestOperationStartSucceedsWithoutManagedBrowserTools(t *testing.T) {
 }
 
 func TestOperationStartSetupFailurePreservesActionableFailureDetail(t *testing.T) {
+	t.Parallel()
 	for _, optIn := range []bool{true, false} {
 		name := "detail_disabled"
 		if optIn {
@@ -192,6 +198,7 @@ func TestOperationStartSetupFailurePreservesActionableFailureDetail(t *testing.T
 }
 
 func TestHandleComputerToolLiveBrowserReturnsPackNotInstalledDetailOnSlim(t *testing.T) {
+	t.Parallel()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

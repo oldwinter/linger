@@ -62,6 +62,7 @@ func startDemoWikiMemoryRuntime(t *testing.T) *Runtime {
 }
 
 func TestWikiLoadRefreshAndPage(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWikiMemoryRuntime(t)
 
 	// 1. wiki.load concurrently fetches overview + graph + docs.
@@ -165,6 +166,7 @@ func TestWikiLoadRefreshAndPage(t *testing.T) {
 }
 
 func TestVoiceTranscriptPagination(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWikiMemoryRuntime(t)
 	stamp := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
 	events := make([]api.VoiceTranscriptEvent, 201)
@@ -225,6 +227,7 @@ func TestVoiceTranscriptPagination(t *testing.T) {
 }
 
 func TestMemoryListEntryAndVoiceCaptureFlow(t *testing.T) {
+	t.Parallel()
 	rt, srv := startConnectedWikiMemoryRuntime(t)
 
 	// 1. memory.list returns entries and active voice capture.
@@ -502,6 +505,7 @@ func TestMemoryListEntryAndVoiceCaptureFlow(t *testing.T) {
 }
 
 func TestWikiMemoryDemoModeActions(t *testing.T) {
+	t.Parallel()
 	rt := startDemoWikiMemoryRuntime(t)
 
 	// Wiki load + refresh + page
@@ -631,6 +635,7 @@ func TestWikiMemoryDemoModeActions(t *testing.T) {
 }
 
 func TestWikiMemoryValidationAndDisconnectedErrors(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)

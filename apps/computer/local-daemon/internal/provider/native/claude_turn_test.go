@@ -121,6 +121,7 @@ func claudePolicyFixture() *ClaudeToolPolicy {
 }
 
 func TestClaudeToolPolicyOnBothControlPaths(t *testing.T) {
+	t.Parallel()
 	policy := claudePolicyFixture()
 	cases := []struct {
 		tool    string
@@ -194,6 +195,7 @@ func TestClaudeToolPolicyOnBothControlPaths(t *testing.T) {
 }
 
 func TestClaudeInitializeFrameForEmptyPolicy(t *testing.T) {
+	t.Parallel()
 	frame := claudeInitializeFrame(RunSpec{ClaudePolicy: &ClaudeToolPolicy{}, SystemPrompt: "extra", Dir: "/work/context"})
 	var decoded struct {
 		Type      string `json:"type"`
@@ -221,6 +223,7 @@ func TestClaudeInitializeFrameForEmptyPolicy(t *testing.T) {
 }
 
 func TestClaudeReviewHookDecisions(t *testing.T) {
+	t.Parallel()
 	policy := claudePolicyFixture()
 	policy.ReviewPermissions = true
 	for _, c := range []struct{ tool, input, decision string }{
@@ -245,6 +248,7 @@ func TestClaudeReviewHookDecisions(t *testing.T) {
 }
 
 func TestClaudeToolPolicyGuardsWindowsGitBashRootFind(t *testing.T) {
+	t.Parallel()
 	winPolicy := claudePolicyFixture()
 	winPolicy.goos = "windows"
 	winPolicy.ReviewPermissions = true
@@ -303,6 +307,7 @@ func claudeReviewBridge() (*HumanInteractionBridge, chan Event) {
 }
 
 func TestClaudeRoomPermissionReview(t *testing.T) {
+	t.Parallel()
 	canUse := func(id, tool, input string) string {
 		return `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"` + tool + `","input":` + input + `,"tool_use_id":"tool-1"}}`
 	}
@@ -367,6 +372,7 @@ func TestClaudeRoomPermissionReview(t *testing.T) {
 }
 
 func TestClaudeInlineAuthorizationFailureAborts(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, `{"type":"control_request","request_id":"x","request":{"subtype":"mystery"}}`)
 	if turn.proc.conv.failureSummary() != claudeAuthorizeFailed || turn.proc.ctx.Err() == nil {
@@ -428,6 +434,7 @@ func claudeHookReply(t *testing.T, line string) (string, map[string]any) {
 }
 
 func TestClaudeSteerRidesTheNextMainToolResult(t *testing.T) {
+	t.Parallel()
 	for _, event := range []string{"PostToolUse", "PostToolUseFailure"} {
 		turn, wire := claudeHarness(t, RunSpec{})
 		claudeFeed(turn, claudeReplayOne)
@@ -472,6 +479,7 @@ func TestClaudeSteerRidesTheNextMainToolResult(t *testing.T) {
 }
 
 func TestClaudeSteerNotAppliedWhenTheTurnEndsFirst(t *testing.T) {
+	t.Parallel()
 	turn, wire := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, claudeReplayOne)
 	done := claudeSteerAsync(turn, t.Context(), "turn-1", "late")
@@ -490,6 +498,7 @@ func TestClaudeSteerNotAppliedWhenTheTurnEndsFirst(t *testing.T) {
 }
 
 func TestClaudeSteerWithdrawnWhenCallerStops(t *testing.T) {
+	t.Parallel()
 	turn, wire := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, claudeReplayOne)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -507,6 +516,7 @@ func TestClaudeSteerWithdrawnWhenCallerStops(t *testing.T) {
 }
 
 func TestClaudeSteerReleasedWhenTheStreamEnds(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, claudeReplayOne)
 	done := claudeSteerAsync(turn, t.Context(), "turn-1", "lost")
@@ -526,6 +536,7 @@ func (claudeBrokenStdin) Write([]byte) (int, error) { return 0, errors.New("brok
 func (claudeBrokenStdin) Close() error              { return nil }
 
 func TestClaudeSteerOutcomeWhenTheHookAnswerFails(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name   string
 		breaks func(*claudeTurn)
@@ -557,6 +568,7 @@ func TestClaudeSteerOutcomeWhenTheHookAnswerFails(t *testing.T) {
 }
 
 func TestClaudeSteerRefusals(t *testing.T) {
+	t.Parallel()
 	turn, wire := claudeHarness(t, RunSpec{})
 	var steerErr *SteerError
 	if _, err := turn.steer(t.Context(), SteerRequest{ExpectedTurnID: "turn-1"}); !errors.As(err, &steerErr) || steerErr.Effect != "definitely_not_applied" {
@@ -582,6 +594,7 @@ func TestClaudeSteerRefusals(t *testing.T) {
 }
 
 func TestClaudeEventDetails(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	before := time.Now()
 	claudeFeed(turn,
@@ -638,6 +651,7 @@ func TestClaudeEventDetails(t *testing.T) {
 }
 
 func TestClaudeEventBackpressure(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	turn.events = make(chan Event, 1)
 	var blocks []string
@@ -679,6 +693,7 @@ func TestClaudeEventBackpressure(t *testing.T) {
 // but not yet recorded that its write returned. Parking then must wait for
 // the submission instead of treating it as failed.
 func TestClaudeSubmittedOKWaitsForInFlightSubmission(t *testing.T) {
+	t.Parallel()
 	p := &claudeProcess{}
 	p.conv = claudeNewConversation(p)
 	turn := &claudeTurn{proc: p, submitDone: make(chan struct{})}
@@ -705,6 +720,7 @@ func TestClaudeSubmittedOKWaitsForInFlightSubmission(t *testing.T) {
 }
 
 func TestClaudeCapturesAndClampsReasoningTokens(t *testing.T) {
+	t.Parallel()
 	frames := []string{
 		`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":20,"output_tokens":40,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"reasoning_tokens":15}}}`,
 		`{"type":"result","result":"hi","terminal_reason":"completed","modelUsage":{"claude-sonnet-4-6":{"inputTokens":20,"outputTokens":40,"cacheReadInputTokens":5,"cacheCreationInputTokens":3,"reasoningTokens":99}}}`,
@@ -728,6 +744,7 @@ func TestClaudeCapturesAndClampsReasoningTokens(t *testing.T) {
 }
 
 func TestClaudeRetainsStreamedReasoningOnlyWhenTerminalOmitsIt(t *testing.T) {
+	t.Parallel()
 	t.Run("omitted terminal reasoning preserves streamed reasoning clamped to output", func(t *testing.T) {
 		frames := []string{
 			`{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":20,"output_tokens":40,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"reasoning_tokens":18}}}`,
@@ -755,6 +772,7 @@ func TestClaudeRetainsStreamedReasoningOnlyWhenTerminalOmitsIt(t *testing.T) {
 }
 
 func TestClaudePrimaryModelAndMultiModelCompactSummaryPreserveSessionModel(t *testing.T) {
+	t.Parallel()
 	mainModel := "claude-sonnet-4-6"
 	auxModel := "claude-haiku-4-5"
 	lastUsage := map[string]TokenCount{mainModel: {Input: 200, Output: 50}}
@@ -784,6 +802,7 @@ func TestClaudePrimaryModelAndMultiModelCompactSummaryPreserveSessionModel(t *te
 }
 
 func TestClaudeReadOnlySweepPreToolUseAndCanUseTool(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	policy := &ClaudeToolPolicy{
 		ReadOnlySweep:     true,
@@ -884,6 +903,7 @@ func TestClaudeReadOnlySweepPreToolUseAndCanUseTool(t *testing.T) {
 }
 
 func TestClaudePartialFramesUnderToolAndPermissionLoad(t *testing.T) {
+	t.Parallel()
 	turn, wire := claudeHarness(t, RunSpec{})
 	stream := func(event string) {
 		claudeFeed(turn, `{"type":"stream_event","user_message_uuid":"turn-1","event":`+event+`}`)
@@ -954,6 +974,7 @@ func TestClaudePartialFramesUnderToolAndPermissionLoad(t *testing.T) {
 
 // TestClaudeSingleBlockFramesConsumeOnlyTheirOwnCompositions checks split assistant frames in reverse block order.
 func TestClaudeSingleBlockFramesConsumeOnlyTheirOwnCompositions(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn,
 		`{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}`,
@@ -976,6 +997,7 @@ func TestClaudeSingleBlockFramesConsumeOnlyTheirOwnCompositions(t *testing.T) {
 
 // TestClaudePartialAbandonmentAndResidentRebind covers terminal and replacement boundaries.
 func TestClaudePartialAbandonmentAndResidentRebind(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ end, outcome string }{
 		{`{"type":"stream_event","event":{"type":"message_stop"}}`, "canceled"},
 		{`{"type":"stream_event","event":{"type":"error"}}`, "failed"},
@@ -1008,6 +1030,7 @@ func TestClaudePartialAbandonmentAndResidentRebind(t *testing.T) {
 }
 
 func TestClaudeSystemRecoveryAndDelegation(t *testing.T) {
+	t.Parallel()
 	turn, _ := claudeHarness(t, RunSpec{})
 	claudeFeed(turn, `{"type":"system","subtype":"api_retry","error_status":429,"error":"private prose"}`,
 		`{"type":"system","subtype":"status","status":"compacting"}`,
@@ -1041,6 +1064,7 @@ func TestClaudeSystemRecoveryAndDelegation(t *testing.T) {
 }
 
 func TestClaudeMaxTokensTruncatedReason(t *testing.T) {
+	t.Parallel()
 	t.Run("assistant message stop_reason max_tokens sets TruncatedReasonMaxTokens", func(t *testing.T) {
 		turn, _ := claudeHarness(t, RunSpec{})
 		claudeFeed(turn,

@@ -91,10 +91,12 @@ func (e *guardedFormatCycleError) Error() string {
 func (e *guardedFormatCycleError) Unwrap() error { return e.child }
 
 func TestInternalErrorOnlySuppressesCanceledRequest(t *testing.T) {
+	t.Parallel()
 	testCanceledRequestErrorBoundary(t, func(a *App, c *gin.Context, err error) { a.internalError(c, "test handler", err) })
 }
 
 func TestDocumentErrorOnlySuppressesCanceledRequest(t *testing.T) {
+	t.Parallel()
 	testCanceledRequestErrorBoundary(t, func(a *App, c *gin.Context, err error) {
 		if !a.writeUnifiedDocumentError(c, "list Room Documents", err) {
 			t.Fatal("error not handled")
@@ -173,6 +175,7 @@ func testCanceledRequestErrorBoundary(t *testing.T, handle func(*App, *gin.Conte
 }
 
 func TestRequestContextDoesNotLogCanceledRequestAsHTTP200(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 	engine := gin.New()

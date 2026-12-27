@@ -15,6 +15,7 @@ import (
 // idempotent request_id to POST /v1/rooms/:roomId/runs/:runId/resume and
 // decodes the recovery metadata returned on RoomRunStatus snapshots.
 func TestRunsResumePostsManualResumeEndpoint(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -89,6 +90,7 @@ func TestRunsResumePostsManualResumeEndpoint(t *testing.T) {
 }
 
 func TestRunsResumeRequiresRoomAndRun(t *testing.T) {
+	t.Parallel()
 	rt, err := Start(nil, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -105,6 +107,7 @@ func TestRunsResumeRequiresRoomAndRun(t *testing.T) {
 }
 
 func TestRunsResumeTrimsWhitespaceInEndpointAndDirtyKeys(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -153,6 +156,7 @@ func TestRunsResumeTrimsWhitespaceInEndpointAndDirtyKeys(t *testing.T) {
 }
 
 func TestPushNotificationOpenedBlockedWhileBiometricLocked(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir()})
 	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})
 	if err != nil {

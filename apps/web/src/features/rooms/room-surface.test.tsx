@@ -16,6 +16,7 @@ import { createMemoryRouter, Outlet, useLocation } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
 import {
   acceptRoomMessages,
   acceptTenantAgentUpdates,
@@ -54,49 +55,46 @@ import { useRoomOutletContext } from "./room-connectivity";
 import { RoomSurface } from "./room-surface";
 import { mockRoomHeaderWidth, seedPanelTabs } from "./room-surface.fixtures";
 
+import {
+  setRoomRealtimeSyncForTest,
+  type RoomRealtimeSyncProps,
+} from "./chat/room-realtime-sync";
 import { closePanelTab, openPanelTab } from "./task-sidebar/panel-tab-store";
 import { panelTabKey } from "./task-sidebar/panel-tab-types";
 
-const realtimeFixture = vi.hoisted(
-  (): {
-    status: RoomRealtimeStatus;
-    onMessageCreated?: (message: TeamHubMessage) => void;
-    onTeamMdPublished?: () => void;
-  } => ({
-    status: "connected",
-  }),
-);
+const realtimeFixture: {
+  status: RoomRealtimeStatus;
+  onMessageCreated?: (message: TeamHubMessage) => void;
+  onTeamMdPublished?: () => void;
+} = {
+  status: "connected",
+};
 
-vi.mock("./chat/room-realtime-sync", () => ({
-  RoomRealtimeSync: ({
-    onMessageCreated,
-    onStatusChange,
-    onTeamMdPublished,
-  }: {
-    onMessageCreated?: (message: TeamHubMessage) => void;
-    onStatusChange?: (status: RoomRealtimeStatus) => void;
-    onTeamMdPublished?: () => void;
-  }) => {
-    useEffect(() => onStatusChange?.(realtimeFixture.status), [onStatusChange]);
-    useEffect(() => {
-      realtimeFixture.onMessageCreated = onMessageCreated;
-    }, [onMessageCreated]);
-    useEffect(() => {
-      realtimeFixture.onTeamMdPublished = onTeamMdPublished;
-    }, [onTeamMdPublished]);
-    return realtimeFixture.status === "connected" ? null : (
-      <div role="status">Room connection status</div>
-    );
-  },
-}));
+function MockRoomRealtimeSync({
+  onMessageCreated,
+  onStatusChange,
+  onTeamMdPublished,
+}: RoomRealtimeSyncProps) {
+  useEffect(() => onStatusChange?.(realtimeFixture.status), [onStatusChange]);
+  useEffect(() => {
+    realtimeFixture.onMessageCreated = onMessageCreated;
+  }, [onMessageCreated]);
+  useEffect(() => {
+    realtimeFixture.onTeamMdPublished = onTeamMdPublished;
+  }, [onTeamMdPublished]);
+  return realtimeFixture.status === "connected" ? null : (
+    <div role="status">Room connection status</div>
+  );
+}
 
 describe("RoomSurface command availability", () => {
   beforeEach(() => {
+    setRoomRealtimeSyncForTest((props) => <MockRoomRealtimeSync {...props} />);
     realtimeFixture.status = "connected";
     realtimeFixture.onMessageCreated = undefined;
     realtimeFixture.onTeamMdPublished = undefined;
     const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
+    defineGlobalProperty(globalThis, "localStorage", {
       configurable: true,
       value: {
         get length() {

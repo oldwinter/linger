@@ -111,6 +111,7 @@ func (b *r3StubBackend) SetModel(m wire.LocalModel) {
 
 // P1-4: no launch I/O on an unavailable aggregate snapshot.
 func TestR3UnavailableBeforeLaunch(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newR3StubBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -147,6 +148,7 @@ func TestR3UnavailableBeforeLaunch(t *testing.T) {
 
 // P1-4: preserved refusal veto beats a provisional loaded success row.
 func TestR3RefusalThenRetry(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -181,6 +183,7 @@ func TestR3RefusalThenRetry(t *testing.T) {
 
 // P1-6: peer-carried stale loaded rows never promote tracking.
 func TestR3FirstLoadWithPeer(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	owner := newFakeCrashBackend(backendModelRow(testModel, "idle", "", ""))
@@ -248,6 +251,7 @@ func TestR3FirstLoadWithPeer(t *testing.T) {
 // P1-8: fence acquire waits for actual worker settlement and propagates a
 // busy error instead of entering with a live worker.
 func TestR3FenceWorker(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -324,6 +328,7 @@ func TestR3FenceWorker(t *testing.T) {
 // P1-1 (deadline): a synchronous worker held past the caller deadline
 // yields answered MODEL_BUSY before the deadline, not an expiry.
 func TestR2LateBackendAfterUnload(t *testing.T) {
+	t.Parallel()
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()
 	backend := newFakeCrashBackend(backendModelRow(testModel, "loaded", "", ""))
@@ -352,7 +357,7 @@ func TestR2LateBackendAfterUnload(t *testing.T) {
 	}
 
 	start := time.Now()
-	deadline := start.Add(3 * time.Second)
+	deadline := start.Add(450 * time.Millisecond)
 	refusal, answered := lib.Act(context.Background(), Action{Name: ActionUnload, Model: testModel}, deadline)
 	elapsed := time.Since(start)
 	if !answered {
@@ -361,7 +366,7 @@ func TestR2LateBackendAfterUnload(t *testing.T) {
 	if refusal == nil || refusal.Code != CodeModelBusy {
 		t.Fatalf("unload refusal=%+v, want MODEL_BUSY", refusal)
 	}
-	if elapsed >= 3*time.Second {
+	if elapsed >= 450*time.Millisecond {
 		t.Fatalf("busy refusal arrived at %v, not before caller deadline", elapsed)
 	}
 	// Suppression remains; releasing the worker reconciles via drain.

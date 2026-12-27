@@ -7,6 +7,7 @@ import (
 )
 
 func TestAntigravityKeychainRetiresUnifiedFileResident(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{antigravityUnifiedOAuthTokenFile, antigravityUnifiedOAuthSessionFile} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

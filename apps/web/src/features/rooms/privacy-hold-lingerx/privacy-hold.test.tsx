@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { observeApi } from "@/features/teamhub/network-observation";
 import type { TeamHubRoomMember } from "@/features/teamhub/teamhub-types";
@@ -27,6 +27,10 @@ import {
   type InviteState,
 } from "./inline-invite";
 
+import {
+  setAirgapOverrideForTest,
+  type AirgapRuntimeState,
+} from "@/features/airgap/airgap-context";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   teamHubErrorResponse,
@@ -35,10 +39,10 @@ import {
 import { createMemoryRoomMessageOutbox } from "../chat/room-message-outbox";
 import { roomMessageSender } from "../chat/room-message-sender";
 import { useRoomMessageDelivery } from "../chat/use-room-message-delivery";
-const flight = vi.hoisted(() => ({ enabled: false }));
-vi.mock("@/features/airgap/airgap-context", () => ({
-  useAirgap: () => flight,
-}));
+const flight = { enabled: false };
+beforeEach(() => {
+  setAirgapOverrideForTest(() => flight as unknown as AirgapRuntimeState);
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -75,7 +79,8 @@ describe("Group privacy review", () => {
         clearDraft,
       } as unknown as MessageComposerHandle,
     };
-    const people = [member("me")];
+    let people = [member("me")];
+    const onDismiss = () => undefined;
     const scope = {
       accountId: "owner",
       actorId: "me",
@@ -84,14 +89,18 @@ describe("Group privacy review", () => {
       threadId: "main",
       sideChatId: null as string | null,
     };
-    function Example() {
+    function Example({
+      members,
+    }: {
+      readonly members: readonly TeamHubRoomMember[];
+    }) {
       const hold = usePrivacyHold({
         ...scope,
         enabled: true,
-        members: [...people],
+        members,
         hasDraft: true,
         composer,
-        onDismiss: () => undefined,
+        onDismiss,
       });
       return (
         <>
@@ -110,7 +119,7 @@ describe("Group privacy review", () => {
     }
     const app = () => (
       <QueryClientProvider client={client}>
-        <Example />
+        <Example members={people} />
       </QueryClientProvider>
     );
     const view = render(app());
@@ -125,7 +134,7 @@ describe("Group privacy review", () => {
           member: person,
         }),
       );
-      if (roomId === "room" && actorId === "me") people.push(person);
+      if (roomId === "room" && actorId === "me") people = [...people, person];
       view.rerender(app());
     }
     return {

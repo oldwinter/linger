@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 func TestRuntimeMonitorBoundsTransientAuthenticationProbeFailures(t *testing.T) {
@@ -169,6 +171,7 @@ fi
 }
 
 func TestRuntimeMonitorPublishesCatalogFailureImmediately(t *testing.T) {
+	// Uses RefreshInterval: 1ms and asserts calls == 1 before cancel(); keep non-parallel to avoid 4-vCPU scheduler races.
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "ready", Models: []RuntimeModel{{ID: "deepseek-v4.1-flash"}}}}}
 	invalid := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "error", Models: []RuntimeModel{}, ModelCatalogError: "Configured Codex model catalog is missing or unreadable", Error: &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED"}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -193,6 +196,7 @@ func TestRuntimeMonitorPublishesCatalogFailureImmediately(t *testing.T) {
 }
 
 func TestRuntimeMonitorSkipsFullRefreshWhileOperationsAreActive(t *testing.T) {
+	t.Parallel()
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
 		Type: "codex", Status: "ready", Protocol: "app-server", Version: "codex-test",
 	}}}
@@ -370,6 +374,7 @@ echo '{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}
 }
 
 func TestAuthenticationRecoveryDoesNotReprobeIncompatibleRuntime(t *testing.T) {
+	t.Parallel()
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "incompatible", ExecutablePath: "/absent", Error: &DiagnosticError{Code: "RUNTIME_INCOMPATIBLE"}}}}
 	result, err := refreshRuntimeAuthentication(context.Background(), initial, DiscoveryOptions{}, true)
 	if err != nil || result.Diagnostics[0].Status != "incompatible" {
@@ -378,6 +383,7 @@ func TestAuthenticationRecoveryDoesNotReprobeIncompatibleRuntime(t *testing.T) {
 }
 
 func TestAuthenticationRecoveryDoesNotSkipFailedVersionProbe(t *testing.T) {
+	t.Parallel()
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "error", Version: "0.100.0", ExecutablePath: "/absent", Error: &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED"}}}}
 	result, err := refreshRuntimeAuthentication(context.Background(), initial, DiscoveryOptions{}, true)
 	if err != nil || result.Diagnostics[0].Status != "error" {
@@ -396,6 +402,7 @@ func primeTestExecutable(t *testing.T, path string, env ...string) {
 }
 
 func TestRuntimeMonitorRunsARequestedFullRefreshBeforeItsSchedule(t *testing.T) {
+	t.Parallel()
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
 		Type: "pi", Status: "ready", Protocol: "rpc", Version: "pi-test", Models: []RuntimeModel{},
 	}}}
@@ -707,6 +714,7 @@ done
 // retained across a failed probe just like a natively ready Pi: the retain
 // rules decide on what was published and restore the unshaped diagnostic.
 func TestRetainRulesFollowThePublishedStatus(t *testing.T) {
+	t.Parallel()
 	signedOut := RuntimeDiagnostic{Type: "pi", Status: "authentication_required", ExecutablePath: "/pi", Models: []RuntimeModel{},
 		Error: &DiagnosticError{Code: "RUNTIME_AUTHENTICATION_REQUIRED"}}
 	ready := RuntimeDiagnostic{Type: "pi", Status: "ready", ExecutablePath: "/pi", Models: []RuntimeModel{{ID: "lib/m", AllowedReasoningEffort: []string{}}}}
@@ -804,6 +812,7 @@ func TestRetainRulesFollowThePublishedStatus(t *testing.T) {
 // The monitor's first comparison is against what the caller published, such
 // as the hello, not a fresh Shape of the initial result.
 func TestRuntimeMonitorComparesAgainstTheInitialPublishedResult(t *testing.T) {
+	t.Parallel()
 	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "not_installed", Models: []RuntimeModel{}}}}
 	hello := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{Type: "codex", Status: "not_installed", Models: []RuntimeModel{{ID: "hello", AllowedReasoningEffort: []string{}}}}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -1393,6 +1402,7 @@ func TestChangedInstallationsRespectsManagedPaths(t *testing.T) {
 }
 
 func TestChangedInstallationsDetectsFallbackAppearingBehindIncompatibleShim(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses POSIX scripts and symlinks")
 	}
@@ -1437,6 +1447,7 @@ func TestChangedInstallationsDetectsFallbackAppearingBehindIncompatibleShim(t *t
 // candidates behind it never start a rediscovery. Without one, any candidate
 // may become the first usable one.
 func TestRuntimeWatchIgnoresCandidatesBehindTheSelectedOne(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture uses POSIX scripts and symlinks")
 	}
@@ -1566,6 +1577,7 @@ func TestRuntimeWatchIgnoresCandidatesBehindTheSelectedOne(t *testing.T) {
 }
 
 func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
+	t.Parallel()
 	if got, want := AllRuntimeTypes(), []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("AllRuntimeTypes() = %v, want %v", got, want)
 	}
@@ -1589,6 +1601,7 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	var discoverCalls atomic.Int32
 	var seenRuntimes []string
 	var published DiscoveryResult
+	var lifecycle []string
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1608,9 +1621,13 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 			return DiscoveryResult{Diagnostics: found, Installations: InstallationsFromDiagnostics(found)}, nil
 		},
 		OnChanged: func(next DiscoveryResult) error {
+			lifecycle = append(lifecycle, "changed")
 			published = next
 			cancel()
 			return nil
+		},
+		OnBackfillComplete: func() {
+			lifecycle = append(lifecycle, "complete")
 		},
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -1643,9 +1660,13 @@ func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	if _, ok := published.Installations["antigravity"]; ok {
 		t.Fatalf("not_installed antigravity unexpectedly in installations: %+v", published.Installations)
 	}
+	if want := []string{"changed", "complete"}; !reflect.DeepEqual(lifecycle, want) {
+		t.Fatalf("backfill lifecycle = %v, want %v", lifecycle, want)
+	}
 }
 
 func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
+	t.Parallel()
 	initialPi := RuntimeDiagnostic{
 		Type:           "pi",
 		Status:         "ready",
@@ -1666,6 +1687,7 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	var recordedErrors []error
 	var discoverRuntimes [][]string
 	var published DiscoveryResult
+	var backfillCompletions int
 
 	err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
@@ -1694,6 +1716,9 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 			cancel()
 			return nil
 		},
+		OnBackfillComplete: func() {
+			backfillCompletions++
+		},
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
@@ -1713,9 +1738,69 @@ func TestRuntimeMonitorRecoversFromBackfillErrorOnNextTick(t *testing.T) {
 	if len(published.Diagnostics) != 4 || published.Diagnostics[0].Type != "codex" || published.Diagnostics[2].Type != "pi" {
 		t.Fatalf("recovered diagnostics = %+v", published.Diagnostics)
 	}
+	if backfillCompletions != 1 {
+		t.Fatalf("backfill completions = %d, want 1", backfillCompletions)
+	}
+}
+
+func TestRuntimeMonitorBackfillWaitsForRefreshAllowed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var allowed atomic.Bool
+	var discoverCalls atomic.Int32
+	var completionCalls atomic.Int32
+	completed := make(chan struct{})
+	initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+		Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true,
+	}}}
+
+	monitorDone := make(chan error, 1)
+	go func() {
+		monitorDone <- MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+			Initial:               initial,
+			BackfillRuntimes:      []string{"codex"},
+			Discovery:             DiscoveryOptions{PreferredRuntime: "pi"},
+			RefreshInterval:       5 * time.Millisecond,
+			FullRefreshEveryTicks: 100,
+			RefreshAllowed: func() bool {
+				return allowed.Load()
+			},
+			Discover: func(_ context.Context, _ DiscoveryOptions) (DiscoveryResult, error) {
+				discoverCalls.Add(1)
+				return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+					{Type: "codex", Status: "ready", Protocol: "app-server"},
+					{Type: "pi", Status: "ready", Protocol: "rpc", Preferred: true},
+				}}, nil
+			},
+			OnChanged: func(DiscoveryResult) error { return nil },
+			OnBackfillComplete: func() {
+				if completionCalls.Add(1) == 1 {
+					close(completed)
+				}
+			},
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if got := discoverCalls.Load(); got != 0 {
+		t.Fatalf("discover calls while refresh disallowed = %d, want 0", got)
+	}
+	allowed.Store(true)
+	select {
+	case <-completed:
+	case <-ctx.Done():
+		t.Fatal("backfill did not complete after RefreshAllowed became true")
+	}
+	cancel()
+	if err := <-monitorDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics exited with %v, want context.Canceled", err)
+	}
+	if got := completionCalls.Load(); got != 1 {
+		t.Fatalf("completion calls = %d, want 1", got)
+	}
 }
 
 func TestRuntimeMonitorDebouncesTransientNotInstalledForReadyRuntime(t *testing.T) {
+	t.Parallel()
 	// Simulate a CLI executable that existed when initial ready state was probed,
 	// then briefly disappears (e.g. during self-update) and comes back, vs staying
 	// gone across two consecutive probes.
@@ -1796,6 +1881,7 @@ func TestRuntimeMonitorDebouncesTransientNotInstalledForReadyRuntime(t *testing.
 }
 
 func TestRuntimeMonitorAntigravityEmptyCatalogFlappingAndHysteresis(t *testing.T) {
+	t.Cleanup(native.OverrideAntigravityProbeTimingsForTest(30*time.Millisecond, 60*time.Millisecond, 25*time.Millisecond, 10*time.Millisecond))
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2072,6 +2158,7 @@ fi
 }
 
 func TestRuntimeMonitorDebouncesTransientEmptyReadyCatalog(t *testing.T) {
+	t.Parallel()
 	ready := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
 		Type: "antigravity", Status: "ready", Protocol: "acp", ExecutablePath: "/bin/agy",
 		Models: []RuntimeModel{{ID: "gemini-pro", Label: "Gemini Pro", AllowedReasoningEffort: []string{}}},
@@ -2104,6 +2191,7 @@ func TestRuntimeMonitorDebouncesTransientEmptyReadyCatalog(t *testing.T) {
 }
 
 func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
+	// Keep non-parallel to avoid timing jitter under heavy CPU contention.
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -2174,6 +2262,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	}
 
 	t.Run("skips_ticks_1_to_3_and_probes_on_tick_4_while_ready_and_unchanged", func(t *testing.T) {
+		t.Parallel()
 		_, _, traceFile, _, initial, discovery := setup(t, "ready", "")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -2212,6 +2301,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("probes_immediately_when_oauth_token_file_changes", func(t *testing.T) {
+		t.Parallel()
 		_, tokenPath, traceFile, modeFile, initial, discovery := setup(t, "ready", "")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -2260,6 +2350,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("probes_every_tick_while_authentication_required", func(t *testing.T) {
+		t.Parallel()
 		_, _, traceFile, _, initial, discovery := setup(t, "authentication_required", "auth-required")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -2288,6 +2379,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("retries_immediately_on_next_tick_after_transient_probe_error_following_fingerprint_change", func(t *testing.T) {
+		t.Parallel()
 		_, tokenPath, traceFile, modeFile, initial, discovery := setup(t, "ready", "")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -2343,6 +2435,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("detects_credential_change_during_full_discovery_on_next_tick", func(t *testing.T) {
+		t.Parallel()
 		_, tokenPath, traceFile, modeFile, initial, discovery := setup(t, "ready", "")
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -2397,6 +2490,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("does_not_skip_when_fingerprint_is_empty", func(t *testing.T) {
+		t.Parallel()
 		_, _, _, _, initial, discovery := setup(t, "ready", "")
 		delete(discovery.Environment, "HOME")
 		delete(discovery.Environment, "USERPROFILE")
@@ -2485,6 +2579,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	}
 
 	t.Run("preserves_transient_failure_count_across_skipped_ticks_until_threshold", func(t *testing.T) {
+		t.Parallel()
 		_, _, modeFile, _, initial, discovery := setupDiscovered(t)
 		if err := os.WriteFile(modeFile, []byte("auth-error"), 0o600); err != nil {
 			t.Fatal(err)
@@ -2523,6 +2618,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("resets_transient_failure_count_when_fresh_probe_succeeds", func(t *testing.T) {
+		t.Parallel()
 		_, _, modeFile, _, initial, discovery := setupDiscovered(t)
 		if err := os.WriteFile(modeFile, []byte("auth-error"), 0o600); err != nil {
 			t.Fatal(err)
@@ -2575,6 +2671,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("signals_credential_rotation_once_without_on_changed_when_ready_stays_identical", func(t *testing.T) {
+		t.Parallel()
 		tokenPath, traceFile, modeFile, _, initial, discovery := setupDiscovered(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -2635,6 +2732,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("bypasses_transient_retention_when_in_place_upgrade_changes_version", func(t *testing.T) {
+		t.Parallel()
 		_, _, modeFile, versionFile, initial, discovery := setupDiscovered(t)
 		if initial.Diagnostics[0].Version != "1.5.16" {
 			t.Fatalf("initial version = %q, want 1.5.16", initial.Diagnostics[0].Version)
@@ -2682,6 +2780,7 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 	})
 
 	t.Run("retains_ready_on_empty_version_error_at_same_path", func(t *testing.T) {
+		t.Parallel()
 		_, _, _, versionFile, initial, discovery := setupDiscovered(t)
 		if err := os.WriteFile(versionFile, []byte("error"), 0o600); err != nil {
 			t.Fatal(err)

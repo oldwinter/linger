@@ -15,6 +15,7 @@ import (
 )
 
 func TestRoutineEventUpgradePostgres(t *testing.T) {
+	t.Parallel()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL is not set")

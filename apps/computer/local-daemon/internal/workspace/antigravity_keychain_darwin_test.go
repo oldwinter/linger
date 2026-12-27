@@ -8,6 +8,7 @@ import (
 )
 
 func TestAntigravityKeychainMetadataArgsNeverPromptForSecret(t *testing.T) {
+	t.Parallel()
 	args := antigravityKeychainMetadataArgs()
 	want := []string{"find-generic-password", "-s", "gemini", "-a", "antigravity"}
 	if !slices.Equal(args, want) {

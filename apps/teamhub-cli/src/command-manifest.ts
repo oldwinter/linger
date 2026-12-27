@@ -1,6 +1,7 @@
 import type {
   CommandApproval,
   CommandDefinition,
+  CommandTier,
 } from "./command-definition.js";
 import { commandDefinitions } from "./domain-commands.js";
 
@@ -110,6 +111,8 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
  *   local path, so hosts must never emit unconditional runtime prefix allow
  *   rules and must route every invocation through the Daemon Reviewer's
  *   workspace & protected-path checks.
+ * - `--sample-file` / `--filters-file`: reads caller-chosen local files and
+ *   uploads their contents to TeamHub for webhook rule checking.
  */
 export const explicitCommandJudgeFlags: Readonly<
   Record<string, readonly string[]>
@@ -118,6 +121,7 @@ export const explicitCommandJudgeFlags: Readonly<
   "automation update": ["--precheck"],
   "routine create": ["--precheck"],
   "routine update": ["--precheck"],
+  "webhook check": ["--sample-file", "--filters-file"],
   "docs get": ["-o", "--output"],
   "docs image get": ["-o", "--output"],
   "docs file get": ["-o", "--output"],
@@ -147,6 +151,19 @@ export function resolveCommandApproval(
     return explicitNonReadOnlyCommandApprovals[key]!;
   }
   return definition.readOnly ? "allow" : "judge";
+}
+
+export function resolveCommandTier(
+  definition: Pick<
+    CommandDefinition,
+    "command" | "readOnly" | "approval" | "tier"
+  >,
+  approval: CommandApproval = resolveCommandApproval(definition),
+): CommandTier {
+  if (definition.tier) return definition.tier;
+  if (definition.readOnly) return "A";
+  if (approval === "confirm") return "C";
+  return "B";
 }
 
 export function isPrecheckGuardedCommand(command: readonly string[]): boolean {

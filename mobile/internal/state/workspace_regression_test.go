@@ -57,6 +57,7 @@ func (f *fakePushProvider) emitMessage(data []byte) {
 }
 
 func TestStaleAsyncWritesCannotLeakAcrossWorkspaceSwitch(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)
@@ -236,6 +237,7 @@ func TestStaleAsyncWritesCannotLeakAcrossWorkspaceSwitch(t *testing.T) {
 }
 
 func TestPushStatusAndLiveHandoffIsolatedAcrossWorkspaces(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)
@@ -413,6 +415,7 @@ func TestPushStatusAndLiveHandoffIsolatedAcrossWorkspaces(t *testing.T) {
 }
 
 func TestRoomOrganizationBiometricLockAndNoHostDemoCompatibility(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -530,6 +533,7 @@ func (r *recordingAndroidProgressNotifier) cancelIDs() []string {
 }
 
 func TestSetSuspendedBiometricLockResetsLiveActivityAndBlocksStaleBeforeReverify(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -751,6 +755,7 @@ func TestSetSuspendedBiometricLockResetsLiveActivityAndBlocksStaleBeforeReverify
 }
 
 func TestAndroidProgressNotifierLiveActivityGatesStaleLockedAndRevoked(t *testing.T) {
+	t.Parallel()
 	srvA, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer A: %v", err)
@@ -904,6 +909,7 @@ func TestAndroidProgressNotifierLiveActivityGatesStaleLockedAndRevoked(t *testin
 }
 
 func TestRoomOrganizationColdStartPostRevocationBlocked(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(true)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)

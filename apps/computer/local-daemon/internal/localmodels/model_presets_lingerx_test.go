@@ -28,6 +28,7 @@ func presetIntPtr(v int) *int             { return &v }
 func presetBoolPtr(v bool) *bool          { return &v }
 
 func TestModelPresetStoreAtomicPersistenceAndPermissions(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	store := NewModelPresetStore(stateDir, func() time.Time {
 		return time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
@@ -78,6 +79,7 @@ func TestModelPresetStoreAtomicPersistenceAndPermissions(t *testing.T) {
 }
 
 func TestModelPresetStoreRejectsSymlinkAndSupports20WayConcurrentHTTPPuts(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "windows" {
 		stateDir := t.TempDir()
 		target := filepath.Join(t.TempDir(), "outside.json")
@@ -162,6 +164,7 @@ func TestModelPresetStoreRejectsSymlinkAndSupports20WayConcurrentHTTPPuts(t *tes
 }
 
 func TestModelPresetStoreRejectsWriteExceeding512KiBAndPreservesPriorFile(t *testing.T) {
+	t.Parallel()
 	// Regression for P2 #11: writing past 512 KiB must fail cleanly and leave
 	// the previously committed readable file intact.
 	stateDir := t.TempDir()
@@ -207,6 +210,7 @@ func TestModelPresetStoreRejectsWriteExceeding512KiBAndPreservesPriorFile(t *tes
 }
 
 func TestClampAndValidateModelPresetBoundsAndEngineMatrix(t *testing.T) {
+	t.Parallel()
 	omlxCaps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, "qwen3-8b:4bit")
 	if !omlxCaps.SupportsMemoryGuard || !omlxCaps.SupportsHotCache || !omlxCaps.SupportsSSDCache || omlxCaps.ReadOnly {
 		t.Fatalf("managed oMLX capabilities unexpected: %+v", omlxCaps)
@@ -281,6 +285,7 @@ func TestClampAndValidateModelPresetBoundsAndEngineMatrix(t *testing.T) {
 }
 
 func TestExternalReadOnlyEngineRejectedOnPutAndDeleteEvenWithMissingSnapshot(t *testing.T) {
+	t.Parallel()
 	// Regression for P1 #3: external engines must be rejected on BOTH PUT and
 	// DELETE (including apply_now=true), and an attached read-only oMLX backend
 	// must NEVER be fooled by client managed=true even when model snapshot is absent.
@@ -344,6 +349,7 @@ func TestExternalReadOnlyEngineRejectedOnPutAndDeleteEvenWithMissingSnapshot(t *
 }
 
 func TestSyncLocalPiProfileAppliesClampedPresetsRestoresDefaultsAcrossAll4EnginesAndFailsOnCorruptFile(t *testing.T) {
+	t.Parallel()
 	// Regression for P1 #7 & P2 #8:
 	// 1. All 4 managed engines cleanly restore default maxTokens after clearing preset.
 	// 2. Manual user edits in models.json are still preserved.
@@ -465,6 +471,7 @@ func TestSyncLocalPiProfileAppliesClampedPresetsRestoresDefaultsAcrossAll4Engine
 }
 
 func TestOMLXCrossModelResetNativeContextAndRollbackVerification(t *testing.T) {
+	t.Parallel()
 	// Regression for P1 #4 & P1 #6:
 	// 1. Model A preset must NOT leak to Model B (no preset) or to Model A after delete.
 	// 2. Lowering Model A context to 4096 must NOT trap native max context at 4096.
@@ -592,6 +599,7 @@ func TestOMLXCrossModelResetNativeContextAndRollbackVerification(t *testing.T) {
 }
 
 func TestLoadedModelApplyNowFalseIsolatesRunningSessionAndFailClosedRollback(t *testing.T) {
+	t.Parallel()
 	// Regression for P1 #2, #5, #6, #7:
 	// 1. apply_now=false on loaded model keeps current session frozen until reload.
 	// 2. apply_now=true reload failure rolls back disk preset AND live MaxContextTokens.
@@ -753,6 +761,7 @@ func TestLoadedModelApplyNowFalseIsolatesRunningSessionAndFailClosedRollback(t *
 }
 
 func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
+	t.Parallel()
 	// Regression for P1 #6: if applying memory/KV limits fails before load
 	// (e.g., running backend cannot restart under autoRestart=true or corrupt
 	// presets file), Act(ActionLoad) MUST fail closed and NEVER call LoadModel.
@@ -827,6 +836,7 @@ func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
 }
 
 func TestModelPresetStoreSymlinkAliasSharesLockAcross20ConcurrentHTTPPuts(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink directory alias test requires POSIX symlinks")
 	}
@@ -891,6 +901,7 @@ func TestModelPresetStoreSymlinkAliasSharesLockAcross20ConcurrentHTTPPuts(t *tes
 }
 
 func TestExternalEngineSpoofingRejectedAndPiSyncRespectsManagedOwnership(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-2:
 	// 1. With only an external attached oMLX registered and no snapshot yet,
 	//    forging engine="llama.cpp" on PUT/DELETE must fail with 400 read_only_engine.
@@ -997,6 +1008,7 @@ func TestExternalEngineSpoofingRejectedAndPiSyncRespectsManagedOwnership(t *test
 }
 
 func TestCoLoadedOMLXModelsIsolatePerModelContextPresets(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-3: when Model A and Model B are both loaded (32768 each,
 	// Model B has no preset), setting Model A context_length=8192 with apply_now=true
 	// must NOT pollute Model B in either Library.Snapshot() or Pi models.json.
@@ -1095,6 +1107,7 @@ func TestCoLoadedOMLXModelsIsolatePerModelContextPresets(t *testing.T) {
 }
 
 func TestModelSourceApplyPreservesFrozenLoadedPresetOnApplyNowFalse(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-4: after saving a preset with apply_now=false on a
 	// loaded model, calling ModelSource.Apply to re-select that loaded model
 	// must share Library's frozen loaded snapshot and NEVER write the pending
@@ -1192,6 +1205,7 @@ func TestModelSourceApplyPreservesFrozenLoadedPresetOnApplyNowFalse(t *testing.T
 }
 
 func TestHTTPCancelReloadPreventsLateBackgroundLoadFromOverwritingRollback(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-5: when an HTTP PUT apply_now=true (2222) cancels mid-load
 	// and rolls back to 1111, a late background POST /load that completes afterwards
 	// MUST NOT overwrite the rolled-back frozen value (1111 -> 2222).
@@ -1318,6 +1332,7 @@ func TestHTTPCancelReloadPreventsLateBackgroundLoadFromOverwritingRollback(t *te
 }
 
 func TestZeroByteCorruptedPresetsFileFailsClosedOnReadPiSyncAndLoad(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-6: an existing 0-byte (truncated) presets file must be
 	// treated as corruption (explicit error), never as os.ErrNotExist.
 	stateDir := t.TempDir()
@@ -1429,6 +1444,7 @@ func TestZeroByteCorruptedPresetsFileFailsClosedOnReadPiSyncAndLoad(t *testing.T
 }
 
 func TestNoPresetLoadPreservesDynamicGlobalOMLXTuningPolicy(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-8: when a user dynamically updates global oMLX tuning
 	// (e.g. 9 GB memory guard and 16384 max_context_tokens via the tuning API),
 	// loading a model with no preset must preserve the user's dynamic global
@@ -1491,6 +1507,7 @@ func TestNoPresetLoadPreservesDynamicGlobalOMLXTuningPolicy(t *testing.T) {
 }
 
 func TestOMLXDefaultsReflect24GiBSafeClampWhileBoundsKeepNativeMax(t *testing.T) {
+	t.Parallel()
 	// Regression for P1-9: on a 24 GiB host with an 8B model whose native
 	// context is 131072, GET defaults must return the real automatic safe default
 	// (32768) while Bounds.ContextLengthMax stays 131072, and saving ONLY
@@ -1588,6 +1605,7 @@ func TestOMLXDefaultsReflect24GiBSafeClampWhileBoundsKeepNativeMax(t *testing.T)
 }
 
 func TestOverlappingDeletesAdvanceVersionPreventingResurrectionOnReloadFailure(t *testing.T) {
+	t.Parallel()
 	// Regression for P2-1: when DELETE #1 is blocked in reload (later failing 500)
 	// and overlapping DELETE #2 succeeds with 200, DELETE #1's rollback MUST NOT
 	// resurrect the deleted preset on disk.
@@ -1691,6 +1709,7 @@ func TestOverlappingDeletesAdvanceVersionPreventingResurrectionOnReloadFailure(t
 }
 
 func TestCrashToFailedAndStopAllClearFrozenLoadedPresets(t *testing.T) {
+	t.Parallel()
 	// Regression for P2-2: transitioning a loaded model to "failed" (unexpected
 	// managed crash) and calling resetStateAfterStop (StopAll) must both clear
 	// activeLoadedPresets and per-model oMLX context overrides.
@@ -1756,6 +1775,7 @@ func TestCrashToFailedAndStopAllClearFrozenLoadedPresets(t *testing.T) {
 }
 
 func TestListModelPresetsEndpointClampsOutOfRangeDiskValues(t *testing.T) {
+	t.Parallel()
 	// Regression for P2-3: GET /v1/local-models/presets (list without model_id)
 	// must clamp out-of-range disk values identically to single-model GET.
 	stateDir := t.TempDir()
@@ -1834,6 +1854,7 @@ func TestListModelPresetsEndpointClampsOutOfRangeDiskValues(t *testing.T) {
 }
 
 func TestSyncLocalPiProfilePropagatesTrackerErrorsAndRestoresPriorManualMaxTokens(t *testing.T) {
+	t.Parallel()
 	// Regression for P2-4 & P2-5:
 	// 1. Pre-existing manual maxTokens (2345) is recorded when a preset (1234)
 	//    is enabled and reliably restored when the preset is later cleared.
@@ -1971,6 +1992,7 @@ func TestSyncLocalPiProfilePropagatesTrackerErrorsAndRestoresPriorManualMaxToken
 }
 
 func TestModelPresetStoreKeySeqIsBounded(t *testing.T) {
+	t.Parallel()
 	// Regression for P3-1: keySeq must remain bounded under unbounded unique
 	// model keys while keeping latest sequence numbers monotonic.
 	store := NewModelPresetStore(t.TempDir(), nil)
@@ -1996,6 +2018,7 @@ func TestModelPresetStoreKeySeqIsBounded(t *testing.T) {
 }
 
 func TestR3P1_1_CaseInsensitiveStateDirAliasSharesStoreAnd20ConcurrentPuts(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	upperDir := filepath.Join(base, "State")
 	lowerDir := filepath.Join(base, "state")
@@ -2131,6 +2154,7 @@ func TestR3P1_1_CaseInsensitiveStateDirAliasSharesStoreAnd20ConcurrentPuts(t *te
 }
 
 func TestR3P1_2_ConcurrentImmediatePutsSameModelNeverCommitUnconfirmedOnDouble500(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var (
 		blockFirstLoad atomic.Bool
@@ -2298,6 +2322,7 @@ func TestR3P1_2_ConcurrentImmediatePutsSameModelNeverCommitUnconfirmedOnDouble50
 }
 
 func TestR3P1_3_FirstImmediatePutFailureRollsBackPiWithoutReadingFailedDisk(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -2409,6 +2434,7 @@ func TestR3P1_3_FirstImmediatePutFailureRollsBackPiWithoutReadingFailedDisk(t *t
 }
 
 func TestR3P1_4_PartialGlobalTuningPatchesPreservePureGlobalBaselineAfterModelOverride(t *testing.T) {
+	t.Parallel()
 	backend, err := NewOMLXBackend(OMLXConfig{
 		BinaryPath:            "/usr/local/bin/omlx",
 		BaseURL:               "http://127.0.0.1:18000",
@@ -2498,6 +2524,7 @@ func TestR3P1_4_PartialGlobalTuningPatchesPreservePureGlobalBaselineAfterModelOv
 }
 
 func TestR3P1_5_GlobalClearRollback1025ItemsRestoresAllAndProtectsConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	store := NewModelPresetStore(stateDir, nil)
 
@@ -2580,6 +2607,7 @@ func TestR3P1_5_GlobalClearRollback1025ItemsRestoresAllAndProtectsConcurrentWrit
 }
 
 func TestR3P1_6_GlobalDeferredDeleteFreezesLoadedManagedModelsBeforeClearingDisk(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -2666,6 +2694,7 @@ func TestR3P1_6_GlobalDeferredDeleteFreezesLoadedManagedModelsBeforeClearingDisk
 }
 
 func TestR3P1_7_ZeroBytePresetsFileFailsClosedBeforeLegacyToolLoadOrReload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	modelID := "qwen3-4b:Q4_K_M"
 	fake.write("status.json", status(model(modelID, "loaded")))
@@ -2679,7 +2708,7 @@ func TestR3P1_7_ZeroBytePresetsFileFailsClosedBeforeLegacyToolLoadOrReload(t *te
 	})
 	lib := New(Options{
 		Tool:              &fake.tool,
-		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		ProgressInterval:  20 * time.Millisecond,
 		IdleSweepInterval: time.Hour,
@@ -2717,6 +2746,7 @@ func TestR3P1_7_ZeroBytePresetsFileFailsClosedBeforeLegacyToolLoadOrReload(t *te
 }
 
 func TestR3P2_2_CorruptPiTrackerFailsExplicitImmediatePutAndRollsBack(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -2802,6 +2832,7 @@ func TestR3P2_2_CorruptPiTrackerFailsExplicitImmediatePutAndRollsBack(t *testing
 }
 
 func TestR3P2_3_PiTracker380LongIDsSymmetricReadWriteLimit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	store := NewModelPresetStore(stateDir, nil)
 	const count = 380
@@ -2858,6 +2889,7 @@ func TestR3P2_3_PiTracker380LongIDsSymmetricReadWriteLimit(t *testing.T) {
 }
 
 func TestR3P2_4_UnloadThenClearRestoresPrePresetManualMaxTokensBothPaths(t *testing.T) {
+	t.Parallel()
 	runPath := func(t *testing.T, clearWhileUnloaded bool) {
 		t.Helper()
 		stateDir := t.TempDir()
@@ -2960,6 +2992,7 @@ func TestR3P2_4_UnloadThenClearRestoresPrePresetManualMaxTokensBothPaths(t *test
 }
 
 func TestR3P2_6_MultiBackendMixedManagedAndExternalOMLXEnforcesPerProducerOwnership(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	newMockOMLXServer := func(servedID string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3115,6 +3148,7 @@ func TestR3P2_6_MultiBackendMixedManagedAndExternalOMLXEnforcesPerProducerOwners
 }
 
 func TestR3P2_7_CancelledQueuedLegacyReloadSpawnsZeroChildProcesses(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	modelID := "qwen3-4b:Q4_K_M"
 	fake.write("status.json", status(model(modelID, "loaded")))
@@ -3128,7 +3162,7 @@ func TestR3P2_7_CancelledQueuedLegacyReloadSpawnsZeroChildProcesses(t *testing.T
 	})
 	lib := New(Options{
 		Tool:              &fake.tool,
-		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		ProgressInterval:  20 * time.Millisecond,
 		IdleSweepInterval: time.Hour,
@@ -3190,6 +3224,7 @@ func TestR3P2_7_CancelledQueuedLegacyReloadSpawnsZeroChildProcesses(t *testing.T
 }
 
 func TestR3P3_1_ActivePresetGenBoundedAcrossFailedRowsAndStopAll(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	lib := New(Options{
 		StateDirectory:    stateDir,
@@ -3244,6 +3279,7 @@ func TestR3P3_1_ActivePresetGenBoundedAcrossFailedRowsAndStopAll(t *testing.T) {
 }
 
 func TestR3P1_1_DeletedStateDirRecycledInodeNeverHijacksNewStore(t *testing.T) {
+	t.Parallel()
 	// Regression for Linux ext4/tmpfs inode recycling across TempDir cleanups:
 	// a previously registered store whose directory was deleted must be evicted
 	// instead of falsely matching a newly created unrelated directory via stale
@@ -3287,6 +3323,7 @@ func TestR3P1_1_DeletedStateDirRecycledInodeNeverHijacksNewStore(t *testing.T) {
 }
 
 func TestR4P1_1_PreRegisteredMissingCaseAliasesMergeAfterExternalDirCreation(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	probeA := filepath.Join(base, "CaseProbe")
 	probeB := filepath.Join(base, "caseprobe")
@@ -3371,6 +3408,7 @@ func TestR4P1_1_PreRegisteredMissingCaseAliasesMergeAfterExternalDirCreation(t *
 }
 
 func TestR4P1_2_ActiveRollbackSurvivesUnrelatedKeySeqPruning1025ItemsAndSingleKey(t *testing.T) {
+	t.Parallel()
 	caps := ResolveModelPresetCapabilities("llama.cpp", true, 24<<30, 65536, "batch:4bit")
 
 	// Part A: 1,025 items global clear + 1,025 unrelated Deletes causing pruning -> 100% restored.
@@ -3511,6 +3549,7 @@ func TestR4P1_2_ActiveRollbackSurvivesUnrelatedKeySeqPruning1025ItemsAndSingleKe
 }
 
 func TestR4P1_3_SharedOMLXGuardSerializedAcrossModelsAndEqualGuardMetadataRestored(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	loadAEntered := make(chan struct{}, 4)
 	releaseLoadA := make(chan struct{})
@@ -3686,6 +3725,7 @@ func TestR4P1_3_SharedOMLXGuardSerializedAcrossModelsAndEqualGuardMetadataRestor
 }
 
 func TestR4P1_6_HealthCheckFailedLegacyReloadNotSelfCancelledAfterPreUnload(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	modelID := "qwen3-4b:Q4_K_M"
 	fake.write("status.json", status(failedRow(modelID, "HEALTH_CHECK_FAILED", "engine exited unexpectedly")))
@@ -3699,7 +3739,7 @@ func TestR4P1_6_HealthCheckFailedLegacyReloadNotSelfCancelledAfterPreUnload(t *t
 	})
 	lib := New(Options{
 		Tool:              &fake.tool,
-		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 		ProgressInterval:  20 * time.Millisecond,
 		IdleSweepInterval: time.Hour,
@@ -3724,6 +3764,7 @@ func TestR4P1_6_HealthCheckFailedLegacyReloadNotSelfCancelledAfterPreUnload(t *t
 }
 
 func TestR4P1_7_FirstImmediatePutFailurePreservesExplicitNilFreezeAgainstConcurrentDeferredPut(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	loadEntered := make(chan struct{}, 2)
 	releaseLoad := make(chan struct{})
@@ -3870,6 +3911,7 @@ func TestR4P1_7_FirstImmediatePutFailurePreservesExplicitNilFreezeAgainstConcurr
 }
 
 func TestR4P2_1_QueuedImmediatePutAppliesImmutableCandidateDespiteLaterDeferredWrite(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -4021,6 +4063,7 @@ func TestR4P2_1_QueuedImmediatePutAppliesImmutableCandidateDespiteLaterDeferredW
 }
 
 func TestR4P2_4_DuplicateModelIDAcrossBackendsFailsClosedRegardlessOfOrder(t *testing.T) {
+	t.Parallel()
 	runCase := func(t *testing.T, managedFirst bool) {
 		stateDir := t.TempDir()
 		newMockServer := func() *httptest.Server {
@@ -4175,6 +4218,7 @@ func TestR4P2_4_DuplicateModelIDAcrossBackendsFailsClosedRegardlessOfOrder(t *te
 }
 
 func TestR4P2_5_TopLevelNullOrNonObjectPresetsFileFailsClosedBeforeLoad(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		payload string
@@ -4197,7 +4241,7 @@ func TestR4P2_5_TopLevelNullOrNonObjectPresetsFileFailsClosedBeforeLoad(t *testi
 			})
 			lib := New(Options{
 				Tool:              &fake.tool,
-				Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PATH": os.Getenv("PATH")},
+				Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
 				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
 				ProgressInterval:  20 * time.Millisecond,
 				IdleSweepInterval: time.Hour,
@@ -4261,6 +4305,7 @@ func TestR4P2_5_TopLevelNullOrNonObjectPresetsFileFailsClosedBeforeLoad(t *testi
 }
 
 func TestR4P2_6_OMLXRollbackStopErrorIsPreservedAndNotClaimedRestored(t *testing.T) {
+	t.Parallel()
 	backend, err := NewOMLXBackend(OMLXConfig{
 		BinaryPath:            "/usr/local/bin/omlx",
 		BaseURL:               "http://127.0.0.1:18000",
@@ -4351,6 +4396,7 @@ func (b *failingIdleLoadBackend) LoadModel(_ context.Context, _ string) error {
 }
 
 func TestR4P3_1_FailedIdleBackendLoadsReleaseActivePresetGen(t *testing.T) {
+	t.Parallel()
 	const total = 128
 	ids := make([]string, total)
 	for i := 0; i < total; i++ {
@@ -4404,6 +4450,7 @@ func TestR4P3_1_FailedIdleBackendLoadsReleaseActivePresetGen(t *testing.T) {
 }
 
 func TestR5P1_1_StandaloneGlobalResetFailurePreservesUntouchedModelADeferredFreeze(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var loadsA atomic.Int32
 	var failModelB atomic.Bool
@@ -4920,6 +4967,7 @@ func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePu
 }
 
 func TestR6P1_1_StandaloneGlobalResetRollbackDoesNotOverwriteUnloadedAndReloadedModelA(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	var (
 		aLoaded      atomic.Bool

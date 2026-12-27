@@ -11,6 +11,7 @@ import (
 )
 
 func TestDownloadStallAndSizeMismatchCleanUp(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		mode string
 		code ErrorCode
