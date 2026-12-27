@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
@@ -24,6 +25,7 @@ import { desktopBridgeTokenPath } from "./computer-daemon-bridge.js";
 import { ConfigStore } from "./config.js";
 import { CoreModulesController } from "./core-modules-controller.js";
 import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import { EnrollmentModule } from "./enrollment.js";
 import {
   GATEWAY_STOPPED_SERVICES,
   GatewayModeController,
@@ -2267,6 +2269,599 @@ describe("GatewayModeController", () => {
       "modules:restore",
       "exitConsole:gateway:true",
     ]);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "full",
+      installKind: "managed",
+      phase: "full",
+    });
+  });
+
+  it("fails closed when daemon stop target is missing and waits for real standalone daemon exit across all 3 upgrade entry points (P1-1, P1-2)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p1-1-2-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+
+    // 1. Missing targets.daemon -> MUST fail closed (never silently pass ok: true).
+    const ctrlNoDaemon = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: undefined,
+      }),
+      now: () => "2026-12-27T03:00:00.000Z",
+    });
+    await ctrlNoDaemon.start(ctx);
+    config.update({ computerId: "cmp_no_daemon", localServer: false });
+
+    const noDaemonRes = await ctrlNoDaemon.completeStandaloneUpgrade();
+    expect(noDaemonRes.ok).toBe(false);
+    if (!noDaemonRes.ok) {
+      expect(noDaemonRes.code).toBe("TRANSITION_FAILED");
+    }
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrlNoDaemon.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+
+    // 2. Real ComputerDaemonModule: standalone child running after enrollment ->
+    //    completeStandaloneUpgrade, exit, and upgradeStandaloneToFull MUST wait for
+    //    confirmed child exit before committing full / standaloneGatewaySetup=false.
+    for (const entryPoint of [
+      "completeStandaloneUpgrade",
+      "exit",
+      "upgradeStandaloneToFull",
+    ] as const) {
+      const entryDir = mkdtempSync(
+        path.join(os.tmpdir(), `linger-gw-entry-${entryPoint}-`),
+      );
+      tempDirs.push(entryDir);
+      const entryConfig = new ConfigStore(path.join(entryDir, "config.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const entryCredentials = new CredentialStore(
+        path.join(entryDir, "cred.json"),
+      );
+      const entryBus = new EventBus();
+      const entryCtx: ModuleContext = {
+        config: entryConfig,
+        bus: entryBus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+      let childPresent = false;
+      let releaseChildExit!: () => void;
+      const entryDaemon = new ComputerDaemonModule({
+        directory: path.join(entryDir, "computer"),
+        credentials: entryCredentials,
+        env: {},
+        stopGraceMs: 5_000,
+        killFallbackMs: 5_000,
+        spawn: () => {
+          const exits: Array<(code: number | null, reason?: string) => void> =
+            [];
+          const lines: Array<(line: string) => void> = [];
+          childPresent = true;
+          const finishExit = () => {
+            childPresent = false;
+            for (const listener of exits.splice(0)) listener(0);
+          };
+          releaseChildExit = finishExit;
+          queueMicrotask(() => {
+            const statusFrame = JSON.stringify({
+              type: "status",
+              gateway_state: "gateway_only",
+              active_operations: 0,
+            });
+            for (const listener of lines) listener(statusFrame);
+          });
+          return {
+            mode: "stdio" as const,
+            onExit: (listener) => {
+              if (!childPresent) listener(0);
+              else exits.push(listener);
+            },
+            onLine: (listener) => {
+              lines.push(listener);
+            },
+            write: () => {},
+            stop: () => {
+              // Deliberately hold exit until test releases it.
+            },
+            kill: () => {
+              finishExit();
+            },
+          };
+        },
+      });
+      await entryDaemon.start(entryCtx);
+      await vi.waitFor(() => expect(entryDaemon.state()).toBe("ready"));
+      expect(childPresent).toBe(true);
+
+      const entryFake = createFakeTargets();
+      const entryCtrl = new GatewayModeController({
+        resolveTargets: () => ({
+          ...entryFake.targets,
+          daemon: entryDaemon,
+        }),
+        now: () => "2026-12-27T03:05:00.000Z",
+      });
+      await entryCtrl.start(entryCtx);
+
+      entryConfig.update({
+        computerId: `cmp_real_${entryPoint}`,
+        tenantId: "tenant_1",
+        localServer: false,
+      });
+
+      let resolved = false;
+      const invoke = () => {
+        if (entryPoint === "completeStandaloneUpgrade") {
+          return entryCtrl.completeStandaloneUpgrade();
+        }
+        if (entryPoint === "exit") {
+          return entryCtrl.exit();
+        }
+        return entryCtrl.upgradeStandaloneToFull();
+      };
+      const upgradePromise = invoke().then((res) => {
+        resolved = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(resolved).toBe(false);
+      expect(childPresent).toBe(true);
+      expect(entryConfig.get().appMode).toBe("gateway");
+      expect(entryConfig.get().standaloneGatewaySetup).toBe(true);
+
+      releaseChildExit();
+      const upgradeRes = await upgradePromise;
+      expect(upgradeRes.ok).toBe(true);
+      expect(childPresent).toBe(false);
+      expect(entryConfig.get().appMode).toBe("full");
+      expect(entryConfig.get().standaloneGatewaySetup).toBe(false);
+      expect(entryCtrl.getState()).toMatchObject({
+        appMode: "full",
+        installKind: "managed",
+        phase: "full",
+      });
+      await entryDaemon.stop("quit");
+    }
+
+    // 3. Real EnrollmentModule + GatewayModeController (P1-2):
+    //    Enrollment persists computerId WITHOUT prematurely flipping appMode or
+    //    standaloneGatewaySetup, so failing stop or module restore keeps config
+    //    aligned with gateway / standalone until completeStandaloneUpgrade succeeds.
+    const enrollDir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-enroll-p1-2-"),
+    );
+    tempDirs.push(enrollDir);
+    const enrollConfig = new ConfigStore(path.join(enrollDir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+      serverUrl: "https://team.linger.example",
+      localServer: false,
+    });
+    const enrollCredentials = new CredentialStore(
+      path.join(enrollDir, "cred.json"),
+    );
+    const enrollBus = new EventBus();
+    const tokenClaims = Buffer.from(
+      JSON.stringify({
+        runner_id: "cmp_enrolled_real",
+        tenant_owners: [
+          { tenant_id: "tenant_real", owner_actor_id: "actor_real" },
+        ],
+      }),
+    ).toString("base64url");
+    const enrollToken = `sr1.${tokenClaims}.${"s".repeat(43)}`;
+    let challenge = "";
+    const enrollFetch = (async (input: URL, init?: RequestInit) => {
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      if (input.pathname === "/v0/me") {
+        return Response.json({
+          actors: [
+            { kind: "human", tenant_id: "tenant_real", id: "actor_real" },
+          ],
+          server_capabilities: ["local_computer_enrollment_daemon_id"],
+        });
+      }
+      if (input.pathname.endsWith("/local-computer-enrollments")) {
+        challenge = String(body?.code_challenge);
+        return Response.json({
+          enrollment_id: "enr_real",
+          computer_id: "cmp_enrolled_real",
+          authorization_code: "code_real",
+          expires_at: "2026-12-28T00:00:00Z",
+        });
+      }
+      const verifier = String(body?.code_verifier);
+      if (
+        createHash("sha256").update(verifier).digest("base64url") !== challenge
+      ) {
+        return new Response("{}", { status: 400 });
+      }
+      return Response.json({
+        computer_id: "cmp_enrolled_real",
+        tenant_id: "tenant_real",
+        gateway_url: "wss://team.linger.example/v1/runner",
+        gateway_token: enrollToken,
+        credential_expires_at: "2027-01-01T00:00:00Z",
+      });
+    }) as typeof fetch;
+
+    const enrollCtx: ModuleContext = {
+      config: enrollConfig,
+      bus: enrollBus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: <T>(name: string): T => {
+        if (name === "WorkspaceGrants") {
+          return { ensureDefault: async () => undefined } as T;
+        }
+        throw new Error(`unexpected ctx.get(${name})`);
+      },
+    };
+    const enrollment = new EnrollmentModule({
+      sessionCookie: async () => "teamhub_session=real",
+      defaultDisplayName: "Desk",
+      credentials: enrollCredentials,
+      fetch: enrollFetch,
+    });
+    await enrollment.start(enrollCtx);
+
+    const enrollFake = createFakeTargets();
+    let failStop = true;
+    const stopForEnroll = vi.fn(async () => {
+      if (failStop) throw new Error("standalone stop failed after enroll");
+    });
+    const enrollCtrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...enrollFake.targets,
+        daemon: {
+          ...enrollFake.targets.daemon!,
+          ensureStandaloneGatewayStarted: vi.fn(async () => true),
+          stopStandaloneGateway: stopForEnroll,
+        },
+      }),
+      now: () => "2026-12-27T03:10:00.000Z",
+    });
+    await enrollCtrl.start(enrollCtx);
+
+    await enrollment.enroll();
+    expect(enrollConfig.get().computerId).toBe("cmp_enrolled_real");
+    expect(enrollConfig.get().appMode).toBe("gateway");
+    expect(enrollConfig.get().standaloneGatewaySetup).toBe(true);
+
+    // Standalone stop fails -> persisted config stays gateway + standaloneGatewaySetup=true.
+    const stopFailAfterEnroll = await enrollCtrl.completeStandaloneUpgrade();
+    expect(stopFailAfterEnroll.ok).toBe(false);
+    expect(enrollConfig.get().appMode).toBe("gateway");
+    expect(enrollConfig.get().standaloneGatewaySetup).toBe(true);
+    expect(enrollCtrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+
+    // Core modules restore fails -> persisted config STILL stays gateway + standaloneGatewaySetup=true.
+    failStop = false;
+    vi.mocked(
+      enrollFake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockRejectedValueOnce(new Error("restore boom"));
+    const restoreFailAfterEnroll = await enrollCtrl.completeStandaloneUpgrade();
+    expect(restoreFailAfterEnroll.ok).toBe(false);
+    expect(enrollConfig.get().appMode).toBe("gateway");
+    expect(enrollConfig.get().standaloneGatewaySetup).toBe(true);
+    expect(enrollCtrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+
+    // Final retry succeeds -> commits appMode="full" and standaloneGatewaySetup=false atomically.
+    const finalOk = await enrollCtrl.completeStandaloneUpgrade();
+    expect(finalOk.ok).toBe(true);
+    expect(enrollConfig.get().appMode).toBe("full");
+    expect(enrollConfig.get().standaloneGatewaySetup).toBe(false);
+    expect(enrollCtrl.getState()).toMatchObject({
+      appMode: "full",
+      installKind: "managed",
+      phase: "full",
+    });
+    await enrollment.stop();
+  });
+
+  it("aborts and rolls back on concurrent computerId/mode mutations across awaits and enforces localServer target distinction (P2-2)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p2-2-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+    let stopAction: () => Promise<void> = async () => {};
+    let moduleRestoreAction: (
+      suspended: boolean,
+    ) => Promise<void> = async () => {};
+    let includeLocalServer = false;
+
+    const stopStandalone = vi.fn(async () => {
+      await stopAction();
+    });
+    const ensureStandalone = vi.fn(async () => true);
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementation(async (suspended) => {
+      await moduleRestoreAction(suspended);
+    });
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        localServer: includeLocalServer ? fake.targets.localServer : undefined,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: ensureStandalone,
+          stopStandaloneGateway: stopStandalone,
+        },
+      }),
+      now: () => "2026-12-27T04:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+
+    // 1. Missing targets.localServer with localServer=true MUST fail closed BEFORE stopping daemon.
+    config.update({
+      computerId: "cmp_local_missing",
+      localServer: true,
+      serverUrl: "http://127.0.0.1:3000",
+    });
+    const missingLocalRes = await ctrl.completeStandaloneUpgrade();
+    expect(missingLocalRes.ok).toBe(false);
+    if (!missingLocalRes.ok) {
+      expect(missingLocalRes.code).toBe("TRANSITION_FAILED");
+      expect(missingLocalRes.message).toMatch(/local server/i);
+    }
+    expect(stopStandalone).not.toHaveBeenCalled();
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+
+    // 2. Missing targets.localServer when localServer is undefined + loopback URL -> STILL fails closed.
+    config.update({
+      computerId: "cmp_loopback_missing",
+      localServer: undefined,
+      serverUrl: "http://127.0.0.1:3000",
+    });
+    const missingLoopbackRes = await ctrl.completeStandaloneUpgrade();
+    expect(missingLoopbackRes.ok).toBe(false);
+    expect(stopStandalone).not.toHaveBeenCalled();
+
+    // 3. Concurrent computerId re-enrollment mid-stopStandaloneGateway -> aborts with INVALID_REQUEST.
+    includeLocalServer = true;
+    config.update({
+      computerId: "cmp_v1",
+      localServer: true,
+      serverUrl: "http://127.0.0.1:3000",
+    });
+    stopAction = async () => {
+      config.update({ computerId: "cmp_v2" });
+    };
+    const reEnrolledRes = await ctrl.completeStandaloneUpgrade();
+    expect(reEnrolledRes.ok).toBe(false);
+    if (!reEnrolledRes.ok) expect(reEnrolledRes.code).toBe("INVALID_REQUEST");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+    expect(fake.targets.windows!.exitGatewayConsole).not.toHaveBeenCalled();
+
+    // 4. Concurrent mode mutation mid-module-restore -> aborts, rolls back modules,
+    //    and MUST NOT overwrite appMode="gateway".
+    stopAction = async () => {};
+    config.update({
+      computerId: "cmp_mode_race",
+      localServer: false,
+      appMode: "full",
+      standaloneGatewaySetup: true,
+    });
+    const moduleCalls: boolean[] = [];
+    moduleRestoreAction = async (suspended) => {
+      moduleCalls.push(suspended);
+      if (!suspended) {
+        // Concurrent switch back to gateway while coreModules restore is awaiting.
+        config.update({ appMode: "gateway" });
+      }
+    };
+    const modeRaceRes = await ctrl.completeStandaloneUpgrade();
+    expect(modeRaceRes.ok).toBe(false);
+    if (!modeRaceRes.ok) expect(modeRaceRes.code).toBe("INVALID_REQUEST");
+    expect(moduleCalls).toEqual([false, true]);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(fake.targets.windows!.exitGatewayConsole).not.toHaveBeenCalled();
+
+    // 5. Explicit remote server (localServer=false OR remote non-loopback serverUrl)
+    //    with missing targets.localServer SUCCEEDS cleanly.
+    includeLocalServer = false;
+    moduleRestoreAction = async () => {};
+    config.update({
+      computerId: "cmp_remote_ok",
+      localServer: undefined,
+      serverUrl: "https://team.linger.example",
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const remoteRes = await ctrl.completeStandaloneUpgrade();
+    expect(remoteRes.ok).toBe(true);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "full",
+      installKind: "managed",
+      phase: "full",
+    });
+  });
+
+  it("re-suspends already-restored core modules when setGatewayModeSuspended(false) fails mid-restore (P2-3)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p2-3-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+
+    let hudSuspended = false;
+    let failTerminalRestore = true;
+    const coreModules = new CoreModulesController({
+      resolveTargets: () => ({
+        hudIsland: {
+          setModuleSuspended: (suspended) => {
+            hudSuspended = suspended;
+          },
+          isEnabled: () => true,
+        },
+        herdrCore: {
+          setModuleSuspended: async (suspended) => {
+            if (!suspended && failTerminalRestore) {
+              throw new Error("terminal workspace resume failed");
+            }
+          },
+          isRunning: () => false,
+        },
+      }),
+    });
+    await coreModules.start(ctx);
+    expect(hudSuspended).toBe(true);
+
+    const fake = createFakeTargets();
+    const stopStandalone = vi.fn(async () => undefined);
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        coreModules,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: vi.fn(async () => true),
+          stopStandaloneGateway: stopStandalone,
+        },
+      }),
+      now: () => "2026-12-27T05:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+    expect(hudSuspended).toBe(true);
+
+    config.update({ computerId: "cmp_partial_restore", localServer: false });
+
+    // Partial restore: hudIsland restores to false, then herdrCore throws.
+    // Rollback MUST invoke setGatewayModeSuspended(true) so hudSuspended returns to true!
+    const failedRes = await ctrl.completeStandaloneUpgrade();
+    expect(failedRes.ok).toBe(false);
+    if (!failedRes.ok) {
+      expect(failedRes.code).toBe("TRANSITION_FAILED");
+      expect(failedRes.message).toContain("terminal workspace resume failed");
+    }
+    expect(hudSuspended).toBe(true);
+    expect(coreModules.isGatewayModeSuspended()).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+    });
+
+    // Retry once terminal workspace succeeds -> cleanly restores HUD and commits full mode.
+    failTerminalRestore = false;
+    const okRes = await ctrl.completeStandaloneUpgrade();
+    expect(okRes.ok).toBe(true);
+    expect(hudSuspended).toBe(false);
+    expect(coreModules.isGatewayModeSuspended()).toBe(false);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    await coreModules.stop();
+  });
+
+  it("preserves preferredInterfaceMode when exit({ preferredInterfaceMode: 'expert' }) delegates through standalone upgrade (P3-1)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p3-1-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+    const stopStandalone = vi.fn(async () => undefined);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: vi.fn(async () => true),
+          stopStandaloneGateway: stopStandalone,
+        },
+      }),
+      now: () => "2026-12-27T06:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+    config.update({ computerId: "cmp_expert_exit", localServer: false });
+
+    const exitRes = await ctrl.exit({ preferredInterfaceMode: "expert" });
+    expect(exitRes.ok).toBe(true);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_upgrade_complete");
+    expect(fake.targets.windows!.exitGatewayConsole).toHaveBeenCalledWith({
+      preferredInterfaceMode: "expert",
+    });
     expect(config.get().appMode).toBe("full");
     expect(config.get().standaloneGatewaySetup).toBe(false);
     expect(ctrl.getState()).toMatchObject({

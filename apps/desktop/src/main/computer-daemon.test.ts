@@ -5086,4 +5086,284 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     await daemon.stop("quit");
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it("stops active or draining standalone daemon even after computerId is enrolled, and fails closed on stop timeout (P1-1)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-stop-enrolled-"),
+    );
+    try {
+      const computerDir = path.join(dir, "computer");
+      const config = new ConfigStore(path.join(dir, "config.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const credentials = new CredentialStore(path.join(dir, "cred.json"));
+      const children: FakeChild[] = [];
+      let autoExitOnStop = false;
+      const daemon = new ComputerDaemonModule({
+        directory: computerDir,
+        credentials,
+        env: {},
+        stopGraceMs: 25,
+        killFallbackMs: 25,
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          child.stop = () => {
+            child.stopped = true;
+            if (autoExitOnStop) child.exit(0);
+          };
+          children.push(child);
+          return child;
+        },
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(children).toHaveLength(1));
+      const standaloneChild = children[0]!;
+      standaloneChild.status("gateway_only", 0);
+      await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+      // 1. Enrollment populates computerId while standalone child is STILL running.
+      //    stopStandaloneGateway MUST NOT early-return; it must wait for confirmed exit.
+      config.update({
+        computerId: "cmp_enrolled_1",
+        tenantId: "tenant_1",
+      });
+      let stopSettled = false;
+      const stopPromise = daemon
+        .stopStandaloneGateway("standalone_upgrade_complete")
+        .then(() => {
+          stopSettled = true;
+        });
+
+      await vi.waitFor(() => expect(standaloneChild.stopped).toBe(true));
+      expect(stopSettled).toBe(false);
+      expect(standaloneChild.written).toContainEqual({
+        type: "shutdown",
+        reason: "standalone_upgrade_complete",
+      });
+
+      standaloneChild.exit(0);
+      await stopPromise;
+      expect(stopSettled).toBe(true);
+      expect(daemon.isBridgeConnected()).toBe(false);
+      expect(daemon.state()).toBe("stopped");
+
+      // 2. Standalone child already draining via computer.changed -> #restart() -> #terminate():
+      //    stopStandaloneGateway MUST still wait for confirmed exit of the draining standalone child.
+      config.update({
+        computerId: undefined,
+        tenantId: undefined,
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const restarted = await (async () => {
+        const readyPromise = daemon.ensureStandaloneGatewayStarted(2_000);
+        await vi.waitFor(() => expect(children).toHaveLength(2));
+        children[1]!.status("gateway_only", 0);
+        return readyPromise;
+      })();
+      expect(restarted).toBe(true);
+      const drainingStandalone = children[1]!;
+
+      config.update({
+        computerId: "cmp_enrolled_2",
+        tenantId: "tenant_2",
+      });
+      credentials.write({
+        computerId: "cmp_enrolled_2",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      bus.emit("computer.changed", "cmp_enrolled_2");
+      await vi.waitFor(() => expect(drainingStandalone.stopped).toBe(true));
+
+      let drainStopResolved = false;
+      const drainStopPromise = daemon
+        .stopStandaloneGateway("standalone_upgrade_complete")
+        .then(() => {
+          drainStopResolved = true;
+        });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(drainStopResolved).toBe(false);
+
+      autoExitOnStop = true;
+      drainingStandalone.exit(0);
+      await drainStopPromise;
+      expect(drainStopResolved).toBe(true);
+
+      // Managed replacement child spawned after draining standalone exited.
+      await vi.waitFor(() => expect(children).toHaveLength(3));
+      expect(children[2]!.launchOptions?.standaloneGateway).toBeUndefined();
+      children[2]!.status("connected", 0);
+      await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+      // Calling stopStandaloneGateway while a managed child is running leaves it untouched.
+      await daemon.stopStandaloneGateway("standalone_upgrade_complete");
+      expect(children[2]!.stopped).toBe(false);
+      expect(daemon.isBridgeConnected()).toBe(true);
+      expect(daemon.state()).toBe("ready");
+
+      await daemon.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects stopStandaloneGateway when a standalone child refuses to exit and remembers it across retries (P1-1)", async () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-stop-timeout-"),
+    );
+    try {
+      const computerDir = path.join(dir, "computer");
+      const config = new ConfigStore(path.join(dir, "config.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const credentials = new CredentialStore(path.join(dir, "cred.json"));
+      const children: FakeChild[] = [];
+      const daemon = new ComputerDaemonModule({
+        directory: computerDir,
+        credentials,
+        env: {},
+        stopGraceMs: 15,
+        killFallbackMs: 15,
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          // Ignore stop() and kill() until the test explicitly exits the child.
+          child.stop = () => {
+            child.stopped = true;
+          };
+          child.kill = () => {
+            child.killed = true;
+          };
+          children.push(child);
+          return child;
+        },
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(children).toHaveLength(1));
+      const hungChild = children[0]!;
+      hungChild.status("gateway_only", 0);
+      await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+      config.update({ computerId: "cmp_enrolled_hung", tenantId: "tenant_1" });
+
+      // Attempt 1: times out waiting for confirmed exit -> rejects (fail closed).
+      await expect(
+        daemon.stopStandaloneGateway("standalone_upgrade_complete"),
+      ).rejects.toThrow(/timed out/i);
+      expect(hungChild.stopped).toBe(true);
+      expect(hungChild.killed).toBe(true);
+
+      // Attempt 2 while child still has not exited -> STILL rejects!
+      await expect(
+        daemon.stopStandaloneGateway("standalone_upgrade_complete"),
+      ).rejects.toThrow(/timed out/i);
+
+      // Once child finally confirms exit, subsequent stop resolves cleanly.
+      hungChild.exit(0);
+      await expect(
+        daemon.stopStandaloneGateway("standalone_upgrade_complete"),
+      ).resolves.toBeUndefined();
+
+      await daemon.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves managed daemon crash-retry timer when stopStandaloneGateway is called, while still cancelling standalone retry timers (P2-1)", async () => {
+    vi.useFakeTimers();
+    const managed = setup();
+    try {
+      await managed.daemon.start(managed.ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(managed.children).toHaveLength(1);
+
+      // Crash the managed daemon so state="crashed" and the managed crash-retry timer is armed.
+      managed.children[0]!.exit(1, "managed crash");
+      expect(managed.daemon.state()).toBe("crashed");
+
+      // Calling stopStandaloneGateway MUST NOT clear the managed crash-retry timer
+      // or overwrite state="crashed" to "stopped".
+      await managed.daemon.stopStandaloneGateway("standalone_upgrade_complete");
+      expect(managed.daemon.state()).toBe("crashed");
+
+      // Advancing past restartDelay(1) MUST still launch the managed retry child!
+      await vi.advanceTimersByTimeAsync(restartDelay(1) + 50);
+      expect(managed.children).toHaveLength(2);
+    } finally {
+      await managed.daemon.stop("quit");
+      rmSync(managed.directory, { recursive: true, force: true });
+    }
+
+    // Conversely, a standalone daemon's own crash-retry timer IS cancelled.
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-standalone-retry-cancel-"),
+    );
+    try {
+      const computerDir = path.join(dir, "computer");
+      const config = new ConfigStore(path.join(dir, "config.json"), {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      });
+      const credentials = new CredentialStore(path.join(dir, "cred.json"));
+      const children: FakeChild[] = [];
+      const daemon = new ComputerDaemonModule({
+        directory: computerDir,
+        credentials,
+        env: {},
+        spawn: (configFile, env, launchOptions) => {
+          const child = new FakeChild(configFile, env, launchOptions);
+          children.push(child);
+          return child;
+        },
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("not used");
+        },
+      };
+
+      await daemon.start(ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(children).toHaveLength(1);
+
+      children[0]!.exit(1, "standalone crash");
+      expect(daemon.state()).toBe("crashed");
+
+      await daemon.stopStandaloneGateway("standalone_upgrade_complete");
+      expect(daemon.state()).toBe("stopped");
+
+      await vi.advanceTimersByTimeAsync(restartDelay(1) + 50);
+      expect(children).toHaveLength(1);
+      await daemon.stop("quit");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
