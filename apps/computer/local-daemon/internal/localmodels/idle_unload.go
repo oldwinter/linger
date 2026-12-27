@@ -339,7 +339,7 @@ func (l *Library) hasActiveLeasesLocked(modelID string) bool {
 
 func (l *Library) remoteOriginAllowedLocked(norm string) (loaded bool, configured bool, allowed bool) {
 	if load := l.remote[norm]; load != nil {
-		return true, true, isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin)
+		return true, true, load.spec.kit != nil && isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin)
 	}
 	conn, err := readRemoteConnection(l.stateDirectory, norm)
 	if err != nil {
@@ -736,7 +736,14 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		hadSnapshot := l.current != nil
 		expectedInstances := make(map[string]*PiModelInstance, len(leased))
 		expectedEndpoints := make(map[string]string, len(leased))
+		expectedRemotes := make(map[string]*remoteLoad, len(leased))
 		for _, id := range leased {
+			if IsRemoteKitModel(id) {
+				if load := l.remote[id]; load != nil {
+					expectedRemotes[id] = load
+				}
+				continue
+			}
 			if inst := l.piInstances[id]; inst != nil {
 				expectedInstances[id] = inst
 			}
@@ -751,7 +758,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			cancel()
 		}
 		lock()
-		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints) {
+		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints, expectedRemotes) {
 			return "", func() {}, false
 		}
 	}
@@ -778,6 +785,7 @@ func (l *Library) verifyLeasedModelsLocked(
 	leased []string,
 	expectedInstances map[string]*PiModelInstance,
 	expectedEndpoints map[string]string,
+	expectedRemotes map[string]*remoteLoad,
 ) bool {
 	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
 		return false
@@ -785,12 +793,33 @@ func (l *Library) verifyLeasedModelsLocked(
 	if isDefaultPiSelector(trimmedSelector) && l.hasPendingLifecycleTransitionLocked() {
 		return false
 	}
-	if hadSnapshot && (l.current == nil || !l.current.Available) {
+	hasLocalLeased := false
+	for _, id := range leased {
+		if !IsRemoteKitModel(id) {
+			hasLocalLeased = true
+			break
+		}
+	}
+	if hasLocalLeased && hadSnapshot && (l.current == nil || !l.current.Available) {
 		return false
 	}
 	for _, id := range leased {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			return false
+		}
+		if IsRemoteKitModel(id) {
+			expectedRemote := expectedRemotes[id]
+			currentRemote := l.remote[id]
+			if expectedRemote == nil || currentRemote == nil || currentRemote != expectedRemote {
+				return false
+			}
+			if currentRemote.spec.kit == nil ||
+				currentRemote.spec.kit != expectedRemote.spec.kit ||
+				currentRemote.instance != expectedRemote.instance ||
+				!isRemoteKitOriginAllowedByAirgap(currentRemote.spec.kit.origin) {
+				return false
+			}
+			continue
 		}
 		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
 			return false

@@ -427,6 +427,7 @@ func TestRoomPrefixWarmupSkipsExistingPiSessionHistory(t *testing.T) {
 }
 
 func TestRoomPrefixWarmupHardwareGateAndCacheInvalidation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		caps    localmodels.RoomWarmupPlan

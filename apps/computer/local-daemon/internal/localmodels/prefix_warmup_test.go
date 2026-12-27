@@ -1291,6 +1291,7 @@ func TestPrefixWarmupKitOptOutCannotFallBackToDirectOMLX(t *testing.T) {
 }
 
 func TestOMLXPrefixWarmupDefersAndPreemptsOnAcquireUse(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {

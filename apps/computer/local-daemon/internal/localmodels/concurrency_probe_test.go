@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -126,5 +128,125 @@ func TestKitProbeCancelledOnUnload(t *testing.T) {
 	defer lib.mu.Unlock()
 	if len(lib.probes) != 0 || len(lib.probeAttempts) != 0 || len(lib.runtimeByModel) != 0 {
 		t.Fatal("unload retained probe or runtime")
+	}
+}
+
+func TestReconcileProbesPreservesManagedMLXKitRuntimeAndAppliesUnifiedCap(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeTool(t)
+	var omlxWarmups atomic.Int32
+	var kitWarmups atomic.Int32
+	lib := New(Options{
+		Tool: &fake.tool,
+		Environment: map[string]string{
+			"LOCALMODELS_FAKE_TOOL": "1",
+			"GORACE":                "atexit_sleep_ms=0",
+			"PYTHONHOME":            "/elsewhere",
+			"PATH":                  os.Getenv("PATH"),
+		},
+		JobDirectory:         filepath.Join(t.TempDir(), "jobs"),
+		HostTotalMemoryBytes: 24 << 30,
+		ProgressInterval:     time.Second,
+		WarmupOMLXPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+			omlxWarmups.Add(1)
+			t.Error("direct oMLX warm-up must not run for a managed MLX Kit load")
+			return true, nil
+		},
+		WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+			kitWarmups.Add(1)
+			t.Error("Kit static warm-up must not run when Kit opts out")
+			return true, nil
+		},
+	})
+	t.Cleanup(lib.Close)
+
+	row := model(testModel, "loaded")
+	row["engine"] = EngineMLX
+	row["pool"] = "unified"
+	row["memory_bytes"] = uint64(13 << 30)
+	row["concurrency"] = 4
+	runtimeRow := servingFixture(row)
+	runtimeRow["engine_family"] = EngineMLX
+	row["model_runtime"] = map[string]any{
+		"schema":      "localmodels.model-runtime/v1",
+		"model_id":    testModel,
+		"instance_id": testLoadID,
+		"revision":    "f5cd3f8f801762a4",
+		"state":       "loaded",
+		"resources": map[string]any{
+			"effective_context_window": 32768,
+			"degraded":                 false,
+			"effective_concurrency":    4,
+		},
+		"inference": map[string]any{
+			"protocol":          "openai-chat",
+			"reasoning_efforts": []string{"low", "medium", "high"},
+			"vision":            false,
+			"json_schema":       "supported_streaming",
+		},
+		"optimizations": map[string]any{
+			"prefix_warmup":      false,
+			"room_warmup":        false,
+			"conversation_cache": true,
+			"prefill_progress":   false,
+		},
+	}
+	fake.write("status.json", status(row))
+
+	snap := lib.Refresh(t.Context())
+	got := modelState(snap, testModel)
+	if got == nil || got.State != "loaded" {
+		t.Fatalf("managed MLX model not loaded after Refresh: %+v", got)
+	}
+	if got.Concurrency == nil || *got.Concurrency != 1 {
+		var gotVal uint64
+		if got.Concurrency != nil {
+			gotVal = *got.Concurrency
+		}
+		t.Fatalf("unified memory safety cap not applied to managed MLX model: nil=%v got=%d, want 1", got.Concurrency == nil, gotVal)
+	}
+
+	lib.mu.Lock()
+	obs, hasObs := lib.runtimeByModel[testModel]
+	activeWarmup := lib.prefixWarmups[testModel]
+	warmedCount := len(lib.prefixWarmed)
+	probeCount := len(lib.probes)
+	lib.mu.Unlock()
+	if !hasObs || obs.instanceID != testLoadID || !obs.roomWarmupDisabled || obs.warmup != nil {
+		t.Fatalf("reconcileProbes failed to preserve managed MLX Kit observation: present=%v obs=%+v", hasObs, obs)
+	}
+	if obs.concurrency != 1 {
+		t.Fatalf("managed MLX Kit observation concurrency = %d, want unified-capped 1", obs.concurrency)
+	}
+	if probeCount != 0 {
+		t.Fatalf("managed MLX model scheduled %d capacity probes, want 0", probeCount)
+	}
+	if activeWarmup != nil || warmedCount != 0 || omlxWarmups.Load() != 0 || kitWarmups.Load() != 0 {
+		t.Fatalf("managed MLX Kit opt-out triggered warmup: active=%v warmed=%d omlx=%d kit=%d", activeWarmup != nil, warmedCount, omlxWarmups.Load(), kitWarmups.Load())
+	}
+
+	binding := lib.ResolvePiModel(testPiModel)
+	if binding.RoomWarmup || binding.DirectOMLXWarmup {
+		t.Fatalf("managed MLX Kit opt-out allowed Room warmup: %+v", binding)
+	}
+	if binding.Concurrency != 1 {
+		t.Fatalf("ResolvePiModel concurrency = %d, want unified-capped 1", binding.Concurrency)
+	}
+	if plan := lib.ProbeRoomWarmup(t.Context(), testPiModel); plan.Probed || plan.Request != nil {
+		t.Fatalf("ProbeRoomWarmup unexpectedly probed opted-out managed MLX model: %+v", plan)
+	}
+
+	// Unloading the managed MLX model must drop the preserved observation.
+	idleRow := model(testModel, "idle")
+	idleRow["engine"] = EngineMLX
+	idleRow["pool"] = "unified"
+	fake.write("status.json", status(idleRow))
+	lib.Refresh(t.Context())
+	lib.mu.Lock()
+	_, stillPresent := lib.runtimeByModel[testModel]
+	lib.mu.Unlock()
+	if stillPresent {
+		t.Fatal("unloaded managed MLX model retained stale runtime observation")
 	}
 }

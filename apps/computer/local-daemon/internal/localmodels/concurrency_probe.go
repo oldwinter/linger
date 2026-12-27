@@ -57,7 +57,15 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 					row.Concurrency = &capped
 				}
 			}
-			delete(observed, row.ID)
+			// Preserve matching Kit runtime metadata (e.g. warmup opt-out and
+			// reload identity) while keeping the unified-memory concurrency cap
+			// in effect and skipping capacity probing.
+			if o := observed[row.ID]; !o.matches(*row) {
+				delete(observed, row.ID)
+			} else if row.Concurrency != nil && o.concurrency > *row.Concurrency {
+				o.concurrency = *row.Concurrency
+				observed[row.ID] = o
+			}
 			continue
 		}
 		o := observed[row.ID]

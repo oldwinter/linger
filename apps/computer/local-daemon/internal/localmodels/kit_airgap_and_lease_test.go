@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -518,4 +519,177 @@ func TestNewKitClientAndRemoteAudioDoNotGrowAirgapTransports(t *testing.T) {
 	if _, err := remoteClient.Runtimes(t.Context()); !errors.Is(err, airgap.ErrBlocked) {
 		t.Fatalf("remoteClient.Runtimes under airgap = %v, want airgap.ErrBlocked", err)
 	}
+}
+
+func TestRemoteKitAcquireUseCheckedRevalidatesAcrossPreemption(t *testing.T) {
+	prev := airgap.Enabled()
+	t.Cleanup(func() {
+		_, _ = airgap.SetEnabled(prev, "test-restore", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	token := strings.Repeat("k", 43)
+	assertNoLeaseLeak := func(t *testing.T, lib *Library, selector string) {
+		t.Helper()
+		lib.mu.Lock()
+		defer lib.mu.Unlock()
+		active := 0
+		if act := lib.activity[selector]; act != nil {
+			active = act.activeLeases
+		}
+		if active != 0 || lib.prefetchUserPreempt != 0 {
+			t.Fatalf("lease leak after rejection: activeLeases=%d prefetchUserPreempt=%d", active, lib.prefetchUserPreempt)
+		}
+	}
+
+	seedRemote := func(t *testing.T, origin string, withLocalSnapshot bool) (*Library, string, *KitClient) {
+		t.Helper()
+		prov := remoteProvider(origin, testModel)
+		selector := prov + "/" + testModel
+		client, err := NewKitClient(origin, token)
+		if err != nil {
+			t.Fatalf("NewKitClient(%s): %v", origin, err)
+		}
+		t.Cleanup(client.Close)
+		lib := New(Options{StateDirectory: t.TempDir()})
+		t.Cleanup(lib.Close)
+		lib.mu.Lock()
+		if withLocalSnapshot {
+			lib.current = &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{
+						ID:       "other-local-model",
+						PiModel:  "localmodels-lib-other/other",
+						State:    "loaded",
+						Endpoint: &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:41001/v1"},
+					},
+				},
+			}
+		}
+		lib.remote[selector] = &remoteLoad{
+			spec: DirectPiModelSpec{
+				kit:       client,
+				libraryID: testModel,
+				Provider:  prov,
+				PiModel:   selector,
+				BaseURL:   origin + "/v1",
+			},
+			instance: &PiModelInstance{testModel, selector, origin + "/v1"},
+		}
+		lib.mu.Unlock()
+		return lib, selector, client
+	}
+
+	for _, withLocalSnapshot := range []bool{true, false} {
+		name := "healthy_preempt_nil_snapshot"
+		if withLocalSnapshot {
+			name = "healthy_preempt_with_other_local_snapshot"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, _ = airgap.SetEnabled(false, "test-airgap-off", false)
+			lib, selector, _ := seedRemote(t, "http://127.0.0.1:41990", withLocalSnapshot)
+			var preempted atomic.Int32
+			lib.mu.Lock()
+			lib.idlePreempt[selector] = []*idleWarmupHandle{{
+				cancel: func() { preempted.Add(1) },
+			}}
+			lib.mu.Unlock()
+
+			leased, release, ok := lib.AcquireUseChecked(selector)
+			if !ok || leased != selector {
+				release()
+				t.Fatalf("AcquireUseChecked(%s) = (%q, %v), want (%q, true)", name, leased, ok, selector)
+			}
+			if preempted.Load() != 1 {
+				release()
+				t.Fatalf("expected 1 preempt cancel, got %d", preempted.Load())
+			}
+			lib.mu.Lock()
+			active := lib.activity[selector].activeLeases
+			preemptCount := lib.prefetchUserPreempt
+			lib.mu.Unlock()
+			if active != 1 || preemptCount != 1 {
+				release()
+				t.Fatalf("unexpected active lease counts: active=%d prefetchUserPreempt=%d", active, preemptCount)
+			}
+			release()
+			assertNoLeaseLeak(t, lib, selector)
+		})
+	}
+
+	for _, withLocalSnapshot := range []bool{true, false} {
+		name := "evicted_during_preempt_nil_snapshot"
+		if withLocalSnapshot {
+			name = "evicted_during_preempt_with_local_snapshot"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, _ = airgap.SetEnabled(false, "test-airgap-off", false)
+			lib, selector, _ := seedRemote(t, "http://127.0.0.1:41991", withLocalSnapshot)
+			lib.mu.Lock()
+			lib.idlePreempt[selector] = []*idleWarmupHandle{{
+				cancel: func() {
+					lib.mu.Lock()
+					delete(lib.remote, selector)
+					lib.mu.Unlock()
+				},
+			}}
+			lib.mu.Unlock()
+
+			if leased, release, ok := lib.AcquireUseChecked(selector); ok || leased != "" {
+				release()
+				t.Fatalf("AcquireUseChecked after remote eviction = (%q, %v), want (\"\", false)", leased, ok)
+			}
+			assertNoLeaseLeak(t, lib, selector)
+		})
+	}
+
+	t.Run("replaced_during_preempt_nil_snapshot", func(t *testing.T) {
+		_, _ = airgap.SetEnabled(false, "test-airgap-off", false)
+		lib, selector, client := seedRemote(t, "http://127.0.0.1:41992", false)
+		prov, _, _ := strings.Cut(selector, "/")
+		lib.mu.Lock()
+		lib.idlePreempt[selector] = []*idleWarmupHandle{{
+			cancel: func() {
+				lib.mu.Lock()
+				lib.remote[selector] = &remoteLoad{
+					spec: DirectPiModelSpec{
+						kit:       client,
+						libraryID: testModel,
+						Provider:  prov,
+						PiModel:   selector,
+						BaseURL:   "http://127.0.0.1:41992/v1",
+					},
+					instance: &PiModelInstance{testModel, selector, "http://127.0.0.1:41992/v1"},
+				}
+				lib.mu.Unlock()
+			},
+		}}
+		lib.mu.Unlock()
+
+		if leased, release, ok := lib.AcquireUseChecked(selector); ok || leased != "" {
+			release()
+			t.Fatalf("AcquireUseChecked after remote replacement = (%q, %v), want (\"\", false)", leased, ok)
+		}
+		assertNoLeaseLeak(t, lib, selector)
+	})
+
+	t.Run("airgap_enabled_during_preempt_fails_closed", func(t *testing.T) {
+		_, _ = airgap.SetEnabled(false, "test-airgap-off", false)
+		lib, selector, _ := seedRemote(t, "https://remote-kit.example.com", false)
+		lib.mu.Lock()
+		lib.idlePreempt[selector] = []*idleWarmupHandle{{
+			cancel: func() {
+				_, _ = airgap.SetEnabled(true, "test-airgap-mid-preempt", false)
+			},
+		}}
+		lib.mu.Unlock()
+
+		if leased, release, ok := lib.AcquireUseChecked(selector); ok || leased != "" {
+			release()
+			t.Fatalf("AcquireUseChecked when airgap turned on mid-preempt = (%q, %v), want (\"\", false)", leased, ok)
+		}
+		assertNoLeaseLeak(t, lib, selector)
+	})
 }

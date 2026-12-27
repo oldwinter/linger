@@ -253,6 +253,7 @@ func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
 }
 
 func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
