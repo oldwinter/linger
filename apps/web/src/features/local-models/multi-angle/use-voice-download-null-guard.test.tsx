@@ -27,6 +27,7 @@ import {
   normalizeMultimodalActionResponse,
   normalizeMultimodalStatus,
   trimMultimodalTargetId,
+  trimMultimodalToken,
   type LocalModelHost,
   type LocalMultimodalStatusView,
 } from "../local-models-queries";
@@ -5223,5 +5224,693 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
     });
     expect(nelPendingUninstall).toBeDisabled();
     expect(nelPendingUninstall).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("deduplicates padded partial voice model/engine rows with Go-trimmed keys so renormalization preserves can_download: true while keeping genuine denials blocked (R7 P2)", async () => {
+    const paddingVariants: Array<{
+      readonly engine: string;
+      readonly idFor: (baseId: string) => string;
+      readonly label: string;
+    }> = [
+      {
+        label: "space-padded id",
+        engine: "mlx-audio",
+        idFor: (baseId) => ` ${baseId} `,
+      },
+      {
+        label: "NEL-padded id",
+        engine: "mlx-audio",
+        idFor: (baseId) => `\u0085${baseId}\u0085`,
+      },
+      {
+        label: "space-padded engine",
+        engine: " mlx-audio ",
+        idFor: (baseId) => baseId,
+      },
+      {
+        label: "NEL-padded engine",
+        engine: "\u0085mlx-audio\u0085",
+        idFor: (baseId) => baseId,
+      },
+      {
+        label: "space+NEL-padded id and engine",
+        engine: "\u0085 mlx-audio \u0085",
+        idFor: (baseId) => ` \u0085${baseId}\u0085 `,
+      },
+    ];
+
+    const partialShapes: Array<{
+      readonly label: string;
+      readonly patch: Record<string, unknown>;
+    }> = [
+      {
+        label: "state absent only (omits can_download)",
+        patch: { state: "absent" },
+      },
+      {
+        label:
+          "state absent + installed false + supported true (omits can_download)",
+        patch: { state: "absent", installed: false, supported: true },
+      },
+    ];
+
+    for (const variant of paddingVariants) {
+      for (const shape of partialShapes) {
+        const partialAsr = {
+          id: variant.idFor(asrId),
+          engine: variant.engine,
+          ...shape.patch,
+        };
+        const partialTts = {
+          id: variant.idFor(ttsId),
+          engine: variant.engine,
+          ...shape.patch,
+        };
+        const partialEngine = {
+          id: variant.idFor("mlx-audio"),
+          state: "absent",
+        };
+
+        for (const [orderLabel, engines, models] of [
+          [
+            "[valid, partial]",
+            [validMlxEngine, partialEngine],
+            [
+              validAsrCatalogModel,
+              partialAsr,
+              validTtsCatalogModel,
+              partialTts,
+            ],
+          ],
+          [
+            "[partial, valid]",
+            [partialEngine, validMlxEngine],
+            [
+              partialAsr,
+              validAsrCatalogModel,
+              partialTts,
+              validTtsCatalogModel,
+            ],
+          ],
+        ] as const) {
+          const contextLabel = `${variant.label} / ${shape.label} / ${orderLabel}`;
+          const rawPayload = {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines,
+            models,
+          };
+
+          const pass1 = normalizeMultimodalStatus(rawPayload);
+          const pass2 = normalizeMultimodalStatus(pass1);
+          const post1 = normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status;
+          const post2 = normalizeMultimodalStatus(post1);
+
+          for (const [stage, status] of [
+            ["pass1", pass1],
+            ["pass2", pass2],
+            ["post1", post1],
+            ["post2", post2],
+          ] as const) {
+            expect(status.engines, `${contextLabel} (${stage})`).toHaveLength(
+              1,
+            );
+            expect(
+              status.engines?.[0],
+              `${contextLabel} (${stage})`,
+            ).toMatchObject({
+              id: "mlx-audio",
+              state: "installed",
+              installed: true,
+              can_install: false,
+              supported: true,
+            });
+            expect(status.models, `${contextLabel} (${stage})`).toHaveLength(2);
+            expect(
+              status.models?.find(
+                (item) => item.id === asrId && item.engine === "mlx-audio",
+              ),
+              `${contextLabel} (${stage})`,
+            ).toMatchObject({
+              id: asrId,
+              engine: "mlx-audio",
+              state: "absent",
+              installed: false,
+              can_download: true,
+              supported: true,
+            });
+            expect(
+              status.models?.find(
+                (item) => item.id === ttsId && item.engine === "mlx-audio",
+              ),
+              `${contextLabel} (${stage})`,
+            ).toMatchObject({
+              id: ttsId,
+              engine: "mlx-audio",
+              state: "absent",
+              installed: false,
+              can_download: true,
+              supported: true,
+            });
+          }
+
+          // Strict renormalization idempotence across GET and POST passes.
+          expect(pass2, contextLabel).toEqual(pass1);
+          expect(post1, contextLabel).toEqual(pass1);
+          expect(post2, contextLabel).toEqual(pass1);
+        }
+      }
+    }
+
+    // End-to-end useVoiceDownload GET + POST renormalization check: padded partial copies
+    // ahead of valid rows must keep both ASR and TTS download buttons enabled and dispatch.
+    const rawVoiceStatusWithPaddedPartials = {
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        { id: "\u0085mlx-audio\u0085", state: "absent" },
+        validMlxEngine,
+      ],
+      models: [
+        { id: ` ${asrId} `, engine: "mlx-audio", state: "absent" },
+        validAsrCatalogModel,
+        {
+          id: `\u0085${ttsId}\u0085`,
+          engine: "\u0085mlx-audio\u0085",
+          state: "absent",
+        },
+        validTtsCatalogModel,
+      ],
+    };
+    const { actions, queryClient } = setupVoiceSettings({
+      getMultimodalPayload: () => rawVoiceStatusWithPaddedPartials,
+    });
+
+    const asrButton = await screen.findByRole("button", {
+      name: /Download Qwen3-ASR/,
+    });
+    const ttsButton = await screen.findByRole("button", {
+      name: /Download Qwen3-TTS/,
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeEnabled();
+      expect(ttsButton).toBeEnabled();
+    });
+
+    // Simulate POST multimodal-actions response renormalization written back into query cache.
+    const postRenormalized = normalizeMultimodalStatus(
+      normalizeMultimodalActionResponse({
+        accepted: true,
+        status: rawVoiceStatusWithPaddedPartials,
+      }).status,
+    );
+    act(() => {
+      queryClient.setQueryData(
+        localMultimodalStatusQueryKey(tenantId, computerId),
+        postRenormalized,
+      );
+    });
+
+    await waitFor(() => {
+      expect(asrButton).toBeEnabled();
+      expect(ttsButton).toBeEnabled();
+    });
+
+    fireEvent.click(asrButton);
+    fireEvent.click(ttsButton);
+    await waitFor(() => {
+      expect(actions).toHaveLength(2);
+    });
+
+    cleanup();
+
+    // Negative controls: genuine same-engine target denials (trimmed or space/NEL-padded)
+    // must STILL force can_download: false across BOTH orders and BOTH normalization passes,
+    // and keep useVoiceDownload blocked.
+    const genuineVoiceDenials: Array<{
+      readonly expectedState?: string;
+      readonly label: string;
+      readonly patch: Record<string, unknown>;
+    }> = [
+      {
+        label: "explicit can_download: false",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: false,
+          supported: true,
+        },
+      },
+      {
+        label: "explicit can_download: 'false'",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: "false",
+          supported: true,
+        },
+      },
+      {
+        label: "explicit can_download: BOM+NEL 'false'",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: "\ufeff\u0085false\u0085",
+          supported: true,
+        },
+      },
+      {
+        label: "explicit supported: false",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: true,
+          supported: false,
+          unsupported_reason: "Requires Metal 3.",
+        },
+      },
+      {
+        label: "explicit supported: 'false'",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: true,
+          supported: "\ufefffalse",
+        },
+      },
+      {
+        label: "unknown state 'migrating'",
+        patch: {
+          state: "migrating",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      },
+      {
+        label: "busy state 'downloading'",
+        expectedState: "downloading",
+        patch: {
+          state: "downloading",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      },
+      {
+        label: "busy state BOM 'downloading'",
+        expectedState: "downloading",
+        patch: {
+          state: "\ufeffdownloading",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      },
+      {
+        label: "busy state NEL 'downloading'",
+        expectedState: "downloading",
+        patch: {
+          state: "\u0085downloading",
+          installed: false,
+          can_download: true,
+          supported: true,
+        },
+      },
+      {
+        label: "running job",
+        patch: {
+          state: "absent",
+          installed: false,
+          can_download: true,
+          supported: true,
+          job: {
+            id: "j-voice",
+            action: "download",
+            status: "running",
+            phase: "downloading",
+          },
+        },
+      },
+    ];
+
+    for (const denial of genuineVoiceDenials) {
+      for (const paddedId of [asrId, ` ${asrId} `, `\u0085${asrId}\u0085`]) {
+        const deniedRow = {
+          id: paddedId,
+          engine: "mlx-audio",
+          ...denial.patch,
+        };
+        for (const models of [
+          [validAsrCatalogModel, deniedRow],
+          [deniedRow, validAsrCatalogModel],
+        ]) {
+          const rawPayload = {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines: [validMlxEngine],
+            models,
+          };
+          const pass1 = normalizeMultimodalStatus(rawPayload);
+          const pass2 = normalizeMultimodalStatus(pass1);
+          const post1 = normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status;
+          const post2 = normalizeMultimodalStatus(post1);
+
+          expect(pass1.models, `${denial.label} (${paddedId})`).toHaveLength(1);
+          expect(
+            pass1.models?.[0]?.can_download,
+            `${denial.label} (${paddedId})`,
+          ).toBe(false);
+          if (denial.expectedState) {
+            expect(
+              pass1.models?.[0]?.state,
+              `${denial.label} (${paddedId})`,
+            ).toBe(denial.expectedState);
+          }
+          expect(pass2, `${denial.label} (${paddedId})`).toEqual(pass1);
+          expect(post1, `${denial.label} (${paddedId})`).toEqual(pass1);
+          expect(post2, `${denial.label} (${paddedId})`).toEqual(pass1);
+        }
+      }
+    }
+
+    // Missing state sibling (trimmed or space/NEL-padded) still blocks OCR download via
+    // download_blocked_model_ids across raw, GET, GET->page renormalization, and POST.
+    const runtime = createTestTeamHubRuntime();
+    const ocrQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const installedOnnxEngine = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      supported: true,
+    };
+    const permissiveOcrRow = {
+      id: "pp-ocrv6-medium",
+      name: "PP-OCRv6 Medium",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "absent",
+      installed: false,
+      supported: true,
+      can_download: true,
+    };
+    for (const missingStateSibling of [
+      {
+        id: " pp-ocrv6-medium ",
+        engine: "onnx-runtime",
+        state: undefined,
+        installed: false,
+        supported: true,
+        can_download: true,
+      },
+      {
+        id: "\u0085pp-ocrv6-medium\u0085",
+        engine: "onnx-runtime",
+        state: undefined,
+        installed: false,
+        supported: true,
+        can_download: true,
+      },
+      {
+        id: "\u0085pp-ocrv6-medium\u0085",
+        engine: "wrong-engine",
+        state: "absent",
+        installed: false,
+        supported: false,
+        can_download: false,
+      },
+    ]) {
+      for (const models of [
+        [permissiveOcrRow, missingStateSibling],
+        [missingStateSibling, permissiveOcrRow],
+      ]) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines: [installedOnnxEngine],
+          models,
+        };
+        const pass1 = normalizeMultimodalStatus(rawPayload);
+        const pass2 = normalizeMultimodalStatus(pass1);
+        const post1 = normalizeMultimodalActionResponse({
+          accepted: true,
+          status: rawPayload,
+        }).status;
+        expect(pass2).toEqual(pass1);
+        expect(post1).toEqual(pass1);
+
+        for (const status of [
+          parseMalformedStatus(JSON.stringify(rawPayload)),
+          pass1,
+          pass2,
+          post1,
+        ]) {
+          const ocrActions: unknown[] = [];
+          const { unmount } = render(
+            <QueryClientProvider client={ocrQueryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <MemoryRouter>
+                  <OcrTesterCard
+                    computerId={computerId}
+                    liveStatus={status}
+                    offline={false}
+                    onManageAction={(req) => {
+                      ocrActions.push(req);
+                    }}
+                    onOpenVisionModels={() => undefined}
+                    readOnly={false}
+                    tenantId={tenantId}
+                  />
+                </MemoryRouter>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>,
+          );
+          const downloadBtn = screen.getByRole("button", {
+            name: /Download PP-OCRv6/i,
+          });
+          expect(downloadBtn).toBeDisabled();
+          fireEvent.click(downloadBtn);
+          expect(ocrActions).toEqual([]);
+          unmount();
+        }
+      }
+    }
+
+    // Padded engine install denials still block onnx-runtime install across both orders and passes.
+    const installableAbsentOnnx = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "absent",
+      installed: false,
+      can_install: true,
+      can_uninstall: false,
+      supported: true,
+    };
+    for (const deniedEngine of [
+      {
+        id: " onnx-runtime ",
+        state: "absent",
+        installed: false,
+        can_install: false,
+        supported: true,
+      },
+      {
+        id: "\u0085onnx-runtime\u0085",
+        state: "absent",
+        installed: false,
+        can_install: true,
+        supported: false,
+        unsupported_reason: "CPU lacks AVX2.",
+      },
+      {
+        id: " onnx-runtime ",
+        state: "migrating",
+        installed: false,
+        can_install: true,
+        supported: true,
+      },
+    ]) {
+      for (const engines of [
+        [installableAbsentOnnx, deniedEngine],
+        [deniedEngine, installableAbsentOnnx],
+      ]) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines,
+          models: [],
+        };
+        const pass1 = normalizeMultimodalStatus(rawPayload);
+        const pass2 = normalizeMultimodalStatus(pass1);
+        expect(pass1.engines).toHaveLength(1);
+        expect(pass1.engines?.[0]?.can_install).toBe(false);
+        expect(pass2).toEqual(pass1);
+      }
+    }
+  });
+
+  it("trims U+FEFF BOM and U+0085 NEL on state and boolean tokens while preserving U+FEFF in Go-matched target IDs (R7 P3)", () => {
+    // Token trimming accepts both JS whitespace (including U+FEFF BOM) and U+0085 NEL.
+    expect(trimMultimodalToken("\ufeffinstalling")).toBe("installing");
+    expect(trimMultimodalToken("\u0085installing")).toBe("installing");
+    expect(trimMultimodalToken(" \ufeff\u0085installing\u0085\ufeff ")).toBe(
+      "installing",
+    );
+    expect(trimMultimodalToken("\ufefffalse\u0085")).toBe("false");
+
+    // Target ID trimming preserves U+FEFF BOM and matches Go unicode.IsSpace across all 1,112,064 Unicode scalar values.
+    expect(trimMultimodalTargetId("\ufeffpp-ocrv6-medium")).toBe(
+      "\ufeffpp-ocrv6-medium",
+    );
+    expect(trimMultimodalTargetId("\ufeffonnx-runtime\ufeff")).toBe(
+      "\ufeffonnx-runtime\ufeff",
+    );
+    expect(trimMultimodalTargetId("\u0085pp-ocrv6-medium\u0085")).toBe(
+      "pp-ocrv6-medium",
+    );
+    const goUnicodeSpaces = new Set<number>([
+      0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680,
+      0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+      0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+    ]);
+    let discrepancies = 0;
+    for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const ch = String.fromCodePoint(cp);
+      const trimmed = trimMultimodalTargetId(`${ch}x${ch}`);
+      const expected = goUnicodeSpaces.has(cp) ? "x" : `${ch}x${ch}`;
+      if (trimmed !== expected) {
+        discrepancies += 1;
+      }
+    }
+    expect(discrepancies).toBe(0);
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const installableAbsentOnnx = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "absent",
+      installed: false,
+      can_install: true,
+      can_uninstall: false,
+      supported: true,
+    };
+
+    for (const [label, stateToken] of [
+      ["BOM-prefixed installing", "\ufeffinstalling"],
+      ["NEL-prefixed installing", "\u0085installing"],
+      ["BOM+NEL-wrapped installing", " \ufeff\u0085installing\u0085\ufeff "],
+    ] as const) {
+      for (const siblingId of [
+        "onnx-runtime",
+        " onnx-runtime ",
+        "\u0085onnx-runtime\u0085",
+      ]) {
+        const busySibling = {
+          id: siblingId,
+          state: stateToken,
+        };
+        for (const [orderLabel, engines] of [
+          ["[installable, busy]", [installableAbsentOnnx, busySibling]],
+          ["[busy, installable]", [busySibling, installableAbsentOnnx]],
+        ] as const) {
+          const rawPayload = {
+            computer_id: computerId,
+            online: true,
+            available: true,
+            management_available: true,
+            engines,
+            models: [],
+          };
+          const getNormalized = normalizeMultimodalStatus(rawPayload);
+          const reNormalized = normalizeMultimodalStatus(getNormalized);
+          const postNormalized = normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status;
+
+          const caseLabel = `${label} / id=${JSON.stringify(siblingId)} / ${orderLabel}`;
+          expect(getNormalized.engines, caseLabel).toHaveLength(1);
+          expect(getNormalized.engines?.[0]?.state, caseLabel).toBe(
+            "installing",
+          );
+          expect(getNormalized.engines?.[0]?.can_install, caseLabel).toBe(
+            false,
+          );
+          expect(getNormalized.engines?.[0]?.can_uninstall, caseLabel).toBe(
+            false,
+          );
+          expect(hasActiveMultimodalJob(getNormalized), caseLabel).toBe(true);
+          expect(reNormalized, caseLabel).toEqual(getNormalized);
+          expect(postNormalized, caseLabel).toEqual(getNormalized);
+
+          for (const [stage, status] of [
+            ["raw", parseMalformedStatus(JSON.stringify(rawPayload))],
+            ["GET", getNormalized],
+            ["GET->page", reNormalized],
+            ["POST", postNormalized],
+          ] as const) {
+            const actions: unknown[] = [];
+            const { unmount } = render(
+              <QueryClientProvider client={queryClient}>
+                <TeamHubRuntimeProvider runtime={runtime}>
+                  <MemoryRouter>
+                    <OcrTesterCard
+                      computerId={computerId}
+                      liveStatus={status}
+                      offline={false}
+                      onManageAction={(req) => {
+                        actions.push(req);
+                      }}
+                      onOpenVisionModels={() => undefined}
+                      readOnly={false}
+                      tenantId={tenantId}
+                    />
+                  </MemoryRouter>
+                </TeamHubRuntimeProvider>
+              </QueryClientProvider>,
+            );
+            const installButton = screen.getByRole("button", {
+              name: /Install ONNX Runtime/i,
+            });
+            expect(installButton, `${caseLabel} (${stage})`).toBeDisabled();
+            expect(installButton, `${caseLabel} (${stage})`).toHaveAttribute(
+              "aria-busy",
+              "true",
+            );
+            fireEvent.click(installButton);
+            expect(actions, `${caseLabel} (${stage})`).toEqual([]);
+            unmount();
+          }
+        }
+      }
+    }
   });
 });

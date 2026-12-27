@@ -179,8 +179,25 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 const GO_UNICODE_SPACE_EDGE_RE =
   /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
 
+// Strips both JS String.prototype.trim() whitespace (including U+FEFF BOM)
+// and Go's U+0085 NEL for non-ID tokens (states, boolean flags, reasons).
+const MULTIMODAL_TOKEN_EDGE_RE = /^[\s\u0085]+|[\s\u0085]+$/g;
+
 export function trimMultimodalTargetId(value: string): string {
   return value.replace(GO_UNICODE_SPACE_EDGE_RE, "");
+}
+
+export function trimMultimodalToken(value: string): string {
+  return value.replace(MULTIMODAL_TOKEN_EDGE_RE, "");
+}
+
+function multimodalModelDedupKey(
+  engine: string | undefined,
+  id: string,
+): string {
+  const trimmedEngine =
+    engine !== undefined ? trimMultimodalTargetId(engine) : "";
+  return `${trimmedEngine}\0${trimMultimodalTargetId(id)}`;
 }
 
 export function normalizeMultimodalActionTargetKey(
@@ -196,7 +213,7 @@ export function isExplicitFalseMultimodalFlag(value: unknown): boolean {
   return (
     value === false ||
     (typeof value === "string" &&
-      trimMultimodalTargetId(value).toLowerCase() === "false")
+      trimMultimodalToken(value).toLowerCase() === "false")
   );
 }
 
@@ -230,7 +247,7 @@ function asNonEmptyStringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter(
         (item): item is string =>
-          typeof item === "string" && item.trim().length > 0,
+          typeof item === "string" && trimMultimodalToken(item).length > 0,
       )
     : [];
 }
@@ -562,6 +579,7 @@ function normalizeMultimodalArbiterStatus(
 interface RankedMultimodalEntry<T> {
   readonly activePriority: number;
   readonly blocksDestructive: boolean;
+  readonly canonicalKeyPriority: number;
   readonly key: string;
   readonly rank: number;
   readonly statePriority: number;
@@ -584,7 +602,7 @@ const INERT_MULTIMODAL_STATES = new Set(["absent", "idle"]);
 
 function normalizeStateToken(rawState: unknown): string {
   return typeof rawState === "string"
-    ? trimMultimodalTargetId(rawState).toLowerCase()
+    ? trimMultimodalToken(rawState).toLowerCase()
     : "";
 }
 
@@ -664,7 +682,7 @@ export function getMultimodalModelDownloadBlockedReason(
   if (!isPlainObject(rawReasons)) return undefined;
   const direct = rawReasons[normalizedTargetId];
   if (typeof direct === "string") {
-    const trimmed = trimMultimodalTargetId(direct);
+    const trimmed = trimMultimodalToken(direct);
     if (trimmed.length > 0) return trimmed;
   }
   for (const [key, value] of Object.entries(rawReasons)) {
@@ -672,11 +690,71 @@ export function getMultimodalModelDownloadBlockedReason(
       trimMultimodalTargetId(key) === normalizedTargetId &&
       typeof value === "string"
     ) {
-      const trimmed = trimMultimodalTargetId(value);
+      const trimmed = trimMultimodalToken(value);
       if (trimmed.length > 0) return trimmed;
     }
   }
   return undefined;
+}
+
+interface PreDedupEngineInstallRestrictions {
+  readonly blockedIds: ReadonlySet<string>;
+  readonly unsupportedIds: ReadonlySet<string>;
+  readonly unsupportedReason: ReadonlyMap<string, string>;
+}
+
+function collectPreDedupEngineInstallRestrictions(
+  raw: Record<string, unknown>,
+): PreDedupEngineInstallRestrictions {
+  const blockedIds = new Set<string>();
+  const unsupportedIds = new Set<string>();
+  const unsupportedReason = new Map<string, string>();
+
+  if (Array.isArray(raw.engines)) {
+    for (const rawEngine of raw.engines) {
+      if (!isPlainObject(rawEngine)) continue;
+      const rawId = asNonEmptyTargetId(rawEngine.id);
+      if (!rawId) continue;
+      const targetId = trimMultimodalTargetId(rawId);
+
+      const hasUnknownNonMissingState =
+        rawEngine.state !== undefined && !isEngineState(rawEngine.state);
+      const isBusy = isBusyMultimodalRow(rawEngine);
+      const explicitUnsupported = isExplicitFalseMultimodalFlag(
+        rawEngine.supported,
+      );
+      const isInstalledSnapshot =
+        rawEngine.installed === true || rawEngine.state === "installed";
+      const explicitCannotInstall =
+        !isInstalledSnapshot &&
+        isExplicitFalseMultimodalFlag(rawEngine.can_install);
+      const rawReason =
+        typeof rawEngine.unsupported_reason === "string"
+          ? trimMultimodalToken(rawEngine.unsupported_reason)
+          : "";
+
+      if (
+        hasUnknownNonMissingState ||
+        isBusy ||
+        explicitUnsupported ||
+        explicitCannotInstall
+      ) {
+        blockedIds.add(targetId);
+        if (explicitUnsupported) {
+          unsupportedIds.add(targetId);
+        }
+        if (rawReason.length > 0 && !unsupportedReason.has(targetId)) {
+          unsupportedReason.set(targetId, rawReason);
+        }
+      }
+    }
+  }
+
+  return {
+    blockedIds,
+    unsupportedIds,
+    unsupportedReason,
+  };
 }
 
 interface PreDedupModelDownloadRestrictions {
@@ -711,7 +789,7 @@ function collectPreDedupModelDownloadRestrictions(
     for (const [key, value] of Object.entries(priorBlockedReasons)) {
       if (typeof value !== "string") continue;
       const trimmedKey = trimMultimodalTargetId(key);
-      const trimmedValue = trimMultimodalTargetId(value);
+      const trimmedValue = trimMultimodalToken(value);
       if (
         trimmedKey.length > 0 &&
         trimmedValue.length > 0 &&
@@ -729,8 +807,7 @@ function collectPreDedupModelDownloadRestrictions(
       if (!rawId) continue;
       const targetId = trimMultimodalTargetId(rawId);
       const rawEngine = asNonEmptyTargetId(rawModel.engine);
-      const trimmedEngine = rawEngine ? trimMultimodalTargetId(rawEngine) : "";
-      const sameKey = `${trimmedEngine}\0${targetId}`;
+      const sameKey = multimodalModelDedupKey(rawEngine, rawId);
 
       const hasMissingState = rawModel.state === undefined;
       const hasUnknownNonMissingState =
@@ -744,7 +821,7 @@ function collectPreDedupModelDownloadRestrictions(
       );
       const rawReason =
         typeof rawModel.unsupported_reason === "string"
-          ? trimMultimodalTargetId(rawModel.unsupported_reason)
+          ? trimMultimodalToken(rawModel.unsupported_reason)
           : "";
 
       const blocksTargetDownload =
@@ -826,6 +903,29 @@ function multimodalStatePriority(
   return 1;
 }
 
+interface RankedMultimodalPriority {
+  readonly activePriority: number;
+  readonly canonicalKeyPriority: number;
+  readonly rank: number;
+  readonly statePriority: number;
+}
+
+function isHigherRankedEntry(
+  candidate: RankedMultimodalPriority,
+  existing: RankedMultimodalPriority,
+): boolean {
+  if (candidate.activePriority !== existing.activePriority) {
+    return candidate.activePriority > existing.activePriority;
+  }
+  if (candidate.rank !== existing.rank) {
+    return candidate.rank > existing.rank;
+  }
+  if (candidate.statePriority !== existing.statePriority) {
+    return candidate.statePriority > existing.statePriority;
+  }
+  return candidate.canonicalKeyPriority > existing.canonicalKeyPriority;
+}
+
 function normalizeRankedEntries<T>(
   rawList: unknown,
   normalize: (item: unknown) => RankedMultimodalEntry<T> | undefined,
@@ -839,6 +939,7 @@ function normalizeRankedEntries<T>(
     string,
     {
       activePriority: number;
+      canonicalKeyPriority: number;
       index: number;
       rank: number;
       statePriority: number;
@@ -854,20 +955,16 @@ function normalizeRankedEntries<T>(
     if (!existing) {
       bestByKey.set(candidate.key, {
         activePriority: candidate.activePriority,
+        canonicalKeyPriority: candidate.canonicalKeyPriority,
         index: entries.length,
         rank: candidate.rank,
         statePriority: candidate.statePriority,
       });
       entries.push(candidate.value);
-    } else if (
-      candidate.activePriority > existing.activePriority ||
-      (candidate.activePriority === existing.activePriority &&
-        (candidate.rank > existing.rank ||
-          (candidate.rank === existing.rank &&
-            candidate.statePriority > existing.statePriority)))
-    ) {
+    } else if (isHigherRankedEntry(candidate, existing)) {
       entries[existing.index] = candidate.value;
       existing.activePriority = candidate.activePriority;
+      existing.canonicalKeyPriority = candidate.canonicalKeyPriority;
       existing.rank = candidate.rank;
       existing.statePriority = candidate.statePriority;
     }
@@ -881,9 +978,17 @@ function normalizeMultimodalEngineEntry(
   if (!isPlainObject(raw)) return undefined;
   const id = asNonEmptyTargetId(raw.id);
   if (!id) return undefined;
+  const targetId = trimMultimodalTargetId(id);
 
   const state = isEngineState(raw.state) ? raw.state : undefined;
   const hasValidState = state !== undefined;
+  const rawStateToken = normalizeStateToken(raw.state);
+  const normalizedBusyState =
+    !hasValidState &&
+    isEngineState(rawStateToken) &&
+    BUSY_MULTIMODAL_STATES.has(rawStateToken)
+      ? rawStateToken
+      : undefined;
   const hasValidInstalled = typeof raw.installed === "boolean";
   const hasValidCanInstall = typeof raw.can_install === "boolean";
   const hasExplicitBooleanSupported = typeof raw.supported === "boolean";
@@ -913,7 +1018,7 @@ function normalizeMultimodalEngineEntry(
   const description = asString(raw.description);
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
-  const normalizedState = state ?? "absent";
+  const normalizedState = state ?? normalizedBusyState ?? "absent";
   const activePriority = multimodalActivePriority(
     raw.state,
     hasValidState,
@@ -937,10 +1042,11 @@ function normalizeMultimodalEngineEntry(
   return {
     activePriority,
     blocksDestructive: !hasValidState || engineBusy,
-    key: id,
+    canonicalKeyPriority: id === targetId ? 1 : 0,
+    key: targetId,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: trimMultimodalTargetId(id),
+    targetId,
     value: {
       id: id as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
@@ -974,11 +1080,21 @@ function normalizeMultimodalModelEntry(
   if (!isPlainObject(raw)) return undefined;
   const id = asNonEmptyTargetId(raw.id);
   if (!id) return undefined;
+  const targetId = trimMultimodalTargetId(id);
 
   const engine = asNonEmptyTargetId(raw.engine);
+  const trimmedEngine =
+    engine !== undefined ? trimMultimodalTargetId(engine) : "";
   const hasValidEngine = engine !== undefined;
   const state = isModelState(raw.state) ? raw.state : undefined;
   const hasValidState = state !== undefined;
+  const rawStateToken = normalizeStateToken(raw.state);
+  const normalizedBusyState =
+    !hasValidState &&
+    isModelState(rawStateToken) &&
+    BUSY_MULTIMODAL_STATES.has(rawStateToken)
+      ? rawStateToken
+      : undefined;
   const hasValidInstalled = typeof raw.installed === "boolean";
   const hasValidCanDownload = typeof raw.can_download === "boolean";
   const hasExplicitBooleanSupported = typeof raw.supported === "boolean";
@@ -1011,7 +1127,7 @@ function normalizeMultimodalModelEntry(
   const description = asString(raw.description);
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
-  const normalizedState = state ?? "absent";
+  const normalizedState = state ?? normalizedBusyState ?? "absent";
   const activePriority = multimodalActivePriority(
     raw.state,
     hasValidState,
@@ -1035,10 +1151,12 @@ function normalizeMultimodalModelEntry(
   return {
     activePriority,
     blocksDestructive: !hasValidState || modelBusy,
-    key: `${engine ?? ""}\0${id}`,
+    canonicalKeyPriority:
+      id === targetId && (engine ?? "") === trimmedEngine ? 1 : 0,
+    key: multimodalModelDedupKey(engine, id),
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: trimMultimodalTargetId(id),
+    targetId,
     value: {
       id,
       name: asString(raw.name) ?? "",
@@ -1095,6 +1213,13 @@ function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
   const job = normalizeMultimodalJob(raw.job);
   const error = normalizeMultimodalError(raw.error);
   const state = isCustomState(raw.state) ? raw.state : undefined;
+  const rawStateToken = normalizeStateToken(raw.state);
+  const normalizedBusyState =
+    state === undefined &&
+    isCustomState(rawStateToken) &&
+    BUSY_MULTIMODAL_STATES.has(rawStateToken)
+      ? rawStateToken
+      : undefined;
   const customBusy =
     isBusyMultimodalStateToken(raw.state) || job?.status === "running";
   const canRemove =
@@ -1119,7 +1244,7 @@ function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
       ? { estimated_peak_bytes: estimatedPeakBytes }
       : {}),
     ...(fileCount !== undefined ? { file_count: fileCount } : {}),
-    state: state ?? "absent",
+    state: state ?? normalizedBusyState ?? "absent",
     installed: raw.installed === true,
     can_remove: canRemove,
     ...(raw.deletes_files_on_remove !== undefined
@@ -1154,24 +1279,54 @@ export function normalizeMultimodalStatus(
   const video = normalizeMultimodalVideoStatus(raw.video);
   const ocr = normalizeMultimodalOcrStatus(raw.ocr);
   const arbiter = normalizeMultimodalArbiterStatus(raw.arbiter);
+  const preDedupEngineRestrictions =
+    collectPreDedupEngineInstallRestrictions(raw);
   const preDedupModelRestrictions =
     collectPreDedupModelDownloadRestrictions(raw);
   const { blockedTargetIds: blockedEngineIds, entries: normalizedEngines } =
     normalizeRankedEntries(raw.engines, normalizeMultimodalEngineEntry);
   const { blockedTargetIds: blockedModelIds, entries: normalizedModels } =
     normalizeRankedEntries(raw.models, normalizeMultimodalModelEntry);
-  const engines =
-    blockedEngineIds.size > 0
-      ? normalizedEngines.map((engine) =>
-          blockedEngineIds.has(trimMultimodalTargetId(engine.id)) &&
-          engine.can_uninstall
-            ? { ...engine, can_uninstall: false }
-            : engine,
-        )
-      : normalizedEngines;
+  const engines = normalizedEngines.map((engine) => {
+    const engineTargetId = trimMultimodalTargetId(engine.id);
+    const blockUninstall =
+      blockedEngineIds.has(engineTargetId) && engine.can_uninstall;
+    const blockInstall =
+      preDedupEngineRestrictions.blockedIds.has(engineTargetId);
+    const forceUnsupported =
+      preDedupEngineRestrictions.unsupportedIds.has(engineTargetId) &&
+      engine.supported !== false;
+    const existingReason =
+      typeof engine.unsupported_reason === "string"
+        ? trimMultimodalToken(engine.unsupported_reason)
+        : "";
+    const fallbackReason =
+      existingReason.length === 0 && blockInstall
+        ? preDedupEngineRestrictions.unsupportedReason.get(engineTargetId)
+        : undefined;
+
+    if (
+      !blockUninstall &&
+      !(blockInstall && engine.can_install) &&
+      !forceUnsupported &&
+      fallbackReason === undefined
+    ) {
+      return engine;
+    }
+
+    return {
+      ...engine,
+      ...(blockUninstall ? { can_uninstall: false } : {}),
+      ...(blockInstall ? { can_install: false } : {}),
+      ...(forceUnsupported ? { supported: false } : {}),
+      ...(fallbackReason !== undefined
+        ? { unsupported_reason: fallbackReason }
+        : {}),
+    };
+  });
   const models = normalizedModels.map((model) => {
     const modelTargetId = trimMultimodalTargetId(model.id);
-    const sameKey = `${trimMultimodalTargetId(model.engine)}\0${modelTargetId}`;
+    const sameKey = multimodalModelDedupKey(model.engine, model.id);
     const blockRemove = blockedModelIds.has(modelTargetId) && model.can_remove;
     const blockSameKeyDownload =
       preDedupModelRestrictions.sameKeyBlocked.has(sameKey);
@@ -1180,7 +1335,7 @@ export function normalizeMultimodalStatus(
       model.supported !== false;
     const existingReason =
       typeof model.unsupported_reason === "string"
-        ? trimMultimodalTargetId(model.unsupported_reason)
+        ? trimMultimodalToken(model.unsupported_reason)
         : "";
     const fallbackReason =
       existingReason.length === 0 && blockSameKeyDownload
