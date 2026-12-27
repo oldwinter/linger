@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { BundleUpdaterState } from "./bundle-updater.js";
+import type { OrchestratorState } from "./release-orchestrator.js";
+import type { UpdateState } from "./updater.js";
 import {
   cancelDownloadingDesktopUpdate,
   cancelWaitingDesktopUpdate,
@@ -7,6 +10,7 @@ import {
   installDesktopUpdate,
   mergeDesktopUpdateState,
   openDesktopUpdateDownloadPage,
+  resetPendingDesktopUpdates,
   shellUpdateView,
   toTrayUpdateState,
   trayUpdateSignature,
@@ -703,5 +707,76 @@ describe("update-state merging", () => {
       phase: "install",
       errorCode: "unknown",
     });
+  });
+
+  it("resets shell, bundle updater, and release orchestrator atomically on channel switch so old-channel packages never install", async () => {
+    let shellState: UpdateState = { kind: "idle" };
+    let bundleState: BundleUpdaterState = {
+      kind: "staged",
+      version: "0.9.1-daily",
+      changedModules: ["web"],
+    };
+    let orchState: OrchestratorState = {
+      kind: "waiting",
+      version: "0.9.1-daily",
+      diff: {
+        changedModules: ["web"],
+        nodeDepsChanged: false,
+        requiresDrain: false,
+        scope: "web",
+        action: "reload-page",
+      },
+    };
+
+    const onUpdatePreferencesChanged = vi.fn(() => {
+      shellState = { kind: "idle" };
+    });
+    const onPreferencesChanged = vi.fn(() => {
+      bundleState = { kind: "idle" };
+    });
+    const resetPendingUpdates = vi.fn(() => {
+      orchState = { kind: "idle" };
+    });
+    const applyStaged = vi.fn(async () => true);
+    const install = vi.fn(async () => {});
+
+    resetPendingDesktopUpdates({
+      updater: { onUpdatePreferencesChanged },
+      bundleUpdater: { onPreferencesChanged },
+      orchestrator: { resetPendingUpdates },
+      recheckShell: true,
+      recheckBundle: true,
+    });
+
+    expect(resetPendingUpdates).toHaveBeenCalledOnce();
+    expect(onUpdatePreferencesChanged).toHaveBeenCalledWith({
+      recheck: true,
+      resetPending: true,
+    });
+    expect(onPreferencesChanged).toHaveBeenCalledWith({
+      recheck: true,
+      resetPending: true,
+    });
+
+    expect(
+      mergeDesktopUpdateState({
+        shellState: shellUpdateView(shellState),
+        orchestratorState: orchState,
+        bundleState,
+        hasCustomV2Feed: false,
+      }),
+    ).toEqual({ kind: "idle" });
+
+    await installDesktopUpdate({
+      updater: {
+        state: () => shellState,
+        install,
+        openDownloadPage: vi.fn(async () => {}),
+      },
+      orchestrator: { state: () => orchState, applyStaged },
+      bundleUpdater: { state: () => bundleState },
+      userInitiated: true,
+    });
+    expect(applyStaged).not.toHaveBeenCalled();
   });
 });

@@ -167,6 +167,7 @@ const fixture = async (
       scope: "web" as const,
     })),
     onAutoInstallPreferenceChanged: vi.fn(),
+    onUpdatePreferencesChanged: vi.fn(),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
   let bundleLastCheckSucceeded = false;
@@ -177,6 +178,7 @@ const fixture = async (
     lastCheckSucceeded: () => bundleLastCheckSucceeded,
     shouldManageUpdates: () => bundleManagesUpdates,
     check: vi.fn(async () => {}),
+    onPreferencesChanged: vi.fn(),
   };
   const bundleStore = {
     ...stubModule("BundleStore"),
@@ -202,6 +204,7 @@ const fixture = async (
     rollbackNotice: () => undefined,
     dismissRollbackNotice: vi.fn(),
     onAutoInstallPreferenceChanged: vi.fn(),
+    resetPendingUpdates: vi.fn(),
     completedUpdate: () => completedUpdate,
     dismissCompletedUpdate: vi.fn((version?: string) => {
       if (!completedUpdate) return;
@@ -2662,6 +2665,62 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     expect(() =>
       f.invoke(IPC.aboutRestartApp, "https://evil.example.com"),
     ).toThrow("Not allowed");
+
+    await f.host.stop("quit");
+  });
+
+  it("resets shell updater, bundle updater, and release orchestrator on channel or mirror change so old-channel updates cannot apply", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    const diff = {
+      changedModules: ["backend"] as const,
+      nodeDepsChanged: false,
+      requiresDrain: true,
+      scope: "backend" as const,
+      action: "restart-services" as const,
+    };
+    f.setBundleUpdate({
+      kind: "staged",
+      version: "0.4.1-stable",
+      changedModules: ["backend"],
+    });
+    f.setOrchestrator({ kind: "waiting", version: "0.4.1-stable", diff });
+    f.orchestrator.resetPendingUpdates.mockImplementation(() => {
+      f.setOrchestrator({ kind: "idle" });
+    });
+    f.bundleUpdater.onPreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setBundleUpdate({ kind: "idle" });
+        }
+      },
+    );
+
+    expect(await f.invoke(IPC.updateState)).toEqual({
+      kind: "waiting",
+      version: "0.4.1-stable",
+      scope: "backend",
+      action: "restart-services",
+    });
+
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledOnce();
+    expect(f.updater.onUpdatePreferencesChanged).toHaveBeenCalledWith({
+      recheck: true,
+      resetPending: true,
+    });
+    expect(f.bundleUpdater.onPreferencesChanged).toHaveBeenCalledWith({
+      recheck: true,
+      resetPending: true,
+    });
+    expect(await f.invoke(IPC.updateState)).toEqual({ kind: "idle" });
+
+    // Installing after channel switch must NOT invoke orchestrator.applyStaged().
+    await f.invoke(IPC.updateInstall);
+    expect(f.orchestrator.applyStaged).not.toHaveBeenCalled();
 
     await f.host.stop("quit");
   });

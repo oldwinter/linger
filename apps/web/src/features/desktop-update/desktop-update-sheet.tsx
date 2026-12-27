@@ -228,13 +228,14 @@ export function DesktopUpdateSheet({
   const latestTargetVersionRef = useRef(targetVersion);
   const [notesOverflowBottom, setNotesOverflowBottom] = useState(false);
   const kind = resolveSheetKind(state, rollbackNotice);
+  const targetIdentity = `${kind}|${state && "scope" in state && typeof state.scope === "string" ? state.scope : ""}|${state && "action" in state && typeof state.action === "string" ? state.action : ""}|${targetVersion}`;
   const onInstall = useCallback(() => {
     void runInstall();
   }, [runInstall]);
 
   useEffect(() => {
-    latestTargetVersionRef.current = targetVersion;
-  }, [targetVersion]);
+    latestTargetVersionRef.current = targetIdentity;
+  }, [targetIdentity]);
 
   useEffect(() => {
     sheetMountedRef.current = true;
@@ -891,6 +892,7 @@ export function DesktopUpdateSheet({
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
+                  data-voice-risk="never"
                   disabled={actionBusy}
                   onClick={
                     hasStructuredDownloadError && onRetryDownload
@@ -925,7 +927,7 @@ export function DesktopUpdateSheet({
                     const shouldClose = !(
                       state?.kind === "available" && state.downloadPending
                     );
-                    const capturedTarget = targetVersion;
+                    const capturedTarget = targetIdentity;
                     void Promise.resolve(runInstall()).then((ok) => {
                       if (
                         ok !== false &&

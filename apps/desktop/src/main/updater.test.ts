@@ -8680,6 +8680,173 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       await secondRun.host.stop("quit");
     }
   });
+
+  it("keeps state idle when a channel switch fires while #peekExistingPartSize is suspended and allows a subsequent check to succeed", async () => {
+    const feed = release("0.17.0");
+    const run = await setup(feed, {}, { updateChannel: "stable" });
+    const { open: realOpen } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+
+    let enteredPeek!: () => void;
+    const peekEntered = new Promise<void>((resolve) => {
+      enteredPeek = resolve;
+    });
+    let releasePeek!: () => void;
+    const peekGate = new Promise<void>((resolve) => {
+      releasePeek = resolve;
+    });
+    let interceptedOnce = false;
+    const openSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        const targetStr = String(target);
+        if (!interceptedOnce && targetStr.endsWith(".part")) {
+          interceptedOnce = true;
+          enteredPeek();
+          await peekGate;
+        }
+        return mode !== undefined
+          ? realOpen(target, flags, mode)
+          : realOpen(target, flags);
+      });
+
+    try {
+      const staleCheck = run.updater.check();
+      await peekEntered;
+
+      // Channel switch fires mid-#peekExistingPartSize before #setState("downloading").
+      run.host.ctx.config.update({ updateChannel: "daily" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: false,
+      });
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+
+      // Resuming #peekExistingPartSize MUST NOT overwrite state back to downloading.
+      releasePeek();
+      await staleCheck;
+      expect(run.updater.state()).toEqual({ kind: "idle" });
+      expect(run.updater.downloadProgress()).toBeUndefined();
+
+      // Subsequent check on stable succeeds cleanly.
+      openSpy.mockRestore();
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      await run.updater.check();
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    } finally {
+      openSpy.mockRestore();
+      await run.host.stop("quit");
+    }
+  });
+
+  it("serializes replacement checks and isolates same-path .part cleanup by run ownership so aborted download A never deletes download B's .part file", async () => {
+    const payload = Buffer.from(
+      "same-path-resumable-archive-payload-0123456789",
+    );
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const file = "Linger-0.17.0-macos-arm64.app.tar.gz";
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const manifest = Buffer.from(
+      JSON.stringify({
+        schema: 2,
+        version: "0.17.0",
+        packages: {
+          "darwin-arm64": { file, sha256, size: payload.length },
+        },
+      }),
+    );
+    const sig = Buffer.from(
+      sign(null, manifest, privateKey).toString("base64"),
+    );
+
+    let packageAttempt = 0;
+    let firstChunkDelivered!: () => void;
+    const gotFirstChunk = new Promise<void>((resolve) => {
+      firstChunkDelivered = resolve;
+    });
+    let allowCancelStreamEnd!: () => void;
+    const cancelStreamGate = new Promise<void>((resolve) => {
+      allowCancelStreamEnd = resolve;
+    });
+    let secondAttemptStarted!: () => void;
+    const gotSecondAttempt = new Promise<void>((resolve) => {
+      secondAttemptStarted = resolve;
+    });
+
+    const raceFetch = async (url: URL, init?: RequestInit) => {
+      if (url.pathname.endsWith("/manifest.json")) {
+        return new Response(new Uint8Array(manifest));
+      }
+      if (url.pathname.endsWith("/manifest.json.sig")) {
+        return new Response(new Uint8Array(sig));
+      }
+      packageAttempt += 1;
+      const attempt = packageAttempt;
+      if (attempt === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(payload.subarray(0, 10)));
+            firstChunkDelivered();
+            init?.signal?.addEventListener("abort", () => {
+              void cancelStreamGate.then(() => {
+                controller.error(init.signal?.reason ?? new Error("aborted"));
+              });
+            });
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      }
+      secondAttemptStarted();
+      return new Response(new Uint8Array(payload), {
+        status: 200,
+        headers: { "content-length": String(payload.length) },
+      });
+    };
+
+    const run = await setup(
+      {
+        fetch: raceFetch as unknown as typeof globalThis.fetch,
+        files: {},
+        requested: [],
+        publicKey: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      },
+      {},
+      { updateChannel: "daily" },
+    );
+
+    try {
+      const checkA = run.updater.check();
+      await gotFirstChunk;
+      expect(run.updater.state().kind).toBe("downloading");
+
+      // Channel switch + immediate UI check() targeting the exact same .part path
+      // while download A's stream unwind / cleanup is still delayed.
+      run.host.ctx.config.update({ updateChannel: "stable" });
+      run.updater.onUpdatePreferencesChanged({
+        resetPending: true,
+        recheck: true,
+      });
+      const checkB = run.updater.check();
+
+      // Release download A's delayed abort cleanup.
+      allowCancelStreamEnd();
+      await Promise.all([checkA, checkB, gotSecondAttempt]);
+
+      // Download B completes cleanly without download A deleting its .part file.
+      expect(packageAttempt).toBe(2);
+      expect(run.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        existsSync(path.join(run.downloads, ".LingerX-update-0.17.0")),
+      ).toBe(true);
+    } finally {
+      await run.host.stop("quit");
+    }
+  });
 });
 
 const expectFail = (

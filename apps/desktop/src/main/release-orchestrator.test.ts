@@ -3663,4 +3663,94 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("clears ready, waiting, and queued old-channel updates on resetPendingUpdates so they never install after a channel switch", async () => {
+    const home = await makeTempDir("linger-orch-channel-reset-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+    let activeOps = 1;
+    const restartServices = vi.fn(async () => {});
+    const exitUpdateDrain = vi.fn();
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      idleDebounceMs: 10,
+      enterUpdateDrain: vi.fn(),
+      exitUpdateDrain,
+      restartServices,
+      buildHealthProbes: () => [{ name: "backend", check: async () => true }],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: true,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.0", { backend: "1" }),
+      );
+      await store.beginPending({
+        appVersion: "0.5.0",
+        releaseFile: "releases/0.5.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Stage an old-channel backend update that enters waiting while activeOps > 0.
+      await store.writeReleaseDescriptor(
+        makeRelease("0.5.1-daily", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.5.1-daily");
+      expect(orch.state()).toMatchObject({
+        kind: "waiting",
+        version: "0.5.1-daily",
+      });
+
+      // Channel switch resets pending updates across the orchestrator.
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      // Once tasks go idle, old-channel 0.5.1-daily MUST NOT auto-apply or apply manually.
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(restartServices).not.toHaveBeenCalled();
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(restartServices).not.toHaveBeenCalled();
+      expect((await store.readCurrent())?.appVersion).toBe("0.5.0");
+
+      // Also clears ready (manual auto-install off) state cleanly.
+      host.ctx.config.update({ autoInstallUpdatesWhenIdle: false });
+      await orch.onBundleStaged("0.5.1-daily");
+      expect(orch.state()).toMatchObject({
+        kind: "ready",
+        version: "0.5.1-daily",
+      });
+      orch.resetPendingUpdates();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(restartServices).not.toHaveBeenCalled();
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

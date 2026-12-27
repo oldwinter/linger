@@ -166,6 +166,7 @@ import {
   installDesktopUpdate,
   mergeDesktopUpdateState,
   openDesktopUpdateDownloadPage,
+  resetPendingDesktopUpdates,
   shellUpdateView,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
@@ -1313,17 +1314,14 @@ export class DesktopIpcModule implements Module {
       if (parsed !== previous) {
         ctx.bus.emit("update.channel_changed", parsed);
       }
-      updater.onUpdatePreferencesChanged?.({
-        recheck: true,
-        resetPending: true,
+      const localMode = Boolean(await resolveLocalMode());
+      resetPendingDesktopUpdates({
+        updater,
+        bundleUpdater,
+        orchestrator,
+        recheckShell: true,
+        recheckBundle: localMode,
       });
-      if (await resolveLocalMode()) {
-        if (typeof bundleUpdater?.onPreferencesChanged === "function") {
-          bundleUpdater.onPreferencesChanged({ recheck: true });
-        } else {
-          void bundleUpdater?.check();
-        }
-      }
       this.#optionalPacks?.invalidateManifest();
       return versionInfo();
     });
@@ -1353,22 +1351,31 @@ export class DesktopIpcModule implements Module {
         before.updateChannel !== updated.updateChannel ||
         before.updateFeedUrl !== updated.updateFeedUrl ||
         before.updateMirrorUrl !== updated.updateMirrorUrl;
+      const localMode = Boolean(await resolveLocalMode());
+      if (sourceChanged) {
+        resetPendingDesktopUpdates({
+          updater,
+          bundleUpdater,
+          orchestrator,
+          recheckShell: true,
+          recheckBundle: localMode,
+        });
+        this.#optionalPacks?.invalidateManifest();
+      } else {
+        updater.onUpdatePreferencesChanged?.({
+          recheck: false,
+          resetPending: false,
+        });
+        bundleUpdater?.onPreferencesChanged?.({
+          recheck: false,
+          resetPending: false,
+        });
+      }
       if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
         orchestrator?.onAutoInstallPreferenceChanged?.(
           parsed.autoInstallUpdatesWhenIdle,
         );
         sendToWindow(IPC.settingsEvent, settings());
-      }
-      updater.onUpdatePreferencesChanged?.({
-        recheck: sourceChanged,
-        resetPending: sourceChanged,
-      });
-      const localMode = Boolean(await resolveLocalMode());
-      bundleUpdater?.onPreferencesChanged?.({
-        recheck: sourceChanged && localMode,
-      });
-      if (sourceChanged) {
-        this.#optionalPacks?.invalidateManifest();
       }
       return aboutInfo();
     });

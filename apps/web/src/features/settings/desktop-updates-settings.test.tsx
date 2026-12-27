@@ -817,4 +817,148 @@ describe("DesktopUpdatesSettings", () => {
     );
     expect(screen.queryByTestId("desktop-updates-guard-report")).toBeNull();
   });
+
+  it("blocks rollback confirmation while a getGuardReport refresh is pending or rejects under StrictMode until fresh eligibility resolves", async () => {
+    let callCount = 0;
+    let resolvePendingRefresh!: (report: DesktopUpdateGuardReport) => void;
+    let rejectFailedRefresh!: (err: Error) => void;
+    let resolveRecoveredRefresh!: (report: DesktopUpdateGuardReport) => void;
+
+    const eligibleReport: DesktopUpdateGuardReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+      },
+      history: [],
+    };
+
+    const getGuardReport = vi.fn(() => {
+      callCount += 1;
+      if (callCount <= 2) {
+        return Promise.resolve(eligibleReport);
+      }
+      if (callCount === 3) {
+        return new Promise<DesktopUpdateGuardReport>((resolve) => {
+          resolvePendingRefresh = resolve;
+        });
+      }
+      if (callCount === 4) {
+        return new Promise<DesktopUpdateGuardReport>((_resolve, reject) => {
+          rejectFailedRefresh = reject;
+        });
+      }
+      return new Promise<DesktopUpdateGuardReport>((resolve) => {
+        resolveRecoveredRefresh = resolve;
+      });
+    });
+
+    let pushState: ((next: { kind: string }) => void) | undefined;
+    const rollbackToPreviousVersion = vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        onState: (cb: (next: { kind: string }) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        getGuardReport,
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(
+      <StrictMode>
+        <DesktopUpdatesSettings />
+      </StrictMode>,
+    );
+
+    const openBtn = await screen.findByTestId("desktop-updates-rollback-btn");
+    fireEvent.click(openBtn);
+    const dialog = await screen.findByRole("dialog");
+    const checkbox = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-checkbox",
+    );
+    const submitBtn = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+
+    // 1. Pending getGuardReport refresh immediately disables Confirm Rollback and refuses submission.
+    act(() => {
+      pushState?.({ kind: "checking" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(3));
+    expect(submitBtn).toBeDisabled();
+    act(() => {
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolvePendingRefresh(eligibleReport);
+    });
+    expect(checkbox).toBeEnabled();
+
+    // Re-check, then trigger a refresh that rejects -> Confirm Rollback stays disabled and surfaces alert.
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+    act(() => {
+      pushState?.({ kind: "downloading" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      rejectFailedRefresh(new Error("GUARD_REPORT_IPC_FAILED"));
+    });
+    expect(submitBtn).toBeDisabled();
+    expect(
+      await within(dialog).findByTestId(
+        "desktop-updates-rollback-dialog-error",
+      ),
+    ).toHaveAttribute("role", "alert");
+    act(() => {
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Once a subsequent fresh report resolves eligible, confirmation works again.
+    act(() => {
+      pushState?.({ kind: "idle" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(5));
+    await act(async () => {
+      resolveRecoveredRefresh(eligibleReport);
+    });
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(submitBtn);
+    await waitFor(() =>
+      expect(rollbackToPreviousVersion).toHaveBeenCalledOnce(),
+    );
+  });
 });

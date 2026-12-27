@@ -2480,4 +2480,267 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       unmount();
     }
   });
+
+  it("ignores late initial getState() after live onState downloading push", async () => {
+    let resolveInitialState!: (state: DesktopUpdateState) => void;
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      changelog: SAMPLE_FEED,
+    });
+    const updateApi = (
+      desktopWindow.lingerDesktop as { update: Record<string, unknown> }
+    ).update;
+    updateApi.getState = vi.fn(
+      () =>
+        new Promise<DesktopUpdateState>((resolve) => {
+          resolveInitialState = resolve;
+        }),
+    );
+
+    render(<DesktopUpdateEntry />);
+    await waitFor(() => expect(updateApi.getState).toHaveBeenCalledOnce());
+
+    // Live downloading push arrives before initial getState() settles.
+    mock.push({
+      kind: "downloading",
+      version: "0.4.0",
+      scope: "shell",
+      progress: {
+        bytesDownloaded: 2 * 1024 * 1024,
+        bytesTotal: 10 * 1024 * 1024,
+        changedModules: ["shell"],
+      },
+    });
+    const orb = await screen.findByTestId("desktop-update-orb");
+    expect(orb).toHaveAttribute("data-state", "downloading");
+
+    // Late initial getState() resolving idle must NOT overwrite live downloading.
+    await act(async () => {
+      resolveInitialState({ kind: "idle" });
+    });
+    expect(screen.getByTestId("desktop-update-orb")).toHaveAttribute(
+      "data-state",
+      "downloading",
+    );
+  });
+
+  it("keeps Cancel Download deduplicated past cancelDownload resolution and releases action lock on idle while download hangs", async () => {
+    const download = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          // Intentionally hangs forever.
+        }),
+    );
+    let resolveCancel!: () => void;
+    const cancelDownload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    const retryBtn = within(dialog).getByRole("button", {
+      name: "Retry Download",
+    });
+    expect(retryBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(retryBtn);
+    expect(download).toHaveBeenCalledTimes(1);
+
+    mock.push({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    const cancelBtn = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // After cancelDownload resolves while download still hangs, button stays disabled & deduplicated.
+    await act(async () => {
+      resolveCancel();
+    });
+    expect(cancelBtn).toBeDisabled();
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // Once state returns to idle, hung download promise does not block subsequent sheet actions.
+    mock.push({ kind: "idle" });
+    mock.push({
+      kind: "failed",
+      phase: "check",
+      error: "Offline",
+    });
+    const checkBtn = await within(dialog).findByRole("button", {
+      name: "Check Again",
+    });
+    expect(checkBtn).toBeEnabled();
+    fireEvent.click(checkBtn);
+    await waitFor(() => expect(mock.check).toHaveBeenCalledOnce());
+  });
+
+  it("isolates same-version scope and mode target changes so stale settlements cannot close or pollute target B", async () => {
+    let resolveInstallA!: () => void;
+    let rejectInstallB!: (err: Error) => void;
+    let calls = 0;
+    const install = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveInstallA = resolve;
+        });
+      }
+      return new Promise<void>((_resolve, reject) => {
+        rejectInstallB = reject;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "available",
+        version: "0.4.0",
+        scope: "shell",
+        downloadPending: false,
+      },
+      changelog: SAMPLE_FEED,
+      install,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
+    expect(install).toHaveBeenCalledTimes(1);
+
+    // Transition to the SAME version 0.4.0 with different scope & mode (web / ready).
+    mock.push({
+      kind: "ready",
+      version: "0.4.0",
+      scope: "web",
+      action: "reload-page",
+    });
+    expect(
+      await within(dialog).findByRole("button", { name: "Update Now" }),
+    ).toBeVisible();
+
+    // Resolving stale target A (available/shell 0.4.0) MUST NOT close target B (ready/web 0.4.0).
+    await act(async () => {
+      resolveInstallA();
+    });
+    expect(screen.getByRole("dialog", { name: "LingerX 0.4.0" })).toBeVisible();
+
+    // Start install on target B (ready/web 0.4.0), then transition to same-version ready/backend 0.4.0.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update Now" }));
+    expect(install).toHaveBeenCalledTimes(2);
+    mock.push({
+      kind: "ready",
+      version: "0.4.0",
+      scope: "backend",
+      action: "restart-services",
+    });
+
+    // Rejecting target B (web 0.4.0) MUST NOT pollute target C (backend 0.4.0).
+    await act(async () => {
+      rejectInstallB(new Error("STALE_WEB_TARGET_ERROR"));
+    });
+    expect(
+      within(dialog).queryByTestId("desktop-update-action-error"),
+    ).toBeNull();
+  });
+
+  it("preserves deferred background engine action errors across routine active-operation count ticks", async () => {
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+    let pushDeferred:
+      | ((next: {
+          readonly phase: "pending" | "switching" | "failed" | "idle";
+          readonly mode: "natural_idle" | "draining";
+          readonly runningVersion: string;
+          readonly targetVersion: string;
+          readonly activeOperations: number;
+          readonly activeModelInvokes: number;
+          readonly pendingComponents: readonly string[];
+        }) => void)
+      | undefined;
+    let rejectDrain!: (err: Error) => void;
+    const drainAndSwitch = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDrain = reject;
+        }),
+    );
+
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getDeferredBackgroundUpgrade = vi.fn(async () => ({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.19",
+      targetVersion: "0.16.20",
+      activeOperations: 2,
+      activeModelInvokes: 0,
+      pendingComponents: ["daemon"],
+    }));
+    host.update.onDeferredBackgroundUpgrade = vi.fn(
+      (cb: typeof pushDeferred) => {
+        pushDeferred = cb;
+        return () => {
+          pushDeferred = undefined;
+        };
+      },
+    );
+    host.update.drainAndSwitchBackgroundEngine = drainAndSwitch;
+    host.update.forceSwitchBackgroundEngine = vi.fn(async () => {});
+
+    render(<DesktopUpdateEntry />);
+    const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-drain"));
+    expect(drainAndSwitch).toHaveBeenCalledOnce();
+
+    // Routine activeOperations count tick while drain IPC is in flight must NOT bump deferredGenerationRef.
+    act(() => {
+      pushDeferred?.({
+        phase: "pending",
+        mode: "natural_idle",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 1,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      });
+    });
+
+    await act(async () => {
+      rejectDrain(new Error("DRAIN_IPC_FAILED"));
+    });
+    const err = await within(strip).findByTestId(
+      "desktop-deferred-action-error",
+    );
+    expect(err).toHaveAttribute("role", "alert");
+    expect(err).toHaveTextContent(
+      "Could not switch the background engine right now. Please try again.",
+    );
+  });
 });

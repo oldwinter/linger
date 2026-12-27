@@ -174,8 +174,35 @@ function isActiveUpdateOperationState(
   return (
     state?.kind === "checking" ||
     state?.kind === "downloading" ||
+    state?.kind === "waiting" ||
     state?.kind === "installing"
   );
+}
+
+function isValidDesktopAboutInfoPayload(
+  value: unknown,
+): value is DesktopAboutInfo {
+  if (!isRecord(value)) return false;
+  const validChannel =
+    value.channel === "stable" ||
+    value.channel === "daily" ||
+    value.channel === "latest";
+  const validVersion =
+    typeof value.appVersion === "string" && value.appVersion.trim().length > 0;
+  return validChannel && validVersion;
+}
+
+function failureStateSignature(state: DesktopUpdateState | undefined): string {
+  if (!state || state.kind !== "failed") return "";
+  return [
+    state.phase ?? "",
+    state.errorCode ?? "",
+    state.errorKind ?? "",
+    state.version ?? "",
+    state.error ?? "",
+    state.attempts ?? "",
+    state.resumedBytes ?? "",
+  ].join("|");
 }
 
 function normalizeAboutInfo(raw: DesktopAboutInfo): DesktopAboutInfo {
@@ -552,6 +579,7 @@ export function AboutSettingsPage() {
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [cancelDownloadBusy, setCancelDownloadBusy] = useState(false);
+  const [cancelDownloadRequested, setCancelDownloadRequested] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [manualChecking, setManualChecking] = useState(false);
   const [manualCheckResult, setManualCheckResult] = useState<{
@@ -568,8 +596,10 @@ export function AboutSettingsPage() {
   const actionInFlightRef = useRef(false);
   const cancelDownloadInFlightRef = useRef(false);
   const downloadCanceledDuringActionRef = useRef(false);
+  const downloadEpochRef = useRef(0);
+  const canceledDownloadEpochRef = useRef<number | null>(null);
   const actionSeqRef = useRef(0);
-  const stateEventSeqRef = useRef(0);
+  const failureReportSeqRef = useRef(0);
   const restartingRef = useRef(false);
   const latestUpdateStateRef = useRef<DesktopUpdateState | undefined>(
     undefined,
@@ -631,14 +661,23 @@ export function AboutSettingsPage() {
 
     refreshAbout();
 
+    let receivedLiveState = false;
     if (typeof updateApi?.getState === "function") {
       void updateApi
         .getState()
         .then((next) => {
-          if (active && next) {
-            latestUpdateStateRef.current = next;
-            setUpdateState(next);
+          if (!active || receivedLiveState || !next) return;
+          const previousKind = latestUpdateStateRef.current?.kind;
+          if (next.kind === "downloading" && previousKind !== "downloading") {
+            downloadEpochRef.current += 1;
+            canceledDownloadEpochRef.current = null;
+            setCancelDownloadRequested(false);
+          } else if (next.kind !== "downloading") {
+            canceledDownloadEpochRef.current = null;
+            setCancelDownloadRequested(false);
           }
+          latestUpdateStateRef.current = next;
+          setUpdateState(next);
         })
         .catch(() => undefined);
     }
@@ -647,11 +686,41 @@ export function AboutSettingsPage() {
       typeof updateApi?.onState === "function"
         ? updateApi.onState((next) => {
             if (!active || !next) return;
-            const previousKind = latestUpdateStateRef.current?.kind;
-            stateEventSeqRef.current += 1;
+            receivedLiveState = true;
+            const previousState = latestUpdateStateRef.current;
+            const previousKind = previousState?.kind;
+            const isNewFailureReport =
+              next.kind === "failed" &&
+              (previousKind !== "failed" ||
+                failureStateSignature(next) !==
+                  failureStateSignature(previousState));
+            if (isNewFailureReport) {
+              failureReportSeqRef.current += 1;
+            }
+            if (next.kind === "downloading" && previousKind !== "downloading") {
+              downloadEpochRef.current += 1;
+              canceledDownloadEpochRef.current = null;
+              setCancelDownloadRequested(false);
+            } else if (next.kind !== "downloading") {
+              canceledDownloadEpochRef.current = null;
+              setCancelDownloadRequested(false);
+            }
+            if (
+              (next.kind === "idle" || next.kind === "failed") &&
+              actionInFlightRef.current &&
+              (downloadCanceledDuringActionRef.current ||
+                cancelDownloadInFlightRef.current)
+            ) {
+              actionSeqRef.current += 1;
+              actionInFlightRef.current = false;
+              downloadCanceledDuringActionRef.current = false;
+              setActionBusy(false);
+            }
             latestUpdateStateRef.current = next;
             setUpdateState(next);
-            setActionError(null);
+            if (next.kind !== "failed" || isNewFailureReport) {
+              setActionError(null);
+            }
             if (manualCheckPendingResultRef.current) {
               if (
                 next.kind === "available" ||
@@ -739,7 +808,7 @@ export function AboutSettingsPage() {
     try {
       const updated = await host.update.setPreferences(patch);
       if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
-      if (!isRecord(updated)) {
+      if (!isValidDesktopAboutInfoPayload(updated)) {
         setPrefMessage({ tone: "error", text: t(m.savePreferencesFailed) });
         return;
       }
@@ -767,11 +836,19 @@ export function AboutSettingsPage() {
         prefsInFlightPatchRef.current = null;
         releasedPrefsLock = true;
         setSavingPrefs(false);
+        const failureSeqBefore = failureReportSeqRef.current;
         checkIpcInFlightRef.current = true;
         setActionBusy(true);
         void host.update
           .check()
-          .catch(() => undefined)
+          .catch(() => {
+            const reportedViaState =
+              failureReportSeqRef.current > failureSeqBefore &&
+              latestUpdateStateRef.current?.kind === "failed";
+            if (mountedRef.current && !reportedViaState) {
+              setActionError(t(desktopUpdateMessages.actionFailed));
+            }
+          })
           .finally(() => {
             checkIpcInFlightRef.current = false;
             if (mountedRef.current) {
@@ -801,7 +878,7 @@ export function AboutSettingsPage() {
     ) {
       return;
     }
-    const stateSeqBefore = stateEventSeqRef.current;
+    const failureSeqBefore = failureReportSeqRef.current;
     const actionSeq = ++actionSeqRef.current;
     downloadCanceledDuringActionRef.current = false;
     actionInFlightRef.current = true;
@@ -809,6 +886,7 @@ export function AboutSettingsPage() {
     setActionBusy(true);
     try {
       await fn();
+      if (actionSeqRef.current !== actionSeq) return;
       if (
         typeof host.about?.getInfo === "function" &&
         prefsInFlightPatchRef.current === null
@@ -818,6 +896,7 @@ export function AboutSettingsPage() {
         const refreshed = await host.about.getInfo().catch(() => undefined);
         if (
           mountedRef.current &&
+          actionSeqRef.current === actionSeq &&
           seq === aboutInfoSeqRef.current &&
           prefEpoch === prefEpochRef.current &&
           prefsInFlightPatchRef.current === null &&
@@ -827,8 +906,9 @@ export function AboutSettingsPage() {
         }
       }
     } catch {
+      if (actionSeqRef.current !== actionSeq) return;
       const reportedViaState =
-        stateEventSeqRef.current > stateSeqBefore &&
+        failureReportSeqRef.current > failureSeqBefore &&
         latestUpdateStateRef.current?.kind === "failed";
       if (
         mountedRef.current &&
@@ -850,8 +930,20 @@ export function AboutSettingsPage() {
 
   const handleCancelDownload = async () => {
     const cancelFn = host.update?.cancelDownload;
-    if (!cancelFn || cancelDownloadInFlightRef.current) return;
-    const stateSeqBefore = stateEventSeqRef.current;
+    const activeState = latestUpdateStateRef.current;
+    const isNonCancellableScope =
+      activeState?.kind === "downloading" &&
+      (activeState.scope === "web" || activeState.scope === "backend");
+    const currentDownloadEpoch = downloadEpochRef.current;
+    if (
+      !cancelFn ||
+      isNonCancellableScope ||
+      cancelDownloadInFlightRef.current ||
+      canceledDownloadEpochRef.current === currentDownloadEpoch
+    ) {
+      return;
+    }
+    const failureSeqBefore = failureReportSeqRef.current;
     const activeActionSeq = actionSeqRef.current;
     cancelDownloadInFlightRef.current = true;
     setCancelDownloadBusy(true);
@@ -859,10 +951,31 @@ export function AboutSettingsPage() {
     try {
       await cancelFn();
       if (
+        downloadEpochRef.current === currentDownloadEpoch &&
+        latestUpdateStateRef.current?.kind === "downloading"
+      ) {
+        canceledDownloadEpochRef.current = currentDownloadEpoch;
+        if (mountedRef.current) {
+          setCancelDownloadRequested(true);
+        }
+      }
+      if (
         actionInFlightRef.current &&
         actionSeqRef.current === activeActionSeq
       ) {
-        downloadCanceledDuringActionRef.current = true;
+        if (
+          latestUpdateStateRef.current?.kind === "idle" ||
+          latestUpdateStateRef.current?.kind === "failed"
+        ) {
+          actionSeqRef.current += 1;
+          actionInFlightRef.current = false;
+          downloadCanceledDuringActionRef.current = false;
+          if (mountedRef.current) {
+            setActionBusy(false);
+          }
+        } else {
+          downloadCanceledDuringActionRef.current = true;
+        }
       }
       if (
         typeof host.about?.getInfo === "function" &&
@@ -883,7 +996,7 @@ export function AboutSettingsPage() {
       }
     } catch {
       const reportedViaState =
-        stateEventSeqRef.current > stateSeqBefore &&
+        failureReportSeqRef.current > failureSeqBefore &&
         latestUpdateStateRef.current?.kind === "failed";
       if (mountedRef.current && !reportedViaState) {
         setActionError(t(desktopUpdateMessages.actionFailed));
@@ -909,7 +1022,7 @@ export function AboutSettingsPage() {
     ) {
       return;
     }
-    const stateSeqBefore = stateEventSeqRef.current;
+    const failureSeqBefore = failureReportSeqRef.current;
     checkIpcInFlightRef.current = true;
     manualCheckPendingResultRef.current = true;
     setManualChecking(true);
@@ -963,7 +1076,7 @@ export function AboutSettingsPage() {
     } catch {
       manualCheckPendingResultRef.current = false;
       const reportedViaState =
-        stateEventSeqRef.current > stateSeqBefore &&
+        failureReportSeqRef.current > failureSeqBefore &&
         latestUpdateStateRef.current?.kind === "failed";
       if (mountedRef.current && !reportedViaState) {
         setActionError(t(desktopUpdateMessages.actionFailed));
@@ -1106,6 +1219,7 @@ export function AboutSettingsPage() {
     cancelDownloadBusy ||
     isCheckingUpdates ||
     updateState?.kind === "downloading" ||
+    updateState?.kind === "waiting" ||
     updateState?.kind === "installing";
   const isRetryingDownload = Boolean(dlProgress?.retrying);
   const failedErrorKind =
@@ -1484,10 +1598,12 @@ export function AboutSettingsPage() {
                   ) : null}
                 </>
               ) : updateState?.kind === "downloading" ? (
-                typeof host.update?.cancelDownload === "function" ? (
+                typeof host.update?.cancelDownload === "function" &&
+                updateState.scope !== "web" &&
+                updateState.scope !== "backend" ? (
                   <Button
                     data-voice-risk="never"
-                    disabled={cancelDownloadBusy}
+                    disabled={cancelDownloadBusy || cancelDownloadRequested}
                     onClick={() => void handleCancelDownload()}
                     size="compact"
                     tone="secondary"
@@ -1729,6 +1845,7 @@ export function AboutSettingsPage() {
               {updateState?.kind === "failed" ? (
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   <Button
+                    data-voice-risk="never"
                     disabled={actionBusy || savingPrefs}
                     onClick={handleRetryDownload}
                     size="compact"
@@ -1857,7 +1974,7 @@ export function AboutSettingsPage() {
           </div>
         ) : null}
 
-        {actionError && updateState?.kind !== "failed" ? (
+        {actionError ? (
           <p
             className="mt-3 text-xs text-(--app-status-danger-text)"
             data-testid="about-update-action-error"

@@ -646,7 +646,8 @@ export function selectGuardReportSummary(
     typeof lastInstall.version === "string" &&
     lastInstall.version.trim().length > 0 &&
     typeof lastInstall.installedAt === "string" &&
-    lastInstall.installedAt.trim().length > 0
+    lastInstall.installedAt.trim().length > 0 &&
+    Number.isFinite(Date.parse(lastInstall.installedAt))
   ) {
     return { kind: "clean_upgrade" };
   }

@@ -4626,4 +4626,207 @@ describe("BundleUpdaterModule", () => {
       vi.useRealTimers();
     }
   });
+
+  it("aborts in-flight checks and clears staged old-channel state on onPreferencesChanged({ resetPending: true })", async () => {
+    const home = await makeTempDir("linger-bundle-channel-reset-home-");
+    const payloadV1 = await makeTempDir("linger-bundle-channel-reset-p1-");
+    const payloadV2 = await makeTempDir("linger-bundle-channel-reset-p2-");
+    const out = await makeTempDir("linger-bundle-channel-reset-out-");
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "index.html"), "v2-daily", "utf8");
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const basePackBytes = await readFile(basePack.filePath);
+    const dailyWebPack = await packDeterministicTarZst(payloadV2, out, "web");
+    const dailyWebBytes = await readFile(dailyWebPack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "daily",
+      autoCheckUpdates: false,
+      installId: "channel-reset-test",
+    });
+    const bus = new EventBus();
+    const stagedEvents: string[] = [];
+    bus.on("bundle.staged", (version) => stagedEvents.push(version));
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const dailyManifest: AppManifestV3 = {
+      schema: 3,
+      channel: "beta",
+      releaseId: "r-0.3.1",
+      appVersion: "0.3.1",
+      publishedAt: "2026-12-20T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.1.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.3.1",
+          inputHash: dailyWebPack.sha256,
+          artifact: mkRef("web-daily", dailyWebPack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.3.0",
+          inputHash: basePack.sha256,
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend-base", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.3.0",
+          inputHash: "3".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: nodeDepsShortId,
+              format: "tar.zst" as const,
+              url: "https://cdn.example.com/linger/bundles/nd/nd.tar.zst",
+              sha256: basePack.sha256,
+              size: basePack.size,
+            },
+          },
+        },
+      },
+    };
+    const signedDaily = makeSignedPayload(dailyManifest, privateKey);
+    const stableManifest: AppManifestV3 = {
+      ...dailyManifest,
+      channel: "stable",
+      releaseId: "r-0.3.0",
+      appVersion: "0.3.0",
+    };
+    const signedStable = makeSignedPayload(stableManifest, privateKey);
+
+    const requestedUrls: string[] = [];
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.3.0",
+      target: "darwin-arm64",
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const href =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        requestedUrls.push(href);
+        if (href.includes("/beta/") && href.endsWith(".sig")) {
+          return new Response(signedDaily.sig, { status: 200 });
+        }
+        if (href.includes("/beta/")) {
+          return new Response(new Uint8Array(signedDaily.bytes), {
+            status: 200,
+          });
+        }
+        if (href.includes("/stable/") && href.endsWith(".sig")) {
+          return new Response(signedStable.sig, { status: 200 });
+        }
+        if (href.includes("/stable/")) {
+          return new Response(new Uint8Array(signedStable.bytes), {
+            status: 200,
+          });
+        }
+        if (href.includes("web-daily")) {
+          return new Response(new Uint8Array(dailyWebBytes), { status: 200 });
+        }
+        if (href.includes("/bundles/nd/") || href.includes("backend-base")) {
+          return new Response(new Uint8Array(basePackBytes), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor({
+        schema: 1,
+        appVersion: "0.3.0",
+        channel: "stable",
+        installedAt: "2026-12-19T00:00:00Z",
+        source: "shell-seed",
+        compat: dailyManifest.compat,
+        modules: {
+          web: {
+            artifactId: `web-${basePack.sha256.slice(0, 12)}`,
+            originAppVersion: "0.3.0",
+            sha256: basePack.sha256,
+            inputHash: basePack.sha256,
+            path: "bundles/web/seed",
+          },
+          backend: {
+            artifactId: `backend-base-${basePack.sha256.slice(0, 12)}`,
+            originAppVersion: "0.3.0",
+            sha256: basePack.sha256,
+            inputHash: basePack.sha256,
+            path: "bundles/backend/seed",
+          },
+        },
+        infra: {
+          node: "infra/node",
+          postgres: "infra/postgres",
+          voiceTools: "infra/voice-tools",
+          nodeDeps: "infra/node-deps",
+        },
+      });
+      await store.beginPending({
+        appVersion: "0.3.0",
+        releaseFile: "releases/0.3.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Stage a daily (beta) bundle 0.3.1.
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "staged",
+        version: "0.3.1",
+      });
+      expect(stagedEvents).toEqual(["0.3.1"]);
+
+      // Switch channel to stable and reset pending updates.
+      config.update({ updateChannel: "stable" });
+      updater.onPreferencesChanged({ resetPending: true, recheck: true });
+      expect(updater.state().kind).not.toBe("staged");
+
+      await vi.waitFor(() => {
+        expect(requestedUrls.some((u) => u.includes("/stable/"))).toBe(true);
+        expect(updater.state()).toEqual({ kind: "idle" });
+      });
+      // Old-channel 0.3.1 was never re-emitted after switching to stable.
+      expect(stagedEvents).toEqual(["0.3.1"]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

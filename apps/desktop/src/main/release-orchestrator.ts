@@ -344,6 +344,7 @@ export class ReleaseOrchestratorModule implements Module {
     | undefined;
   #shuttingDown = false;
   #serverChangeSeq = 0;
+  #sourceEpoch = 0;
   #shutdownController = new AbortController();
   #prepareShutdownPromise: Promise<void> | undefined;
   #rollbackNotice: RollbackNotice | undefined;
@@ -393,6 +394,28 @@ export class ReleaseOrchestratorModule implements Module {
     if (!this.#completedUpdate) return;
     if (version && this.#completedUpdate.version !== version) return;
     this.#completedUpdate = undefined;
+  }
+
+  /**
+   * Discards staged, ready, waiting, or queued updates from a previous update
+   * channel/source without disrupting an already-running apply or rollback.
+   */
+  resetPendingUpdates(): void {
+    if (this.#shuttingDown) return;
+    this.#sourceEpoch += 1;
+    this.#stagingSeq += 1;
+    this.#deferredStagedVersion = undefined;
+    if (this.isTransitioning()) return;
+    this.#clearCooldownTimer();
+    this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
+    this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
+    this.#stagedVersion = undefined;
+    this.#autoApplyDismissedVersions.clear();
+    if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
+      this.#setState({ kind: "idle" });
+    }
   }
 
   waitForStaging(): Promise<void> {
@@ -593,8 +616,11 @@ export class ReleaseOrchestratorModule implements Module {
 
   async onBundleStaged(appVersion: string): Promise<void> {
     if (!this.#ctx || this.#shuttingDown) return;
+    const sourceEpoch = this.#sourceEpoch;
     if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) return;
-    if (!this.#ctx || this.#shuttingDown) return;
+    if (!this.#ctx || this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+      return;
+    }
     if (this.#applyingPromise || this.#state.kind === "applying") {
       this.#deferredStagedVersion = appVersion;
       return;
@@ -613,9 +639,13 @@ export class ReleaseOrchestratorModule implements Module {
       const diff = diffReleaseModules(current, next);
       if (
         seq !== this.#stagingSeq ||
+        sourceEpoch !== this.#sourceEpoch ||
         this.#shuttingDown ||
         (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode()))
       ) {
+        return;
+      }
+      if (sourceEpoch !== this.#sourceEpoch) {
         return;
       }
       if (this.#applyingPromise || this.#state.kind === "applying") {
@@ -676,7 +706,11 @@ export class ReleaseOrchestratorModule implements Module {
     });
     this.#stagingPromise = tracked;
     await tracked;
-    if (shouldAutoApplySilent && !this.#shuttingDown) {
+    if (
+      shouldAutoApplySilent &&
+      !this.#shuttingDown &&
+      sourceEpoch === this.#sourceEpoch
+    ) {
       void this.applyStaged().catch((err) => {
         this.#ctx?.log.warn("release_orchestrator.silent_localmodels_failed", {
           appVersion,
@@ -835,6 +869,7 @@ export class ReleaseOrchestratorModule implements Module {
 
   async #tryFinishIdleApply(version: string): Promise<void> {
     if (!this.#isWaitingFor(version) || !this.#ctx) return;
+    const sourceEpoch = this.#sourceEpoch;
     if (this.#hooks.isRollbackInProgress?.()) {
       this.#ctx.log.warn(
         "release_orchestrator.idle_apply_blocked_by_rollback",
@@ -856,7 +891,11 @@ export class ReleaseOrchestratorModule implements Module {
         const voiceIdle = await Promise.resolve(this.#hooks.isVoiceIdle())
           .then(Boolean)
           .catch(() => false);
-        if (!this.#isWaitingFor(version) || this.#state.kind !== "waiting") {
+        if (
+          sourceEpoch !== this.#sourceEpoch ||
+          !this.#isWaitingFor(version) ||
+          this.#state.kind !== "waiting"
+        ) {
           return;
         }
         if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
@@ -874,10 +913,10 @@ export class ReleaseOrchestratorModule implements Module {
       }
       const fence = await confirmNaturalIdleDrain(
         this.#hooks,
-        () => this.#isWaitingFor(version),
+        () => sourceEpoch === this.#sourceEpoch && this.#isWaitingFor(version),
         () => this.#scheduleIdleApply(version),
       );
-      if (!fence.proceed) return;
+      if (!fence.proceed || sourceEpoch !== this.#sourceEpoch) return;
       if (fence.armedFence) this.#drainFenceArmed = true;
     }
     const userInitiated = this.#waitingUserInitiated;
@@ -966,10 +1005,11 @@ export class ReleaseOrchestratorModule implements Module {
     userInitiated: boolean,
     onVersionResolved?: (version: string) => void,
   ): Promise<boolean> {
+    const sourceEpoch = this.#sourceEpoch;
     if (this.#recoveryPromise) await this.#recoveryPromise;
     if (this.#activeRollback) await this.#activeRollback;
     if (this.#stagingPromise) await this.#stagingPromise;
-    if (this.#shuttingDown) return false;
+    if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
       this.#stagedVersion = undefined;
       this.#deferredStagedVersion = undefined;
@@ -978,6 +1018,7 @@ export class ReleaseOrchestratorModule implements Module {
       }
       return false;
     }
+    if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
     onVersionResolved?.(version);
@@ -1011,11 +1052,13 @@ export class ReleaseOrchestratorModule implements Module {
     delayMs: number,
   ): void {
     this.#clearCooldownTimer();
+    const sourceEpoch = this.#sourceEpoch;
     this.#setState({ kind: "waiting", version, diff });
     this.#cooldownTimer = setTimeout(() => {
       this.#cooldownTimer = undefined;
       if (
         this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
         this.#state.kind !== "waiting" ||
         this.#state.version !== version
       ) {

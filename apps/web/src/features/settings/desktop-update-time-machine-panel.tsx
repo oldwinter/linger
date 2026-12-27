@@ -228,6 +228,8 @@ export function DesktopUpdateTimeMachinePanel({
   const inRouter = useInRouterContext();
   const reasonId = useId();
   const [report, setReport] = useState<DesktopUpdateGuardReport | null>(null);
+  const [guardRefreshing, setGuardRefreshing] = useState(false);
+  const [guardRefreshError, setGuardRefreshError] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmedTargetKey, setConfirmedTargetKey] = useState<string | null>(
     null,
@@ -235,6 +237,8 @@ export function DesktopUpdateTimeMachinePanel({
   const [rollingBack, setRollingBack] = useState(false);
   const rollbackInFlightRef = useRef(false);
   const guardReportReqIdRef = useRef(0);
+  const guardRefreshingRef = useRef(false);
+  const guardRefreshErrorRef = useRef(false);
   const canRollbackRef = useRef(false);
   const rollbackTargetKeyRef = useRef<string | null>(null);
   const confirmedTargetKeyRef = useRef<string | null>(null);
@@ -268,18 +272,36 @@ export function DesktopUpdateTimeMachinePanel({
   const refreshReport = useCallback(() => {
     if (typeof updateApi.getGuardReport !== "function") return;
     const reqId = ++guardReportReqIdRef.current;
+    guardRefreshingRef.current = true;
+    guardRefreshErrorRef.current = false;
+    setGuardRefreshing(true);
+    setGuardRefreshError(false);
     void updateApi
       .getGuardReport()
       .then((next) => {
-        if (
-          mountedRef.current &&
-          reqId === guardReportReqIdRef.current &&
-          isRecord(next)
-        ) {
+        if (!mountedRef.current || reqId !== guardReportReqIdRef.current) {
+          return;
+        }
+        guardRefreshingRef.current = false;
+        setGuardRefreshing(false);
+        if (isRecord(next)) {
+          guardRefreshErrorRef.current = false;
+          setGuardRefreshError(false);
           setReport(next);
+        } else {
+          guardRefreshErrorRef.current = true;
+          setGuardRefreshError(true);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!mountedRef.current || reqId !== guardReportReqIdRef.current) {
+          return;
+        }
+        guardRefreshingRef.current = false;
+        guardRefreshErrorRef.current = true;
+        setGuardRefreshing(false);
+        setGuardRefreshError(true);
+      });
   }, [updateApi]);
 
   useEffect(() => {
@@ -388,6 +410,8 @@ export function DesktopUpdateTimeMachinePanel({
       ? rollback.targetVersion.trim() || undefined
       : undefined;
   const canRollback = Boolean(
+    !guardRefreshing &&
+    !guardRefreshError &&
     rollback?.available === true &&
     rollback?.rollbackSafe === true &&
     targetVersion &&
@@ -418,6 +442,8 @@ export function DesktopUpdateTimeMachinePanel({
   const handleConfirmRollback = useCallback(async () => {
     if (
       rollbackInFlightRef.current ||
+      guardRefreshingRef.current ||
+      guardRefreshErrorRef.current ||
       !canRollbackRef.current ||
       !rollbackTargetKeyRef.current ||
       confirmedTargetKeyRef.current !== rollbackTargetKeyRef.current ||
@@ -463,9 +489,14 @@ export function DesktopUpdateTimeMachinePanel({
     return null;
   }
 
+  const effectiveFeedback =
+    feedback ??
+    (guardRefreshError
+      ? { tone: "danger" as const, text: t(r.unknownFailure) }
+      : null);
   const isConfirmDialogOpen = Boolean(confirmOpen && targetVersion);
   const suppressCardAlert = Boolean(
-    isConfirmDialogOpen && feedback?.tone === "danger",
+    isConfirmDialogOpen && effectiveFeedback?.tone === "danger",
   );
   // Desktop can also infer upgradedFrom from a local pointer or a viewed changelog.
   const from =
@@ -627,13 +658,13 @@ export function DesktopUpdateTimeMachinePanel({
           </div>
         ) : null}
 
-        {feedback ? (
+        {effectiveFeedback ? (
           <p
             aria-hidden={suppressCardAlert || undefined}
             className={
               suppressCardAlert
                 ? "hidden"
-                : feedback.tone === "success"
+                : effectiveFeedback.tone === "success"
                   ? "mt-3 text-xs text-(--app-status-success-text)"
                   : "mt-3 text-xs text-(--app-status-danger-text)"
             }
@@ -642,12 +673,12 @@ export function DesktopUpdateTimeMachinePanel({
             role={
               suppressCardAlert
                 ? undefined
-                : feedback.tone === "danger"
+                : effectiveFeedback.tone === "danger"
                   ? "alert"
                   : "status"
             }
           >
-            {feedback.text}
+            {effectiveFeedback.text}
           </p>
         ) : null}
       </div>
@@ -791,13 +822,13 @@ export function DesktopUpdateTimeMachinePanel({
               </span>
             </label>
 
-            {feedback?.tone === "danger" ? (
+            {effectiveFeedback?.tone === "danger" ? (
               <p
                 className="text-xs text-(--app-status-danger-text)"
                 data-testid="desktop-updates-rollback-dialog-error"
                 role="alert"
               >
-                {feedback.text}
+                {effectiveFeedback.text}
               </p>
             ) : null}
           </div>

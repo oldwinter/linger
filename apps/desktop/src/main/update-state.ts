@@ -434,6 +434,54 @@ export async function cancelDownloadingDesktopUpdate({
   }
 }
 
+/**
+ * Resets pending, staged, ready, waiting, and queued updates across the full
+ * desktop update stack (Shell updater, V2 BundleUpdater, and V2
+ * ReleaseOrchestrator) when the update channel or source URL changes.
+ */
+export function resetPendingDesktopUpdates({
+  updater,
+  bundleUpdater,
+  orchestrator,
+  recheckShell = false,
+  recheckBundle = false,
+}: {
+  readonly updater: {
+    onUpdatePreferencesChanged?(options?: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    }): void;
+  };
+  readonly bundleUpdater?: {
+    onPreferencesChanged?(options?: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    }): void;
+    check?(): Promise<void>;
+  };
+  readonly orchestrator?: {
+    resetPendingUpdates?(): void;
+  };
+  readonly recheckShell?: boolean;
+  readonly recheckBundle?: boolean;
+}): void {
+  orchestrator?.resetPendingUpdates?.();
+  updater.onUpdatePreferencesChanged?.({
+    recheck: recheckShell,
+    resetPending: true,
+  });
+  if (bundleUpdater) {
+    if (typeof bundleUpdater.onPreferencesChanged === "function") {
+      bundleUpdater.onPreferencesChanged({
+        recheck: recheckBundle,
+        resetPending: true,
+      });
+    } else if (recheckBundle) {
+      void bundleUpdater.check?.();
+    }
+  }
+}
+
 /** Opens the validated update release page in the system browser. */
 export async function openDesktopUpdateDownloadPage({
   updater,

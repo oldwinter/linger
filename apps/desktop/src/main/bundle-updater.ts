@@ -439,10 +439,52 @@ export class BundleUpdaterModule implements Module {
     }
   }
 
-  onPreferencesChanged(options: { readonly recheck?: boolean } = {}): void {
+  onPreferencesChanged(
+    options: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    } = {},
+  ): void {
     if (!this.#started || !this.#ctx) return;
     clearTimeout(this.#timer);
     this.#timer = undefined;
+    if (options.resetPending) {
+      const prevChecking = this.#checking;
+      const nextGen = ++this.#generation;
+      this.#lifecycleEpoch += 1;
+      this.#checking = undefined;
+      this.#activeCheckBackground = false;
+      this.#abortController?.abort();
+      this.#abortController = new AbortController();
+      this.#staged = undefined;
+      this.#resetFailureDiagnostics();
+      this.#delegatedFailure = false;
+      this.#lastCheckSucceeded = false;
+      if (this.#state.kind !== "idle") {
+        this.#setState({ kind: "idle" });
+      }
+      if (isAutoCheckUpdatesEnabled(this.#ctx.config.get())) {
+        this.#schedule(
+          nextGen,
+          this.#options.checkIntervalMs ??
+            configuredUpdateCheckIntervalMs(this.#ctx.config.get()),
+        );
+      }
+      if (options.recheck) {
+        if (prevChecking) {
+          void prevChecking
+            .catch(() => undefined)
+            .finally(() => {
+              if (this.#started && this.#generation === nextGen) {
+                void this.check();
+              }
+            });
+        } else {
+          void this.check();
+        }
+      }
+      return;
+    }
     if (isAutoCheckUpdatesEnabled(this.#ctx.config.get())) {
       this.#schedule(
         this.#generation,

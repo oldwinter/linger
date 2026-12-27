@@ -1521,11 +1521,15 @@ export class UpdaterModule implements Module {
   #deferredReplacedCleanup = false;
   #restorePromise: Promise<void> | undefined;
   #checking: Promise<void> | undefined;
+  #retiringCheck: Promise<void> | undefined;
   #activeCheckBackground = false;
   #manualPromotionSeq = 0;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
-  #activePartFile: string | undefined;
+  #activePartFile:
+    | { readonly path: string; readonly runId: number }
+    | undefined;
+  readonly #partPathOwners = new Map<string, number>();
   #checkRunId = 0;
   #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
@@ -1569,6 +1573,8 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
@@ -1705,6 +1711,8 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
@@ -2160,6 +2168,47 @@ export class UpdaterModule implements Module {
     });
   }
 
+  #isPartOwnedByRun(partFile: string, runId: number): boolean {
+    const normalized = this.#normalizeCleanupPath(partFile);
+    return this.#partPathOwners.get(normalized) === runId;
+  }
+
+  #retireInFlightCheck(
+    pending: Promise<void> | undefined,
+    activePart: { readonly path: string; readonly runId: number } | undefined,
+    resetRunId: number,
+  ): Promise<void> {
+    const previousRetiring = this.#retiringCheck;
+    const retireTask = (async (): Promise<void> => {
+      if (previousRetiring) {
+        await previousRetiring.catch(() => undefined);
+      }
+      if (pending) {
+        await pending.catch(() => undefined);
+      }
+      if (activePart) {
+        const normalized = this.#normalizeCleanupPath(activePart.path);
+        const currentOwner = this.#partPathOwners.get(normalized);
+        const activeMatches =
+          this.#activePartFile !== undefined &&
+          this.#normalizeCleanupPath(this.#activePartFile.path) === normalized;
+        if (
+          this.#checkRunId === resetRunId &&
+          !activeMatches &&
+          (currentOwner === undefined || currentOwner === activePart.runId)
+        ) {
+          await rm(activePart.path, this.#rmOptions()).catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      if (this.#retiringCheck === retireTask) {
+        this.#retiringCheck = undefined;
+      }
+    });
+    this.#retiringCheck = retireTask;
+    return retireTask;
+  }
+
   // Cancels an active update check or download, deletes its partial download
   // file, and returns to "idle". Idempotent when no check/download is active.
   async cancelDownload(): Promise<void> {
@@ -2168,25 +2217,17 @@ export class UpdaterModule implements Module {
       return;
     }
     const canceledRunId = ++this.#checkRunId;
-    const partFile = this.#activePartFile;
+    const activePart = this.#activePartFile;
     const activeAbort = this.#activeCheckAbort;
     const pending = this.#checking;
     this.#activePartFile = undefined;
     this.#activeCheckAbort = undefined;
     this.#checking = undefined;
+    this.#activeCheckBackground = false;
     activeAbort?.abort(new DownloadCanceledError());
     this.#prepareAbort?.abort();
     this.#setState({ kind: "idle" });
-    if (pending) {
-      await pending.catch(() => undefined);
-    }
-    if (
-      partFile &&
-      this.#checkRunId === canceledRunId &&
-      this.#activePartFile !== partFile
-    ) {
-      await rm(partFile, this.#rmOptions()).catch(() => undefined);
-    }
+    await this.#retireInFlightCheck(pending, activePart, canceledRunId);
   }
 
   // Reacts live when the user updates channel, auto-check, interval, download,
@@ -2224,9 +2265,8 @@ export class UpdaterModule implements Module {
         current.kind === "ready" ||
         current.kind === "waiting"
       ) {
-        const generation = this.#generation;
         const resetRunId = ++this.#checkRunId;
-        const partFile = this.#activePartFile;
+        const activePart = this.#activePartFile;
         const activeAbort = this.#activeCheckAbort;
         const pending = this.#checking;
         this.#activePartFile = undefined;
@@ -2241,29 +2281,13 @@ export class UpdaterModule implements Module {
         activeAbort?.abort(new DownloadCanceledError());
         this.#prepareAbort?.abort();
         this.#setState({ kind: "idle" });
-        if (pending) {
-          void pending
-            .catch(() => undefined)
-            .finally(async () => {
-              if (
-                partFile &&
-                this.#checkRunId === resetRunId &&
-                this.#activePartFile !== partFile
-              ) {
-                await rm(partFile, this.#rmOptions()).catch(() => undefined);
-              }
-              if (
-                options.recheck &&
-                this.#options.install &&
-                !this.#stopped &&
-                this.#generation === generation &&
-                this.#checkRunId === resetRunId
-              ) {
-                void this.check();
-              }
-            });
-          return;
+        if (pending || activePart) {
+          void this.#retireInFlightCheck(pending, activePart, resetRunId);
         }
+        if (options.recheck && this.#options.install) {
+          void this.check();
+        }
+        return;
       }
     }
     if (options.recheck && this.#options.install) {
@@ -2514,6 +2538,7 @@ export class UpdaterModule implements Module {
           const hadStaged = this.#staged !== undefined;
           this.#staged = undefined;
           if (hadStaged) await this.#clearStagedMetadata();
+          if (checkStopped()) return;
           this.#setState({ kind: "idle" });
           return;
         }
@@ -2580,10 +2605,29 @@ export class UpdaterModule implements Module {
       return this.#checking;
     }
     const generation = this.#generation;
+    const runRef: { pending?: Promise<void> } = {};
     const runAfterRestore = async (): Promise<void> => {
       if (this.#restorePromise) {
         await this.#restorePromise;
-        if (this.#generation !== generation || this.#stopped) return;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+      }
+      while (this.#retiringCheck) {
+        const retiring = this.#retiringCheck;
+        await retiring;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+        if (this.#retiringCheck === retiring) break;
       }
       const state = this.#state;
       const settled =
@@ -2600,7 +2644,9 @@ export class UpdaterModule implements Module {
       state.kind === "failed" ||
       state.kind === "available" ||
       state.kind === "ready";
-    if (!this.#restorePromise && !settled) return Promise.resolve();
+    if (!this.#restorePromise && !this.#retiringCheck && !settled) {
+      return Promise.resolve();
+    }
     this.#activeCheckBackground = background;
     const pending = runAfterRestore().finally(() => {
       if (this.#checking === pending) {
@@ -2608,6 +2654,7 @@ export class UpdaterModule implements Module {
         this.#activeCheckBackground = false;
       }
     });
+    runRef.pending = pending;
     this.#checking = pending;
     return pending;
   }
@@ -3429,6 +3476,7 @@ export class UpdaterModule implements Module {
           partFile,
           selectedPkg,
         );
+        if (checkStopped()) return;
         ctx.log.info("update.download_started", {
           version,
           ...(sanitizedPkgUrl
@@ -3495,16 +3543,16 @@ export class UpdaterModule implements Module {
                   : "No update package URL",
               );
         }
+        if (checkStopped()) {
+          await rm(file, this.#rmOptions()).catch(() => undefined);
+          return;
+        }
         setFailureDetails(undefined);
         ctx.log.info("update.download_completed", {
           version,
           bytes_total: selectedPkg.size,
           duration_ms: Math.max(0, this.#now() - downloadStartedAt),
         });
-        if (checkStopped()) {
-          await rm(file, this.#rmOptions()).catch(() => undefined);
-          return;
-        }
         if (install.kind === "app-bundle") {
           let stagedPath: string;
           try {
@@ -3834,8 +3882,19 @@ export class UpdaterModule implements Module {
     emitDownloadingState = true,
     setFailureDetails?: (details: DownloadFailureDetails | undefined) => void,
   ): Promise<void> {
+    if (
+      signal?.aborted ||
+      this.#generation !== generation ||
+      this.#checkRunId !== runId
+    ) {
+      return;
+    }
     const untrackPart = this.#trackActivePath(partFile);
-    this.#activePartFile = partFile;
+    const normalizedPart = this.#normalizeCleanupPath(partFile);
+    this.#partPathOwners.set(normalizedPart, runId);
+    this.#activePartFile = { path: partFile, runId };
+    const canRemovePart = (): boolean =>
+      this.#isPartOwnedByRun(partFile, runId);
     const throttleMs = Math.max(
       0,
       this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
@@ -4015,14 +4074,32 @@ export class UpdaterModule implements Module {
         try {
           for (;;) {
             signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             const hasExistingPart =
               (await lstat(partFile).catch(() => undefined)) !== undefined;
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             if (hasExistingPart) {
               await this.#ensureSafeDownloadDirectory();
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
             }
             const existing = hasExistingPart
               ? await this.#inspectExistingPart(partFile, pkg)
               : ({ kind: "none" } as const);
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             let offset = existing.kind === "partial" ? existing.size : 0;
             if (existing.kind === "complete") {
               const promoted = await tryPromoteCompletePartSafe(
@@ -4031,6 +4108,13 @@ export class UpdaterModule implements Module {
                 pkg,
                 buildPartOptions(signal),
               );
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
               if (promoted) {
                 emitProgress(pkg.size, true);
                 return;
@@ -4065,6 +4149,7 @@ export class UpdaterModule implements Module {
                       ? { resumedBytes: offset }
                       : undefined,
                   ),
+                canRemovePart,
                 signal,
               );
               if (outcome === "subrange") {
@@ -4096,11 +4181,20 @@ export class UpdaterModule implements Module {
             signal?.reason instanceof DownloadCanceledError ||
             error instanceof DownloadCanceledError
           ) {
-            await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            if (canRemovePart()) {
+              await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            }
             throw error;
           }
           const classified = classifyDownloadError(error);
           const afterOffset = await this.#peekExistingPartSize(partFile, pkg);
+          if (
+            signal?.aborted ||
+            this.#generation !== generation ||
+            this.#checkRunId !== runId
+          ) {
+            throw error;
+          }
           const advancedBytes = Math.max(0, afterOffset - attemptStartOffset);
           const madeProgress = advancedBytes >= budget.progressResetBytes;
           if (madeProgress) {
@@ -4165,8 +4259,11 @@ export class UpdaterModule implements Module {
         }
       }
     } finally {
-      if (this.#activePartFile === partFile) {
+      if (this.#activePartFile?.runId === runId) {
         this.#activePartFile = undefined;
+      }
+      if (this.#partPathOwners.get(normalizedPart) === runId) {
+        this.#partPathOwners.delete(normalizedPart);
       }
       untrackPart();
     }
@@ -4184,6 +4281,7 @@ export class UpdaterModule implements Module {
     maxDurationMs: number,
     resetSpeedWindow: (bytesDownloaded: number) => void,
     emitProgress: (bytesDownloaded: number, force: boolean) => void,
+    canRemovePart: () => boolean,
     signal?: AbortSignal,
   ): Promise<"done" | "subrange"> {
     const idleTimeoutMs = this.#downloadIdleTimeoutMs();
@@ -4494,14 +4592,18 @@ export class UpdaterModule implements Module {
           : error;
 
       if (mappedError instanceof DownloadCanceledError) {
-        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        if (canRemovePart()) {
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        }
       } else if (
         mappedError instanceof UpdateVerificationError ||
         mappedError instanceof RestartFromZeroError
       ) {
-        await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
-          () => undefined,
-        );
+        if (canRemovePart()) {
+          await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
+            () => undefined,
+          );
+        }
       }
       throw mappedError;
     } finally {
