@@ -28,6 +28,42 @@ type GitGatewayBinding struct {
 	Release          func()
 }
 
+var ambientDangerousGitEnvKeys = []string{
+	"GITHUB_TOKEN",
+	"GH_TOKEN",
+	"GITHUB_API_URL",
+	"GH_ENTERPRISE_TOKEN",
+	"GITHUB_ENTERPRISE_TOKEN",
+	"LINGER_GIT_GATEWAY_AUTH_HEADER_FILE",
+	"GIT_CONFIG",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_NOSYSTEM",
+	"GIT_CONFIG_COUNT",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_ASKPASS",
+	"SSH_ASKPASS",
+	"SSH_ASKPASS_REQUIRE",
+	"SSH_AUTH_SOCK",
+	"GIT_SSH",
+	"GIT_SSH_COMMAND",
+	"GIT_SSH_VARIANT",
+	"GIT_PROXY_COMMAND",
+	"GIT_EXTERNAL_DIFF",
+	"GIT_PAGER",
+	"GIT_EDITOR",
+	"GIT_SEQUENCE_EDITOR",
+	"GIT_EXEC_PATH",
+	"GIT_TEMPLATE_DIR",
+	"GIT_ALLOW_PROTOCOL",
+	"GIT_PROTOCOL_FROM_USER",
+	"GIT_SSL_NO_VERIFY",
+	"GIT_SSL_CERT",
+	"GIT_SSL_KEY",
+	"GIT_SSL_CAINFO",
+	"GIT_SSL_CAPATH",
+}
+
 // applyGitGatewayEnvironment injects git config and GitHub API loopback
 // overrides into child_env without touching host ~/.gitconfig or exposing any
 // real GitHub token. Harmless existing GIT_CONFIG_COUNT entries are preserved.
@@ -36,13 +72,10 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		return
 	}
 	preservedConfig := preservedGitConfigEntries(env)
-	// Clear ambient credential and config injection before validating the
-	// binding. This also covers malformed/expired bindings on early return.
-	deleteCaseInsensitiveKeys(env,
-		"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_API_URL", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-		"LINGER_GIT_GATEWAY_AUTH_HEADER_FILE",
-		"GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
-		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+	// Clear ambient credential, execution hook, and config injection variables
+	// before validating the binding so malformed/expired bindings also leave a
+	// neutral, sanitized Git environment.
+	deleteCaseInsensitiveKeys(env, ambientDangerousGitEnvKeys...)
 	deleteIndexedGitConfigEnvironment(env)
 	gitBase := strings.TrimRight(strings.TrimSpace(binding.GitBaseURL), "/")
 	apiBase := strings.TrimRight(strings.TrimSpace(binding.APIBaseURL), "/")
@@ -53,34 +86,6 @@ func applyGitGatewayEnvironment(env map[string]string, binding *GitGatewayBindin
 		env["GIT_CONFIG_COUNT"] = "0"
 		return
 	}
-
-	// Preserve harmless caller config entries, but never carry ambient Git
-	// config that can expose host credentials or read another config file.
-	// Never let host real tokens or interactive/SSH credential hooks remain in
-	// child_env when routing through the scoped loopback gateway.
-	deleteCaseInsensitiveKeys(
-		env,
-		"GITHUB_TOKEN",
-		"GH_TOKEN",
-		"GITHUB_API_URL",
-		"GH_ENTERPRISE_TOKEN",
-		"GITHUB_ENTERPRISE_TOKEN",
-		"GIT_ASKPASS",
-		"SSH_ASKPASS",
-		"GIT_SSH_COMMAND",
-		"GIT_SSH",
-		"GIT_SSH_VARIANT",
-		"GIT_PROXY_COMMAND",
-		"SSH_AUTH_SOCK",
-		"GIT_CONFIG_COUNT",
-		"GIT_CONFIG_PARAMETERS",
-		"GIT_CONFIG",
-		"GIT_CONFIG_GLOBAL",
-		"GIT_CONFIG_SYSTEM",
-		"GIT_CONFIG_NOSYSTEM",
-		"LINGER_GIT_GATEWAY_AUTH_HEADER_FILE",
-	)
-	deleteIndexedGitConfigEnvironment(env)
 	env["GIT_TERMINAL_PROMPT"] = "0"
 
 	entries := []struct{ key, value string }{
@@ -164,23 +169,119 @@ func preservedGitConfigEntries(env map[string]string) []struct{ key, value strin
 	return entries
 }
 
+func parseGitConfigKey(key string) (section, subsection, variable string, ok bool) {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return "", "", "", false
+	}
+	firstDot := strings.IndexByte(trimmed, '.')
+	lastDot := strings.LastIndexByte(trimmed, '.')
+	if firstDot <= 0 || lastDot >= len(trimmed)-1 {
+		return "", "", "", false
+	}
+	rawSection := trimmed[:firstDot]
+	rawVariable := trimmed[lastDot+1:]
+	if !isValidGitConfigSection(rawSection) || !isValidGitConfigVariable(rawVariable) {
+		return "", "", "", false
+	}
+	section = strings.ToLower(rawSection)
+	variable = strings.ToLower(rawVariable)
+	if firstDot != lastDot {
+		subsection = trimmed[firstDot+1 : lastDot]
+	}
+	return section, subsection, variable, true
+}
+
+func isValidGitConfigSection(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitConfigVariable(s string) bool {
+	if s == "" {
+		return false
+	}
+	first := s[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func sensitiveGitConfigKey(key string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	if strings.HasPrefix(normalized, "http.") || strings.HasPrefix(normalized, "credential.") || strings.HasPrefix(normalized, "include.") || strings.HasPrefix(normalized, "includeif.") {
+	section, subsection, variable, ok := parseGitConfigKey(key)
+	if !ok {
 		return true
 	}
-	if strings.HasPrefix(normalized, "remote.") &&
-		(strings.HasSuffix(normalized, ".url") || strings.HasSuffix(normalized, ".pushurl") || strings.HasSuffix(normalized, ".proxy")) {
+	switch section {
+	case "http", "credential", "include", "includeif", "alias", "protocol",
+		"filter", "difftool", "mergetool", "sendemail", "browser", "man",
+		"fsck", "gpg", "uploadpack", "receive", "extensions", "safe",
+		"hook", "trailer", "imap", "ssh", "pager", "guitool":
 		return true
+	case "init":
+		return variable == "templatedir"
+	case "transfer", "fetch":
+		return strings.HasPrefix(variable, "fsck") || strings.EqualFold(subsection, "fsck")
+	case "core":
+		switch variable {
+		case "askpass", "fsmonitor", "fsmonitorhookversion", "hookspath",
+			"sshcommand", "pager", "editor", "gitproxy",
+			"alternaterefscommand", "unsetenvvars":
+			return true
+		}
+	case "diff":
+		switch variable {
+		case "external", "command", "textconv", "cachetextconv", "tool", "guitool":
+			return true
+		}
+	case "merge":
+		switch variable {
+		case "driver", "tool", "guitool":
+			return true
+		}
+	case "remote":
+		switch variable {
+		case "url", "pushurl", "proxy", "vcs", "uploadpack", "receivepack",
+			"promisor", "partialclonefilter":
+			return true
+		}
+	case "url":
+		switch variable {
+		case "insteadof", "pushinsteadof":
+			return true
+		}
+	case "submodule":
+		switch variable {
+		case "url", "update":
+			return true
+		}
+	case "web":
+		return variable == "browser"
+	case "sequence":
+		return variable == "editor"
+	case "interactive":
+		return variable == "difffilter"
+	case "help":
+		return variable == "browser" || variable == "autocorrect"
 	}
-	if strings.HasPrefix(normalized, "url.") &&
-		(strings.HasSuffix(normalized, ".insteadof") || strings.HasSuffix(normalized, ".pushinsteadof")) {
-		return true
-	}
-	if normalized == "core.sshcommand" || normalized == "core.gitproxy" {
-		return true
-	}
-	return strings.HasPrefix(normalized, "submodule.") && strings.HasSuffix(normalized, ".url")
+	return false
 }
 
 func deleteIndexedGitConfigEnvironment(env map[string]string) {
