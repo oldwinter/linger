@@ -3,10 +3,12 @@ package opscanvas
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -64,7 +66,10 @@ type wakeTx interface {
 	LoadRoomMeta(ctx context.Context, tenantID, roomID string) (wakeRoomMeta, error)
 	IsParticipatingMember(ctx context.Context, tenantID, roomID, actorID string) (bool, error)
 	FindParticipatingRoomAgent(ctx context.Context, tenantID, roomID, directAgentID string) (string, error)
+	LockHandoffDispatch(ctx context.Context, tenantID, wireID, operationID string) error
+	LookupCommittedHandoffMessage(ctx context.Context, tenantID, messageID string) (HandoffDispatchReceipt, bool, error)
 	PublishAuthorizedAgentWake(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text string) (string, error)
+	PublishAuthorizedAgentWakeWithID(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text, messageID string) (string, time.Time, error)
 	Invalidate(ctx context.Context, tenantID, resource string) error
 }
 
@@ -582,29 +587,50 @@ func (t *pgWakeTx) PublishAuthorizedAgentWake(
 	ctx context.Context,
 	tenantID, roomID, authorActorID, agentActorID, text string,
 ) (string, error) {
+	msgID, _, err := t.PublishAuthorizedAgentWakeWithID(ctx, tenantID, roomID, authorActorID, agentActorID, text, "")
+	return msgID, err
+}
+
+func (t *pgWakeTx) LockHandoffDispatch(ctx context.Context, tenantID, wireID, operationID string) error {
+	key := strings.TrimSpace(tenantID) + ":" + strings.TrimSpace(wireID) + ":" + strings.TrimSpace(operationID)
+	_, err := t.tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('opscanvas_handoff_dispatch'), hashtext($1))`, key)
+	return err
+}
+
+func (t *pgWakeTx) LookupCommittedHandoffMessage(ctx context.Context, tenantID, messageID string) (HandoffDispatchReceipt, bool, error) {
+	return queryCommittedHandoffMessage(ctx, t.tx, tenantID, messageID)
+}
+
+// PublishAuthorizedAgentWakeWithID publishes an authorized agent_runtime wake
+// message using an optional deterministic messageID so retried handoff
+// dispatches deduplicate against messages_pkey inside PostgreSQL.
+func (t *pgWakeTx) PublishAuthorizedAgentWakeWithID(
+	ctx context.Context,
+	tenantID, roomID, authorActorID, agentActorID, text, messageID string,
+) (string, time.Time, error) {
 	if tenantID == "" || roomID == "" || authorActorID == "" || agentActorID == "" {
-		return "", fmt.Errorf("%w: incomplete wake publication identity", ErrWakeUnauthorized)
+		return "", time.Time{}, fmt.Errorf("%w: incomplete wake publication identity", ErrWakeUnauthorized)
 	}
 	meta, err := t.LoadRoomMeta(ctx, tenantID, roomID)
 	if err != nil {
-		return "", fmt.Errorf("load target room %s: %w", roomID, err)
+		return "", time.Time{}, fmt.Errorf("load target room %s: %w", roomID, err)
 	}
 	if !meta.Found || meta.Archived {
-		return "", fmt.Errorf("%w: target room %s is unavailable or archived", ErrWakeUnauthorized, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: target room %s is unavailable or archived", ErrWakeUnauthorized, roomID)
 	}
 	if meta.SideChatKind == "btw" && meta.OwnerHumanID != authorActorID {
-		return "", fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorActorID, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: actor %s does not own /btw room %s", ErrWakeUnauthorized, authorActorID, roomID)
 	}
 
 	// Lock membership BEFORE room mutation, matching TeamHub's canonical lock
 	// order (agentroomhandoff/service.go) so concurrent removal serializes cleanly.
 	if err := roomcreation.LockMembership(ctx, t.queries, meta.MembershipRoomID); err != nil {
-		return "", fmt.Errorf("lock wake room membership %s: %w", meta.MembershipRoomID, err)
+		return "", time.Time{}, fmt.Errorf("lock wake room membership %s: %w", meta.MembershipRoomID, err)
 	}
 	if activeRoomID, err := t.queries.LockActiveRoomForMutation(ctx, roomID); errors.Is(err, pgx.ErrNoRows) || (err == nil && activeRoomID != roomID) {
-		return "", fmt.Errorf("%w: room %s is no longer active", ErrWakeUnauthorized, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: room %s is no longer active", ErrWakeUnauthorized, roomID)
 	} else if err != nil {
-		return "", fmt.Errorf("lock wake room %s: %w", roomID, err)
+		return "", time.Time{}, fmt.Errorf("lock wake room %s: %w", roomID, err)
 	}
 
 	author, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
@@ -612,13 +638,13 @@ func (t *pgWakeTx) PublishAuthorizedAgentWake(
 		ActorID: authorActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("%w: human actor %s is not an active participating member of room %s", ErrWakeUnauthorized, authorActorID, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: human actor %s is not an active participating member of room %s", ErrWakeUnauthorized, authorActorID, roomID)
 	}
 	if err != nil {
-		return "", fmt.Errorf("verify wake author membership %s: %w", authorActorID, err)
+		return "", time.Time{}, fmt.Errorf("verify wake author membership %s: %w", authorActorID, err)
 	}
 	if author.TenantID != tenantID || author.Kind != "human" {
-		return "", fmt.Errorf("%w: wake author %s tenant or kind mismatch", ErrWakeUnauthorized, authorActorID)
+		return "", time.Time{}, fmt.Errorf("%w: wake author %s tenant or kind mismatch", ErrWakeUnauthorized, authorActorID)
 	}
 
 	agent, err := t.queries.GetRoomHandoffMember(ctx, store.GetRoomHandoffMemberParams{
@@ -626,38 +652,126 @@ func (t *pgWakeTx) PublishAuthorizedAgentWake(
 		ActorID: agentActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", fmt.Errorf("%w: agent actor %s is not an active participating member of room %s", ErrWakeUnauthorized, agentActorID, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: agent actor %s is not an active participating member of room %s", ErrWakeUnauthorized, agentActorID, roomID)
 	}
 	if err != nil {
-		return "", fmt.Errorf("verify wake agent membership %s: %w", agentActorID, err)
+		return "", time.Time{}, fmt.Errorf("verify wake agent membership %s: %w", agentActorID, err)
 	}
 	if agent.TenantID != tenantID || agent.Kind != "agent" {
-		return "", fmt.Errorf("%w: wake agent %s tenant or kind mismatch", ErrWakeUnauthorized, agentActorID)
+		return "", time.Time{}, fmt.Errorf("%w: wake agent %s tenant or kind mismatch", ErrWakeUnauthorized, agentActorID)
 	}
 
 	var bothParticipating bool
 	if err := t.tx.QueryRow(ctx, `
 SELECT (room_actor_participating($1, $2) AND room_actor_participating($1, $3))::boolean`,
 		roomID, authorActorID, agentActorID).Scan(&bothParticipating); err != nil {
-		return "", fmt.Errorf("verify room_actor_participating on room %s: %w", roomID, err)
+		return "", time.Time{}, fmt.Errorf("verify room_actor_participating on room %s: %w", roomID, err)
 	}
 	if !bothParticipating {
-		return "", fmt.Errorf("%w: human or agent is no longer participating in room %s", ErrWakeUnauthorized, roomID)
+		return "", time.Time{}, fmt.Errorf("%w: human or agent is no longer participating in room %s", ErrWakeUnauthorized, roomID)
 	}
 
 	persisted, err := messagecreation.CardHandoff(ctx, t.queries, messagecreation.Draft{
+		ID:           strings.TrimSpace(messageID),
 		TenantID:     tenantID,
 		RoomID:       roomID,
 		Author:       author,
 		DeliveryMode: "queue",
 	}, agent, text)
 	if err != nil {
-		return "", fmt.Errorf("persist queue-after wake message: %w", err)
+		return "", time.Time{}, fmt.Errorf("persist queue-after wake message: %w", err)
 	}
 	if _, err := messagecreation.Publish(ctx, t.queries, persisted); err != nil {
-		return "", fmt.Errorf("publish queue-after wake message: %w", err)
+		return "", time.Time{}, fmt.Errorf("publish queue-after wake message: %w", err)
 	}
-	return persisted.Message.ID, nil
+	return persisted.Message.ID, persisted.Message.CreatedAt.UTC(), nil
+}
+
+type committedMessageQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func opsCanvasHandoffMessageID(tenantID, wireID, operationID string) string {
+	t := strings.TrimSpace(tenantID)
+	w := strings.TrimSpace(wireID)
+	o := strings.TrimSpace(operationID)
+	if t == "" || w == "" || o == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte("opscanvas-handoff-dispatch\x00" + t + "\x00" + w + "\x00" + o))
+	return "message_" + hex.EncodeToString(digest[:16])
+}
+
+func opsCanvasSendBackMessageID(tenantID, wireID, operationID string, attempt int) string {
+	t := strings.TrimSpace(tenantID)
+	w := strings.TrimSpace(wireID)
+	o := strings.TrimSpace(operationID)
+	if t == "" || w == "" || o == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(fmt.Sprintf("opscanvas-handoff-sendback\x00%s\x00%s\x00%s\x00%d", t, w, o, max(1, attempt))))
+	return "message_" + hex.EncodeToString(digest[:16])
+}
+
+func handoffDispatchIdempotencyKeys(event HandoffDispatchEvent) (lockOpKey, deterministicMsgID string) {
+	opID := strings.TrimSpace(event.OperationID)
+	if opID == "" {
+		return "", ""
+	}
+	if event.IsSendBack {
+		attempt := max(1, event.SendBackAttempt)
+		return fmt.Sprintf("sendback|%s|%d", opID, attempt),
+			opsCanvasSendBackMessageID(event.TenantID, event.WireID, opID, attempt)
+	}
+	return opID, opsCanvasHandoffMessageID(event.TenantID, event.WireID, opID)
+}
+
+func queryCommittedHandoffMessage(
+	ctx context.Context,
+	q committedMessageQuerier,
+	tenantID, messageID string,
+) (HandoffDispatchReceipt, bool, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	messageID = strings.TrimSpace(messageID)
+	if q == nil || tenantID == "" || messageID == "" {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	var (
+		id        string
+		roomID    string
+		agentID   string
+		createdAt time.Time
+	)
+	err := q.QueryRow(ctx, `
+SELECT id, room_id, COALESCE(mentioned_actor_ids[1], '')::text, created_at
+FROM messages
+WHERE id = $1 AND tenant_id = $2`, messageID, tenantID).Scan(&id, &roomID, &agentID, &createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	if err != nil {
+		return HandoffDispatchReceipt{}, false, fmt.Errorf("lookup committed handoff message %s: %w", messageID, err)
+	}
+	return HandoffDispatchReceipt{
+		MessageID:         id,
+		TargetRoomID:      roomID,
+		TargetAgentID:     agentID,
+		AlreadyDispatched: true,
+		DispatchedAt:      createdAt.UTC(),
+	}, true, nil
+}
+
+func newPostgresCommittedHandoffLookup(pool *pgxpool.Pool) handoffCommittedDispatchLookup {
+	if pool == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenantID, wireID, operationID string) (HandoffDispatchReceipt, bool, error) {
+		msgID := opsCanvasHandoffMessageID(tenantID, wireID, operationID)
+		if msgID == "" {
+			return HandoffDispatchReceipt{}, false, nil
+		}
+		return queryCommittedHandoffMessage(ctx, pool, tenantID, msgID)
+	}
 }
 
 func (t *pgWakeTx) Invalidate(ctx context.Context, tenantID, resource string) error {

@@ -1,6 +1,7 @@
 package opscanvas
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -41,17 +42,50 @@ func (s *sidecarStore) workflowTemplatePath(tenantID, accountID string) string {
 	return filepath.Join(s.root, "workflow-templates", hex.EncodeToString(sum[:])+".json")
 }
 
-func (s *sidecarStore) withWorkflowLock(tenantID, accountID string, fn func() error) error {
+func (s *sidecarStore) workflowLockChan(tenantID, accountID string) chan struct{} {
+	key := "workflow:" + tenantID + "\x00" + accountID
+	s.wireLocksMu.Lock()
+	defer s.wireLocksMu.Unlock()
+	if s.wireLocks == nil {
+		s.wireLocks = make(map[string]chan struct{})
+	}
+	ch, ok := s.wireLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.wireLocks[key] = ch
+	}
+	return ch
+}
+
+func (s *sidecarStore) withWorkflowLockCtx(ctx context.Context, tenantID, accountID string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s == nil {
 		return fn()
 	}
-	mu := s.pathMutex("workflow:" + tenantID + "\x00" + accountID)
-	mu.Lock()
-	defer mu.Unlock()
+	lockCh := s.workflowLockChan(tenantID, accountID)
+	select {
+	case lockCh <- struct{}{}:
+		defer func() { <-lockCh }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.root == "" {
 		return fn()
 	}
-	return withExclusiveFileLock(s.workflowTemplatePath(tenantID, accountID), fn)
+	return withExclusiveFileLockCtx(ctx, s.workflowTemplatePath(tenantID, accountID), func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn()
+	})
 }
 
 func (s *sidecarStore) readWorkflowStateUnlocked(tenantID, accountID string) (persistedWorkflowState, error) {
