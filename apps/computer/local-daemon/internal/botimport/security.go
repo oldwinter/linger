@@ -30,7 +30,7 @@ var (
 	ErrSymlinkEscapeBlocked = errors.New("symlink resolves outside bot root")
 	// ErrHardlinkBlocked reports that a regular file has multiple hard links
 	// (nlink > 1) and could alias a file outside the bot root or a sensitive path.
-	ErrHardlinkBlocked = errors.New("hardlinked file is blocked from import")
+	ErrHardlinkBlocked = errors.New("hard-linked file is blocked from import")
 	// ErrFileTooLarge reports that a file exceeded MaxImportedFileBytes.
 	ErrFileTooLarge = errors.New("file exceeds maximum import size")
 	// ErrBinaryFile reports that a file contains binary NUL bytes.

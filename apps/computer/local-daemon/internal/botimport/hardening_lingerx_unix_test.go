@@ -501,7 +501,7 @@ func TestHardeningLingerX_Issue2611BlocksHardlinkEscape(t *testing.T) {
 		}
 	})
 
-	t.Run("SafeReadWithinRoot_rejects_in_root_symlink_to_hardlinked_file", func(t *testing.T) {
+	t.Run("SafeReadWithinRoot_rejects_in_root_symlink_to_hard-linked_file", func(t *testing.T) {
 		outer := t.TempDir()
 		botDir := filepath.Join(outer, "bot")
 		outsideSecret := filepath.Join(outer, "outside", "secret_notes.txt")
@@ -525,7 +525,7 @@ func TestHardeningLingerX_Issue2611BlocksHardlinkEscape(t *testing.T) {
 		}
 	})
 
-	t.Run("DiscoverAndPreview_blocks_hardlinked_file_without_leaking_content_or_host_path", func(t *testing.T) {
+	t.Run("DiscoverAndPreview_blocks_hard-linked_file_without_leaking_content_or_host_path", func(t *testing.T) {
 		outer := t.TempDir()
 		home := filepath.Join(outer, "home")
 		outsideSecret := filepath.Join(outer, "outside", "secret_notes.txt")
@@ -553,7 +553,7 @@ func TestHardeningLingerX_Issue2611BlocksHardlinkEscape(t *testing.T) {
 		}
 		if strings.Contains(cand.MemorySeed, "OUTSIDE_DISCOVER_HARDLINK_SECRET") ||
 			strings.Contains(cand.CompiledInstructions, "OUTSIDE_DISCOVER_HARDLINK_SECRET") {
-			t.Fatalf("hardlinked outside secret leaked into candidate: %+v", cand)
+			t.Fatalf("hard-linked outside secret leaked into candidate: %+v", cand)
 		}
 		foundSkipped := false
 		for _, s := range cand.SkippedSensitiveFiles {
