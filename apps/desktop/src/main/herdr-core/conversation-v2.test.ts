@@ -1563,4 +1563,69 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
       await bridge.stop();
     }
   });
+
+  it("preserves original start() error and completes rollback even when closeAllConnections throws", async () => {
+    const probe = net.createServer();
+    const fixedPort = await new Promise<number>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        probe.off("error", reject);
+        resolve((probe.address() as AddressInfo).port);
+      });
+    });
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const closeAllSpy = vi
+      .spyOn(http.Server.prototype, "closeAllConnections")
+      .mockImplementation(() => {
+        throw new Error("secondary closeAllConnections failure");
+      });
+
+    const powerMonitor: HerdrCorePowerMonitor = {
+      on: () => {
+        throw new Error("original startup failure");
+      },
+      off: vi.fn(),
+    };
+    const requestDaemon = createStaticConversationDaemon("Should never stream");
+    const bridge = new HerdrCoreLocalBridge({
+      port: fixedPort,
+      powerMonitor,
+      requestDaemon,
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    try {
+      await expect(bridge.start()).rejects.toThrow("original startup failure");
+      expect(closeAllSpy).toHaveBeenCalledTimes(1);
+      expect(bridge.running()).toBe(false);
+      expect(bridge.port()).toBeUndefined();
+
+      // Verify the bound port was still closed and released despite closeAllConnections throwing.
+      const rebindCheck = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        rebindCheck.once("error", reject);
+        rebindCheck.listen(fixedPort, "127.0.0.1", () => {
+          rebindCheck.off("error", reject);
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => rebindCheck.close(() => resolve()));
+
+      // Delegated /terminal/conversation/stream still returns HTTP 503.
+      const convPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        convPair.req as unknown as IncomingMessage,
+        convPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-secondary-err",
+      );
+      expect(convPair.res.statusCode).toBe(503);
+      expect(requestDaemon).not.toHaveBeenCalled();
+    } finally {
+      closeAllSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
 });

@@ -975,10 +975,18 @@ export class HerdrCoreLocalBridge {
         finish();
       }
       if (typeof server.closeAllConnections === "function") {
-        server.closeAllConnections();
+        try {
+          server.closeAllConnections();
+        } catch {
+          // Ignore closeAllConnections errors during teardown.
+        }
       }
       for (const socket of sockets) {
-        if (!socket.destroyed) socket.destroy();
+        try {
+          if (!socket.destroyed) socket.destroy();
+        } catch {
+          // Ignore socket destroy errors during teardown.
+        }
       }
     });
   }
@@ -1100,10 +1108,18 @@ export class HerdrCoreLocalBridge {
         });
       } catch (error) {
         if (uxTickTimer) {
-          clearInterval(uxTickTimer);
+          try {
+            clearInterval(uxTickTimer);
+          } catch {
+            // Ignore timer cleanup errors during rollback.
+          }
         }
         if (registeredResumeListener) {
-          this.#detachResumeListener(registeredResumeListener);
+          try {
+            this.#detachResumeListener(registeredResumeListener);
+          } catch {
+            // Ignore powerMonitor cleanup errors during rollback.
+          }
         }
         if (recreatedUxV3) {
           try {
@@ -1112,20 +1128,46 @@ export class HerdrCoreLocalBridge {
             // Ignore dispose errors during rollback.
           }
         }
-        if (server && (boundPort !== undefined || server.listening)) {
-          await this.#closeHttpServer(server, serverSockets);
+        if (server) {
+          let shouldClose = boundPort !== undefined;
+          if (!shouldClose) {
+            try {
+              shouldClose = server.listening;
+            } catch {
+              shouldClose = false;
+            }
+          }
+          if (shouldClose) {
+            try {
+              await this.#closeHttpServer(server, serverSockets);
+            } catch {
+              // Ignore HTTP server close errors during rollback.
+            }
+          }
         }
         for (const socket of serverSockets) {
           this.#sockets.delete(socket);
-          if (!socket.destroyed) socket.destroy();
+          try {
+            if (!socket.destroyed) socket.destroy();
+          } catch {
+            // Ignore socket destroy errors during rollback.
+          }
         }
         if (this.#lifecycleEpoch === startEpoch) {
           this.#running = false;
           this.#server = undefined;
           this.#listenPort = undefined;
           this.#lifecycleEpoch += 1;
-          this.#closeAllSseStreams();
-          this.#closeAllActiveSessions();
+          try {
+            this.#closeAllSseStreams();
+          } catch {
+            // Ignore SSE stream cleanup errors during rollback.
+          }
+          try {
+            this.#closeAllActiveSessions();
+          } catch {
+            // Ignore session cleanup errors during rollback.
+          }
         }
         throw error;
       }
