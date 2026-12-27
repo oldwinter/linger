@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,13 +55,19 @@ import dev.oldwinter.lingerx.core.WorkspaceSummaryDto
 import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
 import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownTabItem
+import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
+import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.theme.DisplayPostureState
+import dev.oldwinter.lingerx.ui.theme.FoldablePosturePolicy
+import dev.oldwinter.lingerx.ui.theme.LocalDisplayPosture
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -98,8 +105,14 @@ fun WorkspaceScreen(
         controller.handleBackPress()
     }
 
+    val posture = LocalDisplayPosture.current
+    val adaptive = TownTheme.adaptive
+    val useSideBySideInspector = ui.accessState == WorkspaceAccessState.READY &&
+        ui.activeWorkspace != null &&
+        (posture is DisplayPostureState.BookPosture || posture is DisplayPostureState.ExpandedDualPane)
+
     val activeFilePath = ui.activeFilePath
-    if (activeFilePath != null) {
+    if (activeFilePath != null && !useSideBySideInspector) {
         WorkspaceFileReaderView(
             relPath = activeFilePath,
             file = ui.fileData,
@@ -120,7 +133,7 @@ fun WorkspaceScreen(
         return
     }
 
-    if (ui.activeDiffOpen) {
+    if (ui.activeDiffOpen && !useSideBySideInspector) {
         WorkspaceDiffViewer(
             diffPath = ui.activeDiffPath,
             staged = ui.activeDiffStaged,
@@ -395,64 +408,188 @@ fun WorkspaceScreen(
             WorkspaceSegment.GIT -> ui.gitLoading && ui.gitData != null
         }
 
-        PullToRefreshBox(
-            isRefreshing = segmentRefreshing,
-            onRefresh = {
-                when (ui.segment) {
-                    WorkspaceSegment.FILES -> controller.refreshTree()
-                    WorkspaceSegment.GIT -> controller.refreshGit()
-                }
-            },
-            state = pullState,
-            indicator = {
-                PullToRefreshDefaults.Indicator(
-                    state = pullState,
-                    isRefreshing = segmentRefreshing,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    containerColor = colors.surface,
-                    color = colors.ink,
-                )
-            },
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-        ) {
-            TownReadableContainer(
-                maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+        val browserContent: @Composable () -> Unit = {
+            PullToRefreshBox(
+                isRefreshing = segmentRefreshing,
+                onRefresh = {
+                    when (ui.segment) {
+                        WorkspaceSegment.FILES -> controller.refreshTree()
+                        WorkspaceSegment.GIT -> controller.refreshGit()
+                    }
+                },
+                state = pullState,
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullState,
+                        isRefreshing = segmentRefreshing,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        containerColor = colors.surface,
+                        color = colors.ink,
+                    )
+                },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                when (ui.segment) {
-                    WorkspaceSegment.FILES -> WorkspaceFilesBrowser(
-                        workspace = activeWorkspace,
-                        currentPath = ui.treePath,
-                        query = ui.treeQuery,
-                        tree = ui.treeData,
-                        loading = ui.treeLoading,
-                        error = ui.treeError,
-                        restrictedNoticeName = ui.restrictedNoticeName,
-                        onQueryChange = { controller.setTreeQuery(it) },
-                        onNavigateBreadcrumb = { controller.navigateToBreadcrumb(it) },
-                        onNavigateUp = { controller.navigateUp() },
-                        onClickEntry = { controller.onEntryClicked(it) },
-                        onDismissRestrictedNotice = { controller.dismissRestrictedNotice() },
-                        onRefresh = { controller.refreshTree() },
-                        searchOpen = filesSearchOpen,
-                    )
+                TownReadableContainer(
+                    maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    when (ui.segment) {
+                        WorkspaceSegment.FILES -> WorkspaceFilesBrowser(
+                            workspace = activeWorkspace,
+                            currentPath = ui.treePath,
+                            query = ui.treeQuery,
+                            tree = ui.treeData,
+                            loading = ui.treeLoading,
+                            error = ui.treeError,
+                            restrictedNoticeName = ui.restrictedNoticeName,
+                            onQueryChange = { controller.setTreeQuery(it) },
+                            onNavigateBreadcrumb = { controller.navigateToBreadcrumb(it) },
+                            onNavigateUp = { controller.navigateUp() },
+                            onClickEntry = { controller.onEntryClicked(it) },
+                            onDismissRestrictedNotice = { controller.dismissRestrictedNotice() },
+                            onRefresh = { controller.refreshTree() },
+                            searchOpen = filesSearchOpen,
+                        )
 
-                    WorkspaceSegment.GIT -> WorkspaceGitSection(
-                        workspace = activeWorkspace,
-                        subTab = ui.gitSubTab,
-                        staged = ui.gitStaged,
-                        git = ui.gitData,
-                        loading = ui.gitLoading,
-                        error = ui.gitError,
-                        onSelectSubTab = { controller.selectGitSubTab(it) },
-                        onSelectStaged = { controller.setGitStaged(it) },
-                        onOpenDiff = { path, isStaged -> controller.openDiff(path, isStaged) },
-                        onSwitchToFiles = { controller.selectSegment(WorkspaceSegment.FILES) },
-                        onRefresh = { controller.refreshGit() },
-                        onShowToast = onShowToast,
+                        WorkspaceSegment.GIT -> WorkspaceGitSection(
+                            workspace = activeWorkspace,
+                            subTab = ui.gitSubTab,
+                            staged = ui.gitStaged,
+                            git = ui.gitData,
+                            loading = ui.gitLoading,
+                            error = ui.gitError,
+                            onSelectSubTab = { controller.selectGitSubTab(it) },
+                            onSelectStaged = { controller.setGitStaged(it) },
+                            onOpenDiff = { path, isStaged -> controller.openDiff(path, isStaged) },
+                            onSwitchToFiles = { controller.selectSegment(WorkspaceSegment.FILES) },
+                            onRefresh = { controller.refreshGit() },
+                            onShowToast = onShowToast,
+                        )
+                    }
+                }
+            }
+        }
+
+        val tabletopPosture = posture as? DisplayPostureState.TabletopPosture
+        if (tabletopPosture != null) {
+            TownTabletopLayout(
+                topHalfHeight = (tabletopPosture.hingeBoundsDp.topDp - 140f).coerceAtLeast(160f).dp,
+                hingeGap = tabletopPosture.hingeBoundsDp.heightDp.dp,
+                seamColor = colors.canvas,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+                topPane = { browserContent() },
+                bottomPane = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.canvas)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        WorkspaceSelectorStrip(
+                            workspaces = ui.workspaces,
+                            selectedId = activeWorkspace.id,
+                            onSelect = { controller.selectWorkspace(it) },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            WorkspaceToolbarChip(
+                                label = stringResource(R.string.workspace_tab_files),
+                                iconRes = R.drawable.ic_town_folder,
+                                onClick = { controller.selectSegment(WorkspaceSegment.FILES) },
+                            )
+                            WorkspaceToolbarChip(
+                                label = stringResource(R.string.workspace_tab_git),
+                                iconRes = R.drawable.ic_town_history,
+                                onClick = { controller.selectSegment(WorkspaceSegment.GIT) },
+                            )
+                            WorkspaceToolbarChip(
+                                label = stringResource(R.string.common_refresh),
+                                iconRes = R.drawable.ic_town_refresh,
+                                onClick = {
+                                    when (ui.segment) {
+                                        WorkspaceSegment.FILES -> controller.refreshTree()
+                                        WorkspaceSegment.GIT -> controller.refreshGit()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        } else {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                val splitMetrics = if (useSideBySideInspector) {
+                    FoldablePosturePolicy.computeDualPaneSplit(
+                        availableWidthDp = maxWidth.value,
+                        posture = posture,
+                        leadingInsetDp = if (adaptive.useNavRail) adaptive.navRailWidth.value else 0f,
+                        minPaneDp = 240f,
                     )
+                } else {
+                    null
+                }
+                if (splitMetrics != null && maxWidth >= 660.dp) {
+                    TownTwoPaneLayout(
+                        masterWidth = splitMetrics.leadingPaneDp.dp,
+                        dividerWidth = splitMetrics.hingeGapDp.dp,
+                        hingeAligned = posture is DisplayPostureState.BookPosture && splitMetrics.avoidsHingeOcclusion,
+                        masterPane = browserContent,
+                        detailPane = {
+                            when {
+                                activeFilePath != null -> WorkspaceFileReaderView(
+                                    relPath = activeFilePath,
+                                    file = ui.fileData,
+                                    loading = ui.fileLoading,
+                                    error = ui.fileError,
+                                    errorCode = ui.fileErrorCode,
+                                    lineFilter = ui.fileLineFilter,
+                                    wrapLines = ui.fileWrapLines,
+                                    renderMarkdown = ui.fileRenderMarkdown,
+                                    onBack = { controller.closeFile() },
+                                    onRefresh = { controller.refreshActiveFile() },
+                                    onFilterChange = { controller.setFileLineFilter(it) },
+                                    onToggleWrap = { controller.toggleFileWrap() },
+                                    onSelectMarkdownMode = { controller.setFileRenderMarkdown(it) },
+                                    onShowToast = onShowToast,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+
+                                ui.activeDiffOpen -> WorkspaceDiffViewer(
+                                    diffPath = ui.activeDiffPath,
+                                    staged = ui.activeDiffStaged,
+                                    diffData = ui.diffData,
+                                    loading = ui.diffLoading,
+                                    error = ui.diffError,
+                                    wrapLines = ui.diffWrapLines,
+                                    onBack = { controller.closeDiff() },
+                                    onRefresh = { controller.refreshActiveDiff() },
+                                    onSelectStaged = { controller.setActiveDiffStaged(it) },
+                                    onToggleWrap = { controller.toggleDiffWrap() },
+                                    onShowToast = onShowToast,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+
+                                else -> TownEmptyDetailPane(
+                                    iconRes = R.drawable.ic_town_folder,
+                                    title = stringResource(R.string.workspace_title),
+                                    subtitle = stringResource(R.string.fold_workspace_select_item_body),
+                                    backgroundColor = colors.canvas,
+                                )
+                            }
+                        },
+                    )
+                } else {
+                    browserContent()
                 }
             }
         }

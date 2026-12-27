@@ -16,6 +16,7 @@ data class UxPreferencesState(
     val proximityEarpieceEnabled: Boolean = true,
     val flipToMuteEnabled: Boolean = true,
     val lockScreenPrivateNotifications: Boolean = true,
+    val oledTrueBlackEnabled: Boolean = false,
 )
 
 /**
@@ -49,6 +50,7 @@ class UxPreferencesStore internal constructor(
             proximityEarpieceEnabled = readBool(KEY_PROXIMITY_EARPIECE, true),
             flipToMuteEnabled = readBool(KEY_FLIP_TO_MUTE, true),
             lockScreenPrivateNotifications = readBool(KEY_LOCK_SCREEN_PRIVATE_NOTIFICATIONS, true),
+            oledTrueBlackEnabled = readBool(KEY_OLED_TRUE_BLACK, false),
         ),
     )
     val state: StateFlow<UxPreferencesState> = _state.asStateFlow()
@@ -89,6 +91,12 @@ class UxPreferencesStore internal constructor(
         _state.update { it.copy(lockScreenPrivateNotifications = enabled) }
     }
 
+    fun setOledTrueBlackEnabled(enabled: Boolean) {
+        if (_state.value.oledTrueBlackEnabled == enabled) return
+        writeBool(KEY_OLED_TRUE_BLACK, enabled)
+        _state.update { it.copy(oledTrueBlackEnabled = enabled) }
+    }
+
     companion object {
         const val PREFS_NAME: String = "linger_ux_prefs_v1"
         const val KEY_RICH_HAPTICS: String = "rich_haptics_enabled"
@@ -97,6 +105,7 @@ class UxPreferencesStore internal constructor(
         const val KEY_PROXIMITY_EARPIECE: String = "proximity_earpiece_enabled"
         const val KEY_FLIP_TO_MUTE: String = "flip_to_mute_enabled"
         const val KEY_LOCK_SCREEN_PRIVATE_NOTIFICATIONS: String = "lock_screen_private_notifications"
+        const val KEY_OLED_TRUE_BLACK: String = "oled_true_black_enabled"
         internal const val KEY_BIOMETRIC_LOCK_MIRROR: String = "biometric_lock_mirror"
 
         fun readLockScreenPrivateNotifications(context: Context): Boolean = runCatching {

@@ -119,6 +119,7 @@ data class LingerUiState(
     val pinProbeBusy: Boolean = false,
     val pendingPairConfirmation: PendingPairConfirmation? = null,
     val pendingDirectReplyConfirmation: PendingDirectReplyConfirmation? = null,
+    val pendingSystemShare: PendingSystemShare? = null,
     val profile: Pair<RootTab, String>? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {

@@ -103,9 +103,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.AppShortcutsPolicy
+import dev.oldwinter.lingerx.core.BriefingPlaybackService
 import dev.oldwinter.lingerx.core.LaunchIntentGuard
 import dev.oldwinter.lingerx.core.NotificationActionBridge
 import dev.oldwinter.lingerx.core.NotificationActionPolicy
+import dev.oldwinter.lingerx.core.PredictiveBackPolicy
+import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -139,6 +142,8 @@ import dev.oldwinter.lingerx.ui.components.DeepLinkPairConfirmSheet
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
+import dev.oldwinter.lingerx.ui.components.PredictiveBackContainer
+import dev.oldwinter.lingerx.ui.components.ShareTargetSheet
 import dev.oldwinter.lingerx.core.openHelpers
 import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.openOnDeviceSettings
@@ -893,6 +898,23 @@ class MainActivity : FragmentActivity() {
                                 onDismiss = { viewModel.cancelPendingPair() },
                             )
                         }
+
+                        val pendingShare = state.pendingSystemShare
+                        if (pendingShare != null && !state.core.biometricLocked && !state.restricted) {
+                            val writableRooms = remember(state.roomsScope.rooms, state.roomAccess, state.core) {
+                                SystemShareIntentPolicy.selectWritableRooms(
+                                    rooms = state.roomsScope.rooms,
+                                    canWriteRoom = { rid -> state.canWriteRoom(rid) },
+                                )
+                            }
+                            ShareTargetSheet(
+                                pending = pendingShare,
+                                writableRooms = writableRooms,
+                                actorAvatars = state.roomsScope.actorAvatars + state.libraryScope.actorAvatars,
+                                onConfirmRoom = { roomId -> viewModel.confirmSystemShareToRoom(roomId) },
+                                onDismiss = { viewModel.dismissPendingSystemShare() },
+                            )
+                        }
                     }
                 }
             }
@@ -925,6 +947,14 @@ class MainActivity : FragmentActivity() {
             return
         }
         if (intent == null) return
+        if (SystemShareIntentPolicy.isShareAction(intent.action)) {
+            val rawShare = SystemShareIntentPolicy.extractRawInput(intent, isRestoredInstance = false)
+            // Clear share intent immediately so config changes or Recents restore never replay it.
+            setIntent(Intent(Intent.ACTION_MAIN))
+            viewModel.handleIncomingSystemShare(rawShare)
+            return
+        }
+        val openBriefingFromNotification = BriefingPlaybackService.hasValidOpenBriefingIntent(intent)
         val resumeVoiceRoomId = VoicePackInstallReceiver.consumeResumeRoomId(intent)
         val shortcutRaw = intent.getStringExtra(AppShortcutsPolicy.EXTRA_SHORTCUT_ACTION)
         val shortcutHostId = intent.getStringExtra(NotificationActionPolicy.EXTRA_HOST_ID)
@@ -941,6 +971,9 @@ class MainActivity : FragmentActivity() {
         setIntent(Intent(Intent.ACTION_MAIN))
 
         when {
+            openBriefingFromNotification -> {
+                viewModel.openBriefingFromNotification()
+            }
             tap.prefillRoomId != null && tap.prefillReplyText != null -> {
                 viewModel.handleNotificationReplyFallback(
                     roomId = tap.prefillRoomId,
@@ -1778,24 +1811,51 @@ private fun WorkspaceRouter(
                 )
             }
 
-            is TopLevelDestination.RoomInspector -> RenderRoomInspectorDestination(
-                state = state,
-                viewModel = viewModel,
-                roomId = dest.roomId,
-            )
+            is TopLevelDestination.RoomInspector -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderRoomInspectorDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    roomId = dest.roomId,
+                )
+            }
 
-            is TopLevelDestination.RunWatch -> RenderRunWatchDestination(
-                state = state,
-                viewModel = viewModel,
-                roomId = dest.roomId,
-                runId = dest.runId,
-            )
+            is TopLevelDestination.RunWatch -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderRunWatchDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    roomId = dest.roomId,
+                    runId = dest.runId,
+                )
+            }
 
-            is TopLevelDestination.Search -> RenderSearchDestination(
-                state = state,
-                viewModel = viewModel,
-                initialQuery = dest.initialQuery,
-            )
+            is TopLevelDestination.Search -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderSearchDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    initialQuery = dest.initialQuery,
+                )
+            }
 
             is TopLevelDestination.DocumentReader -> RenderDocumentReaderDestination(
                 viewModel = viewModel,
@@ -1803,37 +1863,100 @@ private fun WorkspaceRouter(
                 initialTitle = dest.initialTitle,
             )
 
-            is TopLevelDestination.Workspace -> RenderWorkspaceDestination(
-                state = state,
-                viewModel = viewModel,
-                initialCwd = dest.initialCwd,
-            )
+            is TopLevelDestination.Workspace -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderWorkspaceDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    initialCwd = dest.initialCwd,
+                )
+            }
 
-            is TopLevelDestination.Terminals -> RenderTerminalsDestination(
-                viewModel = viewModel,
-                selectedAddress = null,
-                showBackButton = true,
-            )
+            is TopLevelDestination.Terminals -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderTerminalsDestination(
+                    viewModel = viewModel,
+                    selectedAddress = null,
+                    showBackButton = true,
+                )
+            }
 
-            is TopLevelDestination.TerminalDetail -> RenderTerminalDetailDestination(
-                viewModel = viewModel,
-                address = dest.address,
-                computerId = dest.computerId,
-                showBackButton = true,
-            )
+            is TopLevelDestination.TerminalDetail -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderTerminalDetailDestination(
+                    viewModel = viewModel,
+                    address = dest.address,
+                    computerId = dest.computerId,
+                    showBackButton = true,
+                )
+            }
 
-            is TopLevelDestination.Briefing -> RenderBriefingDestination(viewModel = viewModel)
+            is TopLevelDestination.Briefing -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderBriefingDestination(viewModel = viewModel)
+            }
 
-            is TopLevelDestination.WorldRadio -> RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
+            is TopLevelDestination.WorldRadio -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
+            }
 
-            is TopLevelDestination.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+            is TopLevelDestination.PinnedCards -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+            }
 
-            is TopLevelDestination.SettingsDetail -> RenderSettingsDetailDestination(
-                state = state,
-                viewModel = viewModel,
-                section = dest.section,
-                showBackButton = true,
-            )
+            is TopLevelDestination.SettingsDetail -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderSettingsDetailDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    section = dest.section,
+                    showBackButton = true,
+                )
+            }
 
             is TopLevelDestination.LocalChat -> RenderLocalChatDestination(
                 state = state,
