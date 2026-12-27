@@ -2,12 +2,16 @@ package privacy
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -374,4 +378,92 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestAirlockStrictEncodedFiles(t *testing.T) {
+	pem := testFakePEMKey()
+	encoded := base64.StdEncoding.EncodeToString([]byte(pem))
+	oversized := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(" ", maxMultimodalBase64InspectBytes) + pem))
+	for _, tc := range []struct {
+		name, data string
+		allowed    bool
+	}{
+		{"space", "data:text/plain; base64," + encoded, false},
+		{"parameters", "data:text/plain;base64;charset=utf-8," + encoded, false},
+		{"percent", "data:text/plain," + url.PathEscape(pem), false},
+		{"invalid_escape", "data:text/plain,invalid%zz", false},
+		{"invalid_header", "data:text/plain;unknown,hello", false},
+		{"pdf", base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n")), false},
+		{"png", base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n")), false},
+		{"zip", base64.StdEncoding.EncodeToString([]byte("PK\x03\x04ZIP")), false},
+		{"limit", oversized, false},
+		{"clean_text", "data:text/plain,hello+world%20ok", true},
+		{"clean_base64", "data:text/plain; BASE64 ;charset=utf-8,aGVsbG8=", true},
+	} {
+		for _, nested := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/nested=%t", tc.name, nested), func(t *testing.T) {
+				cfg := DefaultPolicyConfig()
+				cfg.Mode = PolicyModeStrict
+				testFileForwarding(t, tc.data, nested, cfg, nil, tc.allowed)
+			})
+		}
+	}
+}
+
+func TestAirlockNeverForwardsUnmaskedDecodedFindings(t *testing.T) {
+	for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive, PolicyModeStrict} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := DefaultPolicyConfig()
+			cfg.Mode = mode
+			secret := "private.person@example.com"
+			if mode == PolicyModeStrict {
+				cfg.BlockCategories = []EntityCategory{CategoryEmail}
+			}
+			resolved := 0
+			resolve := func(context.Context, string, PolicyDecision) DecisionChoice {
+				resolved++
+				return DecisionPseudonymizeAndSend
+			}
+			encoded := base64.StdEncoding.EncodeToString([]byte(secret))
+			for _, data := range []string{encoded, "data:text/plain;base64," + encoded, "data:text/plain,private.person%40example.com"} {
+				testFileForwarding(t, data, false, cfg, resolve, false)
+			}
+			if (mode == PolicyModeStrict && resolved != 3) || (mode != PolicyModeStrict && resolved != 0) {
+				t.Fatalf("decision resolver calls = %d", resolved)
+			}
+			cfg.AllowCategories = []EntityCategory{CategoryEmail}
+			testFileForwarding(t, encoded, false, cfg, nil, true)
+		})
+	}
+}
+
+func testFileForwarding(t *testing.T, data string, nested bool, policy PolicyConfig, resolver DecisionResolver, allowed bool) {
+	t.Helper()
+	block := map[string]any{"type": "input_file", "file_data": data}
+	if nested {
+		block = map[string]any{"type": "file", "file": map[string]any{"file_data": data}}
+	}
+	body, err := json.Marshal(map[string]any{"input": []any{map[string]any{"role": "user", "content": []any{block}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if !allowed {
+			t.Error("sensitive or unauditable bytes reached upstream")
+		}
+		w.WriteHeader(http.StatusOK)
+	}), AirlockConfig{Detector: NewHybridDetector(DetectorConfig{}), Policy: NewPolicyEngine(policy), Vault: NewVault(VaultConfig{}), DecisionResolver: resolver})
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if allowed {
+		if calls != 1 || rec.Code != 200 {
+			t.Fatalf("clean file rejected: %d %s", rec.Code, rec.Body.String())
+		}
+	} else if calls != 0 || rec.Code != 403 || rec.Header().Get(HeaderAirlockAction) != string(ActionBlock) {
+		t.Fatalf("status=%d calls=%d action=%s", rec.Code, calls, rec.Header().Get(HeaderAirlockAction))
+	}
 }

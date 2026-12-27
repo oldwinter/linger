@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"pgregory.net/rapid"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 // Commits 9eac26c7e, bb37a450b, 2a2764530:
@@ -102,7 +104,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 				}
 				if info, statErr := os.Lstat(realSockInRealDir); statErr == nil {
 					if st, ok := info.Sys().(*syscall.Stat_t); ok {
-						sockModeOK = isSafeUnixSocketMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), isLinuxUserPrivateGroup)
+						sockModeOK = privatefs.IsPrivateWriteMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup)
 					}
 				}
 			case "symlink_to_socket":
@@ -187,7 +189,7 @@ func TestPropertyValidateUnixSocket9eac26c7e_bb37a450b_2a2764530(t *testing.T) {
 			wantOK := sockMode&0o022 == 0
 			if info, statErr := os.Lstat(sockPath); statErr == nil {
 				if st, ok := info.Sys().(*syscall.Stat_t); ok {
-					wantOK = isSafeUnixSocketMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), isLinuxUserPrivateGroup)
+					wantOK = privatefs.IsPrivateWriteMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup)
 				}
 			}
 			if (gotErr == nil) != wantOK {

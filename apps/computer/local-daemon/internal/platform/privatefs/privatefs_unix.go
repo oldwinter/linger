@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,6 +48,30 @@ func safe(file *os.File, kind string, ownerOnly bool) error {
 		return errUnsafePathPermissions
 	}
 	return nil
+}
+
+// IsPrivateWriteMode rejects special bits and writes by other users. The
+// caller verifies ownership separately. Group write is safe only for a
+// verified Linux User Private Group matching the effective UID and GID.
+func IsPrivateWriteMode(
+	mode fs.FileMode,
+	fileUID, fileGID, currentUID, currentGID uint32,
+	isUPG func(uid, gid uint32) bool,
+) bool {
+	if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return false
+	}
+	perm := mode.Perm()
+	if perm&0o002 != 0 {
+		return false
+	}
+	if perm&0o020 == 0 {
+		return true
+	}
+	if fileUID != currentUID || fileGID != currentGID || isUPG == nil {
+		return false
+	}
+	return isUPG(fileUID, fileGID)
 }
 
 // isTightenableUPGDir reports whether an existing directory that failed the
@@ -91,12 +116,31 @@ func isTightenableUPGDir(
 // Group (group name equals username when NSS lookup succeeds, or gid == uid in
 // minimal containers without /etc/passwd and /etc/group).
 func isPrimaryGroupNamedForUser(uid, gid uint32) (string, bool) {
-	u, uErr := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	g, gErr := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
-	if uErr == nil && gErr == nil {
-		return u.Username, u.Username != "" && g.Name == u.Username
+	return resolvePrimaryGroup(uid, gid, "/etc/passwd", "/etc/group", user.LookupId, user.LookupGroupId)
+}
+
+func resolvePrimaryGroup(uid, gid uint32, passwdPath, groupPath string, lookupUser func(string) (*user.User, error), lookupGroup func(string) (*user.Group, error)) (string, bool) {
+	_, passwdErr := os.Stat(passwdPath)
+	_, groupErr := os.Stat(groupPath)
+	if errors.Is(passwdErr, os.ErrNotExist) && errors.Is(groupErr, os.ErrNotExist) {
+		return "", uid == gid
 	}
-	return "", gid == uid
+	if passwdErr != nil || groupErr != nil {
+		return "", false
+	}
+	u, err := lookupUser(strconv.FormatUint(uint64(uid), 10))
+	if err != nil || u.Username == "" {
+		return "", false
+	}
+	groupID := strconv.FormatUint(uint64(gid), 10)
+	g, err := lookupGroup(groupID)
+	return u.Username, err == nil && u.Gid == groupID && g.Name == u.Username
+}
+
+// IsLinuxUserPrivateGroup reports whether group write access is confined to
+// this Linux user. Callers must also check the effective UID and primary GID.
+func IsLinuxUserPrivateGroup(uid, gid uint32) bool {
+	return runtime.GOOS == "linux" && isUserPrivateGroup(uid, gid)
 }
 
 // isUserPrivateGroup verifies that (uid, gid) is a strict single-user Linux
@@ -128,7 +172,7 @@ func isUserPrivateGroup(uid, gid uint32) bool {
 func groupHasOtherMembersInFile(path string, gid uint32, username string) bool {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return true
 	}
 	defer file.Close()
 	return groupHasOtherMembers(file, gid, username)
@@ -156,13 +200,13 @@ func groupHasOtherMembers(r io.Reader, gid uint32, username string) bool {
 			}
 		}
 	}
-	return false
+	return scanner.Err() != nil
 }
 
 func passwdHasOtherPrimaryGIDInFile(path string, gid uint32, username string) bool {
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return true
 	}
 	defer file.Close()
 	return passwdHasOtherPrimaryGID(file, gid, username)
@@ -184,7 +228,7 @@ func passwdHasOtherPrimaryGID(r io.Reader, gid uint32, username string) bool {
 			return true
 		}
 	}
-	return false
+	return scanner.Err() != nil
 }
 
 // hasOwnerOnlyAncestor reports whether parent is strictly enclosed inside a

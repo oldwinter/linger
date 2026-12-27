@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -254,6 +255,14 @@ func executeClause(
 		return 1, false, false, nil
 	}
 
+	cmdArgs := clause.Args
+	if clause.Program == "git" {
+		var err error
+		cmdArgs, err = readonlygit.Args(runCtx, workDir, procEnv, clause.Args)
+		if err != nil {
+			return -1, false, false, err
+		}
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return -1, false, false, fmt.Errorf("initialize precheck pipe: %w", err)
@@ -266,10 +275,6 @@ func executeClause(
 	}
 	defer closeRead()
 
-	cmdArgs := clause.Args
-	if clause.Program == "git" {
-		cmdArgs = hardenGitArgs(clause.Args)
-	}
 	cmd := exec.Command(clause.Program, cmdArgs...)
 	cmd.Dir = workDir
 	cmd.Env = procEnv

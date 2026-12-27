@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -490,5 +491,37 @@ func TestWriteFileFailClosedRejectsWorldWritableSpecialBitNonUPGAndSymlinkParent
 		if info, err := os.Stat(exposedDir); err != nil || info.Mode().Perm() != 0o775 {
 			t.Fatalf("exposed multi-member dir mode mutated: got %04o want 0775 (err=%v)", info.Mode().Perm(), err)
 		}
+	}
+}
+
+func TestResolvePrimaryGroupFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "absent")
+	present := filepath.Join(root, "present")
+	if err := os.WriteFile(present, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, passwd, group string
+		userErr, groupErr   error
+		want                bool
+	}{
+		{"matched", present, present, nil, nil, true},
+		{"minimal", missing, missing, nil, nil, true},
+		{"missing_passwd", missing, present, nil, nil, false},
+		{"missing_group", present, missing, nil, nil, false},
+		{"nss_user", present, present, syscall.EAGAIN, nil, false},
+		{"nss_group", present, present, nil, syscall.EAGAIN, false},
+		{"nss_both", present, present, syscall.EIO, syscall.EIO, false},
+		{"unreadable", filepath.Join(present, "bad"), missing, nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := resolvePrimaryGroup(1000, 1000, tc.passwd, tc.group,
+				func(string) (*user.User, error) { return &user.User{Username: "alice", Gid: "1000"}, tc.userErr },
+				func(string) (*user.Group, error) { return &user.Group{Name: "alice"}, tc.groupErr })
+			if ok != tc.want {
+				t.Fatalf("matched=%v, want %v", ok, tc.want)
+			}
+		})
 	}
 }

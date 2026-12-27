@@ -19,6 +19,7 @@ import (
 	"time"
 
 	perm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/precheck"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -511,6 +512,7 @@ func probeGitHubDigests(ctx context.Context, slugs []string) []ghRepoDigest {
 var strippedReadOnlyGitEnvKeys = map[string]struct{}{
 	"GIT_EXTERNAL_DIFF":     {},
 	"GIT_CONFIG_PARAMETERS": {},
+	"GIT_CONFIG":            {},
 	"GIT_CONFIG_COUNT":      {},
 	"GIT_CONFIG_GLOBAL":     {},
 	"GIT_CONFIG_SYSTEM":     {},
@@ -553,22 +555,14 @@ func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin str
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	env := sanitizedReadOnlyCommandEnv()
 	cmdArgs := args
 	if bin == "git" {
-		hardened := make([]string, 0, 16+len(args))
-		hardened = append(hardened,
-			"--no-pager",
-			"--no-optional-locks",
-			"-c", "core.fsmonitor=false",
-			"-c", "diff.external=",
-			"-c", "core.pager=cat",
-			"-c", "core.hooksPath="+os.DevNull,
-			"-c", "core.sshCommand=false",
-			"-c", "credential.helper=",
-			"-c", "protocol.ext.allow=never",
-		)
-		hardened = append(hardened, args...)
-		cmdArgs = hardened
+		var err error
+		cmdArgs, err = readonlygit.Args(cmdCtx, dir, env, args)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// #nosec G204 -- Fixed allowlisted binaries ("git", "gh") with validated arguments, no shell.
@@ -576,7 +570,7 @@ func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin str
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = sanitizedReadOnlyCommandEnv()
+	cmd.Env = env
 	var stdout limitedBuffer
 	stdout.max = maxCmdOutputBytes
 	cmd.Stdout = &stdout

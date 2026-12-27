@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit/gittest"
 )
 
 func TestVerifyCleanGitWorktreeBlocksRepoLocalFsmonitorRCE(t *testing.T) {
@@ -59,5 +61,15 @@ func TestVerifyCleanGitWorktreeBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 	_ = verifyCleanGitWorktree(context.Background(), wtPath, stateDir)
 	if data, err := os.ReadFile(marker); err == nil {
 		t.Fatalf("RCE via repo-local core.fsmonitor in verifyCleanGitWorktree: marker written with %q", string(data))
+	}
+	gittest.InstallDrivers(t, wtPath, "file.txt", fsmonScript, marker)
+	for _, args := range [][]string{{"status", "--porcelain"}, {"log", "-1"}, {"blame", "file.txt"}} {
+		if _, err := runBoundedGit(context.Background(), wtPath, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	args := []string{"status", "-v"}
+	if _, err := runBoundedGit(context.Background(), wtPath, args...); err == nil {
+		t.Fatal("verbose status allowed")
 	}
 }

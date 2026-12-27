@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"mime"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -155,7 +157,7 @@ func collectStringOrNestedSlots(parent map[string]any, key string, allowStandalo
 			parent[key] = v
 		},
 	})
-	appendDecodedBase64InspectionSlot(raw, allowStandaloneBase64, slots)
+	appendDecodedInspectionSlot(raw, allowStandaloneBase64, slots)
 }
 
 // collectTopLevelMCPToolSlots inspects OpenAI Responses-style top-level MCP
@@ -179,43 +181,75 @@ func collectTopLevelMCPToolSlots(doc map[string]any, slots *[]textSlot) {
 	}
 }
 
-func appendDecodedBase64InspectionSlot(raw string, allowStandaloneBase64 bool, slots *[]textSlot) {
-	if _, payload, isDataURI := parseBase64DataURI(raw); isDataURI {
-		if decoded, ok := decodeBoundedBase64(payload); ok {
-			appendReadOnlyInspectionSlots([]string{string(decoded)}, slots)
-		}
-		return
+func appendDecodedInspectionSlot(raw string, allowStandaloneBase64 bool, slots *[]textSlot) {
+	var decoded []byte
+	var ok bool
+	if isDataURI(raw) {
+		_, decoded, ok = decodeDataURI(raw)
+	} else if allowStandaloneBase64 {
+		decoded, ok = decodeBoundedBase64(raw)
 	}
-	if !allowStandaloneBase64 {
-		return
-	}
-	if decoded, ok := decodeBoundedBase64(raw); ok {
-		appendReadOnlyInspectionSlots([]string{string(decoded)}, slots)
+	if ok {
+		// This view remains in the outgoing parent field. Unlike discarded
+		// duplicate JSON keys it cannot safely use a no-op setter.
+		text := string(decoded)
+		*slots = append(*slots, textSlot{get: func() string { return text }})
 	}
 }
 
-func parseBase64DataURI(raw string) (mediaType string, payload string, ok bool) {
+func isDataURI(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) < 5 || !strings.EqualFold(trimmed[:5], "data:") {
-		return "", "", false
+	return len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:")
+}
+
+// Decode the exact bytes inspected by both the detector and the Strict gate.
+// PathUnescape preserves literal '+' characters in RFC 2397 payloads.
+func decodeDataURI(raw string) (string, []byte, bool) {
+	if !isDataURI(raw) {
+		return "", nil, false
 	}
-	commaIdx := strings.IndexByte(trimmed, ',')
-	if commaIdx < 0 {
-		return "", "", false
+	header, payload, found := strings.Cut(strings.TrimSpace(raw)[5:], ",")
+	if !found {
+		return "", nil, false
 	}
-	header := trimmed[5:commaIdx]
-	lowerHeader := strings.ToLower(header)
-	if !strings.HasSuffix(lowerHeader, ";base64") && lowerHeader != "base64" {
-		return "", "", false
+	parts := strings.Split(header, ";")
+	mediaType := strings.TrimSpace(parts[0])
+	encoded := strings.EqualFold(mediaType, "base64")
+	if encoded {
+		mediaType = ""
 	}
-	mt := strings.TrimSpace(strings.TrimSuffix(lowerHeader, ";base64"))
-	if mt == "base64" {
-		mt = ""
+	params := []string{mediaType}
+	for _, part := range parts[1:] {
+		token := strings.TrimSpace(part)
+		if strings.EqualFold(token, "base64") {
+			if encoded {
+				return "", nil, false
+			}
+			encoded = true
+		} else {
+			if token == "" || !strings.Contains(token, "=") {
+				return "", nil, false
+			}
+			params = append(params, token)
+		}
 	}
-	if semi := strings.IndexByte(mt, ';'); semi >= 0 {
-		mt = strings.TrimSpace(mt[:semi])
+	if mediaType != "" {
+		if _, _, err := mime.ParseMediaType(strings.Join(params, ";")); err != nil {
+			return "", nil, false
+		}
 	}
-	return mt, trimmed[commaIdx+1:], true
+	unescaped, err := url.PathUnescape(payload)
+	if err != nil {
+		return "", nil, false
+	}
+	if encoded {
+		decoded, ok := decodeBoundedBase64(unescaped)
+		return mediaType, decoded, ok
+	}
+	if len(unescaped) > maxMultimodalBase64InspectBytes {
+		return "", nil, false
+	}
+	return mediaType, []byte(unescaped), true
 }
 
 func decodeBoundedBase64(raw string) ([]byte, bool) {
@@ -227,7 +261,7 @@ func decodeBoundedBase64(raw string) ([]byte, bool) {
 			return r
 		}
 	}, raw)
-	if len(compact) < 4 || len(compact) > maxMultimodalBase64InspectBytes*2 {
+	if len(compact) < 2 || len(compact) > base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes) {
 		return nil, false
 	}
 	for _, enc := range []*base64.Encoding{
@@ -267,7 +301,7 @@ func isAuditableTextMediaType(raw string) bool {
 }
 
 func isValidAuditableTextBytes(b []byte) bool {
-	return bytes.IndexByte(b, 0) < 0 && utf8.Valid(b)
+	return bytes.IndexByte(b, 0) < 0 && utf8.Valid(b) && strings.HasPrefix(http.DetectContentType(b), "text/")
 }
 
 // findOpaqueMultimodalField checks whether doc contains an opaque multimodal
@@ -368,16 +402,8 @@ func isOpaqueImageURLValue(v any) bool {
 	default:
 		return true
 	}
-	if mt, payload, isB64 := parseBase64DataURI(rawURL); isB64 {
-		if isAuditableTextMediaType(mt) {
-			if decoded, ok := decodeBoundedBase64(payload); ok && isValidAuditableTextBytes(decoded) {
-				return false
-			}
-		}
-		return true
-	}
-	// Remote image URLs or non-text data URIs cannot be statically audited.
-	return true
+	mt, decoded, ok := decodeDataURI(rawURL)
+	return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded)
 }
 
 func checkOpaqueSource(v any) (string, bool) {
@@ -432,26 +458,13 @@ func isOpaqueFileDataValue(v any) bool {
 	if !ok {
 		return true
 	}
-	if mt, payload, isB64 := parseBase64DataURI(raw); isB64 {
-		if !isAuditableTextMediaType(mt) {
-			return true
-		}
-		decoded, decOK := decodeBoundedBase64(payload)
-		return !decOK || !isValidAuditableTextBytes(decoded)
+	if isDataURI(raw) {
+		mt, decoded, ok := decodeDataURI(raw)
+		return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded)
 	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "data:") {
-		// Non-base64 data URI: allow only explicit text media types.
-		commaIdx := strings.IndexByte(raw, ',')
-		if commaIdx < 5 {
-			return true
-		}
-		mt := strings.TrimSpace(raw[5:commaIdx])
-		if semi := strings.IndexByte(mt, ';'); semi >= 0 {
-			mt = strings.TrimSpace(mt[:semi])
-		}
-		return !isAuditableTextMediaType(mt)
-	}
-	return !isValidAuditableTextBytes([]byte(raw))
+	// Bare file_data must decode completely within the inspection budget.
+	decoded, ok := decodeBoundedBase64(raw)
+	return !ok || !isValidAuditableTextBytes(decoded)
 }
 
 func stringField(m map[string]any, key string) string {

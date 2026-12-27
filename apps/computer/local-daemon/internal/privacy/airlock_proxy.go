@@ -466,6 +466,13 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			if len(filtered) == 0 {
 				continue
 			}
+			if slot.set == nil {
+				out.action = ActionBlock
+				out.resolved = ResolvedDecision{
+					Action: ActionBlock, Choice: choice, Aborted: true, Reason: "unrewritable_sensitive_content",
+				}
+				return out, nil, nil
+			}
 			masked, count := c.vault.Pseudonymize(sessionID, slot.get(), filtered)
 			if count > 0 {
 				slot.set(masked)
@@ -1091,7 +1098,7 @@ func copyHeaders(dst, src http.Header) {
 
 type textSlot struct {
 	get              func() string
-	set              func(string)
+	set              func(string) // nil for decoded views that cannot update their parent
 	jsonStringEscape bool
 }
 

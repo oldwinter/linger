@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -270,6 +271,7 @@ func isStrictPathWithin(parent, child string) bool {
 var strippedReclaimGitEnvKeys = map[string]struct{}{
 	"GIT_EXTERNAL_DIFF":     {},
 	"GIT_CONFIG_PARAMETERS": {},
+	"GIT_CONFIG":            {},
 	"GIT_CONFIG_COUNT":      {},
 	"GIT_CONFIG_GLOBAL":     {},
 	"GIT_CONFIG_SYSTEM":     {},
@@ -314,24 +316,15 @@ func runBoundedGit(ctx context.Context, dir string, args ...string) (string, err
 	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
 	defer cancel()
 
-	// Disable repo-local hooks, fsmonitor, external diff drivers, pagers, and
-	// optional index locks so inspecting an untrusted worktree never executes
-	// arbitrary commands or refreshes .git/index during preview/cleanup.
-	fullArgs := append([]string{
-		"--no-pager",
-		"--no-optional-locks",
-		"-c", "core.fsmonitor=false",
-		"-c", "diff.external=",
-		"-c", "core.pager=cat",
-		"-c", "core.hooksPath=" + os.DevNull,
-		"-c", "core.sshCommand=false",
-		"-c", "credential.helper=",
-		"-c", "protocol.ext.allow=never",
-		"-C", dir,
-	}, args...)
+	env := sanitizedReclaimGitEnv()
+	fullArgs, err := readonlygit.Args(cmdCtx, dir, env, args)
+	if err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	cmd.Dir = dir
 	process.Prepare(cmd)
-	cmd.Env = sanitizedReclaimGitEnv()
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

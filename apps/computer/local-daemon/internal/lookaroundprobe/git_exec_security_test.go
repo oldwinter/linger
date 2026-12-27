@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit/gittest"
 )
 
 func TestRunBlocksRepoLocalFsmonitorRCE(t *testing.T) {
@@ -66,5 +68,15 @@ func TestRunBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 	}
 	if data, err := os.ReadFile(marker); err == nil {
 		t.Fatalf("RCE via repo-local core.fsmonitor in lookaroundprobe: marker written with %q", string(data))
+	}
+	gittest.InstallDrivers(t, root, "README.md", fsmonScript, marker)
+	for _, args := range [][]string{{"status", "--porcelain"}, {"log", "-1"}, {"blame", "README.md"}} {
+		if _, err := runReadOnlyCommand(context.Background(), perGitCmdTimeout, root, "git", args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	args := []string{"status", "-v"}
+	if _, err := runReadOnlyCommand(context.Background(), perGitCmdTimeout, root, "git", args...); err == nil {
+		t.Fatal("verbose status allowed")
 	}
 }

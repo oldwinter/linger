@@ -34,7 +34,7 @@ func serveWindowsRelease(t *testing.T, edit func(metadata map[string]any)) windo
 	validAppTarGz := appArchive(t,
 		archiveEntry{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: "app archive"},
 	)
-	archives := map[string][]byte{"app": validAppTarGz, "deps": []byte("deps archive")}
+	archives := map[string][]byte{"app": validAppTarGz, "deps": appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: "deps archive"})}
 	files := map[string]map[string]any{}
 	served := map[string][]byte{}
 	request := StageRequest{Root: t.TempDir(), Target: "win32-x64"}

@@ -258,7 +258,6 @@ func ValidateStdioServer(spec StdioServerSpec) error {
 		return fmt.Errorf("%w: too many stdio arguments", ErrStdioPolicyViolation)
 	}
 	pendingDockerNamespaceFlag := ""
-	sawPositional := false
 	sawDoubleDash := false
 	for _, arg := range spec.Args {
 		if len(arg) > 1024 || containsControlRune(arg) {
@@ -268,10 +267,6 @@ func ValidateStdioServer(spec StdioServerSpec) error {
 		lowerArg := strings.ToLower(trimmedArg)
 		if trimmedArg == "--" {
 			sawDoubleDash = true
-		}
-		isFirstPositional := !sawPositional && !sawDoubleDash && trimmedArg != "" && !strings.HasPrefix(trimmedArg, "-")
-		if isFirstPositional {
-			sawPositional = true
 		}
 		if interpreterCommands[lowerCmd] && isForbiddenStdioInterpreterArg(lowerCmd, sawDoubleDash, lowerArg) {
 			return fmt.Errorf("%w: inline execution flag %q is forbidden for %q", ErrStdioPolicyViolation, arg, command)
@@ -291,7 +286,7 @@ func ValidateStdioServer(spec StdioServerSpec) error {
 			}
 			flagName, flagVal, hasEq := strings.Cut(lowerArg, "=")
 			if forbiddenDockerFlags[lowerArg] || forbiddenDockerFlags[flagName] ||
-				isForbiddenStdioDockerShortFlag(trimmedArg, lowerArg, sawPositional) {
+				hasForbiddenShortFlag(trimmedArg, "vVHCc") {
 				return fmt.Errorf("%w: docker flag %q is forbidden for stdio MCP", ErrStdioPolicyViolation, arg)
 			}
 			if restrictedDockerNamespaceFlags[flagName] {
@@ -386,16 +381,7 @@ func isForbiddenStdioInterpreterArg(lowerCmd string, sawDoubleDash bool, lowerAr
 	if (lowerCmd == "deno" || lowerCmd == "bun") && !sawDoubleDash && (lowerArg == "eval" || lowerArg == "repl") {
 		return true
 	}
-	if strings.HasPrefix(lowerArg, "-") && !strings.HasPrefix(lowerArg, "--") && len(lowerArg) > 1 {
-		if strings.HasPrefix(lowerArg, "-c") || strings.HasPrefix(lowerArg, "-e") ||
-			strings.HasPrefix(lowerArg, "-p") || strings.HasPrefix(lowerArg, "-r") {
-			return true
-		}
-		if isAlphaShortFlagCluster(lowerArg) && strings.ContainsAny(lowerArg[1:], "cepr") {
-			return true
-		}
-	}
-	return false
+	return hasForbiddenShortFlag(lowerArg, "cepr")
 }
 
 func isForbiddenStdioNpxArg(lowerArg string) bool {
@@ -404,58 +390,31 @@ func isForbiddenStdioNpxArg(lowerArg string) bool {
 	case "-c", "--call", "--shell", "--registry", "--userconfig":
 		return true
 	}
-	if strings.HasPrefix(lowerArg, "-c") && len(lowerArg) > 2 {
-		return true
-	}
-	return isAlphaShortFlagCluster(lowerArg) && strings.ContainsRune(lowerArg[1:], 'c')
+	return hasForbiddenShortFlag(lowerArg, "c")
 }
 
 func isForbiddenStdioUvxArg(lowerArg string) bool {
 	flagName, _, _ := strings.Cut(lowerArg, "=")
-	if forbiddenUvxFlags[flagName] {
-		return true
-	}
-	if strings.HasPrefix(lowerArg, "-f") && len(lowerArg) > 2 {
-		return true
-	}
-	return isAlphaShortFlagCluster(lowerArg) && strings.ContainsRune(lowerArg[1:], 'f')
+	return forbiddenUvxFlags[flagName] || hasForbiddenShortFlag(lowerArg, "f")
 }
 
-func isForbiddenStdioDockerShortFlag(trimmedArg, lowerArg string, sawSubcommand bool) bool {
-	if strings.HasPrefix(lowerArg, "-v") && len(lowerArg) > 2 {
-		return true
-	}
-	if trimmedArg == "-H" || (strings.HasPrefix(trimmedArg, "-H") && len(trimmedArg) > 2) {
-		return true
-	}
-	if !sawSubcommand && (lowerArg == "-c" || (strings.HasPrefix(lowerArg, "-c") && len(lowerArg) > 2)) {
-		return true
-	}
-	if isAlphaShortFlagCluster(lowerArg) {
-		if strings.ContainsRune(lowerArg[1:], 'v') {
-			return true
-		}
-		if strings.ContainsRune(trimmedArg[1:], 'H') {
-			return true
-		}
-		if !sawSubcommand && strings.ContainsRune(lowerArg[1:], 'c') {
-			return true
-		}
-	}
-	return false
-}
-
-func isAlphaShortFlagCluster(arg string) bool {
-	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 1 {
+// A short option may consume the rest of its token as an inline value.
+// Reject it before inspecting that value, even when it contains punctuation.
+// Docker context selection is prohibited regardless of argument position.
+func hasForbiddenShortFlag(arg, forbidden string) bool {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
 		return false
 	}
 	for i := 1; i < len(arg); i++ {
 		c := arg[i]
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
-			return false
+			break
+		}
+		if strings.IndexByte(forbidden, c) >= 0 {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func isDangerousStdioDockerNamespace(val string) bool {

@@ -11,6 +11,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 type skillDir struct {
@@ -26,7 +28,7 @@ func assertSafeStat(info fs.FileInfo, currentUID int) error {
 	if currentUID >= 0 && int(stat.Uid) != currentUID {
 		return &catalogError{Code: "LOCAL_SKILL_OWNER_UNSAFE", Message: "Local Skill is not owned by the current user"}
 	}
-	if !isSafeSkillStatMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Getuid()), uint32(os.Getgid()), isLinuxUserPrivateGroup) {
+	if !privatefs.IsPrivateWriteMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup) {
 		return &catalogError{Code: "LOCAL_SKILL_PERMISSIONS_UNSAFE", Message: "Local Skill is writable by another user"}
 	}
 	return nil

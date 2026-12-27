@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -198,4 +199,16 @@ func TestMarketIndexSSRFAndCatalogSourceGuards(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestMarketIconAuthority(t *testing.T) {
+	base := &url.URL{Scheme: "http", Host: "localhost:8080", Path: "/catalog.json"}
+	if _, err := validateMarketIcon("http://LOCALHOST:8080/icon.png", base); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"https://name@example.com/icon.png", "//name@localhost:8080/icon.png", `https://example.com\@localhost/icon`, `\\example.com/icon`} {
+		if _, err := validateMarketIcon(raw, base); err == nil {
+			t.Errorf("accepted invalid icon %q", raw)
+		}
+	}
 }

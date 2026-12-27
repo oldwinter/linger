@@ -7,9 +7,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 func TestIsSafeUnixSocketModePolicyMatrix(t *testing.T) {
@@ -53,43 +54,11 @@ func TestIsSafeUnixSocketModePolicyMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := isSafeUnixSocketMode(tc.mode, tc.sockUID, tc.sockGID, tc.currentUID, tc.currentGID, tc.isUPG)
+			got := privatefs.IsPrivateWriteMode(tc.mode, tc.sockUID, tc.sockGID, tc.currentUID, tc.currentGID, tc.isUPG)
 			if got != tc.want {
-				t.Fatalf("isSafeUnixSocketMode(%s) = %v, want %v", tc.name, got, tc.want)
+				t.Fatalf("privatefs.IsPrivateWriteMode(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSocketUPGGroupAndPasswdMemberDetection(t *testing.T) {
-	t.Parallel()
-
-	groupData := strings.Join([]string{
-		"# comment",
-		"cdd:x:1001:",
-		"selfonly:x:1002:bob",
-		"shared:x:1003:alice,mallory",
-	}, "\n")
-	if socketGroupHasOtherMembers(strings.NewReader(groupData), 1001, "cdd") {
-		t.Fatal("empty supplementary list should not report other members")
-	}
-	if socketGroupHasOtherMembers(strings.NewReader(groupData), 1002, "bob") {
-		t.Fatal("self-only supplementary list should not report other members")
-	}
-	if !socketGroupHasOtherMembers(strings.NewReader(groupData), 1003, "alice") {
-		t.Fatal("shared supplementary group member mallory must be detected")
-	}
-
-	passwdData := strings.Join([]string{
-		"cdd:x:1001:1001::/home/cdd:/bin/bash",
-		"alice:x:1002:1002::/home/alice:/bin/bash",
-		"coworker:x:1003:1002::/home/coworker:/bin/bash",
-	}, "\n")
-	if socketPasswdHasOtherPrimaryGID(strings.NewReader(passwdData), 1001, "cdd") {
-		t.Fatal("single-user primary GID should not report other users")
-	}
-	if !socketPasswdHasOtherPrimaryGID(strings.NewReader(passwdData), 1002, "alice") {
-		t.Fatal("other user sharing primary GID 1002 must be detected")
 	}
 }
 
@@ -117,7 +86,7 @@ func TestValidateUnixSocketUnderUmask0002RealBind(t *testing.T) {
 	if !ok {
 		t.Fatal("expected *syscall.Stat_t")
 	}
-	wantOK := isSafeUnixSocketMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), isLinuxUserPrivateGroup)
+	wantOK := privatefs.IsPrivateWriteMode(info.Mode(), stat.Uid, stat.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup)
 
 	gotErr := validateUnixSocket(sockPath)
 	if (gotErr == nil) != wantOK {
@@ -146,7 +115,7 @@ func testSocketUsesVerifiedLinuxUPG(t *testing.T, socketPath string) bool {
 	}
 	return stat.Uid == uint32(os.Geteuid()) &&
 		stat.Gid == uint32(os.Getegid()) &&
-		isLinuxUserPrivateGroup(stat.Uid, stat.Gid)
+		privatefs.IsLinuxUserPrivateGroup(stat.Uid, stat.Gid)
 }
 
 func testValidateUnixSocketWithUPG(socketPath string, isUPG func(uid, gid uint32) bool) error {

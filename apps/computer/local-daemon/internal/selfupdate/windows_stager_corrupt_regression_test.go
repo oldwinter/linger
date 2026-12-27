@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -16,7 +18,7 @@ import (
 )
 
 func TestWindowsStagerCorruptArchiveAndUnpinnedFallbackFailClosed(t *testing.T) {
-	depsBytes := []byte("deps archive bytes")
+	depsBytes := appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: "deps archive bytes"})
 	depsSHA := buildSHAOf(depsBytes)
 
 	makeValidAppTarGz := func(t *testing.T) []byte {
@@ -185,4 +187,100 @@ func TestWindowsStagerCorruptArchiveAndUnpinnedFallbackFailClosed(t *testing.T) 
 			t.Fatalf("Prepare hit /install/%s %d times, want 0", windowsInstallerName, hits)
 		}
 	})
+}
+
+func TestWindowsManagerStagesEmbeddedTemplate(t *testing.T) {
+	target, err := releaseTarget("windows", runtime.GOARCH)
+	if err != nil {
+		t.Skip(err)
+	}
+	const template = "$LingerRelease = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__LINGER_RELEASE_METADATA_BASE64__')) | ConvertFrom-Json\n"
+	app := appArchive(t, archiveEntry{name: windowsInstallerEntry, typeflag: tar.TypeReg, content: template})
+	deps := appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: "node"})
+	gz, err := gzip.NewReader(bytes.NewReader(app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compress := func(data []byte) []byte {
+		var out bytes.Buffer
+		writer := gzip.NewWriter(&out)
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+	for _, tc := range []struct {
+		name      string
+		app, deps []byte
+		valid     bool
+	}{
+		{"verified", app, deps, true},
+		{"bad_deps", app, deps[:len(deps)-1], false},
+		{"truncated_after_template", app[:len(app)-1], deps, false},
+		{"trailing_bytes", append(bytes.Clone(app), 1), deps, false},
+		{"extra_member", append(bytes.Clone(app), deps...), deps, false},
+		{"missing_tar_end", compress(raw[:len(raw)-512]), deps, false},
+		{"trailing_tar_bytes", compress(append(bytes.Clone(raw), 42)), deps, false},
+		{"duplicate_template", compress(append(bytes.Clone(raw[:len(raw)-1024]), raw...)), deps, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _ := installRoot(t, "lib-old")
+			writeFile(t, filepath.Join(root, windowsReleaseIDFile), windowsReleaseID(buildSHA("old"), buildSHA("olddeps"))+"\n", 0o600)
+			opts := testOptions(filepath.Join(root, "lib-old", "daemon", daemonEntry+".exe"), &fakeAdmission{}, &fakeStager{}, func() {})
+			opts.GOOS = "windows"
+			req, reason := New(opts).targetFor(&protocol.TargetRelease{Targets: map[string]protocol.TargetReleaseFiles{
+				target: {App: protocol.ReleaseFile{SHA256: buildSHAOf(tc.app), Size: int64(len(tc.app))}, Deps: protocol.ReleaseFile{SHA256: buildSHAOf(tc.deps), Size: int64(len(tc.deps))}},
+			}})
+			if reason != "" || req.InstallerSHA256 != "" {
+				t.Fatalf("unexpected target selection %q", reason)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/install/files/deps-" + target + "-" + req.Deps.SHA256 + ".tar.gz":
+					_, _ = w.Write(tc.deps)
+				case "/install/files/app-" + target + "-" + req.App.SHA256 + ".tar.gz":
+					_, _ = w.Write(tc.app)
+				default:
+					t.Errorf("unexpected network request %q", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			req.Root, req.WebOrigin = root, srv.URL
+			stager := WindowsStager{HTTPClient: srv.Client(), Command: fakeInstaller("record")}
+			prepared, err := stager.Prepare(context.Background(), req)
+			if !tc.valid {
+				expectStageError(t, err, "verify")
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := readFileString(t, filepath.Join(prepared.directory, windowsInstallerName))
+			if _, err := windowsInstallerArchives(script, req); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(script, "__LINGER_") {
+				t.Fatal("unrendered template")
+			}
+			// The recording installer exits with a simulated rollback after reading both files.
+			expectStageError(t, stager.Activate(context.Background(), prepared), "install")
+			seen := readFileString(t, filepath.Join(root, "seen"))
+			for _, value := range []string{req.WebOrigin, req.App.SHA256, req.Deps.SHA256} {
+				if !strings.Contains(seen, value) {
+					t.Fatalf("missing installer argument %q", value)
+				}
+			}
+		})
+	}
 }

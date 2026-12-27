@@ -269,7 +269,8 @@ func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testi
 	t.Run("prepare_enforces_installer_digest_and_utf8_for_downloaded_and_embedded", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			target := rapid.SampledFrom([]string{"win32-x64", "win32-arm64"}).Draw(rt, "target")
-			depsBytes := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "deps_bytes")
+			depsPayload := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "deps_bytes")
+			depsBytes := appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: string(depsPayload)})
 			depsSHA := sha256Hex(depsBytes)
 			depsPath := "/install/files/deps-" + target + "-" + depsSHA + ".tar.gz"
 

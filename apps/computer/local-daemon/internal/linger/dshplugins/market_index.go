@@ -105,6 +105,7 @@ func FetchAndValidateMarketIndex(
 	client := opts.HTTPClient
 	if client == nil {
 		transport := newMarketIndexTransport(opts.AllowLoopbackHTTP, recorder)
+		defer transport.CloseIdleConnections()
 		client = &http.Client{
 			Transport: transport,
 			Timeout:   marketFetchTimeout,
@@ -116,7 +117,8 @@ func FetchAndValidateMarketIndex(
 				if vErr != nil {
 					return vErr
 				}
-				if strings.EqualFold(parsedURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "https") {
+				previousHTTPS := len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https")
+				if (strings.EqualFold(parsedURL.Scheme, "https") || previousHTTPS) && !strings.EqualFold(nextURL.Scheme, "https") {
 					return fmt.Errorf("catalog redirect downgrade from https to http is not allowed")
 				}
 				if airgap.Enabled() && (!opts.AllowLoopbackHTTP || netaddr.ValidateLoopbackHostSyntax(nextURL.Hostname()) != nil) {
@@ -652,14 +654,15 @@ func validateMarketIcon(raw string, baseURL *url.URL) (string, error) {
 		return raw, nil
 	}
 	ref, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || hasBackslashInURLAuthority(raw) || strings.HasPrefix(raw, `\`) {
 		return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon reference is invalid.", err)
 	}
 	resolved := baseURL.ResolveReference(ref)
-	if resolved.Scheme != "https" && (resolved.Scheme != baseURL.Scheme || resolved.Host != baseURL.Host) {
+	sameHost := strings.EqualFold(resolved.Host, baseURL.Host)
+	if resolved.User != nil || (resolved.Scheme != "https" && (resolved.Scheme != baseURL.Scheme || !sameHost)) {
 		return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon must resolve to HTTPS or the catalog origin.", nil)
 	}
-	if resolved.Host != baseURL.Host {
+	if !sameHost {
 		if hostErr := netaddr.ValidatePublicHostSyntax(resolved.Hostname()); hostErr != nil {
 			return "", newCodedError(ErrCodeInvalidMarketIndex, "Catalog icon host must be a public HTTPS hostname.", hostErr)
 		}

@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit/gittest"
 )
 
 func TestRunGitBlocksRepoLocalFsmonitorAndDiffExternalRCE(t *testing.T) {
@@ -88,7 +90,7 @@ func TestRunGitBlocksRepoLocalFsmonitorAndDiffExternalRCE(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run(%q) unexpected error: %v", command, err)
 		}
-		if res.RejectedByPolicy {
+		if res.RejectedByPolicy || !res.Passed {
 			t.Fatalf("Run(%q) unexpectedly rejected by policy: %s", command, res.Detail)
 		}
 	}
@@ -104,8 +106,18 @@ func TestRunGitBlocksRepoLocalFsmonitorAndDiffExternalRCE(t *testing.T) {
 		}
 	}
 
+	gittest.InstallDrivers(t, grant, "README.md", fsmonScript, fsmonMarker)
+	for _, command := range []string{"git -C . status --porcelain", "git log -1", "git blame README.md", "git diff"} {
+		res, err := Run(context.Background(), Request{Command: command, GrantRoot: grant, Timeout: 5 * time.Second})
+		if err != nil || !res.Passed {
+			t.Fatalf("Run(%q) failed: %+v, %v", command, res, err)
+		}
+	}
+
 	// Explicitly verify --ext-diff and --textconv overrides cannot re-enable external diff execution.
 	for _, blocked := range []string{
+		"git status -v", "git status -vv", "git status -sv", "git status --verbose",
+		"git log --show-signature", "git show --show-signature HEAD",
 		"git diff --ext-diff",
 		"git diff --textconv",
 		"git show --ext-diff HEAD",

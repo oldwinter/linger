@@ -10,11 +10,13 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
-	uid := os.Getuid()
-	dir := t.TempDir()
+	uid := os.Geteuid()
+	dir := privateSkillTestRoot(t)
 	outside := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(outside, []byte("SECRET_OUTSIDE_DATA\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -131,7 +133,7 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 		if !ok {
 			t.Fatal("expected *syscall.Stat_t")
 		}
-		wantUPGAllowed := isSafeSkillStatMode(info.Mode(), st.Uid, st.Gid, uint32(os.Getuid()), uint32(os.Getgid()), isLinuxUserPrivateGroup)
+		wantUPGAllowed := privatefs.IsPrivateWriteMode(info.Mode(), st.Uid, st.Gid, uint32(os.Geteuid()), uint32(os.Getegid()), privatefs.IsLinuxUserPrivateGroup)
 		file, _, err = openSkillFile(writable, uid)
 		if wantUPGAllowed {
 			if err != nil {
@@ -185,8 +187,8 @@ func TestOpenSkillFileUnixNoFollowAndFstatChecks(t *testing.T) {
 }
 
 func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
-	uid := os.Getuid()
-	root := t.TempDir()
+	uid := os.Geteuid()
+	root := privateSkillTestRoot(t)
 
 	// Valid deeply nested skill passes cleanly via openat traversal.
 	nestedSkill := filepath.Join(root, "nested-skill")
@@ -253,8 +255,8 @@ func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
 }
 
 func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
-	uid := os.Getuid()
-	root := t.TempDir()
+	uid := os.Geteuid()
+	root := privateSkillTestRoot(t)
 	skillDir := filepath.Join(root, "race-skill")
 	writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: race-skill\ndescription: TOCTOU race test\n---\n", 0o644)
 	assetsDir := filepath.Join(skillDir, "assets")
@@ -309,10 +311,10 @@ func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
 }
 
 func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
-	uid := os.Getuid()
+	uid := os.Geteuid()
 
 	t.Run("inspect, excerpt, and nested hasRegularFile stay pinned across parent swap", func(t *testing.T) {
-		root := t.TempDir()
+		root := privateSkillTestRoot(t)
 		nestedParent := filepath.Join(root, "group")
 		skillPath := filepath.Join(nestedParent, "pinned-skill")
 		writeSkillFile(t, filepath.Join(skillPath, "SKILL.md"), "---\nname: pinned-skill\ndescription: Original verified skill\n---\n", 0o644)
@@ -379,7 +381,7 @@ func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
 	})
 
 	t.Run("root hasRegularFile and ReadDir distinguish original and swapped directory manifests", func(t *testing.T) {
-		root := t.TempDir()
+		root := privateSkillTestRoot(t)
 		nestedParent := filepath.Join(root, "group")
 		targetDir := filepath.Join(nestedParent, "target")
 		writeSkillFile(t, filepath.Join(targetDir, "orig-only.txt"), "ORIG\n", 0o644)
@@ -416,4 +418,13 @@ func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
 			t.Fatalf("expected only orig-only.txt from pinned directory, got %+v", entries)
 		}
 	})
+}
+
+func privateSkillTestRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }
