@@ -313,13 +313,20 @@ func hasTrustedUnixWritePermissionsWith(
 		info.Mode(),
 		stat.Uid,
 		stat.Gid,
-		uint64(stat.Nlink),
+		statNlinkUint64(stat.Nlink),
 		uint32(uid),
 		uint32(gid),
 		isUPG,
 		isNamedPrimary,
 		hasPrivateAncestor,
 	)
+}
+
+// statNlinkUint64 widens syscall.Stat_t.Nlink without platform-specific
+// unconvert warnings across Unix targets (int16 on aix, uint16 on darwin,
+// uint32 on linux/arm64, uint64 on linux/amd64).
+func statNlinkUint64[T ~int16 | ~uint16 | ~uint32 | ~uint64](n T) uint64 {
+	return uint64(n)
 }
 
 func isTrustedUnixWriteMode(
