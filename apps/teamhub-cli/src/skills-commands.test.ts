@@ -1095,4 +1095,266 @@ describe("teamhub skills preflight governance command", () => {
       "policy:apps execute",
     ]);
   });
+
+  it("fails closed when live policy returns empty allowed_tiers or locked mode across Tier A/B/C, legacy commands, and linger:// resources (#2797)", async () => {
+    const def = findCommand(["skills", "preflight"])!;
+    const schemaDoc = await commandSchema(def);
+    const ajv = new Ajv({ strict: false, allErrors: true });
+    addFormats.default(ajv);
+    const validate = ajv.compile(schemaDoc.output_schema as object);
+
+    // 1. Exact #2797 PoC: mode: "locked" with explicit empty allowed_tiers: [].
+    const lockedEmptyFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_locked",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "locked",
+        allowed_tiers: [],
+        read_only_sweep: false,
+        external_taint: false,
+        allowed_action_count: 0,
+        restricted_reasons: [],
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+
+    const pocRes = await lockedEmptyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "room delete,automation create",
+      "--json",
+    ]);
+    expect(pocRes.code).toBe(0);
+    const pocBody = JSON.parse(pocRes.stdout) as {
+      preflight_status: string;
+      required_max_tier: string | null;
+      missing_capabilities: string[];
+      checks: Array<{
+        category: string;
+        target: string;
+        status: string;
+        reason?: string;
+        next_action?: string;
+      }>;
+    };
+    expect(validate(pocBody), ajv.errorsText(validate.errors)).toBe(true);
+    expect(pocBody.preflight_status).toBe("blocked");
+    expect(pocBody.required_max_tier).toBe("C");
+    expect(pocBody.missing_capabilities).toEqual([
+      "policy:room delete",
+      "policy:automation create",
+    ]);
+    for (const target of ["room delete", "automation create"]) {
+      const check = pocBody.checks.find(
+        (c) =>
+          c.category === "live_policy" &&
+          c.target === target &&
+          c.status === "fail",
+      );
+      expect(check, target).toBeDefined();
+      expect(check?.reason, target).toContain("locked");
+      expect(check?.reason, target).toContain("allowed_tiers");
+      expect(check?.next_action, target).toBe("check_capabilities");
+    }
+
+    // 2. Tier A commands, legacy commands, and linger:// resources all fail closed under locked + allowed_tiers: [].
+    const tierAAndResourcesRes = await lockedEmptyFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room get,message send",
+      "--mcp-tools",
+      "linger://brief/today,linger://whoami/capabilities,linger://rooms/{roomId}/recent",
+      "--json",
+    ]);
+    expect(tierAAndResourcesRes.code).toBe(0);
+    const tierAAndResourcesBody = JSON.parse(tierAAndResourcesRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(
+      validate(tierAAndResourcesBody),
+      ajv.errorsText(validate.errors),
+    ).toBe(true);
+    expect(tierAAndResourcesBody.preflight_status).toBe("blocked");
+    expect(tierAAndResourcesBody.missing_capabilities).toEqual([
+      "policy:brief today",
+      "policy:room get",
+      "policy:message send",
+      "policy:linger://brief/today",
+      "policy:linger://whoami/capabilities",
+      "policy:linger://rooms/{roomId}/recent",
+    ]);
+
+    // 3. Manifest with ONLY min_tier (no commands) fails closed via aggregate tier check.
+    const minTierManifest = path.join(
+      lockedEmptyFixture.cwd,
+      "min-tier-only.json",
+    );
+    writeFileSync(
+      minTierManifest,
+      JSON.stringify({ ai_native_requirements: { min_tier: "A" } }),
+    );
+    const minTierRes = await lockedEmptyFixture.run([
+      "skills",
+      "preflight",
+      "--manifest",
+      minTierManifest,
+      "--json",
+    ]);
+    expect(minTierRes.code).toBe(0);
+    const minTierBody = JSON.parse(minTierRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(minTierBody.preflight_status).toBe("blocked");
+    expect(minTierBody.missing_capabilities).toEqual(["policy:tier_a"]);
+
+    // 4. Zero-target preflight (e.g. only MCP meta-tool) fails closed under locked/empty policy.
+    const metaOnlyRes = await lockedEmptyFixture.run([
+      "skills",
+      "preflight",
+      "--mcp-tools",
+      "invoke_capability",
+      "--json",
+    ]);
+    expect(metaOnlyRes.code).toBe(0);
+    const metaOnlyBody = JSON.parse(metaOnlyRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(metaOnlyBody.preflight_status).toBe("blocked");
+    expect(metaOnlyBody.missing_capabilities).toEqual(["live_policy"]);
+
+    // 5. Non-locked mode with explicit empty allowed_tiers: [], invalid/unknown entries, or null all fail closed.
+    for (const [label, policyOverride] of [
+      [
+        "default_empty_array",
+        {
+          mode: "default",
+          allowed_tiers: [],
+          read_only_sweep: false,
+          external_taint: false,
+        },
+      ],
+      [
+        "default_invalid_entries",
+        {
+          mode: "default",
+          allowed_tiers: ["", "   ", "unknown"],
+          read_only_sweep: false,
+          external_taint: false,
+        },
+      ],
+      [
+        "default_null_allowed_tiers",
+        {
+          mode: "default",
+          allowed_tiers: null,
+          read_only_sweep: false,
+          external_taint: false,
+        },
+      ],
+      [
+        "locked_omitted_allowed_tiers",
+        {
+          mode: "locked",
+          read_only_sweep: false,
+          external_taint: false,
+        },
+      ],
+      [
+        "locked_even_with_tier_a",
+        {
+          mode: "locked",
+          allowed_tiers: ["tier_a"],
+          read_only_sweep: false,
+          external_taint: false,
+        },
+      ],
+    ] as const) {
+      const fixture = createOnlineFixture({
+        actor: {
+          kind: "anotherme",
+          agent_id: "agent_edge",
+          tenant_id: "tenant_1",
+          task_context: false,
+          sponsor_bound: true,
+        },
+        policy: policyOverride,
+        sandbox_passport: null,
+        output_controls: {
+          supported_flags: ["fields", "compact", "max_tokens"],
+        },
+      });
+      const res = await fixture.run([
+        "skills",
+        "preflight",
+        "--commands",
+        "brief today,room delete",
+        "--mcp-tools",
+        "linger://brief/today",
+        "--json",
+      ]);
+      expect(res.code, label).toBe(0);
+      const body = JSON.parse(res.stdout) as {
+        preflight_status: string;
+        missing_capabilities: string[];
+      };
+      expect(
+        validate(body),
+        `${label}: ${ajv.errorsText(validate.errors)}`,
+      ).toBe(true);
+      expect(body.preflight_status, label).toBe("blocked");
+      expect(body.missing_capabilities, label).toEqual([
+        "policy:brief today",
+        "policy:room delete",
+        "policy:linger://brief/today",
+      ]);
+    }
+
+    // 6. Unlocked legacy payload where allowed_tiers is omitted remains backward-compatible (ready).
+    const legacyUnlockedFixture = createOnlineFixture({
+      actor: {
+        kind: "anotherme",
+        agent_id: "agent_legacy_unlocked",
+        tenant_id: "tenant_1",
+        task_context: false,
+        sponsor_bound: true,
+      },
+      policy: {
+        mode: "default",
+        read_only_sweep: false,
+        external_taint: false,
+      },
+      sandbox_passport: null,
+      output_controls: { supported_flags: ["fields", "compact", "max_tokens"] },
+    });
+    const legacyUnlockedRes = await legacyUnlockedFixture.run([
+      "skills",
+      "preflight",
+      "--commands",
+      "brief today,room update",
+      "--mcp-tools",
+      "linger://brief/today",
+      "--json",
+    ]);
+    expect(legacyUnlockedRes.code).toBe(0);
+    const legacyUnlockedBody = JSON.parse(legacyUnlockedRes.stdout) as {
+      preflight_status: string;
+      missing_capabilities: string[];
+    };
+    expect(validate(legacyUnlockedBody), ajv.errorsText(validate.errors)).toBe(
+      true,
+    );
+    expect(legacyUnlockedBody.preflight_status).toBe("ready");
+    expect(legacyUnlockedBody.missing_capabilities).toEqual([]);
+  });
 });

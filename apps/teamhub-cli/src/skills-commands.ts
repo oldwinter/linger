@@ -173,6 +173,13 @@ const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, string>> = {
   C: "tier_c",
 };
 
+const VALID_LIVE_POLICY_KEYS = new Set<string>([
+  "tier_a",
+  "tier_b",
+  "tier_c",
+  "legacy",
+]);
+
 function resolveLivePolicyKey(command: string, tier: CommandTier): string {
   if (LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS.has(command)) {
     return "legacy";
@@ -1175,13 +1182,40 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               );
             }
 
-            const allowedTiers = new Set<string>(
-              whoami.policy?.allowed_tiers ?? [],
-            );
-            const readOnlySweep = whoami.policy?.read_only_sweep === true;
-            const externalTaint = whoami.policy?.external_taint === true;
+            const livePolicy = whoami.policy as
+              | {
+                  readonly mode?: unknown;
+                  readonly allowed_tiers?: unknown;
+                  readonly read_only_sweep?: unknown;
+                  readonly external_taint?: unknown;
+                }
+              | undefined;
+            const rawPolicyMode =
+              typeof livePolicy?.mode === "string"
+                ? livePolicy.mode.trim().toLowerCase()
+                : undefined;
+            const isLockedMode = rawPolicyMode === "locked";
+            const rawAllowedTiers = livePolicy?.allowed_tiers;
+            const hasExplicitAllowedTiers = rawAllowedTiers !== undefined;
+            const allowedTiers = new Set<string>();
+            if (Array.isArray(rawAllowedTiers)) {
+              for (const tierEntry of rawAllowedTiers) {
+                if (typeof tierEntry !== "string") continue;
+                const normalizedTier = tierEntry.trim().toLowerCase();
+                if (VALID_LIVE_POLICY_KEYS.has(normalizedTier)) {
+                  allowedTiers.add(normalizedTier);
+                }
+              }
+            }
+            const readOnlySweep =
+              livePolicy?.read_only_sweep === true ||
+              rawPolicyMode === "read_only_sweep";
+            const externalTaint = livePolicy?.external_taint === true;
             const actorKind = whoami.actor?.kind ?? "general";
             const taskContext = whoami.actor?.task_context === true;
+            const emptyOrLockedPolicy =
+              isLockedMode ||
+              (hasExplicitAllowedTiers && allowedTiers.size === 0);
 
             let policyBlockedCount = 0;
             for (const entry of resolvedPolicyTargets) {
@@ -1189,23 +1223,37 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 ? `Resource "${entry.target}" (backed by "${entry.command}")`
                 : `Command "${entry.command}"`;
               const policyKey = entry.livePolicyKey;
+              const blockedByLockedMode = isLockedMode;
+              const blockedByReadOnlySweep =
+                readOnlySweep && entry.tier !== "A";
+              const blockedByAllowedTiers =
+                hasExplicitAllowedTiers && !allowedTiers.has(policyKey);
               if (
-                (readOnlySweep && entry.tier !== "A") ||
-                (allowedTiers.size > 0 && !allowedTiers.has(policyKey))
+                blockedByLockedMode ||
+                blockedByReadOnlySweep ||
+                blockedByAllowedTiers
               ) {
                 policyBlockedCount += 1;
+                let reason: string;
+                if (blockedByLockedMode) {
+                  reason =
+                    hasExplicitAllowedTiers && allowedTiers.size === 0
+                      ? `Live policy mode "locked" with empty allowed_tiers blocks ${label.toLowerCase()}.`
+                      : `Live policy mode "locked" blocks ${label.toLowerCase()}.`;
+                } else if (blockedByReadOnlySweep) {
+                  reason = `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`;
+                } else if (hasExplicitAllowedTiers && allowedTiers.size === 0) {
+                  reason = `Effective policy allowed_tiers permits no capabilities and blocks ${label.toLowerCase()}.`;
+                } else if (policyKey === "legacy") {
+                  reason = `Effective policy does not allow legacy action ${label.toLowerCase()}.`;
+                } else {
+                  reason = `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`;
+                }
                 checks.push({
                   category: "live_policy",
                   target: entry.target,
                   status: "fail",
-                  reason: sanitizeSingleLine(
-                    readOnlySweep
-                      ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`
-                      : policyKey === "legacy"
-                        ? `Effective policy does not allow legacy action ${label.toLowerCase()}.`
-                        : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
-                    MAX_CHECK_REASON_LEN,
-                  ),
+                  reason: sanitizeSingleLine(reason, MAX_CHECK_REASON_LEN),
                   next_action: "check_capabilities",
                 });
                 missingCapabilities.push(
@@ -1278,26 +1326,55 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             if (
               requiredLiveTier !== null &&
               policyBlockedCount === 0 &&
-              ((readOnlySweep && requiredLiveTier !== "A") ||
+              (isLockedMode ||
+                (readOnlySweep && requiredLiveTier !== "A") ||
                 (externalTaint && requiredLiveTier !== "A") ||
-                (allowedTiers.size > 0 &&
+                (hasExplicitAllowedTiers &&
                   !allowedTiers.has(TIER_TO_POLICY_KEY[requiredLiveTier])))
             ) {
               policyBlockedCount += 1;
+              let reason: string;
+              if (isLockedMode) {
+                reason =
+                  hasExplicitAllowedTiers && allowedTiers.size === 0
+                    ? `Live policy mode "locked" with empty allowed_tiers blocks required Tier ${requiredLiveTier}.`
+                    : `Live policy mode "locked" blocks required Tier ${requiredLiveTier}.`;
+              } else if (readOnlySweep && requiredLiveTier !== "A") {
+                reason = `Current policy mode read_only_sweep blocks required Tier ${requiredLiveTier}.`;
+              } else if (externalTaint && requiredLiveTier !== "A") {
+                reason = `External non-Owner taint (external_taint) blocks required Tier ${requiredLiveTier}.`;
+              } else if (hasExplicitAllowedTiers && allowedTiers.size === 0) {
+                reason = `Effective policy allowed_tiers permits no capabilities and blocks required Tier ${requiredLiveTier}.`;
+              } else {
+                reason = `Effective policy does not allow required Tier ${requiredLiveTier}.`;
+              }
               checks.push({
                 category: "live_policy",
                 target: `tier_${requiredLiveTier.toLowerCase()}`,
                 status: "fail",
-                reason: readOnlySweep
-                  ? `Current policy mode read_only_sweep blocks required Tier ${requiredLiveTier}.`
-                  : externalTaint && requiredLiveTier !== "A"
-                    ? `External non-Owner taint (external_taint) blocks required Tier ${requiredLiveTier}.`
-                    : `Effective policy does not allow required Tier ${requiredLiveTier}.`,
+                reason: sanitizeSingleLine(reason, MAX_CHECK_REASON_LEN),
                 next_action: "check_capabilities",
               });
               missingCapabilities.push(
                 `policy:tier_${requiredLiveTier.toLowerCase()}`,
               );
+            }
+
+            if (policyBlockedCount === 0 && emptyOrLockedPolicy) {
+              policyBlockedCount += 1;
+              checks.push({
+                category: "live_policy",
+                target: "whoami/capabilities",
+                status: "fail",
+                reason: sanitizeSingleLine(
+                  isLockedMode
+                    ? 'Live policy mode "locked" blocks capability execution.'
+                    : "Effective policy allowed_tiers permits no capabilities.",
+                  MAX_CHECK_REASON_LEN,
+                ),
+                next_action: "check_capabilities",
+              });
+              missingCapabilities.push("live_policy");
             }
 
             if (policyBlockedCount === 0) {
@@ -1306,7 +1383,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 target: "whoami/capabilities",
                 status: "ok",
                 reason: sanitizeSingleLine(
-                  `Live policy mode "${whoami.policy?.mode ?? "default"}" permits requested capabilities.`,
+                  `Live policy mode "${typeof livePolicy?.mode === "string" && livePolicy.mode.trim() ? livePolicy.mode.trim() : "default"}" permits requested capabilities.`,
                   MAX_CHECK_REASON_LEN,
                 ),
               });

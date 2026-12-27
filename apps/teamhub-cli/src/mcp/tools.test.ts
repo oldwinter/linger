@@ -1306,4 +1306,398 @@ describe("MCP progressive discovery and governed invocation", () => {
       expect(budgetedBody).toBeTruthy();
     }
   });
+
+  it("parses option values and -- terminators accurately without forging dry_run or letting -- swallow MCP flags (#2796)", async () => {
+    const receivedBodies: Array<{
+      url: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const { callTool, fetcher } = createConfiguredServer(async (url, init) => {
+      const urlText = requestUrlText(url);
+      const body = JSON.parse(
+        init?.body == null ? "{}" : requestBodyText(init.body),
+      ) as Record<string, unknown>;
+      receivedBodies.push({ url: urlText, body });
+
+      const bodyRoomId =
+        typeof body.room_id === "string" ? body.room_id : "room_one";
+      const bodyName = typeof body.name === "string" ? body.name : "";
+
+      if (urlText.endsWith("/api/agent/v1/rooms/update")) {
+        if (body.dry_run === true) {
+          return Response.json({
+            dry_run: true,
+            action: "room.update",
+            tier: "B",
+            requires_confirmation: false,
+            affected_count: 1,
+            expected_state_version: "roomupd1:dryplan123",
+            risk_flags: ["metadata_change"],
+            frozen_diff: {
+              resource_type: "room",
+              target_id: bodyRoomId,
+              summary: `Rename room to ${bodyName}`,
+              changes: [
+                {
+                  field: "name",
+                  before: "Old",
+                  after: bodyName,
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          id: bodyRoomId,
+          tenant_id: "tenant_1",
+          name: bodyName || "Unnamed",
+          kind: "room",
+          archived: false,
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-12-27T00:00:00Z",
+        });
+      }
+      if (urlText.endsWith("/api/agent/v1/rooms/delete")) {
+        if (body.dry_run === true) {
+          return Response.json({
+            dry_run: true,
+            action: "room.delete",
+            tier: "C",
+            requires_confirmation: true,
+            affected_count: 1,
+            expected_state_version: "roomv1:delplan456",
+            risk_flags: ["destructive", "irreversible"],
+            frozen_diff: {
+              resource_type: "room",
+              target_id: bodyRoomId,
+              summary: "Plan room deletion",
+              changes: [],
+            },
+          });
+        }
+        throw new Error("Expected dry_run: true for room delete dry-run test");
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    const getReceipt = (raw: JsonRpcResponse): Record<string, unknown> =>
+      (
+        raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt!;
+
+    // 1. Exact #2796 PoC: `--dry-run` as value of `--name` must NOT forge action_receipt.dry_run.
+    const spoofedDryRunValue = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+    });
+    expect(spoofedDryRunValue.isError).toBe(false);
+    expect(spoofedDryRunValue.parsed.name).toBe("--dry-run");
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      name: "--dry-run",
+    });
+    expect(receivedBodies.at(-1)?.body.dry_run).toBeUndefined();
+    expect(getReceipt(spoofedDryRunValue.raw)).toMatchObject({
+      command: "room update",
+      dry_run: false,
+      outcome: "succeeded",
+      exit_code: 0,
+    });
+
+    // 2. Explicit `dry_run: false` alongside `--name --dry-run` must NOT conflict.
+    const explicitFalseDryRun = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+      dry_run: false,
+    });
+    expect(explicitFalseDryRun.isError).toBe(false);
+    expect(explicitFalseDryRun.parsed.name).toBe("--dry-run");
+    expect(getReceipt(explicitFalseDryRun.raw).dry_run).toBe(false);
+
+    // 3. Explicit `dry_run: true` alongside `--name --dry-run` MUST inject real `--dry-run`.
+    const realDryRunWithFlagName = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+      dry_run: true,
+    });
+    expect(realDryRunWithFlagName.isError).toBe(false);
+    expect(realDryRunWithFlagName.parsed.dry_run).toBe(true);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      name: "--dry-run",
+      dry_run: true,
+    });
+    expect(getReceipt(realDryRunWithFlagName.raw).dry_run).toBe(true);
+
+    // 4. Genuine `--dry-run` flag in `args` sets `action_receipt.dry_run: true`.
+    const genuineFlagDryRun = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "Plan Name", "--dry-run"],
+    });
+    expect(genuineFlagDryRun.isError).toBe(false);
+    expect(genuineFlagDryRun.parsed.dry_run).toBe(true);
+    expect(getReceipt(genuineFlagDryRun.raw).dry_run).toBe(true);
+
+    // 5. `--dry-run` placed after `--` is a positional argument, NOT a dry-run flag.
+    const dryRunAfterTerminator = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--name", "After Dash", "--", "--dry-run"],
+    });
+    expect(dryRunAfterTerminator.isError).toBe(false);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "--dry-run",
+      name: "After Dash",
+    });
+    expect(receivedBodies.at(-1)?.body.dry_run).toBeUndefined();
+    expect(getReceipt(dryRunAfterTerminator.raw).dry_run).toBe(false);
+
+    // 6. Option values `--json`, `--help`, and `--file=-` on `--name` are values, not flags.
+    for (const specialName of ["--json", "--help", "--file=-"]) {
+      const res = await callTool("invoke_capability", {
+        command: "room update",
+        args: ["room_one", "--name", specialName],
+      });
+      expect(res.isError, specialName).toBe(false);
+      expect(res.parsed.name, specialName).toBe(specialName);
+      expect(res.parsed.id, specialName).toBe("room_one");
+      expect(getReceipt(res.raw).dry_run, specialName).toBe(false);
+    }
+
+    // 7. MCP-managed flags (`--dry-run`, `--fields`, `--compact`, `--expected-version`, `--json`)
+    // are injected strictly BEFORE `--` terminator (including leading-dash positionals).
+    const deleteBeforeTerminator = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["--", "room_one"],
+      dry_run: true,
+    });
+    expect(deleteBeforeTerminator.isError).toBe(false);
+    expect(deleteBeforeTerminator.parsed.dry_run).toBe(true);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      dry_run: true,
+    });
+    expect(getReceipt(deleteBeforeTerminator.raw).dry_run).toBe(true);
+
+    const updateBeforeTerminator = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--name", "Renamed", "--", "-room-leading-dash"],
+      dry_run: true,
+      expected_version: "roomupd1:dryplan123",
+      fields: "action,expected_state_version",
+      compact: true,
+    });
+    expect(updateBeforeTerminator.isError).toBe(false);
+    expect(updateBeforeTerminator.parsed).toEqual({
+      action: "room.update",
+      expected_state_version: "roomupd1:dryplan123",
+    });
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "-room-leading-dash",
+      name: "Renamed",
+      dry_run: true,
+      expected_state_version: "roomupd1:dryplan123",
+    });
+    expect(getReceipt(updateBeforeTerminator.raw).dry_run).toBe(true);
+
+    // 8. `room update` with `args: ["--", "room_one"], dry_run: true` parses `--dry-run` & `--json`
+    // BEFORE `--`, so CLI sees 1 positional and returns structured JSON error for missing `--name`
+    // (NOT "got 3 positional arguments" in human text) with zero HTTP calls.
+    const callsBeforeValidationErrors = fetcher.mock.calls.length;
+    const missingUpdateField = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--", "room_one"],
+      dry_run: true,
+    });
+    expect(missingUpdateField.isError).toBe(true);
+    expect(missingUpdateField.parsed.code).toBe("invalid_input");
+    expect(String(missingUpdateField.parsed.message)).toContain("--name");
+
+    // 9. Dangling `--name` with `dry_run: true` must fail cleanly without swallowing `--dry-run`.
+    const danglingOption = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name"],
+      dry_run: true,
+    });
+    expect(danglingOption.isError).toBe(true);
+    expect(danglingOption.parsed.code).toBe("usage");
+    expect(String(danglingOption.parsed.message)).toContain("--name");
+
+    // 10. Unsupported `--dry-run` command must keep `action_receipt.dry_run: false`.
+    const unsupportedDryRunParam = await callTool("invoke_capability", {
+      command: "brief today",
+      dry_run: true,
+    });
+    expect(unsupportedDryRunParam.isError).toBe(true);
+    expect(getReceipt(unsupportedDryRunParam.raw).dry_run).toBe(false);
+
+    const unsupportedDryRunFlag = await callTool("invoke_capability", {
+      command: "brief today",
+      args: ["--dry-run"],
+    });
+    expect(unsupportedDryRunFlag.isError).toBe(true);
+    expect(getReceipt(unsupportedDryRunFlag.raw).dry_run).toBe(false);
+
+    // 11. `events tail` bounds placed after `--` must NOT bypass the MCP bound guard.
+    const eventsAfterTerminator = await callTool("invoke_capability", {
+      command: "events tail",
+      args: ["--", "--max-events", "5", "--timeout", "5s"],
+    });
+    expect(eventsAfterTerminator.isError).toBe(true);
+    expect(eventsAfterTerminator.parsed.code).toBe("invalid_input");
+
+    expect(fetcher).toHaveBeenCalledTimes(callsBeforeValidationErrors);
+  });
+
+  it("rejects conflicting or duplicate MCP-managed flags between args and top-level parameters (#2796)", async () => {
+    const { server, fetcher } = createConfiguredServer(async () => {
+      throw new Error("Conflicting flag calls must fail before network I/O");
+    });
+
+    const invalidCases: ReadonlyArray<Record<string, unknown>> = [
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--dry-run"],
+        dry_run: false,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--compact"],
+        compact: false,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--fields", "id"],
+        fields: "name",
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--max-tokens", "128"],
+        max_tokens: 256,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--expected-version", "roomupd1:a"],
+        expected_version: "roomupd1:b",
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--json=false"],
+      },
+    ];
+
+    for (const toolArgs of invalidCases) {
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "tools/call",
+          params: { name: "invoke_capability", arguments: toolArgs },
+        }),
+      )) as JsonRpcResponse;
+      expect("error" in raw, JSON.stringify(toolArgs)).toBe(true);
+      if ("error" in raw) {
+        expect(raw.error.code, JSON.stringify(toolArgs)).toBe(
+          JSONRPC_ERROR.INVALID_PARAMS,
+        );
+      }
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("preserves Tier C exit-6 approval_required request_id and suggested_tool when --json is an option value or fields/max_tokens trim stdout (#2796)", async () => {
+    const receivedBodies: Record<string, unknown>[] = [];
+    const longSummary =
+      "Permanently delete room_one and all associated room history metadata for quarterly compliance cleanup after sponsor confirmation.";
+    const { callTool } = createConfiguredServer(async (url, init) => {
+      expect(requestUrlText(url)).toBe(
+        "https://teamhub.test/api/agent/v1/rooms/delete",
+      );
+      receivedBodies.push(
+        JSON.parse(
+          init?.body == null ? "{}" : requestBodyText(init.body),
+        ) as Record<string, unknown>,
+      );
+      return Response.json({
+        status: "pending_confirmation",
+        approval_request_id: "dec_tierc_0123456789",
+        room_id: "room_one",
+        message_id: "msg_confirm_tierc_1",
+        expires_at: "2026-12-27T08:00:00Z",
+        action_code: "room.delete",
+        action_summary: longSummary,
+      });
+    });
+
+    const expectedApprovalPayload = {
+      status: "approval_required",
+      exit_code: 6,
+      request_id: "dec_tierc_0123456789",
+      action: "room.delete",
+      summary: longSummary,
+      next_action: "wait_for_approval",
+      suggested_tool: {
+        name: "invoke_capability",
+        arguments: {
+          command: "wait approval",
+          args: ["dec_tierc_0123456789", "--timeout", "10m"],
+        },
+      },
+    };
+
+    // 1. Exact #2796 PoC: `--rationale --json` must still inject real `--json` and emit full approval_required.
+    const jsonAsValue = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one", "--rationale", "--json"],
+    });
+    expect(jsonAsValue.isError).toBe(false);
+    expect(jsonAsValue.parsed).toEqual(expectedApprovalPayload);
+    expect(receivedBodies.at(-1)).toMatchObject({
+      room_id: "room_one",
+      rationale: "--json",
+    });
+
+    // 2. Exact #2796 PoC: `fields: "status"` strips approval_request_id from stdout,
+    //    but MCP bridge must still extract request_id & suggested_tool from unprojected payload.
+    const withFieldsProjection = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+      fields: "status",
+    });
+    expect(withFieldsProjection.isError).toBe(false);
+    expect(withFieldsProjection.parsed).toEqual(expectedApprovalPayload);
+
+    // 3. Exact #2796 PoC: tight `max_tokens: 64` trims stdout,
+    //    but MCP bridge must still extract full request_id & suggested_tool.
+    const withTightBudget = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+      max_tokens: 64,
+    });
+    expect(withTightBudget.isError).toBe(false);
+    expect(withTightBudget.parsed).toEqual(expectedApprovalPayload);
+
+    // 4. Combined edge case: `--rationale --json` + `--fields status` in args + `compact: true` + `--` terminator.
+    const combined = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["--rationale", "--json", "--fields", "status", "--", "room_one"],
+      compact: true,
+    });
+    expect(combined.isError).toBe(false);
+    expect(combined.parsed).toEqual(expectedApprovalPayload);
+    expect(
+      (
+        combined.raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt,
+    ).toMatchObject({
+      command: "room delete",
+      tier: "C",
+      dry_run: false,
+      outcome: "approval_required",
+      exit_code: 6,
+    });
+  });
 });
