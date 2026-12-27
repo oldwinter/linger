@@ -3387,3 +3387,829 @@ func TestOMLXDrainFencedBackendLoadStaysStrictlyWithinTotalDeadline(t *testing.T
 		}
 	})
 }
+
+func TestOMLXDelayedCancelUnloadFencesMarkerAndRetry(t *testing.T) {
+	for _, legacyMode := range []string{"failed", "committed"} {
+		t.Run("delayed_server_"+legacyMode+"_legacy_row", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			var (
+				mu            sync.Mutex
+				loaded        bool
+				loadPosts     int
+				unloadPosts   int
+				legacyState   = "empty"
+				unloadEntered = make(chan struct{})
+				unloadRelease = make(chan struct{})
+			)
+			markUnloadEntered := sync.OnceFunc(func() { close(unloadEntered) })
+			releaseUnload := sync.OnceFunc(func() { close(unloadRelease) })
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/health":
+					_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+				case r.URL.Path == "/admin/api/activity":
+					_, _ = fmt.Fprint(w, `{"active_requests":0}`)
+				case strings.HasSuffix(r.URL.Path, "/load"):
+					if strings.Contains(r.URL.Path, "Sibling") {
+						w.WriteHeader(http.StatusOK)
+						_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+						return
+					}
+					mu.Lock()
+					loadPosts++
+					n := loadPosts
+					if n > 1 {
+						loaded = true
+					}
+					mu.Unlock()
+					if n == 1 {
+						w.WriteHeader(http.StatusAccepted)
+						_, _ = fmt.Fprint(w, `{}`)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+				case strings.HasSuffix(r.URL.Path, "/unload"):
+					// Intentionally ignore r.Context().Done() to emulate a delayed
+					// server finishing the unload after AsyncLoadTimeout expired.
+					markUnloadEntered()
+					<-unloadRelease
+					mu.Lock()
+					unloadPosts++
+					loaded = false
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprint(w, `{}`)
+				case r.URL.Path == "/v1/models/status", r.URL.Path == "/admin/api/models":
+					w.WriteHeader(http.StatusNotFound)
+				case r.URL.Path == "/v1/models":
+					mu.Lock()
+					mode := legacyState
+					mu.Unlock()
+					switch mode {
+					case "failed":
+						_, _ = fmt.Fprint(w, `{"data":[{"id":"fake/DelayedCancel","status":"failed"}]}`)
+					case "committed":
+						_, _ = fmt.Fprint(w, `{"data":[{"id":"fake/DelayedCancel","loaded":true,"is_loading":false}]}`)
+					default:
+						_, _ = fmt.Fprint(w, `{"data":[]}`)
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			defer releaseUnload()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+				AsyncLoadTimeout: 60 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+			b.mu.Lock()
+			b.loadPollInterval = 10 * time.Millisecond
+			b.mu.Unlock()
+
+			const modelID = "fake/DelayedCancel"
+			if err := b.LoadModel(ctx, modelID); !errors.Is(err, errOMLXStatusUnsupported) {
+				t.Fatalf("initial LoadModel = %v, want errOMLXStatusUnsupported", err)
+			}
+			select {
+			case <-unloadEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("delayed cancel-unload POST never reached server")
+			}
+			waitFor(t, "tracker expired after AsyncLoadTimeout", func() bool {
+				return !b.PendingAsyncLoad(modelID)
+			})
+			waitForZeroAsyncLoadTrackers(t)
+			gen, _ := b.ProcessGenerationAndExited()
+			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
+				t.Fatal("expected unconfirmed marker after tracker timeout")
+			}
+
+			// Flip legacy listing to failed or committed while the earlier
+			// cancel-unload POST is still delayed on the server: neither Snapshot
+			// nor a retry LoadModel may clear the marker or report loaded=true.
+			mu.Lock()
+			legacyState = legacyMode
+			mu.Unlock()
+
+			if _, _, err := b.Snapshot(ctx, time.Now()); err != nil {
+				t.Fatalf("Snapshot while cancel-unload delayed: %v", err)
+			}
+			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
+				t.Fatal("Snapshot cleared unconfirmed marker while cancel-unload POST was still in flight")
+			}
+			if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+				t.Fatalf("retry LoadModel while cancel-unload delayed = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+			}
+			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
+				t.Fatal("retry LoadModel cleared unconfirmed marker while cancel-unload POST was still in flight")
+			}
+			if err := b.LoadModel(ctx, "fake/Sibling"); err != nil {
+				t.Fatalf("sibling LoadModel blocked by unrelated cancel-unload: %v", err)
+			}
+
+			// Let the delayed cancel-unload POST finish on the server.
+			releaseUnload()
+			waitFor(t, "delayed cancel-unload settled", func() bool {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return !b.hasPendingCancelUnloadLocked(modelID, modelID, gen)
+			})
+
+			// Once the delayed unload has landed, confirm terminal failure on the
+			// server and verify a fresh retry loads cleanly and stays loaded.
+			mu.Lock()
+			legacyState = "failed"
+			mu.Unlock()
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("post-settle retry LoadModel = %v, want nil", err)
+			}
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			finalLoaded := loaded
+			gotLoadPosts := loadPosts
+			gotUnloadPosts := unloadPosts
+			mu.Unlock()
+			if !finalLoaded || gotLoadPosts != 2 || gotUnloadPosts != 1 {
+				t.Fatalf("after post-settle retry: finalLoaded=%v loadPosts=%d unloadPosts=%d, want true, 2, 1", finalLoaded, gotLoadPosts, gotUnloadPosts)
+			}
+		})
+	}
+
+	t.Run("delayed_server_client_timeout_keeps_fence_after_lost_unload_response", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var (
+			mu            sync.Mutex
+			loaded        bool
+			loadPosts     int
+			legacyState   = "empty"
+			unloadEntered = make(chan struct{})
+			unloadRelease = make(chan struct{})
+		)
+		markUnloadEntered := sync.OnceFunc(func() { close(unloadEntered) })
+		releaseUnload := sync.OnceFunc(func() { close(unloadRelease) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				mu.Lock()
+				loadPosts++
+				n := loadPosts
+				if n > 1 {
+					loaded = true
+				}
+				mu.Unlock()
+				if n == 1 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			case strings.HasSuffix(r.URL.Path, "/unload"):
+				markUnloadEntered()
+				<-unloadRelease
+				mu.Lock()
+				loaded = false
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/v1/models/status", r.URL.Path == "/admin/api/models":
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/v1/models":
+				mu.Lock()
+				mode := legacyState
+				mu.Unlock()
+				if mode == "failed" {
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"fake/LostUnload","status":"failed"}]}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"data":[]}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer releaseUnload()
+
+		// RequestTimeout (90ms) expires BEFORE unloadRelease unblocks the server:
+		// the unload POST was dispatched, its HTTP response was lost, and the
+		// server may still execute it later.
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+			RequestTimeout:   90 * time.Millisecond,
+			AsyncLoadTimeout: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		const modelID = "fake/LostUnload"
+		if err := b.LoadModel(ctx, modelID); !errors.Is(err, errOMLXStatusUnsupported) {
+			t.Fatalf("initial LoadModel = %v, want errOMLXStatusUnsupported", err)
+		}
+		select {
+		case <-unloadEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancel-unload POST never reached server")
+		}
+		waitFor(t, "tracker expired", func() bool {
+			return !b.PendingAsyncLoad(modelID)
+		})
+		waitForZeroAsyncLoadTrackers(t)
+		// Wait past client RequestTimeout (90ms) so postModelUnloadBounded returns
+		// with dispatched=true, err=DeadlineExceeded while server still holds /unload.
+		time.Sleep(130 * time.Millisecond)
+
+		mu.Lock()
+		legacyState = "failed"
+		mu.Unlock()
+		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("retry after lost cancel-unload response = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		releaseUnload()
+		mu.Lock()
+		gotLoads := loadPosts
+		gotLoaded := loaded
+		mu.Unlock()
+		if gotLoads != 1 || gotLoaded {
+			t.Fatalf("unexpected retry while lost cancel-unload pending: loadPosts=%d loaded=%v", gotLoads, gotLoaded)
+		}
+	})
+
+	t.Run("non_cooperative_transport_delayed_cancel_unload", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var (
+			mu          sync.Mutex
+			loaded      bool
+			loadPosts   int
+			unloadPosts int
+			legacyState = "empty"
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				mu.Lock()
+				loadPosts++
+				n := loadPosts
+				if n > 1 {
+					loaded = true
+				}
+				mu.Unlock()
+				if n == 1 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			case strings.HasSuffix(r.URL.Path, "/unload"):
+				mu.Lock()
+				unloadPosts++
+				loaded = false
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/v1/models/status", r.URL.Path == "/admin/api/models":
+				w.WriteHeader(http.StatusNotFound)
+			case r.URL.Path == "/v1/models":
+				mu.Lock()
+				mode := legacyState
+				mu.Unlock()
+				switch mode {
+				case "failed":
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"fake/NonCoopUnload","status":"failed"}]}`)
+				case "committed":
+					_, _ = fmt.Fprint(w, `{"data":[{"id":"fake/NonCoopUnload","loaded":true,"is_loading":false}]}`)
+				default:
+					_, _ = fmt.Fprint(w, `{"data":[]}`)
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+			AsyncLoadTimeout: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		unloadBlocked := make(chan struct{})
+		unloadRelease := make(chan struct{})
+		markBlocked := sync.OnceFunc(func() { close(unloadBlocked) })
+		releaseTransport := sync.OnceFunc(func() { close(unloadRelease) })
+		defer releaseTransport()
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/unload") {
+					// Intentionally ignore r.Context().Done() and deliver the unload
+					// POST only after releaseTransport fires.
+					markBlocked()
+					<-unloadRelease
+					fwdReq := r.Clone(context.Background())
+					return baseTransport.RoundTrip(fwdReq)
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		const modelID = "fake/NonCoopUnload"
+		if err := b.LoadModel(ctx, modelID); !errors.Is(err, errOMLXStatusUnsupported) {
+			t.Fatalf("initial LoadModel = %v, want errOMLXStatusUnsupported", err)
+		}
+		select {
+		case <-unloadBlocked:
+		case <-time.After(3 * time.Second):
+			t.Fatal("non-cooperative transport never intercepted cancel-unload POST")
+		}
+		waitFor(t, "tracker expired while transport held unload", func() bool {
+			return !b.PendingAsyncLoad(modelID)
+		})
+		waitForZeroAsyncLoadTrackers(t)
+		gen, _ := b.ProcessGenerationAndExited()
+
+		for _, mode := range []string{"failed", "committed"} {
+			mu.Lock()
+			legacyState = mode
+			mu.Unlock()
+			if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+				t.Fatalf("retry under %s legacy row while transport held unload = %v, want ErrOMLXAsyncLoadUnconfirmed", mode, err)
+			}
+			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
+				t.Fatalf("marker cleared under %s legacy row while transport held unload", mode)
+			}
+		}
+
+		releaseTransport()
+		waitFor(t, "non-cooperative cancel-unload settled", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return !b.hasPendingCancelUnloadLocked(modelID, modelID, gen)
+		})
+
+		mu.Lock()
+		legacyState = "failed"
+		mu.Unlock()
+		if err := b.LoadModel(ctx, modelID); err != nil {
+			t.Fatalf("retry after non-cooperative unload settled = %v, want nil", err)
+		}
+		mu.Lock()
+		finalLoaded := loaded
+		gotLoads := loadPosts
+		gotUnloads := unloadPosts
+		mu.Unlock()
+		if !finalLoaded || gotLoads != 2 || gotUnloads != 1 {
+			t.Fatalf("post-settle state: finalLoaded=%v loadPosts=%d unloadPosts=%d, want true, 2, 1", finalLoaded, gotLoads, gotUnloads)
+		}
+	})
+}
+
+func TestOMLXExternalStopDuringPreLoadSettingsPutLeavesNoUnconfirmedMarker(t *testing.T) {
+	t.Run("stop_during_qwen35_settings_put_allows_idle_retries", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		var (
+			settingsCalls atomic.Int32
+			loadPosts     atomic.Int32
+			loaded        atomic.Bool
+		)
+		settingsEntered := make(chan struct{})
+		settingsRelease := make(chan struct{})
+		markSettings := sync.OnceFunc(func() { close(settingsEntered) })
+		releaseSettings := sync.OnceFunc(func() { close(settingsRelease) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				settingsCalls.Add(1)
+				markSettings()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-settingsRelease:
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{}`)
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				loadPosts.Add(1)
+				loaded.Store(true)
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+			case strings.HasSuffix(r.URL.Path, "/unload"):
+				loaded.Store(false)
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{}`)
+			case r.URL.Path == "/v1/models/status":
+				_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/Qwen3.5-9B-MLX-4bit","loaded":%t,"is_loading":false}]}`, loaded.Load())
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer releaseSettings()
+
+		// External (unmanaged) backend with darwin/arm64 platform override so the
+		// Qwen3.5 pre-load settings PUT path runs deterministically on every OS.
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.mu.Unlock()
+
+		const modelID = "fake/Qwen3.5-9B-MLX-4bit"
+		firstErrCh := make(chan error, 1)
+		go func() { firstErrCh <- b.LoadModel(ctx, modelID) }()
+
+		select {
+		case <-settingsEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("pre-load Qwen3.5 settings PUT never started")
+		}
+		if got := loadPosts.Load(); got != 0 {
+			t.Fatalf("loadPosts before Stop during settings PUT = %d, want 0", got)
+		}
+
+		stopStart := time.Now()
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("external Stop: %v", err)
+		}
+		select {
+		case firstErr := <-firstErrCh:
+			if !errors.Is(firstErr, errOMLXGenerationChanged) {
+				t.Fatalf("first LoadModel err = %v, want errOMLXGenerationChanged", firstErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("LoadModel did not abort promptly when external Stop fired during settings PUT")
+		}
+		if elapsed := time.Since(stopStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("Stop during settings PUT took %v to abort LoadModel, want prompt cancellation", elapsed)
+		}
+		if got := loadPosts.Load(); got != 0 {
+			t.Fatalf("loadPosts after Stop during settings PUT = %d, want 0", got)
+		}
+		if b.hasUnconfirmedAsyncLoadTimeout(modelID, 0) {
+			t.Fatal("external Stop during pre-load settings PUT spuriously recorded unconfirmed marker")
+		}
+		if b.PendingAsyncLoad(modelID) {
+			t.Fatal("PendingAsyncLoad remained true after external Stop during settings PUT")
+		}
+		if got := settingsCalls.Load(); got != 1 {
+			t.Fatalf("settingsCalls = %d, want 1", got)
+		}
+
+		// Three idle retries must all succeed starting from the very first retry.
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("idle retry #%d LoadModel = %v, want nil", attempt, err)
+			}
+			if !loaded.Load() {
+				t.Fatalf("idle retry #%d did not load model", attempt)
+			}
+			if err := b.UnloadModel(ctx, modelID); err != nil {
+				t.Fatalf("idle retry #%d UnloadModel = %v, want nil", attempt, err)
+			}
+		}
+		if got := loadPosts.Load(); got != 3 {
+			t.Fatalf("loadPosts after 3 idle retries = %d, want 3", got)
+		}
+	})
+
+	t.Run("stop_after_load_post_dispatched_preserves_unconfirmed_marker", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		var (
+			loadPosts atomic.Int32
+			committed atomic.Bool
+		)
+		loadEntered := make(chan struct{})
+		loadRelease := make(chan struct{})
+		markLoadEntered := sync.OnceFunc(func() { close(loadEntered) })
+		releaseLoad := sync.OnceFunc(func() { close(loadRelease) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				loadPosts.Add(1)
+				markLoadEntered()
+				<-loadRelease
+				w.WriteHeader(http.StatusAccepted)
+			case strings.HasSuffix(r.URL.Path, "/unload"):
+				committed.Store(false)
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/v1/models/status":
+				_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/Qwen3.5-Dispatched","loaded":%t,"is_loading":false}]}`, committed.Load())
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer releaseLoad()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.mu.Unlock()
+
+		const modelID = "fake/Qwen3.5-Dispatched"
+		loadErrCh := make(chan error, 1)
+		go func() { loadErrCh <- b.LoadModel(ctx, modelID) }()
+
+		select {
+		case <-loadEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("load POST never reached server")
+		}
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("external Stop after load POST dispatched: %v", err)
+		}
+		if err := <-loadErrCh; !errors.Is(err, errOMLXGenerationChanged) {
+			t.Fatalf("LoadModel err = %v, want errOMLXGenerationChanged", err)
+		}
+		if loadPosts.Load() != 1 {
+			t.Fatalf("loadPosts = %d, want 1", loadPosts.Load())
+		}
+		if !b.hasUnconfirmedAsyncLoadTimeout(modelID, 0) {
+			t.Fatal("external Stop after load POST dispatched failed to record unconfirmed marker")
+		}
+		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("retry while dispatched load unconfirmed = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		if err := b.UnloadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+			t.Fatalf("unload while dispatched load unconfirmed = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+		}
+		releaseLoad()
+		committed.Store(true)
+		if err := b.UnloadModel(ctx, modelID); err != nil {
+			t.Fatalf("UnloadModel after commit = %v, want nil", err)
+		}
+	})
+}
+
+func TestOMLXUncooperativePollTransportCapsBlockedGetsAcrossTrackerExpiries(t *testing.T) {
+	t.Run("six_serial_expiries_cap_blocked_gets_at_one", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var loadPosts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				loadPosts.Add(1)
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprint(w, `{}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+			AsyncLoadTimeout: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		var (
+			confirmNextFailed atomic.Bool
+			totalBlockedGets  atomic.Int32
+			activeBlockedGets atomic.Int32
+		)
+		releaseBlocked := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseBlocked) })
+		defer releaseOnce()
+
+		b.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/models/status" {
+					if confirmNextFailed.CompareAndSwap(true, false) {
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"models":[{"id":"fake/RepeatHang","status":"failed"}]}`)),
+						}, nil
+					}
+					totalBlockedGets.Add(1)
+					activeBlockedGets.Add(1)
+					defer activeBlockedGets.Add(-1)
+					// Intentionally ignore r.Context().Done() to emulate an
+					// uncooperative custom RoundTripper across tracker lifecycles.
+					<-releaseBlocked
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewBufferString(`{"models":[{"id":"fake/RepeatHang","loaded":false,"is_loading":true}]}`)),
+					}, nil
+				}
+				return &http.Response{
+					Request:    r,
+					StatusCode: http.StatusNotFound,
+					Body:       http.NoBody,
+				}, nil
+			}),
+		}
+
+		const modelID = "fake/RepeatHang"
+		blockedSeries := make([]int32, 0, 6)
+		for i := range 6 {
+			if i > 0 {
+				// Allow the single reconcile confirmation probe between tracker
+				// lifecycles to observe terminal failure and clear the marker.
+				confirmNextFailed.Store(true)
+			}
+			start := time.Now()
+			loadErr := b.LoadModel(ctx, modelID)
+			elapsed := time.Since(start)
+			if !errors.Is(loadErr, ErrOMLXAsyncLoadTimeout) {
+				t.Fatalf("expiry #%d LoadModel err = %v, want ErrOMLXAsyncLoadTimeout", i+1, loadErr)
+			}
+			if elapsed < 45*time.Millisecond || elapsed > 220*time.Millisecond {
+				t.Fatalf("expiry #%d elapsed = %v, want prompt expiry near 60ms", i+1, elapsed)
+			}
+			if b.PendingAsyncLoad(modelID) {
+				t.Fatalf("expiry #%d left slot pending", i+1)
+			}
+			gen, _ := b.ProcessGenerationAndExited()
+			if !b.hasUnconfirmedAsyncLoadTimeout(modelID, gen) {
+				t.Fatalf("expiry #%d did not record unconfirmed marker", i+1)
+			}
+			waitForZeroAsyncLoadTrackers(t)
+			blockedSeries = append(blockedSeries, activeBlockedGets.Load())
+		}
+
+		for i, count := range blockedSeries {
+			if count != 1 {
+				t.Fatalf("blocked GETs across 6 expiries = %v (at index %d got %d), want all <= 1", blockedSeries, i, count)
+			}
+		}
+		if got := totalBlockedGets.Load(); got != 1 {
+			t.Fatalf("totalBlockedGets across 6 expiries = %d, want 1", got)
+		}
+		if got := loadPosts.Load(); got != 6 {
+			t.Fatalf("loadPosts = %d, want 6", got)
+		}
+
+		if err := b.Close(ctx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if afterClose := activeBlockedGets.Load(); afterClose > 1 {
+			t.Fatalf("blocked GETs after Close = %d, want <= 1", afterClose)
+		}
+
+		releaseOnce()
+		waitFor(t, "single blocked GET exited after release", func() bool {
+			return activeBlockedGets.Load() == 0
+		})
+	})
+
+	t.Run("recovers_cleanly_after_blocked_poll_unblocks", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprint(w, `{}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+			AsyncLoadTimeout: 60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.loadPollInterval = 10 * time.Millisecond
+		b.mu.Unlock()
+
+		var (
+			blockPolls        atomic.Bool
+			confirmNextFailed atomic.Bool
+			activeBlocked     atomic.Int32
+		)
+		blockPolls.Store(true)
+		releaseBlocked := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseBlocked) })
+		defer releaseOnce()
+
+		b.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/models/status" {
+					if confirmNextFailed.CompareAndSwap(true, false) {
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"models":[{"id":"fake/RecoverPoll","status":"failed"}]}`)),
+						}, nil
+					}
+					if blockPolls.Load() {
+						activeBlocked.Add(1)
+						defer activeBlocked.Add(-1)
+						<-releaseBlocked
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewBufferString(`{"models":[{"id":"fake/RecoverPoll","loaded":false,"is_loading":true}]}`)),
+						}, nil
+					}
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewBufferString(`{"models":[{"id":"fake/RecoverPoll","loaded":true,"is_loading":false}]}`)),
+					}, nil
+				}
+				return &http.Response{
+					Request:    r,
+					StatusCode: http.StatusNotFound,
+					Body:       http.NoBody,
+				}, nil
+			}),
+		}
+
+		const modelID = "fake/RecoverPoll"
+		if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadTimeout) {
+			t.Fatalf("first LoadModel = %v, want ErrOMLXAsyncLoadTimeout", err)
+		}
+		waitForZeroAsyncLoadTrackers(t)
+
+		// Unblock the single stale poll worker and verify the next retry launches
+		// a fresh poll worker and settles loaded=true cleanly.
+		blockPolls.Store(false)
+		releaseOnce()
+		waitFor(t, "stale poll worker exited", func() bool {
+			return activeBlocked.Load() == 0
+		})
+		confirmNextFailed.Store(true)
+		if err := b.LoadModel(ctx, modelID); err != nil {
+			t.Fatalf("post-recovery LoadModel = %v, want nil", err)
+		}
+		if b.PendingAsyncLoad(modelID) {
+			t.Fatal("PendingAsyncLoad remained true after clean recovery")
+		}
+		waitForZeroAsyncLoadTrackers(t)
+	})
+}
