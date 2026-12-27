@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -318,13 +319,20 @@ func execute(t *testing.T, r *Runtime, code string) Result {
 }
 
 var transientPreemptionBackoffs = [...]time.Duration{
+	100 * time.Millisecond,
 	150 * time.Millisecond,
+	200 * time.Millisecond,
+	250 * time.Millisecond,
 	300 * time.Millisecond,
+	400 * time.Millisecond,
 	500 * time.Millisecond,
-	800 * time.Millisecond,
+	600 * time.Millisecond,
+	750 * time.Millisecond,
+	900 * time.Millisecond,
+	1000 * time.Millisecond,
 	1200 * time.Millisecond,
-	1500 * time.Millisecond,
-	2000 * time.Millisecond,
+	1400 * time.Millisecond,
+	1600 * time.Millisecond,
 }
 
 // isTransientQuickJSPreemption matches only the exact QuickJS interruptHandler
@@ -347,10 +355,14 @@ func isTransientQuickJSPreemption(err error) bool {
 }
 
 // assertScriptDomainError asserts that err is a guest JS domain error
-// ("UI script failed: ...") containing wantSubstring (when non-empty), and NOT
-// a QuickJS preemption, child crash, warmup error, or protocol/decoder error.
+// ("UI script failed: ...") containing the required non-empty wantSubstring,
+// and NOT a QuickJS preemption, child crash, warmup error, protocol/decoder
+// error, or unexpected TypeError.
 func assertScriptDomainError(t *testing.T, err error, wantSubstring string) {
 	t.Helper()
+	if strings.TrimSpace(wantSubstring) == "" {
+		t.Fatal("assertScriptDomainError requires a non-empty expected domain error substring")
+	}
 	if err == nil {
 		t.Fatalf("expected guest script domain error containing %q, got nil", wantSubstring)
 	}
@@ -361,9 +373,32 @@ func assertScriptDomainError(t *testing.T, err error, wantSubstring string) {
 		strings.Contains(msg, "decoder:") {
 		t.Fatalf("expected guest script domain error containing %q, got protocol/child failure: %v", wantSubstring, err)
 	}
-	if !strings.HasPrefix(msg, "UI script failed:") || (wantSubstring != "" && !strings.Contains(msg, wantSubstring)) {
+	if !strings.Contains(wantSubstring, "TypeError") && strings.Contains(msg, "TypeError:") {
+		t.Fatalf("expected guest script domain error containing %q, got unexpected TypeError: %v", wantSubstring, err)
+	}
+	if !strings.HasPrefix(msg, "UI script failed:") || !strings.Contains(msg, wantSubstring) {
 		t.Fatalf("expected guest script domain error containing %q, got: %v", wantSubstring, err)
 	}
+}
+
+// decodeStrictOptionalSince decodes c.Arguments strictly and returns any
+// optional "since" string value. Malformed JSON or a non-string / empty
+// "since" field (such as numeric since=123 or null) returns an error instead
+// of silently treating it as absent.
+func decodeStrictOptionalSince(c Call) (string, error) {
+	var rawArgs map[string]any
+	if err := json.Unmarshal(c.Arguments, &rawArgs); err != nil {
+		return "", fmt.Errorf("unmarshal %s arguments %q: %w", c.Method, string(c.Arguments), err)
+	}
+	rawSince, hasSince := rawArgs["since"]
+	if !hasSince {
+		return "", nil
+	}
+	sinceVal, ok := rawSince.(string)
+	if !ok || sinceVal == "" {
+		return "", fmt.Errorf("expected non-empty string since argument for %s, got %T (%v)", c.Method, rawSince, rawSince)
+	}
+	return sinceVal, nil
 }
 
 // warmQuickJSChild primes a freshly spawned Node/QuickJS-WASI child so cold
@@ -446,10 +481,13 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 // may intentionally return a domain error (such as an expectation mismatch),
 // retrying only on exact transient QuickJS wall-clock preemption. Invokes
 // beforeAttempt (when non-nil) before every attempt so mock counters reset
-// cleanly on both initial execution and retries. Replacement warmup failures,
+// cleanly on both initial execution and retries, and invokes checkAttempt (when
+// non-nil) immediately after every Exec BEFORE deciding to retry so any
+// forbidden action dispatched during a preempted attempt fails immediately
+// without ever being wiped across retries. Replacement warmup failures,
 // state-reset errors, and exhausted preemption retries fail the test directly
 // instead of returning them as domain errors.
-func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error) (Result, error) {
+func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error, checkAttempt func()) (Result, error) {
 	t.Helper()
 	maxAttempts := len(transientPreemptionBackoffs) + 1
 	var res Result
@@ -464,6 +502,9 @@ func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code s
 			}
 		}
 		res, err = r.Exec(t.Context(), t.Context(), code)
+		if checkAttempt != nil {
+			checkAttempt()
+		}
 		if !isTransientQuickJSPreemption(err) {
 			return res, err
 		}
@@ -8917,6 +8958,9 @@ try {
 		}
 		sawSinceLatest = false
 		firstEmit, err := rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
+		if sawSinceLatest {
+			t.Fatal("initial window observe unexpectedly sent since:latest")
+		}
 		if err != nil {
 			return err
 		}
@@ -8940,12 +8984,15 @@ try {
 			t.Fatalf("separate note part duplicated or overwritten: %+v", emittedWin.Content)
 		}
 		secondObs, err := rWin.Exec(t.Context(), t.Context(), `const w2 = await ui.window(42, 9).observe(); return w2.text.includes("B236");`)
+		// Check forbidden since:"latest" immediately BEFORE allowing retry so preemption never wipes evidence.
+		if sawSinceLatest {
+			t.Fatal("compacted ui.emit falsely marked window deliveredToModel (sent since:latest)")
+		}
 		if err != nil {
 			return err
 		}
-		// Next observe() must NOT send since:"latest" because B236..B300 were omitted from the compacted emit.
-		if sawSinceLatest || string(secondObs.Value) != "true" {
-			t.Fatalf("compacted ui.emit falsely marked window deliveredToModel: sawSince=%v hasB236=%s", sawSinceLatest, secondObs.Value)
+		if string(secondObs.Value) != "true" {
+			t.Fatalf("compacted ui.emit second observe lost B236: hasB236=%s", secondObs.Value)
 		}
 		return nil
 	})
@@ -9134,11 +9181,14 @@ ui.emit("x".repeat(12288));
 ui.emit(w);
 return "done";
 `)
+		if sawSinceAfterOmittedEmit {
+			t.Fatal("first display-cap step unexpectedly sent since")
+		}
 		if err != nil {
 			return err
 		}
-		if string(firstRes.Value) != `"done"` || sawSinceAfterOmittedEmit || displayCapCalls != 1 {
-			t.Fatalf("unexpected first display-cap step: val=%s sawSince=%v calls=%d", firstRes.Value, sawSinceAfterOmittedEmit, displayCapCalls)
+		if string(firstRes.Value) != `"done"` || displayCapCalls != 1 {
+			t.Fatalf("unexpected first display-cap step: val=%s calls=%d", firstRes.Value, displayCapCalls)
 		}
 		if len(firstRes.Output) != 2 {
 			t.Fatalf("expected 2 emitted outputs in first display-cap step, got %d", len(firstRes.Output))
@@ -9164,11 +9214,14 @@ return "done";
 			t.Fatalf("unexpected emitted window in first display-cap step: %+v", emittedWin)
 		}
 		secondRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`)
+		if sawSinceAfterOmittedEmit {
+			t.Fatal("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true (sent since)")
+		}
 		if err != nil {
 			return err
 		}
-		if string(secondRes.Value) != `"checked"` || displayCapCalls != 2 || sawSinceAfterOmittedEmit {
-			t.Fatalf("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true: val=%s calls=%d sawSince=%v", secondRes.Value, displayCapCalls, sawSinceAfterOmittedEmit)
+		if string(secondRes.Value) != `"checked"` || displayCapCalls != 2 {
+			t.Fatalf("unexpected second display-cap step: val=%s calls=%d", secondRes.Value, displayCapCalls)
 		}
 		return nil
 	})
@@ -9186,18 +9239,18 @@ return "done";
 	fallbackFullReads := 0
 	rFallback := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		obsStep++
-		var args struct {
-			Since string `json:"since"`
+		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
-		_ = json.Unmarshal(c.Arguments, &args)
-		fallbackSinceArgs = append(fallbackSinceArgs, args.Since)
+		fallbackSinceArgs = append(fallbackSinceArgs, sinceVal)
 		if obsStep == 1 {
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s1"},
 				"content":           []map[string]string{{"type": "text", "text": shortWin}},
 			})
 		}
-		if args.Since != "" {
+		if sinceVal != "" {
 			staleSinceReplies++
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s2", "since": "s_stale_other", "since_status": "diff"},
@@ -9256,18 +9309,18 @@ return "done";
 
 	var tightNoChangeHits, tightDiffHits int
 	rTightBudget := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
-		var args struct {
-			Since string `json:"since"`
+		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
-		_ = json.Unmarshal(c.Arguments, &args)
-		if args.Since == "s1" {
+		if sinceVal == "s1" {
 			tightNoChangeHits++
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s2", "since": "s1", "since_status": "no_change"},
 				"content":           []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=s2 no change since s1"}},
 			})
 		}
-		if args.Since == "s2" {
+		if sinceVal == "s2" {
 			tightDiffHits++
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s3", "since": "s2", "since_status": "diff"},
@@ -9360,16 +9413,16 @@ return "ok";
 		if !hugeWarmDone {
 			return warmWrapperJSON, nil
 		}
-		var args struct {
-			Since string `json:"since"`
+		sinceVal, decodeErr := decodeStrictOptionalSince(c)
+		if decodeErr != nil {
+			return nil, decodeErr
 		}
-		_ = json.Unmarshal(c.Arguments, &args)
-		if args.Since != "" {
+		if sinceVal != "" {
 			hugeNoChangeHits++
 			nextID := fmt.Sprintf("s%d", hugeNoChangeHits+1)
 			return json.Marshal(map[string]any{
-				"structuredContent": map[string]any{"snapshot_id": nextID, "since": args.Since, "since_status": "no_change"},
-				"content":           []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=9 pid=42 snapshot_id=%s no change since %s", nextID, args.Since)}},
+				"structuredContent": map[string]any{"snapshot_id": nextID, "since": sinceVal, "since_status": "no_change"},
+				"content":           []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=9 pid=42 snapshot_id=%s no change since %s", nextID, sinceVal)}},
 			})
 		}
 		return hugeWrapperJSON, nil
@@ -9394,6 +9447,7 @@ return "ok";
 				return err
 			}
 		}
+		runtime.GC()
 		hugeWarmDone = true
 		primeRes, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`)
 		if err != nil {
@@ -10383,7 +10437,7 @@ return await filtered.expect({ role: "dialog", gone: true }, { timeout: 0 });
 `, func() error {
 		partialReads = 0
 		return nil
-	})
+	}, nil)
 	if filtErr == nil || !strings.Contains(string(filtRes.Expectation), `"gone":true`) || partialReads != 2 {
 		t.Fatalf("filtered window view must re-read full window and catch AXSheet Confirm: reads=%d err=%v exp=%s", partialReads, filtErr, filtRes.Expectation)
 	}
@@ -10393,7 +10447,7 @@ return await reindexed.expect("Saving", { timeout: 0 });
 `, func() error {
 		partialReads = 0
 		return nil
-	})
+	}, nil)
 	if reidxErr == nil || !strings.Contains(string(reidxRes.Expectation), `"text_matched":false`) || partialReads != 2 {
 		t.Fatalf("reindexed diff view must re-read full window and not match removed Saving line: reads=%d err=%v exp=%s", partialReads, reidxErr, reidxRes.Expectation)
 	}
@@ -10404,7 +10458,7 @@ return await reindexed.expect("Saving", { timeout: 0 });
 	hdrRes, hdrErr := execAllowErrorWithTransientPreemptionRetry(t, rHdr, `
 const v = await ui.page("https://app.example/hdr");
 return await v.expect({ role: "dialog", gone: true, notText: "Error" }, { timeout: 0 });
-`, nil)
+`, nil, nil)
 	if hdrErr == nil || !strings.Contains(string(hdrRes.Expectation), `"unreadable":"missing page snapshot"`) {
 		t.Fatalf("header-only page must fail as missing page snapshot: err=%v exp=%s", hdrErr, hdrRes.Expectation)
 	}
@@ -11279,6 +11333,9 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 		"content": []map[string]string{{"type": "text", "text": warmSnap.String()}},
 	})
 	warmLarge := func() error {
+		if _, err := rLarge.Exec(t.Context(), t.Context(), `return "x".repeat(2 * 1024 * 1024).length;`); err != nil {
+			return err
+		}
 		currentPayload = warmPayload
 		for range 2 {
 			if _, err := rLarge.Exec(t.Context(), t.Context(), `await ui.page(); return 1;`); err != nil {
@@ -11320,6 +11377,7 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 			if err := rLarge.Reset(t.Context()); err != nil {
 				return err
 			}
+			runtime.GC()
 			currentPayload = hugePayload
 			var err error
 			res, err = rLarge.Exec(context.Background(), context.Background(), `
@@ -12557,26 +12615,32 @@ return { entered: v.text.includes('AXWindow "Inbox"') };
 	}
 
 	// 3. Non-Finder macOS window uses double_click (never cmd+o).
+	assertNoUnexpectedCmdO := func() {
+		for _, c := range getCalls() {
+			if c.Method == "hotkey" && fmt.Sprint(c.Args["keys"]) == "[cmd o]" {
+				t.Fatalf("non-Finder macOS openItem must never dispatch cmd+o: %+v", getCalls())
+			}
+		}
+	}
 	resetCalls()
 	execWithTransientPreemptionRetry(t, rMac, `
 const v = await ui.window(42, 200).observe();
 await v.openItem("ItemA");
 return "ok";
 `, func() error {
+		assertNoUnexpectedCmdO()
 		resetCalls()
 		return nil
 	})
+	assertNoUnexpectedCmdO()
 	got = getCalls()
-	var sawDblClick, sawUnexpectedCmdO bool
+	var sawDblClick bool
 	for _, c := range got {
 		if c.Method == "double_click" {
 			sawDblClick = true
 		}
-		if c.Method == "hotkey" && fmt.Sprint(c.Args["keys"]) == "[cmd o]" {
-			sawUnexpectedCmdO = true
-		}
 	}
-	if !sawDblClick || sawUnexpectedCmdO {
+	if !sawDblClick {
 		t.Fatalf("non-Finder macOS openItem should use double_click, not cmd+o: %+v", got)
 	}
 
@@ -12631,7 +12695,15 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 	}
 
 	// 6. Absolute path move via separate modal GoToWindow (999) + set_value failure fallback + autocomplete double-Return.
+	assertNoGoToSearchClick := func() {
+		for _, c := range getCalls() {
+			if c.Method == "click" && fmt.Sprint(c.Args["window_id"]) == "999" && strings.HasSuffix(fmt.Sprint(c.Args["element_token"]), ":1") {
+				t.Fatalf("GoToWindow fallback clicked Search field [1] instead of PathTextField [2]: %+v", c)
+			}
+		}
+	}
 	resetAbsModal := func() error {
+		assertNoGoToSearchClick()
 		mode = "goto-modal"
 		curFolder = "Inbox"
 		goToModalOpen = false
@@ -12641,6 +12713,7 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 		resetCalls()
 		return nil
 	}
+	resetCalls()
 	_ = resetAbsModal()
 	absModalRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
@@ -12649,14 +12722,12 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 `, resetAbsModal)
 	goToFailSetValue = false
 	goToNeedSecondReturn = false
+	assertNoGoToSearchClick()
 	if string(absModalRes.Value) != `{"inArchive":true,"hasFile":true}` {
 		t.Fatalf("modal GoToWindow fallback moveItem failed: %s", absModalRes.Value)
 	}
 	var sawStrictTypeText, sawStrictReturn bool
 	for _, c := range getCalls() {
-		if c.Method == "click" && fmt.Sprint(c.Args["window_id"]) == "999" && strings.HasSuffix(fmt.Sprint(c.Args["element_token"]), ":1") {
-			t.Fatalf("GoToWindow fallback clicked Search field [1] instead of PathTextField [2]: %+v", c)
-		}
 		if c.Method == "type_text" && fmt.Sprint(c.Args["window_id"]) == "999" && c.Args["strict_window"] == true {
 			sawStrictTypeText = true
 		}
@@ -12669,13 +12740,22 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 	}
 
 	// 7. Overwrite conflict sheet after Option+Cmd+V stops cleanly without auto-clicking Replace.
+	assertNoReplaceClick := func() {
+		for _, c := range getCalls() {
+			if c.Method == "click" && strings.HasSuffix(fmt.Sprint(c.Args["element_token"]), ":36") {
+				t.Fatalf("moveItem must never auto-click Replace on overwrite conflict: %+v", c)
+			}
+		}
+	}
 	resetConflict := func() error {
+		assertNoReplaceClick()
 		mode = ""
 		curFolder = "Inbox"
 		conflictOnPaste = true
 		resetCalls()
 		return nil
 	}
+	resetCalls()
 	_ = resetConflict()
 	conflictRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
@@ -12683,13 +12763,9 @@ v = await v.moveItem("final_report.txt", "../Archive");
 return { hasReplace: v.text.includes('AXButton "Replace"') };
 `, resetConflict)
 	conflictOnPaste = false
+	assertNoReplaceClick()
 	if string(conflictRes.Value) != `{"hasReplace":true}` {
 		t.Fatalf("conflict sheet not returned to caller: %s", conflictRes.Value)
-	}
-	for _, c := range getCalls() {
-		if c.Method == "click" && strings.HasSuffix(fmt.Sprint(c.Args["element_token"]), ":36") {
-			t.Fatalf("moveItem must never auto-click Replace on overwrite conflict: %+v", c)
-		}
 	}
 
 	// 8. Fail-closed safety guards (0 calls on invalid targets/states; 0 Option+Cmd+V on failed nav or concurrent race).
@@ -12702,6 +12778,18 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		}
 		return n
 	}
+	assertOnlyWindowStateCalls := func(label string) {
+		for _, c := range getCalls() {
+			if c.Method != "get_window_state" {
+				t.Fatalf("guard failed closed violated (%s dispatched forbidden %s): %+v", label, c.Method, getCalls())
+			}
+		}
+	}
+	assertNoMovePaste := func(reason string) {
+		if countMovePaste() != 0 {
+			t.Fatalf("cmd+option+v sent despite %s: %+v", reason, getCalls())
+		}
+	}
 
 	// 8a. Missing item, ambiguous duplicate, inline rename, non-Finder, invalid destinations -> 0 mutating calls.
 	_, err := execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.openItem("dup.txt");`, func() error {
@@ -12709,39 +12797,92 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		curFolder = "Inbox"
 		resetCalls()
 		return nil
-	})
+	}, func() { assertOnlyWindowStateCalls("ambiguous dup.txt") })
 	assertScriptDomainError(t, err, "Several items match")
+	if len(getCalls()) != 1 {
+		t.Fatalf("ambiguous dup.txt expected 1 get_window_state call, got %+v", getCalls())
+	}
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("draft.txt", "../Archive");`, func() error {
 		mode = "inline-rename"
 		curFolder = "Inbox"
 		resetCalls()
 		return nil
-	})
+	}, func() { assertOnlyWindowStateCalls("inline-rename draft.txt") })
 	assertScriptDomainError(t, err, "ShrinkToFit Text Field")
-	for _, badScript := range []string{
-		`const v = await ui.window(42, 77).observe(); return await v.openItem("DoesNotExist");`,
-		`const v = await ui.window(42, 77).observe(); return await v.openItem("Inbox", { visual: "always" });`,
-		`const v = await ui.window(42, 77).observe(); return await v.openItem("Inbox", { window_id: 99 });`,
-		`const v = await ui.window(42, 200).observe(); return await v.moveItem("ItemA", "../Archive");`,
-		`const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "Archive");`,
-		`const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "MissingFolder");`,
-		`const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "/");`,
-		`const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "bad\npath");`,
-		`const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "Inbox/../Archive");`,
-		`return ui.window(42, 77).openItem("Inbox");`,
-		`return ui.window(42, 77).moveItem("Archive", "..");`,
+	if len(getCalls()) != 1 {
+		t.Fatalf("inline-rename draft.txt expected 1 get_window_state call, got %+v", getCalls())
+	}
+	for _, tc := range []struct {
+		script    string
+		wantErr   string
+		wantCalls int
+	}{
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.openItem("DoesNotExist");`,
+			wantErr:   `No item matches "DoesNotExist" in the current window`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.openItem("Inbox", { visual: "always" });`,
+			wantErr:   `visual mode is only supported on click`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.openItem("Inbox", { window_id: 99 });`,
+			wantErr:   `Target window_id 99 does not match window 77`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 200).observe(); return await v.moveItem("ItemA", "../Archive");`,
+			wantErr:   `moveItem is only supported on macOS Finder windows`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "Archive");`,
+			wantErr:   `Cannot move an item into itself`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "MissingFolder");`,
+			wantErr:   `No item matches "MissingFolder" in the current window`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "/");`,
+			wantErr:   `moveItem destination must name a concrete target folder`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "bad\npath");`,
+			wantErr:   `moveItem destination cannot contain control characters`,
+			wantCalls: 1,
+		},
+		{
+			script:    `const v = await ui.window(42, 77).observe(); return await v.moveItem("Archive", "Inbox/../Archive");`,
+			wantErr:   `moveItem relative destination cannot use ".." after a folder name`,
+			wantCalls: 1,
+		},
+		{
+			script:    `return ui.window(42, 77).openItem("Inbox");`,
+			wantErr:   `Read the window first: let v = await ui.window(pid, window_id).observe()`,
+			wantCalls: 0,
+		},
+		{
+			script:    `return ui.window(42, 77).moveItem("Archive", "..");`,
+			wantErr:   `Read the window first: let v = await ui.window(pid, window_id).observe()`,
+			wantCalls: 0,
+		},
 	} {
-		_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, badScript, func() error {
+		_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, tc.script, func() error {
 			mode = ""
 			curFolder = "root"
 			resetCalls()
 			return nil
-		})
-		assertScriptDomainError(t, err, "")
-		for _, c := range getCalls() {
-			if c.Method != "get_window_state" {
-				t.Fatalf("guard failed closed violated (%s dispatched %s)", badScript, c.Method)
-			}
+		}, func() { assertOnlyWindowStateCalls(tc.script) })
+		assertScriptDomainError(t, err, tc.wantErr)
+		gotCalls := getCalls()
+		if len(gotCalls) != tc.wantCalls {
+			t.Fatalf("guard script %s expected %d get_window_state call(s), got %d: %+v", tc.script, tc.wantCalls, len(gotCalls), gotCalls)
 		}
 	}
 
@@ -12752,11 +12893,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		cmdUpBlocked = true
 		resetCalls()
 		return nil
-	})
+	}, func() { assertNoMovePaste("failed cmd+up") })
 	assertScriptDomainError(t, err, "move aborted before pasting")
-	if countMovePaste() != 0 {
-		t.Fatalf("cmd+option+v sent despite failed cmd+up")
-	}
+	assertNoMovePaste("failed cmd+up")
 	cmdUpBlocked = false
 
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`, func() error {
@@ -12765,11 +12904,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		cmdOBlocked = true
 		resetCalls()
 		return nil
-	})
+	}, func() { assertNoMovePaste("failed cmd+o") })
 	assertScriptDomainError(t, err, "move aborted before pasting")
-	if countMovePaste() != 0 {
-		t.Fatalf("cmd+option+v sent despite failed cmd+o")
-	}
+	assertNoMovePaste("failed cmd+o")
 	cmdOBlocked = false
 
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "/tmp/work/Archive");`, func() error {
@@ -12780,11 +12917,9 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		goToNavBlocked = true
 		resetCalls()
 		return nil
-	})
+	}, func() { assertNoMovePaste("failed Go-to-Folder") })
 	assertScriptDomainError(t, err, "move aborted before pasting")
-	if countMovePaste() != 0 {
-		t.Fatalf("cmd+option+v sent despite failed Go-to-Folder")
-	}
+	assertNoMovePaste("failed Go-to-Folder")
 	goToNavBlocked = false
 	goToOpen = false
 
@@ -12798,11 +12933,9 @@ return await v1.moveItem("final_report.txt", "../Archive");
 		mode = ""
 		resetCalls()
 		return nil
-	})
+	}, func() { assertNoMovePaste("stale view") })
 	assertScriptDomainError(t, err, "Window observation expired")
-	if countMovePaste() != 0 {
-		t.Fatalf("cmd+option+v sent on stale view")
-	}
+	assertNoMovePaste("stale view")
 
 	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `
 const v = await ui.window(42, 77).observe();
@@ -12816,11 +12949,9 @@ return "bad";
 		mode = ""
 		resetCalls()
 		return nil
-	})
+	}, func() { assertNoMovePaste("concurrent revision invalidation") })
 	assertScriptDomainError(t, err, "Window observation expired")
-	if countMovePaste() != 0 {
-		t.Fatalf("cmd+option+v sent despite concurrent revision invalidation")
-	}
+	assertNoMovePaste("concurrent revision invalidation")
 
 	// 9. Cross-OS: Linux openItem uses click_element + press_key('return'), Windows rejects moveItem.
 	var linuxCalls []string
@@ -12836,11 +12967,25 @@ return "bad";
 		t.Fatalf("Linux openItem did not dispatch click_element + press_key: %v", linuxCalls)
 	}
 
-	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var winCalls []string
+	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		winCalls = append(winCalls, c.Method)
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "sw1"}, "content": []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=sw1\n- [1] ListItem \"Report.txt\""}}})
 	}, Limits{})
-	_, err = execAllowErrorWithTransientPreemptionRetry(t, rWin, `const v = await ui.window(42, 9).observe(); return await v.moveItem("Report.txt", "../Archive");`, nil)
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rWin, `const v = await ui.window(42, 9).observe(); return await v.moveItem("Report.txt", "../Archive");`, func() error {
+		winCalls = nil
+		return nil
+	}, func() {
+		for _, m := range winCalls {
+			if m != "get_window_state" {
+				t.Fatalf("Windows moveItem refusal dispatched forbidden action %q: %v", m, winCalls)
+			}
+		}
+	})
 	assertScriptDomainError(t, err, "only supported on macOS Finder")
+	if len(winCalls) != 1 || winCalls[0] != "get_window_state" {
+		t.Fatalf("Windows moveItem refusal expected 1 get_window_state dispatch, got %v", winCalls)
+	}
 }
 
 func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
@@ -12904,6 +13049,13 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}
 	sensRaw := sensTree.String()
 	var sensCalls []string
+	assertSensOnlyWindowState := func(label string) {
+		for _, m := range sensCalls {
+			if m != "get_window_state" {
+				t.Fatalf("%s dispatched forbidden action %q: %v", label, m, sensCalls)
+			}
+		}
+	}
 	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		sensCalls = append(sensCalls, c.Method)
 		return json.Marshal(map[string]any{
@@ -12913,9 +13065,11 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	}, Limits{})
 
 	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, func() error {
+		assertSensOnlyWindowState("sensitive observe")
 		sensCalls = nil
 		return nil
 	})
+	assertSensOnlyWindowState("sensitive observe")
 	if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
 		t.Fatalf("sensitive observe expected 1 get_window_state dispatch, got %v", sensCalls)
 	}
@@ -12958,6 +13112,8 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		_, err := execAllowErrorWithTransientPreemptionRetry(t, rSens, tc.script, func() error {
 			sensCalls = nil
 			return nil
+		}, func() {
+			assertSensOnlyWindowState("missing-target lookup (" + tc.script + ")")
 		})
 		assertScriptDomainError(t, err, tc.wantErr)
 		if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
@@ -13200,7 +13356,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		t.Fatalf("expected huge Finder fixture >= 450 KB, got %d", len(hugeRaw))
 	}
 	var warmFinder strings.Builder
-	warmFinder.WriteString("window_id=77 pid=42 elements=205 snapshot_id=sh0\n\n")
+	warmFinder.WriteString("window_id=999 pid=42 elements=205 snapshot_id=sh0\n\n")
 	warmFinder.WriteString("- [0] AXWindow \"Warm\" [id=FinderWindow]\n")
 	warmFinder.WriteString("  - [1] AXList [id=IconView]\n")
 	warmDescPad := strings.Repeat("warm-meta-", 10)
@@ -13216,16 +13372,16 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		return raw
 	}
 	warmHotkeyJSON := mustMarshal(map[string]any{
-		"structuredContent": map[string]any{"snapshot_id": "sh0b", "pid": 42, "window_id": 77},
-		"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh0b\n\n- [0] AXWindow \"w_020.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
+		"structuredContent": map[string]any{"snapshot_id": "sh0b", "pid": 42, "window_id": 999},
+		"content":           []map[string]string{{"type": "text", "text": "window_id=999 pid=42 elements=2 snapshot_id=sh0b\n\n- [0] AXWindow \"w_020.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
 	})
 	warmStateJSON := mustMarshal(map[string]any{
-		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 999},
 		"_meta":             map[string]any{},
 		"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
 	})
 	warmClickJSON := mustMarshal(map[string]any{
-		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 999},
 		"_meta":             map[string]any{"selection_confirmed": true},
 		"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
 	})
@@ -13265,27 +13421,28 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		}
 		return hugeStateJSON, nil
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
-	// Warm the desktop observe/openItem/compaction path (including help= parsing
-	// across 200 items x 2 cycles so V8 TurboFan tiers up) before measuring the
-	// 480KB Finder snapshot, retrying cleanly only on transient OS preemption.
+	// Pre-grow QuickJS WASM linear memory and warm observe/openItem/compaction
+	// across 3 cycles on a separate scratch window (window_id=999, leaving
+	// window_id=77 caches untouched without Reset tearing down the warmed WASM
+	// heap), then flush Go GC outside the timed pump before measuring the 480KB
+	// Finder snapshot.
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
 			warmReplacementQuickJSChild(t, rHuge)
 		}
 		hugeWarmup = true
 		hugeCalls = nil
-		for range 2 {
-			if _, err := rHuge.Exec(t.Context(), t.Context(), `
-let v = await ui.window(42, 77).observe();
-await v.openItem("w_020.txt");
+		if _, err := rHuge.Exec(t.Context(), t.Context(), `
+void "x".repeat(2 * 1024 * 1024).length;
+for (let i = 0; i < 3; i++) {
+  let v = await ui.window(42, 999).observe();
+  await v.openItem("w_020.txt");
+}
 return 1;
 `); err != nil {
-				return err
-			}
-		}
-		if err := rHuge.Reset(t.Context()); err != nil {
 			return err
 		}
+		runtime.GC()
 		hugeWarmup = false
 		hugeRes, err := rHuge.Exec(t.Context(), t.Context(), `
 let v = await ui.window(42, 77).observe();
@@ -14650,7 +14807,8 @@ func buildRealisticWindowsUIATree(snapID string, step int) string {
 }
 
 func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
-	t.Parallel()
+	// Executes ~26 sequential multi-turn QuickJS pumps under the default 100ms
+	// PumpTimeout; keep non-parallel to avoid in-package CPU contention.
 	type obsCall struct {
 		HasSince bool
 		Since    string
@@ -14668,7 +14826,10 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 			_ = json.Unmarshal(c.Arguments, &args)
 			switch c.Method {
 			case "get_window_state":
-				sinceVal, _ := args["since"].(string)
+				sinceVal, decodeErr := decodeStrictOptionalSince(c)
+				if decodeErr != nil {
+					return nil, decodeErr
+				}
 				fullOut, _ := args["full_output"].(bool)
 				obsCalls = append(obsCalls, obsCall{HasSince: sinceVal != "", Since: sinceVal, FullOut: fullOut})
 				snapSeq++
@@ -14733,64 +14894,78 @@ func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
 		return obs
 	}
 
-	// Turn 1: full observe delivers slimmed keyframe while preserving grounding semantics.
-	res1 := execute(t, r, `return await ui.window(55, 10).observe();`)
-	obs1 := parseWindowObs(res1.WindowObs)
-	if len(obs1) != 1 || obs1[0].WindowKey != "55:10" || obs1[0].SnapshotID != "s0001" || obs1[0].BaselineID != "" || obs1[0].Kind != "full" {
-		t.Fatalf("Turn 1 unexpected WindowObs: %+v (raw=%s)", obs1, string(res1.WindowObs))
-	}
-	var turn1View struct {
-		Text    string `json:"text"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(res1.Value, &turn1View); err != nil {
-		t.Fatal(err)
-	}
-	rawTurn1 := buildRealisticWindowsUIATree("s0001", 1)
-	if len(obsCalls) != 1 || obsCalls[0].HasSince {
-		t.Fatalf("Turn 1 must issue full read without since, got %+v", obsCalls)
-	}
-	if len(turn1View.Text) >= len(rawTurn1)*75/100 {
-		t.Fatalf("expected Turn 1 wire slimming >=25%% savings: raw=%d slim=%d", len(rawTurn1), len(turn1View.Text))
-	}
-	for _, forbidden := range []string{
-		"actions=[invoke,expand]",
-		"element_token for row [N]",
-		"SystemSettings_PCSystem_OptionControl_12_ValueButton",
-		`help="Apply"`,
-		`value="System_Anchor_Label"`,
-		`id=1008`,
-	} {
-		if strings.Contains(turn1View.Text, forbidden) {
-			t.Fatalf("Turn 1 slimmed tree retained redundant token %q:\n%s", forbidden, turn1View.Text)
+	runWithTransientPreemptionRetry(t, func(attempt int) error {
+		if attempt > 0 {
+			warmReplacementQuickJSChild(t, r)
 		}
-	}
-	for _, required := range []string{
-		`[3] Text "System_Anchor_Label"`,
-		`[4] Edit "Search" = "Search" [id=PathTextField focused value="Search"]`,
-		`[7] Button "DisabledAction" [disabled]`,
-		`[8] ListItem "Network" [selected]`,
-		`[9] Button [id=btn_unlabeled_ok]`,
-		`[10] Pane [id=FileNameControlHost]`,
-		`[11] Edit = "" [id=EmptySearchInputControl_Primary]`,
-		`[40] Button "Save" [id=SaveButton default]`,
-	} {
-		if !strings.Contains(turn1View.Text, required) {
-			t.Fatalf("Turn 1 slimmed tree dropped required grounding fragment %q:\n%s", required, turn1View.Text)
-		}
-	}
+		obsCalls = nil
+		snapSeq = 0
+		lastSnap = ""
 
-	// Turns 2..8 (7 consecutive single-action turns): observe() auto-injects since:"latest",
-	// action returns slimmed diff on wire while guest v.text keeps the full merged tree,
-	// and WindowObs chains baseline_id to the last model-visible snapshot (skipping undisplayed
-	// intra-turn no_change snapshots like s0002).
-	prevVisibleSnap := "s0001"
-	for turn := 2; turn <= 8; turn++ {
-		beforeObs := len(obsCalls)
-		res := execute(t, r, `
+		// Turn 1: full observe delivers slimmed keyframe while preserving grounding semantics.
+		res1, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		if len(obsCalls) > 0 && obsCalls[0].HasSince {
+			t.Fatalf("Turn 1 must issue full read without since, got %+v", obsCalls)
+		}
+		if err != nil {
+			return err
+		}
+		obs1 := parseWindowObs(res1.WindowObs)
+		if len(obs1) != 1 || obs1[0].WindowKey != "55:10" || obs1[0].SnapshotID != "s0001" || obs1[0].BaselineID != "" || obs1[0].Kind != "full" {
+			t.Fatalf("Turn 1 unexpected WindowObs: %+v (raw=%s)", obs1, string(res1.WindowObs))
+		}
+		var turn1View struct {
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if unmarshalErr := json.Unmarshal(res1.Value, &turn1View); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		rawTurn1 := buildRealisticWindowsUIATree("s0001", 1)
+		if len(obsCalls) != 1 || obsCalls[0].HasSince {
+			t.Fatalf("Turn 1 must issue full read without since, got %+v", obsCalls)
+		}
+		if len(turn1View.Text) >= len(rawTurn1)*75/100 {
+			t.Fatalf("expected Turn 1 wire slimming >=25%% savings: raw=%d slim=%d", len(rawTurn1), len(turn1View.Text))
+		}
+		for _, forbidden := range []string{
+			"actions=[invoke,expand]",
+			"element_token for row [N]",
+			"SystemSettings_PCSystem_OptionControl_12_ValueButton",
+			`help="Apply"`,
+			`value="System_Anchor_Label"`,
+			`id=1008`,
+		} {
+			if strings.Contains(turn1View.Text, forbidden) {
+				t.Fatalf("Turn 1 slimmed tree retained redundant token %q:\n%s", forbidden, turn1View.Text)
+			}
+		}
+		for _, required := range []string{
+			`[3] Text "System_Anchor_Label"`,
+			`[4] Edit "Search" = "Search" [id=PathTextField focused value="Search"]`,
+			`[7] Button "DisabledAction" [disabled]`,
+			`[8] ListItem "Network" [selected]`,
+			`[9] Button [id=btn_unlabeled_ok]`,
+			`[10] Pane [id=FileNameControlHost]`,
+			`[11] Edit = "" [id=EmptySearchInputControl_Primary]`,
+			`[40] Button "Save" [id=SaveButton default]`,
+		} {
+			if !strings.Contains(turn1View.Text, required) {
+				t.Fatalf("Turn 1 slimmed tree dropped required grounding fragment %q:\n%s", required, turn1View.Text)
+			}
+		}
+
+		// Turns 2..8 (7 consecutive single-action turns): observe() auto-injects since:"latest",
+		// action returns slimmed diff on wire while guest v.text keeps the full merged tree,
+		// and WindowObs chains baseline_id to the last model-visible snapshot (skipping undisplayed
+		// intra-turn no_change snapshots like s0002).
+		prevVisibleSnap := "s0001"
+		for turn := 2; turn <= 8; turn++ {
+			beforeObs := len(obsCalls)
+			res, execErr := r.Exec(t.Context(), t.Context(), `
 let v = await ui.window(55, 10).observe();
 if (!v.text.includes("System_Anchor_Label")) throw new Error("observe lost merged full text");
 v = await v.click(5);
@@ -14799,197 +14974,250 @@ if (!v.text.includes("System_Anchor_Label") || !v.text.includes("StepCounter")) 
 }
 return v;
 `)
-		if len(obsCalls) != beforeObs+1 || obsCalls[beforeObs].Since != "latest" {
-			t.Fatalf("Turn %d observe() did not auto-pass since:latest: %+v", turn, obsCalls[beforeObs:])
+			if len(obsCalls) > beforeObs && obsCalls[beforeObs].Since != "latest" {
+				t.Fatalf("Turn %d observe() did not auto-pass since:latest: %+v", turn, obsCalls[beforeObs:])
+			}
+			if execErr != nil {
+				return execErr
+			}
+			if len(obsCalls) != beforeObs+1 || obsCalls[beforeObs].Since != "latest" {
+				t.Fatalf("Turn %d observe() did not auto-pass since:latest: %+v", turn, obsCalls[beforeObs:])
+			}
+			turnObs := parseWindowObs(res.WindowObs)
+			wantSnap := fmt.Sprintf("s%04d", 1+(turn-1)*2)
+			if len(turnObs) != 1 || turnObs[0].WindowKey != "55:10" || turnObs[0].SnapshotID != wantSnap || turnObs[0].BaselineID != prevVisibleSnap || turnObs[0].Kind != "delta" {
+				t.Fatalf("Turn %d unexpected WindowObs (want snap=%s baseline=%s kind=delta): %+v (raw=%s)", turn, wantSnap, prevVisibleSnap, turnObs, string(res.WindowObs))
+			}
+			prevVisibleSnap = turnObs[0].SnapshotID
+			var outView struct {
+				Text    string `json:"text"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if unmarshalErr := json.Unmarshal(res.Value, &outView); unmarshalErr != nil {
+				t.Fatal(unmarshalErr)
+			}
+			if !strings.Contains(outView.Text, "since s") || strings.Contains(outView.Text, "System_Anchor_Label") {
+				t.Fatalf("Turn %d expected compact diff on wire, got len=%d:\n%s", turn, len(outView.Text), outView.Text)
+			}
+			if !strings.Contains(outView.Text, `+ [42] Custom [id=ChooseFile actions=[invoke]]`) {
+				t.Fatalf("Turn %d diff dropped actionable unnamed Custom wrapper:\n%s", turn, outView.Text)
+			}
+			if strings.Contains(outView.Text, "actions=[invoke,expand]") || strings.Contains(outView.Text, "element_token for row") {
+				t.Fatalf("Turn %d diff was not slimmed:\n%s", turn, outView.Text)
+			}
+			if len(outView.Text) > 550 {
+				t.Fatalf("Turn %d slimmed diff unexpectedly large (%d bytes):\n%s", turn, len(outView.Text), outView.Text)
+			}
+			if len(outView.Content) != 2 || outView.Content[1].Text != outView.Text {
+				t.Fatalf("Turn %d daemon-shaped content[1].text must equal wire text (avoiding raw diff leak): parts=%+v text=%q", turn, outView.Content, outView.Text)
+			}
 		}
-		turnObs := parseWindowObs(res.WindowObs)
-		wantSnap := fmt.Sprintf("s%04d", 1+(turn-1)*2)
-		if len(turnObs) != 1 || turnObs[0].WindowKey != "55:10" || turnObs[0].SnapshotID != wantSnap || turnObs[0].BaselineID != prevVisibleSnap || turnObs[0].Kind != "delta" {
-			t.Fatalf("Turn %d unexpected WindowObs (want snap=%s baseline=%s kind=delta): %+v (raw=%s)", turn, wantSnap, prevVisibleSnap, turnObs, string(res.WindowObs))
+
+		// Turn 9 (8th consecutive delta): hits MAX_CONSECUTIVE_WINDOW_DELTAS=8 -> emits fresh
+		// compact keyframe with clean header (no since_status=diff) and resets chain depth.
+		beforeTurn9 := len(obsCalls)
+		res9, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+		if len(obsCalls) > beforeTurn9 && obsCalls[beforeTurn9].Since != "latest" {
+			t.Fatalf("Turn 9 observe() should still pass since:latest before keyframe refresh: %+v", obsCalls[beforeTurn9:])
 		}
-		prevVisibleSnap = turnObs[0].SnapshotID
-		var outView struct {
+		if err != nil {
+			return err
+		}
+		if len(obsCalls) != beforeTurn9+1 || obsCalls[beforeTurn9].Since != "latest" {
+			t.Fatalf("Turn 9 observe() should still pass since:latest before keyframe refresh: %+v", obsCalls[beforeTurn9:])
+		}
+		var view9 struct {
 			Text    string `json:"text"`
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
 		}
-		if err := json.Unmarshal(res.Value, &outView); err != nil {
-			t.Fatal(err)
+		if unmarshalErr := json.Unmarshal(res9.Value, &view9); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
 		}
-		if !strings.Contains(outView.Text, "since s") || strings.Contains(outView.Text, "System_Anchor_Label") {
-			t.Fatalf("Turn %d expected compact diff on wire, got len=%d:\n%s", turn, len(outView.Text), outView.Text)
+		if !strings.Contains(view9.Text, "System_Anchor_Label") || strings.Contains(view9.Text, "since_status=diff") {
+			t.Fatalf("Turn 9 must emit clean compact keyframe on delta budget exhaustion:\n%s", view9.Text)
 		}
-		if !strings.Contains(outView.Text, `+ [42] Custom [id=ChooseFile actions=[invoke]]`) {
-			t.Fatalf("Turn %d diff dropped actionable unnamed Custom wrapper:\n%s", turn, outView.Text)
+		if len(view9.Content) != 2 || view9.Content[1].Text != view9.Text {
+			t.Fatalf("Turn 9 keyframe content[1] must match wire text to avoid raw diff duplication: parts=%+v", view9.Content)
 		}
-		if strings.Contains(outView.Text, "actions=[invoke,expand]") || strings.Contains(outView.Text, "element_token for row") {
-			t.Fatalf("Turn %d diff was not slimmed:\n%s", turn, outView.Text)
+		obs9 := parseWindowObs(res9.WindowObs)
+		if len(obs9) != 1 || obs9[0].WindowKey != "55:10" || obs9[0].SnapshotID != "s0017" || obs9[0].BaselineID != "" || obs9[0].Kind != "full" {
+			t.Fatalf("Turn 9 keyframe refresh unexpected WindowObs: %+v (raw=%s)", obs9, string(res9.WindowObs))
 		}
-		if len(outView.Text) > 550 {
-			t.Fatalf("Turn %d slimmed diff unexpectedly large (%d bytes):\n%s", turn, len(outView.Text), outView.Text)
-		}
-		if len(outView.Content) != 2 || outView.Content[1].Text != outView.Text {
-			t.Fatalf("Turn %d daemon-shaped content[1].text must equal wire text (avoiding raw diff leak): parts=%+v text=%q", turn, outView.Content, outView.Text)
-		}
-	}
 
-	// Turn 9 (8th consecutive delta): hits MAX_CONSECUTIVE_WINDOW_DELTAS=8 -> emits fresh
-	// compact keyframe with clean header (no since_status=diff) and resets chain depth.
-	beforeTurn9 := len(obsCalls)
-	res9 := execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
-	if len(obsCalls) != beforeTurn9+1 || obsCalls[beforeTurn9].Since != "latest" {
-		t.Fatalf("Turn 9 observe() should still pass since:latest before keyframe refresh: %+v", obsCalls[beforeTurn9:])
-	}
-	var view9 struct {
-		Text    string `json:"text"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(res9.Value, &view9); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(view9.Text, "System_Anchor_Label") || strings.Contains(view9.Text, "since_status=diff") {
-		t.Fatalf("Turn 9 must emit clean compact keyframe on delta budget exhaustion:\n%s", view9.Text)
-	}
-	if len(view9.Content) != 2 || view9.Content[1].Text != view9.Text {
-		t.Fatalf("Turn 9 keyframe content[1] must match wire text to avoid raw diff duplication: parts=%+v", view9.Content)
-	}
-	obs9 := parseWindowObs(res9.WindowObs)
-	if len(obs9) != 1 || obs9[0].WindowKey != "55:10" || obs9[0].SnapshotID != "s0017" || obs9[0].BaselineID != "" || obs9[0].Kind != "full" {
-		t.Fatalf("Turn 9 keyframe refresh unexpected WindowObs: %+v (raw=%s)", obs9, string(res9.WindowObs))
-	}
-
-	// Turn 10: resumes since:"latest" diff immediately after the Turn 9 keyframe refresh,
-	// including through a successful soft expectation envelope ({ok, view, expected}).
-	beforeTurn10 := len(obsCalls)
-	res10 := execute(t, r, `
+		// Turn 10: resumes since:"latest" diff immediately after the Turn 9 keyframe refresh,
+		// including through a successful soft expectation envelope ({ok, view, expected}).
+		beforeTurn10 := len(obsCalls)
+		res10, err := r.Exec(t.Context(), t.Context(), `
 let v = await ui.window(55, 10).observe();
 v = await v.click(5);
 return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 `)
-	if len(obsCalls) != beforeTurn10+1 || obsCalls[beforeTurn10].Since != "latest" {
-		t.Fatalf("Turn 10 observe() must resume since:latest after keyframe refresh: %+v", obsCalls[beforeTurn10:])
-	}
-	obs10 := parseWindowObs(res10.WindowObs)
-	if len(obs10) != 1 || obs10[0].WindowKey != "55:10" || obs10[0].SnapshotID != "s0019" || obs10[0].BaselineID != "s0017" || obs10[0].Kind != "delta" {
-		t.Fatalf("Turn 10 soft expect unexpected WindowObs: %+v (raw=%s)", obs10, string(res10.WindowObs))
-	}
-	var softView10 struct {
-		OK   bool `json:"ok"`
-		View struct {
-			Text    string `json:"text"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"view"`
-	}
-	if err := json.Unmarshal(res10.Value, &softView10); err != nil {
-		t.Fatal(err)
-	}
-	if !softView10.OK || !strings.Contains(softView10.View.Text, "since s") || strings.Contains(softView10.View.Text, "System_Anchor_Label") {
-		t.Fatalf("Turn 10 soft expect must materialize nested wire diff, got:\n%s", res10.Value)
-	}
-	if len(softView10.View.Content) != 2 || softView10.View.Content[1].Text != softView10.View.Text {
-		t.Fatalf("Turn 10 soft expect nested content[1] must match materialized view.text: parts=%+v text=%q", softView10.View.Content, softView10.View.Text)
-	}
-
-	// Turn 11: chained 2-action script must NOT return an orphaned diff against unseen
-	// intermediate snapshot; instead emits a compact keyframe so Turn 12 resumes since:"latest".
-	res11 := execute(t, r, `let v = await ui.window(55, 10).observe(); v = await v.click(5); v = await v.click(6); return v;`)
-	var view11 struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(res11.Value, &view11); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(view11.Text, "System_Anchor_Label") || strings.Contains(view11.Text, "since_status=diff") {
-		t.Fatalf("Turn 11 chained actions must emit compact keyframe, got:\n%s", view11.Text)
-	}
-	beforeTurn12 := len(obsCalls)
-	_ = execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
-	if len(obsCalls) != beforeTurn12+1 || obsCalls[beforeTurn12].Since != "latest" {
-		t.Fatalf("Turn 12 observe() must resume since:latest after Turn 11 delivered compact keyframe: %+v", obsCalls[beforeTurn12:])
-	}
-
-	// Explicit baseline invalidation (M3: triggered after Pi emergency masking / compaction)
-	// immediately clears deliveredToModel for 55:10 so the next observe() does a full read,
-	// and mixed pure-observe no_change + action diff turns share the unified 8-delta budget.
-	beforeInv := len(obsCalls)
-	invRes, invErr := r.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`, []string{"55:10"})
-	if invErr != nil {
-		t.Fatal(invErr)
-	}
-	if len(obsCalls) != beforeInv+1 || obsCalls[beforeInv].HasSince {
-		t.Fatalf("ExecWithInvalidatedWindows must force full read without since, got %+v", obsCalls[beforeInv:])
-	}
-	if !strings.Contains(string(invRes.Value), "System_Anchor_Label") {
-		t.Fatalf("post-invalidation observe must return full keyframe: %s", invRes.Value)
-	}
-	invObs := parseWindowObs(invRes.WindowObs)
-	if len(invObs) != 1 || invObs[0].Kind != "full" {
-		t.Fatalf("post-invalidation observe expected full WindowObs, got %+v", invObs)
-	}
-	mixedPrev := invObs[0].SnapshotID
-	for stepIdx := 1; stepIdx <= 7; stepIdx++ {
-		var mixedRes Result
-		if stepIdx%2 == 1 {
-			mixedRes = execute(t, r, `return await ui.window(55, 10).observe();`)
-		} else {
-			mixedRes = execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+		if len(obsCalls) > beforeTurn10 && obsCalls[beforeTurn10].Since != "latest" {
+			t.Fatalf("Turn 10 observe() must resume since:latest after keyframe refresh: %+v", obsCalls[beforeTurn10:])
 		}
-		mObs := parseWindowObs(mixedRes.WindowObs)
-		if len(mObs) != 1 || mObs[0].Kind != "delta" || mObs[0].BaselineID != mixedPrev {
-			t.Fatalf("mixed delta step %d expected delta chained to %s, got %+v", stepIdx, mixedPrev, mObs)
+		if err != nil {
+			return err
 		}
-		mixedPrev = mObs[0].SnapshotID
-	}
-	// 8th mixed delta (a pure observe() no_change) must trigger unified keyframe refresh.
-	mixedRefreshRes := execute(t, r, `return await ui.window(55, 10).observe();`)
-	mixedRefreshObs := parseWindowObs(mixedRefreshRes.WindowObs)
-	if len(mixedRefreshObs) != 1 || mixedRefreshObs[0].Kind != "full" || mixedRefreshObs[0].BaselineID != "" {
-		t.Fatalf("8th mixed no_change/diff delta must trigger unified keyframe refresh, got %+v", mixedRefreshObs)
-	}
-	if !strings.Contains(string(mixedRefreshRes.Value), "System_Anchor_Label") || strings.Contains(string(mixedRefreshRes.Value), "no change since") {
-		t.Fatalf("8th mixed refresh must emit full keyframe text, got: %s", mixedRefreshRes.Value)
-	}
+		if len(obsCalls) != beforeTurn10+1 || obsCalls[beforeTurn10].Since != "latest" {
+			t.Fatalf("Turn 10 observe() must resume since:latest after keyframe refresh: %+v", obsCalls[beforeTurn10:])
+		}
+		obs10 := parseWindowObs(res10.WindowObs)
+		if len(obs10) != 1 || obs10[0].WindowKey != "55:10" || obs10[0].SnapshotID != "s0019" || obs10[0].BaselineID != "s0017" || obs10[0].Kind != "delta" {
+			t.Fatalf("Turn 10 soft expect unexpected WindowObs: %+v (raw=%s)", obs10, string(res10.WindowObs))
+		}
+		var softView10 struct {
+			OK   bool `json:"ok"`
+			View struct {
+				Text    string `json:"text"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"view"`
+		}
+		if unmarshalErr := json.Unmarshal(res10.Value, &softView10); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		if !softView10.OK || !strings.Contains(softView10.View.Text, "since s") || strings.Contains(softView10.View.Text, "System_Anchor_Label") {
+			t.Fatalf("Turn 10 soft expect must materialize nested wire diff, got:\n%s", res10.Value)
+		}
+		if len(softView10.View.Content) != 2 || softView10.View.Content[1].Text != softView10.View.Text {
+			t.Fatalf("Turn 10 soft expect nested content[1] must match materialized view.text: parts=%+v text=%q", softView10.View.Content, softView10.View.Text)
+		}
 
-	// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
-	beforeFull := len(obsCalls)
-	resFull := execute(t, r, `const v = await ui.window(55, 10).observe(); return await v.full();`)
-	if len(obsCalls) < beforeFull+2 || obsCalls[len(obsCalls)-1].HasSince {
-		t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
-	}
-	if !strings.Contains(string(resFull.Value), "actions=[invoke,expand]") {
-		t.Fatalf("v.full() must keep raw uncompacted attributes: %s", resFull.Value)
-	}
-	beforeNoCompact := len(obsCalls)
-	resNoCompact := execute(t, r, `return await ui.window(55, 10).observe({ compact: false });`)
-	if len(obsCalls) != beforeNoCompact+1 || obsCalls[beforeNoCompact].HasSince {
-		t.Fatalf("observe({compact:false}) under mask=true must opt out of auto-diff: %+v", obsCalls[beforeNoCompact:])
-	}
-	if !strings.Contains(string(resNoCompact.Value), "actions=[invoke,expand]") {
-		t.Fatalf("observe({compact:false}) must keep raw attributes: %s", resNoCompact.Value)
-	}
+		// Turn 11: chained 2-action script must NOT return an orphaned diff against unseen
+		// intermediate snapshot; instead emits a compact keyframe so Turn 12 resumes since:"latest".
+		res11, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); v = await v.click(6); return v;`)
+		if err != nil {
+			return err
+		}
+		var view11 struct {
+			Text string `json:"text"`
+		}
+		if unmarshalErr := json.Unmarshal(res11.Value, &view11); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		if !strings.Contains(view11.Text, "System_Anchor_Label") || strings.Contains(view11.Text, "since_status=diff") {
+			t.Fatalf("Turn 11 chained actions must emit compact keyframe, got:\n%s", view11.Text)
+		}
+		beforeTurn12 := len(obsCalls)
+		if _, err := r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`); err != nil {
+			if len(obsCalls) > beforeTurn12 && obsCalls[beforeTurn12].Since != "latest" {
+				t.Fatalf("Turn 12 observe() must resume since:latest after Turn 11 delivered compact keyframe: %+v", obsCalls[beforeTurn12:])
+			}
+			return err
+		}
+		if len(obsCalls) != beforeTurn12+1 || obsCalls[beforeTurn12].Since != "latest" {
+			t.Fatalf("Turn 12 observe() must resume since:latest after Turn 11 delivered compact keyframe: %+v", obsCalls[beforeTurn12:])
+		}
 
-	// Raw ui.computer.get_window_state() is wire-slimmed under mask=true unless full_output:true is set.
-	rawSlimRes := execute(t, r, `return await ui.computer.get_window_state({pid: 55, window_id: 10});`)
-	if strings.Contains(string(rawSlimRes.Value), "actions=[invoke,expand]") {
-		t.Fatalf("raw ui.computer.get_window_state should be wire-slimmed under mask=true: %s", rawSlimRes.Value)
-	}
-	rawFullRes := execute(t, r, `return await ui.computer.get_window_state({pid: 55, window_id: 10, full_output: true});`)
-	if !strings.Contains(string(rawFullRes.Value), "actions=[invoke,expand]") {
-		t.Fatalf("raw ui.computer.get_window_state({full_output:true}) must bypass slimming: %s", rawFullRes.Value)
-	}
+		// Explicit baseline invalidation (M3: triggered after Pi emergency masking / compaction)
+		// immediately clears deliveredToModel for 55:10 so the next observe() does a full read,
+		// and mixed pure-observe no_change + action diff turns share the unified 8-delta budget.
+		beforeInv := len(obsCalls)
+		invRes, invErr := r.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`, []string{"55:10"})
+		if len(obsCalls) > beforeInv && obsCalls[beforeInv].HasSince {
+			t.Fatalf("ExecWithInvalidatedWindows must force full read without since, got %+v", obsCalls[beforeInv:])
+		}
+		if invErr != nil {
+			return invErr
+		}
+		if len(obsCalls) != beforeInv+1 || obsCalls[beforeInv].HasSince {
+			t.Fatalf("ExecWithInvalidatedWindows must force full read without since, got %+v", obsCalls[beforeInv:])
+		}
+		if !strings.Contains(string(invRes.Value), "System_Anchor_Label") {
+			t.Fatalf("post-invalidation observe must return full keyframe: %s", invRes.Value)
+		}
+		invObs := parseWindowObs(invRes.WindowObs)
+		if len(invObs) != 1 || invObs[0].Kind != "full" {
+			t.Fatalf("post-invalidation observe expected full WindowObs, got %+v", invObs)
+		}
+		mixedPrev := invObs[0].SnapshotID
+		for stepIdx := 1; stepIdx <= 7; stepIdx++ {
+			var mixedRes Result
+			var mixedErr error
+			if stepIdx%2 == 1 {
+				mixedRes, mixedErr = r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+			} else {
+				mixedRes, mixedErr = r.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+			}
+			if mixedErr != nil {
+				return mixedErr
+			}
+			mObs := parseWindowObs(mixedRes.WindowObs)
+			if len(mObs) != 1 || mObs[0].Kind != "delta" || mObs[0].BaselineID != mixedPrev {
+				t.Fatalf("mixed delta step %d expected delta chained to %s, got %+v", stepIdx, mixedPrev, mObs)
+			}
+			mixedPrev = mObs[0].SnapshotID
+		}
+		// 8th mixed delta (a pure observe() no_change) must trigger unified keyframe refresh.
+		mixedRefreshRes, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		if err != nil {
+			return err
+		}
+		mixedRefreshObs := parseWindowObs(mixedRefreshRes.WindowObs)
+		if len(mixedRefreshObs) != 1 || mixedRefreshObs[0].Kind != "full" || mixedRefreshObs[0].BaselineID != "" {
+			t.Fatalf("8th mixed no_change/diff delta must trigger unified keyframe refresh, got %+v", mixedRefreshObs)
+		}
+		if !strings.Contains(string(mixedRefreshRes.Value), "System_Anchor_Label") || strings.Contains(string(mixedRefreshRes.Value), "no change since") {
+			t.Fatalf("8th mixed refresh must emit full keyframe text, got: %s", mixedRefreshRes.Value)
+		}
+
+		// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
+		beforeFull := len(obsCalls)
+		resFull, err := r.Exec(t.Context(), t.Context(), `const v = await ui.window(55, 10).observe(); return await v.full();`)
+		if len(obsCalls) >= beforeFull+2 && obsCalls[len(obsCalls)-1].HasSince {
+			t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
+		}
+		if err != nil {
+			return err
+		}
+		if len(obsCalls) < beforeFull+2 || obsCalls[len(obsCalls)-1].HasSince {
+			t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
+		}
+		if !strings.Contains(string(resFull.Value), "actions=[invoke,expand]") {
+			t.Fatalf("v.full() must keep raw uncompacted attributes: %s", resFull.Value)
+		}
+		beforeNoCompact := len(obsCalls)
+		resNoCompact, err := r.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe({ compact: false });`)
+		if len(obsCalls) > beforeNoCompact && obsCalls[beforeNoCompact].HasSince {
+			t.Fatalf("observe({compact:false}) under mask=true must opt out of auto-diff: %+v", obsCalls[beforeNoCompact:])
+		}
+		if err != nil {
+			return err
+		}
+		if len(obsCalls) != beforeNoCompact+1 || obsCalls[beforeNoCompact].HasSince {
+			t.Fatalf("observe({compact:false}) under mask=true must opt out of auto-diff: %+v", obsCalls[beforeNoCompact:])
+		}
+		if !strings.Contains(string(resNoCompact.Value), "actions=[invoke,expand]") {
+			t.Fatalf("observe({compact:false}) must keep raw attributes: %s", resNoCompact.Value)
+		}
+
+		// Raw ui.computer.get_window_state() is wire-slimmed under mask=true unless full_output:true is set.
+		rawSlimRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10});`)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(rawSlimRes.Value), "actions=[invoke,expand]") {
+			t.Fatalf("raw ui.computer.get_window_state should be wire-slimmed under mask=true: %s", rawSlimRes.Value)
+		}
+		rawFullRes, err := r.Exec(t.Context(), t.Context(), `return await ui.computer.get_window_state({pid: 55, window_id: 10, full_output: true});`)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(rawFullRes.Value), "actions=[invoke,expand]") {
+			t.Fatalf("raw ui.computer.get_window_state({full_output:true}) must bypass slimming: %s", rawFullRes.Value)
+		}
+		return nil
+	})
 
 	// Rollback parity (mask=false): keeps legacy raw attributes, return v.text, ui.emit, and full action expansion.
-	obsCalls = nil
-	snapSeq = 0
-	lastSnap = ""
 	rLegacy := nodeRuntimeForPlatformWithFeatures(
 		t,
 		"windows",
@@ -14997,19 +15225,40 @@ return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
 		newMockDispatch(),
 		Limits{},
 	)
-	legacyTurn1 := execute(t, rLegacy, `return await ui.window(55, 10).observe();`)
-	if !strings.Contains(string(legacyTurn1.Value), "actions=[invoke,expand]") {
-		t.Fatalf("mask=false rollback must retain raw attributes: %s", legacyTurn1.Value)
-	}
-	legacyTurn2 := execute(t, rLegacy, `let v = await ui.window(55, 10).observe(); v = await v.click(5); ui.emit(v); return v.text;`)
-	if !strings.Contains(string(legacyTurn2.Value), "System_Anchor_Label") || !strings.Contains(string(legacyTurn2.Value), "actions=[invoke,expand]") {
-		t.Fatalf("mask=false rollback must keep legacy full expansion on action: %s", legacyTurn2.Value)
-	}
-	beforeLegacy3 := len(obsCalls)
-	_ = execute(t, rLegacy, `return await ui.window(55, 10).observe();`)
-	if len(obsCalls) != beforeLegacy3+1 || obsCalls[beforeLegacy3].HasSince {
-		t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
-	}
+	runWithTransientPreemptionRetry(t, func(attempt int) error {
+		if attempt > 0 {
+			warmReplacementQuickJSChild(t, rLegacy)
+		}
+		obsCalls = nil
+		snapSeq = 0
+		lastSnap = ""
+		legacyTurn1, err := rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(legacyTurn1.Value), "actions=[invoke,expand]") {
+			t.Fatalf("mask=false rollback must retain raw attributes: %s", legacyTurn1.Value)
+		}
+		legacyTurn2, err := rLegacy.Exec(t.Context(), t.Context(), `let v = await ui.window(55, 10).observe(); v = await v.click(5); ui.emit(v); return v.text;`)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(legacyTurn2.Value), "System_Anchor_Label") || !strings.Contains(string(legacyTurn2.Value), "actions=[invoke,expand]") {
+			t.Fatalf("mask=false rollback must keep legacy full expansion on action: %s", legacyTurn2.Value)
+		}
+		beforeLegacy3 := len(obsCalls)
+		_, err = rLegacy.Exec(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`)
+		if len(obsCalls) > beforeLegacy3 && obsCalls[beforeLegacy3].HasSince {
+			t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
+		}
+		if err != nil {
+			return err
+		}
+		if len(obsCalls) != beforeLegacy3+1 || obsCalls[beforeLegacy3].HasSince {
+			t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
+		}
+		return nil
+	})
 }
 
 func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
