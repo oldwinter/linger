@@ -541,6 +541,27 @@ describe("evolution-atlas manifest invariants", () => {
         labelKey: "actionOpenRooms",
       },
     });
+    expect(NODE_BY_ID["personal-voice-vocab-wiki-v016"]).toMatchObject({
+      lineageId: "knowledge",
+      prs: [2756, 2778, 2763],
+      commits: ["e779aa69", "5751b815", "f25b2dcf"],
+      action: {
+        kind: "info",
+        repoPath: "docs/anarlog-wave1-contract.md",
+        prNumber: 2756,
+      },
+    });
+    expect(NODE_BY_ID["offline-dictation-capsule-v016"]).toMatchObject({
+      lineageId: "craft",
+      platforms: ["desktop"],
+      prs: [2785, 2773, 2650],
+      commits: ["7c904e2e", "7236a842", "7a2b571f"],
+      action: {
+        kind: "info",
+        repoPath: "docs/anarlog-wave2-contract.md",
+        prNumber: 2785,
+      },
+    });
     expect(NODE_BY_ID["calm-composer-activity-summary-v016"]).toMatchObject({
       lineageId: "craft",
       prominence: "anchor",

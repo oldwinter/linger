@@ -1231,11 +1231,11 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_personal_voice_vocab_wiki_v016_title:
     "Personal voice vocabulary and decoupled summary language",
   node_personal_voice_vocab_wiki_v016_summary:
-    "Improve speech recognition with a personal vocabulary, read-only Personal Wiki term suggestions, decoupled spoken and summary languages, and hardened meeting and media guards.",
+    "Freeze the backend and OpenAPI contract for personal voice vocabulary, read-only Personal Wiki term suggestions, and decoupled spoken/summary languages, alongside hardened meeting and media guards.",
   node_personal_voice_vocab_wiki_v016_before:
     "Domain jargon and names were easily misheard during voice capture, and transcript summaries were tied to the spoken language.",
   node_personal_voice_vocab_wiki_v016_after:
-    "Review read-only Wiki term suggestions into your personal voice vocabulary, choose summary languages independently from spoken audio, and rely on guarded meeting writes and media OCR timestamps.",
+    "Ships the frozen Wave 1 backend/OpenAPI capability for personal voice vocabulary, read-only Wiki suggestions, and independent summary languages (ahead of a Voice settings UI toggle), plus guarded meeting writes and media OCR timestamps.",
   node_calm_composer_activity_summary_v016_title:
     "3-control calm composer and one-line activity summaries",
   node_calm_composer_activity_summary_v016_summary:
@@ -1243,15 +1243,15 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_calm_composer_activity_summary_v016_before:
     "Idle chat composers carried secondary controls and inline background cards, while collapsed tool activity showed raw counts instead of outcomes.",
   node_calm_composer_activity_summary_v016_after:
-    "Keep attach, model picker, and send front and center, scan one-line summaries for finished steps, preserve the document sidebar returning from World Radio, and read adaptive localized cross-day timestamps.",
+    "Keep attach, model picker, and send front and center, scan one-line summaries for finished steps, preserve desktop handoff safe-area headers while deduplicating empty-state prompts, restore the document sidebar returning from World Radio, and read adaptive localized cross-day timestamps.",
   node_offline_dictation_capsule_v016_title:
     "Desktop offline dictation capsule with four safety guards",
   node_offline_dictation_capsule_v016_summary:
-    "Add a non-activating cross-app desktop dictation capsule backed by local-first ASR and four fail-closed guards, alongside hardened voice status and gateway console dialogs.",
+    "Add the Desktop runtime offline dictation capsule capability and Wave 2 IPC contract with local-first ASR and four fail-closed guards (default off, ahead of a Voice settings UI toggle), alongside hardened voice status and gateway console dialogs.",
   node_offline_dictation_capsule_v016_before:
     "Dictating into desktop apps risked pasting into password fields, clobbering clipboard contents, or colliding with active meeting recordings and reserved OS shortcuts.",
   node_offline_dictation_capsule_v016_after:
-    "Dictate through a floating capsule that blocks secure fields atomically, keeps fallback text in a zeroizable RAM buffer, enforces a reserved-shortcut denylist and 5-minute breaker, and yields to active meetings.",
+    "Provides the default-off Desktop runtime floating capsule and IPC contract that blocks secure fields atomically, keeps fallback text in a zeroizable RAM buffer, enforces a reserved-shortcut denylist and 5-minute breaker, and yields to active meetings.",
   node_ops_canvas_context_zones_v016_title:
     "Ops Canvas Project Context Zones and account isolation",
   node_ops_canvas_context_zones_v016_summary:
@@ -1275,7 +1275,7 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_cua_blocked_apps_privacy_v016_before:
     "Preventing Computer Use from seeing password managers or private messaging apps relied on revoking individual grants without a high-priority deny list.",
   node_cua_blocked_apps_privacy_v016_after:
-    "Configure up to 200 blocked apps per computer via presets, title-free running-app selection, or Privacy Shield import; changes purge cached frames, stop macOS live previews immediately, and pause access if the list file is unreadable.",
+    "Configure up to 200 blocked apps per computer via presets, title-free running-app selection, or Privacy Shield import; changes purge cached frames, stop macOS live previews immediately, pause access if the list file is unreadable, and add synchronous duplicate-click guards for app grant revocations and local-computer mesh actions.",
   node_omlx_prefill_abort_keychain_v016_title:
     "Managed oMLX prefill progress, abort, and Keychain projection",
   node_omlx_prefill_abort_keychain_v016_summary:
@@ -1291,7 +1291,7 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_cli_brief_catchup_preflight_v016_before:
     "Scripts and assistants had to stitch together multiple API calls for daily status or Room recaps, lacked offline skill dependency checks, and risked clipped key IDs or event gaps under stream timeouts.",
   node_cli_brief_catchup_preflight_v016_after:
-    "Run brief today, room catchup, and offline skills preflight directly, expose secret-free MCP receipts, preserve key IDs in output budgets, backfill short single-room event gaps cleanly, and serialize SleepPane checks.",
+    "Run brief today, room catchup, and offline skills preflight directly, expose secret-free MCP receipts, preserve key IDs in output budgets, backfill short single-room event gaps cleanly, buffer Unified Gateway JSON responses with ASR/OCR payload validation and 404 notices for unknown models, and serialize SleepPane checks.",
   node_airgap_security_perf_tlc_v016_title:
     "Air-Gap, multi-layer security, performance, and TLC trace replay",
   node_airgap_security_perf_tlc_v016_summary:
@@ -1303,11 +1303,11 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_android_hexagon_voice_continuity_v016_title:
     "Android Hexagon HTP pack and Mobile App voice continuity",
   node_android_hexagon_voice_continuity_v016_summary:
-    "Add Qualcomm Snapdragon Hexagon HTP acceleration, one-tap safe-mode recovery, and IQ4_NL Engram status on Android, paired with proximity earpiece, flip-to-mute, and lock-screen voice call continuity across Mobile App.",
+    "Add Android Qualcomm Snapdragon Hexagon HTP acceleration, automatic fallback with one-tap recovery, IQ4_NL Engram status, proximity earpiece, and flip-to-mute, plus cross-platform Mobile App lock-screen voice call continuity.",
   node_android_hexagon_voice_continuity_v016_before:
     "Snapdragon devices lacked dedicated Hexagon NPU acceleration and safe-mode fallback UI, while locking the phone or switching apps could interrupt live voice calls.",
   node_android_hexagon_voice_continuity_v016_after:
-    "Install Hexagon HTP packs with automatic safe-mode recovery and v0.3.0 upgrade guidance, switch to earpiece or flip to mute during calls, preserve calls across lock-screen within the same workspace, and disconnect cleanly on workspace switches.",
+    "On Android, install Hexagon HTP packs with automatic fallback to stable mode and one-tap recovery, v0.3.0 upgrade guidance, proximity earpiece switching, and flip-to-mute; across Android and iOS Mobile App, preserve active voice calls across lock-screen or background switches within the same workspace and disconnect cleanly on workspace switches.",
   node_live_studio_pocket_ensemble_v016_title:
     "Live Studio Tower Pocket Ensemble",
   node_live_studio_pocket_ensemble_v016_summary:

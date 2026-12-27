@@ -2911,7 +2911,11 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     tier: "core",
     recentDelta: true,
     activityModule: "voice",
-    action: { kind: "route", pathSuffix: "/settings/voice" },
+    action: {
+      kind: "info",
+      repoPath: "docs/anarlog-wave1-contract.md",
+      prNumber: 2756,
+    },
   },
   {
     id: "calm-composer-activity-summary-v016",
@@ -2956,7 +2960,11 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     tier: "desktop",
     recentDelta: true,
     activityModule: "voice",
-    action: { kind: "route", pathSuffix: "/settings/voice" },
+    action: {
+      kind: "info",
+      repoPath: "docs/anarlog-wave2-contract.md",
+      prNumber: 2785,
+    },
   },
   {
     id: "ops-canvas-context-zones-v016",
