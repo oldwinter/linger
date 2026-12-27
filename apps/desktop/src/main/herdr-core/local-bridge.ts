@@ -770,7 +770,8 @@ export class HerdrCoreLocalBridge {
   readonly #worktreeService: HerdrCoreWorktreePort | undefined;
   readonly #paneHealth: PaneHealthEvaluator;
   readonly #sessionRepairer: HerdrCoreSessionRepairer;
-  readonly #uxV3: HerdrCoreUxV3Service;
+  #uxV3: HerdrCoreUxV3Service;
+  #uxV3Disposed = false;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
   readonly #activeSseStreams = new Set<{ close: () => void }>();
@@ -781,7 +782,10 @@ export class HerdrCoreLocalBridge {
   #resumeListener: (() => void) | undefined;
   #uxTickTimer: ReturnType<typeof setInterval> | undefined;
   #uxTickRunning = false;
-  #stopped = false;
+  #lifecycleEpoch = 0;
+  #running = true;
+  #startPromise: Promise<number> | undefined;
+  #stopPromise: Promise<void> | undefined;
 
   constructor(options: HerdrCoreLocalBridgeOptions = {}) {
     this.#options = options;
@@ -796,18 +800,7 @@ export class HerdrCoreLocalBridge {
     this.#sessionRepairer = new HerdrCoreSessionRepairer(
       options.sessionRepairerDeps,
     );
-    this.#uxV3 = new HerdrCoreUxV3Service({
-      ...(options.uxStateDir !== undefined
-        ? { stateDir: options.uxStateDir }
-        : {}),
-      ...(options.uxHomeDir !== undefined
-        ? { homeDir: options.uxHomeDir }
-        : {}),
-      ...(options.uxAgyHomeDir !== undefined
-        ? { agyHomeDir: options.uxAgyHomeDir }
-        : {}),
-      ...(options.uxNow !== undefined ? { now: options.uxNow } : {}),
-    });
+    this.#uxV3 = this.#createUxV3Service();
     this.#resolvedLoginShellEnv = options.detectorDeps?.resolvedLoginShellEnv;
     if (options.detectorDeps?.loginShellEnv) {
       trackHerdrCoreLoginShellEnv(options.detectorDeps.loginShellEnv);
@@ -833,6 +826,26 @@ export class HerdrCoreLocalBridge {
 
   uxV3(): HerdrCoreUxV3Service {
     return this.#uxV3;
+  }
+
+  #createUxV3Service(): HerdrCoreUxV3Service {
+    const options = this.#options;
+    return new HerdrCoreUxV3Service({
+      ...(options.uxStateDir !== undefined
+        ? { stateDir: options.uxStateDir }
+        : {}),
+      ...(options.uxHomeDir !== undefined
+        ? { homeDir: options.uxHomeDir }
+        : {}),
+      ...(options.uxAgyHomeDir !== undefined
+        ? { agyHomeDir: options.uxAgyHomeDir }
+        : {}),
+      ...(options.uxNow !== undefined ? { now: options.uxNow } : {}),
+    });
+  }
+
+  #isEpochActive(epoch: number): boolean {
+    return this.#running && this.#lifecycleEpoch === epoch;
   }
 
   #effectiveDetectorDeps(): HerdrCoreDetectorDeps | undefined {
@@ -942,69 +955,109 @@ export class HerdrCoreLocalBridge {
   }
 
   async start(): Promise<number> {
-    if (this.#server && this.#listenPort !== undefined) {
+    if (this.#startPromise) {
+      return this.#startPromise;
+    }
+    if (this.#server && this.#listenPort !== undefined && this.#running) {
       return this.#listenPort;
     }
-    this.#stopped = false;
 
-    const server = http.createServer((req, res) => {
-      void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
-        this.#options.log?.warn("herdr_core.http_error", {
-          error: this.#redactSensitive(String(error)),
+    const requestedEpoch = this.#lifecycleEpoch;
+    const runStart = (async (): Promise<number> => {
+      while (this.#stopPromise) {
+        await this.#stopPromise;
+      }
+      if (this.#lifecycleEpoch !== requestedEpoch) {
+        throw new Error("HerdrCoreLocalBridge stopped during start");
+      }
+      if (this.#server && this.#listenPort !== undefined && this.#running) {
+        return this.#listenPort;
+      }
+
+      const startEpoch = ++this.#lifecycleEpoch;
+      const server = http.createServer((req, res) => {
+        void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
+          this.#options.log?.warn("herdr_core.http_error", {
+            error: this.#redactSensitive(String(error)),
+          });
+          writeError(res, 500, "INTERNAL_ERROR", "Internal bridge error.");
         });
-        writeError(res, 500, "INTERNAL_ERROR", "Internal bridge error.");
       });
-    });
 
-    server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
-    server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
-    server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
-    server.maxHeadersCount = 100;
-    server.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
+      server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
+      server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
+      server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+      server.maxHeadersCount = 100;
+      server.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
 
-    server.on("connection", (socket) => {
-      this.#sockets.add(socket);
-      socket.once("close", () => this.#sockets.delete(socket));
-    });
-
-    server.on("upgrade", (req, socket, head) => {
-      this.#handleLoopbackUpgrade(req, socket, head);
-    });
-
-    const listenPort = this.#options.port ?? 0;
-    const boundPort = await new Promise<number>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(listenPort, "127.0.0.1", () => {
-        server.off("error", reject);
-        const addr = server.address() as AddressInfo | null;
-        if (!addr) {
-          reject(new Error("HerdrCoreLocalBridge bound without address"));
-          return;
-        }
-        resolve(addr.port);
+      server.on("connection", (socket) => {
+        this.#sockets.add(socket);
+        socket.once("close", () => this.#sockets.delete(socket));
       });
-    });
 
-    this.#server = server;
-    this.#listenPort = boundPort;
-    const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
-    if (!this.#uxTickTimer) {
-      this.#uxTickTimer = setInterval(() => {
-        void this.#runUxV3Tick(uxTickMs);
-      }, uxTickMs);
-      this.#uxTickTimer.unref?.();
+      server.on("upgrade", (req, socket, head) => {
+        this.#handleLoopbackUpgrade(req, socket, head);
+      });
+
+      const listenPort = this.#options.port ?? 0;
+      const boundPort = await new Promise<number>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(listenPort, "127.0.0.1", () => {
+          server.off("error", reject);
+          const addr = server.address() as AddressInfo | null;
+          if (!addr) {
+            reject(new Error("HerdrCoreLocalBridge bound without address"));
+            return;
+          }
+          resolve(addr.port);
+        });
+      });
+
+      if (this.#lifecycleEpoch !== startEpoch) {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          if (typeof server.closeAllConnections === "function") {
+            server.closeAllConnections();
+          }
+        });
+        throw new Error("HerdrCoreLocalBridge stopped during start");
+      }
+
+      if (this.#uxV3Disposed) {
+        this.#uxV3 = this.#createUxV3Service();
+        this.#uxV3Disposed = false;
+      }
+      this.#running = true;
+      this.#server = server;
+      this.#listenPort = boundPort;
+      const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
+      if (!this.#uxTickTimer) {
+        this.#uxTickTimer = setInterval(() => {
+          void this.#runUxV3Tick(uxTickMs);
+        }, uxTickMs);
+        this.#uxTickTimer.unref?.();
+      }
+      if (this.#options.powerMonitor && !this.#resumeListener) {
+        const onResume = (): void => {
+          this.#handleOsResume();
+        };
+        this.#resumeListener = onResume;
+        this.#options.powerMonitor.on("resume", onResume);
+      }
+      this.#options.log?.info("herdr_core.bridge_started", {
+        port: boundPort,
+      });
+      return boundPort;
+    })();
+
+    this.#startPromise = runStart;
+    try {
+      return await runStart;
+    } finally {
+      if (this.#startPromise === runStart) {
+        this.#startPromise = undefined;
+      }
     }
-    if (this.#options.powerMonitor && !this.#resumeListener) {
-      const onResume = (): void => {
-        this.#handleOsResume();
-      };
-      this.#resumeListener = onResume;
-      this.#options.powerMonitor.on("resume", onResume);
-    }
-    this.#options.log?.info("herdr_core.bridge_started", {
-      port: boundPort,
-    });
-    return boundPort;
   }
 
   #closeAllSseStreams(): void {
@@ -1012,6 +1065,17 @@ export class HerdrCoreLocalBridge {
       this.#activeSseStreams.delete(stream);
       try {
         stream.close();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+
+  #closeAllActiveSessions(): void {
+    for (const session of [...this.#activeSessions]) {
+      this.#activeSessions.delete(session);
+      try {
+        session.close();
       } catch {
         // Ignore teardown errors.
       }
@@ -1028,7 +1092,9 @@ export class HerdrCoreLocalBridge {
   }
 
   async stop(): Promise<void> {
-    this.#stopped = true;
+    this.#running = false;
+    const stopEpoch = ++this.#lifecycleEpoch;
+    this.#startPromise = undefined;
     if (this.#resumeListener && this.#options.powerMonitor) {
       const listener = this.#resumeListener;
       this.#resumeListener = undefined;
@@ -1044,34 +1110,50 @@ export class HerdrCoreLocalBridge {
       clearInterval(this.#uxTickTimer);
       this.#uxTickTimer = undefined;
     }
-    this.#uxV3.dispose();
-    this.#closeAllSseStreams();
-    for (const session of [...this.#activeSessions]) {
-      this.#activeSessions.delete(session);
-      try {
-        session.close();
-      } catch {
-        // Ignore teardown errors.
-      }
+    if (!this.#uxV3Disposed) {
+      this.#uxV3.dispose();
+      this.#uxV3Disposed = true;
     }
+    this.#closeAllSseStreams();
+    this.#closeAllActiveSessions();
 
+    const prevStop = this.#stopPromise;
     const server = this.#server;
+    const sockets = [...this.#sockets];
     this.#server = undefined;
     this.#listenPort = undefined;
-    if (!server) return;
+    this.#sockets.clear();
 
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      if (typeof server.closeAllConnections === "function") {
-        server.closeAllConnections();
+    const runStop = (async (): Promise<void> => {
+      if (prevStop) {
+        await prevStop;
       }
-      for (const socket of this.#sockets) {
-        if (!socket.destroyed) socket.destroy();
+      if (!server) return;
+
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+        for (const socket of sockets) {
+          if (!socket.destroyed) socket.destroy();
+        }
+      });
+      if (this.#lifecycleEpoch === stopEpoch) {
+        this.#closeAllSseStreams();
+        this.#closeAllActiveSessions();
       }
-      this.#sockets.clear();
-    });
-    this.#closeAllSseStreams();
-    this.#options.log?.info("herdr_core.bridge_stopped", {});
+      this.#options.log?.info("herdr_core.bridge_stopped", {});
+    })();
+
+    this.#stopPromise = runStop;
+    try {
+      await runStop;
+    } finally {
+      if (this.#stopPromise === runStop) {
+        this.#stopPromise = undefined;
+      }
+    }
   }
 
   /**
@@ -1357,7 +1439,8 @@ export class HerdrCoreLocalBridge {
     search: string,
     extraHeaders: OutgoingHttpHeaders,
   ): Promise<void> {
-    if (this.#stopped) {
+    const epoch = this.#lifecycleEpoch;
+    if (!this.#isEpochActive(epoch)) {
       writeError(
         res,
         503,
@@ -1534,7 +1617,7 @@ export class HerdrCoreLocalBridge {
     }
 
     if (subPath === "/terminal/conversation/stream" && method === "GET") {
-      if (this.#stopped) {
+      if (!this.#isEpochActive(epoch)) {
         writeError(
           res,
           503,
@@ -1583,7 +1666,7 @@ export class HerdrCoreLocalBridge {
     }
 
     const { target, detection } = await this.#resolveDialTarget();
-    if (this.#stopped) {
+    if (!this.#isEpochActive(epoch)) {
       writeError(
         res,
         503,
@@ -1608,6 +1691,7 @@ export class HerdrCoreLocalBridge {
 
     try {
       if (subPath === "/events" && method === "GET") {
+        const uxV3 = this.#uxV3;
         await handleHerdrCoreEventsSse({
           req,
           res,
@@ -1617,7 +1701,7 @@ export class HerdrCoreLocalBridge {
           activeSessions: this.#activeSessions,
           sseStreams: this.#activeSseStreams,
           paneHealth: this.#paneHealth,
-          enrichTerminal: (term) => this.#uxV3.enrichTerminal(term),
+          enrichTerminal: (term) => uxV3.enrichTerminal(term),
           validateIdentifier,
           writeError,
         });
@@ -3730,13 +3814,18 @@ export class HerdrCoreLocalBridge {
 
   async #runUxV3Tick(recheckIntervalMs: number): Promise<void> {
     if (this.#uxTickRunning || !this.#server) return;
+    const epoch = this.#lifecycleEpoch;
+    const uxV3 = this.#uxV3;
     this.#uxTickRunning = true;
     try {
       const { target, detection } = await this.#resolveFastDialTarget();
-      if (!this.#options.dialTargetOverride && !detection.running) {
+      if (
+        !this.#isEpochActive(epoch) ||
+        (!this.#options.dialTargetOverride && !detection.running)
+      ) {
         return;
       }
-      await this.#uxV3.tickScheduledSends(
+      await uxV3.tickScheduledSends(
         async (address) => {
           const term = await callHerdrCoreRpc<HerdrCoreTerminal>(
             target,
@@ -3758,7 +3847,7 @@ export class HerdrCoreLocalBridge {
         },
         recheckIntervalMs,
       );
-      await this.#uxV3.tickScheduledResumes(async (address, resumeCmd) => {
+      await uxV3.tickScheduledResumes(async (address, resumeCmd) => {
         await callHerdrCoreRpc(
           target,
           "terminal.send",
@@ -3767,8 +3856,9 @@ export class HerdrCoreLocalBridge {
         );
         return true;
       });
+      if (!this.#isEpochActive(epoch)) return;
 
-      const sleepSettings = await this.#uxV3.getSleepSettings();
+      const sleepSettings = await uxV3.getSleepSettings();
       if (
         !sleepSettings.auto_sleep_enabled &&
         !sleepSettings.pty_emergency_archive_enabled
@@ -3781,6 +3871,7 @@ export class HerdrCoreLocalBridge {
         { all: false },
         3_000,
       ).catch(() => null);
+      if (!this.#isEpochActive(epoch)) return;
       const terminals = list?.terminals ?? [];
       if (sleepSettings.auto_sleep_enabled) {
         const candidates = terminals
@@ -3795,10 +3886,10 @@ export class HerdrCoreLocalBridge {
             isWorking: ["working", "blocked"].includes(
               terminalStatusWord(t) ?? "",
             ),
-            isViewed: this.#uxV3.isViewed(t.address),
+            isViewed: uxV3.isViewed(t.address),
             hasChildProcess: hasActiveTerminalChild(t),
           }));
-        await this.#uxV3.evaluateIdleSleepTick(candidates, {
+        await uxV3.evaluateIdleSleepTick(candidates, {
           sendGracefulExit: async (address, agent) => {
             if (["claude", "codex", "pi"].includes(agent.toLowerCase())) {
               await callHerdrCoreRpc(
@@ -3822,7 +3913,7 @@ export class HerdrCoreLocalBridge {
         const usage = await readHostPtyUsage(this.#options.ptyUsageDeps).catch(
           () => null,
         );
-        const victim = await this.#uxV3.selectPtyEmergencyArchiveCandidate(
+        const victim = await uxV3.selectPtyEmergencyArchiveCandidate(
           usage,
           terminals,
         );
@@ -3834,6 +3925,7 @@ export class HerdrCoreLocalBridge {
             2000,
           );
           if (
+            !this.#isEpochActive(epoch) ||
             current.address !== victim.address ||
             current.created_ms !== victim.created_ms ||
             current.state !== "live" ||
@@ -3841,11 +3933,11 @@ export class HerdrCoreLocalBridge {
               terminalStatusWord(current) ?? "",
             ) ||
             hasActiveTerminalChild(current) ||
-            !this.#uxV3.isSleeping(victim.address) ||
-            this.#uxV3.isViewed(victim.address)
+            !uxV3.isSleeping(victim.address) ||
+            uxV3.isViewed(victim.address)
           )
             return;
-          const saved = await this.#uxV3.createArchive({
+          const saved = await uxV3.createArchive({
             address: victim.address,
             ...(victim.name ? { name: victim.name } : {}),
             ...(victim.title ? { title: victim.title } : {}),
@@ -3855,10 +3947,10 @@ export class HerdrCoreLocalBridge {
           if (
             !saved.ok ||
             !this.#server ||
-            !(await this.#uxV3.getSleepSettings())
-              .pty_emergency_archive_enabled ||
-            !this.#uxV3.isSleeping(victim.address) ||
-            this.#uxV3.isViewed(victim.address)
+            !this.#isEpochActive(epoch) ||
+            !(await uxV3.getSleepSettings()).pty_emergency_archive_enabled ||
+            !uxV3.isSleeping(victim.address) ||
+            uxV3.isViewed(victim.address)
           )
             return;
           await callHerdrCoreRpc(
@@ -4013,7 +4105,8 @@ export class HerdrCoreLocalBridge {
     subPath: string,
     search: string,
   ): void {
-    if (this.#stopped) {
+    const epoch = this.#lifecycleEpoch;
+    if (!this.#isEpochActive(epoch)) {
       rejectUpgrade(socket, 503, "Service Unavailable");
       return;
     }
@@ -4055,18 +4148,19 @@ export class HerdrCoreLocalBridge {
     let ws: WebSocketServerConnection | null = null;
     let tornDown = false;
 
+    const uxV3 = this.#uxV3;
     const sessionHandle = {
       close: () => teardown(),
     };
 
-    this.#uxV3.setViewed(address, true);
-    this.#uxV3.releaseHold(address);
+    uxV3.setViewed(address, true);
+    uxV3.releaseHold(address);
 
     const teardown = (): void => {
       if (tornDown) return;
       tornDown = true;
-      this.#uxV3.setViewed(address, false);
-      this.#uxV3.parkHold(address, cols, rows, cols > 0 && cols <= 90);
+      uxV3.setViewed(address, false);
+      uxV3.parkHold(address, cols, rows, cols > 0 && cols <= 90);
       pendingFrames.length = 0;
       pendingFrameBytes = 0;
       unsubscribeDrain?.();
@@ -4096,10 +4190,7 @@ export class HerdrCoreLocalBridge {
       if (frame.kind === FrameKind.DATA) {
         if (frame.payload.length > 0 && ws) {
           if (frame.payload.includes("\x1b]7577;")) {
-            this.#uxV3.verifyRestBeacon(
-              address,
-              frame.payload.toString("utf8"),
-            );
+            uxV3.verifyRestBeacon(address, frame.payload.toString("utf8"));
           }
           if (ws.bufferedAmount + frame.payload.length > WS_HARD_LIMIT_BYTES) {
             sendWsJson({ type: "closed", reason: "slow_consumer" });
@@ -4441,7 +4532,7 @@ export class HerdrCoreLocalBridge {
     );
 
     if (!ws || tornDown) return;
-    if (this.#stopped) {
+    if (!this.#isEpochActive(epoch)) {
       teardown();
       return;
     }
@@ -4454,7 +4545,10 @@ export class HerdrCoreLocalBridge {
     void (async () => {
       try {
         const { target } = await this.#resolveDialTarget();
-        if (tornDown) return;
+        if (tornDown || !this.#isEpochActive(epoch)) {
+          teardown();
+          return;
+        }
         const { session, hello } = await HerdrCoreFramedSession.connect(
           target,
           {
@@ -4481,8 +4575,9 @@ export class HerdrCoreLocalBridge {
             },
           },
         );
-        if (tornDown) {
+        if (tornDown || !this.#isEpochActive(epoch)) {
           session.close();
+          teardown();
           return;
         }
         viewer.negotiate(hello.features);

@@ -1,10 +1,13 @@
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
 import http, {
   type IncomingMessage,
   type OutgoingHttpHeaders,
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DaemonControlRequester } from "../local-vaults.js";
@@ -948,6 +951,292 @@ describe("HerdrCore conversation stream SSE lifecycle and caps", () => {
       expect(requestDaemon).toHaveBeenCalledTimes(2);
     } finally {
       await bridge.stop();
+    }
+  });
+
+  it("rejects stale lifecycle-1 delegated SSE requests that resume after stop() + start() (Scenario A)", async () => {
+    let resolveDetect: (() => void) | undefined;
+    let resolveStaleInitialPoll:
+      | ((value: { readonly status: number; readonly body: unknown }) => void)
+      | undefined;
+    const connectSpy = vi.spyOn(HerdrCoreFramedSession, "connect");
+    const requestDaemon = vi.fn<DaemonControlRequester>(
+      async (_method, reqPath) => {
+        if (reqPath.includes("address=t-stale-inflight")) {
+          return await new Promise((resolve) => {
+            resolveStaleInitialPoll = resolve;
+          });
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              supported: true,
+              agent: "claude",
+              session_id: "sess-2",
+              start: 0,
+              end: 10,
+              has_more: false,
+              items: [{ id: "0.0", kind: "assistant", text: "Lifecycle 2" }],
+            },
+          },
+        };
+      },
+    );
+    const bridge = new HerdrCoreLocalBridge({
+      requestDaemon,
+      conversationStreamIntervalMs: 100,
+      detectorDeps: {
+        platform: "darwin",
+        env: {},
+        loginShellEnv: new Promise<Record<string, string>>((resolve) => {
+          resolveDetect = () => resolve({});
+        }),
+        isExecutable: () => true,
+        isSocket: () => true,
+        readFile: () => null,
+      },
+      log: silentLog,
+    });
+
+    await bridge.start();
+    try {
+      // Stale /events request enters during lifecycle 1 and pauses on #resolveDialTarget().
+      const staleEventsPair = createMockSsePair({
+        req: { url: "/herdr-core/events" },
+      });
+      const staleEventsPromise = bridge.handleDelegatedHttpRequest(
+        staleEventsPair.req as unknown as IncomingMessage,
+        staleEventsPair.res as unknown as ServerResponse,
+        "/events",
+        "",
+      );
+
+      // Stale /terminal/conversation/stream enters during lifecycle 1 and pauses on its initial daemon poll.
+      const staleConvPair = createMockSsePair();
+      const staleConvPromise = bridge.handleDelegatedHttpRequest(
+        staleConvPair.req as unknown as IncomingMessage,
+        staleConvPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-stale-inflight",
+      );
+      await flushMicrotasks();
+
+      // Also race a delegated /terminal/conversation/stream across #dispatchUxV3Http into stop() + start().
+      const racingConvPair = createMockSsePair();
+      const racingConvPromise = bridge.handleDelegatedHttpRequest(
+        racingConvPair.req as unknown as IncomingMessage,
+        racingConvPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-racing",
+      );
+
+      // Complete full stop() -> start() into lifecycle 2 while lifecycle-1 requests are in flight.
+      await bridge.stop();
+      await bridge.start();
+
+      // Resume all stale lifecycle-1 requests while lifecycle 2 is actively running.
+      resolveDetect?.();
+      resolveStaleInitialPoll?.({
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            supported: true,
+            agent: "claude",
+            session_id: "sess-1",
+            start: 0,
+            end: 5,
+            has_more: false,
+            items: [{ id: "0.0", kind: "assistant", text: "Stale reply" }],
+          },
+        },
+      });
+      await Promise.all([
+        staleEventsPromise,
+        staleConvPromise,
+        racingConvPromise,
+      ]);
+
+      expect(staleEventsPair.res.statusCode).toBe(503);
+      expect(JSON.parse(staleEventsPair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "Local herdr-core bridge is stopped.",
+        },
+      });
+      expect(connectSpy).not.toHaveBeenCalled();
+
+      expect(staleConvPair.res.writableEnded).toBe(true);
+      expect(staleConvPair.res.chunks.join("")).not.toContain("Stale reply");
+
+      expect(racingConvPair.res.statusCode).toBe(503);
+      expect(JSON.parse(racingConvPair.res.chunks.join(""))).toEqual({
+        error: {
+          code: "HERDR_CORE_UNAVAILABLE",
+          message: "Local herdr-core bridge is stopped.",
+        },
+      });
+
+      // Fresh lifecycle-2 /terminal/conversation/stream still connects cleanly.
+      const freshPair = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        freshPair.req as unknown as IncomingMessage,
+        freshPair.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t-fresh",
+      );
+      expect(freshPair.res.statusCode).toBe(200);
+      expect(freshPair.res.chunks.join("")).toContain("Lifecycle 2");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("serializes overlapping stop() + start() so delayed stop cleanup never tears down lifecycle-2 SSE streams (Scenario B)", async () => {
+    const requestDaemon = createStaticConversationDaemon("Overlapping stream");
+    const bridge = new HerdrCoreLocalBridge({
+      requestDaemon,
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    await bridge.start();
+
+    const originalClose = http.Server.prototype.close;
+    let releaseFirstClose: (() => void) | undefined;
+    let interceptedFirst = false;
+    const closeSpy = vi
+      .spyOn(http.Server.prototype, "close")
+      .mockImplementation(function (this: http.Server, callback?: () => void) {
+        if (!interceptedFirst) {
+          interceptedFirst = true;
+          return originalClose.call(this, () => {
+            releaseFirstClose = () => callback?.();
+          });
+        }
+        return originalClose.call(this, callback);
+      });
+
+    try {
+      // Open a lifecycle-1 delegated conversation stream.
+      const pair1 = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        pair1.req as unknown as IncomingMessage,
+        pair1.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1",
+      );
+      expect(pair1.res.statusCode).toBe(200);
+
+      // Begin stop(); lifecycle-1 stream closes immediately while server1.close stays pending.
+      const stopPromise = bridge.stop();
+      expect(pair1.res.writableEnded).toBe(true);
+
+      // Start lifecycle 2 while stop() is still awaiting server1.close().
+      let startResolved = false;
+      const startPromise = bridge.start().then((port) => {
+        startResolved = true;
+        return port;
+      });
+      await flushMicrotasks();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // start() must await the in-flight stop() so stop's post-close cleanup cannot race lifecycle 2.
+      expect(startResolved).toBe(false);
+      expect(releaseFirstClose).toBeDefined();
+
+      releaseFirstClose?.();
+      await stopPromise;
+      const port2 = await startPromise;
+      expect(port2).toBeGreaterThan(0);
+
+      // Open a lifecycle-2 delegated conversation stream and confirm it stays open and active.
+      const pair2 = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        pair2.req as unknown as IncomingMessage,
+        pair2.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t2",
+      );
+      expect(pair2.res.statusCode).toBe(200);
+      expect(pair2.res.writableEnded).toBe(false);
+
+      const callsAfterOpen = requestDaemon.mock.calls.length;
+      await new Promise((r) => setTimeout(r, 80));
+      expect(pair2.res.writableEnded).toBe(false);
+      expect(requestDaemon.mock.calls.length).toBeGreaterThan(callsAfterOpen);
+    } finally {
+      closeSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("recreates live uxV3 service and preserves clean SSE lifecycle across same-instance stop() -> start()", async () => {
+    const uxStateDir = mkdtempSync(path.join(tmpdir(), "herdr-restart-ux-"));
+    const requestDaemon = createStaticConversationDaemon("Restarted stream");
+    const bridge = new HerdrCoreLocalBridge({
+      uxStateDir,
+      requestDaemon,
+      conversationStreamIntervalMs: 50,
+      log: silentLog,
+    });
+
+    try {
+      await bridge.start();
+      const firstUx = bridge.uxV3();
+
+      const pair1 = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        pair1.req as unknown as IncomingMessage,
+        pair1.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1",
+      );
+      expect(pair1.res.statusCode).toBe(200);
+
+      await bridge.stop();
+      expect(pair1.res.writableEnded).toBe(true);
+
+      // Restart the same HerdrCoreLocalBridge instance.
+      await bridge.start();
+      const restartedUx = bridge.uxV3();
+      expect(restartedUx).not.toBe(firstUx);
+
+      // Verify restarted #uxV3 is not disposed and still executes scheduled sends.
+      await restartedUx.putScheduledSend({
+        address: "t1",
+        text: "deliver after restart",
+      });
+      const delivered: string[] = [];
+      const fired = await restartedUx.tickScheduledSends(
+        async () => "idle",
+        async (_address, text) => {
+          delivered.push(text);
+          return true;
+        },
+        100,
+      );
+      expect(fired.length).toBe(1);
+      expect(delivered).toEqual(["deliver after restart"]);
+
+      // Verify lifecycle-2 SSE stream opens, polls, and tears down cleanly on final stop().
+      const pair2 = createMockSsePair();
+      await bridge.handleDelegatedHttpRequest(
+        pair2.req as unknown as IncomingMessage,
+        pair2.res as unknown as ServerResponse,
+        "/terminal/conversation/stream",
+        "?address=t1",
+      );
+      expect(pair2.res.statusCode).toBe(200);
+      expect(pair2.res.chunks.join("")).toContain("Restarted stream");
+
+      await bridge.stop();
+      expect(pair2.res.writableEnded).toBe(true);
+    } finally {
+      await bridge.stop();
+      rmSync(uxStateDir, { recursive: true, force: true });
     }
   });
 });
