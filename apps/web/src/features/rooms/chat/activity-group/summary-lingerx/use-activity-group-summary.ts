@@ -11,14 +11,13 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
 
 import type { ActivityEntry } from "../activity-group-model";
+import { isActivityGroupSettled } from "./activity-group-settled";
 import {
-  activitySummaryStore,
+  getActivitySummaryRuntime,
+  loadActivitySummaryRuntime,
+  subscribeActivitySummaryRuntime,
   type ActivityGroupSummaryRecord,
-} from "./activity-summary-store";
-import {
-  buildActivitySummaryRequestItem,
-  isActivityGroupSettled,
-} from "./payload-builder";
+} from "./activity-summary-bridge";
 
 const ACTIVE_GROUP_STABILIZATION_MS = 1500;
 
@@ -44,9 +43,10 @@ function selectLocalizedSummary(
  * Reads cached one-line human summaries for a settled collapsed activity group
  * (>= 2 entries) and queues cache misses through the store's 40ms frame batcher.
  *
- * Groups that mutate after mount debounce 1.5s so live appending steps do not
- * repeatedly trigger model calls. Outside a TeamHubRuntimeProvider or without
- * `roomId`, returns null silently.
+ * Loads the summary store and payload builder dynamically on first settled
+ * group so Rooms without activity groups keep them off the Room Chat static
+ * bundle graph. Outside a TeamHubRuntimeProvider or without `roomId`, returns
+ * null silently.
  */
 export function useActivityGroupSummary({
   actorDisplayNames,
@@ -69,12 +69,25 @@ export function useActivityGroupSummary({
       ? settled && entries.length >= 2
       : isActivityGroupSettled(entries, roomWorking);
 
+  const summaryRuntime = useSyncExternalStore(
+    subscribeActivitySummaryRuntime,
+    getActivitySummaryRuntime,
+    () => null,
+  );
+
+  useEffect(() => {
+    if (!effectiveSettled || !roomId || !runtime?.client || summaryRuntime) {
+      return;
+    }
+    void loadActivitySummaryRuntime().catch(() => undefined);
+  }, [effectiveSettled, roomId, runtime, summaryRuntime]);
+
   const requestItem = useMemo(
     () =>
-      roomId && entries.length >= 2
-        ? buildActivitySummaryRequestItem(entries, actorDisplayNames)
+      summaryRuntime && roomId && entries.length >= 2
+        ? summaryRuntime.buildRequestItem(entries, actorDisplayNames)
         : null,
-    [actorDisplayNames, entries, roomId],
+    [actorDisplayNames, entries, roomId, summaryRuntime],
   );
 
   const segmentKey = requestItem?.segment_key ?? "";
@@ -83,24 +96,32 @@ export function useActivityGroupSummary({
   const record = useSyncExternalStore(
     useCallback(
       (onStoreChange: () => void) => {
-        if (!effectiveSettled || !roomId || !segmentKey) return () => {};
-        return activitySummaryStore.subscribe(
+        if (!summaryRuntime || !effectiveSettled || !roomId || !segmentKey) {
+          return () => {};
+        }
+        return summaryRuntime.store.subscribe(
           roomId,
           segmentKey,
           onStoreChange,
         );
       },
-      [effectiveSettled, roomId, segmentKey],
+      [effectiveSettled, roomId, segmentKey, summaryRuntime],
     ),
     () =>
-      effectiveSettled && roomId && segmentKey
-        ? activitySummaryStore.get(roomId, segmentKey)
+      summaryRuntime && effectiveSettled && roomId && segmentKey
+        ? summaryRuntime.store.get(roomId, segmentKey)
         : undefined,
     () => undefined,
   );
 
   useEffect(() => {
-    if (!roomId || !requestItem || !effectiveSettled || !runtime?.client) {
+    if (
+      !summaryRuntime ||
+      !roomId ||
+      !requestItem ||
+      !effectiveSettled ||
+      !runtime?.client
+    ) {
       return;
     }
     const key = requestItem.segment_key;
@@ -113,19 +134,19 @@ export function useActivityGroupSummary({
     // coalesced by the store's 40ms frame batcher); groups whose membership
     // just changed wait 1.5s to ensure appending has stabilized.
     if (isInitialMountKey) {
-      activitySummaryStore.request(api, roomId, requestItem);
+      summaryRuntime.store.request(api, roomId, requestItem);
       return;
     }
     const timer = setTimeout(() => {
       unregister();
-      activitySummaryStore.request(api, roomId, requestItem);
+      summaryRuntime.store.request(api, roomId, requestItem);
     }, ACTIVE_GROUP_STABILIZATION_MS);
     const unregister = registerTeamHubCacheCleaner(() => clearTimeout(timer));
     return () => {
       unregister();
       clearTimeout(timer);
     };
-  }, [effectiveSettled, requestItem, roomId, runtime]);
+  }, [effectiveSettled, requestItem, roomId, runtime, summaryRuntime]);
 
   return {
     segmentKey,

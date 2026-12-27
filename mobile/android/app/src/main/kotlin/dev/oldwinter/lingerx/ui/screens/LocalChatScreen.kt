@@ -139,6 +139,7 @@ fun LocalChatScreen(
     var showSessionsSheet by remember { mutableStateOf(false) }
     var parkingInProgress by remember { mutableStateOf(false) }
     var freeingMemoryInProgress by remember { mutableStateOf(false) }
+    var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
     var lastParkResult by remember(state.loadedModelId) { mutableStateOf<ExpertMemoryParkResult?>(null) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
     var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
@@ -165,6 +166,33 @@ fun LocalChatScreen(
     fun cancelInferPackUpgrade() {
         pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
         controller.cancelInferPackBaseDownload()
+    }
+
+    fun triggerResetHtpSafeMode() {
+        if (htpResetState.inProgress) return
+        scope.launch {
+            OnDeviceUiProjections.executeHtpSafeModeReset(
+                currentState = htpResetState,
+                onStateChange = { htpResetState = it },
+                performReset = { controller.resetHtpSafeModeSync() },
+                isStillTrippedAfterReset = { controller.state.value.htpSafeModeTripped },
+            )
+        }
+    }
+
+    LaunchedEffect(state.htpSafeModeTripped) {
+        if (state.htpSafeModeTripped && !htpResetState.inProgress) {
+            htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+        }
+    }
+
+    LaunchedEffect(htpResetState.phase) {
+        if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+            delay(4_500L)
+            if (htpResetState.phase == OnDeviceUiProjections.HtpSafeModeResetPhase.RECOVERED) {
+                htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState()
+            }
+        }
     }
 
     LaunchedEffect(state.inferPack.phase, pendingUpgradeState) {
@@ -468,6 +496,9 @@ fun LocalChatScreen(
             parkingInProgress = parkingInProgress,
             lastParkResult = lastParkResult,
             onParkExpertMemory = { triggerManualParkExpertMemory() },
+            htpResetState = htpResetState,
+            onResetHtpSafeMode = { triggerResetHtpSafeMode() },
+            onDismissHtpRecovered = { htpResetState = OnDeviceUiProjections.HtpSafeModeRecoveryState() },
         )
 
         if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {
@@ -814,7 +845,12 @@ private fun resolveActiveModePillLabel(
             loaded != null -> stringResource(
                 R.string.ondevice_chat_pill_litert_loaded,
                 loaded.displayName,
-                state.activeBackendLabel.ifBlank { "CPU" },
+                OnDeviceUiProjections.formatHonestActiveBackend(
+                    hardware = state.hardware,
+                    hexagonPack = state.hexagonPack,
+                    activeBackend = state.activeBackendLabel,
+                    engineFamily = state.activeEngineFamily,
+                ),
             )
             state.downloadedModels.isNotEmpty() -> {
                 val selected = state.selectedModel ?: state.downloadedModels.first()
