@@ -82,6 +82,68 @@ func TestSSEWriterCloseAfterCommittedWritePreservesCleanChunkedEOF(t *testing.T)
 		}
 	})
 
+	t.Run("healthy committed stream whose real TCP write deadline expired flushes clean chunked EOF", func(t *testing.T) {
+		t.Parallel()
+
+		a := &App{}
+		var writerFailed atomic.Bool
+		handlerDone := make(chan struct{})
+
+		router := gin.New()
+		router.GET("/stream", func(c *gin.Context) {
+			defer close(handlerDone)
+			w, ok := a.newSSEWriter(c)
+			if !ok {
+				c.Status(http.StatusInternalServerError)
+				return
+			}
+			defer func() {
+				writerFailed.Store(w.isFailed())
+				w.Close()
+			}()
+
+			c.Header("Content-Type", "application/x-ndjson")
+			c.Status(http.StatusOK)
+
+			if !w.writeLineUntil([]byte("{\"seq\":0,\"type\":\"heartbeat\"}\n"), time.Now().Add(20*time.Millisecond)) {
+				t.Errorf("expected initial writeLineUntil before 20ms deadline to succeed")
+				return
+			}
+			// Let the real TCP socket's write deadline timer fire in netpoll
+			// before exiting through Close().
+			time.Sleep(35 * time.Millisecond)
+		})
+
+		srv := httptest.NewServer(router)
+		defer srv.Close()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/stream", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+
+		var lines []string
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			lines = append(lines, scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("expected clean chunked EOF after real TCP write deadline expired, got scanner error: %v", err)
+		}
+		<-handlerDone
+		if len(lines) != 1 || lines[0] != `{"seq":0,"type":"heartbeat"}` {
+			t.Fatalf("unexpected lines=%v", lines)
+		}
+		if writerFailed.Load() {
+			t.Fatalf("expected sseWriter.isFailed() == false on normal timeout teardown")
+		}
+	})
+
 	t.Run("canceled client request does not extend Close past lastHardDeadline", func(t *testing.T) {
 		t.Parallel()
 
