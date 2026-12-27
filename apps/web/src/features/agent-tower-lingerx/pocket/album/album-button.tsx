@@ -1,14 +1,17 @@
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import type { KeyboardEventHandler } from "react";
 
 export function AlbumButton({
   icon,
   label,
   onClick,
+  onKeyDown,
   disabled,
 }: {
   icon: IconSvgElement;
   label: string;
   onClick: () => void;
+  onKeyDown?: KeyboardEventHandler;
   disabled?: boolean;
 }) {
   return (
@@ -18,6 +21,7 @@ export function AlbumButton({
       aria-label={label}
       disabled={disabled}
       onClick={onClick}
+      onKeyDown={onKeyDown}
       className="grid size-10 shrink-0 place-items-center rounded-full hover:bg-current/10 disabled:opacity-35"
     >
       <Icon icon={icon} size={19} />
