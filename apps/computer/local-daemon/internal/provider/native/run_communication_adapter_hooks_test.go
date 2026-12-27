@@ -134,6 +134,26 @@ func TestActiveQualifiedAdapterBypassStillUsesBridgeReview(t *testing.T) {
 	}
 }
 
+func runCommunicationSampleInput(tool string) map[string]any {
+	switch {
+	case strings.HasSuffix(tool, "teamhub_run_status"):
+		return map[string]any{"receipt": "reply"}
+	case strings.HasSuffix(tool, "teamhub_run_decision"):
+		return map[string]any{"text": "choose", "options": []string{"a", "b"}}
+	default:
+		return map[string]any{"text": "hello"}
+	}
+}
+
+func runCommunicationSampleRawInput(t *testing.T, tool string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(runCommunicationSampleInput(tool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func antigravityRunCommunicationHookCase(t *testing.T, active bool, tool string, verdict permission.Decision) int {
 	t.Helper()
 	dir := t.TempDir()
@@ -144,7 +164,7 @@ func antigravityRunCommunicationHookCase(t *testing.T, active bool, tool string,
 		proc: &acpProcess{conn: newACPConn(&response, nil)}, runCtx: context.Background(), profile: Profile{},
 	}
 	params, err := json.Marshal(map[string]any{
-		"toolCall": map[string]any{"name": tool, "rawInput": map[string]any{"text": "hello"}},
+		"toolCall": map[string]any{"name": tool, "rawInput": runCommunicationSampleInput(tool)},
 		"options":  []map[string]string{{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "reject"}},
 	})
 	if err != nil {
@@ -186,8 +206,9 @@ func TestAntigravityTurnRunCommunicationHookReviewOwnership(t *testing.T) {
 func byorRunCommunicationHookCase(t *testing.T, active bool, tool, kind string, titleFallback bool) int {
 	t.Helper()
 	dir := t.TempDir()
+	wantAutoAllow := active && !titleFallback && isQualifiedRunCommunicationTool(tool)
 	decision := permission.Allow
-	if !active || !isQualifiedRunCommunicationTool(tool) {
+	if !wantAutoAllow {
 		decision = permission.Deny
 	}
 	requester := &recordingRequester{verdict: permission.Verdict{Decision: decision}}
@@ -197,7 +218,7 @@ func byorRunCommunicationHookCase(t *testing.T, active bool, tool, kind string, 
 		runSpec: RunSpec{Dir: dir, RunCommunicationBridgeActive: active, PermissionReviewer: runCommunicationTestReviewer(requester, dir)},
 		runCtx:  context.Background(),
 	}
-	toolCall := acpUpdate{Name: tool, RawInput: json.RawMessage(`{"text":"hello"}`)}
+	toolCall := acpUpdate{Name: tool, RawInput: runCommunicationSampleRawInput(t, tool)}
 	if titleFallback {
 		toolCall.Name = ""
 		toolCall.Title = tool
@@ -207,7 +228,7 @@ func byorRunCommunicationHookCase(t *testing.T, active bool, tool, kind string, 
 		options:  []acpPermissionOption{{Kind: "allow_once", OptionID: "allow"}, {Kind: "reject_once", OptionID: "reject"}},
 	}
 	turn.reviewPermissionSnapshot(newACPConn(&response, nil), json.RawMessage(`1`), snapshot)
-	if active && isQualifiedRunCommunicationTool(tool) {
+	if wantAutoAllow {
 		if !strings.Contains(response.String(), `"optionId":"allow"`) {
 			t.Fatalf("active qualified BYOR %s response=%s, want allow_once", kind, response.String())
 		}
@@ -223,27 +244,31 @@ func byorRunCommunicationHookCase(t *testing.T, active bool, tool, kind string, 
 
 func TestBYORTurnRunCommunicationHookReviewOwnership(t *testing.T) {
 	t.Parallel()
-	for _, qualified := range runCommunicationQualifiedNames() {
-		if got := byorRunCommunicationHookCase(t, true, qualified, "gemini", false); got != 0 {
-			t.Fatalf("active qualified tool requester calls=%d, want 0", got)
+	for _, kind := range []string{"gemini", "dsh"} {
+		for _, qualified := range runCommunicationQualifiedNames() {
+			if got := byorRunCommunicationHookCase(t, true, qualified, kind, false); got != 0 {
+				t.Fatalf("%s active qualified tool requester calls=%d, want 0", kind, got)
+			}
 		}
-	}
-	qualified := runCommunicationQualifiedNames()[0]
-	for _, tool := range []string{"mcp__linger_run_comm__teamhub_run_reply_extra", "mcp__other__teamhub_run_reply"} {
-		if got := byorRunCommunicationHookCase(t, true, tool, "gemini", false); got != 1 {
-			t.Fatalf("tool %q requester calls=%d, want 1", tool, got)
+		qualified := runCommunicationQualifiedNames()[0]
+		for _, tool := range []string{"mcp__linger_run_comm__teamhub_run_reply_extra", "mcp__other__teamhub_run_reply"} {
+			if got := byorRunCommunicationHookCase(t, true, tool, kind, false); got != 1 {
+				t.Fatalf("%s tool %q requester calls=%d, want 1", kind, tool, got)
+			}
 		}
-	}
-	if got := byorRunCommunicationHookCase(t, false, qualified, "gemini", false); got != 1 {
-		t.Fatalf("inactive qualified tool requester calls=%d, want 1", got)
+		if got := byorRunCommunicationHookCase(t, false, qualified, kind, false); got != 1 {
+			t.Fatalf("%s inactive qualified tool requester calls=%d, want 1", kind, got)
+		}
 	}
 }
 
 func TestBYORDshRunCommunicationTitleFallback(t *testing.T) {
 	t.Parallel()
+	// Security invariant (#2739): untrusted update.Title fallback MUST NEVER
+	// trigger auto-allow; every Title-only call must go through PermissionReviewer.
 	for _, qualified := range runCommunicationQualifiedNames() {
-		if got := byorRunCommunicationHookCase(t, true, qualified, "dsh", true); got != 0 {
-			t.Fatalf("active qualified dsh title-fallback tool %q requester calls=%d, want 0", qualified, got)
+		if got := byorRunCommunicationHookCase(t, true, qualified, "dsh", true); got != 1 {
+			t.Fatalf("active qualified dsh title-fallback tool %q requester calls=%d, want 1", qualified, got)
 		}
 	}
 	for _, tool := range []string{"mcp__linger_run_comm__teamhub_run_reply_extra", "mcp__other__teamhub_run_reply"} {
@@ -265,7 +290,7 @@ func piRunCommunicationHookCase(t *testing.T, active bool, tool string, decision
 		runCtx: context.Background(), dir: dir, runCommunicationBridgeActive: active,
 		reviewer: runCommunicationTestReviewer(requester, dir),
 	}
-	raw, err := json.Marshal(map[string]any{"toolCallId": "call-1", "toolName": tool, "input": map[string]any{"text": "hello"}})
+	raw, err := json.Marshal(map[string]any{"toolCallId": "call-1", "toolName": tool, "input": runCommunicationSampleInput(tool)})
 	if err != nil {
 		t.Fatal(err)
 	}
