@@ -4,7 +4,10 @@ import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createDefaultAudioCapture } from "./audio-capture.js";
+import {
+  AudioCaptureAbortedError,
+  createDefaultAudioCapture,
+} from "./audio-capture.js";
 
 interface FakeChildHandle {
   readonly child: ChildProcess;
@@ -123,17 +126,17 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     const session = await capture.start({
       signal: new AbortController().signal,
     });
-    session.cancel();
+    const cancelPromise = session.cancel();
     expect(groupSignals).toEqual([{ pid: 9002, signal: "SIGTERM" }]);
 
     // Still alive before grace deadline -> no SIGKILL yet.
     await vi.advanceTimersByTimeAsync(249);
     expect(groupSignals).toEqual([{ pid: 9002, signal: "SIGTERM" }]);
 
-    // Past grace deadline -> escalates to SIGKILL and resolves waitForExit().
+    // Past grace deadline -> escalates to SIGKILL and resolves cancel() + waitForExit().
     const exitPromise = session.waitForExit!();
     await vi.advanceTimersByTimeAsync(1);
-    await exitPromise;
+    await Promise.all([cancelPromise, exitPromise]);
     expect(groupSignals).toEqual([
       { pid: 9002, signal: "SIGTERM" },
       { pid: 9002, signal: "SIGKILL" },
@@ -201,5 +204,114 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     await vi.advanceTimersByTimeAsync(120);
     await winExit;
     expect(fakeWin.signals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("R3 regression: refuses to spawn any recorder when AbortSignal is already aborted", async () => {
+    const spawnImpl = vi.fn();
+    const capture = createDefaultAudioCapture({
+      platform: "darwin",
+      spawnImpl,
+    });
+
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      capture.start({ signal: controller.signal }),
+    ).rejects.toBeInstanceOf(AudioCaptureAbortedError);
+    expect(spawnImpl).not.toHaveBeenCalled();
+  });
+
+  it("R3 regression: aborts an in-flight spawn with SIGTERM -> SIGKILL escalation and waits for exit before settling", async () => {
+    vi.useFakeTimers();
+    const emitter = new EventEmitter();
+    const stdout = new PassThrough();
+    const signals: NodeJS.Signals[] = [];
+    const exitCode: number | null = null;
+    let signalCode: NodeJS.Signals | null = null;
+    const child = Object.assign(emitter, {
+      pid: 9105,
+      stdout,
+      get exitCode() {
+        return exitCode;
+      },
+      get signalCode() {
+        return signalCode;
+      },
+      killed: false,
+      kill: vi.fn((sig?: NodeJS.Signals | number) => {
+        const resolved: NodeJS.Signals =
+          typeof sig === "string" ? sig : "SIGTERM";
+        signals.push(resolved);
+        if (resolved === "SIGKILL") {
+          signalCode = "SIGKILL";
+          emitter.emit("exit", null, "SIGKILL");
+          emitter.emit("close", null, "SIGKILL");
+        }
+        return true;
+      }),
+    }) as unknown as ChildProcess;
+
+    const capture = createDefaultAudioCapture({
+      platform: "darwin",
+      sigkillGraceMs: 180,
+      exitWaitTimeoutMs: 600,
+      spawnImpl: () => child,
+      killProcessGroup: () => {
+        throw new Error("ESRCH");
+      },
+    });
+
+    const abortController = new AbortController();
+    let settled = false;
+    const startPromise = capture
+      .start({ signal: abortController.signal })
+      .catch((error: unknown) => {
+        settled = true;
+        return error;
+      });
+
+    // Abort BEFORE the child emits 'spawn'.
+    abortController.abort();
+    await Promise.resolve();
+    expect(signals).toEqual(["SIGTERM"]);
+    // Must not settle while the hung spawned process is still alive.
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(180);
+    const err = await startPromise;
+    expect(settled).toBe(true);
+    expect(err).toBeInstanceOf(AudioCaptureAbortedError);
+    expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("R3 regression: swallows late ENOENT error after abort without hanging or throwing unhandled error", async () => {
+    const emitter = new EventEmitter();
+    const child = Object.assign(emitter, {
+      pid: undefined,
+      stdout: new PassThrough(),
+      exitCode: null,
+      signalCode: null,
+      killed: false,
+      kill: vi.fn(() => true),
+    }) as unknown as ChildProcess;
+
+    const capture = createDefaultAudioCapture({
+      platform: "darwin",
+      sigkillGraceMs: 500,
+      exitWaitTimeoutMs: 1_000,
+      spawnImpl: () => child,
+    });
+
+    const abortController = new AbortController();
+    const startPromise = capture.start({ signal: abortController.signal });
+    abortController.abort();
+    // Simulate libuv emitting ENOENT right after abort while pid is undefined.
+    emitter.emit(
+      "error",
+      Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }),
+    );
+
+    await expect(startPromise).rejects.toBeInstanceOf(AudioCaptureAbortedError);
   });
 });

@@ -232,7 +232,7 @@ describe("Global Dictation Desktop IPC handlers", () => {
 
     // Cancel session & openAccessibilitySettings.
     await startTest();
-    const cancelled = cancelSession() as {
+    const cancelled = (await cancelSession()) as {
       ok: boolean;
       state: GlobalDictationStateSnapshot;
     };

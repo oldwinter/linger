@@ -50,7 +50,7 @@ export interface GlobalDictationDesktopHost {
   getState(): GlobalDictationStateSnapshot;
   startTestSession(): Promise<GlobalDictationActionResult>;
   stopTestSession(): Promise<GlobalDictationActionResult>;
-  cancelSession(): GlobalDictationActionResult;
+  cancelSession(): Promise<GlobalDictationActionResult>;
   copyLastDictation(): Promise<GlobalDictationCopyResult>;
   clearLastDictation(): GlobalDictationStateSnapshot;
   openAccessibilitySettings(): Promise<GlobalDictationPermissionActionResult>;

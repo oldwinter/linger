@@ -1,8 +1,9 @@
 // Zero-disk-write RAM streaming microphone capture adapter for Global Dictation.
 // Captures 16 kHz mono 16-bit signed PCM via stdout pipe only — never writes
-// audio files to disk, always passes `windowsHide: true`, escalates
-// `SIGTERM -> SIGKILL` across the child process group if a hung recorder does
-// not exit promptly, and awaits bounded process exit on teardown.
+// audio files to disk, always passes `windowsHide: true`, refuses to spawn if
+// the AbortSignal is already aborted, escalates `SIGTERM -> SIGKILL` across
+// the child process group if a hung recorder does not exit promptly, and
+// awaits bounded process exit on stop, cancel, abort, and dispose.
 
 import { spawn, type ChildProcess } from "node:child_process";
 
@@ -19,6 +20,13 @@ const MAX_CAPTURE_PCM_BYTES = BYTES_PER_SECOND * 305; // Bounded just above 5 mi
 const PARTIAL_EMIT_INTERVAL_MS = 1_500;
 export const DEFAULT_CAPTURE_SIGKILL_GRACE_MS = 1_500;
 export const DEFAULT_CAPTURE_EXIT_WAIT_MS = 2_000;
+
+export class AudioCaptureAbortedError extends Error {
+  constructor(message = "Audio capture was aborted before starting.") {
+    super(message);
+    this.name = "AudioCaptureAbortedError";
+  }
+}
 
 export function encodePcm16LeToWav(
   pcmBytes: Buffer,
@@ -163,11 +171,134 @@ export interface DefaultAudioCaptureOptions {
   readonly killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
 }
 
+interface ChildLifecycleController {
+  terminate(): Promise<void>;
+}
+
+function attachChildLifecycle(
+  activeChild: ChildProcess,
+  options: {
+    readonly platform: NodeJS.Platform;
+    readonly sigkillGraceMs: number;
+    readonly exitWaitTimeoutMs: number;
+    readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
+    readonly onBeforeTerminate?: () => void;
+  },
+): ChildLifecycleController {
+  let terminating = false;
+  let terminatePromise: Promise<void> | undefined;
+  let exited = activeChild.exitCode !== null || activeChild.signalCode !== null;
+  let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+
+  let resolveExit!: () => void;
+  const exitPromise = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
+  if (exited) {
+    resolveExit();
+  }
+
+  const markExited = (): void => {
+    if (exited) return;
+    exited = true;
+    if (sigkillTimer !== undefined) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = undefined;
+    }
+    resolveExit();
+  };
+
+  activeChild.once("exit", markExited);
+  activeChild.once("close", markExited);
+  activeChild.once("error", () => {
+    if (typeof activeChild.pid !== "number") {
+      markExited();
+    }
+  });
+
+  const sendSignal = (signal: NodeJS.Signals): void => {
+    if (exited) return;
+    if (
+      options.platform !== "win32" &&
+      typeof activeChild.pid === "number" &&
+      activeChild.pid > 0
+    ) {
+      try {
+        options.killProcessGroup(activeChild.pid, signal);
+        return;
+      } catch {
+        // Fall through to direct child handle kill if process group is gone.
+      }
+    }
+    try {
+      activeChild.kill(signal);
+    } catch {
+      // Process may already have exited.
+    }
+  };
+
+  const terminate = (): Promise<void> => {
+    options.onBeforeTerminate?.();
+    if (terminatePromise) return terminatePromise;
+    if (!exited && !terminating) {
+      terminating = true;
+      sendSignal("SIGTERM");
+      sigkillTimer = setTimeout(() => {
+        sigkillTimer = undefined;
+        if (!exited) {
+          sendSignal("SIGKILL");
+        }
+      }, options.sigkillGraceMs);
+      sigkillTimer.unref?.();
+    }
+    if (exited) {
+      terminatePromise = Promise.resolve();
+      return terminatePromise;
+    }
+    terminatePromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waitTimer);
+        resolve();
+      };
+      const waitTimer = setTimeout(() => {
+        if (!exited) {
+          sendSignal("SIGKILL");
+        }
+        finish();
+      }, options.exitWaitTimeoutMs);
+      waitTimer.unref?.();
+      void exitPromise.then(finish);
+    });
+    return terminatePromise;
+  };
+
+  return { terminate };
+}
+
+type SpawnAttemptResult =
+  | { readonly kind: "spawned"; readonly child: ChildProcess }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "aborted" };
+
 function trySpawnCapture(
   command: CaptureCommand,
   platform: NodeJS.Platform,
+  signal: AbortSignal,
+  lifecycleOpts: {
+    readonly sigkillGraceMs: number;
+    readonly exitWaitTimeoutMs: number;
+    readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
+  },
   spawnImpl?: DefaultAudioCaptureOptions["spawnImpl"],
-): Promise<ChildProcess | null> {
+): Promise<SpawnAttemptResult> {
+  // Fail closed before invoking spawn if the caller already aborted.
+  if (signal.aborted) {
+    return Promise.resolve({ kind: "aborted" });
+  }
+
   return new Promise((resolve) => {
     let settled = false;
     let child: ChildProcess;
@@ -185,20 +316,52 @@ function trySpawnCapture(
             windowsHide: true,
           });
     } catch {
-      resolve(null);
+      resolve({ kind: "unavailable" });
       return;
     }
+
+    const abortSpawnedChild = (): void => {
+      if (settled) return;
+      settled = true;
+      // Keep a no-op error listener so a late ENOENT spawn failure after abort
+      // can never trigger an unhandled EventEmitter crash.
+      child.on("error", () => undefined);
+      child.off("error", onError);
+      child.off("spawn", onSpawn);
+      signal.removeEventListener("abort", onAbort);
+      const lifecycle = attachChildLifecycle(child, {
+        platform,
+        ...lifecycleOpts,
+      });
+      void lifecycle.terminate().then(() => {
+        resolve({ kind: "aborted" });
+      });
+    };
+
+    const onAbort = (): void => {
+      abortSpawnedChild();
+    };
+
     const onError = (): void => {
       if (settled) return;
       settled = true;
-      resolve(null);
+      signal.removeEventListener("abort", onAbort);
+      resolve(signal.aborted ? { kind: "aborted" } : { kind: "unavailable" });
     };
+
     const onSpawn = (): void => {
       if (settled) return;
+      if (signal.aborted) {
+        abortSpawnedChild();
+        return;
+      }
       settled = true;
       child.off("error", onError);
-      resolve(child);
+      signal.removeEventListener("abort", onAbort);
+      resolve({ kind: "spawned", child });
     };
+
+    signal.addEventListener("abort", onAbort, { once: true });
     child.once("error", onError);
     child.once("spawn", onSpawn);
   });
@@ -227,16 +390,50 @@ export function createDefaultAudioCapture(
     ((pid: number, signal: NodeJS.Signals) => {
       process.kill(-pid, signal);
     });
+  const lifecycleOpts = {
+    sigkillGraceMs,
+    exitWaitTimeoutMs,
+    killProcessGroup,
+  };
 
   return {
     async start(options): Promise<GlobalDictationAudioCaptureSession> {
+      // Fail closed before inspecting/spawning any recorder if already aborted.
+      if (options.signal.aborted) {
+        throw new AudioCaptureAbortedError();
+      }
+
       const commands = defaultCaptureCommands(platform);
       let child: ChildProcess | null = null;
       for (const cmd of commands) {
-        child = await trySpawnCapture(cmd, platform, cfg.spawnImpl);
-        if (child) break;
+        if (options.signal.aborted) {
+          throw new AudioCaptureAbortedError();
+        }
+        const attempt = await trySpawnCapture(
+          cmd,
+          platform,
+          options.signal,
+          lifecycleOpts,
+          cfg.spawnImpl,
+        );
+        if (attempt.kind === "aborted") {
+          throw new AudioCaptureAbortedError();
+        }
+        if (attempt.kind === "spawned") {
+          child = attempt.child;
+          break;
+        }
       }
       if (!child || !child.stdout) {
+        if (child) {
+          await attachChildLifecycle(child, {
+            platform,
+            ...lifecycleOpts,
+          }).terminate();
+        }
+        if (options.signal.aborted) {
+          throw new AudioCaptureAbortedError();
+        }
         throw new Error("No local microphone capture utility is available.");
       }
 
@@ -245,32 +442,7 @@ export function createDefaultAudioCapture(
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let stopped = false;
-      let terminating = false;
-      let exited =
-        activeChild.exitCode !== null || activeChild.signalCode !== null;
-      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
       const startedAt = Date.now();
-
-      let resolveExit!: () => void;
-      const exitPromise = new Promise<void>((resolve) => {
-        resolveExit = resolve;
-      });
-      if (exited) {
-        resolveExit();
-      }
-
-      const markExited = (): void => {
-        if (exited) return;
-        exited = true;
-        if (sigkillTimer !== undefined) {
-          clearTimeout(sigkillTimer);
-          sigkillTimer = undefined;
-        }
-        resolveExit();
-      };
-
-      activeChild.once("exit", markExited);
-      activeChild.once("close", markExited);
 
       const clearBuffers = (): void => {
         for (const chunk of chunks) {
@@ -280,32 +452,27 @@ export function createDefaultAudioCapture(
         totalBytes = 0;
       };
 
-      const sendSignal = (signal: NodeJS.Signals): void => {
-        if (exited) return;
-        if (
-          platform !== "win32" &&
-          typeof activeChild.pid === "number" &&
-          activeChild.pid > 0
-        ) {
-          try {
-            killProcessGroup(activeChild.pid, signal);
-            return;
-          } catch {
-            // Fall through to direct child handle kill if process group is gone.
-          }
-        }
-        try {
-          activeChild.kill(signal);
-        } catch {
-          // Process may already have exited.
-        }
-      };
-
       const partialTimer = setInterval(() => {
         if (stopped || totalBytes === 0 || !options.onPartialAudio) return;
         const wav = encodePcm16LeToWav(Buffer.concat(chunks, totalBytes));
         options.onPartialAudio(wav, Date.now() - startedAt);
       }, PARTIAL_EMIT_INTERVAL_MS);
+
+      const lifecycle = attachChildLifecycle(activeChild, {
+        platform,
+        ...lifecycleOpts,
+        onBeforeTerminate: () => {
+          clearInterval(partialTimer);
+        },
+      });
+
+      // Handle an abort that landed right as trySpawnCapture settled.
+      if (options.signal.aborted) {
+        stopped = true;
+        clearBuffers();
+        await lifecycle.terminate();
+        throw new AudioCaptureAbortedError();
+      }
 
       activeStdout.on("data", (data: Buffer) => {
         if (stopped || !Buffer.isBuffer(data) || data.byteLength === 0) return;
@@ -317,43 +484,10 @@ export function createDefaultAudioCapture(
         totalBytes += slice.byteLength;
       });
 
-      const terminateChild = (): Promise<void> => {
-        clearInterval(partialTimer);
-        if (!exited && !terminating) {
-          terminating = true;
-          sendSignal("SIGTERM");
-          sigkillTimer = setTimeout(() => {
-            sigkillTimer = undefined;
-            if (!exited) {
-              sendSignal("SIGKILL");
-            }
-          }, sigkillGraceMs);
-          sigkillTimer.unref?.();
-        }
-        if (exited) return Promise.resolve();
-        return new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = (): void => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(waitTimer);
-            resolve();
-          };
-          const waitTimer = setTimeout(() => {
-            if (!exited) {
-              sendSignal("SIGKILL");
-            }
-            finish();
-          }, exitWaitTimeoutMs);
-          waitTimer.unref?.();
-          void exitPromise.then(finish);
-        });
-      };
-
       const onAbort = (): void => {
         stopped = true;
         clearBuffers();
-        void terminateChild();
+        void lifecycle.terminate();
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
 
@@ -361,14 +495,14 @@ export function createDefaultAudioCapture(
         if (stopped) return;
         stopped = true;
         clearBuffers();
-        void terminateChild();
+        void lifecycle.terminate();
         options.onError?.(err);
       });
 
       return {
         async stop(): Promise<Buffer | null> {
           if (stopped) {
-            await terminateChild();
+            await lifecycle.terminate();
             return null;
           }
           stopped = true;
@@ -376,20 +510,20 @@ export function createDefaultAudioCapture(
           const combined =
             totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : null;
           clearBuffers();
-          await terminateChild();
+          await lifecycle.terminate();
           if (!combined) return null;
           const wav = encodePcm16LeToWav(combined);
           combined.fill(0);
           return wav;
         },
-        cancel(): void {
+        cancel(): Promise<void> {
           stopped = true;
           options.signal.removeEventListener("abort", onAbort);
           clearBuffers();
-          void terminateChild();
+          return lifecycle.terminate();
         },
         waitForExit(): Promise<void> {
-          return terminateChild();
+          return lifecycle.terminate();
         },
       };
     },

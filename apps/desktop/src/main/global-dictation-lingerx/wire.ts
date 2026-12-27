@@ -109,7 +109,7 @@ export function wireGlobalDictation(
         currentController.setPreviewExpanded(!current.previewExpanded);
       },
       onCancel: () => {
-        controllerRef.current?.cancelSession("user_escape");
+        void controllerRef.current?.cancelSession("user_escape");
       },
       onCopyLast: () => {
         void controllerRef.current?.copyLastDictation();

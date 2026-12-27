@@ -242,8 +242,53 @@ describe("P1-2: Atomic inline secure-field re-check (TOCTOU defense)", () => {
       } else {
         expect(script).toContain("IsPassword");
         expect(script).toContain("blocked_secure_input");
+        // R3 P2: Windows atomic paste MUST recheck both IsPassword AND editable
+        // target (`Test-LingerEditableElement $recheck`) strictly before SendWait.
+        const recheckIdx = script.indexOf("$recheck =");
+        const recheckPasswordIdx = script.indexOf(
+          "$recheck.Current.IsPassword",
+          recheckIdx,
+        );
+        const recheckEditableIdx = script.indexOf(
+          "Test-LingerEditableElement $recheck",
+          recheckIdx,
+        );
+        const sendWaitIdx = script.indexOf("SendWait('^v')");
+        expect(recheckIdx).toBeGreaterThan(-1);
+        expect(recheckPasswordIdx).toBeGreaterThan(recheckIdx);
+        expect(recheckEditableIdx).toBeGreaterThan(recheckPasswordIdx);
+        expect(sendWaitIdx).toBeGreaterThan(recheckEditableIdx);
+        expect(script).toContain("IsOffscreen");
+        expect(script).toContain("IsReadOnly");
+        expect(script).toContain("not_editable");
       }
     }
+  });
+
+  it("R3 regression (P2): Windows atomic not_editable restores prior clipboard without injecting", async () => {
+    let current = "windows prior clipboard";
+    const execCommand: HiddenExecFileFn = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "not_editable" }),
+      stderr: "",
+    }));
+    const injector = createDefaultTextInjector({
+      platform: "win32",
+      clipboard: {
+        availableFormats: () => ["text/plain"],
+        readText: () => current,
+        writeText: (val) => {
+          current = val;
+        },
+      },
+      execCommand,
+    });
+
+    const result = await injector.injectText("dictated text");
+    expect(result).toMatchObject({
+      ok: false,
+      reason: "no_editable_target",
+    });
+    expect(current).toBe("windows prior clipboard");
   });
 });
 

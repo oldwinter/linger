@@ -51,7 +51,7 @@ const ELAPSED_TICK_MS = 1_000;
 
 export interface GlobalDictationAudioCaptureSession {
   stop(): Promise<Buffer | null>;
-  cancel(): void;
+  cancel(): void | Promise<void>;
   /** Optional bounded promise resolving once the recorder process has exited. */
   waitForExit?(): Promise<void>;
 }
@@ -105,6 +105,7 @@ interface ActiveSession {
   readonly startedAtMs: number;
   readonly abortController: AbortController;
   capture?: GlobalDictationAudioCaptureSession;
+  captureStartPromise?: Promise<void>;
   circuitTimer?: ReturnType<typeof setTimeout>;
   elapsedTimer?: ReturnType<typeof setInterval>;
   finalizing: boolean;
@@ -163,6 +164,7 @@ export class GlobalDictationController implements Module {
 
   #ctx: ModuleContext | undefined;
   readonly #unsubscribe: (() => void)[] = [];
+  readonly #pendingTeardowns = new Set<Promise<void>>();
 
   #settings: GlobalDictationSettings = {
     enabled: false,
@@ -249,11 +251,17 @@ export class GlobalDictationController implements Module {
   }
 
   async stop(): Promise<void> {
-    const capture = this.#activeSession?.capture;
+    await this.dispose();
+  }
+
+  /**
+   * Async shutdown entry point: immediately cancels active capture, wipes the
+   * RAM-only dictation buffer, and awaits full in-flight start + child process
+   * (`SIGTERM -> SIGKILL`) teardown before resolving.
+   */
+  async dispose(): Promise<void> {
     this.zeroizeAndDispose();
-    if (capture?.waitForExit) {
-      await capture.waitForExit().catch(() => undefined);
-    }
+    await this.#awaitPendingTeardowns();
   }
 
   /**
@@ -511,8 +519,9 @@ export class GlobalDictationController implements Module {
   }
 
   async startTestSession(): Promise<GlobalDictationActionResult> {
-    if (this.#activeSession) {
+    if (this.#activeSession || this.#pendingTeardowns.size > 0) {
       this.#abortActiveSession("user_escape");
+      await this.#awaitPendingTeardowns();
     }
     return await this.#startSession({ testSession: true });
   }
@@ -524,12 +533,12 @@ export class GlobalDictationController implements Module {
     return await this.#finalizeActiveSession("user_toggle");
   }
 
-  cancelSession(
+  async cancelSession(
     reason: Extract<
       GlobalDictationStopReason,
       "user_escape" | "disabled" | "disposed"
     > = "user_escape",
-  ): GlobalDictationActionResult {
+  ): Promise<GlobalDictationActionResult> {
     this.#abortActiveSession(reason);
     this.#previewText = "";
     this.#elapsedMs = 0;
@@ -539,6 +548,7 @@ export class GlobalDictationController implements Module {
     this.#state = this.#settings.enabled ? "idle" : "disabled";
     this.#capsuleView?.hide();
     this.#emitState();
+    await this.#awaitPendingTeardowns();
     return { ok: true, state: this.getState() };
   }
 
@@ -760,7 +770,7 @@ export class GlobalDictationController implements Module {
     // Register Esc cancel hook while session is active.
     this.#escapeHook?.register(() => {
       if (this.#activeSession === session) {
-        this.cancelSession("user_escape");
+        void this.cancelSession("user_escape");
       }
     });
 
@@ -784,33 +794,61 @@ export class GlobalDictationController implements Module {
       this.#emitState();
     }, ELAPSED_TICK_MS);
 
-    try {
-      session.capture = await this.#audioCapture.start({
-        signal: abortController.signal,
-        onPartialAudio: (wavChunk, elapsedMs) => {
-          if (this.#activeSession !== session || session.finalizing) return;
-          this.#elapsedMs = Math.min(
-            this.#maxDurationMs,
-            Math.max(0, elapsedMs),
-          );
-          if (!this.#settings.livePreviewEnabled && !session.testSession) {
-            return;
-          }
-          void this.#handlePartialAudio(session, wavChunk);
-        },
-        onError: () => {
-          if (this.#activeSession !== session) return;
-          this.#abortActiveSession("error");
-          this.#previewText = "";
-          this.#state = "blocked";
-          this.#blockedReason = "asr_unavailable";
-          this.#noticeMessage =
-            "Microphone audio capture stopped unexpectedly.";
-          this.#syncCapsule("update");
-          this.#emitState();
-        },
-      });
-    } catch {
+    let startFailed = false;
+    const startPromise = (async (): Promise<void> => {
+      try {
+        const startedCapture = await this.#audioCapture.start({
+          signal: abortController.signal,
+          onPartialAudio: (wavChunk, elapsedMs) => {
+            if (this.#activeSession !== session || session.finalizing) return;
+            this.#elapsedMs = Math.min(
+              this.#maxDurationMs,
+              Math.max(0, elapsedMs),
+            );
+            if (!this.#settings.livePreviewEnabled && !session.testSession) {
+              return;
+            }
+            void this.#handlePartialAudio(session, wavChunk);
+          },
+          onError: () => {
+            if (this.#activeSession !== session) return;
+            this.#abortActiveSession("error");
+            this.#previewText = "";
+            this.#state = "blocked";
+            this.#blockedReason = "asr_unavailable";
+            this.#noticeMessage =
+              "Microphone audio capture stopped unexpectedly.";
+            this.#syncCapsule("update");
+            this.#emitState();
+          },
+        });
+        // If cancel/preempt/disable/dispose ran while start() was in flight,
+        // tear down and await full child exit BEFORE this start promise settles.
+        if (this.#activeSession !== session || abortController.signal.aborted) {
+          await this.#teardownCaptureSession(startedCapture);
+          return;
+        }
+        session.capture = startedCapture;
+      } catch {
+        startFailed = true;
+      }
+    })();
+    session.captureStartPromise = startPromise;
+    void this.#trackTeardown(startPromise);
+
+    await startPromise;
+
+    if (this.#activeSession !== session || abortController.signal.aborted) {
+      if (session.capture) {
+        const lateTeardown = this.#trackTeardown(
+          this.#teardownCaptureSession(session.capture),
+        );
+        await lateTeardown;
+      }
+      return { ok: false, state: this.getState() };
+    }
+
+    if (startFailed || !session.capture) {
       this.#abortActiveSession("error");
       this.#state = "blocked";
       this.#blockedReason = "microphone_permission_missing";
@@ -823,11 +861,6 @@ export class GlobalDictationController implements Module {
         blockedReason: "microphone_permission_missing",
         error: this.#noticeMessage,
       };
-    }
-
-    if (this.#activeSession !== session || abortController.signal.aborted) {
-      session.capture.cancel();
-      return { ok: false, state: this.getState() };
     }
 
     this.#syncCapsule("show");
@@ -904,11 +937,47 @@ export class GlobalDictationController implements Module {
     this.#syncCapsule("update");
     this.#emitState();
 
-    let wav: Buffer | null;
-    try {
-      wav = (await session.capture?.stop()) ?? null;
-    } catch {
-      wav = null;
+    if (!session.capture && session.captureStartPromise) {
+      // Finalized before audio capture finished starting (e.g. a very quick
+      // hold-to-talk tap). Abort the in-flight startup and await full teardown
+      // so no recorder child can leak.
+      session.abortController.abort();
+      await session.captureStartPromise.catch(() => undefined);
+      if (session.capture) {
+        await this.#trackTeardown(
+          this.#teardownCaptureSession(session.capture),
+        );
+      }
+      if (this.#activeSession === session) {
+        this.#activeSession = null;
+      }
+      this.#previewText = "";
+      this.#state = this.#settings.enabled ? "idle" : "disabled";
+      this.#blockedReason =
+        reason === "max_duration_reached" ? "max_duration_reached" : null;
+      this.#noticeMessage =
+        reason === "max_duration_reached"
+          ? "Dictation stopped automatically after the 5-minute limit."
+          : null;
+      this.#capsuleView?.hide();
+      this.#emitState();
+      return { ok: true, state: this.getState() };
+    }
+
+    let wav: Buffer | null = null;
+    if (session.capture) {
+      const stopCapture = session.capture.stop();
+      void this.#trackTeardown(
+        stopCapture.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      try {
+        wav = await stopCapture;
+      } catch {
+        wav = null;
+      }
     }
 
     // Re-check if cancelled/preempted/disabled while stopping capture.
@@ -1218,6 +1287,43 @@ export class GlobalDictationController implements Module {
     };
   }
 
+  #trackTeardown(promise: Promise<void>): Promise<void> {
+    const tracked = promise
+      .catch(() => undefined)
+      .finally(() => {
+        this.#pendingTeardowns.delete(tracked);
+      });
+    this.#pendingTeardowns.add(tracked);
+    return tracked;
+  }
+
+  async #awaitPendingTeardowns(): Promise<void> {
+    while (this.#pendingTeardowns.size > 0) {
+      await Promise.allSettled([...this.#pendingTeardowns]);
+    }
+  }
+
+  #teardownCaptureSession(
+    capture: GlobalDictationAudioCaptureSession,
+  ): Promise<void> {
+    let cancelResult: void | Promise<void>;
+    try {
+      cancelResult = capture.cancel();
+    } catch {
+      cancelResult = undefined;
+    }
+    return (async (): Promise<void> => {
+      try {
+        await cancelResult;
+      } catch {
+        // Best-effort capture cancel; still await exit if supported.
+      }
+      if (capture.waitForExit) {
+        await capture.waitForExit().catch(() => undefined);
+      }
+    })();
+  }
+
   #abortActiveSession(reason: GlobalDictationStopReason): void {
     const session = this.#activeSession;
     this.#activeSession = null;
@@ -1226,10 +1332,24 @@ export class GlobalDictationController implements Module {
     this.#clearSessionTimers(session);
     this.#stopReason = reason;
     session.abortController.abort();
-    try {
-      session.capture?.cancel();
-    } catch {
-      // Best-effort capture cancel.
+
+    // If capture is already running, initiate cancel() synchronously right now
+    // so SIGTERM is dispatched immediately (including for synchronous callers
+    // such as Esc, meeting preemption, and before-quit), while still tracking
+    // the full async exit wait for cancelSession() / stop() / dispose().
+    if (session.capture) {
+      void this.#trackTeardown(this.#teardownCaptureSession(session.capture));
+      return;
+    }
+
+    if (session.captureStartPromise) {
+      const teardown = (async (): Promise<void> => {
+        await session.captureStartPromise?.catch(() => undefined);
+        if (session.capture) {
+          await this.#teardownCaptureSession(session.capture);
+        }
+      })();
+      void this.#trackTeardown(teardown);
     }
   }
 

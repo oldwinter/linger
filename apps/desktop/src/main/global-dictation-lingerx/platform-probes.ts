@@ -669,8 +669,32 @@ ObjC.import('AppKit');
 })();
 `.trim();
 
+const WINDOWS_UIA_EDITABLE_HELPER_PS = `
+function Test-LingerEditableElement($target) {
+  $cur = $target.Current
+  if (-not [bool]$cur.IsEnabled -or [bool]$cur.IsOffscreen) {
+    return $false
+  }
+  $ctrlType = [string]$cur.ControlType.ProgrammaticName
+  $isTextControl = ($ctrlType -like '*Edit*' -or $ctrlType -like '*Document*' -or $ctrlType -like '*ComboBox*')
+  $valPat = $null
+  $txtPat = $null
+  if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
+    if ([bool]$valPat.Current.IsReadOnly) {
+      return $false
+    }
+    return $isTextControl -or [bool]$cur.IsKeyboardFocusable
+  }
+  if ($target.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$txtPat)) {
+    return $isTextControl
+  }
+  return $false
+}
+`.trim();
+
 const WINDOWS_UIA_PROBE_PS = `
 Add-Type -AssemblyName UIAutomationClient | Out-Null
+${WINDOWS_UIA_EDITABLE_HELPER_PS}
 try {
   $el = [System.Windows.Automation.AutomationElement]::FocusedElement
   if ($null -eq $el) {
@@ -680,16 +704,7 @@ try {
   $cur = $el.Current
   $isPassword = [bool]$cur.IsPassword
   $ctrlType = $cur.ControlType.ProgrammaticName
-  $editable = $false
-  if (-not $isPassword -and $cur.IsEnabled) {
-    $valPat = $null
-    $txtPat = $null
-    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
-      $editable = -not [bool]$valPat.Current.IsReadOnly
-    } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$txtPat)) {
-      $editable = $ctrlType -like '*Edit*' -or $ctrlType -like '*Document*'
-    }
-  }
+  $editable = (-not $isPassword) -and (Test-LingerEditableElement $el)
   @{
     hasFocus = $true
     isPassword = $isPassword
@@ -704,35 +719,25 @@ try {
 
 /**
  * Atomic Windows UIA + SendKeys paste script: re-verifies
- * `AutomationElement.FocusedElement.Current.IsPassword` and editable pattern
- * in the SAME process immediately prior to `SendWait('^v')`.
+ * `AutomationElement.FocusedElement.Current.IsPassword` AND editable focus
+ * (`Test-LingerEditableElement`) in the SAME process immediately prior to
+ * `SendWait('^v')`.
  */
 const WINDOWS_ATOMIC_PASTE_PS = `
 Add-Type -AssemblyName UIAutomationClient | Out-Null
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
+${WINDOWS_UIA_EDITABLE_HELPER_PS}
 try {
   $el = [System.Windows.Automation.AutomationElement]::FocusedElement
   if ($null -eq $el) {
     @{ status = 'focus_lost' } | ConvertTo-Json -Compress
     exit 0
   }
-  $cur = $el.Current
-  if ([bool]$cur.IsPassword) {
+  if ([bool]$el.Current.IsPassword) {
     @{ status = 'blocked_secure_input' } | ConvertTo-Json -Compress
     exit 0
   }
-  $ctrlType = $cur.ControlType.ProgrammaticName
-  $editable = $false
-  if ($cur.IsEnabled) {
-    $valPat = $null
-    $txtPat = $null
-    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
-      $editable = -not [bool]$valPat.Current.IsReadOnly
-    } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$txtPat)) {
-      $editable = $ctrlType -like '*Edit*' -or $ctrlType -like '*Document*'
-    }
-  }
-  if (-not $editable) {
+  if (-not (Test-LingerEditableElement $el)) {
     @{ status = 'not_editable' } | ConvertTo-Json -Compress
     exit 0
   }
@@ -743,6 +748,10 @@ try {
   }
   if ([bool]$recheck.Current.IsPassword) {
     @{ status = 'blocked_secure_input' } | ConvertTo-Json -Compress
+    exit 0
+  }
+  if (-not (Test-LingerEditableElement $recheck)) {
+    @{ status = 'not_editable' } | ConvertTo-Json -Compress
     exit 0
   }
   [System.Windows.Forms.SendKeys]::SendWait('^v')

@@ -1045,4 +1045,267 @@ describe("GlobalDictationController", () => {
     await stopPromise;
     expect(signalsByPid.get(pid3)).toEqual(["SIGTERM", "SIGKILL"]);
   });
+
+  it("R3 regression (P1): cancelSession() and dispose() wait for in-flight audioCapture.start() and late teardown SIGTERM -> SIGKILL", async () => {
+    vi.useFakeTimers();
+
+    // Part A: cancelSession() while audioCapture.start() is still pending and
+    // resolves late to a capture session whose teardown requires escalation.
+    let resolveLateStart!: (
+      session: Awaited<ReturnType<GlobalDictationAudioCapture["start"]>>,
+    ) => void;
+    const lateStartPromise = new Promise<
+      Awaited<ReturnType<GlobalDictationAudioCapture["start"]>>
+    >((resolve) => {
+      resolveLateStart = resolve;
+    });
+
+    const lateSignals: NodeJS.Signals[] = [];
+    let teardownDone = false;
+    const userDataDir = tempDirectory();
+    const config = new ConfigStore(path.join(userDataDir, "config.json"));
+    const bus = new EventBus();
+    const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const controller = new GlobalDictationController({
+      platform: "darwin",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "unused",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "darwin",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+        }),
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard: { readText: () => "", writeText: () => undefined },
+      audioCapture: {
+        start: () => lateStartPromise,
+      },
+    });
+    const host = new ModuleHost([controller], { config, log, bus });
+    await host.start();
+    controller.updateSettings({ enabled: true, mode: "hands_free" });
+
+    const pressPromise = controller.handleShortcutPress();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Cancel while start() is still pending.
+    let cancelResolved = false;
+    const cancelPromise = controller.cancelSession("user_escape").then((r) => {
+      cancelResolved = true;
+      return r;
+    });
+    await Promise.resolve();
+    expect(cancelResolved).toBe(false);
+
+    // Late start resolves with a hung capture needing 150ms SIGKILL escalation.
+    resolveLateStart({
+      stop: async () => null,
+      cancel: () => {
+        lateSignals.push("SIGTERM");
+        return new Promise<void>((resolve) => {
+          setTimeout(() => {
+            lateSignals.push("SIGKILL");
+            teardownDone = true;
+            resolve();
+          }, 150);
+        });
+      },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelResolved).toBe(false);
+    expect(teardownDone).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(150);
+    await cancelPromise;
+    await pressPromise;
+    expect(cancelResolved).toBe(true);
+    expect(teardownDone).toBe(true);
+    expect(lateSignals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(controller.getState().state).toBe("idle");
+
+    await host.stop("quit");
+
+    // Part B: dispose() while real createDefaultAudioCapture() spawn is in-flight
+    // awaits full SIGTERM -> SIGKILL child exit before resolving.
+    const hungSignals: NodeJS.Signals[] = [];
+    const emitter = new EventEmitter();
+    const stdout = new PassThrough();
+    let childExited = false;
+    const hungChild = Object.assign(emitter, {
+      pid: 7777,
+      stdout,
+      get exitCode() {
+        return null;
+      },
+      get signalCode() {
+        return childExited ? ("SIGKILL" as const) : null;
+      },
+      killed: false,
+      kill: vi.fn((sig?: NodeJS.Signals | number) => {
+        const resolved: NodeJS.Signals =
+          typeof sig === "string" ? sig : "SIGTERM";
+        hungSignals.push(resolved);
+        if (resolved === "SIGKILL") {
+          childExited = true;
+          emitter.emit("exit", null, "SIGKILL");
+          emitter.emit("close", null, "SIGKILL");
+        }
+        return true;
+      }),
+    }) as unknown as ChildProcess;
+
+    const realCapture = createDefaultAudioCapture({
+      platform: "darwin",
+      sigkillGraceMs: 180,
+      exitWaitTimeoutMs: 600,
+      spawnImpl: () => hungChild,
+      killProcessGroup: () => {
+        throw new Error("ESRCH");
+      },
+    });
+    const controllerB = new GlobalDictationController({
+      platform: "darwin",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "darwin",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+        }),
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard: { readText: () => "", writeText: () => undefined },
+      audioCapture: realCapture,
+    });
+    const hostB = new ModuleHost([controllerB], {
+      config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+      log,
+      bus: new EventBus(),
+    });
+    await hostB.start();
+    controllerB.updateSettings({ enabled: true, mode: "hands_free" });
+
+    const pressB = controllerB.handleShortcutPress();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    let disposeResolved = false;
+    const disposePromise = controllerB.dispose().then(() => {
+      disposeResolved = true;
+    });
+    await Promise.resolve();
+    expect(hungSignals).toEqual(["SIGTERM"]);
+    expect(disposeResolved).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(180);
+    await disposePromise;
+    await pressB;
+    expect(disposeResolved).toBe(true);
+    expect(childExited).toBe(true);
+    expect(hungSignals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  it("R3 regression (P2): Windows atomic not_editable restores clipboard and falls back to RAM without pasting", async () => {
+    let clipboardText = "win-saved-clipboard";
+    const clipboard = {
+      availableFormats: () => ["text/plain"],
+      readText: () => clipboardText,
+      writeText: (val: string) => {
+        clipboardText = val;
+      },
+    };
+    const execCommand = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "not_editable" }),
+      stderr: "",
+    }));
+    const controller = new GlobalDictationController({
+      platform: "win32",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "win-fallback-dictation",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "win32",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+          appName: "Notepad",
+        }),
+      },
+      textInjector: createDefaultTextInjector({
+        platform: "win32",
+        clipboard,
+        execCommand,
+      }),
+      clipboard,
+      audioCapture: {
+        start: async () => ({
+          stop: async () => Buffer.from("RIFF_WAV"),
+          cancel: () => undefined,
+        }),
+      },
+    });
+    const host = new ModuleHost([controller], {
+      config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      bus: new EventBus(),
+    });
+    await host.start();
+    controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    await controller.handleShortcutPress();
+    const res = await controller.handleShortcutRelease();
+    expect(res.ok).toBe(false);
+    expect(res.blockedReason).toBe("no_editable_target");
+    expect(res.state.state).toBe("fallback_memory_only");
+    expect(res.state.hasLastDictation).toBe(true);
+    expect(clipboardText).toBe("win-saved-clipboard");
+
+    const copied = await controller.copyLastDictation();
+    expect(copied.ok).toBe(true);
+    expect(clipboardText).toBe("win-fallback-dictation");
+
+    await host.stop("quit");
+  });
 });
