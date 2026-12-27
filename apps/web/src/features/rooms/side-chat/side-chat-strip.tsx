@@ -8,6 +8,7 @@ import {
   ArrowTurnBackwardIcon,
   Cancel01Icon,
   Clock04Icon,
+  Download01Icon,
   Edit02Icon,
   GitBranchIcon,
   PinIcon,
@@ -51,6 +52,7 @@ import type {
   TeamHubRoomMember,
   TeamHubSideChatSummary,
 } from "@/features/teamhub/teamhub-types";
+import { b14aModelCalmExportMessages as b14a } from "@/i18n/b14a-model-calm-export.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -76,6 +78,7 @@ import {
   SideChatContextMenu,
   type SideChatContextMenuItem,
 } from "./side-chat-context-menu";
+import { exportSideChatToMarkdown } from "./side-chat-markdown-export";
 import { sideChatMessages } from "./side-chat.messages";
 import { uxCoreChatW8bMessages as ux } from "../chat/ux-core-chat-w8b.messages";
 import {
@@ -337,13 +340,18 @@ export function SideChatStrip({
   );
 
   const [cleanupParent, setCleanupParent] = useState<string>();
+  const [exportingSideChatId, setExportingSideChatId] = useState<string | null>(
+    null,
+  );
   const [ui, dispatch] = useReducer(stripUiReducer, INITIAL_STRIP_UI_STATE);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const archivedMenuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const recapTextareaRef = useRef<HTMLTextAreaElement>(null);
   const mountedRef = useRef(true);
   const currentRoomIdRef = useRef(currentRoom.id);
   const directRoomIdRef = useRef(directRoomId);
+  const tenantIdRef = useRef(tenantId);
   const activeRecapTargetIdRef = useRef<string | null>(null);
   const currentPathnameRef = useRef(location.pathname);
   const activeItemsRef = useRef(activeItems);
@@ -370,6 +378,7 @@ export function SideChatStrip({
   useLayoutEffect(() => {
     currentRoomIdRef.current = currentRoom.id;
     directRoomIdRef.current = directRoomId;
+    tenantIdRef.current = tenantId;
     activeRecapTargetIdRef.current = activeRecap?.target.id ?? null;
     currentPathnameRef.current = location.pathname;
     activeItemsRef.current = activeItems;
@@ -380,8 +389,18 @@ export function SideChatStrip({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      setExportingSideChatId(null);
+    };
+  }, [currentRoom.id, directRoomId, tenantId]);
 
   useEffect(() => {
     dispatch({ kind: "close-recap" });
@@ -756,6 +775,73 @@ export function SideChatStrip({
     batchArchiveMutation.mutate(sideChatIds);
   }
 
+  async function handleExportSideChat(target: SideChatTarget) {
+    if (exportingSideChatId === target.id) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const initiatedScope = {
+      currentRoomId: currentRoom.id,
+      directRoomId,
+      tenantId,
+    };
+    const isExportStillCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      exportAbortRef.current === controller &&
+      currentRoomIdRef.current === initiatedScope.currentRoomId &&
+      directRoomIdRef.current === initiatedScope.directRoomId &&
+      tenantIdRef.current === initiatedScope.tenantId;
+
+    setExportingSideChatId(target.id);
+    try {
+      const result = await exportSideChatToMarkdown({
+        client,
+        fallbackStem: "side-chat",
+        parentRoomLabel: mainChatLabel || t(sideChatMessages.mainChatTab),
+        sideChatId: target.id,
+        signal: controller.signal,
+        t,
+        tenantId: initiatedScope.tenantId,
+        title: target.title,
+      });
+      if (!isExportStillCurrent()) return;
+      if (result.status === "empty") {
+        showToast({
+          message: t(b14a.exportMarkdownEmptyNotice),
+          tone: "neutral",
+        });
+      } else {
+        showToast({
+          message: t(b14a.exportMarkdownSuccessNotice, {
+            filename: result.filename,
+          }),
+          tone: "success",
+        });
+      }
+    } catch (error) {
+      if (
+        !isExportStillCurrent() ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
+      showToast({
+        message: t(b14a.exportMarkdownFailedNotice),
+        tone: "danger",
+      });
+    } finally {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+        if (mountedRef.current) {
+          setExportingSideChatId((current) =>
+            current === target.id ? null : current,
+          );
+        }
+      }
+    }
+  }
+
   function openMainContextMenu(event: MouseEvent<HTMLButtonElement>) {
     if (!canCreate && activeItems.length === 0) {
       return;
@@ -881,6 +967,23 @@ export function SideChatStrip({
             },
           }),
         testId: "side-chat-context-recap",
+      },
+      {
+        disabled: exportingSideChatId === item.id,
+        icon: Download01Icon,
+        id: "export-markdown",
+        label: t(
+          exportingSideChatId === item.id
+            ? b14a.exportMarkdownExporting
+            : b14a.exportMarkdownAction,
+        ),
+        onSelect: () => {
+          void handleExportSideChat({
+            id: item.id,
+            title: resolvedItemTitle,
+          });
+        },
+        testId: "side-chat-context-export",
       },
     ];
 
@@ -1322,6 +1425,41 @@ export function SideChatStrip({
                       </span>
                     </Button>
                   )}
+                  <Button
+                    aria-label={
+                      exportingSideChatId === currentRoom.id
+                        ? t(b14a.exportMarkdownExporting)
+                        : t(b14a.exportMarkdownAria, {
+                            title: currentSideChatResolvedTitle,
+                          })
+                    }
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @3xl:!px-2"
+                    data-testid="side-chat-export-button"
+                    data-voice-readonly=""
+                    disabled={exportingSideChatId === currentRoom.id}
+                    onClick={() => {
+                      void handleExportSideChat({
+                        id: currentRoom.id,
+                        title: currentSideChatResolvedTitle,
+                      });
+                    }}
+                    size="compact"
+                    title={t(
+                      exportingSideChatId === currentRoom.id
+                        ? b14a.exportMarkdownExporting
+                        : b14a.exportMarkdownAction,
+                    )}
+                    tone="ghost"
+                  >
+                    <Icon icon={Download01Icon} size={13} />
+                    <span className="hidden @3xl:inline">
+                      {t(
+                        exportingSideChatId === currentRoom.id
+                          ? b14a.exportMarkdownExporting
+                          : b14a.exportMarkdownAction,
+                      )}
+                    </span>
+                  </Button>
                   {currentIsArchived ? (
                     <Button
                       aria-label={t(ux.restoreSideChatTarget, {

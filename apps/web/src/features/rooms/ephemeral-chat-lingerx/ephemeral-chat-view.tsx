@@ -9,6 +9,7 @@ import {
 import { flushSync } from "react-dom";
 import { Link, useParams } from "react-router";
 
+import { usePowerSavingMode } from "@/app/power-saving";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useAirgap } from "@/features/airgap/airgap-context";
@@ -17,6 +18,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
+import { useThrottledStreamingValue } from "@/lib/use-throttled-streaming-value";
 
 import "../chat/message-markdown.css";
 import { ClearTemporaryChatDialog } from "./clear-temporary-chat-dialog";
@@ -79,6 +81,7 @@ function TemporaryChat({
   onClear: () => void;
 }) {
   const t = useT();
+  const powerSaving = usePowerSavingMode();
   const {
     client: { api },
   } = useTeamHubRuntime();
@@ -105,6 +108,10 @@ function TemporaryChat({
   const programmaticScrollTimerRef = useRef<number | null>(null);
 
   const { draft, error, messages, pending, stoppedNotice } = sessionState;
+  const renderedPending = useThrottledStreamingValue(
+    pending,
+    powerSaving && pending !== null,
+  );
   const local = models?.find((option) => option.local);
   const model =
     models?.find((option) => option.id === selected) ?? local ?? models?.[0];
@@ -167,7 +174,7 @@ function TemporaryChat({
     if (el && isNearBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, pending]);
+  }, [messages, renderedPending]);
 
   function clearProgrammaticScrollLock() {
     programmaticScrollRef.current = false;
@@ -205,9 +212,10 @@ function TemporaryChat({
       return;
     }
     const reducedMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      powerSaving ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
     if (!reducedMotion && typeof el.scrollTo === "function") {
       programmaticScrollRef.current = true;
       if (programmaticScrollTimerRef.current !== null) {
@@ -482,7 +490,7 @@ function TemporaryChat({
         onScroll={handleTranscriptScroll}
         onScrollToBottom={scrollToBottom}
         onUserScrollInteract={clearProgrammaticScrollLock}
-        pending={pending}
+        pending={renderedPending}
         transcriptRef={transcript}
       />
       <EphemeralChatComposer
