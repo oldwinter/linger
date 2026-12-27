@@ -1071,7 +1071,7 @@ func (s *Service) pinnedTool(ctx context.Context, connection externalsource.Agen
 	if err != nil {
 		var domain *Error
 		if errors.As(err, &domain) {
-			return composio.Tool{}, attachSearchDiagnostics(domain, "get_tool", 1, 1)
+			return composio.Tool{}, attachSearchDiagnostics(err, "get_tool", 1, 1)
 		}
 		return composio.Tool{}, attachSearchDiagnostics(mapToolError(&providerOperationError{phase: "get_tool", err: err}, operation), "get_tool", 1, 1)
 	}
@@ -1267,7 +1267,7 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 	}); chosen != nil {
 		var domain *Error
 		if errors.As(chosen, &domain) {
-			return nil, attachSearchDiagnostics(domain, "tool_search", len(connections), len(apps))
+			return nil, attachSearchDiagnostics(chosen, "tool_search", len(connections), len(apps))
 		}
 		return nil, attachSearchDiagnostics(
 			mapToolError(&providerOperationError{phase: "tool_search", err: chosen}, "search"),
@@ -1305,26 +1305,45 @@ func distinctAppCount(connections []externalsource.AgentToolConnection) int {
 	return len(apps)
 }
 
+func cloneDomainError(domain *Error) *Error {
+	cloned := *domain
+	if domain.Issues != nil {
+		cloned.Issues = slices.Clone(domain.Issues)
+	}
+	return &cloned
+}
+
 func attachSearchDiagnostics(err error, stage string, connectionCount, appCount int) error {
 	var domain *Error
-	if errors.As(err, &domain) {
-		if domain.Stage == "" {
-			domain.Stage = stage
-		}
-		if domain.ConnectionCount == 0 {
-			domain.ConnectionCount = connectionCount
-		}
-		if domain.AppCount == 0 {
-			domain.AppCount = appCount
-		}
+	if !errors.As(err, &domain) {
+		return err
 	}
-	return err
+	needsStage := domain.Stage == "" && stage != ""
+	needsConns := domain.ConnectionCount == 0 && connectionCount != 0
+	needsApps := domain.AppCount == 0 && appCount != 0
+	if !needsStage && !needsConns && !needsApps {
+		return err
+	}
+	// Clone before decorating so concurrent requests sharing a provider *Error
+	// never mutate it in place.
+	cloned := cloneDomainError(domain)
+	cloned.cause = err
+	if needsStage {
+		cloned.Stage = stage
+	}
+	if needsConns {
+		cloned.ConnectionCount = connectionCount
+	}
+	if needsApps {
+		cloned.AppCount = appCount
+	}
+	return cloned
 }
 
 func preserveOrMapStageError(err error, stage, operation string, connectionCount, appCount int) error {
 	var domain *Error
 	if errors.As(err, &domain) {
-		return attachSearchDiagnostics(domain, stage, connectionCount, appCount)
+		return attachSearchDiagnostics(err, stage, connectionCount, appCount)
 	}
 	return attachSearchDiagnostics(
 		mapToolError(&providerOperationError{phase: stage, err: err}, operation),
@@ -1340,7 +1359,7 @@ func wrapPreFilterDeadline(err error, stage string) error {
 	}
 	var domain *Error
 	if errors.As(err, &domain) {
-		return attachSearchDiagnostics(domain, stage, 0, 0)
+		return attachSearchDiagnostics(err, stage, 0, 0)
 	}
 	return &Error{
 		Code:      "internal_error",

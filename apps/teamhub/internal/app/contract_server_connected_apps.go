@@ -125,13 +125,11 @@ func (a *App) writeConnectedAppsPreAuthError(c *gin.Context, operation string, e
 		)
 		return a.writeAgentAuthError(c, operation, err)
 	default:
-		if isConnectedAppsTimeoutError(err) {
-			a.logConnectedAppsUnavailableWarn(
-				c, operation, http.StatusInternalServerError,
-				teamhubagentapi.AgentApiErrorCodeInternalError,
-				"direct_google_preauth", err, 0, 0, duration,
-			)
-		}
+		a.logConnectedAppsUnavailableWarn(
+			c, operation, http.StatusInternalServerError,
+			teamhubagentapi.AgentApiErrorCodeInternalError,
+			"direct_google_preauth", err, 0, 0, duration,
+		)
 		return a.writeAgentAuthError(c, operation, err)
 	}
 }
@@ -304,7 +302,7 @@ func (a *App) logConnectedAppsUnavailableWarn(
 	duration time.Duration,
 ) {
 	isTimeout := isConnectedAppsTimeoutError(err)
-	if (status != http.StatusServiceUnavailable && !isTimeout) || a.logger == nil {
+	if (status < http.StatusInternalServerError && !isTimeout) || a.logger == nil {
 		return
 	}
 	logStage := stage

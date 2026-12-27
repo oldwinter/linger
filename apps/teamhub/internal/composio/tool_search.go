@@ -312,12 +312,19 @@ type latestToolCache struct {
 	flights    map[string]*latestToolFlight
 }
 
+type latestToolFlightWaiter struct {
+	id        uint64
+	ctx       context.Context
+	authorize func(context.Context) error
+}
+
 type latestToolFlight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int32
-	tool    Tool
-	err     error
+	done         chan struct{}
+	cancel       context.CancelFunc
+	nextWaiterID uint64
+	waiters      []*latestToolFlightWaiter
+	tool         Tool
+	err          error
 }
 
 type cachedLatestTool struct {
@@ -448,11 +455,16 @@ func isCacheableLatestTool(requestedSlug string, tool Tool) bool {
 		tool.InputParameters != nil
 }
 
-func (cache *latestToolCache) leaveFlight(flightKey string, flight *latestToolFlight) {
+func (cache *latestToolCache) leaveFlight(flightKey string, flight *latestToolFlight, waiterID uint64) {
 	var cancel context.CancelFunc
 	cache.flightsMu.Lock()
-	flight.waiters--
-	if flight.waiters == 0 {
+	for i, waiter := range flight.waiters {
+		if waiter.id == waiterID {
+			flight.waiters = slices.Delete(flight.waiters, i, i+1)
+			break
+		}
+	}
+	if len(flight.waiters) == 0 {
 		if cache.flights[flightKey] == flight {
 			delete(cache.flights, flightKey)
 		}
@@ -465,15 +477,15 @@ func (cache *latestToolCache) leaveFlight(flightKey string, flight *latestToolFl
 }
 
 // getLatestToolCached serves "latest" tool schemas from the epoch-scoped LRU
-// cache with waiter-counted flight deduplication. Every caller (cache hit,
+// cache with waiter-tracked flight deduplication. Every caller (cache hit,
 // coalesced waiter, or flight leader) passes CheckRequestAuthorization at
 // admission so unauthorized callers fail closed before observing cached or
 // in-flight metadata. Because the leader's admission check already authorizes
 // attempt 0, the detached flight context skips that duplicate check and
-// re-invokes CheckRequestAuthorization before every subsequent retry attempt
-// (such as a 429 retry), matching pinned GetTool's one-check-per-attempt
-// contract. If the last active waiter cancels or leaves, the flight context is
-// canceled immediately so no orphan retry runs after all callers are gone.
+// re-authorizes subsequent retry attempts (such as a 429 retry) against an
+// active surviving waiter's context and authorizer, never a canceled leader.
+// If the last active waiter cancels or leaves, the flight context is canceled
+// immediately so no orphan retry runs after all callers are gone.
 func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool, error) {
 	if err := ctx.Err(); err != nil {
 		return Tool{}, err
@@ -491,20 +503,29 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 	if hit {
 		return cachedTool, nil
 	}
+	authorize, _ := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error)
 	flightKey := fmt.Sprintf("%d:%s", fetchedEpoch, toolSlug)
 	c.latestTools.flightsMu.Lock()
 	flight := c.latestTools.flights[flightKey]
+	var waiterID uint64
 	if flight == nil {
 		timeout := defaultSingleflightTimeout
 		if c.httpClient != nil && c.httpClient.Timeout > 0 {
 			timeout = c.httpClient.Timeout
 		}
-		fetchCtx, cancel := context.WithTimeout(skipInitialRequestAuthorization(context.WithoutCancel(ctx)), timeout)
+		waiterID = 1
 		flight = &latestToolFlight{
-			done:    make(chan struct{}),
-			cancel:  cancel,
-			waiters: 1,
+			done:         make(chan struct{}),
+			nextWaiterID: waiterID,
+			waiters: []*latestToolFlightWaiter{{
+				id:        waiterID,
+				ctx:       ctx,
+				authorize: authorize,
+			}},
 		}
+		fetchBaseCtx := c.latestTools.withFlightRetryAuthorization(context.WithoutCancel(ctx), flight)
+		fetchCtx, cancel := context.WithTimeout(fetchBaseCtx, timeout)
+		flight.cancel = cancel
 		if c.latestTools.flights == nil {
 			c.latestTools.flights = make(map[string]*latestToolFlight)
 		}
@@ -534,16 +555,22 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 			flight.tool = tool
 		}()
 	} else {
-		flight.waiters++
+		flight.nextWaiterID++
+		waiterID = flight.nextWaiterID
+		flight.waiters = append(flight.waiters, &latestToolFlightWaiter{
+			id:        waiterID,
+			ctx:       ctx,
+			authorize: authorize,
+		})
 	}
 	c.latestTools.flightsMu.Unlock()
 
 	select {
 	case <-ctx.Done():
-		c.latestTools.leaveFlight(flightKey, flight)
+		c.latestTools.leaveFlight(flightKey, flight, waiterID)
 		return Tool{}, ctx.Err()
 	case <-flight.done:
-		c.latestTools.leaveFlight(flightKey, flight)
+		c.latestTools.leaveFlight(flightKey, flight, waiterID)
 		if flight.err != nil {
 			return Tool{}, flight.err
 		}
@@ -572,18 +599,68 @@ func sanitizedRequestError(message string, cause error) error {
 	return errors.New(message)
 }
 
-func skipInitialRequestAuthorization(ctx context.Context) context.Context {
-	authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error)
-	if !ok || authorize == nil {
-		return ctx
-	}
+func (cache *latestToolCache) withFlightRetryAuthorization(ctx context.Context, flight *latestToolFlight) context.Context {
 	var skipped atomic.Bool
 	return WithRequestAuthorization(ctx, func(callCtx context.Context) error {
 		if skipped.CompareAndSwap(false, true) {
 			return nil
 		}
-		return authorize(callCtx)
+		return cache.authorizeFlightRetry(callCtx, flight)
 	})
+}
+
+func (cache *latestToolCache) authorizeFlightRetry(ctx context.Context, flight *latestToolFlight) error {
+	tried := make(map[uint64]struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cache.flightsMu.Lock()
+		var selected *latestToolFlightWaiter
+		for _, waiter := range flight.waiters {
+			if _, seen := tried[waiter.id]; seen {
+				continue
+			}
+			if waiter.ctx.Err() != nil {
+				tried[waiter.id] = struct{}{}
+				continue
+			}
+			selected = waiter
+			break
+		}
+		cache.flightsMu.Unlock()
+
+		if selected == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		tried[selected.id] = struct{}{}
+
+		if selected.authorize == nil {
+			if selected.ctx.Err() != nil {
+				continue
+			}
+			return nil
+		}
+
+		authCtx, cancelAuth := context.WithCancel(selected.ctx)
+		stopWatch := context.AfterFunc(ctx, cancelAuth)
+		err := selected.authorize(authCtx)
+		stopWatch()
+		cancelAuth()
+		if err == nil {
+			if selected.ctx.Err() != nil {
+				continue
+			}
+			return nil
+		}
+		if selected.ctx.Err() != nil {
+			continue
+		}
+		return err
+	}
 }
 
 func cloneTool(tool Tool) Tool {

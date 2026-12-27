@@ -29,10 +29,12 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 	defer cancel()
 
 	var (
-		mu              sync.Mutex
-		errs            = make([]error, count)
-		siblingCanceled = make([]bool, count)
-		firstErrIdx     = -1
+		mu                     sync.Mutex
+		errs                   = make([]error, count)
+		siblingCanceled        = make([]bool, count)
+		firstErrIdx            = -1
+		earliestRealErrIdx     = count
+		siblingCancelTriggered = false
 	)
 
 	var group errgroup.Group
@@ -44,15 +46,22 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 		}
 		started++
 		group.Go(func() error {
-			if groupCtx.Err() != nil {
-				if parentErr := ctx.Err(); parentErr != nil {
-					mu.Lock()
-					errs[idx] = parentErr
-					if firstErrIdx < 0 {
-						firstErrIdx = idx
-					}
-					mu.Unlock()
+			if parentErr := ctx.Err(); parentErr != nil {
+				mu.Lock()
+				errs[idx] = parentErr
+				if idx < earliestRealErrIdx {
+					earliestRealErrIdx = idx
 				}
+				if firstErrIdx < 0 {
+					firstErrIdx = idx
+				}
+				mu.Unlock()
+				return nil
+			}
+			mu.Lock()
+			superseded := earliestRealErrIdx < idx
+			mu.Unlock()
+			if superseded {
 				return nil
 			}
 			err := fn(groupCtx, idx)
@@ -60,12 +69,18 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 				return nil
 			}
 			mu.Lock()
-			wasSiblingCanceled := firstErrIdx >= 0 && errors.Is(err, context.Canceled) && ctx.Err() == nil
+			wasSiblingCanceled := siblingCancelTriggered && errors.Is(err, context.Canceled) && ctx.Err() == nil
 			errs[idx] = err
 			siblingCanceled[idx] = wasSiblingCanceled
-			trigger := firstErrIdx < 0
-			if trigger {
+			if !wasSiblingCanceled && idx < earliestRealErrIdx {
+				earliestRealErrIdx = idx
+			}
+			if firstErrIdx < 0 {
 				firstErrIdx = idx
+			}
+			trigger := !siblingCancelTriggered
+			if trigger {
+				siblingCancelTriggered = true
 			}
 			mu.Unlock()
 			if trigger {

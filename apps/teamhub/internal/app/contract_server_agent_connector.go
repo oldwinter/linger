@@ -252,13 +252,11 @@ func (a *App) writeConnectorCardAuthError(c *gin.Context, operation string, err 
 		)
 		return a.writeAgentAuthError(c, "request connector authorization", err)
 	default:
-		if isConnectedAppsTimeoutError(err) {
-			a.logConnectedAppsUnavailableWarn(
-				c, operation, http.StatusInternalServerError,
-				api.AgentApiErrorCodeInternalError,
-				"connector_card_authorize", err, 0, 0, duration,
-			)
-		}
+		a.logConnectedAppsUnavailableWarn(
+			c, operation, http.StatusInternalServerError,
+			api.AgentApiErrorCodeInternalError,
+			"connector_card_authorize", err, 0, 0, duration,
+		)
 		return a.writeAgentAuthError(c, "request connector authorization", err)
 	}
 }
