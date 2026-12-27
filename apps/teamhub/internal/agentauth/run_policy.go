@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 var (
@@ -118,9 +119,10 @@ func resolveLegacyReadOnlySweepInTx(ctx context.Context, tx pgx.Tx, auth *Author
 		return false, nil
 	}
 	if auth.Target.Kind == "thread" && auth.DocumentID == "" {
-		var docID string
-		err := tx.QueryRow(ctx, `SELECT document_id FROM room_document_comment_threads
- WHERE id = $1 AND tenant_id = $2`, auth.Target.ID, auth.TenantID).Scan(&docID)
+		docID, err := store.New(tx).GetRoomDocumentCommentThreadDocumentID(ctx, store.GetRoomDocumentCommentThreadDocumentIDParams{
+			ThreadID: auth.Target.ID,
+			TenantID: auth.TenantID,
+		})
 		if err == nil && docID != "" {
 			auth.DocumentID = docID
 			auth.Target = Target{Kind: "document", ID: docID}
@@ -573,21 +575,12 @@ func hasActiveNonSweepRunForTarget(ctx context.Context, tx pgx.Tx, auth *Authori
 	if targetKind != "room" && targetKind != "task" && targetKind != "document" {
 		return false, nil
 	}
-	var exists bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS(
- SELECT 1 FROM agent_local_runs run
- JOIN agent_execution_contexts exec ON exec.context_key = run.context_key
- WHERE exec.tenant_id = $1
-   AND exec.agent_actor_id = $2
-   AND run.status = 'running'
-   AND run.policy_mode = 'default'
-   AND (
-       ($3 = 'room' AND exec.context_kind = 'meta' AND exec.room_id = $4)
-       OR ($3 = 'task' AND exec.context_kind = 'alter_ego' AND exec.task_id = $4)
-       OR ($3 = 'document' AND exec.context_kind = 'document' AND exec.document_id = $4)
-   )
-)`, auth.TenantID, auth.AgentActorID, targetKind, targetID).Scan(&exists)
-	return exists, err
+	return store.New(tx).HasActiveDefaultLocalRunForTarget(ctx, store.HasActiveDefaultLocalRunForTargetParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TargetKind:   targetKind,
+		TargetID:     targetID,
+	})
 }
 
 func checkLegacyActiveSweepLocalRun(ctx context.Context, tx pgx.Tx, auth *Authorization) error {
@@ -602,22 +595,12 @@ func checkLegacyActiveSweepLocalRun(ctx context.Context, tx pgx.Tx, auth *Author
 	if targetKind == "document" && auth.DocumentID != "" {
 		targetID = auth.DocumentID
 	}
-	var runID string
-	err := tx.QueryRow(ctx, `SELECT run.run_id
- FROM agent_local_runs run
- JOIN agent_execution_contexts exec ON exec.context_key = run.context_key
- WHERE exec.tenant_id = $1
-   AND exec.agent_actor_id = $2
-   AND run.status = 'running'
-   AND run.policy_mode = 'read_only_sweep'
-   AND (
-       $3 = ''
-       OR ($3 = 'room' AND exec.context_kind = 'meta' AND exec.room_id = $4)
-       OR ($3 = 'task' AND exec.context_kind = 'alter_ego' AND exec.task_id = $4)
-       OR ($3 = 'document' AND exec.context_kind = 'document' AND exec.document_id = $4)
-   )
- ORDER BY run.started_at DESC NULLS LAST, run.run_id DESC
- LIMIT 1`, auth.TenantID, auth.AgentActorID, targetKind, targetID).Scan(&runID)
+	runID, err := store.New(tx).GetActiveReadOnlySweepLocalRunID(ctx, store.GetActiveReadOnlySweepLocalRunIDParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TargetKind:   targetKind,
+		TargetID:     targetID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

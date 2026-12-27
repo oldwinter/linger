@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -913,4 +914,201 @@ func TestIssue2688LegacyTokenReadOnlySweepRouteParity(t *testing.T) {
 			t.Fatalf("bare stub executed %d side effects, want 0", bareSideEffects.Load())
 		}
 	})
+}
+
+func TestIssue2688ProductionRouteWiringParity(t *testing.T) {
+	t.Parallel()
+
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	sweepRunToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_sweep_2688_wired",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_agent_1",
+		AgentID:            "agent_1",
+		RunID:              "la_run_2688_wired",
+		ContextKind:        agentcredential.ContextKindLookAround,
+		ContextID:          "la_run_2688_wired",
+		PolicyMode:         agentcredential.PolicyModeReadOnlySweep,
+		AssignmentRevision: 1,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyToken := "th_agent_" + strings.Repeat("c", 43)
+
+	pressure := nodeservicesinternal.SystemTelemetryMemoryPressureNormal
+	thermal := nodeservicesinternal.SystemTelemetryThermalStateNominal
+	freeDisk := int64(120 * 1024 * 1024 * 1024)
+	computers := &fakeW1AComputers{
+		telemetrySnap: nodeservicesinternal.SystemTelemetrySnapshot{
+			Hardware: nodeservicesinternal.SystemTelemetryHardware{
+				Memory: nodeservicesinternal.SystemTelemetryMemory{
+					TotalBytes:     24 * 1024 * 1024 * 1024,
+					UsedBytes:      10 * 1024 * 1024 * 1024,
+					MemoryPressure: &pressure,
+				},
+				Disk:    nodeservicesinternal.SystemTelemetryDisk{FreeBytes: &freeDisk},
+				Thermal: nodeservicesinternal.SystemTelemetryThermal{State: &thermal},
+			},
+			Inference: nodeservicesinternal.SystemTelemetryInference{
+				Bottleneck:   nodeservicesinternal.SystemTelemetryBottleneck{Kind: nodeservicesinternal.SystemTelemetryBottleneckHealthy},
+				LoadedModels: []nodeservicesinternal.SystemTelemetryLoadedModel{{}},
+			},
+		},
+	}
+
+	var (
+		accountListCalls  atomic.Int64
+		decisionCardCalls atomic.Int64
+	)
+	application, _ := newW1ATestApp(t, computers, nil)
+	application.signingKey = signingKey
+	application.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	application.externalSources = externalsource.New(nil, nil)
+	application.webSearch = websearch.New(nil, nil, websearch.Endpoints{}, nil)
+	application.connectorAccountList = func(_ context.Context, _ string) ([]agentconnectedapps.ConnectedApp, error) {
+		accountListCalls.Add(1)
+		return []agentconnectedapps.ConnectedApp{
+			{
+				ConnectionID: "external_connection_feishu_wired_1",
+				AppKey:       externalsource.FeishuMailAppKey,
+				DisplayName:  "Feishu Mail",
+				Identity:     "alice@example.com",
+			},
+		}, nil
+	}
+	application.connectorCreateDecision = func(_ context.Context, _, _, _ string, _ []byte, _ typedcard.DecisionCommand) (typedcard.CreateResult, error) {
+		decisionCardCalls.Add(1)
+		return typedcard.CreateResult{DecisionID: "dec_2688_wired", MessageID: "msg_2688_wired"}, nil
+	}
+
+	authz := &legacySweepAwareAuthorizer{
+		auth: agentauth.Authorization{
+			Principal: &agentcredential.Principal{
+				TenantID:                 "tenant_1",
+				AgentID:                  "agent_1",
+				AgentActorID:             "actor_agent_1",
+				AgentType:                "anotherme",
+				SponsorActorID:           "actor_sponsor_1",
+				UserArtifactOwnerActorID: "actor_sponsor_1",
+			},
+			SponsorAccountID: "acct_host_1",
+			RoomID:           "room_1",
+		},
+	}
+	application.agentAuth = authz
+
+	// Mount the real production Agent API and Local Media route tables directly.
+	router := newAgentAPITargetRouter()
+	mountRouteGroup(router, routeGroup{
+		contract: "teamhub-agent-api",
+		paramError: func(c *gin.Context, _ reflect.Type, _ error) {
+			application.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent API request parameters are invalid")
+		},
+		middleware: []gin.HandlerFunc{application.agentAPITarget},
+		routes:     application.agentAPIRoutes(),
+	})
+	application.registerLocalMediaRoutes(router)
+
+	// 1. Missing, non-agent, and expired/invalid legacy credentials return clean 401
+	// (never 403/500) before touching request bodies on real mounted connector routes.
+	connectorRoutes := []struct{ path, body string }{
+		{"/api/agent/v1/apps/mail-body", `{"content":"# Hello"}`},
+		{"/api/agent/v1/apps/notion-body", `{"content":"# Heading","markdown":true}`},
+		{"/api/agent/v1/apps/account", `{"app_key":"feishu_mail"}`},
+		{"/api/agent/v1/web/connect", `{"backend":"tavily"}`},
+	}
+	for _, tc := range connectorRoutes {
+		for _, authCase := range []struct {
+			name   string
+			header string
+			err    error
+		}{
+			{"missing_header", "", nil},
+			{"non_agent_bearer", "Bearer user_session_token", nil},
+			{"invalid_or_expired_legacy_token", "Bearer " + legacyToken, agentauth.ErrCredentialInvalid},
+		} {
+			t.Run("unauthenticated_401/"+tc.path+"/"+authCase.name, func(t *testing.T) {
+				authz.sweepCheckErr = authCase.err
+				defer func() { authz.sweepCheckErr = nil }()
+				body := &countingReadCloser{r: strings.NewReader(tc.body)}
+				req := httptest.NewRequest(http.MethodPost, tc.path, body)
+				req.Header.Set("Content-Type", "application/json")
+				if authCase.header != "" {
+					req.Header.Set("Authorization", authCase.header)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s (%s) got %d, want 401; body=%s", tc.path, authCase.name, rec.Code, rec.Body.String())
+				}
+				if body.n.Load() != 0 {
+					t.Fatalf("%s (%s) read %d body bytes, want 0", tc.path, authCase.name, body.n.Load())
+				}
+			})
+		}
+	}
+
+	// 2. Active read_only_sweep blocks both th_run_* and legacy th_agent_* identically
+	// on the real wired routes (403 operation_forbidden, 0 body bytes read, 0 cards).
+	authz.activeSweep.Store(true)
+	for _, tc := range append(connectorRoutes,
+		struct{ path, body string }{"/api/agent/v1/apps/auto-reminders/list", `{}`},
+		struct{ path, body string }{"/api/agent/v1/computer/local-media/models", `{}`},
+		struct{ path, body string }{"/api/agent/v1/computer/progress-screenshot", `{}`},
+	) {
+		for _, tokCase := range []struct{ name, token string }{
+			{"th_run_sweep", sweepRunToken},
+			{"legacy_th_agent_sweep", legacyToken},
+		} {
+			t.Run("wired_sweep_403/"+tc.path+"/"+tokCase.name, func(t *testing.T) {
+				body := &countingReadCloser{r: strings.NewReader(tc.body)}
+				req := httptest.NewRequest(http.MethodPost, tc.path, body)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+tokCase.token)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%s (%s) got %d, want 403; body=%s", tc.path, tokCase.name, rec.Code, rec.Body.String())
+				}
+				if body.n.Load() != 0 {
+					t.Fatalf("%s (%s) read %d body bytes, want 0", tc.path, tokCase.name, body.n.Load())
+				}
+			})
+		}
+	}
+	if accountListCalls.Load() != 0 || decisionCardCalls.Load() != 0 {
+		t.Fatalf("wired sweep-denied routes triggered side effects: accountList=%d cards=%d", accountListCalls.Load(), decisionCardCalls.Load())
+	}
+
+	// 3. Allowed Tier A read routes stay 200 during active sweep on real wired router.
+	for _, path := range []string{"/api/agent/v1/system/status", "/api/agent/v1/privacy/status"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+legacyToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wired GET %s during active sweep got %d, want 200; body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Non-sweep legacy th_agent_* succeeds (200) on real wired connector handlers.
+	authz.activeSweep.Store(false)
+	for _, tc := range []struct{ path, body, wantSubstr string }{
+		{"/api/agent/v1/apps/mail-body", `{"content":"# Hello"}`, `"html"`},
+		{"/api/agent/v1/apps/notion-body", `{"content":"# Heading","markdown":true}`, `"blocks"`},
+		{"/api/agent/v1/apps/account", `{"app_key":"feishu_mail"}`, `"ready"`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+legacyToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.wantSubstr) {
+			t.Fatalf("wired non-sweep %s got %d body=%s, want 200 containing %s", tc.path, rec.Code, rec.Body.String(), tc.wantSubstr)
+		}
+	}
 }

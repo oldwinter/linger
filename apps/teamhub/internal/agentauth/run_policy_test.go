@@ -909,4 +909,101 @@ func TestResolveLegacyReadOnlySweepInTxParity2688(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("thread target resolves document via sqlc query and fails closed on DB error", func(t *testing.T) {
+		t.Parallel()
+		principal := &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_1",
+			AgentActorID:   "actor_agent_1",
+			AgentType:      "anotherme",
+			SponsorActorID: "actor_sponsor_1",
+		}
+
+		// Thread resolves to doc_1 with an active default document run -> escapes sweep.
+		var sawThreadLookup, sawDefaultDocCheck bool
+		txAllowed := stubRunPolicyTx{
+			queryRowFn: func(_ context.Context, sql string, args ...any) pgx.Row {
+				switch {
+				case strings.Contains(sql, "FROM room_document_comment_threads"):
+					sawThreadLookup = true
+					return stubRunPolicyRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*string)) = "doc_1"
+						return nil
+					}}
+				case strings.Contains(sql, "FROM agent_look_around_configs"):
+					return stubRunPolicyRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*string)) = "running"
+						return nil
+					}}
+				case strings.Contains(sql, "AND run.policy_mode = 'default'"):
+					if len(args) >= 4 && args[2] == "document" && args[3] == "doc_1" {
+						sawDefaultDocCheck = true
+					}
+					return stubRunPolicyRow{scanFn: func(dest ...any) error {
+						*(dest[0].(*bool)) = true
+						return nil
+					}}
+				default:
+					return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+				}
+			},
+		}
+		auth := Authorization{
+			Target:     Target{Kind: "thread", ID: "thread_1"},
+			PolicyMode: agentcredential.PolicyModeDefault,
+			Principal:  principal,
+		}
+		inSweep, err := resolveLegacyReadOnlySweepInTx(context.Background(), txAllowed, &auth)
+		if err != nil || inSweep {
+			t.Fatalf("resolved thread with active default doc run = (%v, %v), want (false, nil)", inSweep, err)
+		}
+		if !sawThreadLookup || !sawDefaultDocCheck {
+			t.Fatalf("expected thread lookup (%v) and default doc check (%v)", sawThreadLookup, sawDefaultDocCheck)
+		}
+
+		// DB errors during any sqlc sweep lookup propagate so middleware fails closed.
+		dbBoom := errors.New("connection reset by peer")
+		for _, failTarget := range []struct {
+			name   string
+			target Target
+			sqlKey string
+		}{
+			{"thread_lookup_error", Target{Kind: "thread", ID: "thread_1"}, "FROM room_document_comment_threads"},
+			{"look_around_lookup_error", Target{}, "FROM agent_look_around_configs"},
+			{"default_run_lookup_error", Target{Kind: "room", ID: "room_1"}, "AND run.policy_mode = 'default'"},
+			{"sweep_run_lookup_error", Target{}, "AND run.policy_mode = 'read_only_sweep'"},
+		} {
+			t.Run(failTarget.name, func(t *testing.T) {
+				t.Parallel()
+				txErr := stubRunPolicyTx{
+					queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+						if strings.Contains(sql, failTarget.sqlKey) {
+							return stubRunPolicyRow{scanFn: func(_ ...any) error { return dbBoom }}
+						}
+						if strings.Contains(sql, "FROM agent_look_around_configs") {
+							status := "idle"
+							if failTarget.sqlKey == "AND run.policy_mode = 'default'" {
+								status = "running"
+							}
+							return stubRunPolicyRow{scanFn: func(dest ...any) error {
+								*(dest[0].(*string)) = status
+								return nil
+							}}
+						}
+						return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+					},
+				}
+				errAuth := Authorization{
+					Target:     failTarget.target,
+					PolicyMode: agentcredential.PolicyModeDefault,
+					Principal:  principal,
+				}
+				gotSweep, err := resolveLegacyReadOnlySweepInTx(context.Background(), txErr, &errAuth)
+				if !errors.Is(err, dbBoom) || gotSweep {
+					t.Fatalf("%s: got (%v, %v), want (false, dbBoom)", failTarget.name, gotSweep, err)
+				}
+			})
+		}
+	})
 }
