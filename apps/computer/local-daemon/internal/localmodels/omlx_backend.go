@@ -570,6 +570,7 @@ func asyncBindingSlotFromCtx(ctx context.Context) *asyncLoadBindingSlot {
 // treats an unconfirmed timeout as confirmed server termination.
 type omlxAsyncLoadOp struct {
 	served     string
+	baseURL    string
 	done       chan struct{}
 	reported   chan struct{}
 	gen        uint64
@@ -586,6 +587,54 @@ type omlxAsyncLoadOp struct {
 	ownershipDone         bool   // guarded by b.mu; done closed exactly once
 	possiblyDispatched    bool   // guarded by b.mu; set only right before an actual load POST is dispatched
 	externalStopMarkerSeq uint64 // guarded by b.mu; seq recorded if external Stop marked this op unconfirmed
+}
+
+type omlxInflightCancel struct {
+	gen    uint64
+	cancel context.CancelFunc
+}
+
+type managedRequestCancelGuardKey struct{}
+
+func withManagedRequestCancelGuard(ctx context.Context) context.Context {
+	return context.WithValue(ctx, managedRequestCancelGuardKey{}, ctx)
+}
+
+func managedRequestCancelGuard(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if guard, ok := ctx.Value(managedRequestCancelGuardKey{}).(context.Context); ok {
+		return guard
+	}
+	return nil
+}
+
+func hardenManagedLifecycleHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		return nil
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		return client
+	}
+	// DisableKeepAlives prevents a stale request paused at httptrace.GetConn
+	// from reusing an idle connection opened by a newer process generation on
+	// the same loopback port. Wrapping DialContext checks the generation-bound
+	// cancel guard even though net/http detaches dialCtx via context.WithoutCancel.
+	tr.DisableKeepAlives = true
+	baseDial := tr.DialContext
+	if baseDial != nil {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if guard := managedRequestCancelGuard(ctx); guard != nil {
+				if err := guard.Err(); err != nil {
+					return nil, err
+				}
+			}
+			return baseDial(ctx, network, addr)
+		}
+	}
+	return client
 }
 
 type omlxUnconfirmedAsyncTimeout struct {
@@ -761,9 +810,10 @@ type OMLXBackend struct {
 	// external deliberate stop apart from recovery's own internal stop.
 	externalStopGen uint64
 	recoveryStopGen uint64
-	// inflightCancels tracks cancellable contexts of in-flight managed
-	// HTTP lifecycle requests so Stop() cancels them immediately.
-	inflightCancels map[uint64]context.CancelFunc
+	// inflightCancels tracks generation-scoped cancellable contexts of in-flight
+	// managed HTTP lifecycle requests so Stop(), stopForRecovery(), and
+	// unexpected process exits cancel them immediately.
+	inflightCancels map[uint64]omlxInflightCancel
 	nextInflightID  uint64
 	// asyncLoads tracks accepted HTTP 202 load operations per wire model
 	// ID until confirmed terminal settlement, process/generation exit, or
@@ -985,8 +1035,8 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	if timeout <= 0 {
 		timeout = defaultOMLXProbeTimeout
 	}
-	httpClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, timeout)
-	loadClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, max(timeout, defaultOMLXLoadTimeout))
+	httpClient := hardenManagedLifecycleHTTPClient(wrapDirectLoopbackHTTPClient(cfg.HTTPClient, timeout))
+	loadClient := hardenManagedLifecycleHTTPClient(wrapDirectLoopbackHTTPClient(cfg.HTTPClient, max(timeout, defaultOMLXLoadTimeout)))
 	nowFunc := cfg.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -1511,6 +1561,8 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 	b.unexpectedExit = false
 	b.consecutiveUnhealthy = 0
 	clear(b.unconfirmedAsyncTimeouts)
+	clear(b.attemptedA8Models)
+	clear(b.anePrefillModels)
 	b.advanceGenerationLocked()
 	b.pruneManagedCancelUnloadsLocked()
 	spawnedGen := b.processGeneration
@@ -1543,11 +1595,13 @@ func (b *OMLXBackend) startInternal(ctx context.Context, baseEnv map[string]stri
 				b.genCancel = nil
 				b.genCtx = nil
 			}
+			b.cancelInflightRequestsForGenerationLocked(spawnedGen)
 			clear(b.unconfirmedAsyncTimeouts)
 			close(exited)
 			b.pruneManagedCancelUnloadsLocked()
 			b.failAsyncOpsForGenerationLocked(spawnedGen, errOMLXProcessExited)
 		} else {
+			b.cancelInflightRequestsForGenerationLocked(spawnedGen)
 			close(exited)
 		}
 		b.mu.Unlock()
@@ -1730,6 +1784,7 @@ func (b *OMLXBackend) advanceGenerationLocked() {
 	}
 	b.processGeneration++
 	b.genCtx, b.genCancel = context.WithCancel(context.Background())
+	b.cancelStaleInflightRequestsLocked()
 	if b.genChangedCh != nil {
 		close(b.genChangedCh)
 		b.genChangedCh = make(chan struct{})
@@ -2073,6 +2128,17 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxA
 	slot := asyncBindingSlotFromCtx(ctx)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.backendClosedLocked() {
+		return nil, false, errOMLXBackendClosed
+	}
+	if b.isManagedLocked() {
+		if b.deliberateStop {
+			return nil, false, errOMLXDeliberateStop
+		}
+		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+			return nil, false, errOMLXProcessExited
+		}
+	}
 	if b.asyncLoads == nil {
 		b.asyncLoads = make(map[string]*omlxAsyncLoadOp)
 	}
@@ -2109,6 +2175,7 @@ func (b *OMLXBackend) admitAsyncLoad(ctx context.Context, served string) (*omlxA
 	}
 	op := &omlxAsyncLoadOp{
 		served:     served,
+		baseURL:    b.baseURL,
 		done:       make(chan struct{}),
 		reported:   make(chan struct{}),
 		gen:        b.processGeneration,
@@ -2565,6 +2632,24 @@ func (b *OMLXBackend) settleAsyncOpTimedOut(op *omlxAsyncLoadOp) bool {
 	return true
 }
 
+// settleAsyncOpUnconfirmed atomically records an unconfirmed-load marker for
+// the operation's generation (when still live) and releases slot ownership so
+// an unwinding panic after a possibly-dispatched load POST neither wedges the
+// admission slot nor leaks a tracker goroutine.
+func (b *OMLXBackend) settleAsyncOpUnconfirmed(op *omlxAsyncLoadOp) {
+	if op == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.asyncOpStillCurrentLocked(op) {
+		b.resolveAsyncOpLocked(op, false, false, nil, true)
+		return
+	}
+	b.recordUnconfirmedAsyncTimeoutLocked(op.served, op.gen, op.exited)
+	b.resolveAsyncOpLocked(op, false, false, ErrOMLXAsyncLoadUnconfirmed, true)
+}
+
 func (b *OMLXBackend) lookupUnconfirmedAsyncTimeoutLocked(modelID, served string, expectGen uint64) (string, omlxUnconfirmedAsyncTimeout, bool) {
 	if len(b.unconfirmedAsyncTimeouts) == 0 || b.backendClosedLocked() {
 		return "", omlxUnconfirmedAsyncTimeout{}, false
@@ -2878,12 +2963,18 @@ func (b *OMLXBackend) asyncOpStillCurrentLocked(op *omlxAsyncLoadOp) bool {
 	if b.processGeneration != op.gen || (b.isManagedLocked() && b.deliberateStop) || b.backendClosedLocked() {
 		return false
 	}
+	if op.baseURL != "" && b.baseURL != op.baseURL {
+		return false
+	}
 	if op.exited != nil {
 		select {
 		case <-op.exited:
 			return false
 		default:
 		}
+	}
+	if b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit)) {
+		return false
 	}
 	return true
 }
@@ -3580,6 +3671,37 @@ func (b *OMLXBackend) cancellationCause(expectGen uint64) error {
 	return nil
 }
 
+func (b *OMLXBackend) terminationCauseLocked(expectGen uint64, exited chan struct{}) error {
+	if b.isManagedLocked() {
+		if b.deliberateStop {
+			return errOMLXDeliberateStop
+		}
+		if b.processGeneration != expectGen {
+			return errOMLXGenerationChanged
+		}
+		if b.backendClosedLocked() {
+			return errOMLXBackendClosed
+		}
+		if exitedClosed(exited) || exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+			return errOMLXProcessExited
+		}
+		return nil
+	}
+	// Attached mode has no child process, but Stop/Close still
+	// advance the generation: a mismatch means the operation's
+	// backend epoch ended.
+	if b.processGeneration != expectGen {
+		return errOMLXGenerationChanged
+	}
+	if b.backendClosedLocked() {
+		return errOMLXBackendClosed
+	}
+	if exitedClosed(exited) {
+		return errOMLXProcessExited
+	}
+	return nil
+}
+
 // terminationCause reports typed process termination for an operation:
 // deliberate stop, generation change, or the original child exit channel
 // closing. It takes precedence over every other poll result (including
@@ -3591,29 +3713,21 @@ func (b *OMLXBackend) terminationCause(expectGen uint64, exited chan struct{}) e
 		return nil
 	}
 	b.mu.Lock()
-	if strings.TrimSpace(b.cfg.BinaryPath) != "" {
-		if b.deliberateStop {
-			b.mu.Unlock()
-			return errOMLXDeliberateStop
-		}
-		if b.processGeneration != expectGen {
-			b.mu.Unlock()
-			return errOMLXGenerationChanged
-		}
-	} else if b.processGeneration != expectGen {
-		// Attached mode has no child process, but Stop/Close still
-		// advance the generation: a mismatch means the operation's
-		// backend epoch ended.
-		b.mu.Unlock()
+	defer b.mu.Unlock()
+	return b.terminationCauseLocked(expectGen, exited)
+}
+
+func (b *OMLXBackend) terminationCauseForBaseURL(expectGen uint64, exited chan struct{}, expectBaseURL string) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cause := b.terminationCauseLocked(expectGen, exited); cause != nil {
+		return cause
+	}
+	if expectBaseURL != "" && b.baseURL != expectBaseURL {
 		return errOMLXGenerationChanged
-	}
-	closed := b.backendClosedLocked()
-	b.mu.Unlock()
-	if closed {
-		return errOMLXBackendClosed
-	}
-	if exitedClosed(exited) {
-		return errOMLXProcessExited
 	}
 	return nil
 }
@@ -3974,35 +4088,54 @@ func (b *OMLXBackend) pollManagedReadyForGen(ctx context.Context, gen0 uint64) e
 	}
 }
 
-// beginManagedRequest registers a cancellable child context for a managed
-// lifecycle request and fences admission: managed backends with a
-// deliberate stop in progress (or a generation change since expectGen when
-// requireGen) fail before any POST. The returned done func unregisters.
-func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64, requireGen bool) (context.Context, func(), error) {
+// beginManagedRequest atomically validates shutdown, deliberate stop,
+// processGeneration, child exit state, and baseURL under b.mu, then registers
+// a generation-scoped cancellable child context and returns the validated
+// baseURL. The returned done func unregisters and cancels the child context.
+func (b *OMLXBackend) beginManagedRequest(
+	ctx context.Context,
+	expectGen uint64,
+	requireGen bool,
+	expectExited chan struct{},
+	expectBaseURL string,
+) (context.Context, string, func(), error) {
 	b.mu.Lock()
 	if b.backendClosedLocked() {
 		b.mu.Unlock()
-		return nil, nil, errOMLXBackendClosed
+		return nil, "", nil, errOMLXBackendClosed
 	}
-	if strings.TrimSpace(b.cfg.BinaryPath) != "" {
-		if b.deliberateStop {
-			b.mu.Unlock()
-			return nil, nil, errOMLXDeliberateStop
-		}
+	if b.isManagedLocked() && b.deliberateStop {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXDeliberateStop
 	}
 	// Generation fencing applies in attached mode too when the caller
 	// demands an exact generation (Stop/Close advance it there as well).
 	if requireGen && b.processGeneration != expectGen {
 		b.mu.Unlock()
-		return nil, nil, errOMLXGenerationChanged
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	if exitedClosed(expectExited) || (b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit))) {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXProcessExited
+	}
+	baseURL := b.baseURL
+	if expectBaseURL != "" && baseURL != expectBaseURL {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	if ctx.Err() != nil {
+		b.mu.Unlock()
+		return nil, "", nil, ctx.Err()
 	}
 	if b.inflightCancels == nil {
-		b.inflightCancels = make(map[uint64]context.CancelFunc)
+		b.inflightCancels = make(map[uint64]omlxInflightCancel)
 	}
 	b.nextInflightID++
 	id := b.nextInflightID
+	regGen := b.processGeneration
 	childCtx, cancel := context.WithCancel(ctx)
-	b.inflightCancels[id] = cancel
+	childCtx = withManagedRequestCancelGuard(childCtx)
+	b.inflightCancels[id] = omlxInflightCancel{gen: regGen, cancel: cancel}
 	b.mu.Unlock()
 	var once sync.Once
 	done := func() {
@@ -4013,51 +4146,110 @@ func (b *OMLXBackend) beginManagedRequest(ctx context.Context, expectGen uint64,
 			cancel()
 		})
 	}
-	return childCtx, done, nil
+	return childCtx, baseURL, done, nil
 }
 
-// beginLoadPostRequest validates the target loopback endpoint and caller
-// context, then atomically registers a cancellable child context and marks
-// op.possiblyDispatched under b.mu so external Stop() records an unconfirmed
-// marker only once an actual load POST is about to be dispatched.
-func (b *OMLXBackend) beginLoadPostRequest(ctx context.Context, op *omlxAsyncLoadOp, endpoint string) (context.Context, func(), error) {
-	if validatedLoopbackURL(endpoint) == "" {
-		return nil, nil, errors.New("refusing non-loopback omlx lifecycle request")
-	}
-	if err := ctx.Err(); err != nil {
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-			return nil, nil, cause
-		}
-		return nil, nil, err
-	}
+// beginCurrentManagedRequest atomically captures (processGeneration, exited,
+// baseURL) and registers a generation-scoped cancellable request context under
+// a single b.mu lock acquisition.
+func (b *OMLXBackend) beginCurrentManagedRequest(ctx context.Context) (context.Context, uint64, chan struct{}, string, func(), error) {
 	b.mu.Lock()
 	if b.backendClosedLocked() {
 		b.mu.Unlock()
-		return nil, nil, errOMLXBackendClosed
+		return nil, 0, nil, "", nil, errOMLXBackendClosed
 	}
-	if b.isManagedLocked() && b.deliberateStop {
+	if b.isManagedLocked() {
+		if b.deliberateStop {
+			b.mu.Unlock()
+			return nil, 0, nil, "", nil, errOMLXDeliberateStop
+		}
+		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+			b.mu.Unlock()
+			return nil, 0, nil, "", nil, errOMLXProcessExited
+		}
+	}
+	if ctx.Err() != nil {
 		b.mu.Unlock()
-		return nil, nil, errOMLXDeliberateStop
+		return nil, 0, nil, "", nil, ctx.Err()
 	}
-	if b.processGeneration != op.gen {
-		b.mu.Unlock()
-		return nil, nil, errOMLXGenerationChanged
-	}
-	if exitedClosed(op.exited) {
-		b.mu.Unlock()
-		return nil, nil, errOMLXProcessExited
-	}
-	if op.ownershipDone {
-		b.mu.Unlock()
-		return nil, nil, errOMLXGenerationChanged
-	}
+	expectGen := b.processGeneration
+	exited := b.exited
+	baseURL := b.baseURL
 	if b.inflightCancels == nil {
-		b.inflightCancels = make(map[uint64]context.CancelFunc)
+		b.inflightCancels = make(map[uint64]omlxInflightCancel)
 	}
 	b.nextInflightID++
 	id := b.nextInflightID
 	childCtx, cancel := context.WithCancel(ctx)
-	b.inflightCancels[id] = cancel
+	childCtx = withManagedRequestCancelGuard(childCtx)
+	b.inflightCancels[id] = omlxInflightCancel{gen: expectGen, cancel: cancel}
+	b.mu.Unlock()
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.inflightCancels, id)
+			b.mu.Unlock()
+			cancel()
+		})
+	}
+	return childCtx, expectGen, exited, baseURL, done, nil
+}
+
+// beginLoadPostRequest atomically validates caller context, processGeneration,
+// child exit state, ownership, and baseURL under b.mu, builds and validates
+// the target loopback endpoint, registers a generation-scoped cancellable
+// child context, and marks op.possiblyDispatched so external Stop() records an
+// unconfirmed marker only once an actual load POST is about to be dispatched.
+func (b *OMLXBackend) beginLoadPostRequest(ctx context.Context, op *omlxAsyncLoadOp, pathSuffix string) (context.Context, string, func(), error) {
+	if op == nil {
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	if err := ctx.Err(); err != nil {
+		if cause := b.terminationCauseForBaseURL(op.gen, op.exited, op.baseURL); cause != nil {
+			return nil, "", nil, cause
+		}
+		return nil, "", nil, err
+	}
+	b.mu.Lock()
+	if b.backendClosedLocked() {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXBackendClosed
+	}
+	if b.isManagedLocked() && b.deliberateStop {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXDeliberateStop
+	}
+	if b.processGeneration != op.gen {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	if exitedClosed(op.exited) || (b.isManagedLocked() && (exitedClosed(b.exited) || (!b.running && b.unexpectedExit))) {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXProcessExited
+	}
+	if op.ownershipDone {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	baseURL := b.baseURL
+	if op.baseURL != "" && baseURL != op.baseURL {
+		b.mu.Unlock()
+		return nil, "", nil, errOMLXGenerationChanged
+	}
+	endpoint := baseURL + pathSuffix
+	if validatedLoopbackURL(endpoint) == "" {
+		b.mu.Unlock()
+		return nil, "", nil, errors.New("refusing non-loopback omlx lifecycle request")
+	}
+	if b.inflightCancels == nil {
+		b.inflightCancels = make(map[uint64]omlxInflightCancel)
+	}
+	b.nextInflightID++
+	id := b.nextInflightID
+	childCtx, cancel := context.WithCancel(ctx)
+	childCtx = withManagedRequestCancelGuard(childCtx)
+	b.inflightCancels[id] = omlxInflightCancel{gen: op.gen, cancel: cancel}
 	op.possiblyDispatched = true
 	b.mu.Unlock()
 	var once sync.Once
@@ -4069,13 +4261,14 @@ func (b *OMLXBackend) beginLoadPostRequest(ctx context.Context, op *omlxAsyncLoa
 			cancel()
 		})
 	}
-	return childCtx, done, nil
+	return childCtx, endpoint, done, nil
 }
 
 // beginAsyncPollLocked registers one bounded poll context with the backend
-// in-flight cancellation mechanism: Stop/Close cancels it immediately (even
-// while the HTTP response is held), and admission checks generation and
-// shutdown under b.mu for BOTH managed and attached backends. Caller holds b.mu.
+// in-flight cancellation mechanism: Stop/Close/child exit cancels it
+// immediately (even while the HTTP response is held), and admission checks
+// generation and shutdown under b.mu for BOTH managed and attached backends.
+// Caller holds b.mu.
 func (b *OMLXBackend) beginAsyncPollLocked(parentCtx context.Context, expectGen uint64, timeout time.Duration) (context.Context, func(), error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -4086,8 +4279,13 @@ func (b *OMLXBackend) beginAsyncPollLocked(parentCtx context.Context, expectGen 
 	if b.processGeneration != expectGen {
 		return nil, nil, errOMLXGenerationChanged
 	}
-	if b.isManagedLocked() && b.deliberateStop {
-		return nil, nil, errOMLXDeliberateStop
+	if b.isManagedLocked() {
+		if b.deliberateStop {
+			return nil, nil, errOMLXDeliberateStop
+		}
+		if exitedClosed(b.exited) || (!b.running && b.unexpectedExit) {
+			return nil, nil, errOMLXProcessExited
+		}
 	}
 	if err := parentCtx.Err(); err != nil {
 		return nil, nil, err
@@ -4096,12 +4294,13 @@ func (b *OMLXBackend) beginAsyncPollLocked(parentCtx context.Context, expectGen 
 		timeout = defaultOMLXProbeTimeout
 	}
 	if b.inflightCancels == nil {
-		b.inflightCancels = make(map[uint64]context.CancelFunc)
+		b.inflightCancels = make(map[uint64]omlxInflightCancel)
 	}
 	b.nextInflightID++
 	id := b.nextInflightID
 	pollCtx, cancel := context.WithTimeout(parentCtx, timeout)
-	b.inflightCancels[id] = cancel
+	pollCtx = withManagedRequestCancelGuard(pollCtx)
+	b.inflightCancels[id] = omlxInflightCancel{gen: expectGen, cancel: cancel}
 	var once sync.Once
 	done := func() {
 		once.Do(func() {
@@ -4130,12 +4329,33 @@ func (b *OMLXBackend) targetPlatform() (string, string) {
 }
 
 func (b *OMLXBackend) cancelInflightRequestsLocked() {
-	for id, cancel := range b.inflightCancels {
-		cancel()
+	for id, entry := range b.inflightCancels {
+		entry.cancel()
 		delete(b.inflightCancels, id)
 	}
 }
 
+func (b *OMLXBackend) cancelInflightRequestsForGenerationLocked(targetGen uint64) {
+	for id, entry := range b.inflightCancels {
+		if targetGen == 0 || entry.gen == targetGen {
+			entry.cancel()
+			delete(b.inflightCancels, id)
+		}
+	}
+}
+
+func (b *OMLXBackend) cancelStaleInflightRequestsLocked() {
+	for id, entry := range b.inflightCancels {
+		if entry.gen != b.processGeneration {
+			entry.cancel()
+			delete(b.inflightCancels, id)
+		}
+	}
+}
+
+// LoadModel loads a standby oMLX model into unified memory via
+// POST /admin/api/models/{id}/load, falling back to POST /v1/models/{id}/load
+// when the admin endpoint returns HTTP 401 or 404.
 func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	if b == nil {
 		return errors.New("omlx backend is nil")
@@ -4167,20 +4387,21 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	b.mu.Lock()
 	expectGen := b.processGeneration
 	exitedAtEntry := b.exited
-	baseURL := b.baseURL
+	entryBaseURL := b.baseURL
 	b.mu.Unlock()
 	reconcileState, _, reconcileErr := b.reconcileUnconfirmedAsyncTimeout(ctx, modelID, served, expectGen, exitedAtEntry)
 	if reconcileErr != nil {
 		return reconcileErr
 	}
 	if reconcileState == omlxUnconfirmedStateCommitted {
-		if cause := b.terminationCause(expectGen, exitedAtEntry); cause != nil {
+		slot := asyncBindingSlotFromCtx(ctx)
+		if cause := b.terminationCauseForBaseURL(expectGen, exitedAtEntry, entryBaseURL); cause != nil {
 			return cause
 		}
 		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
 			return err
 		}
-		if slot := asyncBindingSlotFromCtx(ctx); slot != nil {
+		if slot != nil {
 			done := make(chan struct{})
 			close(done)
 			slot.gen, slot.exited, slot.done = expectGen, exitedAtEntry, done
@@ -4189,8 +4410,9 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		return nil
 	}
 
-	// Single admission BEFORE POST: joiners wait on the existing operation
-	// instead of issuing a second HTTP load.
+	// Single admission BEFORE POST: atomically binds (gen, exited, baseURL)
+	// under b.mu. Joiners wait on the existing operation instead of issuing a
+	// second HTTP load.
 	op, joined, admitErr := b.admitAsyncLoad(ctx, served)
 	if admitErr != nil {
 		return admitErr
@@ -4209,6 +4431,34 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		return nil
 	}
 
+	// Panic-safe load-slot cleanup: if any transport/callback panics before
+	// op is explicitly released or handed to the settlement tracker, release
+	// cleanly when the load POST was proven unsent (pre-load GET/PUT or
+	// pre-write standard transport), or convert to an unconfirmed marker and
+	// release the active slot when a load POST may have been dispatched, then
+	// allow the panic to propagate untouched.
+	opHandled := false
+	var postDispatched atomic.Bool
+	defer func() {
+		if opHandled {
+			return
+		}
+		if !postDispatched.Load() {
+			b.clearExternalStopMarkerIfUnaccepted(op)
+			b.releaseAsyncAdmission(op, false)
+			return
+		}
+		b.settleAsyncOpUnconfirmed(op)
+	}()
+	releaseOp := func(loaded bool) {
+		opHandled = true
+		b.releaseAsyncAdmission(op, loaded)
+	}
+	acceptOp := func() {
+		opHandled = true
+		b.acceptAsyncLoad(op)
+	}
+
 	b.mu.Lock()
 	cfgModelType := b.configModelTypes[served]
 	if cfgModelType == "" {
@@ -4218,18 +4468,16 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	b.mu.Unlock()
 	goos, goarch := b.targetPlatform()
 	if !alreadyAttemptedA8 && goos == "darwin" && goarch == "arm64" && IsOMLXA8PrefillEligibleModel(served, cfgModelType) {
-		b.mu.Lock()
-		if b.attemptedA8Models == nil {
-			b.attemptedA8Models = make(map[string]bool)
-		}
-		b.attemptedA8Models[served] = true
-		b.mu.Unlock()
-		tuneBaseCtx, tuneBaseCancel := context.WithTimeout(ctx, defaultOMLXSettingsTimeout)
-		if tuneReqCtx, tuneReqDone, guardErr := b.beginManagedRequest(tuneBaseCtx, op.gen, true); guardErr == nil {
-			_ = b.ensureQwen35A8PrefillForPlatform(tuneReqCtx, served, cfgModelType, goos, goarch)
-			tuneReqDone()
-		}
-		tuneBaseCancel()
+		func() {
+			tuneBaseCtx, tuneBaseCancel := context.WithTimeout(ctx, defaultOMLXSettingsTimeout)
+			defer tuneBaseCancel()
+			tuneReqCtx, boundBaseURL, tuneReqDone, guardErr := b.beginManagedRequest(tuneBaseCtx, op.gen, true, op.exited, op.baseURL)
+			if guardErr != nil {
+				return
+			}
+			defer tuneReqDone()
+			_ = b.ensureA8PrefillForBoundGen(tuneReqCtx, served, cfgModelType, goos, goarch, b.resolveHostCPUBrandString(), op.gen, op.exited, boundBaseURL, true)
+		}()
 	}
 
 	escaped := url.PathEscape(served)
@@ -4249,16 +4497,16 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		if !dispatched {
 			b.clearExternalStopMarkerIfUnaccepted(op)
 		}
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-			b.releaseAsyncAdmission(op, false)
+		if cause := b.terminationCauseForBaseURL(op.gen, op.exited, op.baseURL); cause != nil {
+			releaseOp(false)
 			return cause
 		}
 		if !dispatched {
-			b.releaseAsyncAdmission(op, false)
+			releaseOp(false)
 			return errors.New("omlx load request failed")
 		}
 		b.publishAsyncResult(op, false, false)
-		b.acceptAsyncLoad(op)
+		acceptOp()
 		return errors.New("omlx load request failed")
 	}
 	// Pre-dispatch guard immediately before EACH POST (also after the
@@ -4266,35 +4514,42 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	// never reaches the server, so release cleanly instead of retaining
 	// an admission no POST backs — fresh retries must not join it.
 	prePostGuard := func() error {
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-			b.releaseAsyncAdmission(op, false)
+		if cause := b.terminationCauseForBaseURL(op.gen, op.exited, op.baseURL); cause != nil {
+			releaseOp(false)
 			return cause
 		}
 		if ctx.Err() != nil {
-			b.releaseAsyncAdmission(op, false)
+			releaseOp(false)
 			return ctx.Err()
 		}
 		if err := b.verifyExpectedTuningEpoch(ctx); err != nil {
-			b.releaseAsyncAdmission(op, false)
+			releaseOp(false)
 			return err
 		}
 		return nil
+	}
+	runLoadPost := func(pathSuffix string) (statusCode int, dispatched bool, guardErr, postErr error) {
+		postDispatched.Store(false)
+		reqCtx, endpoint, reqDone, err := b.beginLoadPostRequest(ctx, op, pathSuffix)
+		if err != nil {
+			return 0, false, err, nil
+		}
+		defer reqDone()
+		statusCode, dispatched, postErr = b.postModelLifecycleTracked(reqCtx, b.loadClient, endpoint, &postDispatched)
+		return statusCode, dispatched, nil, postErr
 	}
 	if err := prePostGuard(); err != nil {
 		return err
 	}
 	// EVERY POST (admin and the 401/404 fallback, managed and external) is
-	// fenced by the same deliberate-stop + generation check, registered so
-	// Stop/Close cancels it in flight, and only marked possiblyDispatched
-	// right before the load POST itself is dispatched.
-	adminEndpoint := baseURL + "/admin/api/models/" + escaped + "/load"
-	reqCtx, reqDone, guardErr := b.beginLoadPostRequest(ctx, op, adminEndpoint)
+	// fenced by the same deliberate-stop + generation + baseURL check,
+	// registered so Stop/Close/crash cancels it in flight, and only marked
+	// possiblyDispatched right before the load POST itself is dispatched.
+	statusCode, dispatched, guardErr, err := runLoadPost("/admin/api/models/" + escaped + "/load")
 	if guardErr != nil {
-		b.releaseAsyncAdmission(op, false)
+		releaseOp(false)
 		return guardErr
 	}
-	statusCode, dispatched, err := b.postModelLifecycle(reqCtx, b.loadClient, adminEndpoint)
-	reqDone()
 	if err != nil {
 		return handleLoadPostError(dispatched)
 	}
@@ -4302,6 +4557,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// Admin load returned 401/404 without accepting a load; clear
 		// possiblyDispatched and any external-stop marker from this rejected
 		// attempt until the fallback POST itself is ready.
+		postDispatched.Store(false)
 		b.mu.Lock()
 		op.possiblyDispatched = false
 		b.clearExternalStopMarkerLocked(op)
@@ -4309,14 +4565,11 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		if err := prePostGuard(); err != nil {
 			return err
 		}
-		v1Endpoint := baseURL + "/v1/models/" + escaped + "/load"
-		reqCtx, reqDone, guardErr = b.beginLoadPostRequest(ctx, op, v1Endpoint)
+		statusCode, dispatched, guardErr, err = runLoadPost("/v1/models/" + escaped + "/load")
 		if guardErr != nil {
-			b.releaseAsyncAdmission(op, false)
+			releaseOp(false)
 			return guardErr
 		}
-		statusCode, dispatched, err = b.postModelLifecycle(reqCtx, b.loadClient, v1Endpoint)
-		reqDone()
 		if err != nil {
 			return handleLoadPostError(dispatched)
 		}
@@ -4326,7 +4579,7 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		// caller's context: a queued load reporting loaded:false is NOT
 		// settlement. The tracker confirms terminal completion; unload
 		// paths wait for it before corrective unload.
-		b.acceptAsyncLoad(op)
+		acceptOp()
 		// The tracker is the SOLE poller/validator for HTTP 202: the
 		// owner awaits the same published result as joiners (honoring
 		// its own ctx deadline and termination checks) instead of
@@ -4343,24 +4596,24 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 	}
 	if statusCode < 200 || statusCode >= 300 {
 		b.clearExternalStopMarkerIfUnaccepted(op)
-		b.releaseAsyncAdmission(op, false)
+		releaseOp(false)
 		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
 	}
 	// Synchronous success must validate the ORIGINAL generation, stop
-	// flag and child exit channel under b.mu before publishing: a child
-	// that exited while the response was in flight can never be
+	// flag, baseURL, and child exit channel under b.mu before publishing: a
+	// child that exited while the response was in flight can never be
 	// acknowledged as loaded. releaseAsyncAdmission revalidates under
 	// b.mu as the final guard for joiners.
-	if cause := b.terminationCause(op.gen, op.exited); cause != nil {
-		b.releaseAsyncAdmission(op, false)
+	if cause := b.terminationCauseForBaseURL(op.gen, op.exited, op.baseURL); cause != nil {
+		releaseOp(false)
 		return cause
 	}
-	b.releaseAsyncAdmission(op, true)
+	releaseOp(true)
 	b.mu.Lock()
 	stillCurrent := b.asyncOpStillCurrentLocked(op)
 	b.mu.Unlock()
 	if !stillCurrent {
-		if cause := b.terminationCause(op.gen, op.exited); cause != nil {
+		if cause := b.terminationCauseForBaseURL(op.gen, op.exited, op.baseURL); cause != nil {
 			return cause
 		}
 		return errors.New("omlx async load did not complete")
@@ -4404,6 +4657,10 @@ func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
 // response loss (retain load ownership) from a confirmed unsent
 // request (release cleanly).
 func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, bool, error) {
+	return b.postModelLifecycleTracked(ctx, client, endpoint, nil)
+}
+
+func (b *OMLXBackend) postModelLifecycleTracked(ctx context.Context, client *http.Client, endpoint string, postDispatched *atomic.Bool) (int, bool, error) {
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, false, errors.New("refusing non-loopback omlx lifecycle request")
 	}
@@ -4420,8 +4677,24 @@ func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Clien
 	}
 	var dispatched atomic.Bool
 	trace := &httptrace.ClientTrace{
-		WroteHeaders: func() { dispatched.Store(true) },
-		WroteRequest: func(httptrace.WroteRequestInfo) { dispatched.Store(true) },
+		WroteHeaders: func() {
+			dispatched.Store(true)
+			if postDispatched != nil {
+				postDispatched.Store(true)
+			}
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			dispatched.Store(true)
+			if postDispatched != nil {
+				postDispatched.Store(true)
+			}
+		},
+	}
+	if postDispatched != nil && client.Transport != nil {
+		if _, standard := client.Transport.(*http.Transport); !standard {
+			// Custom RoundTripper may dispatch without firing httptrace hooks.
+			postDispatched.Store(true)
+		}
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := client.Do(req)
@@ -4441,6 +4714,9 @@ func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Clien
 		// Custom RoundTripper without trace evidence: once Do started,
 		// the request may have been handled — treat as possibly sent.
 		return 0, true, err
+	}
+	if postDispatched != nil {
+		postDispatched.Store(true)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
@@ -4502,19 +4778,26 @@ func (b *OMLXBackend) postModelUnloadBounded(parentCtx context.Context, op *omlx
 	ctx, cancel := context.WithTimeout(parentCtx, defaultOMLXProbeTimeout)
 	defer cancel()
 	escaped := url.PathEscape(op.served)
-	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, op.gen, true)
+	runUnloadPost := func(pathSuffix string) (statusCode int, dispatched bool, guardErr, postErr error) {
+		reqCtx, boundBaseURL, reqDone, err := b.beginManagedRequest(ctx, op.gen, true, op.exited, baseURL)
+		if err != nil {
+			return 0, false, err, nil
+		}
+		defer reqDone()
+		statusCode, dispatched, postErr = b.postModelLifecycle(reqCtx, b.client, boundBaseURL+pathSuffix)
+		return statusCode, dispatched, nil, postErr
+	}
+	statusCode, dispatched, guardErr, err := runUnloadPost("/admin/api/models/" + escaped + "/unload")
 	if guardErr != nil {
 		return true
 	}
-	statusCode, dispatched, err := b.postModelLifecycle(reqCtx, b.client, baseURL+"/admin/api/models/"+escaped+"/unload")
-	reqDone()
 	if err != nil {
 		return !dispatched
 	}
 	if statusCode != http.StatusUnauthorized && statusCode != http.StatusNotFound {
 		return isSettledCancelUnloadStatus(statusCode)
 	}
-	if b.terminationCause(op.gen, op.exited) != nil || parentCtx.Err() != nil {
+	if b.terminationCauseForBaseURL(op.gen, op.exited, baseURL) != nil || parentCtx.Err() != nil {
 		return true
 	}
 	b.mu.Lock()
@@ -4523,12 +4806,10 @@ func (b *OMLXBackend) postModelUnloadBounded(parentCtx context.Context, op *omlx
 	if alreadyExpired {
 		return true
 	}
-	reqCtx, reqDone, guardErr = b.beginManagedRequest(ctx, op.gen, true)
+	statusCode, dispatched, guardErr, err = runUnloadPost("/v1/models/" + escaped + "/unload")
 	if guardErr != nil {
 		return true
 	}
-	statusCode, dispatched, err = b.postModelLifecycle(reqCtx, b.client, baseURL+"/v1/models/"+escaped+"/unload")
-	reqDone()
 	if err != nil {
 		return !dispatched
 	}
@@ -4609,20 +4890,19 @@ func (b *OMLXBackend) unloadModelForGeneration(ctx context.Context, modelID stri
 	pendingCancelUnload := b.hasPendingCancelUnloadLocked(modelID, served, expectGen)
 	preUnloadSeq := b.latestUnconfirmedModelSeqLocked(modelID, served)
 	expectedCancelSeq := b.latestCancelUnloadSeqLocked(modelID, served)
-	baseURL := b.baseURL
 	b.mu.Unlock()
 	if newUnconfirmed || newPending || pendingCancelUnload || preUnloadSeq != expectedModelSeq {
 		return ErrOMLXAsyncLoadUnconfirmed
 	}
-	endpoint := baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
-	if validatedLoopbackURL(endpoint) == "" {
-		return errors.New("refusing non-loopback omlx unload request")
-	}
-	reqCtx, reqDone, guardErr := b.beginManagedRequest(ctx, expectGen, true)
+	reqCtx, baseURL, reqDone, guardErr := b.beginManagedRequest(ctx, expectGen, true, exitedAtEntry, "")
 	if guardErr != nil {
 		return guardErr
 	}
 	defer reqDone()
+	endpoint := baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
+	if validatedLoopbackURL(endpoint) == "" {
+		return errors.New("refusing non-loopback omlx unload request")
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return errors.New("build omlx unload request")
@@ -5160,6 +5440,13 @@ func (b *OMLXBackend) ConfigureModelSettings(ctx context.Context, modelID string
 	if b == nil {
 		return errors.New("omlx backend is nil")
 	}
+	return b.configureModelSettingsAt(ctx, b.currentBaseURL(), modelID, patch)
+}
+
+func (b *OMLXBackend) configureModelSettingsAt(ctx context.Context, baseURL, modelID string, patch map[string]any) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return errors.New("omlx settings requires a model ID")
@@ -5167,7 +5454,7 @@ func (b *OMLXBackend) ConfigureModelSettings(ctx context.Context, modelID string
 	if len(patch) == 0 {
 		return nil
 	}
-	endpoint := b.currentBaseURL() + "/admin/api/models/" + url.PathEscape(served) + "/settings"
+	endpoint := baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return errors.New("refusing non-loopback omlx settings request")
 	}
@@ -5217,11 +5504,18 @@ func (b *OMLXBackend) FetchModelSettings(ctx context.Context, modelID string) (m
 	if b == nil {
 		return nil, errors.New("omlx backend is nil")
 	}
+	return b.fetchModelSettingsAt(ctx, b.currentBaseURL(), modelID)
+}
+
+func (b *OMLXBackend) fetchModelSettingsAt(ctx context.Context, baseURL, modelID string) (map[string]any, error) {
+	if b == nil {
+		return nil, errors.New("omlx backend is nil")
+	}
 	served := b.resolveServedModelID(modelID)
 	if served == "" {
 		return nil, errors.New("omlx settings requires a model ID")
 	}
-	endpoint := b.currentBaseURL() + "/admin/api/models/" + url.PathEscape(served) + "/settings"
+	endpoint := baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return nil, errors.New("refusing non-loopback omlx settings request")
 	}
@@ -5316,10 +5610,52 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 	if b == nil || goos != "darwin" || goarch != "arm64" || !IsOMLXA8PrefillEligibleModel(modelID, configModelType) {
 		return nil
 	}
+	reqCtx, expectGen, exited, baseURL, reqDone, guardErr := b.beginCurrentManagedRequest(ctx)
+	if guardErr != nil {
+		return guardErr
+	}
+	defer reqDone()
+	return b.ensureA8PrefillForBoundGen(reqCtx, modelID, configModelType, goos, goarch, brandString, expectGen, exited, baseURL, false)
+}
+
+func (b *OMLXBackend) markAttemptedA8IfCurrent(served string, expectGen uint64, exited chan struct{}, baseURL string) {
+	if b == nil || served == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.terminationCauseLocked(expectGen, exited) == nil && (baseURL == "" || b.baseURL == baseURL) {
+		if b.attemptedA8Models == nil {
+			b.attemptedA8Models = make(map[string]bool)
+		}
+		b.attemptedA8Models[served] = true
+	}
+	b.mu.Unlock()
+}
+
+func (b *OMLXBackend) ensureA8PrefillForBoundGen(
+	reqCtx context.Context,
+	modelID, configModelType, goos, goarch, brandString string,
+	expectGen uint64,
+	exited chan struct{},
+	baseURL string,
+	recordAttempt bool,
+) error {
+	if b == nil || goos != "darwin" || goarch != "arm64" || !IsOMLXA8PrefillEligibleModel(modelID, configModelType) {
+		return nil
+	}
 	served := b.resolveServedModelID(modelID)
 	trimmed := strings.TrimSpace(modelID)
 	b.mu.Lock()
+	if cause := b.terminationCauseLocked(expectGen, exited); cause != nil {
+		b.mu.Unlock()
+		return cause
+	}
+	if baseURL != "" && b.baseURL != baseURL {
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
+	}
 	localANE := b.anePrefillModels[served] || (trimmed != "" && b.anePrefillModels[trimmed])
+	telemetry := b.telemetry
 	b.mu.Unlock()
 	if localANE {
 		return nil
@@ -5327,8 +5663,8 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 
 	isM5Plus := IsAppleSiliconM5OrNewer(brandString)
 	statusNAX := false
-	if b.telemetry != nil {
-		if statusSnap, statusErr := b.telemetry.FetchStatus(ctx); statusErr == nil {
+	if telemetry != nil {
+		if statusSnap, statusErr := telemetry.FetchStatus(reqCtx); statusErr == nil {
 			if statusSnap.ANEPrefillEnabled != nil && *statusSnap.ANEPrefillEnabled {
 				return nil
 			}
@@ -5337,22 +5673,39 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 			}
 		}
 	}
+	if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+		return cause
+	}
+	if reqCtx.Err() != nil {
+		return reqCtx.Err()
+	}
 	if !isM5Plus && !statusNAX {
+		if recordAttempt {
+			b.markAttemptedA8IfCurrent(served, expectGen, exited, baseURL)
+		}
 		return nil
 	}
 
-	settings, settingsErr := b.FetchModelSettings(ctx, served)
+	settings, settingsErr := b.fetchModelSettingsAt(reqCtx, baseURL, served)
 	if settingsErr != nil {
 		// Fail CLOSED: never enable a8_prefill_enabled without positively
 		// confirming qwen35_ane_prefill_enabled is false.
+		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+			return cause
+		}
 		if isOMLXIgnorableSettingsStatus(settingsErr) {
+			if recordAttempt && reqCtx.Err() == nil {
+				b.markAttemptedA8IfCurrent(served, expectGen, exited, baseURL)
+			}
 			return nil
 		}
 		return settingsErr
 	}
-	if aneEnabled, ok := lookupOMLXBoolSetting(settings, "qwen35_ane_prefill_enabled"); ok {
-		if aneEnabled {
-			b.mu.Lock()
+
+	switch parseOMLXANEPrefillState(settings) {
+	case omlxANEPrefillEnabled:
+		b.mu.Lock()
+		if b.terminationCauseLocked(expectGen, exited) == nil && (baseURL == "" || b.baseURL == baseURL) && reqCtx.Err() == nil {
 			if b.anePrefillModels == nil {
 				b.anePrefillModels = make(map[string]bool)
 			}
@@ -5362,64 +5715,174 @@ func (b *OMLXBackend) ensureA8PrefillForHost(ctx context.Context, modelID, confi
 			if served != "" {
 				b.anePrefillModels[served] = true
 			}
-			b.mu.Unlock()
-			return nil
+			if recordAttempt {
+				if b.attemptedA8Models == nil {
+					b.attemptedA8Models = make(map[string]bool)
+				}
+				b.attemptedA8Models[served] = true
+			}
 		}
-	} else if hasOMLXSettingKey(settings, "qwen35_ane_prefill_enabled") {
-		// Fail closed if qwen35_ane_prefill_enabled is present with an
-		// unexpected non-boolean value.
+		b.mu.Unlock()
+		return nil
+	case omlxANEPrefillDisabled:
+		// Eligible: ANE is explicitly present and unambiguously false across
+		// all present ANE indicator fields.
+	default:
+		// Fail closed on missing, null, non-boolean, unknown, or contradictory
+		// ANE indicator fields.
 		return nil
 	}
 
-	err := b.ConfigureModelSettings(ctx, modelID, map[string]any{"a8_prefill_enabled": true})
+	// Re-verify processGeneration == expectGen, !exited, unchanged baseURL, and
+	// live generation-bound request context immediately BEFORE caching into
+	// attemptedA8Models and BEFORE issuing the A8 PUT.
+	if reqCtx.Err() != nil {
+		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+			return cause
+		}
+		return reqCtx.Err()
+	}
+	b.mu.Lock()
+	if cause := b.terminationCauseLocked(expectGen, exited); cause != nil {
+		b.mu.Unlock()
+		return cause
+	}
+	if baseURL != "" && b.baseURL != baseURL {
+		b.mu.Unlock()
+		return errOMLXGenerationChanged
+	}
+	if recordAttempt {
+		if b.attemptedA8Models == nil {
+			b.attemptedA8Models = make(map[string]bool)
+		}
+		b.attemptedA8Models[served] = true
+	}
+	b.mu.Unlock()
+
+	err := b.configureModelSettingsAt(reqCtx, baseURL, modelID, map[string]any{"a8_prefill_enabled": true})
 	if err != nil {
+		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+			return cause
+		}
 		if isOMLXIgnorableSettingsStatus(err) {
 			return nil
 		}
 		return err
 	}
 	b.mu.Lock()
-	if b.tunedA8Models == nil {
-		b.tunedA8Models = make(map[string]bool)
-	}
-	if trimmed != "" {
-		b.tunedA8Models[trimmed] = true
-	}
-	if served != "" {
-		b.tunedA8Models[served] = true
+	if b.terminationCauseLocked(expectGen, exited) == nil && (baseURL == "" || b.baseURL == baseURL) {
+		if b.tunedA8Models == nil {
+			b.tunedA8Models = make(map[string]bool)
+		}
+		if trimmed != "" {
+			b.tunedA8Models[trimmed] = true
+		}
+		if served != "" {
+			b.tunedA8Models[served] = true
+		}
 	}
 	b.mu.Unlock()
 	return nil
 }
 
-func lookupOMLXBoolSetting(settings map[string]any, key string) (bool, bool) {
-	if settings == nil {
-		return false, false
+type omlxANEPrefillState int
+
+const (
+	omlxANEPrefillUnknown omlxANEPrefillState = iota
+	omlxANEPrefillDisabled
+	omlxANEPrefillEnabled
+)
+
+func inspectOMLXANEScope(scope map[string]any, sawPrimaryFalse, sawAnyFalse, sawTrue, sawInvalid *bool) {
+	if scope == nil {
+		return
 	}
-	if v, ok := settings[key].(bool); ok {
-		return v, true
-	}
-	if nested, ok := settings["settings"].(map[string]any); ok {
-		if v, ok := nested[key].(bool); ok {
-			return v, true
+	for key, raw := range scope {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		switch lower {
+		case "qwen35_ane_prefill_enabled":
+			v, ok := raw.(bool)
+			if !ok {
+				*sawInvalid = true
+				continue
+			}
+			if v {
+				*sawTrue = true
+			} else {
+				*sawPrimaryFalse = true
+				*sawAnyFalse = true
+			}
+		case "ane_prefill_enabled", "ane_enabled", "use_ane":
+			v, ok := raw.(bool)
+			if !ok {
+				*sawInvalid = true
+				continue
+			}
+			if v {
+				*sawTrue = true
+			} else {
+				*sawAnyFalse = true
+			}
+		case "ane", "ane_prefill":
+			switch typed := raw.(type) {
+			case bool:
+				if typed {
+					*sawTrue = true
+				} else {
+					*sawAnyFalse = true
+				}
+			case map[string]any:
+				for subKey, subRaw := range typed {
+					switch strings.ToLower(strings.TrimSpace(subKey)) {
+					case "enabled", "active", "qwen35_ane_prefill_enabled", "ane_prefill_enabled", "ane_enabled", "use_ane":
+						v, ok := subRaw.(bool)
+						if !ok {
+							*sawInvalid = true
+							continue
+						}
+						if v {
+							*sawTrue = true
+						} else {
+							*sawAnyFalse = true
+						}
+					}
+				}
+			default:
+				*sawInvalid = true
+			}
 		}
 	}
-	return false, false
 }
 
-func hasOMLXSettingKey(settings map[string]any, key string) bool {
+func parseOMLXANEPrefillState(settings map[string]any) omlxANEPrefillState {
 	if settings == nil {
-		return false
+		return omlxANEPrefillUnknown
 	}
-	if _, exists := settings[key]; exists {
-		return true
-	}
-	if nested, ok := settings["settings"].(map[string]any); ok {
-		if _, exists := nested[key]; exists {
-			return true
+	var sawPrimaryFalse, sawAnyFalse, sawTrue, sawInvalid bool
+	inspectOMLXANEScope(settings, &sawPrimaryFalse, &sawAnyFalse, &sawTrue, &sawInvalid)
+	for key, rawNested := range settings {
+		if strings.ToLower(strings.TrimSpace(key)) != "settings" {
+			continue
 		}
+		nested, ok := rawNested.(map[string]any)
+		if !ok {
+			return omlxANEPrefillUnknown
+		}
+		inspectOMLXANEScope(nested, &sawPrimaryFalse, &sawAnyFalse, &sawTrue, &sawInvalid)
 	}
-	return false
+	if sawInvalid {
+		return omlxANEPrefillUnknown
+	}
+	if sawTrue && sawAnyFalse {
+		return omlxANEPrefillUnknown
+	}
+	if sawTrue {
+		return omlxANEPrefillEnabled
+	}
+	if sawPrimaryFalse {
+		return omlxANEPrefillDisabled
+	}
+	return omlxANEPrefillUnknown
 }
 
 func isValidOMLXRequestID(requestID string) bool {

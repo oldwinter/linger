@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -5641,5 +5642,1125 @@ func TestOMLXManagedSamePortRestartCarriesUnsettledCancelUnloadFence(t *testing.
 		if row := modelState(finalSnap, modelA); row == nil || row.State != "loaded" {
 			t.Fatalf("final gen-3 modelA state = %+v, want loaded", row)
 		}
+	})
+}
+
+type asyncBindingPauseContext struct {
+	context.Context
+	onLookup func()
+}
+
+func (c *asyncBindingPauseContext) Value(key any) any {
+	if _, ok := key.(asyncBindingCtxKey); ok && c.onLookup != nil {
+		c.onLookup()
+	}
+	return c.Context.Value(key)
+}
+
+func TestOMLXUnexpectedCrashBeforeDialCancelsInFlightRequestAndPreventsStaleLoad(t *testing.T) {
+	t.Run("crash_before_dial_cancels_registered_request_and_blocks_stale_post", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_TWO_MODELS": "1",
+			"GORACE":                      "atexit_sleep_ms=0",
+		})
+
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 2 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		modelB := snap.Models[1].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+		if err := b.UnloadModel(ctx, modelB); err != nil {
+			t.Fatalf("initial unload B: %v", err)
+		}
+
+		getConnPaused := make(chan struct{})
+		releaseGetConn := make(chan struct{})
+		markGetConnPaused := sync.OnceFunc(func() { close(getConnPaused) })
+		unpauseGetConn := sync.OnceFunc(func() { close(releaseGetConn) })
+		defer unpauseGetConn()
+
+		var pausedOnce atomic.Bool
+		ctxA := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GetConn: func(string) {
+				// Pause only on the admitted load POST (not the pre-admission /health check).
+				if !b.PendingAsyncLoad(modelA) {
+					return
+				}
+				if pausedOnce.CompareAndSwap(true, false) {
+					markGetConnPaused()
+					<-releaseGetConn
+				}
+			},
+		})
+		pausedOnce.Store(true)
+
+		errACh := make(chan error, 1)
+		go func() { errACh <- b.LoadModel(ctxA, modelA) }()
+
+		select {
+		case <-getConnPaused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Request A never reached httptrace.GetConn before dial")
+		}
+
+		b.mu.Lock()
+		registeredBeforeCrash := len(b.inflightCancels)
+		b.mu.Unlock()
+		if registeredBeforeCrash != 1 {
+			t.Fatalf("registered managed requests before crash = %d, want 1", registeredBeforeCrash)
+		}
+
+		// Unplanned crash (NOT deliberate Stop): wait goroutine must cancel and
+		// remove all registered requests for the exited generation immediately.
+		killManagedProcess(t, b)
+
+		b.mu.Lock()
+		registeredImmediatelyAfterCrash := len(b.inflightCancels)
+		b.mu.Unlock()
+		if registeredImmediatelyAfterCrash != 0 {
+			t.Fatalf("registered managed requests immediately after crash = %d, want 0", registeredImmediatelyAfterCrash)
+		}
+
+		// LoadModel(B) recovers the replacement process on the same port.
+		if err := b.LoadModel(ctx, modelB); err != nil {
+			t.Fatalf("LoadModel(B) recovery after crash: %v", err)
+		}
+		b.mu.Lock()
+		registeredAfterRestart := len(b.inflightCancels)
+		b.mu.Unlock()
+		if registeredAfterRestart != 0 {
+			t.Fatalf("registeredAfterRestart = %d, want 0", registeredAfterRestart)
+		}
+
+		// Ensure modelA is idle on the replacement process, then unpause stale Request A.
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("UnloadModel(A) on replacement process: %v", err)
+		}
+		loadsBeforeRelease := fakeOMLXLoadPosts(t, b)
+
+		unpauseGetConn()
+		select {
+		case errA := <-errACh:
+			if errA == nil {
+				t.Fatal("stale Request A returned nil after crash and restart, want termination error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stale Request A did not finish after GetConn release")
+		}
+
+		staleLoads := fakeOMLXLoadPosts(t, b) - loadsBeforeRelease
+		if staleLoads != 0 {
+			t.Fatalf("stale_loads = %d, want 0", staleLoads)
+		}
+		finalSnap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil {
+			t.Fatalf("final Snapshot: %v", err)
+		}
+		if row := modelState(finalSnap, modelA); row == nil || row.State != "idle" {
+			t.Fatalf("modelA state after stale Request A released = %+v, want idle", row)
+		}
+		if row := modelState(finalSnap, modelB); row == nil || row.State != "loaded" {
+			t.Fatalf("modelB state = %+v, want loaded", row)
+		}
+	})
+
+	t.Run("delayed_stale_a8_get_across_restart_never_puts_or_poisons_new_gen", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_TWO_MODELS": "1",
+			"GORACE":                      "atexit_sleep_ms=0",
+		})
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 2 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.hostBrandFn = func() string { return "Apple M5 Max" }
+		b.configModelTypes[modelA] = "qwen3_5"
+		b.mu.Unlock()
+
+		getEntered := make(chan struct{})
+		releaseGet := make(chan struct{})
+		markGetEntered := sync.OnceFunc(func() { close(getEntered) })
+		unpauseGet := sync.OnceFunc(func() { close(releaseGet) })
+		defer unpauseGet()
+
+		var (
+			holdFirstGet   atomic.Bool
+			afterRestart   atomic.Bool
+			newGenGetCount atomic.Int32
+			newGenPutCount atomic.Int32
+		)
+		holdFirstGet.Store(true)
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings") {
+					if holdFirstGet.CompareAndSwap(true, false) {
+						markGetEntered()
+						<-releaseGet
+						// Delayed gen-1 GET returns ANE=false AFTER gen-2 is running.
+						return &http.Response{
+							Request:    r,
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"qwen35_ane_prefill_enabled":false}`)),
+						}, nil
+					}
+					if afterRestart.Load() {
+						newGenGetCount.Add(1)
+					}
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"qwen35_ane_prefill_enabled":false}`)),
+					}, nil
+				}
+				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings") {
+					if afterRestart.Load() {
+						newGenPutCount.Add(1)
+					}
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+					}, nil
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		loadErrCh := make(chan error, 1)
+		go func() { loadErrCh <- b.LoadModel(ctx, modelA) }()
+
+		select {
+		case <-getEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("gen-1 A8 settings GET never entered transport")
+		}
+
+		// Crash gen 1 and restart gen 2 on the same port while gen-1 GET is held.
+		killManagedProcess(t, b)
+		b.mu.Lock()
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 2 on same port: %v", err)
+		}
+		waitFor(t, "gen 2 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		afterRestart.Store(true)
+
+		// Unpause the delayed gen-1 ANE=false GET response.
+		unpauseGet()
+		select {
+		case loadErr := <-loadErrCh:
+			if loadErr == nil {
+				t.Fatal("gen-1 LoadModel returned nil across restart, want termination error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("gen-1 LoadModel hung after delayed A8 GET returned")
+		}
+
+		if gotGets := newGenGetCount.Load(); gotGets != 0 {
+			t.Fatalf("newGenGetCount = %d, want 0", gotGets)
+		}
+		if gotPuts := newGenPutCount.Load(); gotPuts != 0 {
+			t.Fatalf("newGenPutCount = %d, want 0 (stale gen-1 A8 GET leaked PUT into gen 2)", gotPuts)
+		}
+		b.mu.Lock()
+		attempted := b.attemptedA8Models[modelA]
+		tuned := b.tunedA8Models[modelA]
+		registered := len(b.inflightCancels)
+		b.mu.Unlock()
+		if attempted || tuned || registered != 0 {
+			t.Fatalf("stale gen-1 A8 GET polluted gen 2 state: attempted=%v tuned=%v registered=%d", attempted, tuned, registered)
+		}
+	})
+
+	t.Run("direct_ensure_a8_delayed_get_across_restart_never_puts", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"GORACE": "atexit_sleep_ms=0",
+		})
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 1 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+
+		getEntered := make(chan struct{})
+		releaseGet := make(chan struct{})
+		markGetEntered := sync.OnceFunc(func() { close(getEntered) })
+		unpauseGet := sync.OnceFunc(func() { close(releaseGet) })
+		defer unpauseGet()
+
+		var (
+			holdFirstGet atomic.Bool
+			afterRestart atomic.Bool
+			newGenPuts   atomic.Int32
+		)
+		holdFirstGet.Store(true)
+
+		baseTransport := b.client.Transport
+		if baseTransport == nil {
+			baseTransport = http.DefaultTransport
+		}
+		b.client = &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings") && holdFirstGet.CompareAndSwap(true, false) {
+					markGetEntered()
+					<-releaseGet
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"qwen35_ane_prefill_enabled":false}`)),
+					}, nil
+				}
+				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings") {
+					if afterRestart.Load() {
+						newGenPuts.Add(1)
+					}
+					return &http.Response{
+						Request:    r,
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+					}, nil
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- b.ensureA8PrefillForHost(ctx, modelA, "qwen3_5", "darwin", "arm64", "Apple M5 Max")
+		}()
+
+		select {
+		case <-getEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("direct ensureA8PrefillForHost GET never entered transport")
+		}
+
+		killManagedProcess(t, b)
+		b.mu.Lock()
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 2 on same port: %v", err)
+		}
+		waitFor(t, "gen 2 healthy on same port", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		afterRestart.Store(true)
+
+		unpauseGet()
+		select {
+		case ensureErr := <-errCh:
+			if ensureErr == nil {
+				t.Fatal("stale ensureA8PrefillForHost returned nil across restart, want termination error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ensureA8PrefillForHost hung after delayed GET release")
+		}
+		if gotPuts := newGenPuts.Load(); gotPuts != 0 {
+			t.Fatalf("newGenPuts = %d, want 0", gotPuts)
+		}
+		b.mu.Lock()
+		tuned := b.tunedA8Models[modelA]
+		registered := len(b.inflightCancels)
+		b.mu.Unlock()
+		if tuned || registered != 0 {
+			t.Fatalf("stale direct A8 GET polluted gen 2: tuned=%v registered=%d", tuned, registered)
+		}
+	})
+}
+
+func TestOMLXLoadAdmissionBindsGenerationAndBaseURLAtomically(t *testing.T) {
+	t.Run("port_rotation_at_async_binding_never_pairs_new_gen_with_old_port", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		b := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"GORACE": "atexit_sleep_ms=0",
+		})
+		snap, _, err := b.Snapshot(ctx, time.Now())
+		if err != nil || len(snap.Models) != 1 {
+			t.Fatalf("initial snapshot: err=%v models=%+v", err, snap.Models)
+		}
+		modelA := snap.Models[0].ID
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("initial unload A: %v", err)
+		}
+		oldPort := b.Config().Port
+		gen1, _ := b.ProcessGenerationAndExited()
+		if gen1 != 1 {
+			t.Fatalf("initial generation = %d, want 1", gen1)
+		}
+
+		pausedAtBinding := make(chan struct{})
+		releaseBinding := make(chan struct{})
+		markPaused := sync.OnceFunc(func() { close(pausedAtBinding) })
+		unpauseBinding := sync.OnceFunc(func() { close(releaseBinding) })
+		defer unpauseBinding()
+
+		slot := &asyncLoadBindingSlot{}
+		var pauseOnce atomic.Bool
+		pauseOnce.Store(true)
+		boundCtx := &asyncBindingPauseContext{
+			Context: context.WithValue(ctx, asyncBindingCtxKey{}, slot),
+			onLookup: func() {
+				if pauseOnce.CompareAndSwap(true, false) {
+					markPaused()
+					<-releaseBinding
+				}
+			},
+		}
+
+		loadErrCh := make(chan error, 1)
+		go func() { loadErrCh <- b.LoadModel(boundCtx, modelA) }()
+
+		select {
+		case <-pausedAtBinding:
+		case <-time.After(5 * time.Second):
+			t.Fatal("LoadModel never reached asyncBindingCtxKey lookup")
+		}
+
+		// Stop gen 1 on oldPort, bind a spy HTTP server on oldPort to catch any
+		// stale-port POST, and start gen 3 on a brand-new port.
+		if err := b.Stop(ctx); err != nil {
+			t.Fatalf("Stop gen 1: %v", err)
+		}
+		var oldPortPosts atomic.Int32
+		spyLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", oldPort))
+		if err != nil {
+			t.Fatalf("rebind spy listener on oldPort %d: %v", oldPort, err)
+		}
+		spySrv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/load") {
+					oldPortPosts.Add(1)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+			}),
+		}
+		go func() { _ = spySrv.Serve(spyLn) }()
+		defer func() {
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer shutdownCancel()
+			_ = spySrv.Shutdown(shutdownCtx)
+		}()
+
+		newPort := freeLoopbackPort(t)
+		newBaseURL := fmt.Sprintf("http://127.0.0.1:%d", newPort)
+		telemetry2, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{BaseURL: newBaseURL})
+		if err != nil {
+			t.Fatalf("NewOMLXTelemetryClient(newPort): %v", err)
+		}
+		b.mu.Lock()
+		b.cfg.Port = newPort
+		b.baseURL = newBaseURL
+		b.telemetry = telemetry2
+		env := b.startEnv
+		b.mu.Unlock()
+		if err := b.Start(ctx, env); err != nil {
+			t.Fatalf("Start gen 3 on newPort: %v", err)
+		}
+		waitFor(t, "gen 3 healthy on newPort", func() bool {
+			c, cCancel := context.WithTimeout(ctx, time.Second)
+			defer cCancel()
+			return b.Healthy(c)
+		})
+		gen3, _ := b.ProcessGenerationAndExited()
+		if gen3 != 3 {
+			t.Fatalf("rotated generation = %d, want 3", gen3)
+		}
+		if err := b.UnloadModel(ctx, modelA); err != nil {
+			t.Fatalf("UnloadModel(A) on gen 3: %v", err)
+		}
+
+		// Release the paused LoadModel: gen 3 must bind atomically to newBaseURL,
+		// sending 0 POSTs to oldPort and 1 POST to newPort.
+		unpauseBinding()
+		select {
+		case loadErr := <-loadErrCh:
+			if loadErr != nil {
+				t.Fatalf("LoadModel after port rotation = %v, want nil on gen 3 newPort", loadErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("LoadModel hung after releasing asyncBindingCtxKey")
+		}
+
+		if gotOld := oldPortPosts.Load(); gotOld != 0 {
+			t.Fatalf("oldPort POST = %d, want 0 (gen 3 bound to stale oldPort)", gotOld)
+		}
+		if gotNew := fakeOMLXLoadPosts(t, b); gotNew != 1 {
+			t.Fatalf("newPort POST = %d, want 1", gotNew)
+		}
+		if slot.gen != gen3 {
+			t.Fatalf("slot.gen = %d, want %d", slot.gen, gen3)
+		}
+	})
+
+	t.Run("port_rotation_after_admission_rejects_stale_baseurl_before_post", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		var oldPortPosts, newPortPosts atomic.Int32
+		getEntered := make(chan struct{})
+		releaseGet := make(chan struct{})
+		markGetEntered := sync.OnceFunc(func() { close(getEntered) })
+		unpauseGet := sync.OnceFunc(func() { close(releaseGet) })
+		defer unpauseGet()
+
+		oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+				markGetEntered()
+				<-releaseGet
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":false}`)
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				oldPortPosts.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer oldSrv.Close()
+
+		newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/load") {
+				newPortPosts.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+		}))
+		defer newSrv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:            oldSrv.URL,
+			TotalMemoryBytes:   24 << 30,
+			HostCPUBrandString: "Apple M5 Max",
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.mu.Unlock()
+
+		loadErrCh := make(chan error, 1)
+		go func() { loadErrCh <- b.LoadModel(ctx, "fake/Qwen3.5-Rotate") }()
+
+		select {
+		case <-getEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("settings GET never entered oldSrv")
+		}
+
+		// Rotate baseURL under b.mu even without bumping generation to prove
+		// op.baseURL vs b.baseURL is validated atomically inside beginLoadPostRequest.
+		b.mu.Lock()
+		b.baseURL = newSrv.URL
+		b.mu.Unlock()
+
+		unpauseGet()
+		select {
+		case loadErr := <-loadErrCh:
+			if !errors.Is(loadErr, errOMLXGenerationChanged) {
+				t.Fatalf("LoadModel after post-admission baseURL rotation = %v, want errOMLXGenerationChanged", loadErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("LoadModel hung after releasing settings GET")
+		}
+		if oldPortPosts.Load() != 0 || newPortPosts.Load() != 0 {
+			t.Fatalf("load POSTs after baseURL rotation: old=%d new=%d, want 0 and 0", oldPortPosts.Load(), newPortPosts.Load())
+		}
+	})
+}
+
+func TestOMLXA8PrefillFailClosedOnMissingOrContradictoryANE(t *testing.T) {
+	cases := []struct {
+		name     string
+		payload  string
+		wantPuts int32
+	}{
+		{name: "empty_object", payload: `{}`, wantPuts: 0},
+		{name: "empty_nested_settings", payload: `{"settings":{}}`, wantPuts: 0},
+		{name: "missing_ane_with_other_setting", payload: `{"ttl_seconds":600}`, wantPuts: 0},
+		{name: "null_qwen35_ane", payload: `{"qwen35_ane_prefill_enabled":null}`, wantPuts: 0},
+		{name: "string_false_qwen35_ane", payload: `{"qwen35_ane_prefill_enabled":"false"}`, wantPuts: 0},
+		{name: "int_zero_qwen35_ane", payload: `{"qwen35_ane_prefill_enabled":0}`, wantPuts: 0},
+		{name: "nested_null_qwen35_ane", payload: `{"settings":{"qwen35_ane_prefill_enabled":null}}`, wantPuts: 0},
+		{name: "contradictory_top_false_nested_true", payload: `{"qwen35_ane_prefill_enabled":false,"settings":{"qwen35_ane_prefill_enabled":true}}`, wantPuts: 0},
+		{name: "contradictory_top_true_nested_false", payload: `{"qwen35_ane_prefill_enabled":true,"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 0},
+		{name: "contradictory_top_null_nested_false", payload: `{"qwen35_ane_prefill_enabled":null,"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 0},
+		{name: "contradictory_top_false_nested_null", payload: `{"qwen35_ane_prefill_enabled":false,"settings":{"qwen35_ane_prefill_enabled":null}}`, wantPuts: 0},
+		{name: "malformed_nested_settings_non_object", payload: `{"qwen35_ane_prefill_enabled":false,"settings":"invalid"}`, wantPuts: 0},
+		{name: "contradictory_ane_prefill_enabled_true", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill_enabled":true}`, wantPuts: 0},
+		{name: "contradictory_use_ane_true", payload: `{"qwen35_ane_prefill_enabled":false,"use_ane":true}`, wantPuts: 0},
+		{name: "contradictory_ane_bool_true", payload: `{"qwen35_ane_prefill_enabled":false,"ane":true}`, wantPuts: 0},
+		{name: "contradictory_ane_enabled_true", payload: `{"qwen35_ane_prefill_enabled":false,"ane_enabled":true}`, wantPuts: 0},
+		{name: "contradictory_ane_prefill_object_enabled_true", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill":{"enabled":true}}`, wantPuts: 0},
+		{name: "contradictory_ane_prefill_object_non_bool", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill":{"enabled":"false"}}`, wantPuts: 0},
+		{name: "contradictory_use_ane_null", payload: `{"qwen35_ane_prefill_enabled":false,"use_ane":null}`, wantPuts: 0},
+		{name: "missing_primary_only_use_ane_false", payload: `{"use_ane":false}`, wantPuts: 0},
+		{name: "only_patch_available_no_explicit_false", payload: `{"ane_prefill":{"patch_available":true}}`, wantPuts: 0},
+		{name: "explicit_true", payload: `{"qwen35_ane_prefill_enabled":true}`, wantPuts: 0},
+		{name: "explicit_top_level_false", payload: `{"qwen35_ane_prefill_enabled":false}`, wantPuts: 1},
+		{name: "explicit_nested_false", payload: `{"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 1},
+		{name: "explicit_consistent_top_and_nested_false", payload: `{"qwen35_ane_prefill_enabled":false,"settings":{"qwen35_ane_prefill_enabled":false}}`, wantPuts: 1},
+		{name: "explicit_consistent_all_ane_fields_false", payload: `{"qwen35_ane_prefill_enabled":false,"ane_prefill_enabled":false,"use_ane":false,"ane":false,"ane_prefill":{"patch_available":true,"enabled":false}}`, wantPuts: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var putHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/status":
+					_, _ = fmt.Fprint(w, `{"version":"0.8.9"}`)
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+					_, _ = fmt.Fprint(w, tc.payload)
+				case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+					putHits.Add(1)
+					_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:            srv.URL,
+				APIKey:             "k",
+				HostCPUBrandString: "Apple M5 Max",
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			if err := b.ensureA8PrefillForHost(context.Background(), "Qwen3.5-9B-MLX-4bit", "qwen3_5", "darwin", "arm64", "Apple M5 Max"); err != nil {
+				t.Fatalf("ensureA8PrefillForHost(%s): %v", tc.name, err)
+			}
+			if got := putHits.Load(); got != tc.wantPuts {
+				t.Fatalf("payload %s: A8 PUT count = %d, want %d", tc.payload, got, tc.wantPuts)
+			}
+		})
+	}
+}
+
+func TestOMLXLoadModelPanicInHTTPTransportDoesNotLeakManagedRequestOrSlot(t *testing.T) {
+	runExpectPanic := func(t *testing.T, wantNeedle string, fn func()) {
+		t.Helper()
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			fn()
+		}()
+		if recovered == nil {
+			t.Fatalf("expected panic containing %q, got no panic", wantNeedle)
+		}
+		if !strings.Contains(fmt.Sprint(recovered), wantNeedle) {
+			t.Fatalf("recovered panic = %v, want substring %q", recovered, wantNeedle)
+		}
+	}
+
+	assertNoLeaks := func(t *testing.T, b *OMLXBackend, modelID string, wantUnconfirmed bool) {
+		t.Helper()
+		b.mu.Lock()
+		inflight := len(b.inflightCancels)
+		activeLoads := len(b.asyncLoads)
+		b.mu.Unlock()
+		if inflight != 0 {
+			t.Fatalf("leaked managed requests: inflightCancels = %d, want 0", inflight)
+		}
+		if activeLoads != 0 || b.PendingAsyncLoad(modelID) {
+			t.Fatalf("leaked load slot: activeLoads=%d pending=%v, want 0 and false", activeLoads, b.PendingAsyncLoad(modelID))
+		}
+		if gotUnconfirmed := b.hasUnconfirmedAsyncLoadTimeout(modelID, 0); gotUnconfirmed != wantUnconfirmed {
+			t.Fatalf("hasUnconfirmedAsyncLoadTimeout = %v, want %v", gotUnconfirmed, wantUnconfirmed)
+		}
+	}
+
+	t.Run("panic_during_settings_get", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var loadPosts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+				_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":false}`)
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+				_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				loadPosts.Add(1)
+				_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:            srv.URL,
+			TotalMemoryBytes:   24 << 30,
+			HostCPUBrandString: "Apple M5 Max",
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.mu.Unlock()
+
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+		baseTransport := b.client.Transport
+		b.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings") && panicOnce.CompareAndSwap(true, false) {
+					panic("injected panic during settings GET")
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		const modelID = "fake/Qwen3.5-PanicGet"
+		runExpectPanic(t, "injected panic during settings GET", func() {
+			_ = b.LoadModel(ctx, modelID)
+		})
+		assertNoLeaks(t, b, modelID, false)
+
+		if err := b.LoadModel(ctx, modelID); err != nil {
+			t.Fatalf("follow-up LoadModel after GET panic = %v, want nil", err)
+		}
+		if got := loadPosts.Load(); got != 1 {
+			t.Fatalf("loadPosts = %d, want 1", got)
+		}
+	})
+
+	t.Run("panic_during_settings_put", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var loadPosts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/settings"):
+				_, _ = fmt.Fprint(w, `{"qwen35_ane_prefill_enabled":false}`)
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings"):
+				_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+			case strings.HasSuffix(r.URL.Path, "/load"):
+				loadPosts.Add(1)
+				_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		b, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:            srv.URL,
+			TotalMemoryBytes:   24 << 30,
+			HostCPUBrandString: "Apple M5 Max",
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		defer b.Close(context.Background())
+		b.mu.Lock()
+		b.goosOverride = "darwin"
+		b.goarchOverride = "arm64"
+		b.mu.Unlock()
+
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+		baseTransport := b.client.Transport
+		b.client = &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/settings") && panicOnce.CompareAndSwap(true, false) {
+					panic("injected panic during settings PUT")
+				}
+				return baseTransport.RoundTrip(r)
+			}),
+		}
+
+		const modelID = "fake/Qwen3.5-PanicPut"
+		runExpectPanic(t, "injected panic during settings PUT", func() {
+			_ = b.LoadModel(ctx, modelID)
+		})
+		assertNoLeaks(t, b, modelID, false)
+
+		if err := b.LoadModel(ctx, modelID); err != nil {
+			t.Fatalf("follow-up LoadModel after PUT panic = %v, want nil", err)
+		}
+		if got := loadPosts.Load(); got != 1 {
+			t.Fatalf("loadPosts = %d, want 1", got)
+		}
+	})
+
+	t.Run("panic_during_primary_post_pre_write_and_possibly_dispatched", func(t *testing.T) {
+		t.Run("pre_write_standard_transport", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var loadPosts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/load") {
+					loadPosts.Add(1)
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			var panicOnce atomic.Bool
+			panicOnce.Store(true)
+			panicCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GetConn: func(string) {
+					if panicOnce.CompareAndSwap(true, false) {
+						panic("injected panic before primary POST write")
+					}
+				},
+			})
+
+			const modelID = "fake/PrimaryPreWrite"
+			runExpectPanic(t, "injected panic before primary POST write", func() {
+				_ = b.LoadModel(panicCtx, modelID)
+			})
+			assertNoLeaks(t, b, modelID, false)
+
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("follow-up LoadModel after pre-write primary POST panic = %v, want nil", err)
+			}
+			if got := loadPosts.Load(); got != 1 {
+				t.Fatalf("loadPosts = %d, want 1", got)
+			}
+		})
+
+		t.Run("possibly_dispatched_custom_transport", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var (
+				loadPosts atomic.Int32
+				loaded    atomic.Bool
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/load"):
+					loadPosts.Add(1)
+					loaded.Store(true)
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+				case r.URL.Path == "/v1/models/status":
+					_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/PrimaryDispatched","loaded":%t,"is_loading":false}]}`, loaded.Load())
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			var panicOnce atomic.Bool
+			panicOnce.Store(true)
+			baseTransport := b.loadClient.Transport
+			b.loadClient = &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					resp, rtErr := baseTransport.RoundTrip(r)
+					if strings.HasSuffix(r.URL.Path, "/load") && panicOnce.CompareAndSwap(true, false) {
+						if resp != nil && resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						panic("injected panic after primary POST dispatched")
+					}
+					return resp, rtErr
+				}),
+			}
+
+			const modelID = "fake/PrimaryDispatched"
+			runExpectPanic(t, "injected panic after primary POST dispatched", func() {
+				_ = b.LoadModel(ctx, modelID)
+			})
+			assertNoLeaks(t, b, modelID, true)
+			waitForZeroAsyncLoadTrackers(t)
+
+			// Follow-up LoadModel reconciles the committed server load and succeeds
+			// without sending a duplicate load POST.
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("follow-up LoadModel after dispatched primary POST panic = %v, want nil", err)
+			}
+			if got := loadPosts.Load(); got != 1 {
+				t.Fatalf("loadPosts = %d, want 1 (reconciled without duplicate POST)", got)
+			}
+		})
+
+		t.Run("possibly_dispatched_in_progress_fences_until_terminal", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var (
+				loadPosts atomic.Int32
+				failed    atomic.Bool
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/load"):
+					n := loadPosts.Add(1)
+					if n == 1 {
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+				case r.URL.Path == "/v1/models/status":
+					if failed.Load() {
+						_, _ = fmt.Fprint(w, `{"models":[{"id":"fake/PrimaryInProgress","status":"failed"}]}`)
+						return
+					}
+					_, _ = fmt.Fprint(w, `{"models":[{"id":"fake/PrimaryInProgress","loaded":false,"is_loading":true}]}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			var panicOnce atomic.Bool
+			panicOnce.Store(true)
+			baseTransport := b.loadClient.Transport
+			b.loadClient = &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					resp, rtErr := baseTransport.RoundTrip(r)
+					if strings.HasSuffix(r.URL.Path, "/load") && panicOnce.CompareAndSwap(true, false) {
+						if resp != nil && resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						panic("injected panic after in-progress primary POST")
+					}
+					return resp, rtErr
+				}),
+			}
+
+			const modelID = "fake/PrimaryInProgress"
+			runExpectPanic(t, "injected panic after in-progress primary POST", func() {
+				_ = b.LoadModel(ctx, modelID)
+			})
+			assertNoLeaks(t, b, modelID, true)
+			waitForZeroAsyncLoadTrackers(t)
+
+			// While server is still loading, retries fail closed immediately (no hang/wedge).
+			if err := b.LoadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+				t.Fatalf("LoadModel while panicked 202 still loading = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+			}
+			if err := b.UnloadModel(ctx, modelID); !errors.Is(err, ErrOMLXAsyncLoadUnconfirmed) {
+				t.Fatalf("UnloadModel while panicked 202 still loading = %v, want ErrOMLXAsyncLoadUnconfirmed", err)
+			}
+
+			// Once server reports terminal failure, immediate follow-up LoadModel recovers cleanly.
+			failed.Store(true)
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("follow-up LoadModel after terminal failure = %v, want nil", err)
+			}
+			if got := loadPosts.Load(); got != 2 {
+				t.Fatalf("loadPosts = %d, want 2", got)
+			}
+		})
+	})
+
+	t.Run("panic_during_fallback_post_pre_write_and_possibly_dispatched", func(t *testing.T) {
+		t.Run("pre_write_standard_transport", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var adminPosts, v1Posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/admin/api/models/") && strings.HasSuffix(r.URL.Path, "/load"):
+					adminPosts.Add(1)
+					http.NotFound(w, r)
+				case strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.HasSuffix(r.URL.Path, "/load"):
+					v1Posts.Add(1)
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			// GetConn #1 is primary admin POST (returns 404); GetConn #2 is fallback v1 POST (panics before write).
+			var getConnCount atomic.Int32
+			panicCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GetConn: func(string) {
+					if getConnCount.Add(1) == 2 {
+						panic("injected panic before fallback POST write")
+					}
+				},
+			})
+
+			const modelID = "fake/FallbackPreWrite"
+			runExpectPanic(t, "injected panic before fallback POST write", func() {
+				_ = b.LoadModel(panicCtx, modelID)
+			})
+			assertNoLeaks(t, b, modelID, false)
+
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("follow-up LoadModel after pre-write fallback POST panic = %v, want nil", err)
+			}
+			if adminPosts.Load() != 2 || v1Posts.Load() != 1 {
+				t.Fatalf("adminPosts=%d v1Posts=%d, want 2 and 1", adminPosts.Load(), v1Posts.Load())
+			}
+		})
+
+		t.Run("possibly_dispatched_custom_transport", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var (
+				adminPosts atomic.Int32
+				v1Posts    atomic.Int32
+				loaded     atomic.Bool
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasPrefix(r.URL.Path, "/admin/api/models/") && strings.HasSuffix(r.URL.Path, "/load"):
+					adminPosts.Add(1)
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+				case strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.HasSuffix(r.URL.Path, "/load"):
+					v1Posts.Add(1)
+					loaded.Store(true)
+					_, _ = fmt.Fprint(w, `{"status":"loaded"}`)
+				case r.URL.Path == "/v1/models/status":
+					_, _ = fmt.Fprintf(w, `{"models":[{"id":"fake/FallbackDispatched","loaded":%t,"is_loading":false}]}`, loaded.Load())
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b, err := NewOMLXBackend(OMLXConfig{
+				BaseURL:          srv.URL,
+				TotalMemoryBytes: 24 << 30,
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			defer b.Close(context.Background())
+
+			var panicOnce atomic.Bool
+			panicOnce.Store(true)
+			baseTransport := b.loadClient.Transport
+			b.loadClient = &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: r12RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					resp, rtErr := baseTransport.RoundTrip(r)
+					if strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.HasSuffix(r.URL.Path, "/load") && panicOnce.CompareAndSwap(true, false) {
+						if resp != nil && resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						panic("injected panic after fallback POST dispatched")
+					}
+					return resp, rtErr
+				}),
+			}
+
+			const modelID = "fake/FallbackDispatched"
+			runExpectPanic(t, "injected panic after fallback POST dispatched", func() {
+				_ = b.LoadModel(ctx, modelID)
+			})
+			assertNoLeaks(t, b, modelID, true)
+			waitForZeroAsyncLoadTrackers(t)
+
+			if err := b.LoadModel(ctx, modelID); err != nil {
+				t.Fatalf("follow-up LoadModel after dispatched fallback POST panic = %v, want nil", err)
+			}
+			if adminPosts.Load() != 1 || v1Posts.Load() != 1 {
+				t.Fatalf("adminPosts=%d v1Posts=%d, want 1 and 1", adminPosts.Load(), v1Posts.Load())
+			}
+		})
 	})
 }
