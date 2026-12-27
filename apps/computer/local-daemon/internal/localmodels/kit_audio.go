@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -272,15 +271,95 @@ type audioDialFailure struct{ error }
 
 func (e *audioDialFailure) Unwrap() error { return e.error }
 
+type audioDispatchTracker struct {
+	mu                  sync.Mutex
+	inDial              bool
+	attemptReused       bool
+	attemptDispatched   bool
+	confirmedDispatched bool
+	activeBodySeq       uint64
+}
+
+func (t *audioDispatchTracker) onGetConn() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// With redirects disabled and a non-replayable POST, net/http Transport
+	// only invokes GetConn again after a reused-connection attempt failed
+	// before any request bytes reached the wire (for example, a stale
+	// keep-alive socket failing with EPIPE on zero bytes written). Clear
+	// provisional write state from that failed reused attempt so a timeout
+	// during the fresh redial stays retryable.
+	if !t.confirmedDispatched && t.attemptReused {
+		t.attemptDispatched = false
+		t.attemptReused = false
+	}
+	t.inDial = true
+}
+
+func (t *audioDispatchTracker) onGotConn(info httptrace.GotConnInfo) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.inDial = false
+	t.attemptReused = info.Reused
+}
+
+func (t *audioDispatchTracker) markAttemptWrite() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.inDial {
+		// Ignore late write-loop callbacks from a previously aborted reused
+		// connection while the replacement attempt is still dialing.
+		return
+	}
+	t.attemptDispatched = true
+	if !t.attemptReused {
+		t.confirmedDispatched = true
+	}
+}
+
+func (t *audioDispatchTracker) markConfirmed() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.attemptDispatched = true
+	t.confirmedDispatched = true
+}
+
+func (t *audioDispatchTracker) wrapBody(rc io.ReadCloser) io.ReadCloser {
+	t.mu.Lock()
+	t.activeBodySeq++
+	seq := t.activeBodySeq
+	t.mu.Unlock()
+	return &bodyReadTracker{ReadCloser: rc, tracker: t, seq: seq}
+}
+
+func (t *audioDispatchTracker) onBodyRead(seq uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.inDial || seq != t.activeBodySeq {
+		return
+	}
+	t.attemptDispatched = true
+	if !t.attemptReused {
+		t.confirmedDispatched = true
+	}
+}
+
+func (t *audioDispatchTracker) mayHaveDispatched() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.confirmedDispatched || t.attemptDispatched
+}
+
 type bodyReadTracker struct {
 	io.ReadCloser
-	read *atomic.Bool
+	tracker *audioDispatchTracker
+	seq     uint64
 }
 
 func (b *bodyReadTracker) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.read.Store(true)
+		b.tracker.onBodyRead(b.seq)
 	}
 	return n, err
 }
@@ -327,31 +406,32 @@ func (c *KitClient) postAudio(ctx context.Context, path, media string, data []by
 		}
 		req.Header.Set("X-Linger-ASR-Final", phase)
 	}
-	var requestDispatched atomic.Bool
+	var dispatch audioDispatchTracker
 	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			dispatch.onGetConn()
+		},
 		GotConn: func(info httptrace.GotConnInfo) {
-			if !info.Reused {
-				requestDispatched.Store(true)
-			}
+			dispatch.onGotConn(info)
 		},
 		WroteHeaderField: func(string, []string) {
-			requestDispatched.Store(true)
+			dispatch.markAttemptWrite()
 		},
 		WroteHeaders: func() {
-			requestDispatched.Store(true)
+			dispatch.markAttemptWrite()
 		},
 		WroteRequest: func(httptrace.WroteRequestInfo) {
-			requestDispatched.Store(true)
+			dispatch.markAttemptWrite()
 		},
 		GotFirstResponseByte: func() {
-			requestDispatched.Store(true)
+			dispatch.markConfirmed()
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	if len(data) > 0 {
-		req.Body = &bodyReadTracker{ReadCloser: req.Body, read: &requestDispatched}
+		req.Body = dispatch.wrapBody(req.Body)
 		req.GetBody = func() (io.ReadCloser, error) {
-			return &bodyReadTracker{ReadCloser: io.NopCloser(bytes.NewReader(data)), read: &requestDispatched}, nil
+			return dispatch.wrapBody(io.NopCloser(bytes.NewReader(data))), nil
 		}
 	}
 	client := *c.http
@@ -366,7 +446,7 @@ func (c *KitClient) postAudio(ctx context.Context, path, media string, data []by
 		kind = "audio"
 	}
 	resp, err := doObserved(&client, req, "media", kind)
-	if isRetryableSidecarDialError(ctx, err, requestDispatched.Load()) {
+	if isRetryableSidecarDialError(ctx, err, dispatch.mayHaveDispatched()) {
 		return nil, &audioDialFailure{err}
 	}
 	return resp, err
