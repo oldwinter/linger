@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.0",
+      "publishedAt": "2026-12-27",
+      "zh": {
+        "headline": "产物版本对比与离线多格式导出、电脑操控隐私黑名单、项目上下文结界、极简输入区与 Android 芯片加速升级",
+        "summary": "本次更新聚焦日常创作掌控力、隐私边界与多端流畅体验。文档产物现已支持改前改后对比、无损版本恢复与 100% 本地离线多格式导出，电脑操控上线「禁止助手访问的应用」隐私黑名单，Live Studio 推出项目上下文结界，聊天输入区与折叠活动组也迎来极简减负。Android 端侧推理新增高通 Hexagon HTP 加速包、安全模式恢复与实时通话传感及锁屏隐私控制，同时带来 Apple Silicon macOS 本地 oMLX 实时读取进度与单请求中止、定时自动化护栏、命令行复合速览以及全站性能与隔离加固。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "产物版本对比与离线多格式导出、极简输入区与折叠动态摘要",
+            "summary": "文本、Markdown 与 HTML 产物新增改前 / 改后版本对比（支持统一与左右视图、大文件摘要降级）、上次查看后变更提示条及保留完整历史的无损恢复，并支持 100% 本地离线导出纯净 Markdown、Word（.docx）、PowerPoint（.pptx）、PDF（桌面端直存、Web 端离线打印）与整页图片（.png），桌面端导出后可一键在文件管理器中定位；聊天空输入区精简为附件、模型选择与发送 3 项核心控件并将助手背景资料卡迁入详情面板，已完成的折叠活动组自动生成一句话人类摘要，定时自动化同步新增额度保护、等待审批不计超时与不可选对话原因提示。"
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/tools/computer-use",
+            "title": "电脑操控「禁止助手访问的应用」隐私黑名单与协作画布项目上下文结界",
+            "summary": "在「设置 › 工具 › 电脑操控」中为每台 macOS、Windows 或 Linux 电脑配置禁止助手访问的应用清单（单台最多 200 项，优先级高于已允许记录），支持内置系统保护项、密码管理器与聊天软件一键预设、从运行中应用无标题选取、手动添加及从隐私护盾导入；清单变更即时清除缓存画面并停止 macOS 悬浮预览，文件异常时自动暂停桌面访问保护隐私。Live Studio 协作画布同步上线「项目上下文结界」，将 Room 或助手拖入即可动态挂载多份个人 Wiki 只读引用、拖出或归档立即零残留撤销，暂停结界仅影响本人账号的接力与自动化且不打断运行中任务。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 高通芯片加速与锁屏通话保护、Mac 本地模型实时进度中止及命令行速览",
+            "summary": "Android 端侧推理新增高通骁龙专属 Hexagon HTP 加速包安装管理、异常自动回退并支持一键重探的安全模式恢复、v0.3.0 推理扩展包升级引导与低内存闪存加速状态提示；Android 实时语音通话新增贴耳听筒切换、翻转静音、常驻通知控制及锁屏隐藏实时字幕保护。在 Apple Silicon macOS 上，托管 oMLX 接入聊天实时上下文读取进度与单条请求精准中止（无需卸载已加载模型），并在临时对话中自动关闭前缀缓存。命令行新增 teamhub brief today、teamhub room catchup 与可离线运行的 teamhub skills preflight，本地 MCP 开放 linger://brief/today 资源并统一返回脱敏操作回执。"
+          }
+        ],
+        "fixes": [
+          "聊天与协作交互：日常模式下隐藏易冲突的发送快捷键键帽，仅在输入内容或运行中追发时按需显示排队切换与用量环；从远方电波返回原对话时完整保留文档侧栏状态，修复桌面端交班简报顶部安全区留白并去除空状态重复引导文案",
+          "自动化与会议工作区：定时自动化在临近实时额度上限时自动暂缓并按重置时间恢复，等待审批确认期间不计入超时并避免重复触发；加固会议工作区模板管理、发言人设置、转写修订、纪要保存与隐私分享的并发写入锁及空数据防护，云端语音自动语种模式不再附带过时默认语种提示",
+          "本地模型与桌面端：Apple Silicon macOS 上仅在受支持的芯片硬件启用对应 oMLX 预填充加速；消除失效本机回环代理残留并加固 Antigravity 模型列表缓存恢复、中文诊断与一键重试，修复 macOS 沙箱下单账号 Antigravity 登录凭据投影；加固桌面端网关控制台空数据防护、并发锁与弹窗 Esc/输入法退出体验",
+          "多模态标注与电脑授权：加固语音设置与本地模型页的多模态状态空值处理、去重与下载校验，修复媒体标注本地文字识别与视频语音转写中的空条目及异常时间戳边界；为本机电脑应用授权、配对连接与组网操作添加同步防连点锁",
+          "移动端与通话稳定性：Android 与 iOS 移动客户端强化后台挂起与恢复时的连接及直连路由稳定性，并在工作区切换或锁屏期间稳妥保持进行中的语音通话；Android 补齐旧版系统应用锁设备密码回退与端侧热状态探针缓存，进一步加固模型与扩展包下载校验、引擎切换锁及端侧内存预算保护",
+          "命令行、MCP 与统一网关：强化命令行输出预算裁剪时对核心标识符与时间戳的保护及大数组、深层嵌套数据序列化稳定性；加固智能体实时事件流的超时截止与乱序唤醒事件补齐，避免丢失或重复投递；本地统一网关完善 JSON 响应缓冲、语音与识字输入校验，并对未知模型返回 404",
+          "性能、隐私与权限隔离：优化侧栏对话与旁聊列表、未读统计及资料库图片画廊的查询路径，并拆离聊天页冷路径脚本缩减首屏加载体积；全面加固飞行模式离线边界（涵盖微信渠道与本机外联），强化 Live Studio 结界跨账号隔离与删除时取消待发接力，并收紧桌面链接导航、助手导入脱敏、只读本地仓库探测、文件权限与云端订阅状态校验",
+          "无障碍、日期与进化星图：补齐实验功能、今日行动、凭据金库、Webhook 与本地技能等页面的精准无障碍标签；将聊天分隔线、隐私护盾反馈、事件时间线、熔断提醒与审计记录等六处时间展示升级为自适应跨日与跨年本地化格式；进化星图新增 v0.15.0 演进里程碑并上架 v0.15.0 版本演示影片"
+        ]
+      },
+      "en": {
+        "headline": "Artifact Diff & Offline Export, Computer Use Privacy Blocklist, Project Context Zones, Calm Composer & Android Hexagon Acceleration",
+        "summary": "This release sharpens everyday creative control, privacy boundaries, and cross-platform polish. Artifacts now support Before/After version diffing, lossless restore, and 100% local offline multi-format export; Computer Use adds an app privacy blocklist; Live Studio introduces Project Context Zones; and chat gets a calmer composer alongside one-line activity summaries. Android gains an on-device Qualcomm Hexagon HTP accelerator pack, safe-mode recovery, voice call sensors, and lock-screen privacy controls, paired with real-time managed oMLX reading progress and single-request abort on Apple Silicon Mac, automation guardrails, composite CLI views, and broad performance and isolation hardening.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Artifact diff & offline export, 3-control calm composer & one-line activity summaries",
+            "summary": "Text, Markdown, and HTML artifacts gain Before/After version diffs (Unified and Side-by-side layouts with large-file summary fallback), a since-last-viewed change banner, lossless restore that appends a new latest version without erasing history, and 100% local offline export to clean Markdown (.md), Word (.docx), PowerPoint (.pptx), PDF (direct save on Desktop, offline print view on Web), and full-page PNG, with one-click file reveal on Desktop. The idle chat composer streamlines down to 3 controls (attach, model picker, send) while moving the assistant background card into Details; settled collapsed activity groups display one-line human summaries; and scheduled automations add quota protection, approval-pause timeout exclusions, and clear reasons for unavailable conversations."
+          },
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/tools/computer-use",
+            "title": "Computer Use app privacy blocklist & Live Studio Project Context Zones",
+            "summary": "Configure per-computer app blocklists for macOS, Windows, and Linux in Settings › Tools › Computer Use (up to 200 entries per computer, overriding prior grants) using always-protected system entries, one-click password-manager and chat presets, title-free running-app selection, manual entry, or Privacy Shield import. Updates immediately wipe cached frames and halt macOS floating previews, while unreadable blocklist files automatically pause desktop access for safety. In Live Studio, Project Context Zones let you drag Rooms or assistants into a zone to mount shared read-only Personal Wiki references and revoke them cleanly on drag-out or archive, with account-isolated pauses that leave running tasks untouched."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android Hexagon HTP & lock-screen call controls, Mac oMLX live progress/abort & CLI composite views",
+            "summary": "On Android, on-device AI adds Qualcomm Snapdragon Hexagon HTP accelerator pack installation, automatic fallback with one-tap safe-mode recovery, v0.3.0 inference pack upgrade guidance, and low-memory flash acceleration status; Android live voice calls gain proximity earpiece switching, flip-to-mute, persistent call notifications, and hidden lock-screen captions. On Apple Silicon Mac, managed oMLX streams real-time context-reading progress into chat, supports aborting a single in-flight request without unloading the model, and disables prefix caching in temporary chats. The CLI adds teamhub brief today, teamhub room catchup, and offline-capable teamhub skills preflight, while local MCP exposes linger://brief/today with standardized redacted action receipts."
+          }
+        ],
+        "fixes": [
+          "Chat & Collaboration: Hid potentially conflicting send-shortcut keycaps in Everyday Mode and revealed queue toggles and context gauges only when relevant; preserved the room document sidebar when returning from World Radio, kept Desktop handoff brief safe-area headers intact, and removed duplicate empty-state prompts",
+          "Automations & Meetings: Added automatic quota-protection deferral and resume plus approval-pause timeout exclusions for scheduled automations; hardened meeting workspace templates, speaker controls, transcript revisions, memo saves, and privacy sharing with write locks and empty-data guards, and stopped injecting stale default language hints in automatic cloud speech detection",
+          "Local Models & Desktop: Gated managed oMLX prefill acceleration to supported Apple Silicon hardware; eliminated stale loopback proxy leftovers and hardened Antigravity model catalog recovery with clearer diagnostics, one-click retry, and macOS sandbox single-account credential projection; hardened the Desktop gateway console against empty or malformed payloads, concurrent actions, and IME Escape handling",
+          "Media & Computer Grants: Hardened Voice settings and Local Models against malformed multimodal status payloads and download edge cases, guarded local OCR and video speech annotation against empty entries and out-of-range timestamps, and added synchronous action locks for computer app grants, connection dialogs, and mesh settings",
+          "Mobile App & Voice Stability: Strengthened background suspend/resume hygiene and direct LAN route continuity across the Android and iOS Mobile App while preserving active voice calls across workspace or lock transitions; added legacy Android device-passcode lock fallback and thermal probe caching, and hardened model pack download verification, engine locks, and on-device memory guardrails",
+          "CLI & Unified Gateway: Protected core identifiers and timestamps during CLI output-budget trimming while hardening deep and large JSON serialization; enforced strict agent event-stream deadlines and out-of-order event recovery without gaps or duplicates; improved Unified Gateway JSON buffering, speech and OCR payload checks, and 404 responses for unknown models",
+          "Performance & Isolation: Optimized sidebar conversation, unread, and Library gallery queries and split cold-path Room Chat scripts for leaner initial loads; strictly enforced Air-Gap offline boundaries across WeChat and local outbound requests, isolated Live Studio zones per account while canceling pending handoffs on delete, and tightened Desktop link navigation, assistant import redaction, read-only local repository checks, file permissions, and billing state validation",
+          "Accessibility & Evolution Atlas: Added target-scoped accessible labels across Labs, Action Home, Local Credential Vault, Webhooks, and Local Skills; upgraded timestamps across six surfaces (including chat dividers, Privacy Shield notices, timelines, breaker alerts, and audit logs) to adaptive cross-day and cross-year localized formats; and added v0.15.0 milestones and the published v0.15.0 release film to Evolution Atlas"
+        ]
+      }
+    },
+    {
       "version": "0.15.0",
       "publishedAt": "2026-12-27",
       "zh": {
