@@ -9,7 +9,10 @@ import {
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineGlobalProperty } from "@/test/global-properties";
+import {
+  createMediaQueryList,
+  defineGlobalProperty,
+} from "@/test/global-properties";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { CoreModuleRouteGate } from "@/features/core-modules/core-module-route-gate";
@@ -246,116 +249,128 @@ describe("Library layout", () => {
   });
 
   it("opens one mobile dialog and closes it on Escape, dismissal, and navigation", async () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(width < 40rem)",
-    }));
-    const { router } = renderWorkspace(
-      "/t/tenant-northstar/documents/document-plan",
-    );
-    const opener = screen.getByRole("button", {
-      name: translate(subpages.openLibraryPages),
-    });
-    expect(opener).toHaveAttribute("aria-expanded", "false");
-    expect(
-      screen.queryByRole("complementary", { name: "Library sidebar" }),
-    ).toBeNull();
-
-    fireEvent.click(opener);
-    const dialog = screen.getByRole("dialog", {
-      name: translate(subpages.libraryPagesTitle),
-    });
-    expect(opener).toHaveAttribute("aria-expanded", "true");
-    expect(
-      within(dialog).getByRole("complementary", { name: "Library sidebar" }),
-    ).toBeVisible();
-    expect(
-      within(dialog).getAllByRole("button", {
-        name: translate(subpages.closeLibraryPages),
-      }),
-    ).toHaveLength(1);
-    const cancel = new Event("cancel", { cancelable: true });
-    fireEvent(dialog, cancel);
-    expect(cancel.defaultPrevented).toBe(true);
-    expect(opener).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("dialog")).toBeNull();
-
-    fireEvent.click(opener);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(subpages.closeLibraryPages),
-      }),
-    );
-    expect(opener).toHaveAttribute("aria-expanded", "false");
-
-    fireEvent.click(opener);
-    fireEvent.click(screen.getByRole("link", { name: "Back to Library" }));
-    await waitFor(() =>
-      expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/library",
-      ),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-    await act(() =>
-      router.navigate("/t/tenant-northstar/documents/document-plan"),
-    );
-    expect(
-      screen.getByRole("button", {
+    const matchMediaSpy = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 40rem)"),
+      );
+    try {
+      const { router } = renderWorkspace(
+        "/t/tenant-northstar/documents/document-plan",
+      );
+      const opener = screen.getByRole("button", {
         name: translate(subpages.openLibraryPages),
-      }),
-    ).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("dialog")).toBeNull();
+      });
+      expect(opener).toHaveAttribute("aria-expanded", "false");
+      expect(
+        screen.queryByRole("complementary", { name: "Library sidebar" }),
+      ).toBeNull();
+
+      fireEvent.click(opener);
+      const dialog = screen.getByRole("dialog", {
+        name: translate(subpages.libraryPagesTitle),
+      });
+      expect(opener).toHaveAttribute("aria-expanded", "true");
+      expect(
+        within(dialog).getByRole("complementary", { name: "Library sidebar" }),
+      ).toBeVisible();
+      expect(
+        within(dialog).getAllByRole("button", {
+          name: translate(subpages.closeLibraryPages),
+        }),
+      ).toHaveLength(1);
+      const cancel = new Event("cancel", { cancelable: true });
+      fireEvent(dialog, cancel);
+      expect(cancel.defaultPrevented).toBe(true);
+      expect(opener).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      fireEvent.click(opener);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: translate(subpages.closeLibraryPages),
+        }),
+      );
+      expect(opener).toHaveAttribute("aria-expanded", "false");
+
+      fireEvent.click(opener);
+      fireEvent.click(screen.getByRole("link", { name: "Back to Library" }));
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe(
+          "/t/tenant-northstar/library",
+        ),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await act(() =>
+        router.navigate("/t/tenant-northstar/documents/document-plan"),
+      );
+      expect(
+        screen.getByRole("button", {
+          name: translate(subpages.openLibraryPages),
+        }),
+      ).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 
   it("closes the mobile drawer when switching Library views via a unified collection link", async () => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(width < 40rem)",
-    }));
-    const { router } = renderWorkspace("/t/tenant-northstar/library");
-    const opener = screen.getByRole("button", {
-      name: translate(subpages.openLibraryPages),
-    });
+    const matchMediaSpy = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 40rem)"),
+      );
+    try {
+      const { router } = renderWorkspace("/t/tenant-northstar/library");
+      const opener = screen.getByRole("button", {
+        name: translate(subpages.openLibraryPages),
+      });
 
-    fireEvent.click(opener);
-    const dialog = screen.getByRole("dialog", {
-      name: translate(subpages.libraryPagesTitle),
-    });
-    fireEvent.click(
-      within(dialog).getByRole("link", { name: "Shared with me" }),
-    );
-    await waitFor(() =>
-      expect(router.state.location.search).toBe("?tab=shared"),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(opener).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(opener);
+      const dialog = screen.getByRole("dialog", {
+        name: translate(subpages.libraryPagesTitle),
+      });
+      fireEvent.click(
+        within(dialog).getByRole("link", { name: "Shared with me" }),
+      );
+      await waitFor(() =>
+        expect(router.state.location.search).toBe("?tab=shared"),
+      );
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(opener).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 
   it("names the Library pages drawer in Chinese", async () => {
     await setLanguage("zh-CN");
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      ...matchMedia(query),
-      matches: query === "(width < 40rem)",
-    }));
-    renderWorkspace("/t/tenant-northstar/documents/document-plan");
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(subpages.openLibraryPages),
-      }),
-    );
-    expect(
-      screen.getByRole("dialog", {
-        name: zhCN.librarySubpages.libraryPagesTitle,
-      }),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("button", {
-        name: zhCN.librarySubpages.closeLibraryPages,
-      }),
-    ).toBeVisible();
+    const matchMediaSpy = vi
+      .spyOn(window, "matchMedia")
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 40rem)"),
+      );
+    try {
+      renderWorkspace("/t/tenant-northstar/documents/document-plan");
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: translate(subpages.openLibraryPages),
+        }),
+      );
+      expect(
+        screen.getByRole("dialog", {
+          name: zhCN.librarySubpages.libraryPagesTitle,
+        }),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", {
+          name: zhCN.librarySubpages.closeLibraryPages,
+        }),
+      ).toBeVisible();
+    } finally {
+      matchMediaSpy.mockRestore();
+    }
   });
 
   it("opens My pages to show where an opened Document of mine is kept", async () => {
