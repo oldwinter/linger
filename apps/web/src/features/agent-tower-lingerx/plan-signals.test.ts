@@ -120,6 +120,119 @@ function source({
 const build = (data: Parameters<typeof source>[0]) =>
   plan(source(data), "auto");
 
+describe("Tower quota waits", () => {
+  const paused = {
+    ...studio,
+    state: "waiting_quota" as const,
+    decision_id: undefined,
+  };
+  const wait = waiting("W");
+  const quota = {
+    ...wait,
+    work_item: { ...wait.work_item, wake_source: "quota_reset" },
+  };
+
+  it("keeps a Studio quota wait and an unrelated human wait on different desks", () => {
+    for (const items of [
+      [quota, waiting("X")],
+      [waiting("X"), quota],
+    ]) {
+      const { slots } = build({ items, entry: paused });
+      expect(slots).toHaveLength(2);
+      expect(slots.find((s) => s.work === "W")).toMatchObject({
+        state: "waiting_quota",
+        decision: undefined,
+      });
+      expect(slots.find((s) => s.work === "X")?.state).toBe("needs_you");
+    }
+  });
+
+  it("uses structured wake and stop reasons without an active Studio projection", () => {
+    for (const fields of [
+      { wake_source: " Quota_Reset " },
+      { task_execution: { status: "idle", reason_code: "quota_rate_limited" } },
+    ]) {
+      const item = { ...wait, work_item: { ...wait.work_item, ...fields } };
+      expect(build({ items: [item] }).slots).toMatchObject([
+        { work: "W", state: "waiting_quota" },
+      ]);
+    }
+  });
+
+  it("can use matching Studio evidence without guessing from prose or downgrading escalations", () => {
+    const legacy = {
+      ...wait,
+      work_item: {
+        ...wait.work_item,
+        wait_reason: "Quota reset needs follow-up",
+      },
+    };
+    expect(build({ items: [legacy] }).slots[0]?.state).toBe("needs_you");
+    expect(build({ items: [legacy], entry: paused }).slots[0]?.state).toBe(
+      "waiting_quota",
+    );
+    const manual = {
+      ...wait,
+      work_item: {
+        ...wait.work_item,
+        wake_source: "manual",
+        task_execution: {
+          status: "idle",
+          reason_code: "quota_resume_limit_reached",
+        },
+      },
+    };
+    expect(build({ items: [manual], entry: paused }).slots[0]?.state).toBe(
+      "needs_you",
+    );
+  });
+
+  it("never demotes explicit or paginated approvals, even when Studio still shows quota", () => {
+    for (const item of [
+      { ...quota, needs_approval: true },
+      { ...quota, pending_decision_ids: ["not-loaded"] },
+      {
+        ...quota,
+        work_item: {
+          ...quota.work_item,
+          task_execution: { status: "waiting_for_approval" },
+        },
+      },
+    ]) {
+      expect(build({ items: [item], entry: paused }).slots).toMatchObject([
+        { work: "W", state: "needs_you" },
+      ]);
+    }
+    const input = { items: [quota], entry: paused };
+    expect(
+      build({
+        ...input,
+        tasks: [{ ...running, status: "waiting_for_approval" }],
+      }).slots[0]?.state,
+    ).toBe("needs_you");
+    expect(
+      build({ ...input, cards: [decision("D1", "work")] }).slots,
+    ).toMatchObject([
+      { room: "origin", work: "W", state: "needs_you", decision: "D1" },
+    ]);
+  });
+
+  it("does not raise a snoozed wait but keeps its link for an existing review", () => {
+    const items = [{ ...wait, snoozed: true, pending_decision_ids: ["D1"] }];
+    expect(build({ items }).slots).toMatchObject([{ state: "idle" }]);
+    const cards = [{ ...decision("D1", "work"), snoozed: true }];
+    const next = build({ items, cards });
+    expect(next.slots).toMatchObject([
+      { room: "origin", work: "W", decision: "D1" },
+    ]);
+    const pending = pendingFor(
+      next.slots[0]!,
+      normalizeNeedsYouInbox({ decisions: cards }).decisions,
+    );
+    expect(pending?.snoozed).toBe(true);
+  });
+});
+
 describe("Tower work and approval identities", () => {
   it.each(["D1", "D2"])(
     "does not preselect or notify when only %s fits on the inbox page",
