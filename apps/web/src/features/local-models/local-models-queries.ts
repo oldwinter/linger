@@ -173,12 +173,39 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Matches Go's unicode.IsSpace / strings.TrimSpace across all of Unicode
+// (includes U+0085 NEL and excludes U+FEFF BOM) so target ID normalization
+// stays aligned with TeamHub's actOnLocalComputerMultimodal.
+const GO_UNICODE_SPACE_EDGE_RE =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+
+export function trimMultimodalTargetId(value: string): string {
+  return value.replace(GO_UNICODE_SPACE_EDGE_RE, "");
+}
+
+export function normalizeMultimodalActionTargetKey(
+  targetKey: string | null | undefined,
+): string | null {
+  if (typeof targetKey !== "string") return null;
+  const colonIndex = targetKey.indexOf(":");
+  if (colonIndex < 0) return trimMultimodalTargetId(targetKey);
+  return `${trimMultimodalTargetId(targetKey.slice(0, colonIndex)).toLowerCase()}:${trimMultimodalTargetId(targetKey.slice(colonIndex + 1))}`;
+}
+
+export function isExplicitFalseMultimodalFlag(value: unknown): boolean {
+  return (
+    value === false ||
+    (typeof value === "string" &&
+      trimMultimodalTargetId(value).toLowerCase() === "false")
+  );
+}
+
 function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function asNonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0
+function asNonEmptyTargetId(value: unknown): string | undefined {
+  return typeof value === "string" && trimMultimodalTargetId(value).length > 0
     ? value
     : undefined;
 }
@@ -556,12 +583,207 @@ const BUSY_MULTIMODAL_STATES = new Set([
 const INERT_MULTIMODAL_STATES = new Set(["absent", "idle"]);
 
 function normalizeStateToken(rawState: unknown): string {
-  return typeof rawState === "string" ? rawState.trim().toLowerCase() : "";
+  return typeof rawState === "string"
+    ? trimMultimodalTargetId(rawState).toLowerCase()
+    : "";
 }
 
 function isBusyMultimodalStateToken(rawState: unknown): boolean {
   const token = normalizeStateToken(rawState);
   return token.length > 0 && BUSY_MULTIMODAL_STATES.has(token);
+}
+
+export function isBusyMultimodalRow(row: {
+  readonly job?: unknown;
+  readonly state?: unknown;
+}): boolean {
+  const job = row.job;
+  if (isPlainObject(job) && job.status === "running") {
+    return true;
+  }
+  return isBusyMultimodalStateToken(row.state);
+}
+
+export function isModelDownloadRowRestricted(row: {
+  readonly can_download?: unknown;
+  readonly job?: unknown;
+  readonly state?: unknown;
+  readonly supported?: unknown;
+}): boolean {
+  return (
+    !isModelState(row.state) ||
+    isBusyMultimodalRow(row) ||
+    isExplicitFalseMultimodalFlag(row.supported) ||
+    isExplicitFalseMultimodalFlag(row.can_download)
+  );
+}
+
+interface NormalizedMultimodalDownloadRestrictions {
+  readonly download_blocked_model_ids?: readonly string[];
+  readonly download_blocked_model_reasons?: Readonly<Record<string, string>>;
+}
+
+export function getMultimodalDownloadBlockedModelIds(
+  status: LocalMultimodalStatusView | null | undefined,
+): ReadonlySet<string> {
+  const blocked = new Set<string>();
+  if (!isPlainObject(status)) return blocked;
+  const rawIds = (status as NormalizedMultimodalDownloadRestrictions)
+    .download_blocked_model_ids;
+  if (Array.isArray(rawIds)) {
+    for (const item of rawIds) {
+      if (typeof item !== "string") continue;
+      const trimmed = trimMultimodalTargetId(item);
+      if (trimmed.length > 0) {
+        blocked.add(trimmed);
+      }
+    }
+  }
+  return blocked;
+}
+
+export function isMultimodalModelDownloadBlocked(
+  status: LocalMultimodalStatusView | null | undefined,
+  targetId: string,
+): boolean {
+  const normalizedTargetId = trimMultimodalTargetId(targetId);
+  if (normalizedTargetId.length === 0) return false;
+  return getMultimodalDownloadBlockedModelIds(status).has(normalizedTargetId);
+}
+
+export function getMultimodalModelDownloadBlockedReason(
+  status: LocalMultimodalStatusView | null | undefined,
+  targetId: string,
+): string | undefined {
+  const normalizedTargetId = trimMultimodalTargetId(targetId);
+  if (normalizedTargetId.length === 0 || !isPlainObject(status)) {
+    return undefined;
+  }
+  const rawReasons = (status as NormalizedMultimodalDownloadRestrictions)
+    .download_blocked_model_reasons;
+  if (!isPlainObject(rawReasons)) return undefined;
+  const direct = rawReasons[normalizedTargetId];
+  if (typeof direct === "string") {
+    const trimmed = trimMultimodalTargetId(direct);
+    if (trimmed.length > 0) return trimmed;
+  }
+  for (const [key, value] of Object.entries(rawReasons)) {
+    if (
+      trimMultimodalTargetId(key) === normalizedTargetId &&
+      typeof value === "string"
+    ) {
+      const trimmed = trimMultimodalTargetId(value);
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+interface PreDedupModelDownloadRestrictions {
+  readonly sameKeyBlocked: ReadonlySet<string>;
+  readonly sameKeyUnsupported: ReadonlySet<string>;
+  readonly sameKeyUnsupportedReason: ReadonlyMap<string, string>;
+  readonly targetBlockedIds: ReadonlySet<string>;
+  readonly targetUnsupportedReason: ReadonlyMap<string, string>;
+}
+
+function collectPreDedupModelDownloadRestrictions(
+  raw: Record<string, unknown>,
+): PreDedupModelDownloadRestrictions {
+  const sameKeyBlocked = new Set<string>();
+  const sameKeyUnsupported = new Set<string>();
+  const sameKeyUnsupportedReason = new Map<string, string>();
+  const targetBlockedIds = new Set<string>();
+  const targetUnsupportedReason = new Map<string, string>();
+
+  const priorBlockedIds = raw.download_blocked_model_ids;
+  if (Array.isArray(priorBlockedIds)) {
+    for (const item of priorBlockedIds) {
+      if (typeof item !== "string") continue;
+      const trimmed = trimMultimodalTargetId(item);
+      if (trimmed.length > 0) {
+        targetBlockedIds.add(trimmed);
+      }
+    }
+  }
+  const priorBlockedReasons = raw.download_blocked_model_reasons;
+  if (isPlainObject(priorBlockedReasons)) {
+    for (const [key, value] of Object.entries(priorBlockedReasons)) {
+      if (typeof value !== "string") continue;
+      const trimmedKey = trimMultimodalTargetId(key);
+      const trimmedValue = trimMultimodalTargetId(value);
+      if (
+        trimmedKey.length > 0 &&
+        trimmedValue.length > 0 &&
+        !targetUnsupportedReason.has(trimmedKey)
+      ) {
+        targetUnsupportedReason.set(trimmedKey, trimmedValue);
+      }
+    }
+  }
+
+  if (Array.isArray(raw.models)) {
+    for (const rawModel of raw.models) {
+      if (!isPlainObject(rawModel)) continue;
+      const rawId = asNonEmptyTargetId(rawModel.id);
+      if (!rawId) continue;
+      const targetId = trimMultimodalTargetId(rawId);
+      const rawEngine = asNonEmptyTargetId(rawModel.engine);
+      const trimmedEngine = rawEngine ? trimMultimodalTargetId(rawEngine) : "";
+      const sameKey = `${trimmedEngine}\0${targetId}`;
+
+      const hasMissingState = rawModel.state === undefined;
+      const hasUnknownNonMissingState =
+        rawModel.state !== undefined && !isModelState(rawModel.state);
+      const isBusy = isBusyMultimodalRow(rawModel);
+      const explicitUnsupported = isExplicitFalseMultimodalFlag(
+        rawModel.supported,
+      );
+      const explicitCannotDownload = isExplicitFalseMultimodalFlag(
+        rawModel.can_download,
+      );
+      const rawReason =
+        typeof rawModel.unsupported_reason === "string"
+          ? trimMultimodalTargetId(rawModel.unsupported_reason)
+          : "";
+
+      const blocksTargetDownload =
+        hasMissingState ||
+        hasUnknownNonMissingState ||
+        isBusy ||
+        explicitUnsupported ||
+        explicitCannotDownload;
+      if (blocksTargetDownload) {
+        targetBlockedIds.add(targetId);
+        if (rawReason.length > 0 && !targetUnsupportedReason.has(targetId)) {
+          targetUnsupportedReason.set(targetId, rawReason);
+        }
+      }
+
+      const blocksSameKeyDownload =
+        hasUnknownNonMissingState ||
+        isBusy ||
+        explicitUnsupported ||
+        explicitCannotDownload;
+      if (blocksSameKeyDownload) {
+        sameKeyBlocked.add(sameKey);
+        if (explicitUnsupported) {
+          sameKeyUnsupported.add(sameKey);
+        }
+        if (rawReason.length > 0 && !sameKeyUnsupportedReason.has(sameKey)) {
+          sameKeyUnsupportedReason.set(sameKey, rawReason);
+        }
+      }
+    }
+  }
+
+  return {
+    sameKeyBlocked,
+    sameKeyUnsupported,
+    sameKeyUnsupportedReason,
+    targetBlockedIds,
+    targetUnsupportedReason,
+  };
 }
 
 function multimodalActivePriority(
@@ -657,7 +879,7 @@ function normalizeMultimodalEngineEntry(
   raw: unknown,
 ): RankedMultimodalEntry<LocalMultimodalEngineView> | undefined {
   if (!isPlainObject(raw)) return undefined;
-  const id = asNonEmptyString(raw.id);
+  const id = asNonEmptyTargetId(raw.id);
   if (!id) return undefined;
 
   const state = isEngineState(raw.state) ? raw.state : undefined;
@@ -699,6 +921,12 @@ function normalizeMultimodalEngineEntry(
     job,
   );
   const engineBusy = activePriority > 0;
+  const canInstall =
+    isComplete &&
+    hasValidState &&
+    !engineBusy &&
+    supported !== false &&
+    raw.can_install === true;
   const canUninstall =
     hasValidState &&
     !engineBusy &&
@@ -712,7 +940,7 @@ function normalizeMultimodalEngineEntry(
     key: id,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: id.trim(),
+    targetId: trimMultimodalTargetId(id),
     value: {
       id: id as LocalMultimodalEngineView["id"],
       name: asString(raw.name) ?? "",
@@ -728,7 +956,7 @@ function normalizeMultimodalEngineEntry(
       ...(supportedPlatforms !== undefined
         ? { supported_platforms: supportedPlatforms }
         : {}),
-      can_install: isComplete && raw.can_install === true,
+      can_install: canInstall,
       can_uninstall: canUninstall,
       supports_service_control: raw.supports_service_control === true,
       ...(version !== undefined ? { version } : {}),
@@ -744,10 +972,10 @@ function normalizeMultimodalModelEntry(
   raw: unknown,
 ): RankedMultimodalEntry<LocalMultimodalModelView> | undefined {
   if (!isPlainObject(raw)) return undefined;
-  const id = asNonEmptyString(raw.id);
+  const id = asNonEmptyTargetId(raw.id);
   if (!id) return undefined;
 
-  const engine = asNonEmptyString(raw.engine);
+  const engine = asNonEmptyTargetId(raw.engine);
   const hasValidEngine = engine !== undefined;
   const state = isModelState(raw.state) ? raw.state : undefined;
   const hasValidState = state !== undefined;
@@ -791,6 +1019,12 @@ function normalizeMultimodalModelEntry(
     job,
   );
   const modelBusy = activePriority > 0;
+  const canDownload =
+    isComplete &&
+    hasValidState &&
+    !modelBusy &&
+    supported !== false &&
+    raw.can_download === true;
   const canRemove =
     hasValidState &&
     !modelBusy &&
@@ -804,7 +1038,7 @@ function normalizeMultimodalModelEntry(
     key: `${engine ?? ""}\0${id}`,
     rank,
     statePriority: multimodalStatePriority(raw.state, normalizedState, job),
-    targetId: id.trim(),
+    targetId: trimMultimodalTargetId(id),
     value: {
       id,
       name: asString(raw.name) ?? "",
@@ -836,7 +1070,7 @@ function normalizeMultimodalModelEntry(
       state: normalizedState,
       origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
       installed: raw.installed === true,
-      can_download: isComplete && raw.can_download === true,
+      can_download: canDownload,
       can_remove: canRemove,
       resident: raw.resident === true,
       supports_edit: raw.supports_edit === true,
@@ -850,7 +1084,7 @@ function normalizeMultimodalModelEntry(
 
 function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
   if (!isPlainObject(raw)) return undefined;
-  const id = asNonEmptyString(raw.id);
+  const id = asNonEmptyTargetId(raw.id);
   if (!id) return undefined;
   const source = asString(raw.source);
   const repoId = asString(raw.repo_id);
@@ -920,6 +1154,8 @@ export function normalizeMultimodalStatus(
   const video = normalizeMultimodalVideoStatus(raw.video);
   const ocr = normalizeMultimodalOcrStatus(raw.ocr);
   const arbiter = normalizeMultimodalArbiterStatus(raw.arbiter);
+  const preDedupModelRestrictions =
+    collectPreDedupModelDownloadRestrictions(raw);
   const { blockedTargetIds: blockedEngineIds, entries: normalizedEngines } =
     normalizeRankedEntries(raw.engines, normalizeMultimodalEngineEntry);
   const { blockedTargetIds: blockedModelIds, entries: normalizedModels } =
@@ -927,29 +1163,81 @@ export function normalizeMultimodalStatus(
   const engines =
     blockedEngineIds.size > 0
       ? normalizedEngines.map((engine) =>
-          blockedEngineIds.has(engine.id.trim()) && engine.can_uninstall
+          blockedEngineIds.has(trimMultimodalTargetId(engine.id)) &&
+          engine.can_uninstall
             ? { ...engine, can_uninstall: false }
             : engine,
         )
       : normalizedEngines;
-  const models =
-    blockedModelIds.size > 0
-      ? normalizedModels.map((model) =>
-          blockedModelIds.has(model.id.trim()) && model.can_remove
-            ? { ...model, can_remove: false }
-            : model,
-        )
-      : normalizedModels;
+  const models = normalizedModels.map((model) => {
+    const modelTargetId = trimMultimodalTargetId(model.id);
+    const sameKey = `${trimMultimodalTargetId(model.engine)}\0${modelTargetId}`;
+    const blockRemove = blockedModelIds.has(modelTargetId) && model.can_remove;
+    const blockSameKeyDownload =
+      preDedupModelRestrictions.sameKeyBlocked.has(sameKey);
+    const forceUnsupported =
+      preDedupModelRestrictions.sameKeyUnsupported.has(sameKey) &&
+      model.supported !== false;
+    const existingReason =
+      typeof model.unsupported_reason === "string"
+        ? trimMultimodalTargetId(model.unsupported_reason)
+        : "";
+    const fallbackReason =
+      existingReason.length === 0 && blockSameKeyDownload
+        ? preDedupModelRestrictions.sameKeyUnsupportedReason.get(sameKey)
+        : undefined;
+
+    if (
+      !blockRemove &&
+      !(blockSameKeyDownload && model.can_download) &&
+      !forceUnsupported &&
+      fallbackReason === undefined
+    ) {
+      return model;
+    }
+
+    return {
+      ...model,
+      ...(blockRemove ? { can_remove: false } : {}),
+      ...(blockSameKeyDownload ? { can_download: false } : {}),
+      ...(forceUnsupported ? { supported: false } : {}),
+      ...(fallbackReason !== undefined
+        ? { unsupported_reason: fallbackReason }
+        : {}),
+    };
+  });
+  const modelsAlreadyRestrictedTargetIds = new Set<string>();
+  for (const model of models) {
+    if (
+      model.can_download === false ||
+      model.supported === false ||
+      isBusyMultimodalRow(model)
+    ) {
+      modelsAlreadyRestrictedTargetIds.add(trimMultimodalTargetId(model.id));
+    }
+  }
+  const carriedDownloadBlockedIds: string[] = [];
+  const carriedDownloadBlockedReasons: Record<string, string> = {};
+  for (const targetId of preDedupModelRestrictions.targetBlockedIds) {
+    if (modelsAlreadyRestrictedTargetIds.has(targetId)) continue;
+    carriedDownloadBlockedIds.push(targetId);
+    const reason =
+      preDedupModelRestrictions.targetUnsupportedReason.get(targetId);
+    if (reason) {
+      carriedDownloadBlockedReasons[targetId] = reason;
+    }
+  }
   const customModels = Array.isArray(raw.custom_models)
     ? raw.custom_models
         .map(normalizeCustomModel)
         .filter((item): item is LocalCustomModelView => item !== undefined)
     : [];
 
-  const normalized: LocalMultimodalStatusView & {
-    host?: NormalizedMultimodalHost | null;
-    jobs?: LocalMultimodalJobStatus[];
-  } = {
+  const normalized: LocalMultimodalStatusView &
+    NormalizedMultimodalDownloadRestrictions & {
+      host?: NormalizedMultimodalHost | null;
+      jobs?: LocalMultimodalJobStatus[];
+    } = {
     computer_id: asString(raw.computer_id) ?? "",
     online: raw.online === true,
     available: raw.available === true,
@@ -966,6 +1254,12 @@ export function normalizeMultimodalStatus(
     engines,
     models,
     custom_models: customModels,
+    ...(carriedDownloadBlockedIds.length > 0
+      ? { download_blocked_model_ids: carriedDownloadBlockedIds }
+      : {}),
+    ...(Object.keys(carriedDownloadBlockedReasons).length > 0
+      ? { download_blocked_model_reasons: carriedDownloadBlockedReasons }
+      : {}),
   };
 
   if (Object.prototype.hasOwnProperty.call(raw, "jobs")) {
@@ -1005,18 +1299,12 @@ export function hasActiveMultimodalJob(
   if (!isPlainObject(status) || status.available !== true) return false;
   const engines = Array.isArray(status.engines) ? status.engines : [];
   const engineBusy = engines.some(
-    (eng) =>
-      isPlainObject(eng) &&
-      (isBusyMultimodalStateToken(eng.state) ||
-        (isPlainObject(eng.job) && eng.job.status === "running")),
+    (eng) => isPlainObject(eng) && isBusyMultimodalRow(eng),
   );
   if (engineBusy) return true;
   const models = Array.isArray(status.models) ? status.models : [];
   const modelBusy = models.some(
-    (mdl) =>
-      isPlainObject(mdl) &&
-      (isBusyMultimodalStateToken(mdl.state) ||
-        (isPlainObject(mdl.job) && mdl.job.status === "running")),
+    (mdl) => isPlainObject(mdl) && isBusyMultimodalRow(mdl),
   );
   if (modelBusy) return true;
   const rawJobs = (status as { readonly jobs?: unknown }).jobs;

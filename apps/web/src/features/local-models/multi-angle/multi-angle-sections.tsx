@@ -33,11 +33,16 @@ import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
 
 import { localModelsMessages } from "../local-models.messages";
-import type {
-  LocalMultimodalActionRequest,
-  LocalMultimodalEngineView,
-  LocalMultimodalModelView,
-  LocalMultimodalStatusView,
+import {
+  getMultimodalDownloadBlockedModelIds,
+  isBusyMultimodalRow,
+  isModelDownloadRowRestricted,
+  normalizeMultimodalActionTargetKey,
+  trimMultimodalTargetId,
+  type LocalMultimodalActionRequest,
+  type LocalMultimodalEngineView,
+  type LocalMultimodalModelView,
+  type LocalMultimodalStatusView,
 } from "../local-models-queries";
 import { formatGigabytes, type ModelCardGroup } from "../local-models-rules";
 import { CustomModelsSection } from "./custom-models-section";
@@ -48,14 +53,6 @@ import { formatOcrProviderLabel } from "./ocr-queries";
 import { OcrTesterCard } from "./ocr-tester-card";
 import { VadStatusCard } from "./vad-status-card";
 
-const BUSY_MULTIMODAL_STATES = new Set<string>([
-  "downloading",
-  "installing",
-  "removing",
-  "uninstalling",
-  "loading",
-  "starting",
-]);
 const VALID_ENGINE_STATES = new Set<string>([
   "absent",
   "installing",
@@ -76,24 +73,6 @@ const VALID_DESTRUCTIVE_ENGINE_STATES = new Set<string>([
 ]);
 const VALID_DESTRUCTIVE_MODEL_STATES = new Set<string>(["installed", "failed"]);
 
-function isBusyMultimodalRow(row: {
-  readonly job?: unknown;
-  readonly state?: unknown;
-}): boolean {
-  const job = row.job;
-  if (
-    typeof job === "object" &&
-    job !== null &&
-    !Array.isArray(job) &&
-    "status" in job &&
-    job.status === "running"
-  ) {
-    return true;
-  }
-  if (typeof row.state !== "string") return false;
-  return BUSY_MULTIMODAL_STATES.has(row.state.trim().toLowerCase());
-}
-
 function isDestructiveTargetBlocked(
   row: { readonly job?: unknown; readonly state?: unknown },
   validStates: ReadonlySet<string>,
@@ -101,15 +80,6 @@ function isDestructiveTargetBlocked(
   if (isBusyMultimodalRow(row)) return true;
   if (typeof row.state !== "string") return true;
   return !validStates.has(row.state);
-}
-
-function normalizeActionTargetKey(
-  targetKey: string | null | undefined,
-): string | null {
-  if (typeof targetKey !== "string") return null;
-  const colonIndex = targetKey.indexOf(":");
-  if (colonIndex < 0) return targetKey.trim();
-  return `${targetKey.slice(0, colonIndex).trim()}:${targetKey.slice(colonIndex + 1).trim()}`;
 }
 
 function isNonNullObject<T extends object>(
@@ -527,7 +497,9 @@ function localizedEngineDescription(
   engine: LocalMultimodalEngineView,
   t: Translate,
 ): string | null {
-  switch (engine.id) {
+  switch (
+    typeof engine.id === "string" ? trimMultimodalTargetId(engine.id) : ""
+  ) {
     case "omlx":
       return t(m.engineDescOmlx);
     case "mflux":
@@ -590,7 +562,7 @@ function CrossPlatformEngineRow({
   const canUninstall = engine.can_uninstall === true;
   const supportsServiceControl = engine.supports_service_control === true;
   const engineId = typeof engine.id === "string" ? engine.id : "";
-  const engineTargetId = engineId.trim();
+  const engineTargetId = trimMultimodalTargetId(engineId);
   const engineName =
     typeof engine.name === "string" && engine.name.trim()
       ? engine.name
@@ -601,7 +573,7 @@ function CrossPlatformEngineRow({
       : null;
   const isOnnx = engineTargetId === "onnx-runtime";
   const key = `engine:${engineTargetId}`;
-  const pending = normalizeActionTargetKey(pendingTargetKey) === key;
+  const pending = normalizeMultimodalActionTargetKey(pendingTargetKey) === key;
   const engineState: string | undefined =
     typeof engine.state === "string" ? engine.state : undefined;
   const engineStateBusy = targetBusy || isBusyMultimodalRow(engine);
@@ -780,6 +752,7 @@ function CrossPlatformModelRow({
   onManageAction,
   pendingTargetKey,
   targetBusy,
+  targetDownloadBlocked,
   targetRemoveBlocked,
 }: {
   readonly canMutate: boolean;
@@ -787,6 +760,7 @@ function CrossPlatformModelRow({
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
   readonly pendingTargetKey?: string | null;
   readonly targetBusy: boolean;
+  readonly targetDownloadBlocked: boolean;
   readonly targetRemoveBlocked: boolean;
 }) {
   const t = useT();
@@ -797,18 +771,26 @@ function CrossPlatformModelRow({
   const canDownload = model.can_download === true;
   const canRemove = model.can_remove === true;
   const modelId = typeof model.id === "string" ? model.id : "";
-  const modelTargetId = modelId.trim();
+  const modelTargetId = trimMultimodalTargetId(modelId);
   const modelName =
     typeof model.name === "string" && model.name.trim() ? model.name : modelId;
   const quantization =
     typeof model.quantization === "string" ? model.quantization : "";
-  const isOnnx = model.engine === "onnx-runtime";
+  const isOnnx =
+    typeof model.engine === "string" &&
+    trimMultimodalTargetId(model.engine) === "onnx-runtime";
   const key = `model:${modelTargetId}`;
-  const pending = normalizeActionTargetKey(pendingTargetKey) === key;
+  const pending = normalizeMultimodalActionTargetKey(pendingTargetKey) === key;
   const modelState: string | undefined =
     typeof model.state === "string" ? model.state : undefined;
   const modelStateBusy = targetBusy || isBusyMultimodalRow(model);
   const busy = pending || modelStateBusy;
+  const canSafelyDownload =
+    !targetDownloadBlocked &&
+    !installed &&
+    model.state !== "downloading" &&
+    !modelStateBusy &&
+    canDownload;
   const canSafelyRemove =
     !targetRemoveBlocked &&
     installed &&
@@ -965,18 +947,19 @@ function CrossPlatformModelRow({
                 {t(lm.multimodalActionCancel)}
               </Button>
             ) : null}
-            {!installed && model.state !== "downloading" && canDownload ? (
+            {canSafelyDownload ? (
               <Button
                 aria-label={t(a11y.downloadModelTarget, { name: modelName })}
                 disabled={busy}
                 loading={pending}
-                onClick={() =>
+                onClick={() => {
+                  if (!canSafelyDownload || busy) return;
                   onManageAction({
                     action: "download",
                     target_id: modelId,
                     target_type: "model",
-                  })
-                }
+                  });
+                }}
                 size="compact"
                 tone="secondary"
               >
@@ -1056,7 +1039,7 @@ export function MultiAngleMultimodalPanel({
     (eng) =>
       isNonNullObject(eng) &&
       typeof eng.id === "string" &&
-      eng.id.trim().length > 0,
+      trimMultimodalTargetId(eng.id).length > 0,
   );
   const allModels = (
     Array.isArray(liveStatus?.models) ? liveStatus.models : []
@@ -1064,12 +1047,12 @@ export function MultiAngleMultimodalPanel({
     (mdl) =>
       isNonNullObject(mdl) &&
       typeof mdl.id === "string" &&
-      mdl.id.trim().length > 0,
+      trimMultimodalTargetId(mdl.id).length > 0,
   );
   const busyEngineIds = new Set<string>();
   const blockedEngineUninstallIds = new Set<string>();
   for (const eng of allEngines) {
-    const engineTargetId = eng.id.trim();
+    const engineTargetId = trimMultimodalTargetId(eng.id);
     if (isBusyMultimodalRow(eng)) {
       busyEngineIds.add(engineTargetId);
     }
@@ -1079,18 +1062,24 @@ export function MultiAngleMultimodalPanel({
   }
   const busyModelIds = new Set<string>();
   const blockedModelRemoveIds = new Set<string>();
+  const blockedModelDownloadIds = new Set<string>(
+    getMultimodalDownloadBlockedModelIds(liveStatus),
+  );
   for (const mdl of allModels) {
-    const modelTargetId = mdl.id.trim();
+    const modelTargetId = trimMultimodalTargetId(mdl.id);
     if (isBusyMultimodalRow(mdl)) {
       busyModelIds.add(modelTargetId);
     }
     if (isDestructiveTargetBlocked(mdl, VALID_MODEL_STATES)) {
       blockedModelRemoveIds.add(modelTargetId);
     }
+    if (isModelDownloadRowRestricted(mdl)) {
+      blockedModelDownloadIds.add(modelTargetId);
+    }
   }
   const engines = allEngines.filter((eng) => {
     if (focus === "all") return true;
-    const engineTargetId = eng.id.trim();
+    const engineTargetId = trimMultimodalTargetId(eng.id);
     if (focus === "retrieval") {
       return eng.modality === "retrieval" || engineTargetId === "onnx-runtime";
     }
@@ -1178,7 +1167,7 @@ export function MultiAngleMultimodalPanel({
               )}
             >
               {engines.map((engine) => {
-                const engineTargetId = engine.id.trim();
+                const engineTargetId = trimMultimodalTargetId(engine.id);
                 return (
                   <CrossPlatformEngineRow
                     canMutate={canMutate}
@@ -1199,7 +1188,7 @@ export function MultiAngleMultimodalPanel({
           {models.length > 0 ? (
             <ul className="space-y-2">
               {models.map((model) => {
-                const modelTargetId = model.id.trim();
+                const modelTargetId = trimMultimodalTargetId(model.id);
                 return (
                   <CrossPlatformModelRow
                     canMutate={canMutate}
@@ -1208,6 +1197,9 @@ export function MultiAngleMultimodalPanel({
                     onManageAction={onManageAction}
                     pendingTargetKey={pendingTargetKey}
                     targetBusy={busyModelIds.has(modelTargetId)}
+                    targetDownloadBlocked={blockedModelDownloadIds.has(
+                      modelTargetId,
+                    )}
                     targetRemoveBlocked={blockedModelRemoveIds.has(
                       modelTargetId,
                     )}

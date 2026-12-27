@@ -26,6 +26,7 @@ import {
   localMultimodalStatusQueryOptions,
   normalizeMultimodalActionResponse,
   normalizeMultimodalStatus,
+  trimMultimodalTargetId,
   type LocalModelHost,
   type LocalMultimodalStatusView,
 } from "../local-models-queries";
@@ -4490,5 +4491,737 @@ describe("useVoiceDownload null and malformed array element guards (#2697)", () 
     });
     expect(pendingRemoveButton).toBeDisabled();
     expect(pendingRemoveButton).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("preserves per-target download restrictions across same-(engine, id) dedup in both orders for raw, GET, re-normalized, and POST payloads (R6 P2)", () => {
+    const installedOnnxEngine = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      supported: true,
+    };
+    const permissiveNoModality = {
+      id: "pp-ocrv6-medium",
+      engine: "onnx-runtime",
+      state: "absent",
+      installed: false,
+      supported: true,
+      can_download: true,
+    };
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const restrictedSiblings: Array<{
+      readonly expectBusyLoading?: boolean;
+      readonly expectReasonText?: string;
+      readonly label: string;
+      readonly row: Record<string, unknown>;
+    }> = [
+      {
+        label: "can_download: false",
+        expectReasonText: "Mirror disabled.",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "absent",
+          installed: false,
+          supported: true,
+          can_download: false,
+          unsupported_reason: "Mirror disabled.",
+        },
+      },
+      {
+        label: "can_download: 'false'",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "absent",
+          installed: false,
+          supported: true,
+          can_download: "false",
+        },
+      },
+      {
+        label: "supported: false",
+        expectReasonText: "CPU lacks AVX2.",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "absent",
+          installed: false,
+          supported: false,
+          can_download: true,
+          unsupported_reason: "CPU lacks AVX2.",
+        },
+      },
+      {
+        label: "supported: 'false'",
+        expectReasonText: "Unsupported GPU.",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "absent",
+          installed: false,
+          supported: "false",
+          can_download: true,
+          unsupported_reason: "Unsupported GPU.",
+        },
+      },
+      {
+        label: "unknown state 'migrating'",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "migrating",
+          installed: false,
+          supported: true,
+          can_download: true,
+        },
+      },
+      {
+        label: "missing state undefined",
+        expectReasonText: "Awaiting catalog sync.",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: undefined,
+          installed: false,
+          supported: true,
+          can_download: true,
+          unsupported_reason: "Awaiting catalog sync.",
+        },
+      },
+      {
+        label: "busy state 'downloading'",
+        expectBusyLoading: true,
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "downloading",
+          installed: false,
+          supported: true,
+          can_download: true,
+        },
+      },
+      {
+        label: "busy state 'removing'",
+        row: {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "removing",
+          installed: false,
+          supported: true,
+          can_download: true,
+        },
+      },
+    ];
+
+    const assertOcrDownloadBlocked = (
+      status: LocalMultimodalStatusView,
+      contextLabel: string,
+      options: {
+        readonly expectBusyLoading?: boolean;
+        readonly expectReasonText?: string;
+      },
+    ) => {
+      const manageActions: unknown[] = [];
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <OcrTesterCard
+                computerId={computerId}
+                liveStatus={status}
+                offline={false}
+                onManageAction={(req) => {
+                  manageActions.push(req);
+                }}
+                onOpenVisionModels={() => undefined}
+                readOnly={false}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        document.querySelector("[data-ocr-tester-setup]"),
+        contextLabel,
+      ).not.toBeNull();
+      expect(
+        document.querySelector("[data-ocr-tester]"),
+        contextLabel,
+      ).toBeNull();
+
+      const downloadButton = screen.getByRole("button", {
+        name: /Download PP-OCRv6/i,
+      });
+      expect(downloadButton, contextLabel).toBeDisabled();
+      if (options.expectBusyLoading) {
+        expect(downloadButton, contextLabel).toHaveAttribute(
+          "aria-busy",
+          "true",
+        );
+      } else {
+        const reasonEl = document.querySelector(
+          "[data-ocr-setup-disabled-reason]",
+        );
+        expect(reasonEl, contextLabel).not.toBeNull();
+        if (options.expectReasonText) {
+          expect(reasonEl?.textContent, contextLabel).toBe(
+            options.expectReasonText,
+          );
+        }
+      }
+      fireEvent.click(downloadButton);
+      expect(manageActions, contextLabel).toEqual([]);
+      unmount();
+    };
+
+    for (const restricted of restrictedSiblings) {
+      const rowOrders: Array<{
+        readonly models: readonly Record<string, unknown>[];
+        readonly orderLabel: string;
+      }> = [
+        {
+          orderLabel: "[permissive, restricted]",
+          models: [permissiveNoModality, restricted.row],
+        },
+        {
+          orderLabel: "[restricted, permissive]",
+          models: [restricted.row, permissiveNoModality],
+        },
+      ];
+
+      for (const { models, orderLabel } of rowOrders) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines: [installedOnnxEngine],
+          models,
+        };
+        const getNormalized = normalizeMultimodalStatus(rawPayload);
+        const pageRenormalized = normalizeMultimodalStatus(getNormalized);
+        const postNormalized = normalizeMultimodalActionResponse({
+          accepted: true,
+          status: rawPayload,
+        }).status;
+        const rawUnnormalized = parseMalformedStatus(
+          JSON.stringify(rawPayload),
+        );
+
+        for (const [stage, status] of [
+          ["raw", rawUnnormalized],
+          ["GET", getNormalized],
+          ["GET->page", pageRenormalized],
+          ["POST", postNormalized],
+        ] as const) {
+          assertOcrDownloadBlocked(
+            status,
+            `${restricted.label} ${orderLabel} (${stage})`,
+            {
+              expectBusyLoading: restricted.expectBusyLoading,
+              expectReasonText: restricted.expectReasonText,
+            },
+          );
+        }
+      }
+    }
+
+    // Single-row unknown or missing state with can_download: true must also fail closed on both can_download and can_remove.
+    for (const [label, singleRow] of [
+      [
+        "single unknown state 'migrating'",
+        {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: "migrating",
+          installed: true,
+          supported: true,
+          can_download: true,
+          can_remove: true,
+        },
+      ],
+      [
+        "single missing state undefined",
+        {
+          id: "pp-ocrv6-medium",
+          engine: "onnx-runtime",
+          state: undefined,
+          installed: true,
+          supported: true,
+          can_download: true,
+          can_remove: true,
+        },
+      ],
+    ] as const) {
+      const rawPayload = {
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [installedOnnxEngine],
+        models: [singleRow],
+      };
+      const getNormalized = normalizeMultimodalStatus(rawPayload);
+      const postNormalized = normalizeMultimodalActionResponse({
+        accepted: true,
+        status: rawPayload,
+      }).status;
+      expect(getNormalized.models?.[0]?.can_download, label).toBe(false);
+      expect(getNormalized.models?.[0]?.can_remove, label).toBe(false);
+      expect(postNormalized.models?.[0]?.can_download, label).toBe(false);
+      expect(postNormalized.models?.[0]?.can_remove, label).toBe(false);
+
+      assertOcrDownloadBlocked(
+        parseMalformedStatus(JSON.stringify(rawPayload)),
+        `${label} (raw)`,
+        {},
+      );
+      assertOcrDownloadBlocked(getNormalized, `${label} (GET)`, {});
+      assertOcrDownloadBlocked(postNormalized, `${label} (POST)`, {});
+    }
+
+    // Positive controls: a single healthy downloadable pp-ocrv6-medium row (with or without modality) still dispatches download.
+    for (const [label, modelRow] of [
+      [
+        "single healthy OCR row with modality",
+        {
+          id: "pp-ocrv6-medium",
+          name: "PP-OCRv6 Medium",
+          engine: "onnx-runtime",
+          modality: "ocr",
+          state: "absent",
+          installed: false,
+          supported: true,
+          can_download: true,
+        },
+      ],
+      ["single healthy fallback row omitting modality", permissiveNoModality],
+    ] as const) {
+      const rawPayload = {
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [installedOnnxEngine],
+        models: [modelRow],
+      };
+      for (const status of [
+        parseMalformedStatus(JSON.stringify(rawPayload)),
+        normalizeMultimodalStatus(rawPayload),
+        normalizeMultimodalActionResponse({
+          accepted: true,
+          status: rawPayload,
+        }).status,
+      ]) {
+        const actions: unknown[] = [];
+        const { unmount } = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <OcrTesterCard
+                  computerId={computerId}
+                  liveStatus={status}
+                  offline={false}
+                  onManageAction={(req) => {
+                    actions.push(req);
+                  }}
+                  onOpenVisionModels={() => undefined}
+                  readOnly={false}
+                  tenantId={tenantId}
+                />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+        const downloadButton = screen.getByRole("button", {
+          name: /Download PP-OCRv6/i,
+        });
+        expect(downloadButton, label).toBeEnabled();
+        fireEvent.click(downloadButton);
+        expect(actions, label).toEqual([
+          {
+            action: "download",
+            target_id: "pp-ocrv6-medium",
+            target_type: "model",
+          },
+        ]);
+        unmount();
+      }
+    }
+  });
+
+  it("matches Go strings.TrimSpace (strips U+0085 NEL and preserves U+FEFF BOM) across remove, uninstall, OCR download, and pending keys (R6 P3)", () => {
+    // Direct parity checks against Go's unicode.IsSpace set.
+    expect(trimMultimodalTargetId("\u0085pp-ocrv6-medium\u0085")).toBe(
+      "pp-ocrv6-medium",
+    );
+    expect(
+      trimMultimodalTargetId(
+        "\u0085\t \n\r\u00a0\u3000onnx-runtime\u2000\u202f\u0085",
+      ),
+    ).toBe("onnx-runtime");
+    expect(trimMultimodalTargetId("\u0085\u0085")).toBe("");
+    // U+FEFF (BOM) is trimmed by JS String.prototype.trim() but NOT by Go strings.TrimSpace.
+    expect(trimMultimodalTargetId("\ufeffpp-ocrv6-medium\ufeff")).toBe(
+      "\ufeffpp-ocrv6-medium\ufeff",
+    );
+    expect(trimMultimodalTargetId("\u0085\ufeffonnx-runtime\ufeff\u0085")).toBe(
+      "\ufeffonnx-runtime\ufeff",
+    );
+
+    // Entries whose id consists solely of U+0085 are rejected as empty target IDs.
+    const nelOnlyStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      engines: [{ id: "\u0085\u0085", state: "installed", installed: true }],
+      models: [
+        {
+          id: "\u0085",
+          engine: "onnx-runtime",
+          state: "installed",
+          installed: true,
+        },
+      ],
+      custom_models: [{ id: "\u0085", state: "installed", installed: true }],
+    });
+    expect(nelOnlyStatus.engines).toEqual([]);
+    expect(nelOnlyStatus.models).toEqual([]);
+    expect(nelOnlyStatus.custom_models).toEqual([]);
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. U+0085-padded conflicting model blocks can_remove / Remove button in both orders.
+    const installedModel = {
+      id: "pp-ocrv6-medium",
+      name: "PP-OCRv6 Medium",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_download: false,
+      can_remove: true,
+      supported: true,
+    };
+    const nelRemovingModel = {
+      id: "\u0085pp-ocrv6-medium\u0085",
+      name: "PP-OCRv6 Medium",
+      engine: "wrong-engine",
+      modality: "ocr",
+      state: "removing",
+      installed: true,
+      can_remove: false,
+    };
+    for (const models of [
+      [installedModel, nelRemovingModel],
+      [nelRemovingModel, installedModel],
+    ]) {
+      const rawPayload = {
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines: [],
+        models,
+      };
+      const normalized = normalizeMultimodalStatus(rawPayload);
+      for (const row of normalized.models ?? []) {
+        expect(row.can_remove).toBe(false);
+      }
+      for (const status of [
+        normalized,
+        parseMalformedStatus(JSON.stringify(rawPayload)),
+      ]) {
+        const { unmount } = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <MultiAngleMultimodalPanel
+                  focus="ocr"
+                  liveStatus={status}
+                  offline={false}
+                  onManageAction={() => undefined}
+                  readOnly={false}
+                />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+        expect(
+          screen.queryByRole("button", { name: /Remove PP-OCRv6 Medium/i }),
+        ).toBeNull();
+        unmount();
+      }
+    }
+
+    // 2. U+0085-padded conflicting engine blocks can_uninstall / Uninstall button in both orders.
+    const installedEngine = {
+      id: "onnx-runtime",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "installed",
+      installed: true,
+      can_install: false,
+      can_uninstall: true,
+      supported: true,
+    };
+    const nelUninstallingEngine = {
+      id: "\u0085onnx-runtime\u0085",
+      name: "ONNX Runtime",
+      modality: "ocr",
+      state: "uninstalling",
+    };
+    for (const engines of [
+      [installedEngine, nelUninstallingEngine],
+      [nelUninstallingEngine, installedEngine],
+    ]) {
+      const rawPayload = {
+        computer_id: computerId,
+        online: true,
+        available: true,
+        management_available: true,
+        engines,
+        models: [],
+      };
+      const normalized = normalizeMultimodalStatus(rawPayload);
+      for (const row of normalized.engines ?? []) {
+        expect(row.can_uninstall).toBe(false);
+      }
+      for (const status of [
+        normalized,
+        parseMalformedStatus(JSON.stringify(rawPayload)),
+      ]) {
+        const { unmount } = render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <MultiAngleMultimodalPanel
+                  focus="ocr"
+                  liveStatus={status}
+                  offline={false}
+                  onManageAction={() => undefined}
+                  readOnly={false}
+                />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+        expect(
+          screen.queryByRole("button", { name: /Uninstall ONNX Runtime/i }),
+        ).toBeNull();
+        unmount();
+      }
+    }
+
+    // 3. U+0085-padded busy/conflicting rows block OcrTesterCard duplicate download across raw, GET, and POST.
+    const permissiveOcrRow = {
+      id: "pp-ocrv6-medium",
+      name: "PP-OCRv6 Medium",
+      engine: "onnx-runtime",
+      modality: "ocr",
+      state: "absent",
+      installed: false,
+      supported: true,
+      can_download: true,
+    };
+    for (const [label, conflictRow, expectBusy] of [
+      [
+        "NEL-padded downloading sibling",
+        {
+          id: "\u0085pp-ocrv6-medium\u0085",
+          engine: "onnx-runtime",
+          state: "downloading",
+        },
+        true,
+      ],
+      [
+        "NEL-padded removing sibling",
+        {
+          id: "\u0085pp-ocrv6-medium\u0085",
+          engine: "onnx-runtime",
+          state: "removing",
+        },
+        false,
+      ],
+      [
+        "NEL-padded can_download: false sibling",
+        {
+          id: "\u0085pp-ocrv6-medium\u0085",
+          engine: "onnx-runtime",
+          state: "absent",
+          installed: false,
+          supported: true,
+          can_download: false,
+        },
+        false,
+      ],
+    ] as const) {
+      for (const models of [
+        [permissiveOcrRow, conflictRow],
+        [conflictRow, permissiveOcrRow],
+      ]) {
+        const rawPayload = {
+          computer_id: computerId,
+          online: true,
+          available: true,
+          management_available: true,
+          engines: [installedEngine],
+          models,
+        };
+        for (const status of [
+          parseMalformedStatus(JSON.stringify(rawPayload)),
+          normalizeMultimodalStatus(rawPayload),
+          normalizeMultimodalActionResponse({
+            accepted: true,
+            status: rawPayload,
+          }).status,
+        ]) {
+          const actions: unknown[] = [];
+          const { unmount } = render(
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <MemoryRouter>
+                  <OcrTesterCard
+                    computerId={computerId}
+                    liveStatus={status}
+                    offline={false}
+                    onManageAction={(req) => {
+                      actions.push(req);
+                    }}
+                    onOpenVisionModels={() => undefined}
+                    readOnly={false}
+                    tenantId={tenantId}
+                  />
+                </MemoryRouter>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>,
+          );
+          const downloadButton = screen.getByRole("button", {
+            name: /Download PP-OCRv6/i,
+          });
+          expect(downloadButton, label).toBeDisabled();
+          if (expectBusy) {
+            expect(downloadButton, label).toHaveAttribute("aria-busy", "true");
+          }
+          fireEvent.click(downloadButton);
+          expect(actions, label).toEqual([]);
+          unmount();
+        }
+      }
+    }
+
+    // 4. U+0085-padded pendingTargetKey disables matching OcrTesterCard download and MultiAngleMultimodalPanel remove/uninstall buttons.
+    const cleanOcrDownloadStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [installedEngine],
+      models: [permissiveOcrRow],
+    });
+    const ocrPendingActions: unknown[] = [];
+    const { unmount: unmountOcrPending } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <OcrTesterCard
+              computerId={computerId}
+              liveStatus={cleanOcrDownloadStatus}
+              offline={false}
+              onManageAction={(req) => {
+                ocrPendingActions.push(req);
+              }}
+              onOpenVisionModels={() => undefined}
+              pendingTargetKey={"model:\u0085pp-ocrv6-medium\u0085"}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const pendingOcrButton = screen.getByRole("button", {
+      name: /Download PP-OCRv6/i,
+    });
+    expect(pendingOcrButton).toBeDisabled();
+    expect(pendingOcrButton).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(pendingOcrButton);
+    expect(ocrPendingActions).toEqual([]);
+    unmountOcrPending();
+
+    const cleanPanelStatus = normalizeMultimodalStatus({
+      computer_id: computerId,
+      online: true,
+      available: true,
+      management_available: true,
+      engines: [
+        {
+          ...installedEngine,
+          id: "\u0085onnx-runtime\u0085",
+        },
+      ],
+      models: [
+        {
+          ...installedModel,
+          id: "\u0085pp-ocrv6-medium\u0085",
+        },
+      ],
+    });
+    const { rerender: rerenderPendingPanel } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <MultiAngleMultimodalPanel
+              focus="ocr"
+              liveStatus={cleanPanelStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              pendingTargetKey="model:pp-ocrv6-medium"
+              readOnly={false}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const nelPendingRemove = screen.getByRole("button", {
+      name: /Remove PP-OCRv6 Medium/i,
+    });
+    expect(nelPendingRemove).toBeDisabled();
+    expect(nelPendingRemove).toHaveAttribute("aria-busy", "true");
+
+    rerenderPendingPanel(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <MultiAngleMultimodalPanel
+              focus="ocr"
+              liveStatus={cleanPanelStatus}
+              offline={false}
+              onManageAction={() => undefined}
+              pendingTargetKey="engine:onnx-runtime"
+              readOnly={false}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const nelPendingUninstall = screen.getByRole("button", {
+      name: /Uninstall ONNX Runtime/i,
+    });
+    expect(nelPendingUninstall).toBeDisabled();
+    expect(nelPendingUninstall).toHaveAttribute("aria-busy", "true");
   });
 });

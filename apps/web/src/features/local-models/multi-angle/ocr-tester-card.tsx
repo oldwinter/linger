@@ -25,7 +25,13 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  getMultimodalModelDownloadBlockedReason,
+  isBusyMultimodalRow,
+  isExplicitFalseMultimodalFlag,
+  isMultimodalModelDownloadBlocked,
+  normalizeMultimodalActionTargetKey,
   normalizeMultimodalStatus,
+  trimMultimodalTargetId,
   type LocalMultimodalActionRequest,
   type LocalMultimodalEngineView,
   type LocalMultimodalModelView,
@@ -44,15 +50,6 @@ import {
 const ONNX_ENGINE_ID = "onnx-runtime";
 const PP_OCRV6_MODEL_ID = "pp-ocrv6-medium";
 
-const BUSY_MULTIMODAL_STATES = new Set<string>([
-  "downloading",
-  "installing",
-  "removing",
-  "uninstalling",
-  "loading",
-  "starting",
-]);
-
 const VALID_MODEL_STATES = new Set<string>([
   "absent",
   "downloading",
@@ -65,34 +62,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function normalizeActionTargetKey(
-  targetKey: string | null | undefined,
-): string | null {
-  if (typeof targetKey !== "string") return null;
-  const colonIndex = targetKey.indexOf(":");
-  if (colonIndex < 0) return targetKey.trim();
-  return `${targetKey.slice(0, colonIndex).trim()}:${targetKey.slice(colonIndex + 1).trim()}`;
-}
-
-function isBusyMultimodalRow(row: {
-  readonly job?: unknown;
-  readonly state?: unknown;
-}): boolean {
-  const job = row.job;
-  if (isPlainObject(job) && job.status === "running") {
-    return true;
-  }
-  if (typeof row.state !== "string") return false;
-  return BUSY_MULTIMODAL_STATES.has(row.state.trim().toLowerCase());
-}
-
 function isDownloadingModelRow(row: {
   readonly job?: unknown;
   readonly state?: unknown;
 }): boolean {
   if (
     typeof row.state === "string" &&
-    row.state.trim().toLowerCase() === "downloading"
+    trimMultimodalTargetId(row.state).toLowerCase() === "downloading"
   ) {
     return true;
   }
@@ -101,7 +77,7 @@ function isDownloadingModelRow(row: {
     isPlainObject(job) &&
     job.status === "running" &&
     typeof job.action === "string" &&
-    job.action.trim().toLowerCase() === "download"
+    trimMultimodalTargetId(job.action).toLowerCase() === "download"
   );
 }
 
@@ -121,15 +97,23 @@ interface DownloadTargetRestriction {
 
 function inspectDownloadTargetRestriction(
   rawModels: readonly unknown[],
-  normalizedModels: readonly LocalMultimodalModelView[],
+  normalizedStatus: LocalMultimodalStatusView | undefined,
   targetId: string,
 ): DownloadTargetRestriction {
-  const normalizedTargetId = targetId.trim();
+  const normalizedTargetId = trimMultimodalTargetId(targetId);
+  const normalizedModels = normalizedStatus?.models ?? [];
   let busy = false;
-  let denied = false;
+  let denied = isMultimodalModelDownloadBlocked(
+    normalizedStatus,
+    normalizedTargetId,
+  );
   let downloading = false;
   let unknownState = false;
-  let unsupportedReason = "";
+  let unsupportedReason =
+    getMultimodalModelDownloadBlockedReason(
+      normalizedStatus,
+      normalizedTargetId,
+    ) ?? "";
 
   const inspectRow = (row: {
     readonly can_download?: unknown;
@@ -147,15 +131,17 @@ function inspectDownloadTargetRestriction(
     if (hasUnknownOrMissingModelState(row)) {
       unknownState = true;
     }
-    if (row.supported === false || row.can_download === false) {
+    if (
+      isExplicitFalseMultimodalFlag(row.supported) ||
+      isExplicitFalseMultimodalFlag(row.can_download)
+    ) {
       denied = true;
     }
-    if (
-      !unsupportedReason &&
-      typeof row.unsupported_reason === "string" &&
-      row.unsupported_reason.trim().length > 0
-    ) {
-      unsupportedReason = row.unsupported_reason.trim();
+    if (!unsupportedReason && typeof row.unsupported_reason === "string") {
+      const trimmedReason = trimMultimodalTargetId(row.unsupported_reason);
+      if (trimmedReason.length > 0) {
+        unsupportedReason = trimmedReason;
+      }
     }
   };
 
@@ -163,7 +149,7 @@ function inspectDownloadTargetRestriction(
     if (
       !isPlainObject(rawModel) ||
       typeof rawModel.id !== "string" ||
-      rawModel.id.trim() !== normalizedTargetId
+      trimMultimodalTargetId(rawModel.id) !== normalizedTargetId
     ) {
       continue;
     }
@@ -171,7 +157,7 @@ function inspectDownloadTargetRestriction(
   }
 
   for (const model of normalizedModels) {
-    if (model.id.trim() !== normalizedTargetId) {
+    if (trimMultimodalTargetId(model.id) !== normalizedTargetId) {
       continue;
     }
     inspectRow(model);
@@ -190,10 +176,12 @@ function selectOcrModel(
   models: readonly LocalMultimodalModelView[],
   designatedModelId: string | undefined,
 ): LocalMultimodalModelView | undefined {
+  const trimmedDesignatedId =
+    typeof designatedModelId === "string"
+      ? trimMultimodalTargetId(designatedModelId)
+      : "";
   const normalizedDesignatedId =
-    typeof designatedModelId === "string" && designatedModelId.trim().length > 0
-      ? designatedModelId.trim()
-      : undefined;
+    trimmedDesignatedId.length > 0 ? trimmedDesignatedId : undefined;
   let best: LocalMultimodalModelView | undefined;
   let bestScore = -1;
 
@@ -202,14 +190,17 @@ function selectOcrModel(
       continue;
     }
 
-    const normalizedModelId = model.id.trim();
+    const normalizedModelId = trimMultimodalTargetId(model.id);
     const isDesignated =
       normalizedDesignatedId !== undefined &&
       normalizedModelId === normalizedDesignatedId;
     const isCanonical = normalizedModelId === PP_OCRV6_MODEL_ID;
-    const isOnnxEngine = model.engine === ONNX_ENGINE_ID;
-    const hasEngine =
-      typeof model.engine === "string" && model.engine.trim().length > 0;
+    const normalizedEngine =
+      typeof model.engine === "string"
+        ? trimMultimodalTargetId(model.engine)
+        : "";
+    const isOnnxEngine = normalizedEngine === ONNX_ENGINE_ID;
+    const hasEngine = normalizedEngine.length > 0;
     const isInstalledReady =
       model.installed === true && model.state === "installed";
     const isDownloading = model.state === "downloading";
@@ -417,27 +408,28 @@ export function OcrTesterCard({
   const liveOcr = normalizedLiveStatus?.ocr;
   const matchingOnnxEngines: readonly LocalMultimodalEngineView[] = (
     normalizedLiveStatus?.engines ?? []
-  ).filter((eng) => eng.id.trim() === ONNX_ENGINE_ID);
+  ).filter((eng) => trimMultimodalTargetId(eng.id) === ONNX_ENGINE_ID);
   const onnxEngine: LocalMultimodalEngineView | undefined =
     matchingOnnxEngines[0];
   const ocrModel: LocalMultimodalModelView | undefined = selectOcrModel(
     normalizedLiveStatus?.models ?? [],
     liveOcr?.model,
   );
+  const trimmedOcrModelId =
+    typeof ocrModel?.id === "string" ? trimMultimodalTargetId(ocrModel.id) : "";
   const downloadTargetId =
-    typeof ocrModel?.id === "string" && ocrModel.id.trim().length > 0
-      ? ocrModel.id.trim()
-      : PP_OCRV6_MODEL_ID;
+    trimmedOcrModelId.length > 0 ? trimmedOcrModelId : PP_OCRV6_MODEL_ID;
   const rawModels =
     isPlainObject(liveStatus) && Array.isArray(liveStatus.models)
       ? liveStatus.models
       : [];
   const downloadTargetRestriction = inspectDownloadTargetRestriction(
     rawModels,
-    normalizedLiveStatus?.models ?? [],
+    normalizedLiveStatus,
     downloadTargetId,
   );
-  const normalizedPendingTargetKey = normalizeActionTargetKey(pendingTargetKey);
+  const normalizedPendingTargetKey =
+    normalizeMultimodalActionTargetKey(pendingTargetKey);
 
   const engineInstalled =
     liveOcr?.engine_ready !== undefined
@@ -670,13 +662,13 @@ export function OcrTesterCard({
       matchingOnnxEngines
         .map((eng) =>
           typeof eng.unsupported_reason === "string"
-            ? eng.unsupported_reason.trim()
+            ? trimMultimodalTargetId(eng.unsupported_reason)
             : "",
         )
         .find((reason) => reason.length > 0) ?? "";
     const modelUnsupportedReason =
       (typeof ocrModel?.unsupported_reason === "string"
-        ? ocrModel.unsupported_reason.trim()
+        ? trimMultimodalTargetId(ocrModel.unsupported_reason)
         : "") || downloadTargetRestriction.unsupportedReason;
     const disabledReason =
       !actionPending && !actionAllowed
