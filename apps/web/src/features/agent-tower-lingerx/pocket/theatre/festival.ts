@@ -175,7 +175,11 @@ function decorate(scene: T.Scene, season: Season) {
   const cable = (u: number) =>
     new T.Vector3(
       u * 310 - 174,
-      105 - 30 * Math.sin(u * Math.PI) ** 2 + 5 * Math.cos(4 * Math.PI * u),
+      // Leave the tuning pegs silhouetted on both sweeps of the pick.
+      105 -
+        30 * Math.sin(u * Math.PI) ** 2 +
+        5 * Math.cos(4 * Math.PI * u) +
+        12 * Math.exp(-(((u - 0.426) / 0.154) ** 2)),
       -59,
     );
   const curve = new T.CatmullRomCurve3(
@@ -298,11 +302,40 @@ function decorate(scene: T.Scene, season: Season) {
       color: 0xc6e6eb,
       roughness: 0.61,
     });
-    for (const x of [-116, -93, 53, 75]) {
+    // The broad contact patch extends beyond the brass plinth. The centre
+    // of a lamp halo would be hidden almost entirely underneath the foot.
+    const contact = texture(96, 96, (c) => {
+      const falloff = c.createRadialGradient(48, 48, 0, 48, 48, 48);
+      falloff.addColorStop(0.3, "rgba(0,0,0,.98)");
+      falloff.addColorStop(0.55, "rgba(0,0,0,.46)");
+      falloff.addColorStop(1, "rgba(0,0,0,0)");
+      c.fillStyle = falloff;
+      c.fillRect(0, 0, 96, 96);
+    });
+    for (const [x, z, scale] of [
+      [-115, -50, 0.68],
+      [-99, -68, 1.08],
+      [53, -73, 0.64],
+      [82, -45, 0.92],
+    ] as const) {
       const tree = new T.Group();
-      tree.position.set(x, 0, -52);
-      tree.scale.setScalar(x === -116 || x === 53 ? 0.66 : 1);
+      tree.position.set(x, 0, z);
+      tree.scale.setScalar(scale);
       group.add(tree);
+      const shade = new T.Mesh(
+        new T.PlaneGeometry(51, 45),
+        new T.MeshBasicMaterial({
+          map: contact,
+          transparent: true,
+          opacity: 0.86,
+          depthWrite: false,
+        }),
+      );
+      shade.rotation.x = -Math.PI / 2;
+      tree.add(shade);
+      const foot = new T.Mesh(new T.CylinderGeometry(7, 8, 2, 32), metal);
+      foot.position.y = 1;
+      tree.add(foot);
       const trunk = new T.Mesh(new T.CylinderGeometry(2, 4, 8, 24), metal);
       trunk.position.y = 4;
       tree.add(trunk);
@@ -323,7 +356,19 @@ function decorate(scene: T.Scene, season: Season) {
         );
         tier.position.y = 6 + 11 * i;
         tree.add(tier);
-        const cap = new T.Mesh(new T.ConeGeometry(r * 0.87, 18, 32), snow);
+        const edge = new T.ConeGeometry(r * 0.89, 18, 60, 4);
+        const vertices = edge.getAttribute("position");
+        for (let j = 0; j < vertices.count; j++) {
+          const y = vertices.getY(j);
+          if (y > -4) continue;
+          const a = Math.atan2(vertices.getZ(j), vertices.getX(j));
+          vertices.setY(
+            j,
+            y + 0.87 * Math.cos(a * 10) + 0.36 * Math.sin(5 * a),
+          );
+        }
+        edge.computeVertexNormals();
+        const cap = new T.Mesh(edge, snow);
         cap.position.y = tier.position.y + 13.5;
         tree.add(cap);
         for (let k = 0; k < 6; k++) {
@@ -364,16 +409,20 @@ function decorate(scene: T.Scene, season: Season) {
       pearls.forEach((set, i) =>
         set(0.01 + 1.78 * levels[i]! + chorus * 0.52 + bow),
       );
-      strand.forEach((set, i) =>
+      const plucking = fade(t, 4.63, 4.9) * (1 - fade(t, 5.52, 6.31));
+      strand.forEach((set, i) => {
+        const u = i / (strand.length - 1);
+        const dim = 1 - 0.92 * plucking * (1 - fade(u, 0.41, 0.55));
         set(
-          0.25 +
-            0.3 * (i % 3 === 0 ? 1 : 0.12) +
-            lights[2]! * 0.63 +
-            2.6 * chase(i / (strand.length - 1)) +
-            chorus * 0.37 +
-            bow,
-        ),
-      );
+          dim *
+            (0.25 +
+              0.3 * (i % 3 === 0 ? 1 : 0.12) +
+              lights[2]! * 0.63 +
+              2.6 * chase(u) +
+              chorus * 0.37 +
+              bow),
+        );
+      });
       hanging.forEach((item, i) => {
         item.rotation.z =
           0.075 *
