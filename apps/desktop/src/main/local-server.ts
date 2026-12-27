@@ -140,7 +140,7 @@ import {
   NODE_RUNTIME_VERSION,
   nodeRuntimeDownloadUrls,
 } from "../../../../scripts/local-computer-node-distributions.mjs";
-import { applyAirgapChildEnv } from "./airgap-guard.js";
+import { applyAirgapChildEnv, isDesktopAirgapEnabled } from "./airgap-guard.js";
 import {
   COLD_START_AUTO_RETRY_DELAYS_MS,
   type ColdStartFailureMetadata,
@@ -151,7 +151,7 @@ import {
   isRecoverableColdStartTimeout,
   nextColdStartAutoRetryDelayMs,
 } from "./cold-start-recovery-lingerx.js";
-import type { DesktopConfig } from "./config.js";
+import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 
 import {
   LOCAL_INSTANCE,
@@ -8452,6 +8452,93 @@ export class LocalServerModule implements Module {
       ms: Date.now() - startedAt,
     });
     this.#ctx.bus.emit("computer.runtime");
+  }
+
+  /**
+   * Lightweight zero-DB preparation for Standalone Local Model Gateway installs:
+   * creates ONLY `<home>/localmodels` directories and (best-effort) stages the
+   * bundled/published `localmodels` tool without touching PostgreSQL, TeamHub,
+   * Node Services, Web, or `local-server.json`. Uses the exact same model paths
+   * as full installation so downloaded weights survive upgrading intact.
+   */
+  async prepareStandaloneLocalModelsRuntime(): Promise<void> {
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    const currentConfig = ctx.config.get();
+    if (!isStandaloneGatewayInstall(currentConfig)) return;
+    const home = this.home;
+    const stateDirectory = localmodelsStateDirectory(home);
+    const baseDirectory = localmodelsBaseDirectory(home);
+    await privateDirectory(home);
+    await privateDirectory(stateDirectory);
+    await privateDirectory(baseDirectory);
+    if (configuredDevTool()) return;
+    try {
+      const distributionFile = path.join(
+        this.#options.installerDirectory,
+        "distribution.json",
+      );
+      const source = await readPublishedTool(distributionFile);
+      if (!source) return;
+      const lingerVersion = await this.#resolveAppVersion();
+      const effective = await resolveEffectiveToolSource(home, source, {
+        ...(lingerVersion ? { lingerVersion } : {}),
+        updateChannel: resolveConfiguredKitChannel(
+          currentConfig.updateChannel,
+          process.env,
+        ),
+        retireStale: false,
+        ...(this.#options.platform ? { platform: this.#options.platform } : {}),
+        ...(this.#options.arch ? { arch: this.#options.arch } : {}),
+        ...(this.#options.kitPublicKeys
+          ? { publicKeys: this.#options.kitPublicKeys }
+          : {}),
+      });
+      if (!effective.source) return;
+      const bundledArchivePath =
+        effective.origin === "bundled"
+          ? bundledToolArchivePath(distributionFile)
+          : undefined;
+      if (isDesktopAirgapEnabled() && !bundledArchivePath) {
+        return;
+      }
+      const tool = await ensureLocalmodelsTool(
+        home,
+        {},
+        {
+          source: effective.source,
+          origin: effective.origin,
+          ...(bundledArchivePath ? { bundledArchivePath } : {}),
+          fetcher: followHttps(this.#options.fetch ?? fetch),
+        },
+      );
+      const latestConfig = ctx.config.get();
+      if (!isStandaloneGatewayInstall(latestConfig)) return;
+      const nextEnvironment = {
+        ...(latestConfig.runtimeEnvironment ?? {}),
+        ...localmodelsToolEnvironment({
+          python: tool.python,
+          moduleDirectory: tool.moduleDir,
+          stateDirectory,
+          baseDirectory,
+        }),
+      };
+      if (
+        !isDeepStrictEqual(
+          latestConfig.runtimeEnvironment ?? {},
+          nextEnvironment,
+        )
+      ) {
+        ctx.config.update({ runtimeEnvironment: nextEnvironment });
+      }
+      ctx.log.info("local_server.standalone_localmodels_ready", {
+        origin: effective.origin,
+      });
+    } catch (error) {
+      ctx.log.warn("local_server.standalone_localmodels_prepare_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   // Reads the desktop instance's current origin from instance.json via the

@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 import { markDesktopShell } from "@/app/desktop-shell";
 import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
 import { SettingsLayout } from "@/features/settings/settings-page";
+import { createMediaQueryList } from "@/test/global-properties";
 import {
   acceptRoomCreation,
   acceptRoomMembers,
@@ -801,8 +802,13 @@ describe("Room shell Account menu", () => {
       within(menu).getByRole("menuitem", { name: "Switch to Engineering" }),
     ).toBeVisible();
     expect(
-      within(menu).getByRole("menuitem", { name: "Onboarding Guide" }),
+      within(menu).getByRole("menuitem", {
+        name: /Getting started checklist/,
+      }),
     ).toBeVisible();
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Onboarding Guide" }),
+    ).toBeNull();
     const logout = within(menu).getByRole("menuitem", { name: "Log out" });
     // Step down through the menu (including relocated global items) to Log out.
     const menuItems = within(menu).getAllByRole("menuitem");
@@ -879,11 +885,9 @@ describe("Room shell Account menu", () => {
 });
 
 function mockMobileViewport() {
-  const matchMedia = window.matchMedia.bind(window);
-  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-    ...matchMedia(query),
-    matches: query === "(width < 48rem)",
-  }));
+  vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+    createMediaQueryList(query, query === "(width < 48rem)"),
+  );
 }
 
 describe("Room shell mention notifications", () => {

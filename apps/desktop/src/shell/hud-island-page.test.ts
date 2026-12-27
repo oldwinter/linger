@@ -1274,4 +1274,47 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "\u4f11\u6574\u8ba1\u65f6\u5df2\u7ed3\u675f",
     );
   });
+
+  it("tolerates null activeAgents, needsYouItems, and dropTargets entries without aborting render", async () => {
+    const hud = mountHudIsland({
+      language: "zh-CN",
+      initialSnapshot: defaultSnapshot({
+        state: "ambient",
+        activeAgents: [null] as unknown as HudSnapshot["activeAgents"],
+        needsYouItems: [null] as unknown as HudSnapshot["needsYouItems"],
+        dropTargets: [null] as unknown as HudSnapshot["dropTargets"],
+      }),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(document.getElementById("pill-primary")?.textContent).toBe(
+      "Online · Idle",
+    );
+    expect(document.getElementById("blocked-terminal-btn")?.hidden).toBe(true);
+
+    // Expanding Hub with mixed [null, validAgent] renders the valid agent cleanly.
+    hud.pushState(
+      defaultSnapshot({
+        state: "ambient",
+        activeAgents: [
+          null,
+          {
+            id: "agent-1",
+            label: "Another Me",
+            status: "working",
+            detail: "Checking status",
+          },
+        ] as unknown as HudSnapshot["activeAgents"],
+      }),
+    );
+    document.getElementById("toggle-expand-btn")!.click();
+    expect(document.getElementById("hub-panel")?.hidden).toBe(false);
+    expect(document.getElementById("hub-list")?.textContent).toContain(
+      "Another Me",
+    );
+
+    // Null snapshot push is safely ignored without throwing.
+    expect(() => hud.pushState(null as unknown as HudSnapshot)).not.toThrow();
+  });
 });

@@ -194,12 +194,49 @@ function removeStorageMatching(predicate: (key: string) => boolean) {
 }
 
 export function clearRoomDrafts() {
-  pendingDrafts.clear();
-  removeStorageMatching(
-    (key) =>
-      key.startsWith(roomComposerDraftPrefix) ||
-      key.startsWith(roomComposerHistoryPrefix),
-  );
+  const draftKeys = new Set<string>(pendingDrafts.keys());
+  const historyKeys: string[] = [];
+  let storage: Storage | undefined;
+  let storageAccessFailed = false;
+  try {
+    storage = resolveLocalStorage();
+    if (storage) {
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (!key) continue;
+        if (isRoomComposerDraftKey(key)) draftKeys.add(key);
+        else if (key.startsWith(roomComposerHistoryPrefix))
+          historyKeys.push(key);
+      }
+    }
+  } catch {
+    storageAccessFailed = true;
+  }
+
+  if (!storage) {
+    if (storageAccessFailed) {
+      for (const key of draftKeys) pendingDrafts.set(key, null);
+    } else {
+      pendingDrafts.clear();
+    }
+  } else {
+    for (const key of draftKeys) {
+      try {
+        storage.removeItem(key);
+        pendingDrafts.delete(key);
+      } catch {
+        pendingDrafts.set(key, null);
+      }
+    }
+    for (const key of historyKeys) {
+      try {
+        storage.removeItem(key);
+      } catch {
+        // Storage can reject individual removals in restricted browser contexts.
+      }
+    }
+  }
+
   notifyDraftListeners();
 }
 

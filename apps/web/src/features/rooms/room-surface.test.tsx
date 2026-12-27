@@ -171,12 +171,15 @@ describe("RoomSurface command availability", () => {
         "Do not disturb",
         "Who can manage",
         "Step out",
-        "Open right workspace",
         /^Archive this Room/,
         "Delete this Room…",
       ]) {
         expect(screen.getByRole("menuitem", { name })).toBeEnabled();
       }
+      // Wave 2: right-sidebar toggle is already beside "...", so never duplicated when closed.
+      expect(
+        screen.queryByRole("menuitem", { name: "Open right workspace" }),
+      ).toBeNull();
       // Wave 2: retired right-sidebar duplicates stay out of header overflow.
       for (const retired of [
         "Add a document",
@@ -194,12 +197,7 @@ describe("RoomSurface command availability", () => {
         name: "all",
       });
       fireEvent.click(
-        within(header).getByRole("button", {
-          name: translate(roomListMessages.moreActions, { name: "all" }),
-        }),
-      );
-      fireEvent.click(
-        screen.getByRole("menuitem", { name: "Open right workspace" }),
+        within(header).getByRole("button", { name: "Show sidebar" }),
       );
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-all/chat",
@@ -207,19 +205,43 @@ describe("RoomSurface command availability", () => {
       expect(
         await screen.findByRole("complementary", { name: "Panel sidebar" }),
       ).toBeVisible();
+      // Once the right workspace is open, Collapse right workspace is offered in "...".
+      fireEvent.click(
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        screen.getByRole("menuitem", { name: "Collapse right workspace" }),
+      ).toBeEnabled();
     } finally {
       geometry.mockRestore();
     }
   });
 
-  it("keeps Search this Room visible at 700px", async () => {
+  it("keeps Search this Room visible at 700px without duplicating it inside More actions", async () => {
     const mediumGeometry = mockRoomHeaderWidth(700);
+    const openRoomSearch = vi.fn();
     try {
-      await renderRoomSurface();
+      await renderRoomSurface(
+        "room-all",
+        "",
+        surfaceRuntime(),
+        <div />,
+        openRoomSearch,
+      );
       const header = await screen.findByRole("banner");
       expect(
         within(header).getByRole("button", { name: "Search this Room" }),
       ).toBeVisible();
+      fireEvent.click(
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        screen.queryByRole("menuitem", { name: /^Search this Room/ }),
+      ).toBeNull();
     } finally {
       mediumGeometry.mockRestore();
     }
@@ -606,14 +628,16 @@ describe("RoomSurface command availability", () => {
     });
     more.focus();
     fireEvent.click(more);
-    const searchItem = await screen.findByRole("menuitem", {
-      name: /^Search this Room/,
+    const handOff = await screen.findByRole("menuitem", {
+      name: /^Hand off/,
     });
-    await waitFor(() => expect(searchItem).toHaveFocus());
-    fireEvent.keyDown(searchItem, { key: "ArrowDown" });
-    const handOff = screen.getByRole("menuitem", { name: /^Hand off/ });
-    expect(handOff).toHaveFocus();
-    fireEvent.keyDown(handOff, { key: "Escape" });
+    await waitFor(() => expect(handOff).toHaveFocus());
+    fireEvent.keyDown(handOff, { key: "ArrowDown" });
+    const copyLink = screen.getByRole("menuitem", {
+      name: translate(roomSurfaceMessages.copyRoomLink),
+    });
+    expect(copyLink).toHaveFocus();
+    fireEvent.keyDown(copyLink, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(more).toHaveFocus();
   });
@@ -650,7 +674,7 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it("converges direct Agent overflow menu to 5 sectioned items, keeps Copy link before lifecycle, and routes Agent actions to the identity capsule", async () => {
+  it("converges direct Agent overflow menu to 3 non-duplicated sectioned items, keeps Copy link before lifecycle, and routes Agent actions to the identity capsule", async () => {
     await renderRoomSurface("room-dm-codex");
     fireEvent.click(
       await screen.findByRole("button", {
@@ -667,7 +691,7 @@ describe("RoomSurface command availability", () => {
       within(menu).getByRole("group", { name: "Notifications & view" }),
     ).toBeVisible();
     expect(within(menu).queryByRole("group", { name: "Lifecycle" })).toBeNull();
-    expect(within(menu).getAllByRole("menuitem")).toHaveLength(5);
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(3);
     expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: /^Steer this run/ }),
@@ -734,14 +758,19 @@ describe("RoomSurface command availability", () => {
       page: { has_more: false },
     }));
     await renderRoomSurface("room-all", "", runtime);
+    const header = await screen.findByRole("banner");
     fireEvent.click(
-      await screen.findByRole("button", {
+      within(header).getByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
     expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Open right workspace" }),
+    ).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "Open right workspace" }),
+      within(header).getByRole("button", { name: "Show sidebar" }),
     );
     const sidebar = await screen.findByRole("complementary", {
       name: "Panel sidebar",
@@ -2244,19 +2273,25 @@ describe("RoomSurface command availability", () => {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
       });
       const simpleItems = within(simpleMenu).getAllByRole("menuitem");
-      // Everyday mode (4 items: Search, Copy link, Do Not Disturb, Open right workspace)
-      // restores right-panel workspace access while staying below Engineering mode (5 items).
-      expect(simpleItems).toHaveLength(4);
+      // Everyday mode (3 items: Search, Copy link, Do Not Disturb) omits the
+      // duplicate right-workspace toggle while the dedicated SidebarRightIcon button sits beside "...".
+      expect(simpleItems).toHaveLength(3);
       expect(
-        within(simpleMenu).getByRole("menuitem", {
+        within(simpleMenu).queryByRole("menuitem", {
           name: translate(roomSurfaceMessages.openRightWorkspace),
         }),
-      ).toBeVisible();
+      ).toBeNull();
       expect(
         within(simpleMenu).getByRole("menuitem", {
           name: translate(roomSurfaceMessages.doNotDisturbSettings),
         }),
       ).toBeVisible();
+      expect(
+        within(simpleView.container).queryByTestId("side-chat-strip"),
+      ).toBeNull();
+      expect(
+        simpleView.container.querySelector("[data-history-rail-header-slot]"),
+      ).toBeNull();
     } finally {
       simpleView.unmount();
     }
@@ -2272,6 +2307,160 @@ describe("RoomSurface command availability", () => {
     await renderRoomSurface("room-all", "", runtime);
 
     expect(await screen.findByRole("main", { name: "Room all" })).toBeVisible();
+  });
+
+  it("hides SideChatStrip on main chats in Everyday Mode while keeping it mounted inside a side-chat room", async () => {
+    const runtime = surfaceRuntime();
+    const sideChatItem = {
+      archived_at: undefined,
+      created_at: "2026-12-20T00:00:00Z",
+      id: "room_sc_active",
+      latest_message_at: "2026-12-20T00:05:00Z",
+      latest_room_seq: 2,
+      read_through_room_seq: 2,
+      side_chat_kind: "standard" as const,
+      side_chat_of_room_id: "room-dm-codex",
+      tenant_id: "tenant-northstar",
+      title: "Branch task",
+      unread_message_count: 0,
+      updated_at: "2026-12-20T00:05:00Z",
+    };
+    runtime.server.on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+      items: [sideChatItem],
+    }));
+
+    const simpleValue = {
+      busy: false,
+      choose: vi.fn(),
+      completed: vi.fn(),
+      createRoom: vi.fn(),
+      direct: true,
+      explore: vi.fn(),
+      inChat: true,
+      invite: vi.fn(),
+      markExplored: vi.fn(),
+      openActions: vi.fn(),
+      openSearch: vi.fn(),
+      openSettings: vi.fn(),
+      pending: 0,
+      preview: false,
+      returnToChat: vi.fn(),
+      rooms: [],
+      setRequest: vi.fn(),
+      showExplore: false,
+      simple: true,
+    } as unknown as React.ContextType<typeof InterfaceContext>;
+
+    // 1. Main direct chat in Everyday Mode: SideChatStrip is NOT mounted.
+    const mainRouter = createMemoryRouter(
+      [
+        {
+          element: <Outlet context={{ openRoomSearch: () => {} }} />,
+          path: "/t/:tenantId",
+          children: [
+            {
+              element: <RoomSurface />,
+              path: "rooms/:roomId",
+              children: [{ element: <div />, path: "chat" }],
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/room-dm-codex/chat"] },
+    );
+    const mainView = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={simpleValue}>
+            <RouterProvider router={mainRouter} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    try {
+      expect(
+        await within(mainView.container).findByRole("main", {
+          name: "Room Codex",
+        }),
+      ).toBeVisible();
+      expect(
+        within(mainView.container).queryByTestId("side-chat-strip"),
+      ).toBeNull();
+    } finally {
+      mainView.unmount();
+      mainRouter.dispose();
+    }
+
+    // 2. Inside a Side Chat room in Everyday Mode: SideChatStrip stays mounted for parent navigation.
+    const baseRoom = await teamHubData(
+      runtime.client.api.GET("/v0/rooms/{roomId}", {
+        params: { path: { roomId: "room-dm-codex" } },
+      }),
+    );
+    const baseMembers = await teamHubData(
+      runtime.client.api.GET("/v0/rooms/{roomId}/members", {
+        params: { path: { roomId: "room-dm-codex" } },
+      }),
+    );
+    runtime.server.on("GET", "/v0/rooms/{roomId}", () => ({
+      ...baseRoom,
+      id: "room_sc_active",
+      name: "Branch task",
+      side_chat_of_room_id: "room-dm-codex",
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/members", () => ({
+      ...baseMembers,
+      items: baseMembers.items.map((member) => ({
+        ...member,
+        room_id: "room_sc_active",
+      })),
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [],
+      page: { has_more: false },
+      snapshot_room_seq: 0,
+    }));
+    const sideRouter = createMemoryRouter(
+      [
+        {
+          element: <Outlet context={{ openRoomSearch: () => {} }} />,
+          path: "/t/:tenantId",
+          children: [
+            {
+              element: <RoomSurface />,
+              path: "rooms/:roomId",
+              children: [{ element: <div />, path: "chat" }],
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/room_sc_active/chat"] },
+    );
+    const sideView = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext value={simpleValue}>
+            <RouterProvider router={sideRouter} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    try {
+      expect(
+        await within(sideView.container).findByTestId("side-chat-strip"),
+      ).toBeVisible();
+    } finally {
+      sideView.unmount();
+      sideRouter.dispose();
+    }
   });
 });
 

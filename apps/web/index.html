@@ -43,6 +43,9 @@
                     : "night";
           document.documentElement.dataset.atmosphere = aOn ? "on" : "off";
           document.documentElement.dataset.atmospherePhase = ph;
+          if (localStorage.getItem("linger.power-saving.v1") === "on") {
+            document.documentElement.dataset.powerSaving = "on";
+          }
         } catch (e) {}
       })();
     </script>

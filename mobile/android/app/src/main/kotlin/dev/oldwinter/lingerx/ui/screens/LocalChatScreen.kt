@@ -70,6 +70,7 @@ import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.OnDeviceLiveHudCapsule
 import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections
 import dev.oldwinter.lingerx.ui.components.PickedImageCopyResult
+import dev.oldwinter.lingerx.ui.components.StreamTransitionHapticEffect
 import dev.oldwinter.lingerx.ui.components.ThinkingDepthCapsuleBar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -114,6 +115,8 @@ fun LocalChatScreen(
     val adaptive = TownTheme.adaptive
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    StreamTransitionHapticEffect(scopeKey = state.activeSessionId, isStreaming = state.isGenerating)
     val modeControls = LocalModes.current
     val interfaceMode = interfaceModeOverride
         ?: if (modeControls?.session?.simple == false) InterfaceMode.EXPERT else InterfaceMode.SIMPLE

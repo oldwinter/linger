@@ -1953,4 +1953,148 @@ describe("GatewayModeController", () => {
     expect(ctrlTimeout.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
     expect(ctrlTimeout.getState().resourceSnapshotSeq).toBe(1);
   });
+
+  it("cold-boots zero-DB standalone gateway without touching LocalServer recovery or reporting fake stopped services", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-standalone-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+    const prepareStandalone = vi.fn(async () => undefined);
+    const ensureStandalone = vi.fn(async () => true);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        localServer: {
+          ...fake.targets.localServer!,
+          prepareStandaloneLocalModelsRuntime: prepareStandalone,
+        },
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: ensureStandalone,
+        },
+      }),
+      now: () => "2026-12-27T01:00:00.000Z",
+    });
+
+    await ctrl.start(ctx);
+    expect(ctrl.getState()).toMatchObject({
+      appMode: "gateway",
+      installKind: "standalone",
+      phase: "gateway",
+      stoppedServicesCount: 0,
+      stoppedServices: [],
+      estimatedSavedBytes: 0,
+    });
+    expect(prepareStandalone).toHaveBeenCalledTimes(1);
+    expect(ensureStandalone).toHaveBeenCalledTimes(1);
+    expect(fake.targets.localServer!.suspendRecovery).not.toHaveBeenCalled();
+    expect(
+      fake.targets.localServer!.reconcileGatewayModeStrayServices,
+    ).not.toHaveBeenCalled();
+
+    // Syncing a resource snapshot in standalone mode must never invent stopped services.
+    ctrl.syncResourceSnapshot({
+      coreServices: [{ id: "postgres", running: false, memoryBytes: 0 }],
+    });
+    expect(ctrl.getState().stoppedServicesCount).toBe(0);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(0);
+  });
+
+  it("supports enterStandaloneGateway with rollback on daemon failure, lossless upgradeStandaloneToFull, and completeStandaloneUpgrade", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-upgrade-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"));
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+    const fake = createFakeTargets();
+    let daemonReady = false;
+    const ensureStandalone = vi.fn(async () => daemonReady);
+    const stopStandalone = vi.fn(async () => undefined);
+    const openForStandaloneUpgrade = vi.fn();
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          ...fake.targets.daemon!,
+          ensureStandaloneGatewayStarted: ensureStandalone,
+          stopStandaloneGateway: stopStandalone,
+        },
+        setupWindow: { openForStandaloneUpgrade },
+      }),
+      now: () => "2026-12-27T01:05:00.000Z",
+    });
+    await ctrl.start(ctx);
+
+    // Failure rolls back standaloneGatewaySetup, appMode, AND stops spawned standalone daemon (P2-2).
+    const failed = await ctrl.enterStandaloneGateway();
+    expect(failed.ok).toBe(false);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(stopStandalone).toHaveBeenCalledWith("standalone_enter_rollback");
+
+    // Success transitions cleanly to standalone zero-DB gateway.
+    daemonReady = true;
+    const entered = await ctrl.enterStandaloneGateway();
+    expect(entered.ok).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().stoppedServicesCount).toBe(0);
+
+    // exit() refuses standalone mode until full LingerX is initialized.
+    const directExit = await ctrl.exit();
+    expect(directExit.ok).toBe(false);
+    if (!directExit.ok) expect(directExit.code).toBe("INVALID_REQUEST");
+
+    // upgradeStandaloneToFull opens Setup WITHOUT mutating standalone config (lossless cancel).
+    const opened = await ctrl.upgradeStandaloneToFull();
+    expect(opened.ok).toBe(true);
+    expect(openForStandaloneUpgrade).toHaveBeenCalledTimes(1);
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+
+    // P2-4: If restoring coreModules fails during completeStandaloneUpgrade,
+    // config and state MUST stay cleanly in standalone gateway (no premature commit).
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockRejectedValueOnce(new Error("core module resume failed"));
+    const failedUpgrade = await ctrl.completeStandaloneUpgrade();
+    expect(failedUpgrade.ok).toBe(false);
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().installKind).toBe("standalone");
+    expect(ctrl.getState().phase).toBe("gateway");
+
+    // completeStandaloneUpgrade restores modules and exits console BEFORE committing config.
+    const completed = await ctrl.completeStandaloneUpgrade();
+    expect(completed.ok).toBe(true);
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.targets.windows!.exitGatewayConsole).toHaveBeenCalledTimes(1);
+    expect(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).toHaveBeenLastCalledWith(false);
+  });
 });

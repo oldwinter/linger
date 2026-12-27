@@ -466,9 +466,13 @@ export function StudioApprovalDrawer({
     >
       <div
         aria-hidden="true"
-        className="fixed inset-0 bg-(--app-overlay) backdrop-blur-[2px] xl:hidden"
+        className="fixed inset-0 bg-(--app-overlay) xl:hidden"
         data-testid="live-studio-approval-drawer-backdrop"
         onClick={onClose}
+        style={{
+          WebkitBackdropFilter: "blur(2px)",
+          backdropFilter: "blur(2px)",
+        }}
       />
       <aside
         aria-label={title}

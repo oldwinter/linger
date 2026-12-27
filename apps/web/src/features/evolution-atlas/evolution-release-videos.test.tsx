@@ -66,7 +66,7 @@ function renderAtlas() {
 }
 
 describe("evolution release videos manifest & cross-language parity", () => {
-  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.13.0", () => {
+  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.14.0", () => {
     const goManifestRaw = readFileSync(
       path.join(
         repoRoot,
@@ -91,10 +91,12 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.11.0",
       "v0.12.0",
       "v0.13.0",
+      "v0.14.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("ready");
+    expect(resolveAtlasReleaseVideo("v0.14.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -662,6 +664,19 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(
       within(v13Card).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
+
+    // Published v0.14.0 node shows its localized release film card and Watch button in Inspector
+    fireEvent.click(screen.getByTestId("atlas-node-temporary-chat-v014"));
+    const v14Card = within(inspector).getByTestId(
+      "evolution-inspector-release-film",
+    );
+    expect(v14Card).toHaveAttribute("data-version", "v0.14.0");
+    expect(v14Card).toHaveTextContent(
+      zhShard.evolutionAtlasVideos.release_v0_14_0_motif,
+    );
+    expect(
+      within(v14Card).getByTestId("evolution-inspector-watch-film"),
     ).toBeInTheDocument();
   });
 

@@ -26,6 +26,7 @@ import { DesktopUpdateEntry } from "@/features/desktop-update/desktop-update-ent
 import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { EvolutionAtlasPage } from "@/features/evolution-atlas/evolution-atlas-page";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { getTranslation, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -936,7 +937,9 @@ describe("AboutSettingsPage", () => {
       ).toBeVisible();
 
       const heroActions = screen.getByTestId("about-hero-actions");
-      const wrappedBtn = within(heroActions).getByTestId("about-open-wrapped");
+      const exploreFooter = screen.getByTestId("about-explore-footer");
+      const wrappedBtn =
+        within(exploreFooter).getByTestId("about-open-wrapped");
       const whatsNewBtn = within(heroActions).getByTestId(
         "about-open-changelog",
       );
@@ -1200,6 +1203,86 @@ describe("AboutSettingsPage", () => {
         openPanelListener,
       );
     }
+  });
+
+  it("elevates Check for updates as primary hero action and collapses technical disclosures in Everyday Mode", async () => {
+    const info = sampleAboutInfo();
+    vi.stubGlobal("lingerDesktop", {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => info),
+      },
+    });
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider value={everydayValue}>
+            <MemoryRouter initialEntries={["/t/tenant-1/settings/about"]}>
+              <Routes>
+                <Route
+                  element={<AboutSettingsPage />}
+                  path="/t/:tenantId/settings/about"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const heroButtons = within(heroActions).getAllByRole("button");
+    expect(heroButtons[0]).toHaveTextContent("Check for updates");
+    expect(within(heroActions).queryByTestId("about-open-wrapped")).toBeNull();
+    expect(
+      within(screen.getByTestId("about-explore-footer")).getByTestId(
+        "about-open-wrapped",
+      ),
+    ).toBeVisible();
+
+    const diagDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-diagnostics-disclosure",
+    );
+    const dirsDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-directories-disclosure",
+    );
+    const linksDisclosure = await screen.findByTestId<HTMLDetailsElement>(
+      "about-everyday-links-disclosure",
+    );
+    expect(diagDisclosure.open).toBe(false);
+    expect(dirsDisclosure.open).toBe(false);
+    expect(linksDisclosure.open).toBe(false);
   });
 
   it("discards stale out-of-order channel switch responses and deduplicates identical in-flight preference patches", async () => {

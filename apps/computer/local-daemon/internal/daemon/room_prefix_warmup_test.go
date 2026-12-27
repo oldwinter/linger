@@ -5185,3 +5185,230 @@ func TestRoomPrefixWarmupOlderComposeCannotCancelNewerRoom(t *testing.T) {
 		assertOnlyWarmedFingerprint(t, f.daemon, fpA, fpC)
 	})
 }
+
+func TestRoomPrefixWarmupOMLXColdRoomAndGDNForked(t *testing.T) {
+	t.Run("accepts oMLX engine, skips PolyStrata probe, caches real warmed tokens, and deduplicates", func(t *testing.T) {
+		const omlxModel = "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e"
+		var probeCalls atomic.Int32
+		var warmupCalls atomic.Int32
+		gotReqs := make(chan RoomPrefixWarmupRequest, 4)
+
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = fakePolyStrataLibrary{engine: localmodels.EngineOMLX, contextWindow: 65536}
+			opts.ProbeRoomWarmupCapabilities = func(context.Context, string) localmodels.PolyStrataWarmupCapabilities {
+				probeCalls.Add(1)
+				return localmodels.PolyStrataWarmupCapabilities{}
+			}
+			opts.WarmupRoomPrefix = func(_ context.Context, req RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				gotReqs <- req
+				return 1840, nil
+			}
+		})
+		omlxSpec := f.spec
+		omlxSpec.Model = omlxModel
+		omlxSpec.LocalEngine = localmodels.EngineOMLX
+		omlxSpec.ThinkingLevel = "low"
+		omlxSpec.ContextWindow = 65536
+		f.daemon.operationResolver = piRoomWarmupResolver{spec: omlxSpec}
+
+		cmd1 := piProviderPrepareCmdWithModel("prep-omlx-1", "agent-1", "room-omlx-1", omlxModel, true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd1); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-omlx-1")
+
+		select {
+		case req := <-gotReqs:
+			if req.Model != omlxModel || req.Engine != localmodels.EngineOMLX || req.Effort != "low" || req.ContextWindow != 65536 {
+				t.Fatalf("unexpected oMLX RoomPrefixWarmupRequest: %+v", req)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for oMLX Layer-2 Room warmup")
+		}
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if probeCalls.Load() != 0 {
+			t.Fatalf("PolyStrata capability probe called %d times for oMLX, want 0", probeCalls.Load())
+		}
+		f.daemon.roomWarmupMu.Lock()
+		entry, cached := f.daemon.roomWarmupWarmed[omlxModel]
+		f.daemon.roomWarmupMu.Unlock()
+		if !cached || entry.fingerprint == "" {
+			t.Fatalf("expected oMLX warmed fingerprint cached in roomWarmupWarmed, got cached=%t entry=%+v", cached, entry)
+		}
+
+		// Second compose for the identical cold Room must deduplicate on cached fingerprint.
+		f.daemon.touchParkedResident = func(string, string) bool { return true }
+		cmd2 := piProviderPrepareCmdWithModel("prep-omlx-2", "agent-1", "room-omlx-1", omlxModel, true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd2); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-omlx-2")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+		if warmupCalls.Load() != 1 {
+			t.Fatalf("warmupCalls = %d after identical Room compose, want 1 (deduped)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("rejects unsupported non-PolyStrata non-oMLX engine", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.LocalModels = fakePolyStrataLibrary{engine: "llama.cpp"}
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 500, nil
+			}
+		})
+		llamaSpec := f.spec
+		llamaSpec.LocalEngine = "llama.cpp"
+		f.daemon.operationResolver = piRoomWarmupResolver{spec: llamaSpec}
+
+		cmd := piProviderPrepareCmd("prep-llama", "agent-1", "room-llama", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmd); err != nil {
+			t.Fatal(err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-llama")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("llama.cpp scheduled %d Room warmups, want 0", warmupCalls.Load())
+		}
+	})
+
+	t.Run("PrefixWarmupRunner routes oMLX GDN forked a/b turns and honors preemption", func(t *testing.T) {
+		workDir := t.TempDir()
+		skillsDir := filepath.Join(workDir, ".agents", "skills")
+		if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		type omlxCall struct {
+			taskID      string
+			localEngine string
+			dir         string
+			model       string
+			content     string
+			opts        native.PiOMLXWarmupOptions
+		}
+		var calls []omlxCall
+		var polyCalls int
+		runner := &PrefixWarmupRunner{
+			ManagedMCPExtension: "/fake/pi-mcp.mjs",
+			TempBase:            t.TempDir(),
+			DisableMicroPrefix:  true,
+			PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+				return lingercontext.ProviderInstallation{ExecutablePath: "/fake/pi"}, true
+			},
+			RunRoomWarmup: func(context.Context, native.Profile, native.PiPrefixWarmupOptions, string, string, string, native.StrataPinSpec, json.RawMessage) (int, error) {
+				polyCalls++
+				return 100, nil
+			},
+			RunOMLXRoomWarmup: func(_ context.Context, profile native.Profile, dir, instructionsFile, model string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+				raw, err := os.ReadFile(instructionsFile)
+				if err != nil {
+					return 0, err
+				}
+				var opt native.PiOMLXWarmupOptions
+				if len(opts) > 0 {
+					opt = opts[0]
+				}
+				calls = append(calls, omlxCall{
+					taskID:      profile.TaskID,
+					localEngine: profile.LocalEngine,
+					dir:         dir,
+					model:       model,
+					content:     string(raw),
+					opts:        opt,
+				})
+				if opt.Prompt == "b" {
+					return 1520, nil
+				}
+				return 1500, nil
+			},
+		}
+
+		// Hybrid GDN model runs two forked turns ("a" and "b") and returns max prompt tokens.
+		tokens, err := runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{
+			Model:         "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			Effort:        "medium",
+			Engine:        localmodels.EngineOMLX,
+			ContextWindow: 65536,
+			WorkingDir:    workDir,
+			SkillsDir:     skillsDir,
+			SystemPrompt:  "Cold Room oMLX instructions",
+		})
+		if err != nil {
+			t.Fatalf("WarmupRoomPrefix(oMLX GDN): %v", err)
+		}
+		if tokens != 1520 {
+			t.Fatalf("tokens = %d, want 1520", tokens)
+		}
+		if polyCalls != 0 {
+			t.Fatalf("PolyStrata RunRoomWarmup called %d times for oMLX, want 0", polyCalls)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("oMLX GDN calls = %d, want 2", len(calls))
+		}
+		if calls[0].opts.Prompt != "a" || calls[1].opts.Prompt != "b" ||
+			calls[0].taskID != "room-prefix-warmup:a" || calls[1].taskID != "room-prefix-warmup:b" {
+			t.Fatalf("unexpected GDN forked calls: %+v", calls)
+		}
+		for i, c := range calls {
+			if c.localEngine != localmodels.EngineOMLX || c.dir != workDir || c.content != "Cold Room oMLX instructions" ||
+				c.opts.Effort != "medium" || c.opts.ContextWindow != 65536 || !c.opts.DisableMicroPrefix ||
+				c.opts.SkillsDir != skillsDir || c.opts.ScratchDir == "" || c.opts.ScratchDir == workDir {
+				t.Fatalf("call[%d] mismatch: %+v", i, c)
+			}
+		}
+
+		// Preemption canceling ctx after turn "a" prevents turn "b" from running.
+		calls = nil
+		ctx, cancel := context.WithCancel(t.Context())
+		runner.RunOMLXRoomWarmup = func(_ context.Context, _ native.Profile, _, _, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+			var opt native.PiOMLXWarmupOptions
+			if len(opts) > 0 {
+				opt = opts[0]
+			}
+			calls = append(calls, omlxCall{opts: opt})
+			cancel()
+			return 1500, nil
+		}
+		tokens, err = runner.WarmupRoomPrefix(ctx, RoomPrefixWarmupRequest{
+			Model:        "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			Engine:       localmodels.EngineOMLX,
+			WorkingDir:   workDir,
+			SystemPrompt: "Cold Room oMLX instructions",
+		})
+		if !errors.Is(err, context.Canceled) || tokens != 0 {
+			t.Fatalf("preempted WarmupRoomPrefix = (%d, %v), want (0, context.Canceled)", tokens, err)
+		}
+		if len(calls) != 1 || calls[0].opts.Prompt != "a" {
+			t.Fatalf("preempted GDN calls = %+v, want only turn 'a'", calls)
+		}
+
+		// Non-GDN oMLX model runs a single turn.
+		calls = nil
+		runner.RunOMLXRoomWarmup = func(_ context.Context, profile native.Profile, _, _, _ string, _ json.RawMessage, opts ...native.PiOMLXWarmupOptions) (int, error) {
+			var opt native.PiOMLXWarmupOptions
+			if len(opts) > 0 {
+				opt = opts[0]
+			}
+			calls = append(calls, omlxCall{taskID: profile.TaskID, opts: opt})
+			return 980, nil
+		}
+		tokens, err = runner.WarmupRoomPrefix(t.Context(), RoomPrefixWarmupRequest{
+			Model:        "localmodels-lib-omlx-gemma/Gemma-4-26B-4bit",
+			Engine:       localmodels.EngineOMLX,
+			WorkingDir:   workDir,
+			SystemPrompt: "Cold Room Gemma instructions",
+		})
+		if err != nil || tokens != 980 {
+			t.Fatalf("non-GDN oMLX WarmupRoomPrefix = (%d, %v), want (980, nil)", tokens, err)
+		}
+		if len(calls) != 1 || calls[0].taskID != "room-prefix-warmup" || calls[0].opts.Prompt != "" {
+			t.Fatalf("non-GDN oMLX calls = %+v, want 1 default-prompt call", calls)
+		}
+	})
+}

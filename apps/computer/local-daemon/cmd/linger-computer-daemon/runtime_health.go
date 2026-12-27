@@ -103,7 +103,7 @@ func (c *controlController) healthSnapshot() map[string]provider.RuntimeHealth {
 	snapshot := map[string]provider.RuntimeHealth{}
 	for _, d := range c.diagnostics {
 		if h, ok := c.health[diagnosticIdentity(d)]; ok {
-			snapshot[d.Type] = h
+			snapshot[d.Type] = c.daemon.ProjectRuntimeHealth(h)
 		}
 	}
 	return snapshot

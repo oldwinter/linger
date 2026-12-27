@@ -1,8 +1,16 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { registerAirgapCloudBlockedCard } from "@/features/rooms/runtime-status/airgap-blocked-slot";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { RuntimeFailureDiagnosticsDetails } from "@/features/rooms/runtime-status/failure-diagnostics-card";
 import { label as networkActivityLabel } from "@/features/system-monitor/network-activity-shared";
 import { networkMessages } from "@/features/system-monitor/network-activity.messages";
@@ -13,7 +21,11 @@ import {
   AirgapCloudBlockedCard,
   isAirgapCloudModelBlockedFailure,
 } from "./airgap-cloud-blocked-card";
-import { AirgapProvider, type AirgapRuntimeState } from "./airgap-context";
+import {
+  AirgapProvider,
+  type AirgapEnforcementSnapshot,
+  type AirgapRuntimeState,
+} from "./airgap-context";
 
 function renderWithAirgap(
   ui: React.ReactElement,
@@ -198,6 +210,28 @@ describe("Air-Gapped Mode Web UI", () => {
     expect(setEnabled).not.toHaveBeenCalled();
   });
 
+  it("renders zero DOM footprint when Air-Gapped Mode is inactive and popover is closed (S1-07)", () => {
+    const { container } = renderWithAirgap(
+      <AirgapCapsule tenantId="tenant_1" />,
+      {
+        available: true,
+        enabled: false,
+        busy: false,
+        error: null,
+        blockedCount: 0,
+        enforcement: {
+          desktop: "inactive",
+          daemon: "inactive",
+          teamhub: "inactive",
+          nodeServices: "inactive",
+        },
+      },
+    );
+
+    expect(container.firstChild).toBeNull();
+    expect(screen.queryByTestId("airgap-capsule-trigger")).toBeNull();
+  });
+
   it("portals AirgapPopover into document.body with no-drag guards and closes on Escape or outside click", () => {
     renderWithAirgap(
       <div className="overflow-hidden" data-testid="clipping-header">
@@ -205,13 +239,13 @@ describe("Air-Gapped Mode Web UI", () => {
       </div>,
       {
         available: true,
-        enabled: false,
+        enabled: true,
         blockedCount: 0,
         enforcement: {
-          desktop: "inactive",
-          daemon: "inactive",
-          teamhub: "inactive",
-          nodeServices: "inactive",
+          desktop: "active",
+          daemon: "active",
+          teamhub: "active",
+          nodeServices: "active",
         },
       },
     );
@@ -346,5 +380,247 @@ describe("Air-Gapped Mode Web UI", () => {
         value: prevHeight,
       });
     }
+  });
+
+  it("hides the Engineering-only network activity link and collapses technical details in Everyday Mode", async () => {
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <InterfaceContext.Provider value={everydayValue}>
+          <AirgapProvider
+            initialState={{
+              available: true,
+              enabled: false,
+              blockedCount: 0,
+              enforcement: {
+                teamhub: "inactive",
+                nodeServices: "inactive",
+              },
+            }}
+          >
+            <AirgapCapsule tenantId="tenant_1" />
+          </AirgapProvider>
+        </InterfaceContext.Provider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(screen.queryByTestId("airgap-open-network-activity")).toBeNull();
+    const details = screen.getByTestId<HTMLDetailsElement>(
+      "airgap-tech-details",
+    );
+    expect(details.open).toBe(false);
+    unmount();
+
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: false,
+      blockedCount: 0,
+      enforcement: {
+        teamhub: "inactive",
+        nodeServices: "inactive",
+      },
+    });
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("airgap-open-network-activity"),
+    ).toBeInTheDocument();
+  });
+
+  it("auto-expands technical details and surfaces a degraded badge under StrictMode when enabled with an inactive process", async () => {
+    const everydayValue = {
+      simple: true,
+      mode: "simple" as const,
+      choose: vi.fn(),
+      ComposerTools: () => null,
+      rooms: [],
+      pending: 0,
+      busy: false,
+      openSearch: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      direct: false,
+      inChat: false,
+    } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>;
+
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <InterfaceContext.Provider value={everydayValue}>
+            <AirgapProvider
+              initialState={{
+                available: true,
+                enabled: true,
+                blockedCount: 2,
+                enforcement: {
+                  desktop: "active",
+                  daemon: "active",
+                  teamhub: "active",
+                  nodeServices: "inactive",
+                },
+              }}
+            >
+              <AirgapCapsule tenantId="tenant_1" />
+            </AirgapProvider>
+          </InterfaceContext.Provider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    fireEvent.click(screen.getByTestId("airgap-capsule-trigger"));
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+
+    // Reachable-but-inactive process does not trigger unreachable warning, so
+    // technical details must auto-expand to expose the enforcement gap.
+    expect(screen.queryByTestId("airgap-unreachable-warning")).toBeNull();
+    const details = screen.getByTestId<HTMLDetailsElement>(
+      "airgap-tech-details",
+    );
+    expect(details.open).toBe(true);
+    expect(screen.getByTestId("airgap-degraded-badge")).toHaveTextContent(
+      "1 process not locked",
+    );
+    const grid = screen.getByTestId("airgap-enforcement-grid");
+    expect(grid).toBeVisible();
+    expect(grid).toHaveTextContent("Node Services");
+    expect(grid).toHaveTextContent("Normal");
+
+    // User can still collapse details manually without React fighting the toggle.
+    details.open = false;
+    fireEvent(details, new Event("toggle"));
+    expect(details.open).toBe(false);
+  });
+
+  it("keeps technical details collapsed by default under StrictMode when all processes are active, then auto-expands on live degradation", async () => {
+    let pushState:
+      | ((payload: {
+          enabled: boolean;
+          blockedCount: number;
+          enforcement: {
+            desktop: "active" | "inactive" | "unreachable";
+            daemon: "active" | "inactive" | "unreachable";
+            teamhub: "active" | "inactive" | "unreachable";
+            nodeServices: "active" | "inactive" | "unreachable";
+          };
+        }) => void)
+      | undefined;
+
+    const initialPayload = {
+      enabled: true,
+      blockedCount: 5,
+      enforcement: {
+        desktop: "active" as const,
+        daemon: "active" as const,
+        teamhub: "active" as const,
+        nodeServices: "active" as const,
+      },
+    };
+
+    const windowWithDesktop = window as Window & {
+      lingerDesktop?: {
+        airgap?: {
+          getState: () => Promise<typeof initialPayload>;
+          setEnabled: () => Promise<typeof initialPayload>;
+          onState: (cb: NonNullable<typeof pushState>) => () => void;
+        };
+      };
+    };
+    const prevLingerDesktop = windowWithDesktop.lingerDesktop;
+    windowWithDesktop.lingerDesktop = {
+      airgap: {
+        getState: vi.fn(async () => initialPayload),
+        setEnabled: vi.fn(async () => initialPayload),
+        onState: vi.fn((cb) => {
+          pushState = cb;
+          return () => {
+            if (pushState === cb) pushState = undefined;
+          };
+        }),
+      },
+    };
+
+    try {
+      render(
+        <StrictMode>
+          <MemoryRouter>
+            <AirgapProvider tenantId="tenant_1">
+              <AirgapCapsule tenantId="tenant_1" />
+            </AirgapProvider>
+          </MemoryRouter>
+        </StrictMode>,
+      );
+
+      const trigger = await screen.findByTestId("airgap-capsule-trigger");
+      fireEvent.click(trigger);
+      expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+
+      const details = screen.getByTestId<HTMLDetailsElement>(
+        "airgap-tech-details",
+      );
+      expect(details.open).toBe(false);
+      expect(screen.queryByTestId("airgap-degraded-badge")).toBeNull();
+
+      // Hot-switch one process from active -> inactive while popover is open.
+      await waitFor(() => expect(pushState).toBeDefined());
+      act(() => {
+        pushState?.({
+          enabled: true,
+          blockedCount: 5,
+          enforcement: {
+            desktop: "active",
+            daemon: "active",
+            teamhub: "active",
+            nodeServices: "inactive",
+          },
+        });
+      });
+
+      await waitFor(() => expect(details.open).toBe(true));
+      expect(screen.getByTestId("airgap-degraded-badge")).toHaveTextContent(
+        "1 process not locked",
+      );
+      expect(screen.getByTestId("airgap-enforcement-grid")).toBeVisible();
+    } finally {
+      windowWithDesktop.lingerDesktop = prevLingerDesktop;
+    }
+  });
+
+  it("normalizes null or partially invalid initialState enforcement in AirgapProvider without throwing", async () => {
+    renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+      available: true,
+      enabled: true,
+      blockedCount: 2,
+      enforcement: null as unknown as AirgapEnforcementSnapshot,
+    });
+
+    const trigger = screen.getByTestId("airgap-capsule-trigger");
+    expect(trigger).toHaveAttribute("data-airgap-active", "true");
+
+    fireEvent.click(trigger);
+
+    expect(await screen.findByTestId("airgap-popover")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("airgap-unreachable-warning"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("TeamHub")).toBeInTheDocument();
+    expect(screen.getByText("Node Services")).toBeInTheDocument();
   });
 });

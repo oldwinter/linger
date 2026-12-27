@@ -471,6 +471,9 @@ describe("Onboarding modal a11y, Simple Settings dedupe, General nav hiding, and
       fireEvent.click(screen.getByTestId("open-guide-trigger"));
       await screen.findByTestId("onboarding-lx-modal");
 
+      fireEvent.click(
+        await screen.findByTestId("onboarding-lx-step1-customize"),
+      );
       const previewBtn = await screen.findByTestId(
         "onboarding-lx-preview-island-btn",
       );

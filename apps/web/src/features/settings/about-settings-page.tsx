@@ -34,8 +34,10 @@ import type {
 } from "@/features/auth/desktop-update";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
 import { formatLocale, type Language, type Translate } from "@/i18n/language";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -406,6 +408,8 @@ export function buildTroubleshootingSummary(params: {
  */
 export function AboutSettingsPage() {
   const { language, t } = useTranslation();
+  const interfaceMode = useInterfaceMode();
+  const isEveryday = Boolean(interfaceMode?.simple);
   const locale = formatLocale(language);
   const browserOrigin =
     typeof window !== "undefined" ? window.location.origin : "";
@@ -927,12 +931,134 @@ export function AboutSettingsPage() {
     Boolean(aboutInfo) &&
     feedDraft.trim() !== (aboutInfo?.customUpdateFeedUrl ?? "").trim();
 
+  const updatePolicyExtraRows = aboutInfo ? (
+    <>
+      {/* Check Interval */}
+      <div
+        className={cn(
+          "flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between",
+          !aboutInfo.autoCheckUpdates && "opacity-60",
+        )}
+      >
+        <div className="min-w-0 flex-1">
+          <p
+            className="text-sm font-medium text-foreground"
+            id={intervalLabelId}
+          >
+            {t(m.checkIntervalLabel)}
+          </p>
+          <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+            {aboutInfo.autoCheckUpdates
+              ? t(m.checkIntervalHint)
+              : t(m.checkIntervalDisabledHint)}
+          </p>
+        </div>
+        <div
+          aria-labelledby={intervalLabelId}
+          className="inline-flex shrink-0 flex-wrap items-center gap-1 self-start rounded-lg border border-border bg-muted p-1 sm:self-auto"
+          role="radiogroup"
+        >
+          {INTERVAL_OPTIONS.map((option) => {
+            const active =
+              aboutInfo.updateCheckIntervalMinutes === option.value;
+            return (
+              <button
+                aria-checked={active}
+                className={cn(
+                  "inline-flex min-h-8 items-center rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed",
+                  active
+                    ? "bg-card text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                disabled={savingPrefs || !aboutInfo.autoCheckUpdates}
+                key={option.value}
+                onClick={() => {
+                  if (!active) {
+                    void applyUpdatePreferences({
+                      updateCheckIntervalMinutes: option.value,
+                    });
+                  }
+                }}
+                role="radio"
+                type="button"
+              >
+                {t(option.label)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Download Automatically */}
+      <label className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-4 py-3.5">
+        <span className="min-w-0 flex-1 text-left">
+          <span className="block text-sm font-medium text-foreground">
+            {t(m.autoDownloadLabel)}
+          </span>
+          <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+            {aboutInfo.autoDownloadUpdates
+              ? t(m.autoDownloadOnHint)
+              : t(m.autoDownloadOffHint)}
+          </span>
+        </span>
+        <input
+          aria-label={t(m.autoDownloadLabel)}
+          checked={aboutInfo.autoDownloadUpdates}
+          className="agent-connector-switch"
+          disabled={savingPrefs}
+          onChange={(event) =>
+            void applyUpdatePreferences({
+              autoDownloadUpdates: event.target.checked,
+            })
+          }
+          role="switch"
+          type="checkbox"
+        />
+      </label>
+
+      {/* Auto-install When Idle */}
+      <label className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-4 pt-3.5">
+        <span className="min-w-0 flex-1 text-left">
+          <span className="block text-sm font-medium text-foreground">
+            {t(m.autoInstallLabel)}
+          </span>
+          <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+            {t(m.autoInstallHint)}
+          </span>
+        </span>
+        <input
+          aria-label={t(m.autoInstallLabel)}
+          checked={aboutInfo.autoInstallUpdatesWhenIdle}
+          className="agent-connector-switch"
+          disabled={savingPrefs}
+          onChange={(event) =>
+            void applyUpdatePreferences({
+              autoInstallUpdatesWhenIdle: event.target.checked,
+            })
+          }
+          role="switch"
+          type="checkbox"
+        />
+      </label>
+    </>
+  ) : null;
+
   return (
-    <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-8">
+    <div
+      className={cn(
+        "mx-auto flex w-full max-w-(--app-settings-width) flex-col pb-8",
+        isEveryday ? "gap-4" : "gap-6",
+      )}
+    >
       <SettingsPageHeading description={t(m.description)} title={t(m.title)} />
 
       {/* Version & Live Update Hero */}
-      <section className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline">
+      <section
+        className={cn(
+          "rounded-2xl border border-border/70 bg-card shadow-outline",
+          isEveryday ? "p-5" : "p-6",
+        )}
+      >
         <div className="flex flex-col gap-4">
           <div className="flex min-w-0 items-start gap-3.5">
             <img
@@ -983,8 +1109,6 @@ export function AboutSettingsPage() {
               className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-4"
               data-testid="about-hero-actions"
             >
-              <AboutEvolutionAtlasButton />
-              <AboutWrappedButton />
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
@@ -1087,7 +1211,7 @@ export function AboutSettingsPage() {
                   loading={isCheckingUpdates}
                   onClick={() => void handleCheckForUpdates()}
                   size="compact"
-                  tone="secondary"
+                  tone="primary"
                 >
                   {!isCheckingUpdates ? (
                     <Icon icon={RefreshIcon} size={14} />
@@ -1131,8 +1255,6 @@ export function AboutSettingsPage() {
               className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-4"
               data-testid="about-hero-actions"
             >
-              <AboutEvolutionAtlasButton />
-              <AboutWrappedButton />
               <Button
                 data-testid="about-open-changelog"
                 onClick={() => {
@@ -1452,7 +1574,10 @@ export function AboutSettingsPage() {
       {hasFullDesktopAbout && aboutInfo ? (
         <section
           aria-labelledby={updatesHeadingId}
-          className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
+          className={cn(
+            "rounded-2xl border border-border/70 bg-card shadow-outline",
+            isEveryday ? "p-5" : "p-6",
+          )}
         >
           <h2
             className="text-sm font-medium text-foreground"
@@ -1535,113 +1660,8 @@ export function AboutSettingsPage() {
               />
             </label>
 
-            {/* Check Interval */}
-            <div
-              className={cn(
-                "flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between",
-                !aboutInfo.autoCheckUpdates && "opacity-60",
-              )}
-            >
-              <div className="min-w-0 flex-1">
-                <p
-                  className="text-sm font-medium text-foreground"
-                  id={intervalLabelId}
-                >
-                  {t(m.checkIntervalLabel)}
-                </p>
-                <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                  {aboutInfo.autoCheckUpdates
-                    ? t(m.checkIntervalHint)
-                    : t(m.checkIntervalDisabledHint)}
-                </p>
-              </div>
-              <div
-                aria-labelledby={intervalLabelId}
-                className="inline-flex shrink-0 flex-wrap items-center gap-1 self-start rounded-lg border border-border bg-muted p-1 sm:self-auto"
-                role="radiogroup"
-              >
-                {INTERVAL_OPTIONS.map((option) => {
-                  const active =
-                    aboutInfo.updateCheckIntervalMinutes === option.value;
-                  return (
-                    <button
-                      aria-checked={active}
-                      className={cn(
-                        "inline-flex min-h-8 items-center rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed",
-                        active
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                      disabled={savingPrefs || !aboutInfo.autoCheckUpdates}
-                      key={option.value}
-                      onClick={() => {
-                        if (!active) {
-                          void applyUpdatePreferences({
-                            updateCheckIntervalMinutes: option.value,
-                          });
-                        }
-                      }}
-                      role="radio"
-                      type="button"
-                    >
-                      {t(option.label)}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Download Automatically */}
-            <label className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-4 py-3.5">
-              <span className="min-w-0 flex-1 text-left">
-                <span className="block text-sm font-medium text-foreground">
-                  {t(m.autoDownloadLabel)}
-                </span>
-                <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                  {aboutInfo.autoDownloadUpdates
-                    ? t(m.autoDownloadOnHint)
-                    : t(m.autoDownloadOffHint)}
-                </span>
-              </span>
-              <input
-                aria-label={t(m.autoDownloadLabel)}
-                checked={aboutInfo.autoDownloadUpdates}
-                className="agent-connector-switch"
-                disabled={savingPrefs}
-                onChange={(event) =>
-                  void applyUpdatePreferences({
-                    autoDownloadUpdates: event.target.checked,
-                  })
-                }
-                role="switch"
-                type="checkbox"
-              />
-            </label>
-
-            {/* Auto-install When Idle */}
-            <label className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-4 pt-3.5">
-              <span className="min-w-0 flex-1 text-left">
-                <span className="block text-sm font-medium text-foreground">
-                  {t(m.autoInstallLabel)}
-                </span>
-                <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
-                  {t(m.autoInstallHint)}
-                </span>
-              </span>
-              <input
-                aria-label={t(m.autoInstallLabel)}
-                checked={aboutInfo.autoInstallUpdatesWhenIdle}
-                className="agent-connector-switch"
-                disabled={savingPrefs}
-                onChange={(event) =>
-                  void applyUpdatePreferences({
-                    autoInstallUpdatesWhenIdle: event.target.checked,
-                  })
-                }
-                role="switch"
-                type="checkbox"
-              />
-            </label>
+            {/* Check Interval, Auto-Download & Auto-Install (directly visible in Engineering; tucked under Advanced in Everyday so About stays < 950px) */}
+            {!isEveryday ? updatePolicyExtraRows : null}
           </div>
 
           {/* Collapsible Advanced Update Source */}
@@ -1650,6 +1670,11 @@ export function AboutSettingsPage() {
               {t(m.advancedSourceSummary)}
             </summary>
             <div className="mt-4 flex flex-col gap-4">
+              {isEveryday ? (
+                <div className="divide-y divide-border/60 border-b border-border/60 pb-2">
+                  {updatePolicyExtraRows}
+                </div>
+              ) : null}
               <form
                 className="flex flex-col gap-2"
                 onSubmit={(event) => {
@@ -1777,278 +1802,441 @@ export function AboutSettingsPage() {
         <DesktopUpdatesSettings />
       )}
 
-      {/* Diagnostics & Troubleshooting */}
-      <section
-        aria-labelledby={diagnosticsHeadingId}
-        className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
-      >
-        <div className="flex flex-col gap-1">
-          <h2
-            className="text-sm font-medium text-foreground"
-            id={diagnosticsHeadingId}
-          >
-            {t(m.diagnosticsHeading)}
-          </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            {t(m.diagnosticsDescription)}
-          </p>
-        </div>
-
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <SaveDiagnosticsButton tone="secondary" />
-          <Button
-            onClick={() => void handleCopySummary()}
-            size="compact"
-            tone="secondary"
-          >
-            <Icon
-              icon={copiedKey === "summary" ? Tick02Icon : Copy01Icon}
-              size={14}
-            />
-            <span>
-              {copiedKey === "summary" ? t(m.copied) : t(m.copySummary)}
-            </span>
-          </Button>
-          <Button
-            onClick={() => void handleReportProblem()}
-            size="compact"
-            tone="ghost"
-          >
-            <Icon icon={Bug01Icon} size={14} />
-            <span>{t(m.reportProblem)}</span>
-          </Button>
-        </div>
-
-        {reportFeedback ? (
-          <p className="mt-2.5 text-xs text-app-success" role="status">
-            {t(m.reportProblemCopied)}
-          </p>
-        ) : null}
-
-        <details className="mt-4 rounded-xl border border-border/70 bg-muted/25 px-4 py-3">
-          <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground hover:text-foreground">
-            {t(m.technicalDetailsSummary)}
+      {/* Diagnostics & Troubleshooting (collapsed in Everyday Mode for calm hierarchy) */}
+      {isEveryday ? (
+        <details
+          className="rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
+          data-testid="about-everyday-diagnostics-disclosure"
+        >
+          <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+            {t(dm.aboutDiagnosticsDisclosure)}
           </summary>
-          <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
-            {aboutInfo ? (
-              <>
-                <DiagnosticItem
-                  label={t(m.fieldShellVersion)}
-                  value={aboutInfo.shellVersion || t(m.notAvailable)}
+          <div className="mt-3">
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(m.diagnosticsDescription)}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <SaveDiagnosticsButton tone="secondary" />
+              <Button
+                onClick={() => void handleCopySummary()}
+                size="compact"
+                tone="secondary"
+              >
+                <Icon
+                  icon={copiedKey === "summary" ? Tick02Icon : Copy01Icon}
+                  size={14}
                 />
-                <DiagnosticItem
-                  label={t(m.fieldAppVersion)}
-                  value={aboutInfo.appVersion || t(m.notAvailable)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldChannel)}
-                  value={channelLabel}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldPlatform)}
-                  value={`${aboutInfo.platform ?? "—"} ${aboutInfo.arch ?? "—"} (${aboutInfo.osRelease ?? "—"})`}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldRuntimeVersions)}
-                  value={`${aboutInfo.electronVersion || "—"} / ${aboutInfo.nodeVersion || "—"} / ${aboutInfo.chromeVersion || "—"}`}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldBuildMode)}
-                  value={
-                    aboutInfo.isPackaged
-                      ? t(m.packagedBuildBadge)
-                      : t(m.devBuildBadge)
-                  }
-                />
-                <DiagnosticItem
-                  label={t(m.fieldServerMode)}
-                  value={
-                    aboutInfo.serverMode === "local"
-                      ? t(m.serverModeLocal)
-                      : t(m.serverModeRemote)
-                  }
-                />
-                <DiagnosticItem
-                  label={t(m.fieldServerUrl)}
-                  value={aboutInfo.serverUrl ?? t(m.notAvailable)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldComputerId)}
-                  value={aboutInfo.computerId ?? t(m.notAvailable)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldInstallId)}
-                  value={aboutInfo.installId ?? t(m.notAvailable)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldDaemonStatus)}
-                  value={formatDaemonStatus(
-                    aboutInfo.daemonRuntime ?? "",
-                    aboutInfo.daemonBridge ?? "",
-                    language,
-                    t,
-                  )}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldActiveRuns)}
-                  value={String(aboutInfo.activeOperations ?? 0)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldLastChecked)}
-                  value={
-                    formatTimestamp(updateDiagnostics?.lastCheckedAt, locale) ??
-                    t(m.notAvailable)
-                  }
-                />
-                <DiagnosticItem
-                  label={t(m.fieldLastSucceeded)}
-                  value={
-                    formatTimestamp(
-                      updateDiagnostics?.lastSucceededAt,
-                      locale,
-                    ) ?? t(m.notAvailable)
-                  }
-                />
-                <DiagnosticItem
-                  label={t(m.fieldLastManifest)}
-                  value={
-                    updateDiagnostics?.lastManifestUrl ??
-                    aboutInfo.updateFeedUrl ??
-                    t(m.notAvailable)
-                  }
-                />
-                <DiagnosticItem
-                  label={t(m.fieldConsecutiveFailures)}
-                  value={String(updateDiagnostics?.consecutiveFailures ?? 0)}
-                />
-                {updateDiagnostics?.lastError ? (
-                  <DiagnosticItem
-                    label={t(m.fieldLastError)}
-                    value={[
-                      formatLastErrorCategory(
-                        updateDiagnostics.lastErrorCategory,
-                        t,
-                      ),
-                      updateDiagnostics.lastHttpStatus !== undefined
-                        ? `HTTP ${updateDiagnostics.lastHttpStatus}`
-                        : undefined,
-                      updateDiagnostics.lastErrorHost,
-                      updateDiagnostics.lastError,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  />
-                ) : null}
-                {isRecord(updateDiagnostics?.lastUpdateInstall) ? (
-                  <DiagnosticItem
-                    label={t(m.fieldLastInstalled)}
-                    value={`${updateDiagnostics.lastUpdateInstall.version ?? "—"} (${
-                      formatTimestamp(
-                        updateDiagnostics.lastUpdateInstall.installedAt,
-                        locale,
-                      ) ??
-                      updateDiagnostics.lastUpdateInstall.installedAt ??
-                      t(m.notAvailable)
-                    })`}
-                  />
-                ) : null}
-              </>
-            ) : (
-              <>
-                <DiagnosticItem
-                  label={t(m.fieldBrowserOrigin)}
-                  value={browserOrigin || t(m.notAvailable)}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldBrowserLanguage)}
-                  value={language}
-                />
-                <DiagnosticItem
-                  label={t(m.fieldUserAgent)}
-                  value={
-                    typeof navigator !== "undefined"
-                      ? navigator.userAgent
-                      : t(m.notAvailable)
-                  }
-                />
-              </>
-            )}
-          </dl>
+                <span>
+                  {copiedKey === "summary" ? t(m.copied) : t(m.copySummary)}
+                </span>
+              </Button>
+              <Button
+                onClick={() => void handleReportProblem()}
+                size="compact"
+                tone="ghost"
+              >
+                <Icon icon={Bug01Icon} size={14} />
+                <span>{t(m.reportProblem)}</span>
+              </Button>
+            </div>
+            {reportFeedback ? (
+              <p className="mt-2.5 text-xs text-app-success" role="status">
+                {t(m.reportProblemCopied)}
+              </p>
+            ) : null}
+          </div>
         </details>
-      </section>
+      ) : (
+        <section
+          aria-labelledby={diagnosticsHeadingId}
+          className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
+        >
+          <div className="flex flex-col gap-1">
+            <h2
+              className="text-sm font-medium text-foreground"
+              id={diagnosticsHeadingId}
+            >
+              {t(m.diagnosticsHeading)}
+            </h2>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(m.diagnosticsDescription)}
+            </p>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <SaveDiagnosticsButton tone="secondary" />
+            <Button
+              onClick={() => void handleCopySummary()}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon
+                icon={copiedKey === "summary" ? Tick02Icon : Copy01Icon}
+                size={14}
+              />
+              <span>
+                {copiedKey === "summary" ? t(m.copied) : t(m.copySummary)}
+              </span>
+            </Button>
+            <Button
+              onClick={() => void handleReportProblem()}
+              size="compact"
+              tone="ghost"
+            >
+              <Icon icon={Bug01Icon} size={14} />
+              <span>{t(m.reportProblem)}</span>
+            </Button>
+          </div>
+
+          {reportFeedback ? (
+            <p className="mt-2.5 text-xs text-app-success" role="status">
+              {t(m.reportProblemCopied)}
+            </p>
+          ) : null}
+
+          <details className="mt-4 rounded-xl border border-border/70 bg-muted/25 px-4 py-3">
+            <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground hover:text-foreground">
+              {t(m.technicalDetailsSummary)}
+            </summary>
+            <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
+              {aboutInfo ? (
+                <>
+                  <DiagnosticItem
+                    label={t(m.fieldShellVersion)}
+                    value={aboutInfo.shellVersion || t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldAppVersion)}
+                    value={aboutInfo.appVersion || t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldChannel)}
+                    value={channelLabel}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldPlatform)}
+                    value={`${aboutInfo.platform ?? "—"} ${aboutInfo.arch ?? "—"} (${aboutInfo.osRelease ?? "—"})`}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldRuntimeVersions)}
+                    value={`${aboutInfo.electronVersion || "—"} / ${aboutInfo.nodeVersion || "—"} / ${aboutInfo.chromeVersion || "—"}`}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldBuildMode)}
+                    value={
+                      aboutInfo.isPackaged
+                        ? t(m.packagedBuildBadge)
+                        : t(m.devBuildBadge)
+                    }
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldServerMode)}
+                    value={
+                      aboutInfo.serverMode === "local"
+                        ? t(m.serverModeLocal)
+                        : t(m.serverModeRemote)
+                    }
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldServerUrl)}
+                    value={aboutInfo.serverUrl ?? t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldComputerId)}
+                    value={aboutInfo.computerId ?? t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldInstallId)}
+                    value={aboutInfo.installId ?? t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldDaemonStatus)}
+                    value={formatDaemonStatus(
+                      aboutInfo.daemonRuntime ?? "",
+                      aboutInfo.daemonBridge ?? "",
+                      language,
+                      t,
+                    )}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldActiveRuns)}
+                    value={String(aboutInfo.activeOperations ?? 0)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldLastChecked)}
+                    value={
+                      formatTimestamp(
+                        updateDiagnostics?.lastCheckedAt,
+                        locale,
+                      ) ?? t(m.notAvailable)
+                    }
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldLastSucceeded)}
+                    value={
+                      formatTimestamp(
+                        updateDiagnostics?.lastSucceededAt,
+                        locale,
+                      ) ?? t(m.notAvailable)
+                    }
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldLastManifest)}
+                    value={
+                      updateDiagnostics?.lastManifestUrl ??
+                      aboutInfo.updateFeedUrl ??
+                      t(m.notAvailable)
+                    }
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldConsecutiveFailures)}
+                    value={String(updateDiagnostics?.consecutiveFailures ?? 0)}
+                  />
+                  {updateDiagnostics?.lastError ? (
+                    <DiagnosticItem
+                      label={t(m.fieldLastError)}
+                      value={[
+                        formatLastErrorCategory(
+                          updateDiagnostics.lastErrorCategory,
+                          t,
+                        ),
+                        updateDiagnostics.lastHttpStatus !== undefined
+                          ? `HTTP ${updateDiagnostics.lastHttpStatus}`
+                          : undefined,
+                        updateDiagnostics.lastErrorHost,
+                        updateDiagnostics.lastError,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    />
+                  ) : null}
+                  {isRecord(updateDiagnostics?.lastUpdateInstall) ? (
+                    <DiagnosticItem
+                      label={t(m.fieldLastInstalled)}
+                      value={`${updateDiagnostics.lastUpdateInstall.version ?? "—"} (${
+                        formatTimestamp(
+                          updateDiagnostics.lastUpdateInstall.installedAt,
+                          locale,
+                        ) ??
+                        updateDiagnostics.lastUpdateInstall.installedAt ??
+                        t(m.notAvailable)
+                      })`}
+                    />
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <DiagnosticItem
+                    label={t(m.fieldBrowserOrigin)}
+                    value={browserOrigin || t(m.notAvailable)}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldBrowserLanguage)}
+                    value={language}
+                  />
+                  <DiagnosticItem
+                    label={t(m.fieldUserAgent)}
+                    value={
+                      typeof navigator !== "undefined"
+                        ? navigator.userAgent
+                        : t(m.notAvailable)
+                    }
+                  />
+                </>
+              )}
+            </dl>
+          </details>
+        </section>
+      )}
 
       {/* Directories & Data */}
-      <AboutDirectoriesSection
-        copiedKey={copiedKey}
-        headingId={pathsHeadingId}
-        onCopyPath={(key, value) => {
-          void copyText(value).then((ok) => {
-            if (ok) markCopied(`path:${key}`);
-          });
-        }}
-        onRevealPath={(key) => void handleRevealPath(key)}
-        pathError={pathError}
-        pathRows={pathRows}
-      />
+      {isEveryday ? (
+        pathRows.length > 0 ? (
+          <details
+            className="rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
+            data-testid="about-everyday-directories-disclosure"
+          >
+            <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+              {t(dm.aboutDirectoriesDisclosure)}
+            </summary>
+            <div className="mt-3">
+              <AboutDirectoriesSection
+                copiedKey={copiedKey}
+                headingId={pathsHeadingId}
+                onCopyPath={(key, value) => {
+                  void copyText(value).then((ok) => {
+                    if (ok) markCopied(`path:${key}`);
+                  });
+                }}
+                onRevealPath={(key) => void handleRevealPath(key)}
+                pathError={pathError}
+                pathRows={pathRows}
+              />
+            </div>
+          </details>
+        ) : null
+      ) : (
+        <AboutDirectoriesSection
+          copiedKey={copiedKey}
+          headingId={pathsHeadingId}
+          onCopyPath={(key, value) => {
+            void copyText(value).then((ok) => {
+              if (ok) markCopied(`path:${key}`);
+            });
+          }}
+          onRevealPath={(key) => void handleRevealPath(key)}
+          pathError={pathError}
+          pathRows={pathRows}
+        />
+      )}
 
-      {/* Open Source & Upstream Attribution (Modified Apache 2.0 §1(b)) */}
-      <UpstreamAttributionAboutCard onOpenLink={handleOpenLink} />
+      {/* Open Source, Upstream Attribution & Project Links */}
+      {isEveryday ? (
+        <details
+          className="rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
+          data-testid="about-everyday-links-disclosure"
+        >
+          <summary className="cursor-pointer select-none text-sm font-medium text-foreground">
+            {t(dm.aboutLinksAndLicenseDisclosure)}
+          </summary>
+          <div className="mt-4 flex flex-col gap-4">
+            <UpstreamAttributionAboutCard onOpenLink={handleOpenLink} />
+            <section
+              aria-labelledby={linksHeadingId}
+              className="rounded-2xl border border-border/70 bg-card p-5 shadow-outline"
+            >
+              <h2
+                className="text-sm font-medium text-foreground"
+                id={linksHeadingId}
+              >
+                {t(m.linksHeading)}
+              </h2>
+              <div className="mt-3 divide-y divide-border/60">
+                <div className="flex flex-col gap-2 pb-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-foreground">
+                      {t(m.linkGitHub)}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.linkGitHubHint)}
+                    </p>
+                  </div>
+                  <Button
+                    aria-label={t(aboutActionMessages.openProjectRepo, {
+                      target: t(m.linkGitHub),
+                    })}
+                    onClick={() => void handleOpenLink("repo", GITHUB_REPO_URL)}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <span>{t(m.open)}</span>
+                    <Icon icon={ArrowUpRight01Icon} size={13} />
+                  </Button>
+                </div>
+                <div className="flex flex-col gap-2 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-foreground">
+                      {t(m.linkReleases)}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {t(m.linkReleasesHint)}
+                    </p>
+                  </div>
+                  <Button
+                    aria-label={t(aboutActionMessages.open, {
+                      target: t(m.linkReleases),
+                    })}
+                    onClick={() =>
+                      void handleOpenLink("releases", GITHUB_RELEASES_URL)
+                    }
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <span>{t(m.open)}</span>
+                    <Icon icon={ArrowUpRight01Icon} size={13} />
+                  </Button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </details>
+      ) : (
+        <>
+          <UpstreamAttributionAboutCard onOpenLink={handleOpenLink} />
 
-      {/* Project & Links */}
-      <section
-        aria-labelledby={linksHeadingId}
-        className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
+          <section
+            aria-labelledby={linksHeadingId}
+            className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline"
+          >
+            <h2
+              className="text-sm font-medium text-foreground"
+              id={linksHeadingId}
+            >
+              {t(m.linksHeading)}
+            </h2>
+            <div className="mt-4 divide-y divide-border/60">
+              <div className="flex flex-col gap-2 pb-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">
+                    {t(m.linkGitHub)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.linkGitHubHint)}
+                  </p>
+                </div>
+                <Button
+                  aria-label={t(aboutActionMessages.openProjectRepo, {
+                    target: t(m.linkGitHub),
+                  })}
+                  onClick={() => void handleOpenLink("repo", GITHUB_REPO_URL)}
+                  size="compact"
+                  tone="secondary"
+                >
+                  <span>{t(m.open)}</span>
+                  <Icon icon={ArrowUpRight01Icon} size={13} />
+                </Button>
+              </div>
+              <div className="flex flex-col gap-2 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">
+                    {t(m.linkReleases)}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(m.linkReleasesHint)}
+                  </p>
+                </div>
+                <Button
+                  aria-label={t(aboutActionMessages.open, {
+                    target: t(m.linkReleases),
+                  })}
+                  onClick={() =>
+                    void handleOpenLink("releases", GITHUB_RELEASES_URL)
+                  }
+                  size="compact"
+                  tone="secondary"
+                >
+                  <span>{t(m.open)}</span>
+                  <Icon icon={ArrowUpRight01Icon} size={13} />
+                </Button>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* Low-emphasis secondary Explore footer row */}
+      <footer
+        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-border/60 bg-card/60 px-5 py-3"
+        data-testid="about-explore-footer"
       >
-        <h2 className="text-sm font-medium text-foreground" id={linksHeadingId}>
-          {t(m.linksHeading)}
-        </h2>
-        <div className="mt-4 divide-y divide-border/60">
-          <div className="flex flex-col gap-2 pb-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-foreground">
-                {t(m.linkGitHub)}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {t(m.linkGitHubHint)}
-              </p>
-            </div>
-            <Button
-              aria-label={t(aboutActionMessages.openProjectRepo, {
-                target: t(m.linkGitHub),
-              })}
-              onClick={() => void handleOpenLink("repo", GITHUB_REPO_URL)}
-              size="compact"
-              tone="secondary"
-            >
-              <span>{t(m.open)}</span>
-              <Icon icon={ArrowUpRight01Icon} size={13} />
-            </Button>
-          </div>
-          <div className="flex flex-col gap-2 pt-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-foreground">
-                {t(m.linkReleases)}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {t(m.linkReleasesHint)}
-              </p>
-            </div>
-            <Button
-              aria-label={t(aboutActionMessages.open, {
-                target: t(m.linkReleases),
-              })}
-              onClick={() =>
-                void handleOpenLink("releases", GITHUB_RELEASES_URL)
-              }
-              size="compact"
-              tone="secondary"
-            >
-              <span>{t(m.open)}</span>
-              <Icon icon={ArrowUpRight01Icon} size={13} />
-            </Button>
-          </div>
+        <span className="text-xs font-medium text-muted-foreground">
+          {t(dm.aboutExploreHeading)}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <AboutEvolutionAtlasButton />
+          <AboutWrappedButton />
         </div>
-      </section>
+      </footer>
       {changelogOpen ? (
         <Suspense fallback={null}>
           <LazyAboutChangelogDialog

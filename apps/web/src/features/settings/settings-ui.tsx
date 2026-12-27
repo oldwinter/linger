@@ -179,11 +179,14 @@ export function SettingsCard({
 /**
  * A card row with an optional selector, icon, label and description
  * left of its control, and an optional `footer` below for notes, meters and
- * errors. The row is at least 56px tall however its control is sized.
+ * errors. Compact controls (switches, short buttons, compact selects) stay
+ * inline on the right on mobile (`390px` HIG) while wide controls wrap cleanly
+ * onto a second line.
  */
 export function SettingRow({
   children,
   className,
+  controlLayout = "auto",
   description,
   footer,
   label,
@@ -191,6 +194,7 @@ export function SettingRow({
   selector,
   ...props
 }: ComponentProps<"div"> & {
+  controlLayout?: "auto" | "stacked";
   description?: ReactNode;
   footer?: ReactNode;
   label: ReactNode;
@@ -199,8 +203,21 @@ export function SettingRow({
 }) {
   return (
     <div {...props} className={cn("px-4 py-3", className)}>
-      <div className="flex min-h-8 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+      <div
+        className={cn(
+          "flex min-h-8 gap-x-3 gap-y-2.5",
+          controlLayout === "stacked"
+            ? "flex-col sm:flex-row sm:items-center sm:justify-between"
+            : "flex-wrap items-center justify-between sm:flex-nowrap",
+        )}
+        data-setting-row-layout={controlLayout}
+      >
+        <div
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-3",
+            controlLayout === "auto" ? "basis-44" : undefined,
+          )}
+        >
           {selector}
           {leading ? (
             <span className="flex size-8 shrink-0 items-center justify-center text-foreground/70">
@@ -219,12 +236,7 @@ export function SettingRow({
           </div>
         </div>
         {children ? (
-          <div
-            className={cn(
-              "flex min-w-0 max-w-full shrink-0 items-center gap-2",
-              selector ? "max-sm:justify-end" : undefined,
-            )}
-          >
+          <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-2">
             {children}
           </div>
         ) : null}

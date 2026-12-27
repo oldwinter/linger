@@ -1,10 +1,12 @@
 package lingerpack
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 )
@@ -12,6 +14,7 @@ import (
 type piiRule struct {
 	name        string
 	pattern     *regexp.Regexp
+	findSpans   func(text string) [][2]int
 	replacement string
 }
 
@@ -25,13 +28,15 @@ var lingerPackPIIRules = []piiRule{
 		replacement: "[REDACTED:linger_internal_token]",
 	},
 	{
-		name:        "host_path_unix",
-		pattern:     regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s"'` + "`" + `<>)\],;]+)*`),
+		// Evaluate Windows paths before Unix paths so slash-normalized drive
+		// paths like c:/users/alice/.env redact the drive prefix too.
+		name:        "host_path_windows",
+		findSpans:   findWindowsHostPathSpans,
 		replacement: "[REDACTED:host_path]",
 	},
 	{
-		name:        "host_path_windows",
-		pattern:     regexp.MustCompile(`[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?:\\[^\s"'` + "`" + `<>)\],;]+)*`),
+		name:        "host_path_unix",
+		findSpans:   findUnixHostPathSpans,
 		replacement: "[REDACTED:host_path]",
 	},
 	{
@@ -49,6 +54,72 @@ var lingerPackPIIRules = []piiRule{
 		pattern:     regexp.MustCompile(`\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b`),
 		replacement: "[REDACTED:private_ip]",
 	},
+}
+
+func (r piiRule) matchSpans(text string) [][2]int {
+	if r.findSpans != nil {
+		return r.findSpans(text)
+	}
+	raw := r.pattern.FindAllStringIndex(text, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	spans := make([][2]int, len(raw))
+	for i, loc := range raw {
+		spans[i] = [2]int{loc[0], loc[1]}
+	}
+	return spans
+}
+
+func coalesceSpans(spans [][2]int) [][2]int {
+	if len(spans) <= 1 {
+		return spans
+	}
+	sortedAndDisjoint := true
+	for i := 1; i < len(spans); i++ {
+		if spans[i][0] < spans[i-1][1] || spans[i][0] < spans[i-1][0] {
+			sortedAndDisjoint = false
+			break
+		}
+	}
+	if sortedAndDisjoint {
+		return spans
+	}
+	ordered := slices.Clone(spans)
+	slices.SortFunc(ordered, func(a, b [2]int) int {
+		if a[0] != b[0] {
+			return a[0] - b[0]
+		}
+		return a[1] - b[1]
+	})
+	merged := make([][2]int, 0, len(ordered))
+	for _, sp := range ordered {
+		if n := len(merged); n > 0 && sp[0] < merged[n-1][1] {
+			if sp[1] > merged[n-1][1] {
+				merged[n-1][1] = sp[1]
+			}
+			continue
+		}
+		merged = append(merged, sp)
+	}
+	return merged
+}
+
+func replaceSpans(text string, spans [][2]int, replacement string) (string, int) {
+	merged := coalesceSpans(spans)
+	if len(merged) == 0 {
+		return text, 0
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	cursor := 0
+	for _, sp := range merged {
+		sb.WriteString(text[cursor:sp[0]])
+		sb.WriteString(replacement)
+		cursor = sp[1]
+	}
+	sb.WriteString(text[cursor:])
+	return sb.String(), len(merged)
 }
 
 // RedactionEntry summarizes sanitized spans in one declarative field without
@@ -153,15 +224,28 @@ func redactFieldString(fieldPath, value string) (string, RedactionEntry) {
 	}
 
 	// Stage 2: LingerPack-specific host paths, emails, private hosts/IPs, and
-	// internal daemon/gateway context tokens.
-	for _, rule := range lingerPackPIIRules {
-		matches := rule.pattern.FindAllStringIndex(cur, -1)
-		if len(matches) == 0 {
-			continue
+	// internal daemon/gateway context tokens. Iterate up to a bounded fixed
+	// point so redacting a private host/IP inside a URL exposes and redacts any
+	// trailing /users/... or /home/... path cleanly on the next pass.
+	const maxRedactionPasses = 3
+	for range maxRedactionPasses {
+		passRedactions := 0
+		for _, rule := range lingerPackPIIRules {
+			spans := rule.matchSpans(cur)
+			if len(spans) == 0 {
+				continue
+			}
+			var count int
+			cur, count = replaceSpans(cur, spans, rule.replacement)
+			if count > 0 {
+				ruleSet[rule.name] = struct{}{}
+				totalCount += count
+				passRedactions += count
+			}
 		}
-		cur = rule.pattern.ReplaceAllString(cur, rule.replacement)
-		ruleSet[rule.name] = struct{}{}
-		totalCount += len(matches)
+		if passRedactions == 0 {
+			break
+		}
 	}
 
 	rules := make([]string, 0, len(ruleSet))
@@ -195,7 +279,7 @@ func ScanPack(pack Pack) []ResidualFinding {
 			})
 		}
 		for _, rule := range lingerPackPIIRules {
-			if rule.pattern.MatchString(value) {
+			if len(rule.matchSpans(value)) > 0 {
 				findings = append(findings, ResidualFinding{
 					FieldPath: fieldPath,
 					Rule:      rule.name,
@@ -251,28 +335,73 @@ func VerifyZeroSecrets(pack Pack) ([]ResidualFinding, error) {
 	return findings, nil
 }
 
-// ScanPackJSON audits raw serialized .lingerpack.json bytes using both
-// agentpackage.ScanContent and LingerPack's PII/path/token rules.
+// ScanPackJSON audits raw serialized .lingerpack.json bytes (plus decoded JSON
+// string tokens when valid JSON is present) using both agentpackage.ScanContent
+// and LingerPack's PII/path/token rules.
 func ScanPackJSON(raw []byte) []ResidualFinding {
 	text := string(raw)
 	findings := make([]ResidualFinding, 0)
+	seenRules := make(map[string]struct{})
 
-	for _, f := range agentpackage.ScanContent("pack.lingerpack.json", text) {
-		findings = append(findings, ResidualFinding{
-			FieldPath: f.File,
-			Rule:      f.Rule,
-			Line:      f.Line,
-		})
-	}
-	for _, rule := range lingerPackPIIRules {
-		if rule.pattern.MatchString(text) {
+	scanText := func(candidate string) {
+		if candidate == "" {
+			return
+		}
+		for _, f := range agentpackage.ScanContent("pack.lingerpack.json", candidate) {
+			if _, dup := seenRules[f.Rule]; dup {
+				continue
+			}
+			seenRules[f.Rule] = struct{}{}
 			findings = append(findings, ResidualFinding{
-				FieldPath: "pack.lingerpack.json",
-				Rule:      rule.name,
+				FieldPath: f.File,
+				Rule:      f.Rule,
+				Line:      f.Line,
 			})
+		}
+		for _, rule := range lingerPackPIIRules {
+			if _, dup := seenRules[rule.name]; dup {
+				continue
+			}
+			if len(rule.matchSpans(candidate)) > 0 {
+				seenRules[rule.name] = struct{}{}
+				findings = append(findings, ResidualFinding{
+					FieldPath: "pack.lingerpack.json",
+					Rule:      rule.name,
+				})
+			}
+		}
+	}
+
+	scanText(text)
+	// Only decode JSON string tokens when raw bytes actually contain a
+	// backslash escape; unescaped strings are already present verbatim in text.
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		if decoded := extractJSONStringText(raw); decoded != "" && decoded != text {
+			scanText(decoded)
 		}
 	}
 	return findings
+}
+
+func extractJSONStringText(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var sb strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		s, ok := tok.(string)
+		if !ok || s == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(s)
+	}
+	return sb.String()
 }
 
 func clonePack(in Pack) Pack {

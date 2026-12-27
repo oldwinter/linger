@@ -79,13 +79,13 @@ describe("panel-width clamping and laptop auto-collapse [eae1b7708]", () => {
     );
   });
 
-  it("auto-collapses room list strictly for finite widths in [1120, 1360)", () => {
+  it("auto-collapses room list strictly for finite widths in [1120, 1520)", () => {
     fc.assert(
       fc.property(numericOrNonFiniteArb, (viewportWidth) => {
         const expected =
           Number.isFinite(viewportWidth) &&
-          viewportWidth >= 1120 &&
-          viewportWidth < 1360;
+          viewportWidth >= PANEL_SIDEBAR_OVERLAY_BREAKPOINT &&
+          viewportWidth < PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT;
         expect(shouldAutoCollapseRoomList(viewportWidth)).toBe(expected);
       }),
       { numRuns: 150 },

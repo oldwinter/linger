@@ -60,6 +60,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
@@ -94,6 +95,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"golang.org/x/sync/singleflight"
 )
 
 const presentationSequenceBatchSize = 100
@@ -137,6 +139,7 @@ type App struct {
 	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	sessionLoaderOverride           func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
+	roomParticipationLookup         func(context.Context, string, []string) map[string]bool
 	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
 	liveReplyRoomGetter             func(context.Context, string) (string, error)
 	workerContext                   context.Context
@@ -171,10 +174,13 @@ type App struct {
 	// Soniox alone and the local speech routes answer unavailable.
 	voiceLocalSpeech bool
 	// webSearch runs the Agents' web searches with the saved keys.
-	webSearch      *websearch.Service
-	activity       localActivity
-	runtimeModules localRuntimeModules
-	airgapSyncSeq  atomic.Uint64
+	webSearch                *websearch.Service
+	activity                 localActivity
+	runtimeModules           localRuntimeModules
+	airgapSyncSeq            atomic.Uint64
+	nodeServicesLoopbackOnce sync.Once
+	nodeServicesLoopbackHTTP atomic.Pointer[http.Client]
+	airgapGetFlight          singleflight.Group
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key
@@ -299,6 +305,7 @@ type App struct {
 	agentMessages              *agentmessages.Service
 	canvas                     *agentconnectedapps.Canvas
 	mailCanvas                 *mailcanvas.Service
+	meetingWorkspace           *meetingworkspace.Service
 	voice                      *voice.Service
 	agentCredentials           *agentcredential.Service
 	tracking                   *reminder.TrackingService
@@ -793,6 +800,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerMobile(cfg.Mobile)
+	a.registerMeetingWorkspace()
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
 		return err
@@ -996,7 +1004,7 @@ func (a *App) registerVoiceService() {
 	a.voice = voice.New(voice.Deps{
 		Pool: a.pool, Artifacts: a.artifacts, Documents: a.documents, DocumentComments: a.documentComments, Collaboration: a.collaboration,
 		Canvas: a.canvas, AgentConnectedApps: a.agentConnectedApps, Agents: a.agents, Reminders: a.reminders, WorkItems: a.workItems, TypedCards: a.typedCards,
-		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
+		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, MeetingWorkspace: a.meetingWorkspace, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
 	})
 }
 
@@ -1040,6 +1048,7 @@ func (a *App) closeBuilt() {
 	if a.enterprise != nil {
 		a.enterprise.Close()
 	}
+	a.closeNodeServicesLoopbackClient()
 	a.pool.Close()
 }
 
@@ -1440,6 +1449,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.crew != nil {
 				a.crew.Close()
 			}
+			a.closeNodeServicesLoopbackClient()
 			if a.pool != nil {
 				a.pool.Close()
 			}

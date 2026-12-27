@@ -43,6 +43,8 @@ import {
   FEATURE_HERDR_CORE_SEARCH_V1,
   FEATURE_HERDR_CORE_SLEEP_V1,
   HerdrCoreUxV3Service,
+  hasActiveTerminalChild,
+  isValidSafeSessionId,
   resolveReopenArgv,
   VALID_ARCHIVE_ID_RE,
 } from "./ux-v3.js";
@@ -1619,7 +1621,7 @@ export class HerdrCoreLocalBridge {
         const terminals = filterTerminalsList(enrichedTerminals, query).map(
           (term) => this.#uxV3.enrichTerminal(term),
         );
-        this.#uxV3.indexLiveTerminals(terminals);
+        this.#uxV3.indexLiveTerminals(enrichedTerminals);
         writeJson(
           res,
           200,
@@ -2948,25 +2950,66 @@ export class HerdrCoreLocalBridge {
         );
         return true;
       }
+      const reqName =
+        typeof body.data.name === "string" ? body.data.name.trim() : "";
+      const reqTitle =
+        typeof body.data.title === "string" ? body.data.title.trim() : "";
+      const reqPreview =
+        typeof body.data.preview === "string" ? body.data.preview.trim() : "";
+      const reqAgent =
+        typeof body.data.agent === "string" ? body.data.agent.trim() : "";
+      const reqSessionId =
+        typeof body.data.session_id === "string"
+          ? body.data.session_id.trim()
+          : "";
+      const reqCwd =
+        typeof body.data.cwd === "string" ? body.data.cwd.trim() : "";
+      const reqResumeCmd =
+        typeof body.data.resume_cmd === "string"
+          ? body.data.resume_cmd.trim()
+          : "";
+      // The Web archive action sends terminal metadata only. Capture the
+      // active session once instead of consulting the live pane during replay.
+      const page =
+        (!reqSessionId || !reqPreview || !reqAgent) &&
+        (!reqSessionId || isValidSafeSessionId(reqSessionId))
+          ? await fetchConversationV2FromDaemon(
+              { address, limit: 10 },
+              this.#options.requestDaemon,
+            )
+          : undefined;
+      let capturedPreview = "";
+      if (page?.supported && Array.isArray(page.items)) {
+        for (let i = page.items.length - 1; i >= 0; i -= 1) {
+          const item = page.items[i] as { text?: unknown } | undefined;
+          if (typeof item?.text === "string" && item.text.trim()) {
+            capturedPreview = item.text.trim();
+            break;
+          }
+        }
+      }
+      const capturedSessionId =
+        page?.supported &&
+        typeof page.session_id === "string" &&
+        isValidSafeSessionId(page.session_id.trim())
+          ? page.session_id.trim()
+          : "";
+      const capturedAgent =
+        page?.supported && typeof page.agent === "string"
+          ? page.agent.trim()
+          : "";
+      const preview = reqPreview || capturedPreview;
+      const agent = reqAgent || capturedAgent;
+      const sessionId = reqSessionId || capturedSessionId;
       const created = await this.#uxV3.createArchive({
         address,
-        ...(typeof body.data.name === "string" ? { name: body.data.name } : {}),
-        ...(typeof body.data.title === "string"
-          ? { title: body.data.title }
-          : {}),
-        ...(typeof body.data.preview === "string"
-          ? { preview: body.data.preview }
-          : {}),
-        ...(typeof body.data.agent === "string"
-          ? { agent: body.data.agent }
-          : {}),
-        ...(typeof body.data.session_id === "string"
-          ? { session_id: body.data.session_id }
-          : {}),
-        ...(typeof body.data.cwd === "string" ? { cwd: body.data.cwd } : {}),
-        ...(typeof body.data.resume_cmd === "string"
-          ? { resume_cmd: body.data.resume_cmd }
-          : {}),
+        ...(reqName ? { name: reqName } : {}),
+        ...(reqTitle ? { title: reqTitle } : {}),
+        ...(preview ? { preview } : {}),
+        ...(agent ? { agent } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(reqCwd ? { cwd: reqCwd } : {}),
+        ...(reqResumeCmd ? { resume_cmd: reqResumeCmd } : {}),
       });
       if (!created.ok) {
         writeError(res, 400, "INVALID_REQUEST", created.message, extraHeaders);
@@ -2988,7 +3031,18 @@ export class HerdrCoreLocalBridge {
         return true;
       }
       const limit = parsePositiveInt(query.get("limit"), 60, 1, 200);
-      const page = await this.#uxV3.getArchiveConversation(id, limit);
+      const before = parseOptionalNonNegativeInt(query.get("before"));
+      if (before === null) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "before must be a non-negative integer.",
+          extraHeaders,
+        );
+        return true;
+      }
+      const page = await this.#uxV3.getArchiveConversation(id, limit, before);
       if (!page) {
         writeError(
           res,
@@ -3056,17 +3110,42 @@ export class HerdrCoreLocalBridge {
         );
         return true;
       }
-      const { target } = await this.#resolveDialTarget();
-      const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
-        target,
-        "terminal.run",
-        {
-          cwd: validCwd,
-          ...(reopenArgv.argv ? { argv: reopenArgv.argv } : {}),
-          ...(entry.name ? { name: entry.name } : {}),
-          labels: { "linger.reopened_from": entry.id },
-        },
-      );
+      const { target, detection } = await this.#resolveDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        writeError(
+          res,
+          503,
+          "HERDR_CORE_UNAVAILABLE",
+          detection.installed
+            ? "herdr-core is installed but not running."
+            : detection.installHint,
+          extraHeaders,
+        );
+        return true;
+      }
+      let created: HerdrCoreTerminal;
+      try {
+        created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+          target,
+          "terminal.run",
+          {
+            cwd: validCwd,
+            ...(reopenArgv.argv ? { argv: reopenArgv.argv } : {}),
+            ...(entry.name ? { name: entry.name } : {}),
+            labels: { "linger.reopened_from": entry.id },
+          },
+        );
+      } catch (error) {
+        const mapped = mapRpcError(error);
+        writeError(
+          res,
+          mapped.status,
+          mapped.code,
+          mapped.message,
+          extraHeaders,
+        );
+        return true;
+      }
       writeJson(
         res,
         200,
@@ -3239,10 +3318,23 @@ export class HerdrCoreLocalBridge {
         return true;
       }
       const branchId = `br-${randomBytes(8).toString("hex")}`;
-      let newAddress = "";
+
+      const { target, detection } = await this.#resolveDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        writeError(
+          res,
+          503,
+          "HERDR_CORE_UNAVAILABLE",
+          detection.installed
+            ? "herdr-core is installed but not running."
+            : detection.installHint,
+          extraHeaders,
+        );
+        return true;
+      }
+      let created: HerdrCoreTerminal;
       try {
-        const { target } = await this.#resolveDialTarget();
-        const created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+        created = await callHerdrCoreRpc<HerdrCoreTerminal>(
           target,
           "terminal.run",
           {
@@ -3254,10 +3346,18 @@ export class HerdrCoreLocalBridge {
             },
           },
         );
-        newAddress = created.address;
-      } catch {
-        // Allow non-destructive metadata response when hc server is not running in isolated tests.
+      } catch (error) {
+        const mapped = mapRpcError(error);
+        writeError(
+          res,
+          mapped.status,
+          mapped.code,
+          mapped.message,
+          extraHeaders,
+        );
+        return true;
       }
+      const newAddress = created.address;
       writeJson(
         res,
         200,
@@ -3653,24 +3753,11 @@ export class HerdrCoreLocalBridge {
             cwd: t.cwd,
             agent: t.status?.app ?? "",
             lastActivityMs: t.status_ms ?? t.created_ms ?? 0,
-            isWorking: terminalStatusWord(t) === "working",
-            isViewed: this.#uxV3.isViewed(t.address),
-            hasChildProcess: Boolean(
-              t.foreground?.pid &&
-              t.pid &&
-              t.foreground.pid !== t.pid &&
-              t.foreground.name &&
-              ![
-                "sh",
-                "zsh",
-                "bash",
-                "fish",
-                "claude",
-                "codex",
-                "pi",
-                "omp",
-              ].includes(t.foreground.name.toLowerCase()),
+            isWorking: ["working", "blocked"].includes(
+              terminalStatusWord(t) ?? "",
             ),
+            isViewed: this.#uxV3.isViewed(t.address),
+            hasChildProcess: hasActiveTerminalChild(t),
           }));
         await this.#uxV3.evaluateIdleSleepTick(candidates, {
           sendGracefulExit: async (address, agent) => {
@@ -3701,19 +3788,46 @@ export class HerdrCoreLocalBridge {
           terminals,
         );
         if (victim) {
-          await this.#uxV3.createArchive({
+          const current = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.get",
+            { terminal: victim.address },
+            2000,
+          );
+          if (
+            current.address !== victim.address ||
+            current.created_ms !== victim.created_ms ||
+            current.state !== "live" ||
+            ["working", "blocked"].includes(
+              terminalStatusWord(current) ?? "",
+            ) ||
+            hasActiveTerminalChild(current) ||
+            !this.#uxV3.isSleeping(victim.address) ||
+            this.#uxV3.isViewed(victim.address)
+          )
+            return;
+          const saved = await this.#uxV3.createArchive({
             address: victim.address,
             ...(victim.name ? { name: victim.name } : {}),
             ...(victim.title ? { title: victim.title } : {}),
             cwd: victim.cwd,
             labels: victim.labels,
           });
+          if (
+            !saved.ok ||
+            !this.#server ||
+            !(await this.#uxV3.getSleepSettings())
+              .pty_emergency_archive_enabled ||
+            !this.#uxV3.isSleeping(victim.address) ||
+            this.#uxV3.isViewed(victim.address)
+          )
+            return;
           await callHerdrCoreRpc(
             target,
             "terminal.kill",
             { terminal: victim.address },
             2_000,
-          ).catch(() => undefined);
+          );
           await callHerdrCoreRpc(
             target,
             "terminal.rm",

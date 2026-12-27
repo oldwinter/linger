@@ -617,22 +617,22 @@ describe("prompt projection, media fallbacks, filtering, Unicode safety, and rel
   });
 });
 
-describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, and error boundary resilience", () => {
-  it("hides the rail when prompts < 3, mounts with #1935 spotlight when >= 3 (side chats included)", async () => {
+describe("RoomChat threshold (< 8 hidden vs >= 8 visible), spotlight isolation, and error boundary resilience", () => {
+  it("hides the rail when prompts < 8, mounts with #1935 spotlight when >= 8 (side chats included)", async () => {
     installViewportMatchMedia(1280);
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
     const roomId = "room-all";
 
-    // Case 1: Only 2 human prompts -> rail stays completely absent
-    const twoTurns = makeConversationTurns(2).map((m) => ({
+    // Case 1: 7 human prompts (< 8) -> rail stays completely absent so short chats stay clean
+    const sevenTurns = makeConversationTurns(7).map((m) => ({
       ...m,
       author: { ...m.author, tenant_id: tenantId },
       room_id: roomId,
       tenant_id: tenantId,
     }));
     runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
-      items: twoTurns,
+      items: sevenTurns,
       page: { has_more: false },
     }));
 
@@ -663,15 +663,15 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       </QueryClientProvider>,
     );
 
-    await screen.findByText(/User prompt number 2/);
+    await screen.findByText(/User prompt number 7/);
     expect(screen.queryByTestId("chat-history-rail")).toBeNull();
     expect(screen.queryByTestId("chat-history-rail-mobile-trigger")).toBeNull();
     unmount();
     queryClient1.clear();
 
-    // Case 2: Side chat room with 4 user prompts -> lazy rail mounts and triggers #1935 spotlight on jump
+    // Case 2: Side chat room with 8 user prompts -> lazy rail mounts and triggers #1935 spotlight on jump
     const sideRoomId = "room-side-branch-1";
-    const fourTurns = makeConversationTurns(4).map((m) => ({
+    const eightTurns = makeConversationTurns(8).map((m) => ({
       ...m,
       author: { ...m.author, tenant_id: tenantId },
       room_id: sideRoomId,
@@ -682,9 +682,9 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       description: "Branch chat",
       id: sideRoomId,
       kind: "direct",
-      latest_room_seq: fourTurns.length,
+      latest_room_seq: eightTurns.length,
       name: "Branch Exploration",
-      read_through_room_seq: fourTurns.length,
+      read_through_room_seq: eightTurns.length,
       side_chat_of_room_id: roomId,
       tenant_id: tenantId,
       updated_at: "2026-12-23T10:10:00Z",
@@ -694,7 +694,7 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       page: { has_more: false },
     }));
     runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
-      items: fourTurns,
+      items: eightTurns,
       page: { has_more: false },
     }));
 
@@ -731,7 +731,7 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       );
 
       const rail = await screen.findByTestId("chat-history-rail");
-      expect(rail.querySelectorAll("[data-tick-message-id]")).toHaveLength(4);
+      expect(rail.querySelectorAll("[data-tick-message-id]")).toHaveLength(8);
 
       // Open via Cmd+Alt+O, click first prompt -> spotlight activates + return capsule portals to footer slot!
       fireEvent.keyDown(window, {
@@ -742,7 +742,7 @@ describe("RoomChat threshold (< 3 hidden vs >= 3 visible), spotlight isolation, 
       });
       const popover = await screen.findByTestId("chat-history-rail-popover");
       const options = popover.querySelectorAll('[role="option"]');
-      expect(options).toHaveLength(4);
+      expect(options).toHaveLength(8);
 
       fireEvent.click(options[0]!);
       await waitFor(() => {

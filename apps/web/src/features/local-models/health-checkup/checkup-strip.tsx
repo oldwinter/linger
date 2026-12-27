@@ -1,6 +1,6 @@
 import { RotateLeft01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -89,6 +89,9 @@ export function LocalModelCheckupStrip({
   const [rollbackConflict, setRollbackConflict] =
     useState<CheckupConflictInfo | null>(null);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const runInFlightRef = useRef(false);
+  const snoozeInFlightRef = useRef(false);
+  const rollbackInFlightRef = useRef(false);
 
   const modalOpen = controlledOpen ?? uncontrolledOpen;
   function setModalOpen(next: boolean) {
@@ -104,6 +107,9 @@ export function LocalModelCheckupStrip({
   const runMutation = useMutation({
     mutationFn: () =>
       runLocalHealthCheckup(client, tenantId, computerId, { force: true }),
+    onSettled: () => {
+      runInFlightRef.current = false;
+    },
     onSuccess: (response) => {
       queryClient.setQueryData(
         localHealthCheckupQueryKey(tenantId, computerId),
@@ -121,6 +127,9 @@ export function LocalModelCheckupStrip({
         report_id: reportId,
         snooze_days: 7,
       }),
+    onSettled: () => {
+      snoozeInFlightRef.current = false;
+    },
     onSuccess: () => {
       showToast({ message: t(m.snoozeSuccessToast), tone: "neutral" });
       void invalidateLocalHealthQueries(queryClient, tenantId, computerId);
@@ -138,16 +147,25 @@ export function LocalModelCheckupStrip({
     onMutate: () => {
       setRollbackError(null);
     },
+    onSettled: () => {
+      rollbackInFlightRef.current = false;
+    },
     onSuccess: (response) => {
       setRollbackConflict(null);
       setRollbackError(null);
       setRollbackSnapshotId(null);
+      const skippedKeys = Array.isArray(response?.skipped_keys)
+        ? response.skipped_keys
+        : [];
+      const restoredKeys = Array.isArray(response?.restored_keys)
+        ? response.restored_keys
+        : [];
       showToast({
         message:
-          response.skipped_keys.length > 0
+          skippedKeys.length > 0
             ? t(m.rollbackPartialToast, {
-                restored: response.restored_keys.length,
-                skipped: response.skipped_keys.length,
+                restored: restoredKeys.length,
+                skipped: skippedKeys.length,
               })
             : t(m.rollbackSuccessToast),
         tone: "success",
@@ -186,18 +204,58 @@ export function LocalModelCheckupStrip({
   const isRegressed =
     data.status === "regressed" ||
     Boolean(data.active_verification?.rollback_recommended);
+  const snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
+  const samplingProgress = data.sampling_progress;
   const rollbackSnapshot = isRegressed
-    ? findRollbackableSnapshot(
-        data.snapshots,
-        data.active_verification?.snapshot_id,
-      )
+    ? findRollbackableSnapshot(snapshots, data.active_verification?.snapshot_id)
     : null;
 
+  function triggerRunCheckup() {
+    if (effectiveOffline || runInFlightRef.current || runMutation.isPending) {
+      return;
+    }
+    runInFlightRef.current = true;
+    try {
+      runMutation.mutate();
+    } catch (error) {
+      runInFlightRef.current = false;
+      throw error;
+    }
+  }
+
+  function triggerSnooze(reportId: string | undefined) {
+    if (
+      effectiveOffline ||
+      !reportId ||
+      snoozeInFlightRef.current ||
+      snoozeMutation.isPending
+    ) {
+      return;
+    }
+    snoozeInFlightRef.current = true;
+    try {
+      snoozeMutation.mutate(reportId);
+    } catch (error) {
+      snoozeInFlightRef.current = false;
+      throw error;
+    }
+  }
+
   async function submitStripRollback(options: RollbackRequestOptions) {
+    if (
+      effectiveOffline ||
+      rollbackInFlightRef.current ||
+      rollbackMutation.isPending
+    ) {
+      return;
+    }
+    rollbackInFlightRef.current = true;
     try {
       await rollbackMutation.mutateAsync(options);
     } catch {
       // Error state is handled by mutation callbacks.
+    } finally {
+      rollbackInFlightRef.current = false;
     }
   }
 
@@ -247,8 +305,16 @@ export function LocalModelCheckupStrip({
 
     // 2. Sample collecting baseline state
     if (data.status === "collecting") {
-      const current = data.sampling_progress.valid_turns;
-      const target = Math.max(1, data.sampling_progress.min_sample_turns);
+      const current =
+        typeof samplingProgress?.valid_turns === "number" &&
+        Number.isFinite(samplingProgress.valid_turns)
+          ? Math.max(0, samplingProgress.valid_turns)
+          : 0;
+      const target =
+        typeof samplingProgress?.min_sample_turns === "number" &&
+        Number.isFinite(samplingProgress.min_sample_turns)
+          ? Math.max(1, samplingProgress.min_sample_turns)
+          : 1;
       const pct = Math.min(100, Math.round((current / target) * 100));
       return (
         <div
@@ -282,7 +348,7 @@ export function LocalModelCheckupStrip({
                 data-testid="strip-try-checkup-button"
                 disabled={effectiveOffline || runMutation.isPending}
                 loading={runMutation.isPending}
-                onClick={() => runMutation.mutate()}
+                onClick={triggerRunCheckup}
                 size="compact"
                 title={effectiveOffline ? t(m.offlineReadOnlyHint) : undefined}
                 tone="subtle"
@@ -304,20 +370,26 @@ export function LocalModelCheckupStrip({
     // 3. Healthy quiet single-line capsule (~44px)
     if (data.status === "healthy" && !isRegressed) {
       const decodeRate = formatCompactDecodeRate(
-        data.current_metrics.decode_tok_s_avg,
+        data.current_metrics?.decode_tok_s_avg,
         language,
       );
       const ttft = formatCompactTtft(
-        data.current_metrics.ttft_ms_p50,
+        data.current_metrics?.ttft_ms_p50,
         language,
       );
+      const windowDays =
+        typeof samplingProgress?.window_days === "number" &&
+        Number.isFinite(samplingProgress.window_days) &&
+        samplingProgress.window_days > 0
+          ? samplingProgress.window_days
+          : 7;
       const summaryLine = isSimpleMode
         ? t(m.stripHealthySimple)
         : decodeRate && ttft
           ? t(m.stripHealthyExpert, {
               decodeRate,
               ttft,
-              windowDays: data.sampling_progress.window_days,
+              windowDays,
             })
           : t(m.stripHealthyNoMetrics);
 
@@ -337,7 +409,7 @@ export function LocalModelCheckupStrip({
           </div>
           {isOwner ? (
             <div className="flex shrink-0 items-center gap-2 text-xs">
-              {data.snapshots.length > 0 ? (
+              {snapshots.length > 0 ? (
                 <button
                   className="font-medium text-muted-foreground transition-colors hover:text-foreground"
                   onClick={() => setModalOpen(true)}
@@ -349,7 +421,7 @@ export function LocalModelCheckupStrip({
               <button
                 className="font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
                 disabled={effectiveOffline || runMutation.isPending}
-                onClick={() => runMutation.mutate()}
+                onClick={triggerRunCheckup}
                 title={effectiveOffline ? t(m.offlineReadOnlyHint) : undefined}
                 type="button"
               >
@@ -458,15 +530,13 @@ export function LocalModelCheckupStrip({
 
         {isOwner ? (
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {data.latest_report ? (
+            {data.latest_report?.report_id ? (
               <Button
                 data-testid="strip-snooze-button"
                 data-voice-risk="never"
                 disabled={effectiveOffline || snoozeMutation.isPending}
                 loading={snoozeMutation.isPending}
-                onClick={() =>
-                  snoozeMutation.mutate(data.latest_report!.report_id)
-                }
+                onClick={() => triggerSnooze(data.latest_report?.report_id)}
                 size="compact"
                 tone="ghost"
               >

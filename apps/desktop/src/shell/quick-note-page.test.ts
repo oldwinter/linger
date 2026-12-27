@@ -517,4 +517,145 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     );
     expect(mounted.cancel).toHaveBeenCalledOnce();
   });
+
+  it("ignores IME keyCode 229 and composition Enter in Ask mode and tolerates null snapshots and messages", async () => {
+    let snapshotListener: ((snap: unknown) => void) | undefined;
+    const askStart = vi.fn(async () => ({
+      ok: true as const,
+      snapshot: {
+        sideChatId: "sc-ime",
+        title: "IME test",
+        runStatus: "idle" as const,
+        messages: [
+          null,
+          {
+            id: "m1",
+            authorKind: "agent" as const,
+            authorName: "Another Me",
+            body: "Safe reply",
+          },
+        ],
+      },
+    }));
+    const getContext = vi.fn(async () => null);
+    const onAskSnapshot = vi.fn((cb: (snap: unknown) => void) => {
+      snapshotListener = cb;
+      return () => {
+        snapshotListener = undefined;
+      };
+    });
+
+    Object.defineProperty(window, "lingerQuickNote", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        submit: vi.fn(async () => ({ ok: true as const })),
+        cancel: vi.fn(),
+        cancelAutoClose: vi.fn(),
+        setAutoClosePaused: vi.fn(),
+        onLanguageChanged: vi.fn(() => () => undefined),
+        getContext,
+        askStart,
+        askStopPolling: vi.fn(),
+        resize: vi.fn(),
+        onAskSnapshot,
+      },
+    });
+    const page = localizePage(
+      rawPage,
+      messagesRuntime,
+      quickNoteMessages,
+      "zh-CN",
+    );
+    const body = /<body[^>]*>([\s\S]*)<\/body>/u.exec(page)![1]!;
+    const jsonText =
+      /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
+        body,
+      )![1]!;
+    const scripts = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+    document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+    const jsonEl = document.createElement("script");
+    jsonEl.type = "application/json";
+    jsonEl.id = "linger-messages";
+    jsonEl.textContent = jsonText;
+    document.body.appendChild(jsonEl);
+    for (const match of scripts) {
+      new Function(match[1]!)();
+    }
+
+    // Switch to Ask mode and verify null context did not throw.
+    document.getElementById("tab-ask")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.value = "nihao";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Dispatch Chromium/Electron macOS Chinese IME keyCode 229 Enter with isComposing: false.
+    const imeEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: false,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(imeEvent, "keyCode", { value: 229 });
+    document.dispatchEvent(imeEvent);
+    await Promise.resolve();
+    expect(askStart).not.toHaveBeenCalled();
+
+    // Composition flag also guards Enter until compositionend fires.
+    document.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(askStart).not.toHaveBeenCalled();
+
+    document.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(askStart).toHaveBeenCalledTimes(1);
+
+    // Null snapshot and messages: null / [null] must not throw.
+    expect(() => snapshotListener?.(null)).not.toThrow();
+    expect(() =>
+      snapshotListener?.({
+        sideChatId: "sc-ime",
+        title: "Recovered",
+        runStatus: "idle",
+        messages: null,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      snapshotListener?.({
+        sideChatId: "sc-ime",
+        title: "Recovered",
+        runStatus: "idle",
+        messages: [
+          null,
+          {
+            id: "m2",
+            authorKind: "agent",
+            authorName: "Another Me",
+            body: "Rendered safely",
+          },
+        ],
+      }),
+    ).not.toThrow();
+    expect(document.getElementById("preview-messages")?.textContent).toContain(
+      "Rendered safely",
+    );
+  });
 });

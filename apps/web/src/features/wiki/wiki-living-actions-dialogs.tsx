@@ -4,7 +4,7 @@ import {
   TaskAdd01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -121,6 +121,7 @@ export function WikiAskDialog({
   const navigate = useNavigate();
   const [question, setQuestion] = useState("");
   const [nonce] = useState(() => `${Date.now()}`);
+  const sendInFlightRef = useRef(false);
 
   const identity = useQuery(teamHubIdentityQueryOptions(client));
   const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
@@ -168,10 +169,15 @@ export function WikiAskDialog({
         `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
       );
     },
+    onSettled: () => {
+      sendInFlightRef.current = false;
+    },
   });
 
   function openDraftInAnotherMe() {
-    if (!anotherMeRoomId) return;
+    if (!anotherMeRoomId || sendInFlightRef.current || sendMutation.isPending) {
+      return;
+    }
     const prompt = buildAskAboutWikiPagePrompt(
       {
         documentId,
@@ -199,8 +205,11 @@ export function WikiAskDialog({
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!anotherMeRoomId || sendMutation.isPending) return;
+    if (!anotherMeRoomId || sendInFlightRef.current || sendMutation.isPending) {
+      return;
+    }
     if (question.trim()) {
+      sendInFlightRef.current = true;
       sendMutation.mutate();
     } else {
       openDraftInAnotherMe();
@@ -326,6 +335,7 @@ export function WikiDispatchDialog({
   const [deliveryMode, setDeliveryMode] =
     useState<DispatchDeliveryMode>("direct_chat");
   const [nonce] = useState(() => `${Date.now()}`);
+  const dispatchInFlightRef = useRef(false);
 
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
   const markdownQuery = useWikiPageMarkdown(tenantId, documentId, updatedAt);
@@ -424,13 +434,22 @@ export function WikiDispatchDialog({
         `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
       );
     },
+    onSettled: () => {
+      dispatchInFlightRef.current = false;
+    },
   });
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!selectedAgent || !instruction.trim() || dispatchMutation.isPending) {
+    if (
+      !selectedAgent ||
+      !instruction.trim() ||
+      dispatchInFlightRef.current ||
+      dispatchMutation.isPending
+    ) {
       return;
     }
+    dispatchInFlightRef.current = true;
     dispatchMutation.mutate();
   }
 
