@@ -2,7 +2,7 @@
 
 - **Status**: Frozen for Wave 2 frontend implementation
 - **Scope**: TeamHub Public API (`/v0/tenants/{tenantId}/personal-pulse/*`), Agent Read-Only API (`/api/agent/v1/personal-pulse/goals/query`), Async Synthesis Worker (`maintenance.personal_pulse_synthesize`), and Node Services Workload (`personal_pulse`)
-- **Migration**: `apps/teamhub/migrations/01050_personal_pulse_v2_engine.sql` (self-contained and reversible via `-- +goose Down`)
+- **Migration**: `apps/teamhub/migrations/01051_personal_pulse_v2_engine.sql` (self-contained and reversible via `-- +goose Down`)
 - **OpenAPI Sources**:
   - `contracts/openapi/paths/teamhub-public-personal-pulse.yaml`
   - `contracts/openapi/components/personal-pulse.yaml`
@@ -299,4 +299,4 @@ Response (`200 OK`):
 
 - Internal model calls now use `ModelCallKind = "personal_pulse"` (`roomagent.KindPersonalPulse`).
 - Node Services (`apps/node-services/src/runtime-model-call-workload.ts`) routes `"personal_pulse"` via `system_model_routes["personal_pulse"]`, falling back cleanly to `system_model_routes["profile_insight"]`, and finally to the owner's default Another Me placement (or local oMLX when attempted first by `ChainSynthesizer`).
-- Migration `01050_personal_pulse_v2_engine.sql` expands the PostgreSQL `system_model_routes_workload_kind_check` constraint to permit `'personal_pulse'`. Exposing `"personal_pulse"` in the public Settings UI enum (`contracts/openapi/components/system-model-routes.yaml` + `apps/web/src/features/settings/system-models-shared.ts`) is deferred to Wave 2/3 so Wave 1 maintains zero `apps/web/**` edits.
+- Migration `01051_personal_pulse_v2_engine.sql` expands the PostgreSQL `system_model_routes_workload_kind_check` constraint to permit `'personal_pulse'`. Exposing `"personal_pulse"` in the public Settings UI enum (`contracts/openapi/components/system-model-routes.yaml` + `apps/web/src/features/settings/system-models-shared.ts`) is deferred to Wave 2/3 so Wave 1 maintains zero `apps/web/**` edits.

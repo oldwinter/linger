@@ -9,9 +9,9 @@ import (
 func TestPersonalPulseV2EngineMigration(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01050_personal_pulse_v2_engine.sql")
+	raw, err := os.ReadFile("01051_personal_pulse_v2_engine.sql")
 	if err != nil {
-		t.Fatalf("read 01050_personal_pulse_v2_engine.sql: %v", err)
+		t.Fatalf("read 01051_personal_pulse_v2_engine.sql: %v", err)
 	}
 	sql := string(raw)
 	upPart, downPart, ok := strings.Cut(sql, "-- +goose Down")
