@@ -2143,6 +2143,10 @@ paths:
     $ref: "../paths/agent-confirmations.yaml#/confirmationStatus"
   /api/agent/v1/events/stream:
     $ref: "../paths/agent-events.yaml#/eventsStream"
+  /api/agent/v1/brief/today:
+    $ref: "../paths/agent-composite-views.yaml#/briefToday"
+  /api/agent/v1/rooms/{roomId}/catchup:
+    $ref: "../paths/agent-composite-views.yaml#/roomCatchup"
 components:
   schemas:
     AgentEventStreamType:

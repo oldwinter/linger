@@ -307,6 +307,58 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   kind: "local_asr_transcribe";
   model_id?: LocalSpeechModelId;
   language?: LocalSpeechLanguage;
+  /**
+   * @maxItems 8
+   */
+  spoken_languages?:
+    | []
+    | [LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage]
+    | [LocalSpokenLanguage, LocalSpokenLanguage, LocalSpokenLanguage]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ]
+    | [
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+        LocalSpokenLanguage,
+      ];
+  /**
+   * @maxItems 200
+   */
+  custom_vocabulary?: string[];
   use_gpu?: boolean;
   keep_loaded_seconds?: number;
   /**
@@ -315,6 +367,7 @@ export type CapabilityLocalAsrTranscribeExecute = LocalSkillCommandIdentity & {
   is_final?: boolean;
   audio_wav_base64: string;
 };
+export type LocalSpokenLanguage = string;
 /**
  * Ask the Computer to act on its localmodels tts library or runtime configuration.
  */

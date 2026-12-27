@@ -31,18 +31,57 @@ function shortTimeFormatter(locale: string): Intl.DateTimeFormat {
   return formatter;
 }
 
+const BARE_NUMERIC_RE = /^-?\d+(?:\.\d+)?$/u;
+const ISO_CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/u;
+
+function hasRolledCalendarDate(raw: string): boolean {
+  const match = ISO_CALENDAR_DATE_RE.exec(raw);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  );
+}
+
 function toValidDate(
   value: Date | string | number | null | undefined,
 ): Date | null {
-  if (
-    value === null ||
-    value === undefined ||
-    (typeof value === "string" && value.trim() === "")
-  ) {
+  if (value === null || value === undefined) {
     return null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (
+      trimmed === "" ||
+      BARE_NUMERIC_RE.test(trimmed) ||
+      hasRolledCalendarDate(trimmed)
+    ) {
+      return null;
+    }
+    const date = new Date(trimmed);
+    return Number.isFinite(date.getTime()) ? date : null;
   }
   const date = value instanceof Date ? value : new Date(value);
   return Number.isFinite(date.getTime()) ? date : null;
+}
+
+/**
+ * Parses a timestamp value into a valid `Date`, failing closed (`null`) on
+ * empty/whitespace strings, bare numeric strings (`"0"`), non-positive numeric
+ * epochs (`<= 0`), or impossible ISO calendar dates (`2026-02-30`).
+ */
+export function parseValidTimestamp(
+  value: Date | string | number | null | undefined,
+): Date | null {
+  if (typeof value === "number" && (!Number.isFinite(value) || value <= 0)) {
+    return null;
+  }
+  return toValidDate(value);
 }
 
 /**
@@ -76,6 +115,76 @@ export function formatShortTime(
   const date = toValidDate(value);
   if (!date) return "";
   return shortTimeFormatter(locale).format(date);
+}
+
+export interface AdaptiveTimestampOptions {
+  readonly locale?: string;
+  readonly now?: Date | number;
+  readonly seconds?: boolean;
+}
+
+/**
+ * Formats a timestamp compactly as local clock time on the current local day,
+ * adds month and day when crossing a day boundary within the same year, and
+ * adds the year when crossing a year boundary. Returns `""` for invalid inputs.
+ */
+export function formatAdaptiveTimestamp(
+  value: Date | string | number | null | undefined,
+  options: AdaptiveTimestampOptions = {},
+): string {
+  const date = parseValidTimestamp(value);
+  if (!date) return "";
+  const locale = options.locale ?? APP_LOCALE;
+  const seconds = options.seconds ?? false;
+  const referenceDate =
+    options.now !== undefined
+      ? (toValidDate(options.now) ?? new Date())
+      : new Date();
+  const valueDay = dayKey(date);
+  const nowDay = dayKey(referenceDate);
+  const sameDay = valueDay === nowDay;
+  const sameYear = valueDay.slice(0, 4) === nowDay.slice(0, 4);
+
+  if (sameDay) {
+    if (seconds) {
+      return dateTimeFormat(
+        {
+          hour: "2-digit",
+          hourCycle: "h23",
+          minute: "2-digit",
+          second: "2-digit",
+        },
+        locale,
+      ).format(date);
+    }
+    return dateTimeFormat({ timeStyle: "short" }, locale).format(date);
+  }
+
+  const dateParts: Intl.DateTimeFormatOptions = sameYear
+    ? { day: "numeric", month: "short" }
+    : { day: "numeric", month: "short", year: "numeric" };
+
+  if (seconds) {
+    return dateTimeFormat(
+      {
+        ...dateParts,
+        hour: "2-digit",
+        hourCycle: "h23",
+        minute: "2-digit",
+        second: "2-digit",
+      },
+      locale,
+    ).format(date);
+  }
+
+  return dateTimeFormat(
+    {
+      ...dateParts,
+      hour: "2-digit",
+      minute: "2-digit",
+    },
+    locale,
+  ).format(date);
 }
 
 /** `YYYY-MM-DD` of the instant in the browser's time zone. Memory, Pocket Notes

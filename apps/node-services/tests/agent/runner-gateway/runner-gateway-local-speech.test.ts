@@ -1852,4 +1852,50 @@ describe("Runner Gateway local speech", () => {
       vi.useRealTimers();
     }
   });
+
+  it("propagates spoken_languages and custom_vocabulary on local_asr_transcribe envelopes", async () => {
+    const { gateway, connection, sent } = await connect();
+    const pending = gateway.transcribeLocalAsr({
+      ...target,
+      modelId: "whisper-large-v3-turbo",
+      language: "auto",
+      spokenLanguages: ["zh", "en"],
+      customVocabulary: ["oMLX", "LingerX", "Noise_XK"],
+      audioWavBase64: Buffer.from("RIFF\x24\x00\x00\x00WAVE").toString(
+        "base64",
+      ),
+    });
+
+    await vi.waitFor(() => {
+      expect(sent.length).toBeGreaterThan(0);
+    });
+    const cmd = sent.find(
+      (msg): msg is CapabilityLocalAsrTranscribeExecute =>
+        msg.type === "execute" && msg.kind === "local_asr_transcribe",
+    );
+    expect(cmd).toBeDefined();
+    expect(cmd?.spoken_languages).toEqual(["zh", "en"]);
+    expect(cmd?.custom_vocabulary).toEqual(["oMLX", "LingerX", "Noise_XK"]);
+
+    await connection.receive({
+      type: "executed",
+      kind: "local_asr_transcribe",
+      outcome: "succeeded",
+      protocol_version: cmd!.protocol_version,
+      command_id: cmd!.command_id,
+      runner_id: cmd!.runner_id,
+      tenant_id: cmd!.tenant_id,
+      owner_actor_id: cmd!.owner_actor_id,
+      connection_epoch: cmd!.connection_epoch,
+      expires_at: cmd!.expires_at,
+      text: "oMLX and LingerX",
+      language: "zh",
+      model: "whisper-large-v3-turbo",
+      requested_device: "gpu",
+    });
+
+    const result = await pending;
+    expect(result.text).toBe("oMLX and LingerX");
+    gateway.close();
+  });
 });

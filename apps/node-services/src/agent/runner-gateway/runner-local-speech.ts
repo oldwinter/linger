@@ -72,6 +72,8 @@ export interface LocalAsrTranscribeCommand {
   readonly computerId: string;
   readonly modelId?: string;
   readonly language?: string;
+  readonly spokenLanguages?: readonly string[];
+  readonly customVocabulary?: readonly string[];
   readonly useGpu?: boolean;
   readonly keepLoadedSeconds?: number;
   readonly vadDetector?: LocalSpeechVadDetector;
@@ -349,6 +351,12 @@ export class RunnerLocalSpeech {
       expires_at: expiresAt,
       ...(command.modelId === undefined ? {} : { model_id: command.modelId }),
       ...(command.language === undefined ? {} : { language: command.language }),
+      ...(command.spokenLanguages?.length
+        ? { spoken_languages: [...command.spokenLanguages] }
+        : {}),
+      ...(command.customVocabulary?.length
+        ? { custom_vocabulary: [...command.customVocabulary] }
+        : {}),
       ...(command.useGpu === undefined ? {} : { use_gpu: command.useGpu }),
       ...(command.keepLoadedSeconds === undefined
         ? {}
