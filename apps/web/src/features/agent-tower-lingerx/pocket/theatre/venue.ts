@@ -22,8 +22,10 @@ export function openVenue(
   let room: ReturnType<typeof studio> | undefined;
   let context: WebGL2RenderingContext | null = null;
   let flat = false;
+  let pending: number | undefined;
 
   function release() {
+    window.clearTimeout(pending);
     if (player) player.dispose();
     else if (room) room.dispose();
     else if (context && !context.isContextLost())
@@ -40,6 +42,16 @@ export function openVenue(
     release();
     player = transport(canvas, film, undefined, current(), publish);
     ready("film", player);
+  }
+  async function checkpoint() {
+    // A microtask alone would still block dismissal until the first paint.
+    if (typeof globalThis.scheduler?.yield === "function")
+      await scheduler.yield();
+    else
+      await new Promise<void>((resolve) => {
+        pending = window.setTimeout(resolve, 0);
+      });
+    if (!context || context.isContextLost()) throw new Error("Stage closed");
   }
   async function enter() {
     if (signal.aborted) return;
@@ -67,9 +79,20 @@ export function openVenue(
       ensemble.forEach((model) => disposeTree(model));
       return fallback();
     }
-    room = studio(canvas, gl);
+    try {
+      room = studio(canvas, gl);
+    } catch (error) {
+      ensemble.forEach((model) => disposeTree(model));
+      throw error;
+    }
     const index = cast.findIndex((id) => id === guest);
-    const stage = performanceStage(room, ensemble, index < 0 ? 1 : index);
+    const stage = await performanceStage(
+      room,
+      ensemble,
+      index < 0 ? 1 : index,
+      checkpoint,
+    );
+    if (signal.aborted || flat) return;
     player = transport(
       canvas,
       film,
