@@ -27,6 +27,7 @@ import { TeamHubFileError } from "./teamhub-working-copies.js";
 import {
   createWindowsFileLockRegistry,
   defaultForceKillChild,
+  type WindowsFileLock,
   type WindowsFileLockRegistry,
 } from "./windows-file-lock.test-helper.js";
 
@@ -43,6 +44,22 @@ const platform = process.platform;
 const roots: string[] = [];
 const lockRegistry = createWindowsFileLockRegistry();
 const trackedRegistries = new Set<WindowsFileLockRegistry>();
+
+type LockReleaseOutcome =
+  | { readonly ok: true; readonly exitCode: number | null }
+  | { readonly ok: false; readonly error: Error };
+
+function beginAttachedRelease(
+  lock: WindowsFileLock,
+): Promise<LockReleaseOutcome> {
+  return lock.release().then(
+    (exitCode): LockReleaseOutcome => ({ ok: true, exitCode }),
+    (error: unknown): LockReleaseOutcome => ({
+      ok: false,
+      error: error instanceof Error ? error : new Error(String(error)),
+    }),
+  );
+}
 
 function trackLockRegistry(): WindowsFileLockRegistry {
   const registry = createWindowsFileLockRegistry();
@@ -477,6 +494,7 @@ describe("Windows file lock test helper lifecycle", () => {
 
   it("retries failed force-kill attempts after transient EPERM or false returns", async () => {
     const registry = trackLockRegistry();
+    let simulateTransientFailure = false;
     let killAttempts = 0;
     const lock = await registry.acquireLockProcess(
       {
@@ -492,16 +510,23 @@ describe("Windows file lock test helper lifecycle", () => {
         killRetryIntervalMs: 30,
         forceKillMs: 2_000,
         killChild: (child) => {
-          killAttempts += 1;
-          if (killAttempts === 1) throw errno("EPERM");
-          if (killAttempts === 2) return false;
+          if (simulateTransientFailure) {
+            killAttempts += 1;
+            if (killAttempts === 1) throw errno("EPERM");
+            if (killAttempts === 2) return false;
+          }
           return defaultForceKillChild(child);
         },
       },
     );
 
     const pid = lock.pid!;
-    await lock.release();
+    try {
+      simulateTransientFailure = true;
+      await lock.release();
+    } finally {
+      simulateTransientFailure = false;
+    }
 
     expect(killAttempts).toBe(3);
     expect(registry.size).toBe(0);
@@ -511,7 +536,7 @@ describe("Windows file lock test helper lifecycle", () => {
 
   it("rejects with the surviving PID when force-kill keeps failing and still retries on a later sweep", async () => {
     const registry = trackLockRegistry();
-    let allowRealKill = false;
+    let simulateKillFailure = false;
     let killAttempts = 0;
     const lock = await registry.acquireLockProcess(
       {
@@ -527,8 +552,10 @@ describe("Windows file lock test helper lifecycle", () => {
         killRetryIntervalMs: 30,
         forceKillMs: 120,
         killChild: (child) => {
-          killAttempts += 1;
-          if (!allowRealKill) throw errno("EPERM");
+          if (simulateKillFailure) {
+            killAttempts += 1;
+            throw errno("EPERM");
+          }
           return defaultForceKillChild(child);
         },
       },
@@ -536,6 +563,7 @@ describe("Windows file lock test helper lifecycle", () => {
 
     const pid = lock.pid!;
     try {
+      simulateKillFailure = true;
       await expect(lock.release({ force: true })).rejects.toThrow(
         new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
       );
@@ -549,12 +577,93 @@ describe("Windows file lock test helper lifecycle", () => {
       );
       expect(registry.size).toBe(1);
     } finally {
-      allowRealKill = true;
+      simulateKillFailure = false;
       await registry.releaseAll({ force: true });
     }
 
     expect(registry.size).toBe(0);
     expect(registry.has(lock)).toBe(false);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("attaches release initiated from onRetry so mid-retry release rejection avoids unhandledRejection and cleans up in finally", async () => {
+    const registry = trackLockRegistry();
+    const unhandled: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    let simulateKillFailure = false;
+    let releaseError: unknown;
+    let releaseOutcome: Promise<LockReleaseOutcome> | undefined;
+    let exitCode: number | null;
+    let pid: number;
+    try {
+      const lock = await registry.acquireLockProcess(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+          ],
+          label: "on-retry-release-rejection-fixture",
+        },
+        {
+          gracefulExitMs: 20,
+          killRetryIntervalMs: 20,
+          forceKillMs: 60,
+          killChild: (child) => {
+            if (simulateKillFailure) throw errno("EPERM");
+            return defaultForceKillChild(child);
+          },
+        },
+      );
+
+      pid = lock.pid!;
+      rename
+        .mockRejectedValueOnce(errno("EPERM"))
+        .mockRejectedValueOnce(errno("EPERM"))
+        .mockResolvedValueOnce(undefined);
+
+      try {
+        simulateKillFailure = true;
+        await replaceHostFile("a", "b", undefined, {
+          platform: "win32",
+          initialDelayMs: 120,
+          maxDelayMs: 120,
+          retryBudgetMs: 1_000,
+          onRetry: (_error, attempt) => {
+            if (attempt === 1 && !releaseOutcome) {
+              releaseOutcome = beginAttachedRelease(lock);
+            }
+          },
+        });
+      } finally {
+        simulateKillFailure = false;
+        if (releaseOutcome) {
+          const settled = await releaseOutcome;
+          if (!settled.ok) {
+            releaseError = settled.error;
+            exitCode = await lock.release({ force: true });
+          } else {
+            exitCode = settled.exitCode;
+          }
+        } else {
+          exitCode = await lock.release({ force: true });
+        }
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+
+    expect(unhandled).toEqual([]);
+    expect(releaseError).toBeInstanceOf(Error);
+    expect(String(releaseError)).toMatch(
+      new RegExp(`pid=${String(pid)}.*survived force-kill.*EPERM`, "u"),
+    );
+    expect(exitCode).not.toBe(0);
+    expect(registry.size).toBe(0);
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
@@ -605,17 +714,32 @@ describe("replaceHostFile on Windows", () => {
       await writeFile(source, "new");
       let retries = 0;
       let exitCode: number | null;
+      let releaseError: Error | undefined;
+      let releaseOutcome: Promise<LockReleaseOutcome> | undefined;
       const lock = await lockRegistry.holdWindowsFile(target);
       try {
         await replaceHostFile(source, target, undefined, {
           onRetry: () => {
             retries += 1;
-            if (retries === 1) void lock.release();
+            if (retries === 1 && !releaseOutcome) {
+              releaseOutcome = beginAttachedRelease(lock);
+            }
           },
         });
       } finally {
-        exitCode = await lock.release();
+        if (releaseOutcome) {
+          const settled = await releaseOutcome;
+          if (!settled.ok) {
+            releaseError = settled.error;
+            exitCode = await lock.release({ force: true });
+          } else {
+            exitCode = settled.exitCode;
+          }
+        } else {
+          exitCode = await lock.release();
+        }
       }
+      if (releaseError !== undefined) throw releaseError;
       expect(retries).toBeGreaterThanOrEqual(1);
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("new");

@@ -19,7 +19,10 @@ import {
   createHostTeamHubWorkingCopyStateFiles,
   createHostTeamHubWorkspaceFiles,
 } from "./teamhub-workspace-files.js";
-import { createWindowsFileLockRegistry } from "./windows-file-lock.test-helper.js";
+import {
+  createWindowsFileLockRegistry,
+  type WindowsFileLock,
+} from "./windows-file-lock.test-helper.js";
 
 const RECORD = `${"b".repeat(64)}.json`;
 
@@ -40,6 +43,19 @@ const actualFS =
 const platform = process.platform;
 const roots: string[] = [];
 const lockRegistry = createWindowsFileLockRegistry();
+type LockReleaseOutcome =
+  | { readonly ok: true; readonly exitCode: number | null }
+  | { readonly ok: false; readonly error: Error };
+const beginAttachedRelease = (
+  lock: WindowsFileLock,
+): Promise<LockReleaseOutcome> =>
+  lock.release().then(
+    (exitCode): LockReleaseOutcome => ({ ok: true, exitCode }),
+    (error: unknown): LockReleaseOutcome => ({
+      ok: false,
+      error: error instanceof Error ? error : new Error(String(error)),
+    }),
+  );
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   Object.defineProperty(process, "platform", { value: platform });
@@ -306,21 +322,36 @@ describe("native TeamHub workspace paths", () => {
       await writeFile(target, "first");
       let retries = 0;
       let exitCode: number | null;
+      let releaseError: Error | undefined;
+      let releaseOutcome: Promise<LockReleaseOutcome> | undefined;
       const lock = await lockRegistry.holdWindowsFile(target);
       vi.mocked(replaceHostFile).mockImplementationOnce(
         (source, destination, beforeReplace) =>
           actualHostFS.replaceHostFile(source, destination, beforeReplace, {
             onRetry: () => {
               retries += 1;
-              if (retries === 1) void lock.release();
+              if (retries === 1 && !releaseOutcome) {
+                releaseOutcome = beginAttachedRelease(lock);
+              }
             },
           }),
       );
       try {
         await f.files.install("book.xlsx", Buffer.from("second"), sha("first"));
       } finally {
-        exitCode = await lock.release();
+        if (releaseOutcome) {
+          const settled = await releaseOutcome;
+          if (!settled.ok) {
+            releaseError = settled.error;
+            exitCode = await lock.release({ force: true });
+          } else {
+            exitCode = settled.exitCode;
+          }
+        } else {
+          exitCode = await lock.release();
+        }
       }
+      if (releaseError !== undefined) throw releaseError;
       expect(retries).toBeGreaterThanOrEqual(1);
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("second");
