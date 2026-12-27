@@ -9,6 +9,11 @@ import type {
   AgentPackageRuntimeResolutionMatchKind,
   AgentPackageTargetComputer,
 } from "./agent-package-api";
+import {
+  isPlainRecord,
+  safeString,
+  trimmedString,
+} from "./agent-package-guards";
 import { agentPackageMessages as m } from "./agent-package.messages";
 import { PACKAGE_SELECT_FIELD_CLASS } from "./agent-package-ui-styles";
 
@@ -41,15 +46,17 @@ export interface TargetRuntimeDraft {
 }
 
 export function runtimeDisplayLabel(runtimeType?: string): string {
-  if (!runtimeType) return "";
-  return RUNTIME_LABELS[runtimeType] ?? runtimeType;
+  if (typeof runtimeType !== "string" || !runtimeType) return "";
+  return Object.hasOwn(RUNTIME_LABELS, runtimeType)
+    ? RUNTIME_LABELS[runtimeType]!
+    : runtimeType;
 }
 
 export function effortDisplayLabel(
   effort: string | undefined,
   t: ReturnType<typeof useT>,
 ): string | undefined {
-  if (!effort) return undefined;
+  if (typeof effort !== "string" || !effort) return undefined;
   switch (effort.toLowerCase()) {
     case "low":
       return t(m.runtimeEffortLow);
@@ -69,32 +76,98 @@ export function formatRuntimeSummary(parts: {
   effort?: string;
 }): string {
   return [
-    parts.computerName,
+    safeString(parts.computerName),
     runtimeDisplayLabel(parts.runtimeType),
-    parts.model,
-    parts.effort,
+    safeString(parts.model),
+    safeString(parts.effort),
   ]
     .filter(Boolean)
     .join(" · ");
 }
 
-function isComputerReady(computer: AgentPackageTargetComputer): boolean {
+function validRuntimeModels(models: unknown): string[] {
+  if (!Array.isArray(models)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of models) {
+    const value = trimmedString(item);
+    if (value && !seen.has(value)) {
+      seen.add(value);
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function pickValidModel(
+  models: readonly string[],
+  preferredModel?: string,
+  defaultModel?: string,
+): string | undefined {
+  const normalizedPreferred = trimmedString(preferredModel);
+  if (normalizedPreferred && models.includes(normalizedPreferred)) {
+    return normalizedPreferred;
+  }
+  const normalizedDefault = trimmedString(defaultModel);
+  if (normalizedDefault && models.includes(normalizedDefault)) {
+    return normalizedDefault;
+  }
+  return models[0];
+}
+
+function validComputers(
+  computers: readonly AgentPackageTargetComputer[] | null | undefined,
+): AgentPackageTargetComputer[] {
+  if (!Array.isArray(computers)) return [];
+  return computers.filter(
+    (computer): computer is AgentPackageTargetComputer =>
+      isPlainRecord(computer) && trimmedString(computer.computer_id).length > 0,
+  );
+}
+
+function validWorkspaceGrants(
+  computer: AgentPackageTargetComputer | null | undefined,
+) {
+  if (!isPlainRecord(computer) || !Array.isArray(computer.workspace_grants)) {
+    return [];
+  }
+  return computer.workspace_grants.filter(
+    (grant) => isPlainRecord(grant) && trimmedString(grant.grant_id).length > 0,
+  );
+}
+
+function validRuntimes(
+  computer: AgentPackageTargetComputer | null | undefined,
+) {
+  if (!isPlainRecord(computer) || !Array.isArray(computer.runtimes)) {
+    return [];
+  }
+  return computer.runtimes.filter(
+    (runtime) =>
+      isPlainRecord(runtime) && trimmedString(runtime.type).length > 0,
+  );
+}
+
+function isComputerReady(
+  computer: AgentPackageTargetComputer | null | undefined,
+): boolean {
+  if (!isPlainRecord(computer) || !trimmedString(computer.computer_id)) {
+    return false;
+  }
   return (
-    Array.isArray(computer.workspace_grants) &&
-    computer.workspace_grants.length > 0 &&
-    Array.isArray(computer.runtimes) &&
-    computer.runtimes.some(
-      (runtime) => Array.isArray(runtime.models) && runtime.models.length > 0,
+    validWorkspaceGrants(computer).length > 0 &&
+    validRuntimes(computer).some(
+      (runtime) => validRuntimeModels(runtime.models).length > 0,
     )
   );
 }
 
 export function isCompleteRuntimeDraft(draft: TargetRuntimeDraft): boolean {
   return Boolean(
-    draft.computerId &&
-    draft.workspaceGrantId &&
-    draft.runtimeType &&
-    draft.model,
+    trimmedString(draft.computerId) &&
+    trimmedString(draft.workspaceGrantId) &&
+    trimmedString(draft.runtimeType) &&
+    trimmedString(draft.model),
   );
 }
 
@@ -102,53 +175,47 @@ export function resolveDraftForComputer(
   computers: readonly AgentPackageTargetComputer[],
   draft: TargetRuntimeDraft,
 ): TargetRuntimeDraft {
-  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
-    computers,
-  )
-    ? computers
-    : [];
+  const safeComputers = validComputers(computers);
+  const draftComputerId = trimmedString(draft.computerId);
   const computer =
-    safeComputers.find((c) => c.computer_id === draft.computerId) ??
+    safeComputers.find(
+      (c) => trimmedString(c.computer_id) === draftComputerId,
+    ) ??
     safeComputers.find((c) => c.status === "online" && isComputerReady(c)) ??
     safeComputers.find((c) => isComputerReady(c)) ??
     safeComputers[0];
   if (!computer) return {};
-  const grants = Array.isArray(computer.workspace_grants)
-    ? computer.workspace_grants
-    : [];
-  const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
+  const grants = validWorkspaceGrants(computer);
+  const runtimes = validRuntimes(computer);
+  const draftGrantId = trimmedString(draft.workspaceGrantId);
+  const draftRuntimeType = trimmedString(draft.runtimeType);
+  const draftModel = trimmedString(draft.model);
   const grant =
-    grants.find((g) => g.grant_id === draft.workspaceGrantId) ?? grants[0];
+    grants.find((g) => trimmedString(g.grant_id) === draftGrantId) ?? grants[0];
   const runtime =
-    runtimes.find((r) => r.type === draft.runtimeType) ??
+    runtimes.find((r) => trimmedString(r.type) === draftRuntimeType) ??
     runtimes.find(
-      (r) =>
-        r.status === "ready" && Array.isArray(r.models) && r.models.length > 0,
+      (r) => r.status === "ready" && validRuntimeModels(r.models).length > 0,
     ) ??
-    runtimes.find((r) => Array.isArray(r.models) && r.models.length > 0) ??
+    runtimes.find((r) => validRuntimeModels(r.models).length > 0) ??
     runtimes[0];
-  const models = Array.isArray(runtime?.models) ? runtime.models : [];
-  const defaultModel = runtime?.default_model?.trim() || undefined;
-  const model =
-    models.find((item) => item === draft.model) ?? defaultModel ?? models[0];
+  const models = validRuntimeModels(runtime?.models);
+  const model = pickValidModel(models, draftModel, runtime?.default_model);
   return {
-    computerId: computer.computer_id,
-    workspaceGrantId: grant?.grant_id,
-    runtimeType: runtime?.type,
+    computerId: trimmedString(computer.computer_id) || undefined,
+    workspaceGrantId: trimmedString(grant?.grant_id) || undefined,
+    runtimeType: trimmedString(runtime?.type) || undefined,
     model,
-    reasoningEffort: draft.reasoningEffort,
+    reasoningEffort: trimmedString(draft.reasoningEffort) || undefined,
   };
 }
 
 export function hasReadyComputerRuntime(
   computers: readonly AgentPackageTargetComputer[],
 ): boolean {
-  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
-    computers,
-  )
-    ? computers
-    : [];
-  return safeComputers.some((computer) => isComputerReady(computer));
+  return validComputers(computers).some((computer) =>
+    isComputerReady(computer),
+  );
 }
 
 export function RuntimeMatchBadge({
@@ -207,25 +274,17 @@ export function InlineRuntimeSelector({
   value: TargetRuntimeDraft;
 }) {
   const t = useT();
-  const safeComputers: readonly AgentPackageTargetComputer[] = Array.isArray(
-    computers,
-  )
-    ? computers
-    : [];
+  const safeComputers = validComputers(computers);
   const resolved = resolveDraftForComputer(safeComputers, value);
   const selectedComputer = safeComputers.find(
-    (c) => c.computer_id === resolved.computerId,
+    (c) => trimmedString(c.computer_id) === resolved.computerId,
   );
-  const grants = Array.isArray(selectedComputer?.workspace_grants)
-    ? selectedComputer.workspace_grants
-    : [];
-  const runtimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
-    : [];
-  const selectedRuntime = runtimes.find((r) => r.type === resolved.runtimeType);
-  const models = Array.isArray(selectedRuntime?.models)
-    ? selectedRuntime.models
-    : [];
+  const grants = validWorkspaceGrants(selectedComputer);
+  const runtimes = validRuntimes(selectedComputer);
+  const selectedRuntime = runtimes.find(
+    (r) => trimmedString(r.type) === resolved.runtimeType,
+  );
+  const models = validRuntimeModels(selectedRuntime?.models);
 
   return (
     <div
@@ -250,11 +309,14 @@ export function InlineRuntimeSelector({
           value={resolved.computerId ?? GLOBAL_INHERIT_VALUE}
           variant="field"
         >
-          {safeComputers.map((computer) => (
-            <SelectItem key={computer.computer_id} value={computer.computer_id}>
-              {computer.display_name}
-            </SelectItem>
-          ))}
+          {safeComputers.map((computer) => {
+            const computerId = trimmedString(computer.computer_id);
+            return (
+              <SelectItem key={computerId} value={computerId}>
+                {trimmedString(computer.display_name) || computerId}
+              </SelectItem>
+            );
+          })}
         </Select>
       </div>
 
@@ -272,11 +334,14 @@ export function InlineRuntimeSelector({
           value={resolved.workspaceGrantId ?? ""}
           variant="field"
         >
-          {grants.map((grant) => (
-            <SelectItem key={grant.grant_id} value={grant.grant_id}>
-              {grant.label || grant.grant_id}
-            </SelectItem>
-          ))}
+          {grants.map((grant) => {
+            const grantId = trimmedString(grant.grant_id);
+            return (
+              <SelectItem key={grantId} value={grantId}>
+                {trimmedString(grant.label) || grantId}
+              </SelectItem>
+            );
+          })}
         </Select>
       </div>
 
@@ -289,33 +354,42 @@ export function InlineRuntimeSelector({
           className={PACKAGE_SELECT_FIELD_CLASS}
           disabled={runtimes.length === 0}
           onValueChange={(runtimeType) => {
-            const nextRuntime = runtimes.find((r) => r.type === runtimeType);
-            const nextModels = Array.isArray(nextRuntime?.models)
-              ? nextRuntime.models
-              : [];
-            const nextModel =
-              nextRuntime?.default_model?.trim() || nextModels[0];
+            const normalizedRuntimeType = trimmedString(runtimeType);
+            if (!normalizedRuntimeType) return;
+            const nextRuntime = runtimes.find(
+              (r) => trimmedString(r.type) === normalizedRuntimeType,
+            );
+            const nextModels = validRuntimeModels(nextRuntime?.models);
+            const nextModel = pickValidModel(
+              nextModels,
+              undefined,
+              nextRuntime?.default_model,
+            );
             onChange({
               ...resolved,
-              runtimeType,
+              runtimeType: normalizedRuntimeType,
               model: nextModel,
             });
           }}
           value={resolved.runtimeType ?? ""}
           variant="field"
         >
-          {runtimes.map((runtime) => (
-            <SelectItem key={runtime.type} value={runtime.type}>
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                {isLocalRuntimeType(runtime.type) ? (
-                  <RuntimeLogo size={15} type={runtime.type} />
-                ) : null}
-                <span className="truncate">
-                  {runtimeDisplayLabel(runtime.type)}
+          {runtimes.map((runtime) => {
+            const runtimeType = trimmedString(runtime.type);
+            if (!runtimeType) return null;
+            return (
+              <SelectItem key={runtimeType} value={runtimeType}>
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  {isLocalRuntimeType(runtimeType) ? (
+                    <RuntimeLogo size={15} type={runtimeType} />
+                  ) : null}
+                  <span className="truncate">
+                    {runtimeDisplayLabel(runtimeType)}
+                  </span>
                 </span>
-              </span>
-            </SelectItem>
-          ))}
+              </SelectItem>
+            );
+          })}
         </Select>
       </div>
 
@@ -327,7 +401,12 @@ export function InlineRuntimeSelector({
           aria-label={t(m.runtimeTargetModel)}
           className={PACKAGE_SELECT_FIELD_CLASS}
           disabled={models.length === 0}
-          onValueChange={(model) => onChange({ ...resolved, model })}
+          onValueChange={(model) =>
+            onChange({
+              ...resolved,
+              model: pickValidModel(models, model),
+            })
+          }
           value={resolved.model ?? ""}
           variant="field"
         >

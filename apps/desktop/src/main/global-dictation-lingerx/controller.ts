@@ -59,6 +59,7 @@ export interface GlobalDictationAudioCaptureSession {
 export interface GlobalDictationAudioCapture {
   start(options: {
     readonly onPartialAudio?: (wavChunk: Buffer, elapsedMs: number) => void;
+    readonly shouldSamplePartial?: () => boolean;
     readonly onError?: (error: Error) => void;
     readonly signal: AbortSignal;
   }): Promise<GlobalDictationAudioCaptureSession>;
@@ -799,13 +800,23 @@ export class GlobalDictationController implements Module {
       try {
         const startedCapture = await this.#audioCapture.start({
           signal: abortController.signal,
+          shouldSamplePartial: () =>
+            this.#activeSession === session &&
+            !session.finalizing &&
+            !session.partialInFlight &&
+            !session.abortController.signal.aborted &&
+            (this.#settings.livePreviewEnabled || session.testSession),
           onPartialAudio: (wavChunk, elapsedMs) => {
-            if (this.#activeSession !== session || session.finalizing) return;
+            if (this.#activeSession !== session || session.finalizing) {
+              wavChunk.fill(0);
+              return;
+            }
             this.#elapsedMs = Math.min(
               this.#maxDurationMs,
               Math.max(0, elapsedMs),
             );
             if (!this.#settings.livePreviewEnabled && !session.testSession) {
+              wavChunk.fill(0);
               return;
             }
             void this.#handlePartialAudio(session, wavChunk);
@@ -885,6 +896,7 @@ export class GlobalDictationController implements Module {
       session.abortController.signal.aborted ||
       wavChunk.byteLength === 0
     ) {
+      wavChunk.fill(0);
       return;
     }
     session.partialInFlight = true;
@@ -911,6 +923,7 @@ export class GlobalDictationController implements Module {
     } catch {
       // Partial failures are non-fatal; final decode still runs on release.
     } finally {
+      wavChunk.fill(0);
       session.partialInFlight = false;
     }
   }
@@ -980,77 +993,81 @@ export class GlobalDictationController implements Module {
       }
     }
 
-    // Re-check if cancelled/preempted/disabled while stopping capture.
-    if (
-      this.#activeSession !== session ||
-      session.abortController.signal.aborted
-    ) {
-      return { ok: false, state: this.getState() };
-    }
-
-    if (this.#isMeetingRecordingActiveNow()) {
-      this.#abortActiveSession("meeting_recording_active");
-      this.#previewText = "";
-      this.#state = "blocked";
-      this.#blockedReason = "meeting_recording_active";
-      this.#noticeMessage =
-        "Global dictation paused because a meeting recording started.";
-      this.#syncCapsule("update");
-      this.#emitState();
-      return {
-        ok: false,
-        state: this.getState(),
-        blockedReason: "meeting_recording_active",
-        error: this.#noticeMessage,
-      };
-    }
-
     let finalText = "";
-    if (wav && wav.byteLength > 0) {
-      try {
-        const result = await this.#asrClient.transcribe({
-          wav,
-          partial: false,
-          signal: session.abortController.signal,
-        });
-        if (
-          this.#activeSession !== session ||
-          session.abortController.signal.aborted
-        ) {
-          return { ok: false, state: this.getState() };
-        }
-        this.#transcriptionDestination = result.transcriptionDestination;
-        this.#providerLabel = result.providerLabel;
-        finalText = result.text.trim();
-      } catch (error) {
-        if (
-          this.#activeSession !== session ||
-          session.abortController.signal.aborted
-        ) {
-          return { ok: false, state: this.getState() };
-        }
-        const blockedReason: GlobalDictationBlockedReason =
-          error instanceof GlobalDictationAsrError &&
-          error.code === "airgap_cloud_blocked"
-            ? "airgap_cloud_blocked"
-            : "asr_unavailable";
-        this.#activeSession = null;
+    try {
+      // Re-check if cancelled/preempted/disabled while stopping capture.
+      if (
+        this.#activeSession !== session ||
+        session.abortController.signal.aborted
+      ) {
+        return { ok: false, state: this.getState() };
+      }
+
+      if (this.#isMeetingRecordingActiveNow()) {
+        this.#abortActiveSession("meeting_recording_active");
         this.#previewText = "";
         this.#state = "blocked";
-        this.#blockedReason = blockedReason;
+        this.#blockedReason = "meeting_recording_active";
         this.#noticeMessage =
-          error instanceof GlobalDictationAsrError
-            ? error.message
-            : "Speech transcription failed.";
+          "Global dictation paused because a meeting recording started.";
         this.#syncCapsule("update");
         this.#emitState();
         return {
           ok: false,
           state: this.getState(),
-          blockedReason,
+          blockedReason: "meeting_recording_active",
           error: this.#noticeMessage,
         };
       }
+
+      if (wav && wav.byteLength > 0) {
+        try {
+          const result = await this.#asrClient.transcribe({
+            wav,
+            partial: false,
+            signal: session.abortController.signal,
+          });
+          if (
+            this.#activeSession !== session ||
+            session.abortController.signal.aborted
+          ) {
+            return { ok: false, state: this.getState() };
+          }
+          this.#transcriptionDestination = result.transcriptionDestination;
+          this.#providerLabel = result.providerLabel;
+          finalText = result.text.trim();
+        } catch (error) {
+          if (
+            this.#activeSession !== session ||
+            session.abortController.signal.aborted
+          ) {
+            return { ok: false, state: this.getState() };
+          }
+          const blockedReason: GlobalDictationBlockedReason =
+            error instanceof GlobalDictationAsrError &&
+            error.code === "airgap_cloud_blocked"
+              ? "airgap_cloud_blocked"
+              : "asr_unavailable";
+          this.#activeSession = null;
+          this.#previewText = "";
+          this.#state = "blocked";
+          this.#blockedReason = blockedReason;
+          this.#noticeMessage =
+            error instanceof GlobalDictationAsrError
+              ? error.message
+              : "Speech transcription failed.";
+          this.#syncCapsule("update");
+          this.#emitState();
+          return {
+            ok: false,
+            state: this.getState(),
+            blockedReason,
+            error: this.#noticeMessage,
+          };
+        }
+      }
+    } finally {
+      wav?.fill(0);
     }
 
     // If capture stopped silently with no speech, return cleanly to idle.

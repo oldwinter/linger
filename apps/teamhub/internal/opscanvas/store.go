@@ -57,12 +57,15 @@ type sidecarStore struct {
 	mu          sync.RWMutex
 	fileLocksMu sync.Mutex
 	fileLocks   map[string]*sync.Mutex
+	wireLocksMu sync.Mutex
+	wireLocks   map[string]chan struct{}
 }
 
 func newSidecarStore(root string) *sidecarStore {
 	return &sidecarStore{
 		root:      strings.TrimSpace(root),
 		fileLocks: make(map[string]*sync.Mutex),
+		wireLocks: make(map[string]chan struct{}),
 	}
 }
 

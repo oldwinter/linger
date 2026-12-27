@@ -83,7 +83,10 @@ func New(cfg Config) *Service {
 	handoff.SetActiveZonesResolver(zones.ActiveZoneBindingsForHandoff)
 	handoff.SetZoneAttributionValidator(zones.ValidateHandoffZoneAttribution)
 	handoff.SetLegacyPauseEpochChecker(zones.HasStalePausedZoneForLegacyRun)
-	return &Service{
+	if cfg.Pool != nil {
+		handoff.SetCommittedDispatchLookup(newPostgresCommittedHandoffLookup(cfg.Pool))
+	}
+	svc := &Service{
 		reader:    reader,
 		store:     store,
 		queue:     queue,
@@ -93,6 +96,8 @@ func New(cfg Config) *Service {
 		logger:    logger,
 		now:       nowFn,
 	}
+	handoff.SetEndpointAuthorizer(svc.authorizeHandoffEndpoints)
+	return svc
 }
 
 // SetWakeCallback registers or replaces the callback invoked when a queue-after
@@ -148,7 +153,9 @@ func (s *Service) GetSnapshot(ctx context.Context, scope Scope) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	wires, err := s.handoff.ListWiresForAccount(scope)
+	// BuildSnapshotWithWires filters wires against the already-loaded visible
+	// node map, so read account wires once without a second LoadRawState call.
+	wires, err := s.handoff.listWiresForAccountWithVisible(ctx, scope, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -193,15 +200,16 @@ func (s *Service) CancelQueueAfter(ctx context.Context, scope Scope, ruleID stri
 	return s.queue.Cancel(ctx, scope, ruleID)
 }
 
-// ListHandoffWires returns all live handoff wires owned by scope.AccountID in scope.TenantID.
-func (s *Service) ListHandoffWires(_ context.Context, scope Scope) ([]HandoffWire, error) {
-	if s == nil || s.handoff == nil {
+// ListHandoffWires returns all live handoff wires owned by scope.AccountID in
+// scope.TenantID whose source and target endpoints remain visible to scope.
+func (s *Service) ListHandoffWires(ctx context.Context, scope Scope) ([]HandoffWire, error) {
+	if s == nil || s.reader == nil || s.handoff == nil {
 		return nil, ErrUnavailable
 	}
 	if err := validateScope(scope); err != nil {
 		return nil, err
 	}
-	return s.handoff.ListWiresForAccount(scope)
+	return s.handoff.ListWiresForAccountContext(ctx, scope)
 }
 
 // CreateHandoffWire validates endpoint visibility, DAG acyclicity across enabled
@@ -662,7 +670,7 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 					if settled.RoomID != "" {
 						targetKeys = append(targetKeys, RoomNodeID(settled.RoomID))
 					}
-					if clearErr := s.handoff.ClearSettledNonSucceededLineage(tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
+					if clearErr := s.handoff.ClearSettledNonSucceededLineage(ctx, tenantID, settled.SourceMessageIDs, targetKeys); clearErr != nil {
 						s.logger.WarnContext(ctx, "ops_canvas.handoff_clear_stale_lineage_failed",
 							"tenant_id", tenantID,
 							"agent_actor_id", agentActorID,
@@ -847,6 +855,42 @@ func (s *Service) loadVisibleState(ctx context.Context, scope Scope) (RawState, 
 func (s *Service) loadVisibleNodes(ctx context.Context, scope Scope) (map[string]Node, error) {
 	_, visible, err := s.loadVisibleState(ctx, scope)
 	return visible, err
+}
+
+func (s *Service) authorizeHandoffEndpoints(
+	ctx context.Context,
+	scope Scope,
+	endpoints []HandoffEndpoint,
+) (map[string]bool, error) {
+	if s == nil || s.reader == nil {
+		return nil, ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return nil, err
+	}
+	unique := dedupeHandoffEndpoints(endpoints)
+	if len(unique) == 0 {
+		return map[string]bool{}, nil
+	}
+	if authorizer, ok := s.reader.(EndpointAuthorizer); ok {
+		authMap, err := authorizer.AuthorizeHandoffEndpoints(ctx, scope, unique)
+		if err != nil {
+			return nil, err
+		}
+		if authMap == nil {
+			return map[string]bool{}, nil
+		}
+		return authMap, nil
+	}
+	visible, err := s.loadVisibleNodes(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	authorized := make(map[string]bool, len(unique))
+	for _, ep := range unique {
+		authorized[ep.CanonicalNodeID()] = isEndpointAuthorized(visible, ep)
+	}
+	return authorized, nil
 }
 
 func validateScope(scope Scope) error {

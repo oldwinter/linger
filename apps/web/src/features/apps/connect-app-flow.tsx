@@ -4,11 +4,14 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { DialogCloseButton, ModalDialog } from "@/components/ui/modal-dialog";
 import { cn } from "@/lib/cn";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubExternalApp,
   TeamHubExternalConnection,
 } from "@/features/teamhub/teamhub-types";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { AppLogoTile } from "./app-logo";
@@ -40,11 +43,19 @@ const CODE_TAGS = {
  */
 export function useConnectAppFlow() {
   const { client } = useTeamHubRuntime();
+  const mode = useInterfaceMode();
+  const isEverydayMode = Boolean(mode?.simple);
   const catalog = useQuery(externalAppsQueryOptions(client));
   const [setupApp, setSetupApp] = useState<TeamHubExternalApp | null>(null);
+  const [everydaySetupNotice, setEverydaySetupNotice] = useState(false);
   const [keyRejected, setKeyRejected] = useState(false);
   const connection = useCreateExternalConnection({
     onKeyRejected: (appKey) => {
+      if (isEverydayMode) {
+        setKeyRejected(true);
+        setEverydaySetupNotice(true);
+        return;
+      }
       const catalogApps = Array.isArray(catalog.data?.apps)
         ? catalog.data.apps
         : [];
@@ -58,11 +69,15 @@ export function useConnectAppFlow() {
 
   return {
     canSaveKey: catalog.data?.provider_key?.can_save === true,
+    canSwitchToEngineering: Boolean(mode),
     configured,
     connection,
+    everydaySetupNotice:
+      everydaySetupNotice && isEverydayMode && (!configured || keyRejected),
+    isEverydayMode,
     /** Composio refused the current key; the dialog asks for a new one. */
     keyRejected,
-    setupApp,
+    setupApp: isEverydayMode ? null : setupApp,
     /** Whether Connect is offered: always while the key is missing. */
     canStart(app: TeamHubExternalApp) {
       return (
@@ -72,6 +87,7 @@ export function useConnectAppFlow() {
     },
     closeSetup() {
       setSetupApp(null);
+      setEverydaySetupNotice(false);
       setKeyRejected(false);
     },
     keySaved() {
@@ -79,10 +95,18 @@ export function useConnectAppFlow() {
     },
     start(app: TeamHubExternalApp, pending?: TeamHubExternalConnection) {
       if (!configured) {
+        if (isEverydayMode) {
+          setEverydaySetupNotice(true);
+          return;
+        }
         setSetupApp(app);
         return;
       }
       void connection.connectOrResume(app.key, pending);
+    },
+    switchToEngineering() {
+      setEverydaySetupNotice(false);
+      mode?.choose("expert");
     },
     reconnect(existing: TeamHubExternalConnection) {
       connection.reconnect(existing);
@@ -98,10 +122,39 @@ export function ConnectAppStatus({
   className?: string;
   flow: ConnectAppFlow;
 }) {
-  const { connection, setupApp } = flow;
+  const { connection, everydaySetupNotice, setupApp } = flow;
   const t = useT();
   return (
     <>
+      {everydaySetupNotice ? (
+        <div
+          className={cn(
+            "flex flex-col items-start gap-2 rounded-lg border border-border/80 bg-app-surface-soft px-3 py-2.5 text-xs leading-relaxed text-foreground",
+            className,
+          )}
+          data-testid="everyday-connector-setup-guidance"
+          role="status"
+        >
+          <p className="text-muted-foreground">
+            {t(
+              flow.canSaveKey
+                ? dm.everydayConnectorsSetupDescriptionAdmin
+                : dm.everydayConnectorsSetupDescriptionReadOnly,
+            )}
+          </p>
+          {flow.canSaveKey && flow.canSwitchToEngineering ? (
+            <Button
+              data-testid="everyday-connector-switch-engineering"
+              onClick={flow.switchToEngineering}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(lm.engineeringRouteCta)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {isFeishuConnectError(connection.error) ? (
         <FeishuConnectGuide className={className} error={connection.error} />
       ) : connection.error && !isComposioKeyRejected(connection.error) ? (

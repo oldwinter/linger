@@ -1,4 +1,3 @@
-import { sleep } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 import {
   isNodeAirgapBlockingOutbound,
@@ -19,7 +18,27 @@ import {
 import { fetchDingTalkStreamEndpoint } from "./rest.js";
 
 const WS_OPEN = 1;
+const DINGTALK_WS_HEALTHY_DWELL_MS = 5_000;
 const encoder = new TextEncoder();
+
+function unrefSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export interface DingTalkWebSocketLike {
   readonly readyState: number;
@@ -42,6 +61,8 @@ export interface DingTalkStreamClientOptions {
   readonly webSocketFactory?: DingTalkWebSocketFactory;
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly randomImpl?: () => number;
+  readonly nowMs?: () => number;
+  readonly healthyDwellMs?: number;
   readonly baseOriginOverride?: string;
   readonly connectTimeoutMs?: number;
   readonly onConnected?: () => void;
@@ -95,19 +116,45 @@ export class DingTalkStreamClient {
   readonly #wsFactory: DingTalkWebSocketFactory;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
+  readonly #nowMs: (() => number) | undefined;
+  readonly #healthyDwellMs: number;
   #ws: DingTalkWebSocketLike | undefined;
   #connectionClose: (() => void) | undefined;
+  #stopRun: (() => void) | undefined;
   #connectTimer: ReturnType<typeof setTimeout> | undefined;
+  #healthyDwellTimer: ReturnType<typeof setTimeout> | undefined;
   constructor(options: DingTalkStreamClientOptions) {
     this.#options = options;
     this.#fetchImpl = options.fetchImpl ?? fetch;
     this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
-    this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#sleepImpl = options.sleepImpl ?? unrefSleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#nowMs = options.nowMs;
+    this.#healthyDwellMs = Math.max(
+      0,
+      Number.isFinite(options.healthyDwellMs)
+        ? (options.healthyDwellMs ?? DINGTALK_WS_HEALTHY_DWELL_MS)
+        : DINGTALK_WS_HEALTHY_DWELL_MS,
+    );
+  }
+  #clearConnectTimer(): void {
+    if (this.#connectTimer !== undefined) {
+      clearTimeout(this.#connectTimer);
+      this.#connectTimer = undefined;
+    }
+  }
+  #clearHealthyDwellTimer(): void {
+    if (this.#healthyDwellTimer !== undefined) {
+      clearTimeout(this.#healthyDwellTimer);
+      this.#healthyDwellTimer = undefined;
+    }
   }
   close(): void {
-    if (this.#connectTimer !== undefined) clearTimeout(this.#connectTimer);
-    this.#connectTimer = undefined;
+    this.#clearConnectTimer();
+    this.#clearHealthyDwellTimer();
+    const stopRun = this.#stopRun;
+    this.#stopRun = undefined;
+    if (stopRun) stopRun();
     const close = this.#connectionClose;
     if (close) {
       close();
@@ -130,53 +177,66 @@ export class DingTalkStreamClient {
     }
   }
   async start(signal: AbortSignal): Promise<void> {
+    const runController = new AbortController();
+    const runSignal = AbortSignal.any([signal, runController.signal]);
+    const stopRun = (): void => {
+      if (!runController.signal.aborted) runController.abort();
+    };
+    this.#stopRun = stopRun;
     let failures = 0;
-    while (!signal.aborted && !isNodeAirgapBlockingOutbound()) {
-      let endpoint: string;
-      let ticket: string;
-      try {
-        const result = await fetchDingTalkStreamEndpoint({
-          clientId: this.#options.clientId,
-          clientSecret: this.#options.clientSecret,
-          fetchImpl: this.#fetchImpl,
-          signal,
-          baseOriginOverride: this.#options.baseOriginOverride,
-        });
-        this.#options.onAccessToken?.(
-          result.accessToken,
-          result.accessTokenExpiresAtMs,
-        );
-        endpoint = assertSafeDingTalkStreamUrl(result.endpoint);
-        ticket = result.ticket;
-      } catch (error) {
-        if (signal.aborted || isNodeAirgapBlockingOutbound()) return;
-        if (error instanceof DingTalkPermanentError) {
-          await this.#options.onFatalError(error);
-          await waitForAbort(signal);
+    try {
+      while (!runSignal.aborted && !isNodeAirgapBlockingOutbound()) {
+        let endpoint: string;
+        let ticket: string;
+        try {
+          const result = await fetchDingTalkStreamEndpoint({
+            clientId: this.#options.clientId,
+            clientSecret: this.#options.clientSecret,
+            fetchImpl: this.#fetchImpl,
+            signal: runSignal,
+            baseOriginOverride: this.#options.baseOriginOverride,
+          });
+          this.#options.onAccessToken?.(
+            result.accessToken,
+            result.accessTokenExpiresAtMs,
+          );
+          endpoint = assertSafeDingTalkStreamUrl(result.endpoint);
+          ticket = result.ticket;
+        } catch (error) {
+          if (runSignal.aborted || isNodeAirgapBlockingOutbound()) return;
+          if (error instanceof DingTalkPermanentError) {
+            await this.#options.onFatalError(error);
+            await waitForAbort(runSignal);
+            return;
+          }
+          failures += 1;
+          await this.#sleepImpl(
+            backoff(failures, this.#randomImpl),
+            runSignal,
+          ).catch(() => undefined);
+          continue;
+        }
+        const result = await this.#connect(endpoint, ticket, runSignal);
+        if (result === "aborted") return;
+        if (result instanceof DingTalkPermanentError) {
+          await this.#options.onFatalError(result);
+          await waitForAbort(runSignal);
           return;
         }
-        failures += 1;
+        if (result === "disconnected") {
+          failures = 0;
+        } else {
+          failures += 1;
+        }
         await this.#sleepImpl(
           backoff(failures, this.#randomImpl),
-          signal,
+          runSignal,
         ).catch(() => undefined);
-        continue;
       }
-      const result = await this.#connect(endpoint, ticket, signal);
-      if (result === "aborted") return;
-      if (result instanceof DingTalkPermanentError) {
-        await this.#options.onFatalError(result);
-        await waitForAbort(signal);
-        return;
-      }
-      if (result === "disconnected") {
-        failures = 0;
-      } else {
-        failures += 1;
-      }
-      await this.#sleepImpl(backoff(failures, this.#randomImpl), signal).catch(
-        () => undefined,
-      );
+    } finally {
+      if (this.#stopRun === stopRun) this.#stopRun = undefined;
+      this.#clearConnectTimer();
+      this.#clearHealthyDwellTimer();
     }
   }
   async #connect(
@@ -221,12 +281,21 @@ export class DingTalkStreamClient {
     });
     return new Promise((resolve) => {
       let settled = false;
-      let connected = false;
+      let opened = false;
+      let healthy = false;
+      let openedAtMs: number | undefined;
+      let erroredBeforeHealthy = false;
       let closeRecorded = false;
       let closing = false;
+      const isHealthySession = (): boolean =>
+        healthy ||
+        (!erroredBeforeHealthy &&
+          this.#nowMs !== undefined &&
+          openedAtMs !== undefined &&
+          this.#nowMs() - openedAtMs >= this.#healthyDwellMs);
       const cleanup = () => {
-        if (this.#connectTimer !== undefined) clearTimeout(this.#connectTimer);
-        this.#connectTimer = undefined;
+        this.#clearConnectTimer();
+        this.#clearHealthyDwellTimer();
         signal.removeEventListener("abort", onAbort);
         offAirgap();
         ws.onopen = null;
@@ -299,6 +368,7 @@ export class DingTalkStreamClient {
         }
       };
       this.#connectTimer = setTimeout(() => {
+        this.#connectTimer = undefined;
         recordNodeNetworkActivity({
           source: "channel",
           kind: "stream_error",
@@ -308,10 +378,32 @@ export class DingTalkStreamClient {
         closeSocket("cancelled");
         finish("closed");
       }, this.#options.connectTimeoutMs ?? DINGTALK_WS_CONNECT_TIMEOUT_MS);
+      this.#connectTimer.unref?.();
       ws.onopen = () => {
-        connected = true;
-        if (this.#connectTimer !== undefined) clearTimeout(this.#connectTimer);
-        this.#connectTimer = undefined;
+        this.#clearConnectTimer();
+        if (!opened) {
+          opened = true;
+          openedAtMs = this.#nowMs?.();
+          if (!erroredBeforeHealthy) {
+            if (this.#healthyDwellMs === 0) {
+              healthy = true;
+            } else {
+              this.#clearHealthyDwellTimer();
+              this.#healthyDwellTimer = setTimeout(() => {
+                this.#healthyDwellTimer = undefined;
+                if (
+                  !settled &&
+                  !closing &&
+                  !signal.aborted &&
+                  !erroredBeforeHealthy
+                ) {
+                  healthy = true;
+                }
+              }, this.#healthyDwellMs);
+              this.#healthyDwellTimer.unref?.();
+            }
+          }
+        }
         recordNodeNetworkActivity({
           source: "channel",
           kind: "stream_open",
@@ -355,13 +447,18 @@ export class DingTalkStreamClient {
               ? frame.data
               : JSON.stringify(frame.data ?? "");
           const permanent = permanentForDisconnect(undefined, reason);
+          const wasHealthy = isHealthySession();
           closeSocket(permanent ? "complete" : "cancelled");
-          finish(permanent ?? (connected ? "disconnected" : "closed"));
+          finish(permanent ?? (wasHealthy ? "disconnected" : "closed"));
           return;
         }
         this.#options.onFrame(frame);
       };
       ws.onerror = () => {
+        if (!healthy) {
+          erroredBeforeHealthy = true;
+          this.#clearHealthyDwellTimer();
+        }
         recordNodeNetworkActivity({
           source: "channel",
           kind: "stream_error",
@@ -381,7 +478,7 @@ export class DingTalkStreamClient {
           targetUrlOrHost: host,
           state: "complete",
         });
-        finish(permanent ?? (connected ? "disconnected" : "closed"));
+        finish(permanent ?? (isHealthySession() ? "disconnected" : "closed"));
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
