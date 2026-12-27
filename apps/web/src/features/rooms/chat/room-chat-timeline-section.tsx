@@ -52,10 +52,16 @@ import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { useRoomVoiceCallSummaries } from "./voice-mode/voice-call-summary-store";
 import { useTenantMeetingCompanionRecaps } from "@/features/voice-companion/meeting-companion-recap-store";
 import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/reply-telemetry-persisted-sync";
+import { useRoomLiveTruncatedMessageIds } from "./reply-telemetry-lingerx/reply-telemetry-store";
 import { withDirectRoomWireBody } from "./direct-room-message";
 import type { MessageComposition } from "./message-composer";
-import { TruncationContinueRoomBridge } from "./truncation-continue-lingerx/truncation-continue-bridge";
 import type { ChatHistoryRailProps } from "./history-rail-lingerx/chat-history-rail";
+
+const LazyTruncationContinueRoomBridge = lazy(async () => ({
+  default: (
+    await import("./truncation-continue-lingerx/truncation-continue-bridge")
+  ).TruncationContinueRoomBridge,
+}));
 
 const LazyVoiceCallSummaryCard = lazy(async () => ({
   default: (await import("./voice-mode/voice-call-summary-card"))
@@ -272,6 +278,15 @@ export function RoomChatTimelineSection({
     voiceLiveDraft,
     voiceLiveReplies,
   } = state;
+  const liveTruncatedMessageIdsKey = useRoomLiveTruncatedMessageIds(room.id);
+  const hasTruncatedReply = useMemo(
+    () =>
+      liveTruncatedMessageIdsKey.length > 0 ||
+      presentedMessages.some(
+        (message) => message.reply_telemetry?.truncated_reason === "max_tokens",
+      ),
+    [liveTruncatedMessageIdsKey, presentedMessages],
+  );
   const isChannelRoom = Boolean(room.channel);
   // Match the composer and its dock, even before the lazy composer mounts.
   const canCompose =
@@ -874,17 +889,21 @@ export function RoomChatTimelineSection({
         messages={presentedMessages}
         roomId={room.id}
       />
-      <TruncationContinueRoomBridge
-        actorDisplayNames={actions.actorDisplayNames}
-        directPeerState={actions.directPeerState}
-        members={members.items}
-        mentionOptions={mentionOptions}
-        messages={presentedMessages}
-        pendingMessages={conversation.pendingMessages}
-        room={room}
-        runStatuses={agentStreaming.runStatuses}
-        sendMessage={sendContinueMessage}
-      />
+      {hasTruncatedReply ? (
+        <Suspense fallback={null}>
+          <LazyTruncationContinueRoomBridge
+            actorDisplayNames={actions.actorDisplayNames}
+            directPeerState={actions.directPeerState}
+            members={members.items}
+            mentionOptions={mentionOptions}
+            messages={presentedMessages}
+            pendingMessages={conversation.pendingMessages}
+            room={room}
+            runStatuses={agentStreaming.runStatuses}
+            sendMessage={sendContinueMessage}
+          />
+        </Suspense>
+      ) : null}
       {agentStreaming.runStatuses.length > 0 ? (
         <Suspense fallback={null}>
           <RoomActionReceiptCollector

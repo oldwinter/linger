@@ -17,7 +17,7 @@ import {
 } from "@/lib/date-format";
 
 import { runtimeModelLabel } from "../members/runtime-model-label";
-import { reasoningEffortLabel } from "../members/use-agent-model-selection";
+import { reasoningEffortLabel } from "../members/reasoning-effort-label";
 import { chatDividersMessages } from "./chat-dividers.messages";
 
 type RoomNotice = NonNullable<TeamHubMessage["notice"]>;
