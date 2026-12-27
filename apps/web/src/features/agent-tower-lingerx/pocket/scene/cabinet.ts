@@ -2,7 +2,7 @@ import * as T from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import type { Palette } from "../../environment";
 import { Batch, plane, randomSeries, texture } from "../../geometry";
-import { contactShadows, Mount } from "./display";
+import { contactShadows, Mount, releaseMaps } from "./display";
 
 const cover = import.meta.glob<string>("../album/cover*.webp", {
   eager: true,
@@ -387,6 +387,7 @@ export class Cabinet {
         shadow(0.739 + x, 0, 0.031 + z, 0.24, 0.21);
   }
   update(close: boolean, spin: number) {
+    if (!close && this.close.visible) releaseMaps(this.close);
     if (close && !this.record) this.detail();
     if (this.record) this.record.rotation.z = spin;
     this.close.visible = close;

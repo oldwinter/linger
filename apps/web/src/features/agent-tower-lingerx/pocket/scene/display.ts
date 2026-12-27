@@ -102,6 +102,23 @@ export function contactShadows(root: T.Group) {
   };
 }
 
+// Keep the local images and materials for re-entry, but evict their GPU
+// copies while the detail group is hidden. Three uploads them on next use.
+export function releaseMaps(root: T.Group) {
+  const maps = new Set<T.Texture>();
+  root.traverse((o) => {
+    if (!(o instanceof T.Mesh)) return;
+    const m = o.material;
+    if (
+      (m instanceof T.MeshBasicMaterial ||
+        m instanceof T.MeshStandardMaterial) &&
+      m.map
+    )
+      maps.add(m.map);
+  });
+  for (const map of maps) map.dispose();
+}
+
 export class DeskDisplay {
   readonly root = new T.Group();
   readonly stand = new T.Group();
@@ -129,6 +146,7 @@ export class DeskDisplay {
     this.mount = new Mount(this.stand, fitDesk, invalidate);
   }
   show(cup?: T.Object3D, figure?: string) {
+    if (this.cup && !cup) releaseMaps(this.root);
     if (this.cup && this.cup !== cup) this.cup.visible = true;
     this.cup = cup;
     this.mount.show(cup ? figure : undefined);

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { overview } from "../../camera";
 import type { Crew } from "../../crew-director";
 import { plan, type Slot } from "../../plan";
+import { Resonance } from "../../resonance";
 import type { SceneInput } from "../../stage-controller";
 import { DeskCues } from "./cues";
 
@@ -61,6 +62,38 @@ function actor() {
   return { cues, tick };
 }
 describe("Desk acknowledgements", () => {
+  it("routes both layers between the inward shoulders in a Room and restores the overview curve", () => {
+    const arc = new Resonance(),
+      room = new T.OrthographicCamera(-7, 7, 4, -4);
+    const a = new T.Vector3(4.925, 0, -2.15),
+      b = new T.Vector3(-4.925, 0, -2.15);
+    arc.update(a, b);
+    const layers = arc.children.map(
+      (child) =>
+        (child as T.Mesh).geometry.getAttribute(
+          "position",
+        ) as T.BufferAttribute,
+    );
+    const original = layers.map((layer) => Array.from(layer.array));
+    for (const yaw of [0.13, -0.68, 0.95]) {
+      room.position.setFromSphericalCoords(75, Math.PI / 2 - 0.285, yaw);
+      room.lookAt(0, 0, 0);
+      room.updateMatrixWorld();
+      arc.update(a, b, room);
+      const left = b.clone().project(room).x;
+      const right = a.clone().project(room).x;
+      for (const layer of layers) {
+        const v = new T.Vector3();
+        for (let i = 0; i < layer.count; i++) {
+          const x = v.fromBufferAttribute(layer, i).project(room).x;
+          expect(x).toBeGreaterThan(left + 0.86 / 7);
+          expect(x).toBeLessThan(right - 0.86 / 7);
+        }
+      }
+    }
+    arc.update(a, b);
+    expect(layers.map((layer) => Array.from(layer.array))).toEqual(original);
+  });
   it("bows once when the running task drops out but its unique Room work item becomes done", () => {
     const { cues, tick } = actor();
     cues.observe(frame([running]), frame([done]), 0);
