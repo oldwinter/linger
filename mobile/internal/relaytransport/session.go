@@ -227,6 +227,7 @@ type Session struct {
 	onClosed           func(*Session)
 	onClosedDone       chan struct{}
 	revocationNotified atomic.Bool
+	active             atomic.Bool
 	superseded         atomic.Bool
 
 	ctx    context.Context
@@ -480,6 +481,19 @@ func wirePeerCloseSeen(w Wire) <-chan struct{} {
 		return s.PeerCloseSeen()
 	}
 	return nil
+}
+
+func (s *Session) markActive() {
+	if s != nil {
+		s.active.Store(true)
+	}
+}
+
+func (s *Session) wasActive() bool {
+	if s == nil {
+		return false
+	}
+	return s.active.Load()
 }
 
 func (s *Session) markSuperseded() {

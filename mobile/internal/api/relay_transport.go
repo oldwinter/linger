@@ -87,6 +87,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				if ev.RTTMs > 0 {
 					c.lastRTT = time.Duration(ev.RTTMs) * time.Millisecond
 				}
+				c.lastEmittedRelayEventSeq = installSeq
 				c.routeSeq = c.routeSeqClock.Add(1)
 				cb := c.onRouteEvent
 				c.mu.Unlock()
@@ -762,6 +763,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	startInstallGen := c.routeInstallGen
 	startDirectGen := c.directRouteGen
 	onRouteChanged := c.onRouteChanged
+	onRouteEvent := c.onRouteEvent
 	c.mu.RUnlock()
 
 	// Pure Noise_XK Relay host delegates 4-tier LAN Noise -> Tailscale Noise ->
@@ -903,6 +905,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		return discovery.ReachableResult{}, err
 	}
 
+	var relayEventToEmit *relaytransport.RouteEvent
 	now := time.Now().UTC()
 	c.mu.Lock()
 	if res.Target.Via == discovery.RouteRelay {
@@ -926,6 +929,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 	prevTier := tierForDirectVia(c.activeVia)
 	prevEp := c.activeEndpoint
+	prevUseRelay := c.useRelayTransportLocked()
 	if res.Target.Via == discovery.RouteRelay {
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
@@ -934,6 +938,17 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		res.Target.URL = noiseEndpoint
 		c.activeEndpoint = noiseEndpoint
 		c.activeVia = "relay"
+		// If OnRouteEventSeq fired before activeVia switched to "relay" (so the
+		// !useRelayTransportLocked() guard dropped it), emit the committed
+		// transport transition event once now that Relay is active.
+		if !prevUseRelay && c.lastEmittedRelayEventSeq != noiseInstallSeq {
+			liveDiag, _ := relayTr.DiagnosticsWithSeq()
+			if liveDiag.LastTransition != nil {
+				ev := *liveDiag.LastTransition
+				relayEventToEmit = &ev
+				c.lastEmittedRelayEventSeq = noiseInstallSeq
+			}
+		}
 	} else {
 		c.baseURL = res.Target.URL
 		c.activeEndpoint = res.Target.URL
@@ -945,7 +960,10 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 	c.lastRTT = res.RTT
 	c.routeUpdatedAt = now
-	if prevTier != newTier || prevEp != c.activeEndpoint {
+	if relayEventToEmit != nil {
+		evCopy := *relayEventToEmit
+		c.lastRouteEvent = &evCopy
+	} else if prevTier != newTier || prevEp != c.activeEndpoint {
 		kind := relaytransport.RouteTransitionSwitch
 		if directTierRank(newTier) > directTierRank(prevTier) {
 			kind = relaytransport.RouteTransitionDowngrade
@@ -976,12 +994,23 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	isCurrentProbe := func() bool {
 		c.mu.RLock()
 		ok := c.directRouteGen == myDirectGen && c.routeInstallGen == myInstallGen
+		if ok && relayEventToEmit != nil {
+			if !c.useRelayTransportLocked() || relayTr == nil {
+				ok = false
+			} else {
+				_, _, liveSeq := relayTr.ActiveRouteWithSeq()
+				ok = liveSeq == noiseInstallSeq
+			}
+		}
 		c.mu.RUnlock()
 		return ok
 	}
 
 	if onRouteChanged != nil && isCurrentProbe() {
 		onRouteChanged(res.Target.Via, res.Target.URL)
+	}
+	if relayEventToEmit != nil && onRouteEvent != nil && isCurrentProbe() {
+		onRouteEvent(*relayEventToEmit)
 	}
 	if !isCurrentProbe() {
 		return discovery.ReachableResult{}, context.Canceled

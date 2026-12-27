@@ -3,6 +3,8 @@ package relaytransport
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1982,5 +1984,473 @@ func TestR14SlowCloseHandler100msAndConcurrentPingStillDelivers4403(t *testing.T
 				}
 			})
 		}
+	}
+}
+
+func TestR15CloseAndWithdrawDuringSlowRawCloseHandlerStillDeliver4403(t *testing.T) {
+	for _, action := range []string{"Close", "Withdraw"} {
+		for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+			for _, mode := range []string{"WSWire_SetCloseHandler", "raw_conn_SetCloseHandler"} {
+				t.Run(action+"_"+code+"_"+mode, func(t *testing.T) {
+					hostKey, err := GenerateKeyPair()
+					if err != nil {
+						t.Fatal(err)
+					}
+					phoneKey, err := GenerateKeyPair()
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					rejectCh := make(chan struct{})
+					upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						conn, err := upgrader.Upgrade(w, r, nil)
+						if err != nil {
+							return
+						}
+						defer conn.Close()
+						wire := NewWSWire(conn)
+						hs, err := noise.NewHandshakeState(noise.Config{
+							CipherSuite: CipherSuite,
+							Pattern:     noise.HandshakeXK,
+							Initiator:   false,
+							Prologue:    Prologue(hostKey.Public),
+							StaticKeypair: noise.DHKey{
+								Private: hostKey.Private,
+								Public:  hostKey.Public,
+							},
+						})
+						if err != nil {
+							return
+						}
+						m1, err := wire.Read(r.Context())
+						if err != nil {
+							return
+						}
+						if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+							return
+						}
+						m2, _, _, err := hs.WriteMessage(nil, nil)
+						if err != nil {
+							return
+						}
+						if err := wire.Write(r.Context(), m2); err != nil {
+							return
+						}
+						m3, err := wire.Read(r.Context())
+						if err != nil {
+							return
+						}
+						_, _, sendCipher, err := hs.ReadMessage(nil, m3)
+						if err != nil {
+							return
+						}
+						welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r15_slow_close"})
+						welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+						if err != nil {
+							return
+						}
+						if err := wire.Write(r.Context(), welcomeCT); err != nil {
+							return
+						}
+						<-rejectCh
+						_ = conn.WriteControl(
+							websocket.CloseMessage,
+							websocket.FormatCloseMessage(CloseRefused, code),
+							time.Now().Add(time.Second),
+						)
+						time.Sleep(300 * time.Millisecond)
+					}))
+					defer srv.Close()
+
+					wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+					var revokedCount atomic.Int32
+					var lastRevokedCode atomic.Value
+					tr, err := NewTransport(TransportConfig{
+						HostPublicKey:     hostKey.Public,
+						PhoneKey:          phoneKey,
+						RelayEndpoints:    []string{wsURL},
+						PreferredRoute:    RouteAuto,
+						KeepaliveInterval: -1,
+						OnRevoked: func(err error) {
+							revokedCount.Add(1)
+							lastRevokedCode.Store(PhoneRevokedCode(err))
+						},
+					})
+					if err != nil {
+						t.Fatalf("NewTransport: %v", err)
+					}
+					defer func() { _ = tr.Close() }()
+
+					conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+					if resp != nil && resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					if err != nil {
+						t.Fatalf("Dial ws: %v", err)
+					}
+					wire := NewWSWire(conn)
+					closeHandlerEntered := make(chan struct{})
+					var enteredOnce sync.Once
+					slowHandler := func(c int, text string) error {
+						_ = conn.WriteControl(
+							websocket.CloseMessage,
+							websocket.FormatCloseMessage(c, ""),
+							time.Now().Add(time.Second),
+						)
+						enteredOnce.Do(func() { close(closeHandlerEntered) })
+						time.Sleep(100 * time.Millisecond)
+						return nil
+					}
+					if mode == "WSWire_SetCloseHandler" {
+						wire.SetCloseHandler(slowHandler)
+					} else {
+						conn.SetCloseHandler(slowHandler)
+					}
+
+					var (
+						sessMu  sync.Mutex
+						sessRef *Session
+					)
+					sess, err := Dial(context.Background(), DialConfig{
+						Wire:              wire,
+						HostPublicKey:     hostKey.Public,
+						PhoneKey:          phoneKey,
+						RouteLabel:        RouteRelay,
+						EndpointURL:       wsURL,
+						KeepaliveInterval: -1,
+						OnClosed: func(s *Session) {
+							sessMu.Lock()
+							if sessRef == nil {
+								sessRef = s
+							}
+							sessMu.Unlock()
+							tr.onSessionClosed(s)
+						},
+						OnRevoked: func(err error) {
+							sessMu.Lock()
+							s := sessRef
+							sessMu.Unlock()
+							tr.handleSessionRevoked(s, err)
+						},
+					})
+					if err != nil {
+						t.Fatalf("Dial Noise_XK: %v", err)
+					}
+					sessMu.Lock()
+					sessRef = sess
+					sessMu.Unlock()
+					if !tr.installSessionWithReason(sess, RouteRelay, wsURL, "connect", false) {
+						t.Fatal("installSessionWithReason failed")
+					}
+
+					// Trigger 4403 Close frame -> fire concurrent Ping once inside 100ms
+					// close handler -> wait for writeLoop shutdown (sess.ctx.Done) BEFORE
+					// readLoop finishes decoding 4403 -> invoke Close() or SetRelayRoutes("", nil).
+					close(rejectCh)
+					select {
+					case <-closeHandlerEntered:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("%s/%s/%s: timed out waiting for close handler entry", action, code, mode)
+					}
+					_ = sess.Ping(context.Background())
+
+					select {
+					case <-sess.ctx.Done():
+					case <-time.After(5 * time.Second):
+						t.Fatalf("%s/%s/%s: timed out waiting for sess.ctx.Done()", action, code, mode)
+					}
+
+					if action == "Close" {
+						_ = tr.Close()
+					} else {
+						_ = tr.SetRelayRoutes("", nil)
+					}
+
+					select {
+					case <-sess.Closed():
+					case <-time.After(5 * time.Second):
+						t.Fatalf("%s/%s/%s: timed out waiting for session close", action, code, mode)
+					}
+
+					if !IsPhoneRevokedError(sess.Err()) || PhoneRevokedCode(sess.Err()) != code {
+						t.Fatalf("%s/%s/%s: expected sess.Err() revoked %q, got %v", action, code, mode, code, sess.Err())
+					}
+					if got := revokedCount.Load(); got != 1 {
+						t.Fatalf("%s/%s/%s: expected revocations == 1, got %d", action, code, mode, got)
+					}
+					if gotCode, _ := lastRevokedCode.Load().(string); gotCode != code {
+						t.Fatalf("%s/%s/%s: expected delivered code %q, got %q", action, code, mode, code, gotCode)
+					}
+				})
+			}
+		}
+	}
+
+	// Verify no-peer-close write error still terminates cleanly in bounded ~50ms window with 0 revocations.
+	t.Run("no_peer_close_write_error_terminates_cleanly", func(t *testing.T) {
+		hostKey, err := GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawClient, srvWire := newInMemoryWirePair()
+		failWire := &r15WriteFailWire{inMemoryWire: rawClient}
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			hs, err := noise.NewHandshakeState(noise.Config{
+				CipherSuite: CipherSuite,
+				Pattern:     noise.HandshakeXK,
+				Initiator:   false,
+				Prologue:    Prologue(hostKey.Public),
+				StaticKeypair: noise.DHKey{
+					Private: hostKey.Private,
+					Public:  hostKey.Public,
+				},
+			})
+			if err != nil {
+				return
+			}
+			m1, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+				return
+			}
+			m2, _, _, err := hs.WriteMessage(nil, nil)
+			if err != nil {
+				return
+			}
+			if err := srvWire.Write(context.Background(), m2); err != nil {
+				return
+			}
+			m3, err := srvWire.Read(context.Background())
+			if err != nil {
+				return
+			}
+			_, _, sCipher, err := hs.ReadMessage(nil, m3)
+			if err != nil {
+				return
+			}
+			welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r15_nowc"})
+			welcomeCT, err := sCipher.Encrypt(nil, nil, welcomeRaw)
+			if err != nil {
+				return
+			}
+			_ = srvWire.Write(context.Background(), welcomeCT)
+		}()
+
+		var revokedCount atomic.Int32
+		sess, err := Dial(context.Background(), DialConfig{
+			Wire:              failWire,
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			RouteLabel:        RouteRelay,
+			EndpointURL:       "wss://relay.example.invalid/ws",
+			KeepaliveInterval: -1,
+			OnRevoked:         func(error) { revokedCount.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		<-srvDone
+		failWire.failWrites.Store(true)
+		start := time.Now()
+		_ = sess.Ping(context.Background())
+		select {
+		case <-sess.Closed():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for no-peer-close write error session shutdown")
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("no-peer-close shutdown took too long: %v", elapsed)
+		}
+		if IsPhoneRevokedError(sess.Err()) || revokedCount.Load() != 0 {
+			t.Fatalf("unexpected revocation on non-4403 write error: err=%v count=%d", sess.Err(), revokedCount.Load())
+		}
+	})
+}
+
+type r15WriteFailWire struct {
+	*inMemoryWire
+	failWrites atomic.Bool
+}
+
+func (w *r15WriteFailWire) Write(ctx context.Context, msg []byte) error {
+	if w.failWrites.Load() {
+		return errors.New("synthetic half-open write failure")
+	}
+	return w.inMemoryWire.Write(ctx, msg)
+}
+
+type r15TrackingConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *r15TrackingConn) Close() error {
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return c.Conn.Close()
+}
+
+func TestR15RejectedLANCandidateClosesOutsideDialMuAndMu(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	relayGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+	relaySrv := relayGW.start(t)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	lanGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+	lanSrv := lanGW.start(t)
+	lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+	lanAddr := strings.TrimPrefix(lanSrv.URL, "http://")
+
+	var (
+		tr                      *Transport
+		lanCandidateClosed      atomic.Bool
+		closeObservedDialMuHeld atomic.Bool
+		closeObservedMuHeld     atomic.Bool
+		revCbObservedDialMuHeld atomic.Bool
+		revCbObservedMuHeld     atomic.Bool
+		revokedCount            atomic.Int32
+	)
+
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	customDialer := &websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := baseDialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if addr != lanAddr {
+				return c, nil
+			}
+			return &r15TrackingConn{
+				Conn: c,
+				onClose: func() {
+					lanCandidateClosed.Store(true)
+					if tr != nil {
+						if !tr.dialMu.TryLock() {
+							closeObservedDialMuHeld.Store(true)
+						} else {
+							tr.dialMu.Unlock()
+						}
+						if !tr.mu.TryLock() {
+							closeObservedMuHeld.Store(true)
+						} else {
+							tr.mu.Unlock()
+						}
+					}
+				},
+			}, nil
+		},
+	}
+
+	tr, err = NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayWS},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		Dialer:            customDialer,
+		OnRevoked: func(error) {
+			revokedCount.Add(1)
+			if !tr.dialMu.TryLock() {
+				revCbObservedDialMuHeld.Store(true)
+			} else {
+				tr.dialMu.Unlock()
+			}
+			if !tr.mu.TryLock() {
+				revCbObservedMuHeld.Store(true)
+			} else {
+				tr.mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	relaySess, err := tr.EnsureConnected(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+	tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+
+	var predCalls atomic.Int32
+	installPaused := make(chan struct{})
+	resumeInstall := make(chan struct{})
+	canInstall := func() bool {
+		// Call 1: tryLANUpgrade pre-loop, Call 2: pre-dial, Call 3: installSessionForCtx under t.mu.Lock().
+		if predCalls.Add(1) == 3 {
+			close(installPaused)
+			<-resumeInstall
+		}
+		return true
+	}
+
+	type upRes struct {
+		upgraded bool
+		err      error
+	}
+	upCh := make(chan upRes, 1)
+	go func() {
+		up, _, uErr := tr.TryLANUpgradeIf(context.Background(), canInstall)
+		upCh <- upRes{upgraded: up, err: uErr}
+	}()
+
+	select {
+	case <-installPaused:
+	case <-time.After(5 * time.Second):
+		close(resumeInstall)
+		t.Fatal("timed out waiting for LAN upgrade to pause inside installSessionForCtx")
+	}
+
+	// Mark active Relay session revoked with 4403 while LAN candidate is paused at install.
+	relaySess.mu.Lock()
+	relaySess.closeErr = &CloseError{Code: CloseRefused, Reason: "PHONE_REMOVED"}
+	relaySess.closing = true
+	relaySess.mu.Unlock()
+
+	close(resumeInstall)
+	res := <-upCh
+
+	if res.upgraded {
+		t.Fatal("expected upgraded == false when active Relay session has pending 4403")
+	}
+	if !IsPhoneRevokedError(res.err) {
+		t.Fatalf("expected revocation error, got %v", res.err)
+	}
+	if got := revokedCount.Load(); got != 1 {
+		t.Fatalf("expected revocations == 1, got %d", got)
+	}
+	if !lanCandidateClosed.Load() {
+		t.Fatal("expected rejected LAN candidate net.Conn.Close() to be invoked")
+	}
+	if closeObservedDialMuHeld.Load() || closeObservedMuHeld.Load() {
+		t.Fatalf("rejected LAN candidate Close() observed held locks: dialMuHeld=%v muHeld=%v",
+			closeObservedDialMuHeld.Load(), closeObservedMuHeld.Load())
+	}
+	if revCbObservedDialMuHeld.Load() || revCbObservedMuHeld.Load() {
+		t.Fatalf("OnRevoked observed held locks: dialMuHeld=%v muHeld=%v",
+			revCbObservedDialMuHeld.Load(), revCbObservedMuHeld.Load())
 	}
 }
