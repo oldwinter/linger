@@ -94,8 +94,15 @@ internal class WorkspaceSnapshot(
         }.toMap()
     }
 
+    internal var lastMergeDecodedRooms: Boolean = false
+        private set
+    internal var lastMergeDecodedLive: Boolean = false
+        private set
+
     // This may be retried by StateFlow. Do not mutate caches or controllers here.
     fun merge(prev: LingerUiState): LingerUiState? {
+        lastMergeDecodedRooms = false
+        lastMergeDecodedLive = false
         if (!resp.ok || resp.unchanged || resp.rev < prev.lastRev) return null
         // A legacy reconnect may deliberately clear the active host before the
         // new pairing snapshot arrives. A scoped owner that is still live must
@@ -180,6 +187,9 @@ internal class WorkspaceSnapshot(
             val relayJustApproved = !blocked && !waiting && !locked &&
                 (relayTransition.shouldEnterWorkspace || expected != null && mergedCore.hasWorkspaceOwner())
             next = next.withWorkspaceCore(mergedCore)
+            val identityReset = prev.identityKey() != next.identityKey() ||
+                prev.core.hasWorkspaceOwner() != next.core.hasWorkspaceOwner() ||
+                blocked || waiting || locked || terminated
             next = next.copy(
                 workspaceBlocked = blocked,
                 unverifiedStore = blocked && (prev.unverifiedStore || host?.let { cacheOwners?.unknown(it.id) } == true),
@@ -188,6 +198,8 @@ internal class WorkspaceSnapshot(
                 lastCoreTransientError = sanitizedCoreErr,
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
+                roomsHydratedForAlerts = if (identityReset) false else next.roomsHydratedForAlerts,
+                liveHydratedForAlerts = if (identityReset) false else next.liveHydratedForAlerts,
                 route = when {
                     terminated && !blocked -> AppRoute.Connect
                     relayJustApproved -> AppRoute.Main(RootTab.FEED)
@@ -211,8 +223,10 @@ internal class WorkspaceSnapshot(
                     next = next.copy(settingsScope = safe)
                 }
         }
-        if (next.restricted || next.core.biometricLocked || !next.core.hasWorkspaceOwner()) return next
-        val readOnly = !next.core.demoMode && next.core.identity == null
+        if (next.restricted || next.core.biometricLocked || !next.core.hasWorkspaceOwner()) {
+            return next.copy(roomsHydratedForAlerts = false, liveHydratedForAlerts = false)
+        }
+        val readOnly = !next.core.demoMode && (next.core.identity == null || next.core.offlineViewingCache)
         if (!readOnly) resp.data["library"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LibraryScopeDto>(el) }
                 .onSuccess { scope ->
@@ -251,8 +265,10 @@ internal class WorkspaceSnapshot(
                         actorAvatars = next.libraryScope.actorAvatars + scope.actorAvatars,
                     )
                     val totalUnread = mergedRooms.sumOf { it.unreadMessageCount }
+                    if (!readOnly) lastMergeDecodedRooms = true
                     next = next.copy(
                         roomsScope = mergedScope,
+                        roomsHydratedForAlerts = if (readOnly) false else true,
                         core = if (next.core.demoMode && demoUnreadOverrides.isNotEmpty()) {
                             next.core.copy(unreadRoomTotal = totalUnread)
                         } else {
@@ -263,7 +279,14 @@ internal class WorkspaceSnapshot(
         }
         if (!readOnly) resp.data["live"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<LiveScopeDto>(el) }
-                .onSuccess { scope -> next = next.copy(liveScope = scope) }
+                .onSuccess { scope ->
+                    lastMergeDecodedLive = true
+                    next = next.copy(
+                        liveScope = scope,
+                        liveHydratedForAlerts = true,
+                        liveHydrationRevision = next.liveHydrationRevision + 1L,
+                    )
+                }
         }
         if (!readOnly) resp.data["work"]?.let { el ->
             runCatching { CoreBridgeJson.decodeFromJsonElement<WorkScopeDto>(el) }
@@ -284,6 +307,8 @@ internal class WorkspaceSnapshot(
                 roomsScope = next.roomsScope.copy(pendingDecisions = emptyList(), runningTasksByRoom = emptyMap(),
                     workingRoomIds = emptyMap()),
                 liveScope = LiveScopeDto(),
+                roomsHydratedForAlerts = false,
+                liveHydratedForAlerts = false,
             )
         }
         val openRoom = (next.route as? AppRoute.RoomChat)?.roomId

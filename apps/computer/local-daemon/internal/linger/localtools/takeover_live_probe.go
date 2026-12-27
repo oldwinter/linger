@@ -146,11 +146,11 @@ func defaultLiveForegroundBoundaryProbe(ctx context.Context) (uiruntime.Takeover
 		if !ok && bundleID == "" && appName == "" && title == "" {
 			return uiruntime.TakeoverBoundarySnapshot{}, false
 		}
-		return uiruntime.SanitizeTakeoverBoundarySnapshot(uiruntime.TakeoverBoundarySnapshot{
-			AppBundleID: bundleID,
-			AppName:     appName,
-			WindowTitle: title,
-		}), true
+		return uiruntime.TakeoverBoundarySnapshot{
+			AppBundleID: strings.TrimSpace(bundleID),
+			AppName:     strings.TrimSpace(appName),
+			WindowTitle: strings.TrimSpace(title),
+		}, true
 
 	case "windows":
 		return probeWindowsForegroundBoundary(probeCtx)
@@ -173,11 +173,11 @@ func probeWindowsForegroundBoundary(ctx context.Context) (uiruntime.TakeoverBoun
 	if bundleID == "" && exe == "" && title == "" {
 		return uiruntime.TakeoverBoundarySnapshot{}, false
 	}
-	return uiruntime.SanitizeTakeoverBoundarySnapshot(uiruntime.TakeoverBoundarySnapshot{
-		AppBundleID: bundleID,
-		AppName:     exe,
-		WindowTitle: title,
-	}), true
+	return uiruntime.TakeoverBoundarySnapshot{
+		AppBundleID: strings.TrimSpace(bundleID),
+		AppName:     strings.TrimSpace(exe),
+		WindowTitle: strings.TrimSpace(title),
+	}, true
 }
 
 func lookupMacFrontmostWindowTitle(ctx context.Context, pid int) string {

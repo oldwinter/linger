@@ -5,12 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -383,99 +381,29 @@ func (l *Library) runSupervisedReload(ctx, budget context.Context, id string, si
 			return
 		}
 
-		output, err := l.jobOutput()
-		if err != nil {
-			slog.Warn("local_models.job_output_failed", "action", action.Name, "error", err)
+		follow, refusal := l.startLibraryStreamWithFence(attemptCtx, action, gen, func() bool {
+			return attemptCtx.Err() == nil && l.isPresetGenerationCurrentLocked(id, presetGen)
+		}, nil)
+		if refusal != nil {
 			if refreshOnRefusal && attemptCtx.Err() == nil {
 				l.Refresh(attemptCtx)
 				l.runtimeChanged()
 			}
-			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
-			return
-		}
-
-		if err := checkAttemptCancelled(); err != nil {
-			_ = output.Close()
-			_ = os.Remove(output.Name())
-			finish(err)
-			return
-		}
-
-		if fenced := l.reserveLaunch(gen); fenced != nil {
-			_ = output.Close()
-			_ = os.Remove(output.Name())
-			finish(l.reloadRefusalError(id, fenced))
-			return
-		}
-		if err := checkAttemptCancelled(); err != nil {
-			l.wg.Add(-2)
-			_ = output.Close()
-			_ = os.Remove(output.Name())
-			finish(err)
-			return
-		}
-		tool := l.currentTool()
-		if tool == nil {
-			l.wg.Add(-2)
-			_ = output.Close()
-			_ = os.Remove(output.Name())
-			finish(&LocalModelLoadError{Code: CodeToolNotInstalled, ModelID: id})
-			return
-		}
-		cmd := tool.command(l.environment, action)
-		cmd.Stdout, cmd.Stderr = output, output
-		process.Prepare(cmd)
-		if err := cmd.Start(); err != nil {
-			l.wg.Add(-2)
-			_ = output.Close()
-			_ = os.Remove(output.Name())
-			slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
-			if refreshOnRefusal && attemptCtx.Err() == nil {
-				l.Refresh(attemptCtx)
-				l.runtimeChanged()
+			if refusal.Code == crashRestartFencedRefusal.Code {
+				if cancelErr := checkAttemptCancelled(); cancelErr != nil {
+					finish(cancelErr)
+				} else {
+					finish(context.Canceled)
+				}
+				return
 			}
-			finish(&LocalModelLoadError{Code: CodeToolFailed, ModelID: id})
+			finish(l.reloadRefusalError(id, refusal))
 			return
 		}
-		_ = output.Close()
-
-		l.mu.Lock()
-		fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
-		fencedByAttempt := !fencedByStop && (attemptCtx.Err() != nil || !l.isPresetGenerationCurrentLocked(id, presetGen))
-		l.mu.Unlock()
-		if fencedByStop || fencedByAttempt {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			_ = os.Remove(output.Name())
-			l.wg.Add(-2)
-			if fencedByStop {
-				ref := stoppingRefusal
-				finish(l.reloadRefusalError(id, &ref))
-			} else if cancelErr := checkAttemptCancelled(); cancelErr != nil {
-				finish(cancelErr)
-			} else {
-				finish(context.Canceled)
-			}
-			return
-		}
-
-		slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
-		exited := make(chan int, 1)
-		go func() {
-			_ = cmd.Wait()
-			exited <- cmd.ProcessState.ExitCode()
-		}()
-		events := make(chan libraryEvent, 64)
-		ended := make(chan jobTailResult, 1)
-		go func() {
-			defer l.wg.Done()
-			ended <- l.tail(action, output.Name(), exited, events)
-		}()
 		reservationTransferred = true
-		go func() {
-			defer l.wg.Done()
+		readKitEvents(l, follow, parseEvent, func(events <-chan libraryEvent, ended <-chan jobTailResult) {
 			l.superviseReloadJob(action, events, ended, refreshOnRefusal, finish, reservation, presetGen, validatedPreset)
-		}()
+		})
 	}()
 
 	invalidateFailure := func() {
@@ -696,7 +624,6 @@ func (l *Library) superviseReloadJob(
 	}
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
-	l.evictThinkingControlsForModelLocked(action.Model)
 	if succeeded {
 		delete(l.piInstances, action.Model)
 		l.touchActivityLocked(action.Model)
@@ -710,7 +637,7 @@ func (l *Library) superviseReloadJob(
 
 	if succeeded {
 		l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, validatedPreset)
-		if tool := l.currentTool(); tool != nil {
+		if tool := l.currentTool(); tool != nil && !tool.ownsLifecycle() {
 			if models, exists := ReadResumeLocalModels(tool.StateDirectory); exists && len(models) == 0 {
 				if err := ClearResumeLocalModels(tool.StateDirectory); err != nil {
 					slog.Warn("local_models.standby_resume_clear_failed", "error", err)

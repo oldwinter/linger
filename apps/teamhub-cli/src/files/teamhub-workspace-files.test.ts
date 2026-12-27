@@ -25,6 +25,10 @@ import {
 } from "./windows-file-lock.test-helper.js";
 
 const RECORD = `${"b".repeat(64)}.json`;
+// protectWindowsDirectories invokes PowerShell 5.1 on Windows, where cold CLR
+// startup can exceed Vitest's local 5 s (and CI 15 s) default timeout.
+const WINDOWS_PROTECT_DIR_TEST_OPTIONS =
+  process.platform === "win32" ? { timeout: 30_000 } : {};
 
 vi.mock("./host-file-system.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./host-file-system.js")>();
@@ -158,51 +162,59 @@ describe("native TeamHub workspace paths", () => {
     );
   });
 
-  it("installs, replaces and persists working-copy records on the native filesystem", async () => {
-    const f = await fixture();
-    const relative = f.files.normalize(
-      path.join(f.workspace, "Résumé result.txt"),
-    );
-    await f.files.install(relative, Buffer.from("first"), null);
-    await f.files.install(relative, Buffer.from("second"), sha("first"));
-    expect(await f.files.read(relative)).toMatchObject({
-      content: Buffer.from("second"),
-    });
-    await expect(
-      f.files.install(relative, Buffer.from("third"), sha("first")),
-    ).rejects.toMatchObject({ code: "file_changed" });
-    const state = createHostTeamHubWorkingCopyStateFiles({
-      ...f.input,
-      namespace: "fixture",
-    });
-    await state.write(RECORD, Buffer.from('{"operation_id":"fixture"}'));
-    expect(Buffer.from((await state.read(RECORD, 4096))!).toString()).toBe(
-      '{"operation_id":"fixture"}',
-    );
-    expect(await state.read(`${"c".repeat(64)}.json`, 4096)).toBeNull();
-  });
+  it(
+    "installs, replaces and persists working-copy records on the native filesystem",
+    WINDOWS_PROTECT_DIR_TEST_OPTIONS,
+    async () => {
+      const f = await fixture();
+      const relative = f.files.normalize(
+        path.join(f.workspace, "Résumé result.txt"),
+      );
+      await f.files.install(relative, Buffer.from("first"), null);
+      await f.files.install(relative, Buffer.from("second"), sha("first"));
+      expect(await f.files.read(relative)).toMatchObject({
+        content: Buffer.from("second"),
+      });
+      await expect(
+        f.files.install(relative, Buffer.from("third"), sha("first")),
+      ).rejects.toMatchObject({ code: "file_changed" });
+      const state = createHostTeamHubWorkingCopyStateFiles({
+        ...f.input,
+        namespace: "fixture",
+      });
+      await state.write(RECORD, Buffer.from('{"operation_id":"fixture"}'));
+      expect(Buffer.from((await state.read(RECORD, 4096))!).toString()).toBe(
+        '{"operation_id":"fixture"}',
+      );
+      expect(await state.read(`${"c".repeat(64)}.json`, 4096)).toBeNull();
+    },
+  );
 
-  it("rejects recovery hard links and workspace directory links", async () => {
-    const f = await fixture();
-    const outside = path.join(f.root, "outside.txt");
-    await writeFile(outside, "outside");
-    const state = createHostTeamHubWorkingCopyStateFiles({
-      ...f.input,
-      namespace: "fixture",
-    });
-    await state.ensure();
-    await link(outside, path.join(state.key, RECORD));
-    await expect(state.read(RECORD, 4096)).rejects.toMatchObject({
-      code: "state_unavailable",
-    });
-    await symlink(f.root, path.join(f.workspace, "escape"), "junction");
-    await expect(f.files.read("escape/outside.txt")).rejects.toMatchObject({
-      code: "invalid_path",
-    });
-    await expect(
-      f.files.install("escape/new.txt", Buffer.from("bad"), null),
-    ).rejects.toMatchObject({ code: "invalid_path" });
-  });
+  it(
+    "rejects recovery hard links and workspace directory links",
+    WINDOWS_PROTECT_DIR_TEST_OPTIONS,
+    async () => {
+      const f = await fixture();
+      const outside = path.join(f.root, "outside.txt");
+      await writeFile(outside, "outside");
+      const state = createHostTeamHubWorkingCopyStateFiles({
+        ...f.input,
+        namespace: "fixture",
+      });
+      await state.ensure();
+      await link(outside, path.join(state.key, RECORD));
+      await expect(state.read(RECORD, 4096)).rejects.toMatchObject({
+        code: "state_unavailable",
+      });
+      await symlink(f.root, path.join(f.workspace, "escape"), "junction");
+      await expect(f.files.read("escape/outside.txt")).rejects.toMatchObject({
+        code: "invalid_path",
+      });
+      await expect(
+        f.files.install("escape/new.txt", Buffer.from("bad"), null),
+      ).rejects.toMatchObject({ code: "invalid_path" });
+    },
+  );
 
   it("rejects a linked metadata directory", async () => {
     const f = await fixture();

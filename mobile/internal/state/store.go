@@ -218,6 +218,7 @@ type AppStore struct {
 	testBeforeLANRoutePublish   func()
 	testAfterRelayWithdraw      func()
 	biometricLocked             bool
+	notificationPrivacyEpoch    uint64
 	rttMs                       int
 	rttPinned                   bool
 	activeVia                   string
@@ -430,7 +431,7 @@ func NewAppStore(opts Options) *AppStore {
 		s.emitNavigate(TabMore, "/more/connect")
 	}
 	if s.pushMgr != nil {
-		s.pushMgr.SetLiveActivityAuthorizer(s.authorizeLiveActivity)
+		s.pushMgr.SetLiveActivitySessionAuthorizer(s.authorizeLiveActivitySession)
 		s.pushStatus = s.pushMgr.Status()
 	}
 	s.browser = discovery.NewBrowser(func(found []discovery.DiscoveredHost) {

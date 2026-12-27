@@ -23,6 +23,7 @@ export function toggleMessageReaction(
     ? reactions
     : [];
   for (const reaction of safeReactions) {
+    if (!reaction || typeof reaction !== "object") continue;
     if (reaction.reaction_id !== reactionId) {
       next.push(reaction);
       continue;
@@ -50,7 +51,7 @@ export function hasOwnReaction(
     Array.isArray(message.reactions) &&
     message.reactions.some(
       (reaction) =>
-        reaction.reaction_id === reactionId &&
+        reaction?.reaction_id === reactionId &&
         Array.isArray(reaction.actor_ids) &&
         reaction.actor_ids.includes(actorId),
     ),

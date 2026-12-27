@@ -181,7 +181,7 @@ func assembleStaticSystemPromptSection(staticPart string, daemonStaticGuides []s
 
 // AssembleWarmupSystemPrompt combines a static system-prompt prefix from
 // Agent Service with the Daemon's static guides and terminates them with
-// StaticPrefixEndMarker so PolyStrata pins the exact byte prefix of real Runs.
+// StaticPrefixEndMarker so the engine pins the exact byte prefix of real Runs.
 func AssembleWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
 	staticSection := assembleStaticSystemPromptSection(staticPart, daemonStaticGuides)
 	if staticSection == "" {

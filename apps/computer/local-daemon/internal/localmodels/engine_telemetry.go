@@ -1308,6 +1308,158 @@ func loopbackEngineURL(base, path string) string {
 	return parsed.Scheme + "://" + parsed.Host + root + path
 }
 
+const maxDeployAPIKeyBytes = 64 << 10
+
+type deployRecord struct {
+	ID      string `json:"id"`
+	PiModel string `json:"pi_model"`
+	Plan    *struct {
+		Endpoint *struct {
+			BaseURL      string `json:"base_url"`
+			Model        string `json:"model"`
+			GatewayModel string `json:"gateway_model"`
+			PiModel      string `json:"pi_model"`
+		} `json:"endpoint"`
+		Service *struct {
+			DeployDir string `json:"deploy_dir"`
+		} `json:"service"`
+	} `json:"plan"`
+	Registration *struct {
+		PiModel string `json:"pi_model"`
+		Model   string `json:"model"`
+	} `json:"registration"`
+}
+
+func deployRecordMatchesModelAlias(rec deployRecord, modelID string) bool {
+	trimmedTarget := strings.TrimSpace(modelID)
+	if trimmedTarget == "" {
+		return false
+	}
+	if rec.ID != "" && rec.ID == trimmedTarget {
+		return true
+	}
+	if rec.PiModel != "" && rec.PiModel == trimmedTarget {
+		return true
+	}
+	if rec.Registration != nil {
+		if rec.Registration.PiModel != "" && rec.Registration.PiModel == trimmedTarget {
+			return true
+		}
+		if rec.Registration.Model != "" && rec.Registration.Model == trimmedTarget {
+			return true
+		}
+	}
+	if rec.Plan != nil && rec.Plan.Endpoint != nil {
+		if rec.Plan.Endpoint.PiModel != "" && rec.Plan.Endpoint.PiModel == trimmedTarget {
+			return true
+		}
+		if rec.Plan.Endpoint.GatewayModel != "" && rec.Plan.Endpoint.GatewayModel == trimmedTarget {
+			return true
+		}
+		if rec.Plan.Endpoint.Model != "" && rec.Plan.Endpoint.Model == trimmedTarget {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupDeployRecord(toolStateDir, modelID, baseURL string) *deployRecord {
+	if toolStateDir == "" || strings.TrimSpace(modelID) == "" || strings.TrimSpace(baseURL) == "" {
+		return nil
+	}
+	modelsDir := filepath.Join(toolStateDir, "library", "models")
+	entries, err := os.ReadDir(modelsDir)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := filepath.Join(modelsDir, name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, err := readBounded(path, maxDeployRecordBytes)
+		if err != nil {
+			continue
+		}
+		var rec deployRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			continue
+		}
+		if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
+			continue
+		}
+		if !deployRecordMatchesModelAlias(rec, modelID) {
+			continue
+		}
+		copied := rec
+		return &copied
+	}
+	return nil
+}
+
+func deployRecordAuthPair(rec *deployRecord) (primaryPath, pinnedPath string, ok bool) {
+	if rec == nil || rec.Plan == nil || rec.Plan.Service == nil {
+		return "", "", false
+	}
+	deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
+	if !isSafeAbsolutePath(deployDir) {
+		return "", "", false
+	}
+	return filepath.Clean(filepath.Join(deployDir, "api-key")),
+		filepath.Clean(filepath.Join(deployDir, ".pinned-api-key")),
+		true
+}
+
+func readDeployRecordAPIKeyWithPath(rec *deployRecord) (keyPath, apiKey string) {
+	primaryPath, pinnedPath, ok := deployRecordAuthPair(rec)
+	if !ok {
+		return "", ""
+	}
+	if key := readTelemetryAPIKey(primaryPath); key != "" {
+		return primaryPath, key
+	}
+	if key := readTelemetryAPIKey(pinnedPath); key != "" {
+		return pinnedPath, key
+	}
+	return primaryPath, ""
+}
+
+// lookupEndpointBoundDeployAuthWithPath resolves the deploy record's endpoint
+// model, bearer token, and cleaned key file path strictly bound to BOTH exact
+// model/registered alias AND normalized loopback endpoint root.
+func lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL string) (requestModel, apiKey, keyPath string) {
+	requestModel = modelID
+	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL)
+	if bestRecord == nil || bestRecord.Plan == nil {
+		return requestModel, "", ""
+	}
+	if bestRecord.Plan.Endpoint != nil {
+		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
+			requestModel = m
+		}
+	}
+	keyPath, apiKey = readDeployRecordAPIKeyWithPath(bestRecord)
+	return requestModel, apiKey, keyPath
+}
+
+func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
+}
+
+func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel, apiKey, _ = lookupEndpointBoundDeployAuthWithPath(toolStateDir, modelID, baseURL)
+	return requestModel, apiKey
+}
+
 func readTelemetryAPIKey(path string) string {
 	if !isSafeAbsolutePath(path) {
 		return ""

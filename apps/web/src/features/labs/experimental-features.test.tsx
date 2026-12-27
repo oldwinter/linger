@@ -118,7 +118,7 @@ describe("Experimental features (Labs)", () => {
     resetBotFmSession();
   });
 
-  it("defaults all Labs to off and allows only Studio and Briefing in Everyday mode", () => {
+  it("defaults all Labs to off and enforces strict Everyday mode isolation across every feature", () => {
     expect(EXPERIMENTAL_FEATURE_IDS).toEqual([
       "living-ui",
       "life-alchemy",
@@ -130,9 +130,7 @@ describe("Experimental features (Labs)", () => {
     ]);
     for (const def of EXPERIMENTAL_FEATURES) {
       expect(def.defaultEnabled).toBe(false);
-      expect(def.allowInSimpleMode).toBe(
-        def.id === "voice-companion-bot-fm" || def.id === "live-studio",
-      );
+      expect(def.allowInSimpleMode).toBe(false);
     }
     expect(experimentalFeatureForNavItem("studio")).toBe("live-studio");
     expect(experimentalFeatureForNavItem("briefing")).toBe(
@@ -241,8 +239,8 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("nav-studio").textContent).toBe("true");
     expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
 
-    // Switching to Everyday Mode hides engineering-only labs (Instant Replay)
-    // while honoring the user's Labs toggle for Everyday-friendly Studio, Voice Companion and World Radio.
+    // Switching to Everyday Mode hides every experimental entry (including Studio and Briefing/Radio)
+    // while preserving the raw stored preferences for Engineering Mode.
     rerender(
       <InterfaceContext value={createInterfaceContextValue(true)}>
         <ExperimentalFeaturesProvider accountId="acct_sync">
@@ -254,8 +252,8 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("raw").textContent).toBe("true");
     expect(screen.getByTestId("effective").textContent).toBe("false");
     expect(screen.queryByTestId("gated-child")).toBeNull();
-    expect(screen.getByTestId("nav-studio").textContent).toBe("true");
-    expect(screen.getByTestId("jump-briefing").textContent).toBe("true");
+    expect(screen.getByTestId("nav-studio").textContent).toBe("false");
+    expect(screen.getByTestId("jump-briefing").textContent).toBe("false");
   });
 
   it("renders Settings -> Experimental features with live toggle, Open link, Disable all + Undo, and preserves feature data", () => {
@@ -353,7 +351,7 @@ describe("Experimental features (Labs)", () => {
   });
 
   it.each(["life-alchemy", "live-studio", "voice-companion-bot-fm"] as const)(
-    "keeps the opt-in gate and shows Everyday restrictions only where applicable for %s",
+    "keeps the opt-in gate and shows Everyday restrictions for %s",
     async (featureId) => {
       const load = vi.fn(async () => ({
         Component: () => <div>Loaded lab</div>,
@@ -372,7 +370,7 @@ describe("Experimental features (Labs)", () => {
       expect(await screen.findByText("Loaded lab")).toBeVisible();
       expect(
         Boolean(screen.queryByTestId("experimental-route-simple-banner")),
-      ).toBe(featureId === "life-alchemy");
+      ).toBe(true);
     },
   );
 

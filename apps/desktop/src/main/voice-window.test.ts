@@ -6,6 +6,9 @@ import {
   VOICE_ISLAND_MIN,
   acceptVoiceWindow,
   adoptVoiceWindow,
+  clampVoiceWindowBounds,
+  reboundVoiceWindowBounds,
+  showVoiceWindowInactive,
   voiceIslandBounds,
   voiceIslandInset,
   voiceIslandMinSize,
@@ -13,6 +16,7 @@ import {
   voiceWindowLevel,
   voiceWindowOptions,
   voiceWindowPosition,
+  type VoiceWindowArea,
 } from "./voice-window.js";
 
 // Electron stand-ins: only what the module touches.
@@ -637,5 +641,225 @@ describe("voiceWindowOptions island and voiceIslandBounds", () => {
       width: VOICE_ISLAND_EXPANDED_MIN.width + 32,
       height: VOICE_ISLAND_EXPANDED_MIN.height + 32,
     });
+  });
+});
+
+describe("floating voice window focus protection and multi-display workArea rebound", () => {
+  it("creates floating windows hidden on macOS and Windows so reveal uses showInactive without stealing focus", () => {
+    expect(voiceWindowOptions("darwin", "recording")).toMatchObject({
+      show: false,
+    });
+    expect(voiceWindowOptions("win32", "recording")).toMatchObject({
+      show: false,
+    });
+    expect(voiceWindowOptions("darwin", "island")).toMatchObject({
+      show: false,
+    });
+    expect(voiceWindowOptions("win32", "island")).toMatchObject({
+      show: false,
+    });
+    expect(voiceWindowOptions("linux", "recording")).not.toHaveProperty("show");
+  });
+
+  it.each(["darwin", "win32"] as const)(
+    "uses showInactive() and never calls show() or focus() on %s",
+    (platform) => {
+      let bounds: VoiceWindowArea = {
+        x: 2400,
+        y: -40,
+        width: 320,
+        height: 120,
+      };
+      const child = Object.assign(new EventEmitter(), {
+        isDestroyed: vi.fn(() => false),
+        getBounds: vi.fn(() => ({ ...bounds })),
+        setPosition: vi.fn((x: number, y: number) => {
+          bounds = { ...bounds, x, y };
+        }),
+        setBounds: vi.fn((next: VoiceWindowArea) => {
+          bounds = { ...next };
+        }),
+        setAlwaysOnTop: vi.fn(),
+        showInactive: vi.fn(),
+        show: vi.fn(),
+        focus: vi.fn(),
+      });
+
+      const workArea: VoiceWindowArea = {
+        x: 0,
+        y: 25,
+        width: 1440,
+        height: 875,
+      };
+      const revealed = showVoiceWindowInactive(child as never, platform, {
+        resolveWorkArea: () => workArea,
+      });
+
+      expect(revealed).toBe(true);
+      expect(child.showInactive).toHaveBeenCalledOnce();
+      expect(child.show).not.toHaveBeenCalled();
+      expect(child.focus).not.toHaveBeenCalled();
+      expect(child.setAlwaysOnTop).toHaveBeenCalledWith(
+        true,
+        voiceWindowLevel(platform),
+      );
+      // Rebounded inside workArea (clear of right edge and macOS menubar y=25).
+      expect(bounds).toEqual({
+        x: 1440 - 320,
+        y: 25,
+        width: 320,
+        height: 120,
+      });
+    },
+  );
+
+  it("clamps off-screen coordinates across negative multi-monitor layouts and prevents menubar/taskbar overlap", () => {
+    const leftMonitor: VoiceWindowArea = {
+      x: -2560,
+      y: 25,
+      width: 2560,
+      height: 1375,
+    };
+    // Too far left and overlapping menubar (y = 0 < 25).
+    expect(
+      clampVoiceWindowBounds(
+        { x: -2900, y: 0, width: 320, height: 120 },
+        leftMonitor,
+      ),
+    ).toEqual({
+      x: -2560,
+      y: 25,
+      width: 320,
+      height: 120,
+    });
+
+    // Overlapping bottom taskbar (y + height > 25 + 1375 = 1400).
+    expect(
+      clampVoiceWindowBounds(
+        { x: -100, y: 1360, width: 320, height: 120 },
+        leftMonitor,
+      ),
+    ).toEqual({
+      x: -320,
+      y: 1280,
+      width: 320,
+      height: 120,
+    });
+
+    // Oversized window moved onto a tiny display clamps width and height safely.
+    expect(
+      clampVoiceWindowBounds(
+        { x: 500, y: 500, width: 800, height: 600 },
+        { x: 0, y: 40, width: 400, height: 260 },
+      ),
+    ).toEqual({
+      x: 0,
+      y: 40,
+      width: 400,
+      height: 260,
+    });
+  });
+
+  it("rebounds on display hotplug, resolution change, and post-drag moved events, and cleans up listeners on close", () => {
+    const f = fakes();
+    const screen = new EventEmitter();
+    let currentBounds: VoiceWindowArea = {
+      x: 2200,
+      y: 400,
+      width: 320,
+      height: 120,
+    };
+    let activeWorkArea: VoiceWindowArea = {
+      x: 1920,
+      y: 0,
+      width: 1920,
+      height: 1040,
+    };
+
+    Object.assign(f.child, {
+      getBounds: vi.fn(() => ({ ...currentBounds })),
+      setPosition: vi.fn((x: number, y: number) => {
+        currentBounds = { ...currentBounds, x, y };
+      }),
+      setBounds: vi.fn((next: VoiceWindowArea) => {
+        currentBounds = { ...next };
+      }),
+      setMinimumSize: vi.fn(),
+      showInactive: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+    });
+
+    adoptVoiceWindow(
+      f.child as never,
+      f.opener as never,
+      "darwin",
+      [[screen, ["display-removed", "display-metrics-changed"]]],
+      undefined,
+      {
+        resolveWorkArea: () => activeWorkArea,
+        reboundOn: [[screen, ["display-removed", "display-metrics-changed"]]],
+        revealOnAdopt: true,
+      },
+    );
+
+    const typedChild = f.child as unknown as {
+      showInactive: ReturnType<typeof vi.fn>;
+      show: ReturnType<typeof vi.fn>;
+      focus: ReturnType<typeof vi.fn>;
+      setPosition: ReturnType<typeof vi.fn>;
+      setBounds: ReturnType<typeof vi.fn>;
+    };
+
+    // Revealed non-activatingly without mutating already-valid bounds.
+    expect(typedChild.showInactive).toHaveBeenCalledOnce();
+    expect(typedChild.show).not.toHaveBeenCalled();
+    expect(typedChild.focus).not.toHaveBeenCalled();
+    expect(typedChild.setPosition).not.toHaveBeenCalled();
+
+    // External monitor unplugged -> active display falls back to built-in 1440x875 (y=25 menubar).
+    activeWorkArea = { x: 0, y: 25, width: 1440, height: 875 };
+    screen.emit("display-removed");
+    expect(currentBounds).toEqual({
+      x: 1440 - 320,
+      y: 400,
+      width: 320,
+      height: 120,
+    });
+
+    // User drags window partially above menubar -> `moved` rebounds cleanly below y=25.
+    currentBounds = { x: 500, y: 5, width: 320, height: 120 };
+    f.child.emit("moved");
+    expect(currentBounds).toEqual({
+      x: 500,
+      y: 25,
+      width: 320,
+      height: 120,
+    });
+
+    // Resolution shrinks narrower than window -> `display-metrics-changed` clamps size via setBounds.
+    activeWorkArea = { x: 0, y: 25, width: 280, height: 100 };
+    screen.emit("display-metrics-changed");
+    expect(currentBounds).toEqual({
+      x: 0,
+      y: 25,
+      width: 280,
+      height: 100,
+    });
+
+    // Returns false with zero extra moves when already inside workArea.
+    typedChild.setPosition.mockClear();
+    typedChild.setBounds.mockClear();
+    expect(
+      reboundVoiceWindowBounds(f.child as never, () => activeWorkArea),
+    ).toBe(false);
+    expect(typedChild.setPosition).not.toHaveBeenCalled();
+    expect(typedChild.setBounds).not.toHaveBeenCalled();
+
+    // Closing removes every display and child rebound listener.
+    f.child.emit("closed");
+    expect(screen.listenerCount("display-removed")).toBe(0);
+    expect(screen.listenerCount("display-metrics-changed")).toBe(0);
+    expect(f.child.listenerCount("moved")).toBe(0);
   });
 });

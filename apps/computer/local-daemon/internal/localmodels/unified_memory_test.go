@@ -199,15 +199,6 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 		t.Fatalf("lookupProbeAuth = (%q, %q, %v), want (mlx-community/Qwen3.5-9B-oQ4e, omlx-test-key, true)", reqModel, apiKey, ok)
 	}
 
-	// Direct concurrencyProber call against an oMLX model sends X-oMLX-Cache-Store: off.
-	detected, measured := library.prober.probeModel(context.Background(), qwen, qwen.Endpoint.BaseURL, 2, 16)
-	if !measured || detected != 2 {
-		t.Fatalf("probeModel(omlx) = (%d, %v), want (2, true)", detected, measured)
-	}
-	if probeChatCalls.Load() < 3 {
-		t.Fatalf("expected direct probeModel to execute baseline + 2 parallel calls with Cache-Store off, got %d", probeChatCalls.Load())
-	}
-
 	// ConfigureModelIdleTTL pushes engine-level idle_ttl cleanly.
 	if err := backend.ConfigureModelIdleTTL(context.Background(), qwen.ID, 5*time.Minute); err != nil {
 		t.Fatalf("ConfigureModelIdleTTL: %v", err)

@@ -179,6 +179,12 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "local_models_static_metrics",
+    ...localCapability,
+    confirmed_keys_by_model: { "qwen3-4b:Q4_K_M": ["301:12"] },
+  },
+  {
+    type: "execute",
     kind: "local_models_kit",
     ...localCapability,
     action: "apply",

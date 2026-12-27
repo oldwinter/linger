@@ -246,11 +246,15 @@ func trimMapDeterministic(m map[string]any, depth int) map[string]any {
 }
 
 func containsExtendedSecretPatterns(cleaned string) bool {
-	return secretLinearTokenPattern.MatchString(cleaned) ||
-		secretSlackTokenPattern.MatchString(cleaned) ||
-		secretGitLabPATPattern.MatchString(cleaned) ||
-		secretURLCredentialsPattern.MatchString(cleaned) ||
-		secretBearerMultilinePattern.MatchString(cleaned)
+	folded, hasLongS, hasKelvin, _ := foldForPrefilter(cleaned)
+	return containsExtendedSecretPatternsFolded(
+		cleaned,
+		folded,
+		strings.IndexByte(folded, '_') >= 0,
+		strings.IndexByte(folded, '-') >= 0,
+		strings.Index(folded, "bearer"),
+		hasLongS || hasKelvin,
+	)
 }
 
 func fromHexByte(b byte) (byte, bool) {
@@ -270,13 +274,30 @@ func fromHexByte(b byte) (byte, bool) {
 // failing on malformed '%' sequences. Each decoded '%XX' replaces 3 bytes with
 // at most 1 byte so output never expands.
 func decodePercentOnce(cur string) (string, bool) {
-	if !strings.ContainsRune(cur, '%') {
+	firstValid := -1
+	for offset := 0; offset < len(cur); {
+		idx := strings.IndexByte(cur[offset:], '%')
+		if idx < 0 {
+			return cur, false
+		}
+		pos := offset + idx
+		if pos+2 < len(cur) {
+			if _, okHi := fromHexByte(cur[pos+1]); okHi {
+				if _, okLo := fromHexByte(cur[pos+2]); okLo {
+					firstValid = pos
+					break
+				}
+			}
+		}
+		offset = pos + 1
+	}
+	if firstValid < 0 {
 		return cur, false
 	}
 	var b strings.Builder
 	b.Grow(len(cur))
-	changed := false
-	for i := 0; i < len(cur); {
+	b.WriteString(cur[:firstValid])
+	for i := firstValid; i < len(cur); {
 		if cur[i] == '%' && i+2 < len(cur) {
 			if hi, okHi := fromHexByte(cur[i+1]); okHi {
 				if lo, okLo := fromHexByte(cur[i+2]); okLo {
@@ -285,16 +306,12 @@ func decodePercentOnce(cur string) (string, bool) {
 						b.WriteByte(decoded)
 					}
 					i += 3
-					changed = true
 					continue
 				}
 			}
 		}
 		b.WriteByte(cur[i])
 		i++
-	}
-	if !changed {
-		return cur, false
 	}
 	return sanitizeWebhookString(b.String()), true
 }
@@ -303,24 +320,48 @@ func normalizeWhitespaceToSpace(s string) string {
 	if s == "" {
 		return ""
 	}
-	needsMap := false
-	for _, r := range s {
-		if r != ' ' && (unicode.IsSpace(r) || unicode.IsControl(r)) {
-			needsMap = true
+	first := -1
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b != ' ' && isASCIISpaceOrControl(b) {
+				first = i
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			first = i
 			break
 		}
+		i += size
 	}
-	if !needsMap {
+	if first < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
+	b.WriteString(s[:first])
+	for i := first; i < len(s); {
+		ch := s[i]
+		if ch < 0x80 {
+			if isASCIISpaceOrControl(ch) {
+				b.WriteByte(' ')
+			} else {
+				b.WriteByte(ch)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			b.WriteByte(' ')
 		} else {
-			b.WriteRune(r)
+			b.WriteString(s[i : i+size])
 		}
+		i += size
 	}
 	return b.String()
 }
@@ -349,23 +390,38 @@ func stripInvisibleFormatRunes(s string) string {
 	if s == "" {
 		return ""
 	}
-	hasInvisible := false
-	for _, r := range s {
+	first := -1
+	for i := 0; i < len(s); {
+		mask := invisibleFormatPrefixMask[s[i]]
+		if mask == 0 || i+1 >= len(s) || (mask&(uint64(1)<<(s[i+1]&0x3f))) == 0 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if isInvisibleFormatRune(r) {
-			hasInvisible = true
+			first = i
 			break
 		}
+		i += size
 	}
-	if !hasInvisible {
+	if first < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if isInvisibleFormatRune(r) {
+	b.WriteString(s[:first])
+	for i := first; i < len(s); {
+		mask := invisibleFormatPrefixMask[s[i]]
+		if mask == 0 || i+1 >= len(s) || (mask&(uint64(1)<<(s[i+1]&0x3f))) == 0 {
+			b.WriteByte(s[i])
+			i++
 			continue
 		}
-		b.WriteRune(r)
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !isInvisibleFormatRune(r) {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
 	}
 	return b.String()
 }
@@ -375,10 +431,14 @@ func stripInvisibleFormatRunes(s string) string {
 // budgets so multi-layer percent-encoding, variation selectors, Hangul fillers,
 // and interleaved invisible characters cannot evade secret or ID detection.
 func normalizeObfuscatedMaterial(raw string) string {
-	cur := stripInvisibleFormatRunes(sanitizeWebhookString(raw))
+	return normalizeObfuscatedMaterialPreSanitized(sanitizeWebhookString(raw))
+}
+
+func normalizeObfuscatedMaterialPreSanitized(cleaned string) string {
+	cur := stripInvisibleFormatRunes(cleaned)
 	workBytes := 0
 	for range maxPercentDecodeRounds {
-		if !strings.ContainsRune(cur, '%') || workBytes >= maxPercentDecodeWorkBytes {
+		if strings.IndexByte(cur, '%') < 0 || workBytes >= maxPercentDecodeWorkBytes {
 			break
 		}
 		workBytes += len(cur)
@@ -395,38 +455,67 @@ func stripWhitespaceAndControls(s string) string {
 	if s == "" {
 		return ""
 	}
-	hasStrippable := false
-	for _, r := range s {
+	first := -1
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if isASCIISpaceOrControl(b) {
+				first = i
+				break
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if unicode.IsSpace(r) || unicode.IsControl(r) || isInvisibleFormatRune(r) {
-			hasStrippable = true
+			first = i
 			break
 		}
+		i += size
 	}
-	if !hasStrippable {
+	if first < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) || isInvisibleFormatRune(r) {
+	b.WriteString(s[:first])
+	for i := first; i < len(s); {
+		ch := s[i]
+		if ch < 0x80 {
+			if !isASCIISpaceOrControl(ch) {
+				b.WriteByte(ch)
+			}
+			i++
 			continue
 		}
-		b.WriteRune(r)
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) && !unicode.IsControl(r) && !isInvisibleFormatRune(r) {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
 	}
 	return b.String()
 }
 
 func containsWebhookIDMaterial(raw string) bool {
 	cleaned := sanitizeWebhookString(raw)
-	if secretWebhookIDPattern.MatchString(cleaned) || secretWebhookIDLoosePattern.MatchString(cleaned) {
-		return true
+	if strings.IndexByte(cleaned, '_') >= 0 {
+		folded, hasLongS, hasKelvin, _ := foldForPrefilter(cleaned)
+		if containsWebhookIDDirectFolded(cleaned, folded, hasLongS || hasKelvin) {
+			return true
+		}
 	}
-	normalized := normalizeObfuscatedMaterial(cleaned)
-	if normalized != cleaned && (secretWebhookIDPattern.MatchString(normalized) || secretWebhookIDLoosePattern.MatchString(normalized)) {
-		return true
+	normalized := normalizeObfuscatedMaterialPreSanitized(cleaned)
+	if strings.IndexByte(normalized, '_') < 0 {
+		return false
 	}
-	spaced := normalizeWhitespaceToSpace(normalized)
-	return secretWebhookIDSplitPattern.MatchString(spaced)
+	if normalized != cleaned {
+		foldedNorm, normLongS, normKelvin, _ := foldForPrefilter(normalized)
+		if containsWebhookIDDirectFolded(normalized, foldedNorm, normLongS || normKelvin) {
+			return true
+		}
+	}
+	return matchesWebhookIDSplit(normalized)
 }
 
 func containsIngestPathMaterial(raw string) bool {
@@ -434,47 +523,30 @@ func containsIngestPathMaterial(raw string) bool {
 	if matchIngestPathCandidate(cleaned) {
 		return true
 	}
-	normalized := normalizeObfuscatedMaterial(cleaned)
+	normalized := normalizeObfuscatedMaterialPreSanitized(cleaned)
 	if normalized != cleaned && matchIngestPathCandidate(normalized) {
 		return true
 	}
-	compact := stripWhitespaceAndControls(normalized)
-	if compact != normalized && matchIngestPathCandidate(compact) {
-		return true
-	}
-	return false
+	return containsIngestPathCompact(normalized)
 }
 
 func matchIngestPathCandidate(s string) bool {
-	if s == "" {
+	if s == "" || strings.IndexByte(s, '/') < 0 {
 		return false
 	}
-	if secretIngestPathPattern.MatchString(s) {
-		return true
-	}
-	lower := strings.ToLower(s)
-	return strings.Contains(lower, "/hooks/v1/") || strings.Contains(lower, "/v0/webhooks/ingest/")
+	folded, hasLongS, _, hasDottedI := foldForPrefilter(s)
+	return matchIngestPathCandidateFolded(s, folded, hasLongS, hasDottedI)
 }
 
 func containsNormalizedToken(value, secretToken string) bool {
-	cleanedToken := strings.ToLower(strings.TrimSpace(stripInvisibleFormatRunes(sanitizeWebhookString(secretToken))))
-	if cleanedToken == "" || value == "" {
+	if value == "" || secretToken == "" {
 		return false
 	}
-	cleanedVal := sanitizeWebhookString(value)
-	if strings.Contains(strings.ToLower(cleanedVal), cleanedToken) {
-		return true
-	}
-	normalizedVal := normalizeObfuscatedMaterial(cleanedVal)
-	if normalizedVal != cleanedVal && strings.Contains(strings.ToLower(normalizedVal), cleanedToken) {
-		return true
-	}
-	compactToken := stripWhitespaceAndControls(cleanedToken)
-	if compactToken == "" {
+	tok := prepareSecretToken(secretToken)
+	if tok.cleanedToken == "" {
 		return false
 	}
-	compactVal := strings.ToLower(stripWhitespaceAndControls(normalizedVal))
-	return strings.Contains(compactVal, compactToken)
+	return containsNormalizedTokenPrepared(sanitizeWebhookString(value), tok)
 }
 
 func sanitizeWebhookHeadersDeterministic(headers http.Header) map[string]string {
@@ -503,7 +575,7 @@ func sanitizeWebhookHeadersDeterministic(headers http.Header) map[string]string 
 			if cleaned == "" {
 				continue
 			}
-			if containsSecretMaterial(cleaned) || containsWebhookIDMaterial(cleaned) || containsIngestPathMaterial(cleaned) {
+			if containsAnyRedactedMaterial(cleaned, false) {
 				poisoned[lower] = true
 				delete(grouped, lower)
 				break
@@ -547,7 +619,7 @@ func sanitizeWebhookHeaderMapDeterministic(raw map[string]string) map[string]str
 		if cleanedVal == "" {
 			continue
 		}
-		if containsSecretMaterial(cleanedVal) || containsWebhookIDMaterial(cleanedVal) || containsIngestPathMaterial(cleanedVal) {
+		if containsAnyRedactedMaterial(cleanedVal, false) {
 			poisoned[lower] = true
 			delete(normalized, lower)
 			continue
@@ -558,7 +630,7 @@ func sanitizeWebhookHeaderMapDeterministic(raw map[string]string) map[string]str
 		if existing, exists := normalized[lower]; exists {
 			if existing != cleanedVal {
 				combined := sanitizeHeaderValue(existing + ", " + cleanedVal)
-				if combined == "" || containsSecretMaterial(combined) || containsWebhookIDMaterial(combined) || containsIngestPathMaterial(combined) {
+				if combined == "" || containsAnyRedactedMaterial(combined, false) {
 					poisoned[lower] = true
 					delete(normalized, lower)
 					continue

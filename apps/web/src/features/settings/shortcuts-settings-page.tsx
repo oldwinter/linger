@@ -189,12 +189,30 @@ const NAMED_KEY_FALLBACKS: Readonly<Record<string, string>> = {
   PageUp: "PageUp",
 };
 
+function normalizeNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeDesktopShortcutState(
+  raw: unknown,
+): DesktopQuickNoteShortcutState | null {
+  return raw !== null && typeof raw === "object"
+    ? (raw as DesktopQuickNoteShortcutState)
+    : null;
+}
+
 /** Formats an Electron accelerator string into macOS and non-macOS key caps. */
-export function formatAcceleratorKeys(accelerator: string): {
+export function formatAcceleratorKeys(accelerator: unknown): {
   mac: string;
   other: string;
 } {
-  const parts = accelerator
+  const normalized = normalizeNonEmptyString(accelerator);
+  if (!normalized) {
+    return { mac: "", other: "" };
+  }
+  const parts = normalized
     .split("+")
     .map((part) => part.trim())
     .filter(Boolean);
@@ -318,11 +336,15 @@ export function ShortcutsSettingsPage() {
     void desktopBridge
       .get()
       .then((state) => {
-        if (active) setDesktopShortcutState(state);
+        if (active) {
+          setDesktopShortcutState(normalizeDesktopShortcutState(state));
+        }
       })
       .catch(() => undefined);
     const unsubscribe = desktopBridge.onChange?.((state) => {
-      if (active) setDesktopShortcutState(state);
+      if (active) {
+        setDesktopShortcutState(normalizeDesktopShortcutState(state));
+      }
     });
     return () => {
       active = false;
@@ -334,11 +356,19 @@ export function ShortcutsSettingsPage() {
     const message = shortcutTextMessages[text];
     return message ? t(message) : text;
   };
-  const liveQuickPanelKeys = desktopShortcutState?.quickPanel
-    ? formatAcceleratorKeys(desktopShortcutState.quickPanel.accelerator)
+  const liveQuickPanelAccelerator =
+    desktopShortcutState?.quickPanel &&
+    typeof desktopShortcutState.quickPanel === "object"
+      ? normalizeNonEmptyString(desktopShortcutState.quickPanel.accelerator)
+      : null;
+  const liveQuickNoteAccelerator = normalizeNonEmptyString(
+    desktopShortcutState?.accelerator,
+  );
+  const liveQuickPanelKeys = liveQuickPanelAccelerator
+    ? formatAcceleratorKeys(liveQuickPanelAccelerator)
     : undefined;
-  const liveQuickNoteKeys = desktopShortcutState
-    ? formatAcceleratorKeys(desktopShortcutState.accelerator)
+  const liveQuickNoteKeys = liveQuickNoteAccelerator
+    ? formatAcceleratorKeys(liveQuickNoteAccelerator)
     : undefined;
   const localizedGroups: readonly KeyboardShortcutGroup[] = catalog
     .map((group) => ({
@@ -573,7 +603,8 @@ function DesktopGlobalShortcutsSection({
     setError(null);
     try {
       const next = await bridge.set(patch);
-      onStateChange(next);
+      const normalized = normalizeDesktopShortcutState(next);
+      if (normalized) onStateChange(normalized);
     } catch {
       setError(t(m.desktopShortcutSaveFailed));
     } finally {
@@ -611,7 +642,8 @@ function DesktopGlobalShortcutsSection({
       void bridge
         .set(patch)
         .then((next) => {
-          onStateChange(next);
+          const normalized = normalizeDesktopShortcutState(next);
+          if (normalized) onStateChange(normalized);
         })
         .catch(() => {
           setError(t(m.desktopShortcutSaveFailed));
@@ -639,20 +671,29 @@ function DesktopGlobalShortcutsSection({
     target: ShortcutRecordTarget;
     toggleAriaLabel: string;
   }) => {
-    const formatted = formatAcceleratorKeys(binding.accelerator);
+    const isEnabled = Boolean(binding.enabled);
+    const resolvedAccelerator =
+      normalizeNonEmptyString(binding.accelerator) ??
+      normalizeNonEmptyString(binding.defaultAccelerator);
+    const formatted = formatAcceleratorKeys(resolvedAccelerator);
     const currentCap = platform === "darwin" ? formatted.mac : formatted.other;
+    const defaultAccelerator = normalizeNonEmptyString(
+      binding.defaultAccelerator,
+    );
     const isCustom =
-      !binding.enabled || binding.accelerator !== binding.defaultAccelerator;
+      !isEnabled ||
+      (defaultAccelerator !== null &&
+        normalizeNonEmptyString(binding.accelerator) !== defaultAccelerator);
     const isRecording = recordingTarget === target;
     return (
       <div className="mt-4 border-t border-border pt-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             <button
-              aria-checked={binding.enabled}
+              aria-checked={isEnabled}
               aria-label={toggleAriaLabel}
               className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
-                binding.enabled
+                isEnabled
                   ? "border-primary bg-primary"
                   : "border-border bg-muted"
               }`}
@@ -667,7 +708,7 @@ function DesktopGlobalShortcutsSection({
               <span
                 aria-hidden="true"
                 className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
-                  binding.enabled ? "translate-x-4" : "translate-x-0.5"
+                  isEnabled ? "translate-x-4" : "translate-x-0.5"
                 }`}
               />
             </button>
@@ -675,7 +716,7 @@ function DesktopGlobalShortcutsSection({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {binding.enabled ? (
+            {isEnabled && currentCap ? (
               <KeyCap>{currentCap}</KeyCap>
             ) : (
               <span className="text-xs text-muted-foreground">
@@ -725,7 +766,7 @@ function DesktopGlobalShortcutsSection({
           </p>
         ) : null}
 
-        {binding.enabled && binding.conflict ? (
+        {isEnabled && binding.conflict ? (
           <p
             className="mt-3 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-foreground"
             role="alert"
@@ -737,7 +778,14 @@ function DesktopGlobalShortcutsSection({
     );
   };
 
-  const currentEffort = state.quickAskReasoningEffort ?? "low";
+  const quickPanelBinding =
+    state.quickPanel !== null && typeof state.quickPanel === "object"
+      ? state.quickPanel
+      : null;
+  const currentEffort =
+    typeof state.quickAskReasoningEffort === "string"
+      ? state.quickAskReasoningEffort
+      : "low";
 
   return (
     <section
@@ -754,10 +802,10 @@ function DesktopGlobalShortcutsSection({
         {t(m.desktopGlobalDescription)}
       </p>
 
-      {state.quickPanel ? (
+      {quickPanelBinding ? (
         <>
           {renderBindingRow({
-            binding: state.quickPanel,
+            binding: quickPanelBinding,
             label: t(m.desktopQuickPanelLabel),
             onReset: () =>
               void applyPatch({
@@ -765,7 +813,7 @@ function DesktopGlobalShortcutsSection({
               }),
             onToggle: () =>
               void applyPatch({
-                quickPanel: { enabled: !state.quickPanel!.enabled },
+                quickPanel: { enabled: !quickPanelBinding.enabled },
               }),
             target: "quickPanel",
             toggleAriaLabel: t(m.desktopQuickPanelToggle),

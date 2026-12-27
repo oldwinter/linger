@@ -233,6 +233,10 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   call. `needs_confirmation` asks the model to put the question in its own
   words, never reading the summary out, and asks for no progress line of its
   own when the yes comes: Voice Runtime's acknowledgement rule covers it.
+- `CascadedInstructions` keeps everything about one call after
+  `voicelive.CallContextHeading`. Connecting a Computer returns the text before
+  it and the cascaded tools as `voice_prefix` (`Service.LivePrefix`), so the
+  Computer can prefill them while idle.
 - The live voice's persona is warm and lightly playful and says what it does
   in the first person; Voice Runtime's tone rules have each reply open with a
   brief reaction and keep it to two or three short sentences. Humor softens
@@ -602,7 +606,9 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   (`GET/POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts`,
   `POST .../local-tts/actions`, `POST .../local-tts/synthesize`, and internal
   `POST /v0/agent-runtime/local-computers/local-tts` publishing `local-tts`
-  invalidations). `voice_sessions.speech_config` persists the
+  invalidations). Both views pass through the optional `remote` flag so the
+  client can distinguish a read-only Kit catalog from a host it can manage.
+  `voice_sessions.speech_config` persists the
   resolved `SpeechDispatchConfig` for a session so LiveKit dispatch metadata
   stays identical across reconnects and reconciles. Its `tts` part is set when
   the account's read-aloud engine is `local` and an online Computer

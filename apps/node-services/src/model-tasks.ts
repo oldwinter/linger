@@ -16,6 +16,7 @@ const modelCallKinds = [
   "wiki",
   "profile",
   "insight",
+  "personal_pulse",
 ] as const;
 export type ModelCallKind = (typeof modelCallKinds)[number];
 
@@ -237,6 +238,12 @@ export const modelCallPolicies: Readonly<
     interactive: false,
     attempts: 2,
     timeoutMs: 2 * 60_000,
+  },
+  personal_pulse: {
+    priority: 55,
+    interactive: false,
+    attempts: 2,
+    timeoutMs: 90_000,
   },
   wiki: {
     priority: 70,

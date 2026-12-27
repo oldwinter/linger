@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -915,12 +916,18 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 		}))
 		defer proxy.Close()
 
-		// Use 24 rapid trials to cover all 4 teardown triggers and message payloads well under 1s.
-		rapid.Check(t, func(t *rapid.T) {
-			trigger := rapid.IntRange(0, 3).Draw(t, "trigger") // 0: ctx cancel, 1: expiry, 2: token revoke, 3: account revoke
-			msgType := rapid.SampledFrom([]int{websocket.BinaryMessage, websocket.TextMessage}).Draw(t, "msgType")
-			payload := rapid.StringMatching(`[a-z0-9]{1,24}`).Draw(t, "payload")
+		// Run 24 stratified trials (4 teardown triggers x 2 frame types x 3
+		// randomized payloads) so every trigger/frame pair is exercised while
+		// keeping real WebSocket dials well under 1s. rapid.Check always executes
+		// rapid.checks (100) trials with no per-call override.
+		const (
+			trialCount      = 24
+			payloadAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+		)
+		rng := rand.New(rand.NewPCG(0x5753_7072_6f78_7901, 0x2815_0024))
+		msgTypes := []int{websocket.BinaryMessage, websocket.TextMessage}
 
+		runTrial := func(trial, trigger, msgType int, payload string) {
 			broker := realtime.NewBroker(8)
 			application := &App{broker: broker}
 			p := testPrincipal("acct_ws_prop", "tenant_ws", "actor_ws", "tok_ws_prop", time.Now().Add(time.Hour))
@@ -968,26 +975,26 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 
 			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
 			if err != nil {
-				t.Fatalf("dial proxy: %v", err)
+				t.Fatalf("trial=%d dial proxy: %v", trial, err)
 			}
 			defer func() { _ = client.Close() }()
 
 			select {
 			case <-pc.ready:
 			case dialErr := <-pc.errChan:
-				t.Fatalf("proxy setup error: %v", dialErr)
+				t.Fatalf("trial=%d proxy setup error: %v", trial, dialErr)
 			case <-time.After(time.Second):
-				t.Fatal("proxy did not become ready")
+				t.Fatalf("trial=%d proxy did not become ready", trial)
 			}
 
 			// Verify bidirectional forwarding before teardown for non-immediate-expiry triggers.
 			if trigger != 1 {
 				if err := client.WriteMessage(msgType, []byte(payload)); err != nil {
-					t.Fatalf("write pre-teardown frame: %v", err)
+					t.Fatalf("trial=%d write pre-teardown frame: %v", trial, err)
 				}
 				gotType, gotData, err := client.ReadMessage()
 				if err != nil || gotType != msgType || string(gotData) != payload {
-					t.Fatalf("echo mismatch: type=%d data=%q err=%v", gotType, gotData, err)
+					t.Fatalf("trial=%d echo mismatch: type=%d data=%q err=%v", trial, gotType, gotData, err)
 				}
 			}
 
@@ -995,7 +1002,7 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 			case 0:
 				cancelProxy()
 			case 1:
-				// sessionExpiresAt fires within ~8ms.
+				// sessionExpiresAt fires within ~20ms.
 			case 2:
 				revoked.Store(true)
 				application.notifySessionTokenRevoked(p.Token)
@@ -1007,26 +1014,37 @@ func TestPropertyHerdrCoreWSProxyOptionsAndRevocationLifecycle(t *testing.T) {
 			_ = client.SetReadDeadline(time.Now().Add(time.Second))
 			_, _, readErr := client.ReadMessage()
 			if readErr == nil {
-				t.Fatalf("trigger=%d: expected client read error after teardown", trigger)
+				t.Fatalf("trial=%d trigger=%d: expected client read error after teardown", trial, trigger)
 			}
 			if trigger >= 1 {
 				var closeErr *websocket.CloseError
 				if !errors.As(readErr, &closeErr) || closeErr.Code != websocket.ClosePolicyViolation {
-					t.Fatalf("trigger=%d: readErr=%v want ClosePolicyViolation (1008)", trigger, readErr)
+					t.Fatalf("trial=%d trigger=%d: readErr=%v want ClosePolicyViolation (1008)", trial, trigger, readErr)
 				}
 			}
 
 			select {
 			case <-pc.done:
 			case <-time.After(time.Second):
-				t.Fatalf("trigger=%d: proxyWebSocketsWithOptions did not exit", trigger)
+				t.Fatalf("trial=%d trigger=%d: proxyWebSocketsWithOptions did not exit", trial, trigger)
 			}
 			select {
 			case <-upstreamClosed:
 			case <-time.After(time.Second):
-				t.Fatalf("trigger=%d: upstream WS was not closed", trigger)
+				t.Fatalf("trial=%d trigger=%d: upstream WS was not closed", trial, trigger)
 			}
-		})
+		}
+
+		for trial := range trialCount {
+			trigger := trial % 4 // 0: ctx cancel, 1: expiry, 2: token revoke, 3: account revoke
+			msgType := msgTypes[(trial/4)%len(msgTypes)]
+			payloadLen := 1 + rng.IntN(24)
+			payloadBuf := make([]byte, payloadLen)
+			for i := range payloadBuf {
+				payloadBuf[i] = payloadAlphabet[rng.IntN(len(payloadAlphabet))]
+			}
+			runTrial(trial, trigger, msgType, string(payloadBuf))
+		}
 	})
 }
 

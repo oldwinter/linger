@@ -97,6 +97,14 @@ func (a *App) recordPersonalMomentFeedback(c *gin.Context) {
 	if req.Locale != nil {
 		locale = *req.Locale
 	}
+	topicSig := ""
+	if req.TopicSignature != nil {
+		topicSig = *req.TopicSignature
+	}
+	var anchors []string
+	if req.EntityAnchors != nil {
+		anchors = *req.EntityAnchors
+	}
 	res, err := a.personalPulse.RecordMomentFeedback(c.Request.Context(), tenantID, ownerID, personalpulse.RecordMomentFeedbackInput{
 		MomentKey:      req.MomentKey,
 		Action:         string(req.Action),
@@ -108,6 +116,8 @@ func (a *App) recordPersonalMomentFeedback(c *gin.Context) {
 		SnoozeHours:    snoozeHours,
 		Locale:         locale,
 		AcceptLanguage: c.GetHeader("Accept-Language"),
+		TopicSignature: topicSig,
+		EntityAnchors:  anchors,
 	})
 	if a.writePersonalPulseError(c, "record personal moment feedback", err) {
 		return
@@ -185,6 +195,12 @@ func (a *App) createPersonalIdea(c *gin.Context) {
 	if req.Evidence != nil {
 		input.Evidence = fromPublicIdeaEvidence(*req.Evidence)
 	}
+	if req.SuggestionCategory != nil {
+		input.SuggestionCategory = string(*req.SuggestionCategory)
+	}
+	if req.RunPrompt != nil {
+		input.RunPrompt = *req.RunPrompt
+	}
 	created, err := a.personalPulse.CreateIdea(c.Request.Context(), tenantID, ownerID, input)
 	if a.writePersonalPulseError(c, "create personal idea", err) {
 		return
@@ -252,10 +268,15 @@ func (a *App) updatePersonalIdea(c *gin.Context) {
 		SuggestedFirstStep: req.SuggestedFirstStep,
 		Tags:               req.Tags,
 		LastRunRoomID:      req.LastRunRoomId,
+		RunPrompt:          req.RunPrompt,
 	}
 	if req.Status != nil {
 		s := string(*req.Status)
 		input.Status = &s
+	}
+	if req.SuggestionCategory != nil {
+		cat := string(*req.SuggestionCategory)
+		input.SuggestionCategory = &cat
 	}
 	updated, err := a.personalPulse.UpdateIdea(c.Request.Context(), tenantID, ownerID, c.Param("ideaId"), input)
 	if a.writePersonalPulseError(c, "update personal idea", err) {
@@ -521,6 +542,91 @@ func (a *App) spawnPersonalGoalWorkItem(c *gin.Context) {
 		Goal:     toPublicPersonalGoal(res.Goal),
 		WorkItem: workItemModel(res.WorkItem),
 	})
+}
+
+func (a *App) getPersonalPulseCuration(c *gin.Context) {
+	tenantID, ownerID, ok := a.personalPulseOwner(c)
+	if !ok {
+		return
+	}
+	cur, err := a.personalPulse.GetCuration(c.Request.Context(), tenantID, ownerID)
+	if a.writePersonalPulseError(c, "get personal pulse curation", err) {
+		return
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, toPublicPersonalPulseCuration(cur))
+}
+
+func (a *App) updatePersonalPulseCuration(c *gin.Context) {
+	tenantID, ownerID, ok := a.personalPulseOwner(c)
+	if !ok {
+		return
+	}
+	var req httpapi.UpdatePersonalPulseCurationRequest
+	if !a.decodePersonalPulseJSON(c, &req, false) {
+		return
+	}
+	updated, err := a.personalPulse.UpdateCuration(c.Request.Context(), tenantID, ownerID, personalpulse.UpdateCurationInput{
+		FocusPrompt:        req.FocusPrompt,
+		MutedTopics:        req.MutedTopics,
+		AutoNightlyEnabled: req.AutoNightlyEnabled,
+		LocalMorningHour:   req.LocalMorningHour,
+		Timezone:           req.Timezone,
+	})
+	if a.writePersonalPulseError(c, "update personal pulse curation", err) {
+		return
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, toPublicPersonalPulseCuration(updated))
+}
+
+func (a *App) getPersonalPulseDreamCurationStatus(c *gin.Context) {
+	tenantID, ownerID, ok := a.personalPulseOwner(c)
+	if !ok {
+		return
+	}
+	status, err := a.personalPulse.GetDreamCurationStatus(c.Request.Context(), tenantID, ownerID)
+	if a.writePersonalPulseError(c, "get personal pulse dream curation status", err) {
+		return
+	}
+	rules := make([]httpapi.PersonalMomentsDreamingRule, 0, len(status.DreamingRules))
+	for _, r := range status.DreamingRules {
+		rules = append(rules, httpapi.PersonalMomentsDreamingRule{
+			Id:        r.ID,
+			Text:      r.Text,
+			Status:    r.Status,
+			Source:    r.Source,
+			CreatedAt: r.CreatedAt,
+		})
+	}
+	gen := status.Generating
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, httpapi.PersonalPulseDreamCurationStatusResponse{
+		ActiveProactiveRules: status.ActiveProactiveRules,
+		ShadowProactiveRules: status.ShadowProactiveRules,
+		CluesCount:           status.CluesCount,
+		DreamingRules:        rules,
+		AutoNightlyEnabled:   status.AutoNightlyEnabled,
+		LocalMorningHour:     status.LocalMorningHour,
+		Timezone:             status.Timezone,
+		LastSynthesizedAt:    status.LastSynthesizedAt,
+		Generating:           &gen,
+	})
+}
+
+func toPublicPersonalPulseCuration(cur personalpulse.Curation) httpapi.PersonalPulseCuration {
+	muted := cur.MutedTopics
+	if muted == nil {
+		muted = []string{}
+	}
+	return httpapi.PersonalPulseCuration{
+		FocusPrompt:        cur.FocusPrompt,
+		MutedTopics:        muted,
+		AutoNightlyEnabled: cur.AutoNightlyEnabled,
+		LocalMorningHour:   cur.LocalMorningHour,
+		Timezone:           cur.Timezone,
+		UpdatedAt:          cur.UpdatedAt,
+	}
 }
 
 func (a *App) queryAgentPersonalGoals(c *gin.Context) {
@@ -804,6 +910,18 @@ func toPublicPersonalIdea(item personalpulse.Idea) httpapi.PersonalIdea {
 		loc := item.Locale
 		out.Locale = &loc
 	}
+	if item.SuggestionCategory != "" {
+		cat := httpapi.PersonalIdeaSuggestionCategory(item.SuggestionCategory)
+		out.SuggestionCategory = &cat
+	}
+	if item.RunPrompt != "" {
+		rp := item.RunPrompt
+		out.RunPrompt = &rp
+	}
+	if item.TopicSignature != "" {
+		ts := item.TopicSignature
+		out.TopicSignature = &ts
+	}
 	return out
 }
 
@@ -973,6 +1091,10 @@ func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 		step := item.RecommendedNextStep
 		out.RecommendedNextStep = &step
 	}
+	if item.NextStepNudge != "" {
+		nudge := item.NextStepNudge
+		out.NextStepNudge = &nudge
+	}
 	return out
 }
 
@@ -992,8 +1114,79 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 		}
 		focus = append(focus, item)
 	}
-	moments := make([]httpapi.PersonalMomentItem, 0, len(res.Moments))
-	for _, m := range res.Moments {
+	moments := toPublicMomentItems(res.Moments)
+	rules := make([]httpapi.PersonalMomentsDreamingRule, 0, len(res.DreamingRules))
+	for _, r := range res.DreamingRules {
+		rules = append(rules, httpapi.PersonalMomentsDreamingRule{
+			Id:        r.ID,
+			Text:      r.Text,
+			Status:    r.Status,
+			Source:    r.Source,
+			CreatedAt: r.CreatedAt,
+		})
+	}
+	hiddenCount := res.HiddenCount
+	newCount := res.NewCount
+	cluesCount := res.CluesCount
+	curatedCount := res.CuratedCount
+	if curatedCount == 0 && len(moments) > 0 {
+		curatedCount = len(moments)
+	}
+	generating := res.Generating
+	out := httpapi.PersonalMomentsEditionResponse{
+		EditionSlot:      httpapi.PersonalMomentsEditionSlot(res.EditionSlot),
+		ReferenceDay:     res.ReferenceDay,
+		GeneratedAt:      res.GeneratedAt,
+		Headline:         res.Headline,
+		SummaryNarration: res.SummaryNarration,
+		Metrics: httpapi.PersonalMomentsMetrics{
+			ActiveGoals:          res.Metrics.ActiveGoals,
+			LockedContracts:      res.Metrics.LockedContracts,
+			VerifiedCheckpoints:  res.Metrics.VerifiedCheckpoints,
+			FreshIdeas:           res.Metrics.FreshIdeas,
+			CompletedWorkItems:   res.Metrics.CompletedWorkItems,
+			ActiveProactiveRules: res.Metrics.ActiveProactiveRule,
+		},
+		FocusPriorities: focus,
+		Moments:         moments,
+		DreamingRules:   rules,
+		LastSeenAt:      res.LastSeenAt,
+		HiddenCount:     &hiddenCount,
+		NewCount:        &newCount,
+		CluesCount:      &cluesCount,
+		Generating:      &generating,
+		CuratedCount:    &curatedCount,
+	}
+	if len(res.OverflowMoments) > 0 {
+		overflow := toPublicMomentItems(res.OverflowMoments)
+		out.OverflowMoments = &overflow
+	}
+	if res.Locale != "" {
+		loc := res.Locale
+		out.Locale = &loc
+	}
+	if res.SynthesisMode != "" {
+		mode := httpapi.PersonalPulseSynthesisMode(res.SynthesisMode)
+		out.SynthesisMode = &mode
+	}
+	if res.GenerationSource != "" {
+		gs := httpapi.PersonalPulseGenerationSource(res.GenerationSource)
+		out.GenerationSource = &gs
+	}
+	if res.ModelName != "" {
+		mn := res.ModelName
+		out.ModelName = &mn
+	}
+	if len(res.Highlights) > 0 {
+		hl := append([]string(nil), res.Highlights...)
+		out.Highlights = &hl
+	}
+	return out
+}
+
+func toPublicMomentItems(items []personalpulse.MomentItem) []httpapi.PersonalMomentItem {
+	moments := make([]httpapi.PersonalMomentItem, 0, len(items))
+	for _, m := range items {
 		item := httpapi.PersonalMomentItem{
 			Key:         m.Key,
 			Category:    httpapi.PersonalMomentCategory(m.Category),
@@ -1051,54 +1244,42 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 			gid := m.GoalID
 			item.GoalId = &gid
 		}
+		if len(m.EvidenceRefs) > 0 {
+			evRefs := make([]httpapi.PersonalIdeaEvidenceItem, 0, len(m.EvidenceRefs))
+			for _, ev := range m.EvidenceRefs {
+				pubEv := httpapi.PersonalIdeaEvidenceItem{Label: ev.Label, Kind: ev.Kind}
+				if ev.Ref != "" {
+					r := ev.Ref
+					pubEv.Ref = &r
+				}
+				if ev.Date != "" {
+					d := ev.Date
+					pubEv.Date = &d
+				}
+				evRefs = append(evRefs, pubEv)
+			}
+			item.EvidenceRefs = &evRefs
+		}
+		if m.RecommendedAction != nil {
+			act := &httpapi.PersonalMomentRecommendedAction{
+				Label:      m.RecommendedAction.Label,
+				ActionKind: httpapi.PersonalMomentRecommendedActionActionKind(m.RecommendedAction.ActionKind),
+			}
+			if m.RecommendedAction.RoutePath != "" {
+				rp := m.RecommendedAction.RoutePath
+				act.RoutePath = &rp
+			}
+			if m.RecommendedAction.RunPrompt != "" {
+				prompt := m.RecommendedAction.RunPrompt
+				act.RunPrompt = &prompt
+			}
+			item.RecommendedAction = act
+		}
+		if m.TopicSignature != "" {
+			ts := m.TopicSignature
+			item.TopicSignature = &ts
+		}
 		moments = append(moments, item)
 	}
-	rules := make([]httpapi.PersonalMomentsDreamingRule, 0, len(res.DreamingRules))
-	for _, r := range res.DreamingRules {
-		rules = append(rules, httpapi.PersonalMomentsDreamingRule{
-			Id:        r.ID,
-			Text:      r.Text,
-			Status:    r.Status,
-			Source:    r.Source,
-			CreatedAt: r.CreatedAt,
-		})
-	}
-	hiddenCount := res.HiddenCount
-	newCount := res.NewCount
-	cluesCount := res.CluesCount
-	out := httpapi.PersonalMomentsEditionResponse{
-		EditionSlot:      httpapi.PersonalMomentsEditionSlot(res.EditionSlot),
-		ReferenceDay:     res.ReferenceDay,
-		GeneratedAt:      res.GeneratedAt,
-		Headline:         res.Headline,
-		SummaryNarration: res.SummaryNarration,
-		Metrics: httpapi.PersonalMomentsMetrics{
-			ActiveGoals:          res.Metrics.ActiveGoals,
-			LockedContracts:      res.Metrics.LockedContracts,
-			VerifiedCheckpoints:  res.Metrics.VerifiedCheckpoints,
-			FreshIdeas:           res.Metrics.FreshIdeas,
-			CompletedWorkItems:   res.Metrics.CompletedWorkItems,
-			ActiveProactiveRules: res.Metrics.ActiveProactiveRule,
-		},
-		FocusPriorities: focus,
-		Moments:         moments,
-		DreamingRules:   rules,
-		LastSeenAt:      res.LastSeenAt,
-		HiddenCount:     &hiddenCount,
-		NewCount:        &newCount,
-		CluesCount:      &cluesCount,
-	}
-	if res.Locale != "" {
-		loc := res.Locale
-		out.Locale = &loc
-	}
-	if res.SynthesisMode != "" {
-		mode := httpapi.PersonalPulseSynthesisMode(res.SynthesisMode)
-		out.SynthesisMode = &mode
-	}
-	if len(res.Highlights) > 0 {
-		hl := append([]string(nil), res.Highlights...)
-		out.Highlights = &hl
-	}
-	return out
+	return moments
 }
