@@ -268,6 +268,8 @@ type Client struct {
 	routeInstallGen          uint64
 	directRouteGen           uint64
 	lastEmittedRelayEventSeq uint64
+	relayTransitionPending   bool
+	pendingRelayEvent        *relaytransport.RouteEvent
 	routeSeqClock            *atomic.Uint64
 	routeSeq                 uint64
 	mode                     AuthMode

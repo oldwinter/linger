@@ -2454,3 +2454,201 @@ func TestR15RejectedLANCandidateClosesOutsideDialMuAndMu(t *testing.T) {
 			revCbObservedDialMuHeld.Load(), revCbObservedMuHeld.Load())
 	}
 }
+
+func TestR16DetachedSessionLate4403IgnoredAfterNewerInstall(t *testing.T) {
+	for _, code := range []string{"PHONE_REMOVED", "PHONE_UNKNOWN"} {
+		t.Run(code, func(t *testing.T) {
+			hostKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rejectCh := make(chan struct{})
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				wire := NewWSWire(conn)
+				hs, err := noise.NewHandshakeState(noise.Config{
+					CipherSuite: CipherSuite,
+					Pattern:     noise.HandshakeXK,
+					Initiator:   false,
+					Prologue:    Prologue(hostKey.Public),
+					StaticKeypair: noise.DHKey{
+						Private: hostKey.Private,
+						Public:  hostKey.Public,
+					},
+				})
+				if err != nil {
+					return
+				}
+				m1, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				if _, _, _, err := hs.ReadMessage(nil, m1); err != nil {
+					return
+				}
+				m2, _, _, err := hs.WriteMessage(nil, nil)
+				if err != nil {
+					return
+				}
+				if err := wire.Write(r.Context(), m2); err != nil {
+					return
+				}
+				m3, err := wire.Read(r.Context())
+				if err != nil {
+					return
+				}
+				_, _, sendCipher, err := hs.ReadMessage(nil, m3)
+				if err != nil {
+					return
+				}
+				welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_r16_seq"})
+				welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeRaw)
+				if err != nil {
+					return
+				}
+				if err := wire.Write(r.Context(), welcomeCT); err != nil {
+					return
+				}
+				<-rejectCh
+				_ = conn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(CloseRefused, code),
+					time.Now().Add(time.Second),
+				)
+				time.Sleep(300 * time.Millisecond)
+			}))
+			defer relaySrv.Close()
+
+			lanGW := &mockGatewayServer{key: hostKey, handler: http.NotFoundHandler()}
+			lanSrv := lanGW.start(t)
+			lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+			relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+			var revokedCount atomic.Int32
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RelayEndpoints:    []string{relayWS},
+				PreferredRoute:    RouteAuto,
+				KeepaliveInterval: -1,
+				OnRevoked: func(error) {
+					revokedCount.Add(1)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewTransport: %v", err)
+			}
+			defer func() { _ = tr.Close() }()
+
+			conn, resp, err := websocket.DefaultDialer.Dial(relayWS, nil)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				t.Fatalf("Dial ws: %v", err)
+			}
+			wire := NewWSWire(conn)
+			closeHandlerEntered := make(chan struct{})
+			var enteredOnce sync.Once
+			// Raw conn.SetCloseHandler bypassing WSWire.SetCloseHandler sleeps 100ms.
+			conn.SetCloseHandler(func(c int, text string) error {
+				_ = conn.WriteControl(
+					websocket.CloseMessage,
+					websocket.FormatCloseMessage(c, ""),
+					time.Now().Add(time.Second),
+				)
+				enteredOnce.Do(func() { close(closeHandlerEntered) })
+				time.Sleep(100 * time.Millisecond)
+				return nil
+			})
+
+			var (
+				sessMu  sync.Mutex
+				sessRef *Session
+			)
+			sessA, err := Dial(context.Background(), DialConfig{
+				Wire:              wire,
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				RouteLabel:        RouteRelay,
+				EndpointURL:       relayWS,
+				KeepaliveInterval: -1,
+				OnClosed: func(s *Session) {
+					sessMu.Lock()
+					if sessRef == nil {
+						sessRef = s
+					}
+					sessMu.Unlock()
+					tr.onSessionClosed(s)
+				},
+				OnRevoked: func(err error) {
+					sessMu.Lock()
+					s := sessRef
+					sessMu.Unlock()
+					tr.handleSessionRevoked(s, err)
+				},
+			})
+			if err != nil {
+				t.Fatalf("Dial Noise_XK A: %v", err)
+			}
+			sessMu.Lock()
+			sessRef = sessA
+			sessMu.Unlock()
+			if !tr.installSessionWithReason(sessA, RouteRelay, relayWS, "connect", false) {
+				t.Fatal("installSessionWithReason(A) failed")
+			}
+
+			// Trigger 4403 on A -> concurrent Ping detaches A at 50ms while A is still
+			// sleeping in the 100ms raw close handler.
+			close(rejectCh)
+			select {
+			case <-closeHandlerEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for A close handler entry", code)
+			}
+			_ = sessA.Ping(context.Background())
+
+			select {
+			case <-sessA.ctx.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for A write-error detach (ctx.Done)", code)
+			}
+
+			// Before A finishes decoding 4403, install healthy LAN session B on the
+			// same Transport (same host key & phone identity) via EnsureConnected.
+			tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+			sessB, err := tr.EnsureConnected(context.Background())
+			if err != nil {
+				t.Fatalf("%s: EnsureConnected(B) failed: %v", code, err)
+			}
+			if sessB == sessA || sessB.RouteLabel() != RouteLAN {
+				t.Fatalf("%s: expected new healthy LAN session B, got %p tier=%q", code, sessB, sessB.RouteLabel())
+			}
+
+			// Wait for A's 100ms raw close handler to finish and deliver late 4403.
+			select {
+			case <-sessA.Closed():
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: timed out waiting for A to finish closing", code)
+			}
+
+			// Late 4403 from detached A MUST be ignored because B superseded it (seq 1 != 2)!
+			if got := revokedCount.Load(); got != 0 {
+				t.Fatalf("%s: late 4403 from detached A fired OnRevoked after healthy B installed: count=%d", code, got)
+			}
+			if tr.Session() != sessB || sessB.Err() != nil {
+				t.Fatalf("%s: healthy LAN session B disturbed by detached A: cur=%p errB=%v", code, tr.Session(), sessB.Err())
+			}
+		})
+	}
+}

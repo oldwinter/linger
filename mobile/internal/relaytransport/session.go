@@ -227,7 +227,7 @@ type Session struct {
 	onClosed           func(*Session)
 	onClosedDone       chan struct{}
 	revocationNotified atomic.Bool
-	active             atomic.Bool
+	installedSeqVal    atomic.Uint64
 	superseded         atomic.Bool
 
 	ctx    context.Context
@@ -483,17 +483,17 @@ func wirePeerCloseSeen(w Wire) <-chan struct{} {
 	return nil
 }
 
-func (s *Session) markActive() {
+func (s *Session) setInstalledSeq(seq uint64) {
 	if s != nil {
-		s.active.Store(true)
+		s.installedSeqVal.Store(seq)
 	}
 }
 
-func (s *Session) wasActive() bool {
+func (s *Session) installedSeq() uint64 {
 	if s == nil {
-		return false
+		return 0
 	}
-	return s.active.Load()
+	return s.installedSeqVal.Load()
 }
 
 func (s *Session) markSuperseded() {

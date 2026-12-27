@@ -1383,3 +1383,220 @@ func TestR15MixedCompanionHTTP503ToRelayEmitsOnRouteEventOnce(t *testing.T) {
 		t.Fatalf("expected no spurious duplicate OnRouteEvent on same-endpoint Relay reprobe, got %d", afterSecond)
 	}
 }
+
+func TestR16SameEndpointReprobePreservesUndeliveredRelayTransitionEvent(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer lanSrv.Close()
+
+	relaySrv := startInlineNoiseServer(t, hostKey, okHandler)
+	relayWS := "ws" + relaySrv.URL[len("http"):]
+
+	var (
+		evMu       sync.Mutex
+		events     []relaytransport.RouteEvent
+		pauseA     atomic.Bool
+		pausedOnce sync.Once
+	)
+	pausedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	pauseA.Store(true)
+
+	client, err := NewClient(ClientConfig{
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok_r16_reprobe",
+		BaseURL:         lanSrv.URL,
+		AllowPlainHTTP:  true,
+		RelayURL:        relayWS,
+		RelayURLs:       []string{relayWS},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteAuto,
+		OnRouteChanged: func(_, endpoint string) {
+			if endpoint == relayWS && pauseA.Load() {
+				pausedOnce.Do(func() {
+					close(pausedA)
+					<-releaseA
+				})
+			}
+		},
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Probe A transitions primary (503) -> Relay and pauses inside OnRouteChanged BEFORE delivering OnRouteEvent.
+	probeADone := make(chan error, 1)
+	go func() {
+		_, pErr := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond)
+		probeADone <- pErr
+	}()
+	select {
+	case <-pausedA:
+	case <-time.After(5 * time.Second):
+		close(releaseA)
+		t.Fatal("timed out waiting for Probe A to pause in OnRouteChanged")
+	}
+	_, _, seqA := client.RelayTransport().ActiveRouteWithSeq()
+
+	// Complete concurrent same-endpoint Probe B while Probe A is paused.
+	pauseA.Store(false)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		close(releaseA)
+		t.Fatalf("concurrent same-endpoint Probe B failed: %v", err)
+	}
+	_, _, seqB := client.RelayTransport().ActiveRouteWithSeq()
+	if seqB <= seqA {
+		close(releaseA)
+		t.Fatalf("expected installSeq to advance across same-endpoint reprobe: seqA=%d seqB=%d", seqA, seqB)
+	}
+
+	// Release paused Probe A: A MUST be canceled, B succeeded, and OnRouteEvent emitted EXACTLY ONCE!
+	close(releaseA)
+	if errA := <-probeADone; !errors.Is(errA, context.Canceled) {
+		t.Fatalf("expected superseded Probe A to return context.Canceled, got %v", errA)
+	}
+
+	evMu.Lock()
+	gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+	evMu.Unlock()
+	if len(gotEvents) != 1 {
+		t.Fatalf("expected exactly 1 OnRouteEvent preserved across same-endpoint concurrent reprobe, got %d: %+v", len(gotEvents), gotEvents)
+	}
+	if gotEvents[0].ToTier != relaytransport.RouteRelay || gotEvents[0].ToEndpoint != relayWS {
+		t.Fatalf("unexpected preserved OnRouteEvent: %+v", gotEvents[0])
+	}
+}
+
+func TestR16RepeatHTTPToRelayFailoverEmitsFreshEventAndDowngradeCount(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	var failLAN atomic.Bool
+	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failLAN.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"host_id":"host_repeat_r16","protocol_version":1}`))
+	}))
+	defer lanSrv.Close()
+
+	relaySrv := startInlineNoiseServer(t, hostKey, okHandler)
+	relayWS := "ws" + relaySrv.URL[len("http"):]
+
+	var (
+		evMu   sync.Mutex
+		events []relaytransport.RouteEvent
+	)
+	client, err := NewClient(ClientConfig{
+		Mode:            AuthModeCompanion,
+		Token:           "comp_tok_r16_repeat",
+		BaseURL:         lanSrv.URL,
+		AllowPlainHTTP:  true,
+		RelayURL:        relayWS,
+		RelayURLs:       []string{relayWS},
+		HostPublicKey:   relaytransport.EncodeKey(hostKey.Public),
+		PhonePrivateKey: phoneKey.Private,
+		PreferredRoute:  relaytransport.RouteAuto,
+		OnRouteEvent: func(ev relaytransport.RouteEvent) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. HTTP 200 (Direct LAN).
+	failLAN.Store(false)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("step 1 HTTP 200 probe: %v", err)
+	}
+	if client.IsRelayEncrypted() || client.ActiveEndpoint() != lanSrv.URL {
+		t.Fatalf("step 1 expected Direct LAN, got encrypted=%v ep=%q", client.IsRelayEncrypted(), client.ActiveEndpoint())
+	}
+
+	// 2. HTTP 503 -> Relay #1.
+	failLAN.Store(true)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("step 2 HTTP 503 -> Relay #1 probe: %v", err)
+	}
+	if !client.IsRelayEncrypted() || client.ActiveEndpoint() != relayWS {
+		t.Fatalf("step 2 expected Relay #1, got encrypted=%v ep=%q", client.IsRelayEncrypted(), client.ActiveEndpoint())
+	}
+
+	// 3. HTTP 200 -> Direct LAN recovery.
+	failLAN.Store(false)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("step 3 HTTP 200 recovery probe: %v", err)
+	}
+	if client.IsRelayEncrypted() || client.ActiveEndpoint() != lanSrv.URL {
+		t.Fatalf("step 3 expected Direct LAN recovery, got encrypted=%v ep=%q", client.IsRelayEncrypted(), client.ActiveEndpoint())
+	}
+
+	// 4. HTTP 503 -> Relay #2 (repeat failover).
+	failLAN.Store(true)
+	if _, err := client.ProbeAndSelectEndpoint(context.Background(), 200*time.Millisecond); err != nil {
+		t.Fatalf("step 4 HTTP 503 -> Relay #2 probe: %v", err)
+	}
+	if !client.IsRelayEncrypted() || client.ActiveEndpoint() != relayWS {
+		t.Fatalf("step 4 expected Relay #2, got encrypted=%v ep=%q", client.IsRelayEncrypted(), client.ActiveEndpoint())
+	}
+
+	evMu.Lock()
+	gotEvents := append([]relaytransport.RouteEvent(nil), events...)
+	evMu.Unlock()
+	if len(gotEvents) != 2 {
+		t.Fatalf("expected 2 fresh Relay failover events across 200->503->200->503, got %d: %+v", len(gotEvents), gotEvents)
+	}
+	ev1, ev2 := gotEvents[0], gotEvents[1]
+	if !ev2.Timestamp.After(ev1.Timestamp) {
+		t.Fatalf("expected second failover event to have strictly newer Timestamp: ev1=%v ev2=%v", ev1.Timestamp, ev2.Timestamp)
+	}
+	if ev2.FromTier != relaytransport.RouteLAN || ev2.ToTier != relaytransport.RouteRelay || ev2.Reason != "fallback_relay" {
+		t.Fatalf("expected fresh direct->relay failover event, got %+v", ev2)
+	}
+
+	snap := client.RouteStateSnapshot()
+	if snap.Diag.UpgradeCount < 1 || snap.Diag.DowngradeCount < 1 {
+		t.Fatalf("expected UpgradeCount>=1 and DowngradeCount>=1 after 200->503->200->503, got up=%d down=%d",
+			snap.Diag.UpgradeCount, snap.Diag.DowngradeCount)
+	}
+	if snap.Diag.LastTransition == nil || !snap.Diag.LastTransition.Timestamp.Equal(ev2.Timestamp) || snap.Diag.LastTransition.ToTier != relaytransport.RouteRelay {
+		t.Fatalf("expected RouteStateSnapshot().Diag.LastTransition to reflect fresh ev2 (%+v), got %+v", ev2, snap.Diag.LastTransition)
+	}
+}

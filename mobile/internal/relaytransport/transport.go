@@ -138,28 +138,29 @@ type Transport struct {
 
 	dialMu sync.Mutex
 
-	mu                    sync.RWMutex
-	lanEndpoints          []string
-	tailscaleEndpoints    []string
-	vpnEndpoints          []string
-	relayEndpoints        []string
-	manualRelayURL        string
-	relaySPKIPins         map[string][]string
-	relayStaticPublicKeys map[string]string
-	preferredRoute        string
-	session               *Session
-	activeTier            string
-	activeEndpoint        string
-	routeInstallSeq       uint64
-	routeSeqClock         *atomic.Uint64
-	routeSeq              uint64
-	lastRTT               time.Duration
-	lastTransition        *RouteEvent
-	upgradeCount          int
-	downgradeCount        int
-	updatedAt             time.Time
-	suspended             bool
-	closed                bool
+	mu                      sync.RWMutex
+	lanEndpoints            []string
+	tailscaleEndpoints      []string
+	vpnEndpoints            []string
+	relayEndpoints          []string
+	manualRelayURL          string
+	relaySPKIPins           map[string][]string
+	relayStaticPublicKeys   map[string]string
+	preferredRoute          string
+	session                 *Session
+	lastInstalledSessionSeq uint64
+	activeTier              string
+	activeEndpoint          string
+	routeInstallSeq         uint64
+	routeSeqClock           *atomic.Uint64
+	routeSeq                uint64
+	lastRTT                 time.Duration
+	lastTransition          *RouteEvent
+	upgradeCount            int
+	downgradeCount          int
+	updatedAt               time.Time
+	suspended               bool
+	closed                  bool
 }
 
 // NewTransport creates a lazy Noise_XK Transport; no socket is opened until
@@ -881,7 +882,10 @@ func (t *Transport) detachActiveSessionLocked(expected *Session) (detached *Sess
 	if sess == nil || (expected != nil && sess != expected) {
 		return nil, nil, nil
 	}
-	sess.markActive()
+	if sess.installedSeq() == 0 {
+		t.lastInstalledSessionSeq++
+		sess.setInstalledSeq(t.lastInstalledSessionSeq)
+	}
 	t.session = nil
 	t.lastRTT = 0
 	t.routeSeq = t.routeSeqClock.Add(1)
@@ -940,8 +944,11 @@ func (t *Transport) handleSessionRevoked(sess *Session, err error) {
 			} else if sess.claimRevocationNotified() {
 				revCb = t.onRevoked
 			}
-		} else if sess.wasActive() && sess.claimRevocationNotified() {
-			revCb = t.onRevoked
+		} else {
+			seq := sess.installedSeq()
+			if seq != 0 && seq == t.lastInstalledSessionSeq && sess.claimRevocationNotified() {
+				revCb = t.onRevoked
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -1258,7 +1265,8 @@ func (t *Transport) installSessionForCtx(
 	if old != nil && old != sess {
 		old.markSuperseded()
 	}
-	sess.markActive()
+	t.lastInstalledSessionSeq++
+	sess.setInstalledSeq(t.lastInstalledSessionSeq)
 	prevTier := t.activeTier
 	prevEndpoint := t.activeEndpoint
 	t.session = sess
