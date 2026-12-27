@@ -32,8 +32,10 @@ import {
   type VideoTranscriptSegment,
 } from "./media-annotation-local-ai";
 import {
+  MAX_SAFE_MEDIA_SECONDS,
   MAX_VIDEO_FRAMES,
   formatTimestamp,
+  isSafeMediaSeconds,
   truncateTimestampTenths,
 } from "./media-annotation-model";
 import { mediaAnnotationMessages as m } from "./media-annotation.messages";
@@ -94,6 +96,17 @@ const INITIAL_ASR_STATE: LocalAsrDrawerState = {
   scanning: false,
   segments: [],
 };
+
+function normalizePositiveDuration(value: number): number {
+  return isSafeMediaSeconds(value) && value > 0 ? value : 0;
+}
+
+function clampVideoSeekTarget(nextSec: number, maxDurationSec: number): number {
+  const truncated = truncateTimestampTenths(nextSec);
+  const maxBound = maxDurationSec > 0 ? maxDurationSec : MAX_SAFE_MEDIA_SECONDS;
+  const clamped = Math.min(maxBound, Math.max(0, truncated));
+  return isSafeMediaSeconds(clamped) ? clamped : 0;
+}
 
 function localAsrDrawerReducer(
   state: LocalAsrDrawerState,
@@ -190,13 +203,12 @@ function VideoLocalAsrDrawer({
     let result: StudioLocalAsrResult;
     try {
       const knownDuration = durationSecRef.current;
+      const safeKnownDuration =
+        typeof knownDuration === "number"
+          ? normalizePositiveDuration(knownDuration)
+          : 0;
       result = await localAsrRunner({
-        durationSec:
-          typeof knownDuration === "number" &&
-          Number.isFinite(knownDuration) &&
-          knownDuration > 0
-            ? knownDuration
-            : undefined,
+        durationSec: safeKnownDuration > 0 ? safeKnownDuration : undefined,
         onProgress: (done, total) => {
           if (seq !== seqRef.current || controller.signal.aborted) return;
           dispatch({ done, total, type: "progress" });
@@ -404,11 +416,14 @@ export function VideoMomentPicker({
   const t = useT();
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(
-    truncateTimestampTenths(initialTimestampSec),
-  );
   const [resolvedDuration, setResolvedDuration] = useState(() =>
-    Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0,
+    normalizePositiveDuration(durationSec),
+  );
+  const [currentTime, setCurrentTime] = useState(() =>
+    clampVideoSeekTarget(
+      initialTimestampSec,
+      normalizePositiveDuration(durationSec),
+    ),
   );
   const [videoReady, setVideoReady] = useState(false);
   const [asrOpen, setAsrOpen] = useState(false);
@@ -421,26 +436,25 @@ export function VideoMomentPicker({
   function handleLoadedMetadata() {
     const video = videoRef.current;
     if (!video) return;
-    if (Number.isFinite(video.duration) && video.duration > 0) {
-      setResolvedDuration(video.duration);
+    const mediaDuration = normalizePositiveDuration(video.duration);
+    if (mediaDuration > 0) {
+      setResolvedDuration(mediaDuration);
     }
     if (!initializedRef.current) {
       initializedRef.current = true;
-      const safeInitial = truncateTimestampTenths(initialTimestampSec);
-      const target = Math.min(
-        Number.isFinite(video.duration) && video.duration > 0
-          ? video.duration
-          : safeInitial,
-        safeInitial,
-      );
-      if (Number.isFinite(target) && target > 0) {
+      const knownDuration =
+        mediaDuration > 0
+          ? mediaDuration
+          : normalizePositiveDuration(resolvedDuration);
+      const target = clampVideoSeekTarget(initialTimestampSec, knownDuration);
+      if (target > 0) {
         try {
           video.currentTime = target;
         } catch {
           // Some streams reject early seeks; user can still scrub once buffered.
         }
       }
-      setCurrentTime(truncateTimestampTenths(target));
+      setCurrentTime(target);
     }
   }
 
@@ -456,7 +470,12 @@ export function VideoMomentPicker({
 
   function handleSeek(nextSec: number) {
     const video = videoRef.current;
-    const clamped = truncateTimestampTenths(nextSec);
+    const mediaDuration = video ? normalizePositiveDuration(video.duration) : 0;
+    const knownDuration =
+      mediaDuration > 0
+        ? mediaDuration
+        : normalizePositiveDuration(resolvedDuration);
+    const clamped = clampVideoSeekTarget(nextSec, knownDuration);
     setCurrentTime(clamped);
     if (!video) return;
     video.pause();
@@ -486,12 +505,8 @@ export function VideoMomentPicker({
     );
   }
 
-  const safeDuration =
-    Number.isFinite(resolvedDuration) && resolvedDuration > 0
-      ? resolvedDuration
-      : 0;
-  const safeCurrentTime =
-    Number.isFinite(currentTime) && currentTime > 0 ? currentTime : 0;
+  const safeDuration = normalizePositiveDuration(resolvedDuration);
+  const safeCurrentTime = clampVideoSeekTarget(currentTime, safeDuration);
   const sliderMax = Math.max(safeDuration, safeCurrentTime, 1);
 
   return (
@@ -512,7 +527,10 @@ export function VideoMomentPicker({
           onPlay={() => setPlaying(true)}
           onTimeUpdate={(event) =>
             setCurrentTime(
-              truncateTimestampTenths(event.currentTarget.currentTime),
+              clampVideoSeekTarget(
+                event.currentTarget.currentTime,
+                safeDuration,
+              ),
             )
           }
           playsInline

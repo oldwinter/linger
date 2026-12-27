@@ -30,6 +30,12 @@ import {
   type StudioLocalOcrResult,
   type VideoTranscriptSegment,
 } from "../media-annotation-local-ai";
+import {
+  MAX_SAFE_MEDIA_SECONDS,
+  formatTimestamp,
+  truncateTimestampTenths,
+  type NormalizedBoxRect,
+} from "../media-annotation-model";
 import { MediaAnnotationStudio } from "../media-annotation-studio";
 
 function stubOcrCanvas() {
@@ -342,6 +348,137 @@ describe("Issue #2699 Box OCR null and malformed payload hardening", () => {
       expect(Number.isFinite(cropResult.height)).toBe(true);
     }
   });
+
+  it("preserves explicit empty lines: [] as lineCount 0 even when response.text is non-empty", async () => {
+    expect(
+      normalizeLocalOcrResponse({
+        latency_ms: 12,
+        lines: [],
+        provider: "coreml",
+        text: "Hello",
+      }),
+    ).toEqual({
+      latencyMs: 12,
+      lineCount: 0,
+      ok: true,
+      provider: "coreml",
+      text: "Hello",
+    });
+
+    stubOcrCanvas();
+    const viaRunner = await runStudioLocalOcr({
+      client: createOcrMockClient({
+        latency_ms: 15,
+        lines: [],
+        provider: "metal",
+        text: "Hello",
+      }),
+      computerId: "comp-1",
+      naturalHeight: 200,
+      naturalWidth: 300,
+      rect: { height: 0.4, width: 0.4, x: 0.1, y: 0.1 },
+      source: {} as HTMLImageElement,
+      tenantId: "tenant-2699",
+    });
+    expect(viaRunner).toEqual({
+      latencyMs: 15,
+      lineCount: 0,
+      ok: true,
+      provider: "metal",
+      text: "Hello",
+    });
+  });
+
+  it("guards null and invalid redaction entries without throwing and preserves valid single-object masks", async () => {
+    const ctx = stubOcrCanvas();
+    const invalidEntries = [
+      null,
+      undefined,
+      "bad",
+      42,
+      {},
+      { height: 0.2, width: 0.2, x: Number.NaN, y: 0.2 },
+      { height: 0.2, width: 0, x: 0.2, y: 0.2 },
+      { height: -0.2, width: 0.2, x: 0.2, y: 0.2 },
+    ] as unknown as readonly NormalizedBoxRect[];
+
+    const cropWithInvalidOnly = cropNormalizedBoxToPngBase64({
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.4, width: 0.4, x: 0.2, y: 0.2 },
+      redactions: invalidEntries,
+      source: {} as HTMLImageElement,
+    });
+    expect(cropWithInvalidOnly.ok).toBe(true);
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+
+    // Mixed invalid + valid redaction entries skip invalid entries and still burn the valid mask.
+    const cropWithMixed = cropNormalizedBoxToPngBase64({
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.4, width: 0.4, x: 0.2, y: 0.2 },
+      redactions: [
+        null,
+        { height: 0.4, width: 0.2, x: 0.2, y: 0.2 },
+      ] as unknown as readonly NormalizedBoxRect[],
+      source: {} as HTMLImageElement,
+    });
+    expect(cropWithMixed.ok).toBe(true);
+    expect(ctx.fillRect).toHaveBeenCalled();
+
+    // Valid single-object mask is preserved (NOT ignored) for both crop and runStudioLocalOcr.
+    const singleCoveringMask = {
+      height: 0.5,
+      width: 0.5,
+      x: 0.15,
+      y: 0.15,
+    } as unknown as readonly NormalizedBoxRect[];
+    expect(
+      cropNormalizedBoxToPngBase64({
+        naturalHeight: 100,
+        naturalWidth: 100,
+        rect: { height: 0.2, width: 0.2, x: 0.2, y: 0.2 },
+        redactions: singleCoveringMask,
+        source: {} as HTMLImageElement,
+      }),
+    ).toEqual({ ok: false, reason: "redacted" });
+
+    const client = createOcrMockClient({
+      latency_ms: 10,
+      lines: [{ text: "Should not run" }],
+      text: "Should not run",
+    });
+    const ocrResult = await runStudioLocalOcr({
+      client,
+      computerId: "comp-1",
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.2, width: 0.2, x: 0.2, y: 0.2 },
+      redactions: singleCoveringMask,
+      source: {} as HTMLImageElement,
+      tenantId: "tenant-2699",
+    });
+    expect(ocrResult).toEqual({ ok: false, reason: "redacted" });
+    expect(client.api.POST).not.toHaveBeenCalled();
+
+    // Valid single-object partial-overlap mask still burns opaque blackout onto the crop.
+    vi.mocked(ctx.fillRect).mockClear();
+    const singlePartialMask = {
+      height: 0.4,
+      width: 0.2,
+      x: 0.2,
+      y: 0.2,
+    } as unknown as readonly NormalizedBoxRect[];
+    const cropWithSinglePartial = cropNormalizedBoxToPngBase64({
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.4, width: 0.4, x: 0.2, y: 0.2 },
+      redactions: singlePartialMask,
+      source: {} as HTMLImageElement,
+    });
+    expect(cropWithSinglePartial.ok).toBe(true);
+    expect(ctx.fillRect).toHaveBeenCalled();
+  });
 });
 
 describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
@@ -479,8 +616,8 @@ describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
         text: "Negative",
       });
       expect(result.segments[3]).toMatchObject({
-        endSec: 7,
-        startSec: 7,
+        endSec: 4,
+        startSec: 4,
         text: "Inverted",
       });
       expect(result.segments[4]).toMatchObject({
@@ -493,6 +630,124 @@ describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
         startSec: 2,
         text: "NegInf",
       });
+
+      // Every segment must stay strictly within window [2, 4] and the 5s media duration.
+      for (const seg of result.segments) {
+        expect(seg.startSec).toBeGreaterThanOrEqual(2);
+        expect(seg.endSec).toBeLessThanOrEqual(4);
+      }
+    }
+  });
+
+  it("clamps ASR segments inside window bounds and known media duration, prevents 1e308 overflow, and deduplicates identical segments before ID assignment", async () => {
+    let seq = 0;
+    const nextId = () => `seg-${++seq}`;
+
+    // Window [2, 4] on 5s video with start=5, end=1 clamps to [4, 4] (never [7, 7]).
+    expect(
+      normalizeAsrWindowSegments(
+        {
+          segments: [
+            { end: 1, start: 5, text: "Clamped to window end" },
+            { end: 1e308, start: 1e308, text: "Huge finite timestamp" },
+          ],
+        },
+        { durationSec: 5, endSec: 4, startSec: 2 },
+        nextId,
+      ),
+    ).toEqual([
+      {
+        endSec: 4,
+        id: "seg-1",
+        startSec: 4,
+        text: "Clamped to window end",
+      },
+      {
+        endSec: 4,
+        id: "seg-2",
+        startSec: 2,
+        text: "Huge finite timestamp",
+      },
+    ]);
+
+    // Known media duration tighter than window end also caps both startSec and endSec.
+    expect(
+      normalizeAsrWindowSegments(
+        {
+          segments: [
+            { end: 5, start: 0.5, text: "End clamped to duration" },
+            { end: 4, start: 3, text: "Start and end clamped to duration" },
+          ],
+        },
+        { durationSec: 3.2, endSec: 6, startSec: 2 },
+        nextId,
+      ),
+    ).toEqual([
+      {
+        endSec: 3.2,
+        id: "seg-3",
+        startSec: 2.5,
+        text: "End clamped to duration",
+      },
+      {
+        endSec: 3.2,
+        id: "seg-4",
+        startSec: 3.2,
+        text: "Start and end clamped to duration",
+      },
+    ]);
+
+    // Shared tenths helper & formatter never overflow 1e308 into Infinity or NaN.
+    expect(truncateTimestampTenths(1e308)).toBe(0);
+    expect(formatTimestamp(1e308)).toBe("00:00");
+    expect(formatTimestamp(1e308, { includeTenths: true })).toBe("00:00.0");
+    expect(
+      formatTimestamp(MAX_SAFE_MEDIA_SECONDS, { includeTenths: true }),
+    ).not.toContain("Infinity");
+    expect(
+      formatTimestamp(MAX_SAFE_MEDIA_SECONDS, { includeTenths: true }),
+    ).not.toContain("NaN");
+
+    // Deduplicate identical normalized (startSec, endSec, text) BEFORE assigning IDs / streaming.
+    const samples = createSpeechSamples(5, 2, 4);
+    const streamed: VideoTranscriptSegment[] = [];
+    const dedupeResult = await transcribeVideoUrlLocally({
+      audioContextFactory: () =>
+        ({
+          close: vi.fn().mockResolvedValue(undefined),
+          decodeAudioData: vi.fn().mockResolvedValue({
+            getChannelData: () => samples,
+            length: samples.length,
+            numberOfChannels: 1,
+            sampleRate: 16_000,
+          }),
+        }) as unknown as AudioContext,
+      durationSec: 5,
+      fetchImpl: vi.fn().mockResolvedValue({
+        arrayBuffer: async () => new ArrayBuffer(16),
+        ok: true,
+      }) as typeof fetch,
+      onSegment: (segment) => streamed.push(segment),
+      transcribeClip: vi.fn().mockResolvedValue({
+        segments: [
+          { end: 0.5, start: 0.1, text: "Repeated line" },
+          { end: 0.5, start: 0.1, text: "  Repeated line  " },
+          { end: 1, start: 5, text: "Clamped dup" },
+          { end: 2, start: 6, text: "Clamped dup" },
+          { end: 1.2, start: 0.8, text: "Distinct next line" },
+        ],
+      }),
+      videoUrl: "blob:local-asr-dedupe",
+    });
+
+    expect(dedupeResult.ok).toBe(true);
+    if (dedupeResult.ok) {
+      expect(dedupeResult.segments).toEqual([
+        { endSec: 2.5, id: "asr-1", startSec: 2.1, text: "Repeated line" },
+        { endSec: 4, id: "asr-2", startSec: 4, text: "Clamped dup" },
+        { endSec: 3.2, id: "asr-3", startSec: 2.8, text: "Distinct next line" },
+      ]);
+      expect(streamed).toEqual(dedupeResult.segments);
     }
   });
 
@@ -530,7 +785,7 @@ describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
       },
     ]);
 
-    // Corrupted window bounds still produce finite non-negative segments.
+    // Corrupted window bounds normalize to [0, 0] and still clamp segments to finite non-negative bounds.
     const withBadWindow = normalizeAsrWindowSegments(
       { segments: [{ end: 1.5, start: 0.5, text: "Finite inside bad win" }] },
       { endSec: -3, startSec: Number.POSITIVE_INFINITY },
@@ -538,29 +793,43 @@ describe("Issue #2699 Video ASR null and NaN timestamp hardening", () => {
     );
     expect(withBadWindow).toEqual([
       {
-        endSec: 1.5,
+        endSec: 0,
         id: "id-2",
-        startSec: 0.5,
+        startSec: 0,
         text: "Finite inside bad win",
       },
     ]);
 
-    // filterTranscriptSegments & sanitizeVideoTranscriptSegments tolerate malformed runtime data.
+    // filterTranscriptSegments reuses shared sanitization so NaN/overflow timestamps never leak.
     const mixed = [
       null,
       { endSec: Number.NaN, id: "s1", startSec: Number.NaN, text: "Safe hit" },
+      { endSec: 1e308, id: "s-big", startSec: 1e308, text: "Safe overflow" },
       { endSec: 5, id: "", startSec: 1, text: "Missing id" },
       { endSec: 5, id: "s2", startSec: 1, text: 123 },
     ];
     expect(sanitizeVideoTranscriptSegments(mixed)).toEqual([
       { endSec: 0, id: "s1", startSec: 0, text: "Safe hit" },
+      { endSec: 0, id: "s-big", startSec: 0, text: "Safe overflow" },
     ]);
     expect(
       filterTranscriptSegments(
         mixed as unknown as readonly VideoTranscriptSegment[],
         "safe",
       ),
-    ).toHaveLength(1);
+    ).toEqual([
+      { endSec: 0, id: "s1", startSec: 0, text: "Safe hit" },
+      { endSec: 0, id: "s-big", startSec: 0, text: "Safe overflow" },
+    ]);
+    expect(
+      filterTranscriptSegments(
+        mixed as unknown as readonly VideoTranscriptSegment[],
+        "",
+      ),
+    ).toEqual([
+      { endSec: 0, id: "s1", startSec: 0, text: "Safe hit" },
+      { endSec: 0, id: "s-big", startSec: 0, text: "Safe overflow" },
+    ]);
 
     // Speech window extraction & resampling ignore NaN options and NaN samples safely.
     const pcm = createSpeechSamples(3, 1, 2);
@@ -806,5 +1075,111 @@ describe("Issue #2699 MediaAnnotationStudio UI rendering tests", () => {
     expect(
       within(picker).getByTestId("media-annotation-video-scrubber"),
     ).not.toHaveAttribute("max", "NaN");
+  });
+
+  it("never produces Infinity or NaN timestamps and clamps video.currentTime seeks against 1e308 and out-of-range targets", async () => {
+    const customAsrRunner = vi
+      .fn<() => Promise<StudioLocalAsrResult>>()
+      .mockResolvedValue({
+        ok: true,
+        segments: [
+          {
+            endSec: 1e308,
+            id: "seg-overflow",
+            startSec: 1e308,
+            text: "Overflow seek segment",
+          },
+          {
+            endSec: 30,
+            id: "seg-beyond",
+            startSec: 25,
+            text: "Beyond media duration",
+          },
+        ],
+      });
+
+    render(
+      <MediaAnnotationStudio
+        localAsrRunner={customAsrRunner}
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          durationSec: 5,
+          filename: "overflow-seek.mp4",
+          initialTimestampSec: 1e308,
+          kind: "video",
+          videoUrl: "blob:local-overflow-seek",
+        }}
+        sessionId={2703}
+        tenantId="tenant-2699"
+      />,
+    );
+
+    const videoEl =
+      screen.getByLabelText<HTMLVideoElement>("overflow-seek.mp4");
+    vi.spyOn(videoEl, "pause").mockImplementation(() => {});
+    Object.defineProperty(videoEl, "duration", {
+      configurable: true,
+      value: 5,
+    });
+    fireEvent.loadedMetadata(videoEl);
+
+    const picker = screen.getByTestId("media-annotation-video-picker");
+    expect(picker.textContent).not.toContain("Infinity");
+    expect(picker.textContent).not.toContain("NaN");
+    expect(Number.isFinite(videoEl.currentTime)).toBe(true);
+    expect(videoEl.currentTime).toBe(0);
+
+    fireEvent.click(screen.getByTestId("media-annotation-video-asr-toggle"));
+
+    const overflowHit = await screen.findByTestId(
+      "media-annotation-video-asr-hit-seg-overflow",
+    );
+    const beyondHit = await screen.findByTestId(
+      "media-annotation-video-asr-hit-seg-beyond",
+    );
+    expect(overflowHit).toHaveTextContent("00:00.0");
+    expect(picker.textContent).not.toContain("Infinity");
+    expect(picker.textContent).not.toContain("NaN");
+
+    fireEvent.click(overflowHit);
+    expect(Number.isFinite(videoEl.currentTime)).toBe(true);
+    expect(videoEl.currentTime).toBe(0);
+
+    // Seeking beyond the 5s media duration must clamp strictly into [0, 5].
+    fireEvent.click(beyondHit);
+    expect(Number.isFinite(videoEl.currentTime)).toBe(true);
+    expect(videoEl.currentTime).toBe(5);
+    expect(
+      screen.getByTestId("media-annotation-video-picker-time"),
+    ).toHaveTextContent("00:05.0 / 00:05");
+  });
+
+  it("handles non-string tenantId prop in MediaAnnotationStudio without throwing", async () => {
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          filename: "non-string-tenant.png",
+          kind: "image",
+          src: "data:image/png;base64,AAA",
+        }}
+        sessionId={2704}
+        tenantId={42 as unknown as string}
+      />,
+    );
+
+    expect(screen.getByTestId("media-annotation-stage")).toBeVisible();
+
+    const directOcr = await runStudioLocalOcr({
+      client: createOcrMockClient({ text: "Ignored" }),
+      naturalHeight: 100,
+      naturalWidth: 100,
+      rect: { height: 0.4, width: 0.4, x: 0.1, y: 0.1 },
+      source: {} as HTMLImageElement,
+      tenantId: 42 as unknown as string,
+    });
+    expect(directOcr).toEqual({ ok: false, reason: "model_unavailable" });
   });
 });

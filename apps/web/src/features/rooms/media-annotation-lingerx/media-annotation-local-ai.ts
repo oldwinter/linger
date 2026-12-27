@@ -17,6 +17,7 @@ import {
   clampBoxRect,
   computeScaledDimensions,
   isRectFullyCoveredByRedactions,
+  isSafeMediaSeconds,
   type NormalizedBoxRect,
 } from "./media-annotation-model";
 import { computePixelRedactionRect } from "./media-annotation-redaction";
@@ -46,11 +47,65 @@ function asFiniteNumber(value: unknown): number | undefined {
     : undefined;
 }
 
+function asSafeMediaSeconds(value: unknown): number | undefined {
+  return isSafeMediaSeconds(value) ? value : undefined;
+}
+
 function roundFiniteSeconds(value: number, fallback: number): number {
+  if (!isSafeMediaSeconds(value)) return fallback;
+  const rounded = Number(value.toFixed(2));
+  return isSafeMediaSeconds(rounded) ? rounded : fallback;
+}
+
+function clampFiniteSeconds(
+  value: number,
+  minSec: number,
+  maxSec: number,
+  fallback: number,
+): number {
   if (!Number.isFinite(value)) return fallback;
-  const clamped = Math.max(0, value);
-  const rounded = Number(clamped.toFixed(2));
-  return Number.isFinite(rounded) ? rounded : fallback;
+  const clamped = Math.min(maxSec, Math.max(minSec, value));
+  return roundFiniteSeconds(clamped, fallback);
+}
+
+function parseValidRedactionRect(value: unknown): NormalizedBoxRect | null {
+  if (!isPlainObject(value)) return null;
+  const x = asFiniteNumber(value.x);
+  const y = asFiniteNumber(value.y);
+  const width = asFiniteNumber(value.width);
+  const height = asFiniteNumber(value.height);
+  if (
+    x === undefined ||
+    y === undefined ||
+    width === undefined ||
+    height === undefined ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return { height, width, x, y };
+}
+
+function sanitizeRedactionRects(redactions: unknown): NormalizedBoxRect[] {
+  if (Array.isArray(redactions)) {
+    const valid: NormalizedBoxRect[] = [];
+    for (const entry of redactions) {
+      const parsed = parseValidRedactionRect(entry);
+      if (parsed) valid.push(parsed);
+    }
+    return valid;
+  }
+  const single = parseValidRedactionRect(redactions);
+  return single ? [single] : [];
+}
+
+function transcriptSegmentKey(
+  startSec: number,
+  endSec: number,
+  text: string,
+): string {
+  return `${startSec}\u0000${endSec}\u0000${text}`;
 }
 
 export interface StudioLocalOcrSuccess {
@@ -210,6 +265,9 @@ export function cropNormalizedBoxToPngBase64(input: {
       readonly ok: false;
       readonly reason: "cors_restricted" | "crop_failed" | "redacted";
     } {
+  if (!isPlainObject(input.rect)) {
+    return { ok: false, reason: "crop_failed" };
+  }
   const rawW = asFiniteNumber(input.naturalWidth);
   const rawH = asFiniteNumber(input.naturalHeight);
   const safeW =
@@ -217,7 +275,7 @@ export function cropNormalizedBoxToPngBase64(input: {
   const safeH =
     rawH !== undefined && rawH > 0 ? Math.max(1, Math.round(rawH)) : 1;
   const clamped = clampBoxRect(input.rect);
-  const redactions = Array.isArray(input.redactions) ? input.redactions : [];
+  const redactions = sanitizeRedactionRects(input.redactions);
 
   if (
     redactions.length > 0 &&
@@ -359,9 +417,10 @@ export function normalizeLocalOcrResponse(
     return { ok: false, reason: "request_failed" };
   }
 
+  const linesArray = Array.isArray(response.lines) ? response.lines : null;
   const validLineTexts: string[] = [];
-  if (Array.isArray(response.lines)) {
-    for (const line of response.lines) {
+  if (linesArray) {
+    for (const line of linesArray) {
       if (!isPlainObject(line)) continue;
       const lineText = asTrimmedString(line.text);
       if (lineText.length > 0) {
@@ -376,8 +435,7 @@ export function normalizeLocalOcrResponse(
   const latencyMs =
     rawLatencyMs !== undefined ? Math.max(0, Math.round(rawLatencyMs)) : 0;
   const provider = asTrimmedString(response.provider) || "cpu";
-  const lineCount =
-    validLineTexts.length > 0 ? validLineTexts.length : text ? 1 : 0;
+  const lineCount = linesArray ? validLineTexts.length : text ? 1 : 0;
 
   return {
     latencyMs,
@@ -399,14 +457,18 @@ export async function runStudioLocalOcr(
   if (input.signal?.aborted) {
     return { ok: false, reason: "aborted" };
   }
-  const redactions = Array.isArray(input.redactions) ? input.redactions : [];
+  if (!isPlainObject(input.rect)) {
+    return { ok: false, reason: "crop_failed" };
+  }
+  const redactions = sanitizeRedactionRects(input.redactions);
   if (
     redactions.length > 0 &&
     isRectFullyCoveredByRedactions(input.rect, redactions)
   ) {
     return { ok: false, reason: "redacted" };
   }
-  if (!input.client || !input.tenantId) {
+  const tenantId = asTrimmedString(input.tenantId);
+  if (!input.client || !tenantId) {
     return { ok: false, reason: "model_unavailable" };
   }
 
@@ -425,7 +487,7 @@ export async function runStudioLocalOcr(
     let resolvedComputerId = asTrimmedString(input.computerId);
     if (!resolvedComputerId) {
       const computers: unknown = await input.client.listTenantLocalComputers(
-        input.tenantId,
+        tenantId,
         { signal: input.signal },
       );
       if (input.signal?.aborted) {
@@ -449,7 +511,7 @@ export async function runStudioLocalOcr(
 
     const response: unknown = await runLocalComputerOcr(
       input.client,
-      input.tenantId,
+      tenantId,
       resolvedComputerId,
       {
         image_base64: cropped.base64,
@@ -828,7 +890,11 @@ async function extractBoundedSpeechWindows(input: {
   readonly signal?: AbortSignal;
   readonly videoUrl: string;
 }): Promise<
-  | { readonly ok: true; readonly windows: SpeechAudioWindow[] }
+  | {
+      readonly decodedDurationSec: number;
+      readonly ok: true;
+      readonly windows: SpeechAudioWindow[];
+    }
   | {
       readonly ok: false;
       readonly detail?: string;
@@ -871,7 +937,7 @@ async function extractBoundedSpeechWindows(input: {
 
     const pcm16k = mixAndResampleAudioBufferTo16k(decoded);
     const windows = extractSpeechWindows(pcm16k, TARGET_ASR_SAMPLE_RATE_HZ);
-    return { ok: true, windows };
+    return { decodedDurationSec, ok: true, windows };
   } catch (error) {
     return {
       detail: errorMessageText(error),
@@ -885,48 +951,70 @@ async function extractBoundedSpeechWindows(input: {
 
 export function normalizeAsrWindowSegments(
   response: unknown,
-  windowBounds: { readonly endSec: number; readonly startSec: number },
+  windowBounds: {
+    readonly durationSec?: number;
+    readonly endSec: number;
+    readonly startSec: number;
+  },
   nextId: () => string,
+  seenKeys?: Set<string>,
 ): VideoTranscriptSegment[] {
   if (!isPlainObject(response)) {
     return [];
   }
 
-  const rawWinStart = asFiniteNumber(windowBounds.startSec);
-  const winStartSec =
-    rawWinStart !== undefined && rawWinStart >= 0
-      ? roundFiniteSeconds(rawWinStart, 0)
-      : 0;
-  const rawWinEnd = asFiniteNumber(windowBounds.endSec);
-  const winEndSec =
-    rawWinEnd !== undefined && rawWinEnd >= winStartSec
-      ? roundFiniteSeconds(rawWinEnd, winStartSec)
-      : winStartSec;
+  const rawWinStart = asSafeMediaSeconds(windowBounds.startSec);
+  const rawWinEnd = asSafeMediaSeconds(windowBounds.endSec);
+  const rawDuration = asSafeMediaSeconds(windowBounds.durationSec);
 
+  const normalizedWinStart =
+    rawWinStart !== undefined ? roundFiniteSeconds(rawWinStart, 0) : 0;
+  const normalizedWinEnd =
+    rawWinEnd !== undefined && rawWinEnd >= normalizedWinStart
+      ? roundFiniteSeconds(rawWinEnd, normalizedWinStart)
+      : normalizedWinStart;
+  const finiteDuration =
+    rawDuration !== undefined ? roundFiniteSeconds(rawDuration, 0) : undefined;
+  const maxBound =
+    finiteDuration !== undefined
+      ? Math.min(normalizedWinEnd, finiteDuration)
+      : normalizedWinEnd;
+  const winStartSec = Math.min(normalizedWinStart, maxBound);
+
+  const seen = seenKeys ?? new Set<string>();
   const normalized: VideoTranscriptSegment[] = [];
+  let sawValidSegment = false;
 
   if (Array.isArray(response.segments)) {
     for (const sub of response.segments) {
       if (!isPlainObject(sub)) continue;
       const text = asTrimmedString(sub.text);
       if (!text) continue;
+      sawValidSegment = true;
 
-      const rawStart = asFiniteNumber(sub.start);
-      const offsetStart = rawStart !== undefined ? Math.max(0, rawStart) : 0;
-      const startSec = roundFiniteSeconds(
+      const rawStart = asSafeMediaSeconds(sub.start);
+      const offsetStart = rawStart ?? 0;
+      const startSec = clampFiniteSeconds(
         winStartSec + offsetStart,
+        winStartSec,
+        maxBound,
         winStartSec,
       );
 
-      const rawEnd = asFiniteNumber(sub.end);
-      const fallbackEndSec = Math.max(startSec, winEndSec);
+      const rawEnd = asSafeMediaSeconds(sub.end);
       const endSec =
         rawEnd !== undefined && rawEnd >= offsetStart
-          ? Math.max(
+          ? clampFiniteSeconds(
+              winStartSec + rawEnd,
               startSec,
-              roundFiniteSeconds(winStartSec + rawEnd, fallbackEndSec),
+              maxBound,
+              maxBound,
             )
-          : fallbackEndSec;
+          : maxBound;
+
+      const key = transcriptSegmentKey(startSec, endSec, text);
+      if (seen.has(key)) continue;
+      seen.add(key);
 
       normalized.push({
         endSec,
@@ -937,16 +1025,20 @@ export function normalizeAsrWindowSegments(
     }
   }
 
-  if (normalized.length === 0) {
+  if (!sawValidSegment) {
     const fallbackText =
       asTrimmedString(response.transcript) || asTrimmedString(response.text);
     if (fallbackText) {
-      normalized.push({
-        endSec: winEndSec,
-        id: nextId(),
-        startSec: winStartSec,
-        text: fallbackText,
-      });
+      const key = transcriptSegmentKey(winStartSec, maxBound, fallbackText);
+      if (!seen.has(key)) {
+        seen.add(key);
+        normalized.push({
+          endSec: maxBound,
+          id: nextId(),
+          startSec: winStartSec,
+          text: fallbackText,
+        });
+      }
     }
   }
 
@@ -960,9 +1052,9 @@ export function sanitizeVideoTranscriptSegment(
   const id = asTrimmedString(segment.id);
   const text = asTrimmedString(segment.text);
   if (!id || !text) return null;
-  const rawStart = asFiniteNumber(segment.startSec);
-  const startSec = rawStart !== undefined ? Math.max(0, rawStart) : 0;
-  const rawEnd = asFiniteNumber(segment.endSec);
+  const rawStart = asSafeMediaSeconds(segment.startSec);
+  const startSec = rawStart ?? 0;
+  const rawEnd = asSafeMediaSeconds(segment.endSec);
   const endSec = rawEnd !== undefined && rawEnd >= startSec ? rawEnd : startSec;
   return { endSec, id, startSec, text };
 }
@@ -1038,6 +1130,16 @@ export async function transcribeVideoUrlLocally(
     return { ok: false, reason: "no_speech" };
   }
 
+  const inputDurationSec = asSafeMediaSeconds(input.durationSec);
+  const decodedDurationSec =
+    extraction.decodedDurationSec > 0
+      ? asSafeMediaSeconds(extraction.decodedDurationSec)
+      : undefined;
+  const knownDurationSec =
+    inputDurationSec !== undefined && decodedDurationSec !== undefined
+      ? Math.min(inputDurationSec, decodedDurationSec)
+      : (inputDurationSec ?? decodedDurationSec);
+
   const transcribeClip: (clipInput: {
     readonly audio_wav_base64: string;
     readonly language?: string;
@@ -1048,6 +1150,7 @@ export async function transcribeVideoUrlLocally(
       createVoiceCompanionClient().transcribeAudio(clipInput, input.signal));
 
   const segments: VideoTranscriptSegment[] = [];
+  const seenSegmentKeys = new Set<string>();
   let segSeq = 0;
 
   for (let i = 0; i < windows.length; i += 1) {
@@ -1070,8 +1173,13 @@ export async function transcribeVideoUrlLocally(
 
       const windowSegments = normalizeAsrWindowSegments(
         response,
-        { endSec: win.endSec, startSec: win.startSec },
+        {
+          durationSec: knownDurationSec,
+          endSec: win.endSec,
+          startSec: win.startSec,
+        },
         () => `asr-${++segSeq}`,
+        seenSegmentKeys,
       );
       for (const segment of windowSegments) {
         segments.push(segment);
@@ -1101,12 +1209,7 @@ export function filterTranscriptSegments(
   segments: readonly VideoTranscriptSegment[],
   query: string,
 ): readonly VideoTranscriptSegment[] {
-  const safeSegments = Array.isArray(segments)
-    ? segments.filter(
-        (segment): segment is VideoTranscriptSegment =>
-          isPlainObject(segment) && typeof segment.text === "string",
-      )
-    : [];
+  const safeSegments = sanitizeVideoTranscriptSegments(segments);
   const normalized = asTrimmedString(query).toLowerCase();
   if (!normalized) return safeSegments;
   return safeSegments.filter((segment) =>

@@ -173,7 +173,9 @@ export function MediaAnnotationStudio({
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
   const resolvedTenantId = useMemo(
-    () => tenantIdProp?.trim() || resolveTenantIdFromLocation(),
+    () =>
+      (typeof tenantIdProp === "string" ? tenantIdProp.trim() : "") ||
+      resolveTenantIdFromLocation(),
     [tenantIdProp],
   );
   const localModelsHref = useMemo(
