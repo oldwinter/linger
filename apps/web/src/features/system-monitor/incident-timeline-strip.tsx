@@ -2,9 +2,14 @@ import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useMemo, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
-import type { Language } from "@/i18n/language";
+import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import {
+  formatAdaptiveTimestamp,
+  formatDateTime,
+  parseValidTimestamp,
+} from "@/lib/date-format";
 
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import type {
@@ -49,18 +54,8 @@ function severityBadgeClass(severity: SystemTelemetryEventSeverity): string {
   }
 }
 
-function formatEventClock(timestampMs: number, language: Language): string {
-  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "—";
-  try {
-    return new Intl.DateTimeFormat(language === "zh-CN" ? "zh-CN" : "en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(new Date(timestampMs));
-  } catch {
-    return new Date(timestampMs).toISOString().slice(11, 19);
-  }
+function formatEventClock(timestampMs: number, locale: string): string {
+  return formatAdaptiveTimestamp(timestampMs, { locale, seconds: true }) || "—";
 }
 
 export interface IncidentTimelineStripProps {
@@ -79,6 +74,7 @@ export function IncidentTimelineStrip({
   events,
 }: IncidentTimelineStripProps) {
   const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const safeEvents = useMemo(
     () =>
       Array.isArray(events)
@@ -235,38 +231,49 @@ export function IncidentTimelineStrip({
             </p>
           ) : (
             <ol className="max-h-64 divide-y divide-border/60 overflow-y-auto pr-1">
-              {filteredEvents.map((ev) => (
-                <li
-                  className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 py-2 text-xs first:pt-0 last:pb-0"
-                  data-incident-event-kind={ev.kind}
-                  key={ev.id}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={severityBadgeClass(ev.severity)}>
-                        {severityLabel(ev.severity)}
-                      </span>
-                      <span className="font-medium text-foreground">
-                        {kindLabel(ev.kind)}
-                      </span>
-                      {ev.model_id ? (
-                        <span className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                          {ev.model_id}
+              {filteredEvents.map((ev) => {
+                const eventDate = parseValidTimestamp(ev.timestamp_ms);
+                return (
+                  <li
+                    className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 py-2 text-xs first:pt-0 last:pb-0"
+                    data-incident-event-kind={ev.kind}
+                    key={ev.id}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={severityBadgeClass(ev.severity)}>
+                          {severityLabel(ev.severity)}
                         </span>
-                      ) : null}
-                      <span className="text-[10px] text-muted-foreground">
-                        {ev.subsystem}
-                      </span>
+                        <span className="font-medium text-foreground">
+                          {kindLabel(ev.kind)}
+                        </span>
+                        {ev.model_id ? (
+                          <span className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {ev.model_id}
+                          </span>
+                        ) : null}
+                        <span className="text-[10px] text-muted-foreground">
+                          {ev.subsystem}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        {ev.summary}
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {ev.summary}
-                    </p>
-                  </div>
-                  <time className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-                    {formatEventClock(ev.timestamp_ms, language)}
-                  </time>
-                </li>
-              ))}
+                    <time
+                      className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground"
+                      dateTime={eventDate?.toISOString()}
+                      title={
+                        eventDate
+                          ? formatDateTime(eventDate, undefined, locale)
+                          : undefined
+                      }
+                    >
+                      {formatEventClock(ev.timestamp_ms, locale)}
+                    </time>
+                  </li>
+                );
+              })}
             </ol>
           )}
         </div>

@@ -12,9 +12,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { formatDateTime } from "@/lib/date-format";
 
 import type { AutoReviewClient, AutoReviewOverviewResponse } from "./api";
 import { AutoreviewConsoleSection } from "./autoreview-console-section";
+import { OutboundBreakerAlertBanner } from "./outbound-breaker-alert-banner";
 
 afterEach(() => {
   cleanup();
@@ -520,5 +522,69 @@ describe("AutoreviewConsoleSection", () => {
     expect(lockPillRow.className).toContain(
       "[&>.town-badge]:whitespace-normal!",
     );
+  });
+
+  it("formats OutboundBreakerAlertBanner cooldown_until in active locale and fails closed on invalid timestamps (#2171)", async () => {
+    const cooldownIso = "2026-12-15T12:00:00Z";
+    const baseAlert = {
+      can_manual_reset: true,
+      consecutive_errors: 0,
+      cooldown_until: cooldownIso,
+      limit_per_hour: 80,
+      limit_per_minute: 15,
+      reason: "hour_quota_exceeded" as const,
+      requests_last_hour: 81,
+      requests_last_minute: 12,
+      source: "local_daemon" as const,
+      target: "api.example.com",
+      tripped_at: "2026-12-15T11:45:00Z",
+    };
+
+    const { rerender } = render(
+      <OutboundBreakerAlertBanner
+        alerts={[baseAlert]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByTestId("breaker-alert-api.example.com"),
+    ).toHaveTextContent(formatDateTime(cooldownIso, undefined, "en-US"));
+
+    await setLanguage("zh-CN");
+    rerender(
+      <OutboundBreakerAlertBanner
+        alerts={[baseAlert]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+    const zhAlert = screen.getByTestId("breaker-alert-api.example.com");
+    expect(zhAlert).toHaveTextContent(
+      formatDateTime(cooldownIso, undefined, "zh-CN"),
+    );
+    expect(zhAlert.textContent).not.toContain("Dec");
+
+    // Invalid/empty/null cooldown_until fails closed to em dash without throwing or leaking Invalid Date.
+    for (const bad of ["", "not-a-date", "2026-02-30T01:02:03Z", null]) {
+      rerender(
+        <OutboundBreakerAlertBanner
+          alerts={[
+            {
+              ...baseAlert,
+              cooldown_until: bad as unknown as string,
+            },
+          ]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const item = screen.getByTestId("breaker-alert-api.example.com");
+      expect(item.textContent).toContain("\u2014");
+      expect(item.textContent).not.toContain("Invalid Date");
+    }
   });
 });
