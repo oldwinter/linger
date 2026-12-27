@@ -37,8 +37,17 @@ async function fetchBaselineChangeCount(input: {
       signal: input.signal,
     }),
   );
-  const baseline = (list.items ?? []).find(
-    (item) => item.version_number === input.baselineVersionNumber,
+  const items = Array.isArray(list?.items) ? list.items : [];
+  const baseline = items.find(
+    (item): item is TeamHubDocumentVersion =>
+      typeof item === "object" &&
+      item !== null &&
+      !Array.isArray(item) &&
+      typeof item.id === "string" &&
+      item.id.trim().length > 0 &&
+      typeof item.version_number === "number" &&
+      Number.isFinite(item.version_number) &&
+      item.version_number === input.baselineVersionNumber,
   );
   if (!baseline) return null;
 
