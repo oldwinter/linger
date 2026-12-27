@@ -7,6 +7,7 @@ import {
   useState,
   type KeyboardEventHandler,
 } from "react";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Icon } from "@/components/ui/icon";
 import {
   agentAvatarAppearance,
@@ -51,11 +52,22 @@ export function Roster({
   const [aliases, setAliases] = useState<Record<string, string>>({});
   useEffect(() => {
     // Only the roster needs alternate names in an English session.
-    if (language === "en")
-      void import("@/i18n/locales/lingerx/pocket-album.zh-CN.json").then(
-        ({ default: catalog }) => setAliases(catalog.pocketPlayer),
-        () => {},
-      );
+    if (language !== "en") return;
+    let closed = false;
+    async function loadAliases() {
+      try {
+        const { default: catalog } = await withLocalPreloadRetry(
+          () => import("@/i18n/locales/lingerx/pocket-album.zh-CN.json"),
+        );
+        if (!closed) setAliases(catalog.pocketPlayer);
+      } catch {
+        // Names in the current language, seat numbers and IDs still work.
+      }
+    }
+    void loadAliases();
+    return () => {
+      closed = true;
+    };
   }, [language]);
 
   const key = query.normalize("NFKC").trim().toLowerCase();

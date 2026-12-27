@@ -1,5 +1,6 @@
 import { Rotate360Icon } from "@hugeicons/core-free-icons";
 import { useEffect, useId, useRef, useState } from "react";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { m, players } from "./album.messages";
@@ -31,13 +32,19 @@ export function Portrait({ seat, dark }: { seat: Seat; dark: boolean }) {
         setStage(null);
       }
     }
-    void import("./turntable")
-      .then(({ createTurntable }) => {
+    async function prepare() {
+      try {
+        const { createTurntable } = await withLocalPreloadRetry(
+          () => import("./turntable"),
+        );
         if (stopped) return;
         turntable = createTurntable(el, fallback);
         setStage(turntable);
-      })
-      .catch(fallback);
+      } catch {
+        fallback();
+      }
+    }
+    void prepare();
     return () => {
       stopped = true;
       turntable?.dispose();

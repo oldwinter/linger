@@ -1,5 +1,6 @@
 import { LoadingManager, type Group } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { figureUrl } from "./figures";
 
 // Each caller owns the full-scale scene, including its materials and geometry.
@@ -14,8 +15,9 @@ export async function loadFigure(id: string): Promise<Group> {
   });
   const loader = new GLTFLoader(manager);
   if (id !== "band_01" && id !== "beat_12" && id !== "note_01") {
-    const { MeshoptDecoder } =
-      await import("three/examples/jsm/libs/meshopt_decoder.module.js");
+    const { MeshoptDecoder } = await withLocalPreloadRetry(
+      () => import("three/examples/jsm/libs/meshopt_decoder.module.js"),
+    );
     loader.setMeshoptDecoder(MeshoptDecoder);
   }
   return (await loader.loadAsync(asset)).scene;
