@@ -22,15 +22,40 @@ import (
 )
 
 func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error, resultCh <-chan provider.Result) {
-	diagCtx, cancelDiag := context.WithCancel(ctx)
-	diagDone := make(chan struct{})
-	go func() {
-		defer close(diagDone)
-		d.observeOperationMCPReadiness(diagCtx, proxies, emit)
-	}()
+	var (
+		diagDone   chan struct{}
+		cancelDiag context.CancelCauseFunc
+	)
+	if d.mcpDiagnosis.Load() && proxies != nil && proxies.HasServers() && emit != nil {
+		var diagCtx context.Context
+		diagCtx, cancelDiag = context.WithCancelCause(context.WithoutCancel(ctx))
+		defer cancelDiag(nil)
+		diagDone = make(chan struct{})
+		go func() {
+			defer close(diagDone)
+			d.observeOperationMCPReadiness(diagCtx, proxies, emit)
+		}()
+	}
 	result, ok := <-resultCh
-	cancelDiag()
-	<-diagDone
+	// Give an in-flight MCP readiness probe a bounded grace window so fast
+	// provider completions and fast failures never drop degraded or healthy
+	// recovery diagnosis events.
+	if diagDone != nil {
+		select {
+		case <-diagDone:
+			cancelDiag(nil)
+		default:
+			grace := time.NewTimer(d.mcpDiagnosisGracePeriod())
+			select {
+			case <-diagDone:
+				grace.Stop()
+				cancelDiag(nil)
+			case <-grace.C:
+				cancelDiag(context.DeadlineExceeded)
+				<-diagDone
+			}
+		}
+	}
 	if !ok {
 		result = provider.Result{Status: "failed", Error: "provider result channel closed without a result"}
 	}
