@@ -469,6 +469,11 @@ func (r *residency) stopBounded(maxWait time.Duration, tree func() bool) bool {
 	if call := r.inFlight; call != nil {
 		r.stopMu.Unlock()
 		if maxWait > 0 {
+			select {
+			case <-call.done:
+				return call.confirmed
+			default:
+			}
 			timer := time.NewTimer(maxWait)
 			defer timer.Stop()
 			select {
@@ -487,7 +492,40 @@ func (r *residency) stopBounded(maxWait time.Duration, tree func() bool) bool {
 	r.stopMu.Unlock()
 
 	confirmed := tree()
+	r.finishStopCall(call, confirmed)
+	return confirmed
+}
 
+// finalizeConfirmed waits for any in-flight stop to finish and, whenever an
+// overlapping stop returns unconfirmed, retries serialized finalization with
+// tree so resource release and exit confirmation finish before returning true.
+func (r *residency) finalizeConfirmed(tree func() bool) bool {
+	for {
+		r.stopMu.Lock()
+		if r.confirmed {
+			r.stopMu.Unlock()
+			return true
+		}
+		if call := r.inFlight; call != nil {
+			r.stopMu.Unlock()
+			<-call.done
+			if call.confirmed {
+				return true
+			}
+			continue
+		}
+		call := &residentStopCall{done: make(chan struct{})}
+		r.inFlight = call
+		r.stopping.Store(true)
+		r.stopMu.Unlock()
+
+		confirmed := tree()
+		r.finishStopCall(call, confirmed)
+		return confirmed
+	}
+}
+
+func (r *residency) finishStopCall(call *residentStopCall, confirmed bool) {
 	r.stopMu.Lock()
 	call.confirmed = confirmed
 	r.confirmed = r.confirmed || confirmed
@@ -501,7 +539,31 @@ func (r *residency) stopBounded(maxWait time.Duration, tree func() bool) bool {
 		r.unregisterLineageOp()
 	}
 	close(call.done)
-	return confirmed
+}
+
+func waitStopCallWithContext(ctx context.Context, call *residentStopCall, maxWaitAfterCancel time.Duration) bool {
+	select {
+	case <-call.done:
+		return call.confirmed
+	case <-ctx.Done():
+		if maxWaitAfterCancel <= 0 {
+			<-call.done
+			return call.confirmed
+		}
+		select {
+		case <-call.done:
+			return call.confirmed
+		default:
+		}
+		timer := time.NewTimer(maxWaitAfterCancel)
+		defer timer.Stop()
+		select {
+		case <-call.done:
+			return call.confirmed
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 // stopWithContext runs tree at most once at a time like stop, while watching
@@ -517,65 +579,18 @@ func (r *residency) stopWithContext(ctx context.Context, maxWaitAfterCancel time
 	}
 	if call := r.inFlight; call != nil {
 		r.stopMu.Unlock()
-		select {
-		case <-call.done:
-			return call.confirmed
-		case <-ctx.Done():
-			if maxWaitAfterCancel <= 0 {
-				<-call.done
-				return call.confirmed
-			}
-			timer := time.NewTimer(maxWaitAfterCancel)
-			defer timer.Stop()
-			select {
-			case <-call.done:
-				return call.confirmed
-			case <-timer.C:
-				return false
-			}
-		}
+		return waitStopCallWithContext(ctx, call, maxWaitAfterCancel)
 	}
 	call := &residentStopCall{done: make(chan struct{})}
 	r.inFlight = call
 	r.stopping.Store(true)
 	r.stopMu.Unlock()
 
-	done := make(chan struct{})
 	go func() {
-		confirmed := tree()
-		r.stopMu.Lock()
-		call.confirmed = confirmed
-		r.confirmed = r.confirmed || confirmed
-		if r.confirmed {
-			r.closeConfirmedLocked()
-		}
-		r.inFlight = nil
-		r.stopMu.Unlock()
-		if confirmed {
-			r.releaseRuntimeHomeLease()
-			r.unregisterLineageOp()
-		}
-		close(call.done)
-		close(done)
+		r.finishStopCall(call, tree())
 	}()
 
-	select {
-	case <-done:
-		return call.confirmed
-	case <-ctx.Done():
-		if maxWaitAfterCancel <= 0 {
-			<-done
-			return call.confirmed
-		}
-		timer := time.NewTimer(maxWaitAfterCancel)
-		defer timer.Stop()
-		select {
-		case <-done:
-			return call.confirmed
-		case <-timer.C:
-			return false
-		}
-	}
+	return waitStopCallWithContext(ctx, call, maxWaitAfterCancel)
 }
 
 func (r *residency) confirmedChan() <-chan struct{} {
@@ -1159,14 +1174,23 @@ func (t *residentTable[P]) forget(p P) {
 func (t *residentTable[P]) hold(p P) {
 	res := p.residency()
 	key := res.key
-	if key == "" || res.isConfirmedStopped() {
+	if key == "" {
+		return
+	}
+	if res.isConfirmedStopped() {
+		t.forget(p)
 		return
 	}
 	res.retainRuntimeHome()
 	t.mu.Lock()
 	if res.isConfirmedStopped() {
+		if entry := t.entries[key]; entry != nil && entry.proc == p {
+			entry.stopIdleTimerLocked()
+			delete(t.entries, key)
+		}
 		t.mu.Unlock()
 		res.releaseRuntimeHomeLease()
+		res.unregisterLineageOp()
 		return
 	}
 	switch entry := t.entries[key]; {
