@@ -1003,6 +1003,31 @@ func TestLibraryGalleryPostgresAccessParityWithResolveV2(t *testing.T) {
 		agentAlice, agentBobAnotherMe, agentOverrideCar, agentRevokedAlice,
 		tenantID, actorAlice, actorBob, actorCarol)
 
+	// Migration 00852's BEFORE INSERT trigger initialize_agent_user_artifact_owner
+	// auto-populates user_artifact_owner_actor_id from created_by_actor_id on INSERT
+	// for general agents, but leaves NULL untouched on UPDATE. Clear it explicitly so
+	// agentAlice exercises a genuine NULL user_artifact_owner_actor_id fallback to
+	// created_by_actor_id in COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id).
+	mustExec(`UPDATE agent_registrations
+		SET user_artifact_owner_actor_id = NULL
+		WHERE tenant_id = $1 AND actor_id = $2`,
+		tenantID, agentAlice)
+	var aliceAgentOwnerIsNull, aliceAgentRepIsNull bool
+	var aliceAgentCreatedBy string
+	if err := pool.QueryRow(ctx, `
+		SELECT user_artifact_owner_actor_id IS NULL,
+		       represented_human_actor_id IS NULL,
+		       created_by_actor_id
+		FROM agent_registrations
+		WHERE tenant_id = $1 AND actor_id = $2`,
+		tenantID, agentAlice).Scan(&aliceAgentOwnerIsNull, &aliceAgentRepIsNull, &aliceAgentCreatedBy); err != nil {
+		t.Fatalf("verify NULL owner fixture for %s: %v", agentAlice, err)
+	}
+	if !aliceAgentOwnerIsNull || !aliceAgentRepIsNull || aliceAgentCreatedBy != actorAlice {
+		t.Fatalf("agent %s fixture must have NULL user_artifact_owner_actor_id and represented_human_actor_id with created_by=%q: owner_is_null=%v rep_is_null=%v created_by=%q",
+			agentAlice, actorAlice, aliceAgentOwnerIsNull, aliceAgentRepIsNull, aliceAgentCreatedBy)
+	}
+
 	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at, deletion_started_by_actor_id) VALUES
 		($1, $4, 'Shared Gallery Room', $5, NULL, NULL),
 		($2, $4, 'Bob Extra Room', $5, NULL, NULL),
@@ -1115,7 +1140,7 @@ func TestLibraryGalleryPostgresAccessParityWithResolveV2(t *testing.T) {
 
 	// Branch 1 & Branch 2 (human owner + agent effective owner precedence + enterprise isolation).
 	_ = insertDocWithMsg("owner_alice", actorAlice, "human", false, false)
-	_ = insertDocWithMsg("agent_alice", agentAlice, "agent", false, false)
+	agentAliceDoc := insertDocWithMsg("agent_alice", agentAlice, "agent", false, false)
 	bobAnotherMeDoc := insertDocWithMsg("agent_bob_anotherme", agentBobAnotherMe, "agent", false, false)
 	carolOverrideDoc := insertDocWithMsg("agent_override_carol", agentOverrideCar, "agent", false, false)
 	_ = insertDocWithMsg("agent_revoked_alice", agentRevokedAlice, "agent", false, false)
@@ -1209,18 +1234,21 @@ func TestLibraryGalleryPostgresAccessParityWithResolveV2(t *testing.T) {
 		return ids
 	}
 
-	// Verify enterprise isolation expectations against the oracle itself first.
+	// Verify enterprise isolation and NULL-owner created_by fallback expectations against the oracle itself first.
 	aliceOracle := oracleDocIDs(accountAlice)
+	if !slices.Contains(aliceOracle, agentAliceDoc.docID) {
+		t.Fatalf("oracle missing Alice NULL-owner general-agent created_by fallback doc %s: %v", agentAliceDoc.docID, aliceOracle)
+	}
 	if slices.Contains(aliceOracle, bobAnotherMeDoc.docID) || slices.Contains(aliceOracle, carolOverrideDoc.docID) {
 		t.Fatalf("oracle unexpectedly granted Alice enterprise-isolated agent docs: %v", aliceOracle)
 	}
 	bobOracle := oracleDocIDs(accountBob)
-	if !slices.Contains(bobOracle, bobAnotherMeDoc.docID) || slices.Contains(bobOracle, carolOverrideDoc.docID) {
-		t.Fatalf("oracle mismatch for Bob AnotherMe / override: %v", bobOracle)
+	if slices.Contains(bobOracle, agentAliceDoc.docID) || !slices.Contains(bobOracle, bobAnotherMeDoc.docID) || slices.Contains(bobOracle, carolOverrideDoc.docID) {
+		t.Fatalf("oracle mismatch for Bob AnotherMe / override / isolation: %v", bobOracle)
 	}
 	carolOracle := oracleDocIDs(accountCarol)
-	if !slices.Contains(carolOracle, carolOverrideDoc.docID) {
-		t.Fatalf("oracle missing Carol user_artifact_owner override: %v", carolOracle)
+	if slices.Contains(carolOracle, agentAliceDoc.docID) || !slices.Contains(carolOracle, carolOverrideDoc.docID) {
+		t.Fatalf("oracle mismatch for Carol user_artifact_owner override / isolation: %v", carolOracle)
 	}
 
 	for _, tc := range []struct {
@@ -1424,11 +1452,29 @@ func (c *galleryQueryCaptureDBTX) QueryRow(_ context.Context, sql string, args .
 }
 
 type explainPlanNode struct {
-	NodeType     string            `json:"Node Type"`
-	RelationName string            `json:"Relation Name"`
-	ActualLoops  float64           `json:"Actual Loops"`
-	ActualRows   float64           `json:"Actual Rows"`
-	Plans        []explainPlanNode `json:"Plans"`
+	NodeType             string            `json:"Node Type"`
+	ParentRelationship   string            `json:"Parent Relationship"`
+	SubplanName          string            `json:"Subplan Name"`
+	RelationName         string            `json:"Relation Name"`
+	CTEName              string            `json:"CTE Name"`
+	ActualLoops          float64           `json:"Actual Loops"`
+	ActualRows           float64           `json:"Actual Rows"`
+	RowsRemovedByFilter  float64           `json:"Rows Removed by Filter"`
+	RowsRemovedByJoin    float64           `json:"Rows Removed by Join Filter"`
+	RowsRemovedByRecheck float64           `json:"Rows Removed by Index Recheck"`
+	Plans                []explainPlanNode `json:"Plans"`
+}
+
+func (n explainPlanNode) rowVisits() float64 {
+	return (n.ActualRows + n.RowsRemovedByFilter + n.RowsRemovedByJoin + n.RowsRemovedByRecheck) * n.ActualLoops
+}
+
+func (n explainPlanNode) totalRowVisits() float64 {
+	total := n.rowVisits()
+	for _, child := range n.Plans {
+		total += child.totalRowVisits()
+	}
+	return total
 }
 
 type explainJSONDoc struct {
@@ -1699,10 +1745,30 @@ func TestLibraryGalleryPostgresExplainPlansNoQuadraticDocumentScan(t *testing.T)
 		"document_direct_collaborators": true,
 	}
 
+	const (
+		// On 400 images + 600 plain messages (1,000 messages total) and 50 hidden items:
+		// a linear O(N+M) plan visits <= 1,000 rows per node and ~3k-13k total rows
+		// across the whole tree, whereas any quadratic rescan (documents x documents = 160k,
+		// unchecked x bindings = 80k, hidden x messages = 50k) blows past these bounds.
+		maxSingleNodeRowVisits = 3000.0
+		maxTreeRowVisits       = 20000.0
+	)
+
 	for _, cacheMode := range []string{"auto", "force_generic_plan"} {
-		for _, tc := range checks {
+		for idx, tc := range checks {
 			t.Run(cacheMode+"/"+tc.name, func(t *testing.T) {
-				tx, err := pool.Begin(ctx)
+				conn, err := pool.Acquire(ctx)
+				if err != nil {
+					t.Fatalf("acquire explain conn: %v", err)
+				}
+				defer conn.Release()
+
+				stmtName := fmt.Sprintf("gallery_plan_%s_%d", cacheMode, idx)
+				defer func() {
+					_ = conn.Conn().Deallocate(ctx, stmtName)
+				}()
+
+				tx, err := conn.Begin(ctx)
 				if err != nil {
 					t.Fatalf("begin explain tx: %v", err)
 				}
@@ -1711,20 +1777,67 @@ func TestLibraryGalleryPostgresExplainPlansNoQuadraticDocumentScan(t *testing.T)
 				if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode = "+cacheMode); err != nil {
 					t.Fatalf("set plan_cache_mode=%s: %v", cacheMode, err)
 				}
+				if _, err := tx.Prepare(ctx, stmtName, tc.query.sql); err != nil {
+					t.Fatalf("prepare %s (%s): %v", tc.name, cacheMode, err)
+				}
+				placeholders := make([]string, len(tc.query.args))
+				for i := range placeholders {
+					placeholders[i] = fmt.Sprintf("$%d", i+1)
+				}
+				// EXPLAIN with bind arguments plans its utility statement as a custom query.
+				// EXECUTE over a prepared statement exercises PostgreSQL's real cached/generic
+				// plan path under the selected plan_cache_mode.
+				explainSQL := "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE " + stmtName + "(" + strings.Join(placeholders, ",") + ")"
+				explainArgs := append([]any{pgx.QueryExecModeSimpleProtocol}, tc.query.args...)
 				var rawPlan []byte
-				if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+tc.query.sql, tc.query.args...).Scan(&rawPlan); err != nil {
-					t.Fatalf("EXPLAIN %s (%s): %v", tc.name, cacheMode, err)
+				if err := tx.QueryRow(ctx, explainSQL, explainArgs...).Scan(&rawPlan); err != nil {
+					t.Fatalf("EXPLAIN EXECUTE %s (%s): %v", tc.name, cacheMode, err)
 				}
 				var docs []explainJSONDoc
 				if err := json.Unmarshal(rawPlan, &docs); err != nil || len(docs) != 1 {
 					t.Fatalf("decode EXPLAIN JSON %s: err=%v len=%d", tc.name, err, len(docs))
 				}
+				if cacheMode == "force_generic_plan" && strings.Contains(string(rawPlan), tenantID) {
+					t.Fatalf("expected parameter-blind generic plan without folded tenant_id %q in %s (%s)\nplan=%s",
+						tenantID, tc.name, cacheMode, string(rawPlan))
+				}
+				if cacheMode == "auto" && !strings.Contains(string(rawPlan), tenantID) {
+					t.Fatalf("expected custom plan with bound tenant_id %q in %s (%s)\nplan=%s",
+						tenantID, tc.name, cacheMode, string(rawPlan))
+				}
+				treeVisits := docs[0].Plan.totalRowVisits()
+				var maxNodeVisits float64
+				var maxNodeDesc string
 				walkExplainNodes(docs[0].Plan, func(n explainPlanNode) {
 					if n.NodeType == "Seq Scan" && guardedRelations[n.RelationName] && n.ActualLoops > 1 {
 						t.Errorf("quadratic Seq Scan on %s in %s (%s): actual_loops=%.0f (want <= 1)\nplan=%s",
 							n.RelationName, tc.name, cacheMode, n.ActualLoops, string(rawPlan))
 					}
+					visits := n.rowVisits()
+					if visits > maxNodeVisits {
+						maxNodeVisits = visits
+						target := n.RelationName
+						if target == "" {
+							target = n.CTEName
+						}
+						if target == "" {
+							target = n.SubplanName
+						}
+						maxNodeDesc = fmt.Sprintf("%s(%s) loops=%.0f rows=%.0f filt=%.0f join_filt=%.0f recheck=%.0f",
+							n.NodeType, target, n.ActualLoops, n.ActualRows, n.RowsRemovedByFilter, n.RowsRemovedByJoin, n.RowsRemovedByRecheck)
+					}
+					if visits > maxSingleNodeRowVisits {
+						t.Errorf("excessive per-node row visits in %s (%s): node=%s rel=%q cte=%q subplan=%q visits=%.0f (max %.0f, loops=%.0f rows=%.0f filt=%.0f join_filt=%.0f recheck=%.0f)\nplan=%s",
+							tc.name, cacheMode, n.NodeType, n.RelationName, n.CTEName, n.SubplanName,
+							visits, maxSingleNodeRowVisits, n.ActualLoops, n.ActualRows, n.RowsRemovedByFilter, n.RowsRemovedByJoin, n.RowsRemovedByRecheck, string(rawPlan))
+					}
 				})
+				t.Logf("%s (%s): execution_ms=%.3f tree_row_visits=%.0f max_node_visits=%.0f [%s]",
+					tc.name, cacheMode, docs[0].ExecutionTime, treeVisits, maxNodeVisits, maxNodeDesc)
+				if treeVisits > maxTreeRowVisits {
+					t.Errorf("excessive total tree row visits in %s (%s): %.0f exceeds %.0f\nplan=%s",
+						tc.name, cacheMode, treeVisits, maxTreeRowVisits, string(rawPlan))
+				}
 			})
 		}
 	}
