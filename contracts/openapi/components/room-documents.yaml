@@ -486,6 +486,9 @@ components:
         can_edit_native_content:
           type: boolean
           description: TeamHub-projected native format and available Draft capability, independent of the current Actor's write authorization.
+        can_rollback_wiki_version:
+          type: boolean
+          description: True only when the current Human Actor owns the active Personal Wiki page and may roll it back to an earlier retained Version.
         from:
           type: array
           maxItems: 100

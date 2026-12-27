@@ -67,6 +67,43 @@ describe("memoryChanges", () => {
       }),
     ]);
   });
+
+  it("handles null history, points, items, and timeline details safely", () => {
+    expect(
+      previousRememberedRevision({
+        current: revision("current"),
+        history: null,
+      }),
+    ).toBeUndefined();
+    const sparse = {
+      ...structuredClone(seedProfile),
+      background: {
+        overview: null as unknown as string,
+        points: null as unknown as [],
+        timeline: [
+          {
+            description: null as unknown as string,
+            details: null as unknown as string[],
+            organization: "Northstar",
+            period: "2026",
+            place: "",
+            role: "Engineer",
+          },
+        ],
+      },
+      working_style: {
+        overview: "Focused",
+        points: [
+          {
+            items: null as unknown as string[],
+            text: null as unknown as string,
+            title: "Cadence",
+          },
+        ],
+      },
+    };
+    expect(() => memoryChanges(sparse)).not.toThrow();
+  });
 });
 
 function revision(id: string) {

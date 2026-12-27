@@ -151,6 +151,17 @@ export const trayMessages = defineMessages("tray", {
     other: "{count} local models loaded · Low memory",
   },
   gatewayModeSublabelLowMem: "Full services paused · Low memory",
+  standaloneGatewayModeTooltipRunning: "LingerX · Standalone Gateway · :{port}",
+  standaloneGatewayModeTooltipStopped: "LingerX · Standalone Gateway · Stopped",
+  standaloneGatewayModeStatusRunning: "Standalone Gateway · Running :{port}",
+  standaloneGatewayModeStatusStopped: "Standalone Gateway · Stopped",
+  standaloneGatewayModeSublabelLoaded: {
+    one: "{count} local model loaded · Zero-DB",
+    other: "{count} local models loaded · Zero-DB",
+  },
+  standaloneGatewayModeSublabelZeroDb:
+    "Zero local database · Local models only",
+  standaloneGatewayModeMenuItem: "Standalone Gateway Mode",
   openGatewayConsole: "Open Gateway Console",
   startUnifiedGateway: "Start Unified Gateway",
   stopUnifiedGateway: "Stop Unified Gateway",
@@ -158,6 +169,12 @@ export const trayMessages = defineMessages("tray", {
   gatewayBaseUrlCopiedTitle: "Base URL copied",
   gatewayBaseUrlCopiedBody: "Copied {url} to your clipboard.",
   returnToFullLinger: "Return to Full LingerX",
+  upgradeToFullLinger: "Set up full LingerX…",
+  upgradeToFullConfirmTitle: "Set up full LingerX?",
+  upgradeToFullConfirmDetail:
+    "LingerX will guide you through initializing the local workspace and database. All downloaded local models, your Unified Gateway port, and your API key will be preserved.",
+  upgradeToFullConfirmOk: "Continue to Setup",
+  upgradeToFullConfirmCancel: "Stay in Standalone Gateway",
   gatewayModeBusyTitle: "Switch to Gateway Mode while tasks are active?",
   gatewayModeBusyDetail:
     "Full LingerX services (Rooms, Agents, Voice, and TeamHub) will pause and active tasks ({count}) will be interrupted. Local models and Unified Gateway will keep running.",

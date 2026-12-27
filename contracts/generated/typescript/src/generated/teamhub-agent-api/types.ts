@@ -5096,9 +5096,17 @@ export interface components {
     AgentMeetingRegenerateRequest: {
       capture_id: string;
     };
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    MeetingSummaryLengthMode: "concise" | "standard" | "detailed";
     MeetingSummaryRegenerateResult: {
       capture_id: string;
       summary_status: components["schemas"]["MeetingSummaryStatus"];
+      template_id?: string;
+      length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      memo_fused?: boolean;
     };
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;

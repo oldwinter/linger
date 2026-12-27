@@ -35,6 +35,42 @@ export type OpsCanvasQueueAfterCancelResponse =
 export type ObsidianJsonCanvasDocument =
   components["schemas"]["ObsidianJsonCanvasDocument"];
 
+// Track B2 Live Handoff Wire generated schemas (17 types)
+export type OpsCanvasHandoffSourceKind =
+  components["schemas"]["OpsCanvasHandoffSourceKind"];
+export type OpsCanvasHandoffSource =
+  components["schemas"]["OpsCanvasHandoffSource"];
+export type OpsCanvasHandoffTargetKind =
+  components["schemas"]["OpsCanvasHandoffTargetKind"];
+export type OpsCanvasHandoffTarget =
+  components["schemas"]["OpsCanvasHandoffTarget"];
+export type OpsCanvasHandoffTrigger =
+  components["schemas"]["OpsCanvasHandoffTrigger"];
+export type OpsCanvasHandoffRunStatus =
+  components["schemas"]["OpsCanvasHandoffRunStatus"];
+export type OpsCanvasHandoffRunReceipt =
+  components["schemas"]["OpsCanvasHandoffRunReceipt"];
+export type OpsCanvasNullableHandoffRunReceipt =
+  components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
+export type OpsCanvasHandoffWire =
+  components["schemas"]["OpsCanvasHandoffWire"];
+export type OpsCanvasHandoffWireListResponse =
+  components["schemas"]["OpsCanvasHandoffWireListResponse"];
+export type CreateOpsCanvasHandoffWireRequest =
+  components["schemas"]["CreateOpsCanvasHandoffWireRequest"];
+export type OpsCanvasHandoffWireMutationResponse =
+  components["schemas"]["OpsCanvasHandoffWireMutationResponse"];
+export type UpdateOpsCanvasHandoffWireRequest =
+  components["schemas"]["UpdateOpsCanvasHandoffWireRequest"];
+export type OpsCanvasHandoffWireUpdateResponse =
+  components["schemas"]["OpsCanvasHandoffWireUpdateResponse"];
+export type DeleteOpsCanvasHandoffWireResponse =
+  components["schemas"]["DeleteOpsCanvasHandoffWireResponse"];
+export type OpsCanvasHandoffWireDecisionRequest =
+  components["schemas"]["OpsCanvasHandoffWireDecisionRequest"];
+export type OpsCanvasHandoffWireDecisionResponse =
+  components["schemas"]["OpsCanvasHandoffWireDecisionResponse"];
+
 export type OpsCanvasLens = "topology" | "lanes" | "focus";
 
 export type OpsCanvasErrorCode =
@@ -51,7 +87,21 @@ export type OpsCanvasErrorCode =
   | "INVALID_REQUEST"
   | "UNAUTHENTICATED"
   | "NOT_FOUND"
-  | "OPS_CANVAS_UNAVAILABLE";
+  | "OPS_CANVAS_UNAVAILABLE"
+  // Track B2 Live Handoff Wire error codes
+  | "OPS_CANVAS_WIRE_CYCLE_DETECTED"
+  | "OPS_CANVAS_WIRE_NOT_FOUND"
+  | "OPS_CANVAS_DUPLICATE_HANDOFF_WIRE"
+  | "OPS_CANVAS_WIRE_LIMIT_EXCEEDED"
+  | "OPS_CANVAS_WIRE_DISABLED"
+  | "OPS_CANVAS_WIRE_CUT"
+  | "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND"
+  | "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL"
+  | "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED"
+  | "OPS_CANVAS_HANDOFF_RUN_IN_FLIGHT"
+  | "OPS_CANVAS_MAX_HOPS_EXCEEDED"
+  | "OPS_CANVAS_TARGET_UNAUTHORIZED"
+  | "OPS_CANVAS_TARGET_UNAVAILABLE";
 
 export interface OpsCanvasStageSize {
   readonly width: number;
@@ -90,17 +140,36 @@ export interface OpsCanvasPendingWire {
   readonly queuedNodeId: string;
 }
 
+export interface OpsCanvasHandoffDraft {
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+  readonly source: OpsCanvasHandoffSource;
+  readonly target: OpsCanvasHandoffTarget;
+  readonly canAlsoQueueAfter: boolean;
+}
+
+export interface OpsCanvasHandoffApprovalTarget {
+  readonly wireId: string;
+  readonly operationId: string;
+  readonly approvalRequestId: string;
+  readonly nodeId: string;
+  readonly fallbackDecisionNodeId?: string;
+}
+
 export interface OpsCanvasActionError {
   readonly code: string;
   readonly detailReason?: string;
 }
 
-/** Reserved Wave A2 extension slot for handoff protocol wires on the stage. */
+/** Wave A2 extension slot for live handoff protocol wires on the stage. */
 export interface OpsCanvasHandoffWireExtension {
   readonly renderOverlay?: (context: {
     readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
     readonly viewport: OpsCanvasViewport;
     readonly simple: boolean;
+    readonly compact: boolean;
+    readonly cardWidth: number;
+    readonly cardHeight: number;
   }) => ReactNode;
 }
 
