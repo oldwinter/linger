@@ -2142,56 +2142,59 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			turnTimer.Stop()
 			return
 		}
-		l.mu.Lock()
-		if l.closed {
+		if stop := func() bool {
+			defer func() { <-ensure.turn }()
+
+			l.mu.Lock()
+			if l.closed {
+				l.mu.Unlock()
+				return true
+			}
+			releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+			if reserveErr != nil {
+				l.mu.Unlock()
+				slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
+				return false
+			}
+			targetRow := wire.LocalModel{ID: modelID}
+			if l.current != nil {
+				if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
+					targetRow = *row
+				}
+			}
+			invalidated := l.cancelPrefixWarmupLocked(modelID)
 			l.mu.Unlock()
-			<-ensure.turn
+			defer releaseUnload()
+			l.cancelProbe(modelID)
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(invalidated)
+
+			backend := l.idleUnloadBackendFor(targetRow)
+			if backend == nil && !hasLegacyTool {
+				return false
+			}
+			unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
+			var (
+				exitCode int
+				err      error
+			)
+			if backend != nil {
+				err = backend.UnloadModel(unloadCtx, modelID)
+			} else {
+				_, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+			}
+			cancel()
+
+			if err == nil && exitCode == 0 {
+				l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
+				unloadedIDs[modelID] = struct{}{}
+			} else {
+				slog.Warn("local_models.unload_failed", "model", modelID, "exit_code", exitCode, "error", err)
+			}
+			return false
+		}(); stop {
 			return
 		}
-		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
-		if reserveErr != nil {
-			l.mu.Unlock()
-			<-ensure.turn
-			slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
-			continue
-		}
-		targetRow := wire.LocalModel{ID: modelID}
-		if l.current != nil {
-			if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
-				targetRow = *row
-			}
-		}
-		invalidated := l.cancelPrefixWarmupLocked(modelID)
-		l.mu.Unlock()
-		l.cancelProbe(modelID)
-		l.notifyPrefixWarmupInvalidatedModels(invalidated)
-
-		backend := l.idleUnloadBackendFor(targetRow)
-		if backend == nil && !hasLegacyTool {
-			releaseUnload()
-			<-ensure.turn
-			continue
-		}
-		unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
-		var (
-			exitCode int
-			err      error
-		)
-		if backend != nil {
-			err = backend.UnloadModel(unloadCtx, modelID)
-		} else {
-			_, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
-		}
-		cancel()
-
-		if err == nil && exitCode == 0 {
-			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
-			unloadedIDs[modelID] = struct{}{}
-		} else {
-			slog.Warn("local_models.unload_failed", "model", modelID, "exit_code", exitCode, "error", err)
-		}
-		releaseUnload()
-		<-ensure.turn
 	}
 	if len(unloadedIDs) > 0 {
 		l.scheduleBackgroundRefresh()
@@ -3113,11 +3116,12 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			}
 			delete(l.pendingEngineUpgrades, action.Model)
 			delete(l.engineUpgradeNotices, action.Model)
-			l.cancelPrefixWarmupLocked(action.Model)
+			invalidated := l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
 			l.mu.Unlock()
-			l.notifyBeforeModelTeardown()
 			defer releaseUnload()
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			cancelledProbe = l.cancelProbe(action.Model)
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
@@ -3679,10 +3683,11 @@ func (l *Library) runBackendUnloadAction(
 		}
 		delete(l.pendingEngineUpgrades, modelID)
 		delete(l.engineUpgradeNotices, modelID)
-		l.cancelPrefixWarmupLocked(modelID)
+		invalidated := l.cancelPrefixWarmupLocked(modelID)
 		l.mu.Unlock()
-		l.notifyBeforeModelTeardown()
 		defer releaseUnload()
+		l.notifyBeforeModelTeardown()
+		l.notifyPrefixWarmupInvalidatedModels(invalidated)
 		cancelledProbe := l.cancelProbe(modelID)
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
@@ -3955,11 +3960,14 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 				})
 				return
 			}
+			var invalidated []string
 			for _, unloadID := range action.UnloadFirst {
-				l.cancelPrefixWarmupLocked(unloadID)
+				invalidated = append(invalidated, l.cancelPrefixWarmupLocked(unloadID)...)
 			}
 			l.mu.Unlock()
 			releaseUnloadFirst = release
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(invalidated)
 			for _, unloadID := range action.UnloadFirst {
 				l.cancelProbe(unloadID)
 			}
@@ -3974,6 +3982,7 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 		}
 		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
 		var releaseReset func()
+		var resetInvalidated []string
 		if needsReset {
 			if !slices.Contains(action.UnloadFirst, action.Model) {
 				var reserveErr error
@@ -3987,13 +3996,15 @@ func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadl
 					return
 				}
 			}
-			l.cancelPrefixWarmupLocked(action.Model)
+			resetInvalidated = l.cancelPrefixWarmupLocked(action.Model)
 		}
 		l.mu.Unlock()
 		if needsReset {
 			if releaseReset != nil {
 				defer releaseReset()
 			}
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(resetInvalidated)
 			l.cancelProbe(action.Model)
 			unloadCtx, cancel := context.WithTimeout(opCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
@@ -6162,11 +6173,13 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		l.mu.Unlock()
 		return
 	}
-	l.cancelPrefixWarmupLocked(id)
+	invalidated := l.cancelPrefixWarmupLocked(id)
 	idleDisarmLogs := l.crashAutoRestartDisarmModelLocked(id, "idle_unload")
 	l.mu.Unlock()
-	emitCrashLogEntries(idleDisarmLogs)
 	defer releaseUnload()
+	emitCrashLogEntries(idleDisarmLogs)
+	l.notifyBeforeModelTeardown()
+	l.notifyPrefixWarmupInvalidatedModels(invalidated)
 
 	unloadCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 	if backend := l.idleUnloadBackendFor(targetRow); backend != nil {

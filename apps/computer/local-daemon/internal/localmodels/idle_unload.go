@@ -517,6 +517,8 @@ func (l *Library) dispatchIdleHandoff(handoff leaseIdleHandoff) {
 	deferredStarted = make([]bool, len(handoff.deferred))
 	for i, item := range handoff.deferred {
 		if item.overlayID != 0 {
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(item.invalidated)
 			l.publishEngineUpgradeSnapshot(true)
 		}
 		deferredStarted[i] = true
@@ -688,15 +690,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 				preemptCancels = append(preemptCancels, active.cancel)
 			}
 			delete(l.prefixWarmups, id)
-			if retry, hasRetry := l.prefixWarmupRetries[id]; hasRetry && retry.fp == active.fp && retry.attempts <= l.prefixWarmupRetryLimit() {
-				if retry.timer != nil {
-					retry.timer.Stop()
-					retry.timer = nil
-				}
-				retry.awaitingIdle = true
-				retry.stopGen = l.stopGen
-				l.prefixWarmupRetries[id] = retry
-			}
+			l.deferOMLXPrefixWarmupUntilIdleLocked(id, active.fp, l.stopGen, time.Time{}, false)
 		}
 		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
 	}
@@ -1021,129 +1015,134 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 			continue
 		}
 
-		l.mu.Lock()
-		if l.closed || l.current == nil {
+		if stop := func() bool {
+			defer func() { <-ensure.turn }()
+
+			l.mu.Lock()
+			if l.closed || l.current == nil {
+				l.mu.Unlock()
+				return true
+			}
+			row := l.rowByIDLocked(modelID)
+			if row == nil || row.State != "loaded" {
+				l.mu.Unlock()
+				if targetModelID != "" {
+					report.Failed++
+					report.Failures = append(report.Failures, IdleModelUnloadFailure{
+						ModelID: modelID,
+						Code:    "model_not_loaded",
+						Reason:  "Model is not currently loaded",
+					})
+				}
+				return false
+			}
+			if blockCode := l.idleUnloadBlockReasonLocked(modelID); blockCode != "" {
+				l.mu.Unlock()
+				report.SkippedBusy++
+				if targetModelID != "" {
+					report.Failed++
+					reason := "Model is currently in active use"
+					if blockCode == "model_pinned" {
+						reason = "Model is pinned and cannot be unloaded as idle"
+					}
+					report.Failures = append(report.Failures, IdleModelUnloadFailure{
+						ModelID: modelID,
+						Code:    blockCode,
+						Reason:  reason,
+					})
+				}
+				return false
+			}
+			targetRow := *row
+			releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+			if reserveErr != nil {
+				l.mu.Unlock()
+				report.SkippedBusy++
+				if targetModelID != "" {
+					report.Failed++
+					report.Failures = append(report.Failures, IdleModelUnloadFailure{
+						ModelID: modelID,
+						Code:    "model_busy",
+						Reason:  "Model is currently in active use",
+					})
+				}
+				return false
+			}
 			l.mu.Unlock()
-			<-ensure.turn
-			break
-		}
-		row := l.rowByIDLocked(modelID)
-		if row == nil || row.State != "loaded" {
-			l.mu.Unlock()
-			<-ensure.turn
-			if targetModelID != "" {
+			defer releaseUnload()
+
+			backend := l.idleUnloadBackendFor(targetRow)
+			if backend == nil && !hasLegacyTool {
 				report.Failed++
 				report.Failures = append(report.Failures, IdleModelUnloadFailure{
 					ModelID: modelID,
-					Code:    "model_not_loaded",
-					Reason:  "Model is not currently loaded",
+					Code:    "backend_unavailable",
+					Reason:  "No unload backend for model",
 				})
+				return false
 			}
-			continue
-		}
-		if blockCode := l.idleUnloadBlockReasonLocked(modelID); blockCode != "" {
+
+			l.mu.Lock()
+			invalidated := l.cancelPrefixWarmupLocked(modelID)
 			l.mu.Unlock()
-			<-ensure.turn
-			report.SkippedBusy++
-			if targetModelID != "" {
+			l.notifyBeforeModelTeardown()
+			l.notifyPrefixWarmupInvalidatedModels(invalidated)
+
+			unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
+			var (
+				stdout   []byte
+				exitCode int
+				err      error
+			)
+			if backend != nil {
+				err = backend.UnloadModel(unloadCtx, modelID)
+			} else {
+				stdout, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+			}
+			cancel()
+
+			var refusal *wire.LocalModelActionRefusal
+			if backend == nil {
+				refusal = documentRefusal(stdout, exitCode, err)
+			}
+			if err == nil && exitCode == 0 && refusal == nil {
+				// Retain l.unloading[modelID] AND ensure.turn across final state
+				// writeback and pi-profile sync so a concurrent EnsureLoaded cannot
+				// reload modelID and then be overwritten by stale unloaded state.
+				l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
+				unloadedIDs[modelID] = struct{}{}
+				report.Confirmed++
+				if targetRow.MemoryBytes <= math.MaxInt64 {
+					report.ReclaimedBytes += int64(targetRow.MemoryBytes)
+				}
+			} else {
 				report.Failed++
-				reason := "Model is currently in active use"
-				if blockCode == "model_pinned" {
-					reason = "Model is pinned and cannot be unloaded as idle"
+				code := "model_unload_failed"
+				reason := "Failed to unload local model"
+				if isUnloadTimeoutError(ctx, err) {
+					code = "model_unload_timeout"
+					reason = "Timed out waiting for local model unload"
+				} else if refusal != nil {
+					if refusal.Code != "" {
+						code = refusal.Code
+					}
+					if strings.TrimSpace(refusal.Detail) != "" {
+						reason = clip(lmredact.Text(strings.TrimSpace(refusal.Detail)), 200)
+					}
+				} else if err != nil {
+					reason = clip(lmredact.Text(err.Error()), 200)
 				}
 				report.Failures = append(report.Failures, IdleModelUnloadFailure{
 					ModelID: modelID,
-					Code:    blockCode,
+					Code:    code,
 					Reason:  reason,
 				})
+				slog.Warn("local_models.idle_unload_action_failed", "model", modelID, "code", code, "exit_code", exitCode, "error", err)
 			}
-			continue
+			return false
+		}(); stop {
+			break
 		}
-		targetRow := *row
-		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
-		if reserveErr != nil {
-			l.mu.Unlock()
-			<-ensure.turn
-			report.SkippedBusy++
-			if targetModelID != "" {
-				report.Failed++
-				report.Failures = append(report.Failures, IdleModelUnloadFailure{
-					ModelID: modelID,
-					Code:    "model_busy",
-					Reason:  "Model is currently in active use",
-				})
-			}
-			continue
-		}
-		l.mu.Unlock()
-
-		backend := l.idleUnloadBackendFor(targetRow)
-		if backend == nil && !hasLegacyTool {
-			releaseUnload()
-			<-ensure.turn
-			report.Failed++
-			report.Failures = append(report.Failures, IdleModelUnloadFailure{
-				ModelID: modelID,
-				Code:    "backend_unavailable",
-				Reason:  "No unload backend for model",
-			})
-			continue
-		}
-
-		unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
-		var (
-			stdout   []byte
-			exitCode int
-			err      error
-		)
-		if backend != nil {
-			err = backend.UnloadModel(unloadCtx, modelID)
-		} else {
-			stdout, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
-		}
-		cancel()
-
-		var refusal *wire.LocalModelActionRefusal
-		if backend == nil {
-			refusal = documentRefusal(stdout, exitCode, err)
-		}
-		if err == nil && exitCode == 0 && refusal == nil {
-			// Retain l.unloading[modelID] AND ensure.turn across final state
-			// writeback and pi-profile sync so a concurrent EnsureLoaded cannot
-			// reload modelID and then be overwritten by stale unloaded state.
-			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
-			unloadedIDs[modelID] = struct{}{}
-			report.Confirmed++
-			if targetRow.MemoryBytes <= math.MaxInt64 {
-				report.ReclaimedBytes += int64(targetRow.MemoryBytes)
-			}
-		} else {
-			report.Failed++
-			code := "model_unload_failed"
-			reason := "Failed to unload local model"
-			if isUnloadTimeoutError(ctx, err) {
-				code = "model_unload_timeout"
-				reason = "Timed out waiting for local model unload"
-			} else if refusal != nil {
-				if refusal.Code != "" {
-					code = refusal.Code
-				}
-				if strings.TrimSpace(refusal.Detail) != "" {
-					reason = clip(lmredact.Text(strings.TrimSpace(refusal.Detail)), 200)
-				}
-			} else if err != nil {
-				reason = clip(lmredact.Text(err.Error()), 200)
-			}
-			report.Failures = append(report.Failures, IdleModelUnloadFailure{
-				ModelID: modelID,
-				Code:    code,
-				Reason:  reason,
-			})
-			slog.Warn("local_models.idle_unload_action_failed", "model", modelID, "code", code, "exit_code", exitCode, "error", err)
-		}
-
-		releaseUnload()
-		<-ensure.turn
 	}
 
 	if len(unloadedIDs) > 0 {

@@ -1240,13 +1240,22 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		published = &copied
 	}
 	l.mu.Unlock()
-	if published != nil {
-		l.publish(*published)
-	}
-	l.publishMu.Unlock()
+	launched := false
+	defer func() {
+		if !launched {
+			l.releasePreclaimedEngineUpgrade(action.Model, overlayID)
+		}
+	}()
+	func() {
+		defer l.publishMu.Unlock()
+		if published != nil {
+			l.publish(*published)
+		}
+	}()
 	l.notifyBeforeModelTeardown()
 	l.notifyPrefixWarmupInvalidatedModels(invalidated)
 	slog.Info("local_models.engine_upgrade_stage_complete_swapping", "model", action.Model)
+	launched = true
 	l.launchDeferredEngineUpgrade(swapAction, overlayID)
 }
 

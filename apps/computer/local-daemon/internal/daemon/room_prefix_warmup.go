@@ -582,8 +582,13 @@ func (d *Daemon) runRoomPrefixWarmup(
 		return
 	}
 
+	var leaseRejected bool
 	warmedTokens, err := func() (int, error) {
-		releaseUse := d.acquireLocalModelUse("pi", target.req.Model)
+		releaseUse, acquired := d.acquireLocalModelUseChecked("pi", target.req.Model)
+		if !acquired {
+			leaseRejected = true
+			return 0, errLocalModelLeaseUnavailable
+		}
 		defer releaseUse()
 		if err := warmCtx.Err(); err != nil {
 			return 0, err
@@ -591,7 +596,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 		// PolyStrata can evict the previous prefix even if this prefill fails
 		// or is canceled. Only the current generation may retire it.
 		d.roomWarmupMu.Lock()
-		if d.roomWarmupGen != gen {
+		if d.roomWarmupClosed || d.roomWarmupGen != gen {
 			d.roomWarmupMu.Unlock()
 			return 0, context.Canceled
 		}
@@ -599,6 +604,16 @@ func (d *Daemon) runRoomPrefixWarmup(
 		d.roomWarmupMu.Unlock()
 		return warmupFn(warmCtx, target.req)
 	}()
+	if leaseRejected {
+		slog.Info("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "lease_unavailable",
+		)
+		return
+	}
 
 	recorded := false
 	d.roomWarmupMu.Lock()
