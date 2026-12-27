@@ -54,6 +54,7 @@ const COMMON_FILE_EXT_RE =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|json|jsonl|yaml|yml|toml|go|py|rs|kt|swift|java|c|cc|cpp|h|hpp|sh|bash|zsh|ps1|cmd|bat|md|txt|log|sql|html|css|svg|png|jpg|jpeg|webp|pdf|patch|diff|key|pem|crt|exe|dll|so|dylib|tla|cfg)(?::\d+(?::\d+)?)?$/i;
 const SECOND_PATH_IN_QUOTES_RE =
   /\s(?:\/|\\\\|[A-Za-z]:[\\/]|file:\/|[A-Za-z][A-Za-z0-9+.-]{1,15}:\/\/)/i;
+const UNICODE_BOUNDARY_CHAR_RE = /^[\p{P}\p{S}\p{Z}]$/u;
 
 export function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -295,7 +296,10 @@ function isPosixPathBoundaryPrevCode(code) {
     code === 59 || // ;
     code === 44 || // ,
     code === 60 || // <
-    code === 62 // >
+    code === 62 || // >
+    code === 58 || // :
+    code === 64 || // @
+    (code > 127 && UNICODE_BOUNDARY_CHAR_RE.test(String.fromCharCode(code)))
   );
 }
 
@@ -2267,7 +2271,7 @@ function isScalarSummaryReport(item) {
 
 function isLegacyFormalResult(item) {
   return (
-    (item.status === "updated_bug" && !hasOwn(item, "report")) ||
+    (item.status === "updated_bug" && !isPlainObject(item.report)) ||
     (typeof item.suite === "string" &&
       !hasOwn(item, "passed") &&
       !hasOwn(item, "failed_runs") &&

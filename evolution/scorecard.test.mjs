@@ -1931,6 +1931,29 @@ describe("evolution/collect-scorecard.mjs", () => {
         payload: { report: {} },
         expected: "invalid",
       },
+      // R4 P3-2: Legacy updated_bug with non-object report string or null remains compatible
+      {
+        name: "R4 P3-2: legacy updated_bug with string report path stays compatible",
+        payload: {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: "artifacts/report.json",
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
+      {
+        name: "R4 P3-2: legacy updated_bug with null report stays compatible",
+        payload: {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: null,
+        },
+        expected: "fail",
+        expectedCount: 1,
+      },
     ];
 
     for (const tc of matrix) {

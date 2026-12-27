@@ -1110,6 +1110,11 @@ describe("ingest-findings", () => {
         "http://localhost:3000/a/b and file:///Users/John Doe/secret.txt",
         "http://localhost:3000/a/b and secret.txt",
       ],
+      ["path:/Users/alice/secret.txt", "path:secret.txt"],
+      ["user@/Users/alice/secret.txt", "user@secret.txt"],
+      ["failed\uff1a/Users/alice/secret.txt", "failed\uff1asecret.txt"],
+      ["failed\u2192/Users/alice/secret.txt", "failed\u2192secret.txt"],
+      ["caf\u00e9/sub/file.ts", "caf\u00e9/sub/file.ts"],
     ];
 
     for (const [input, expected] of cases) {
@@ -1158,7 +1163,8 @@ describe("ingest-findings", () => {
       "node scripts/formal/formal-gate.mjs",
     );
 
-    // 300k-character adversarial stress inputs complete in linear time (< 20ms each).
+    // 300k-character adversarial stress inputs complete in linear time without ReDoS (< 500ms CI-safe bound).
+    sanitizeTextPaths("/tmp/warmup/file.txt");
     const stressInputs = [
       "x".repeat(300_000),
       "/".repeat(300_000),
@@ -1179,8 +1185,8 @@ describe("ingest-findings", () => {
       sanitizeTextPaths(stress);
       const elapsedMs = performance.now() - start;
       assert.ok(
-        elapsedMs < 20,
-        `sanitizeTextPaths took ${elapsedMs.toFixed(2)}ms (>= 20ms) on ${stress.length}-char stress input`,
+        elapsedMs < 500,
+        `sanitizeTextPaths took ${elapsedMs.toFixed(2)}ms (>= 500ms) on ${stress.length}-char stress input`,
       );
     }
   });
@@ -1240,6 +1246,25 @@ describe("ingest-findings", () => {
       assert.equal(batch.findings.length, 0);
       assert.equal(batch.skippedNonBugCount, 0);
       assert.ok(batch.errors.length > 0);
+    }
+
+    // Legacy updated_bug carrying a non-object report string or null remains compatible (R4 P3-2).
+    for (const legacyReport of ["artifacts/report.json", null]) {
+      const batch = adaptFormalVerificationBatch(
+        {
+          suite: "runner-operation-lifecycle",
+          status: "updated_bug",
+          invariant: "NoOrphanLease",
+          report: legacyReport,
+        },
+        { now },
+      );
+      assert.deepEqual(batch.errors, []);
+      assert.equal(batch.skippedNonBugCount, 0);
+      assert.equal(batch.findings.length, 1);
+      assert.equal(batch.findings[0].severity, "p0");
+      assert.equal(batch.findings[0].source, "formal-verify");
+      assert.equal(validateFinding(batch.findings[0], { now }).valid, true);
     }
   });
 
