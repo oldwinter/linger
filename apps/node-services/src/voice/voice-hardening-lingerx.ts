@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { assertLoopbackUrl } from "../local-arena/types.js";
 
 export const MAX_SANITIZED_ERROR_CHARS = 512;
@@ -496,7 +498,12 @@ export function sanitizeAsciiHeaderValue(
   for (const ch of raw.trim()) {
     const code = ch.codePointAt(0) ?? 0;
     if (code <= 0x1f || code === 0x7f) continue;
-    const piece = code <= 0x7e ? ch : encodeURIComponent(ch);
+    const piece =
+      code <= 0x7e
+        ? ch
+        : code >= 0xd800 && code <= 0xdfff
+          ? encodeURIComponent("\uFFFD")
+          : encodeURIComponent(ch);
     if (out.length + piece.length > maxLength) break;
     out += piece;
   }
@@ -505,9 +512,40 @@ export function sanitizeAsciiHeaderValue(
 }
 
 /**
+ * Reports whether `rawPathname` resolves to (or underneath) any internal
+ * self-relay prefix after multi-round percent-decoding, backslash-to-slash
+ * normalization, consecutive slash collapsing, and POSIX dot-segment
+ * resolution. Returns `true` (fail closed) on malformed percent-encoding.
+ */
+export function isSelfRelayPathname(
+  rawPathname: string,
+  selfPrefixes: readonly string[],
+): boolean {
+  const decodedForms = iterativePercentDecode(rawPathname);
+  if (!decodedForms) return true;
+  const normalizedPrefixes = selfPrefixes
+    .map((prefix) => prefix.replace(/\/+$/u, "").toLowerCase())
+    .filter((prefix) => prefix.length > 0);
+  for (const form of decodedForms) {
+    const slashNormalized = form.replaceAll("\\", "/").replace(/\/+/gu, "/");
+    const candidates = [slashNormalized, path.posix.normalize(slashNormalized)];
+    for (const candidate of candidates) {
+      const trimmed = candidate.replace(/\/+$/u, "").toLowerCase();
+      for (const prefix of normalizedPrefixes) {
+        if (trimmed === prefix || trimmed.startsWith(`${prefix}/`)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Validates and normalizes a loopback ASR upstream endpoint URL:
  * handles base URLs, `/v1` roots without doubling `/v1`, trailing slashes on
- * `/v1/audio/transcriptions/`, and blocks raw or percent-encoded self-recursion.
+ * `/v1/audio/transcriptions/`, and blocks raw, double-slash, or percent-encoded
+ * self-recursion.
  */
 export function normalizeLoopbackAsrEndpointUrl(
   rawUrl: string,
@@ -522,12 +560,8 @@ export function normalizeLoopbackAsrEndpointUrl(
   } catch {
     return null;
   }
-  const matchesSelfPrefix = (pathname: string): boolean =>
-    pathname === selfRelayPrefix || pathname.startsWith(`${selfRelayPrefix}/`);
-  const decodedPathForms = iterativePercentDecode(validated.pathname);
-  if (!decodedPathForms) return null;
-  for (const form of decodedPathForms) {
-    if (matchesSelfPrefix(form)) return null;
+  if (isSelfRelayPathname(validated.pathname, [selfRelayPrefix])) {
+    return null;
   }
   const trimmedPath = validated.pathname.replace(/\/+$/u, "");
   if (trimmedPath.endsWith(suffix)) {
@@ -541,9 +575,10 @@ export function normalizeLoopbackAsrEndpointUrl(
 
 /**
  * Resolves loopback-only `VOICE_LOCAL_TTS_URL` / `VOICE_LOCAL_TTS_TOKEN` for
- * the offline Voice Companion worker. Rejects non-loopback or malformed
- * `VOICE_LOCAL_TTS_URL` overrides and falls back to the authenticated loopback
- * TTS relay (or clears the invalid inherited variable when no host URL exists).
+ * the offline Voice Companion worker. Rejects non-loopback, malformed, or
+ * self-recursive `VOICE_LOCAL_TTS_URL` overrides and falls back to the
+ * authenticated loopback TTS relay (or clears the invalid inherited variable
+ * when no host URL exists).
  */
 export function resolveCompanionLocalTtsEnv(options: {
   readonly httpUrl?: string;
@@ -555,8 +590,13 @@ export function resolveCompanionLocalTtsEnv(options: {
   if (explicit && !hasAsciiControlChars(explicit)) {
     try {
       const validated = assertLoopbackUrl(explicit);
-      const trimmedPath = validated.pathname.replace(/\/+$/u, "");
-      if (trimmedPath !== options.relayPath) {
+      const selfPrefixes = [options.relayPath];
+      if (options.relayPath.endsWith("/v1/audio/speech")) {
+        selfPrefixes.push(
+          options.relayPath.slice(0, -"/v1/audio/speech".length),
+        );
+      }
+      if (!isSelfRelayPathname(validated.pathname, selfPrefixes)) {
         return { VOICE_LOCAL_TTS_URL: validated.toString() };
       }
     } catch {
