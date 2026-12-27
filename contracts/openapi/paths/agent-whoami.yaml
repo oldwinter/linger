@@ -1,0 +1,23 @@
+capabilities:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentWhoamiCapabilities
+    summary: Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported CLI output controls.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Sanitized self-introspection snapshot for the authenticated Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-whoami.yaml#/components/schemas/AgentWhoamiCapabilitiesResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
