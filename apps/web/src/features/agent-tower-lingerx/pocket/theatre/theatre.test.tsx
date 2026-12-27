@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -119,4 +120,66 @@ it("scopes shortcuts to the theatre, leaving Escape and native button activation
   unmount();
   fireEvent.keyDown(surface, { code: "KeyR" });
   expect(controller.act).not.toHaveBeenCalled();
+});
+
+it("offers touch instructions without disabling a connected keyboard", () => {
+  const media = window.matchMedia("(pointer: coarse), (hover: none)");
+  const changes = new EventTarget();
+  media.addEventListener = changes.addEventListener.bind(changes);
+  media.removeEventListener = changes.removeEventListener.bind(changes);
+  let touch = true;
+  Object.defineProperty(media, "matches", { get: () => touch });
+  const query = vi.spyOn(window, "matchMedia").mockReturnValue(media);
+  const { controller } = mount();
+  expect(query).toHaveBeenCalledWith("(pointer: coarse), (hover: none)");
+  const surface = screen.getByRole("button", { name: "Pocket Ensemble" });
+  expect(surface).toHaveAccessibleDescription(
+    /Drag the red handle.*tap Acoustic Guitar/,
+  );
+  expect(surface).not.toHaveAttribute("aria-keyshortcuts");
+  expect(
+    screen.getByRole("region", { name: "Pocket Ensemble" }),
+  ).toHaveTextContent("Drag the red handle. Tap a face for a solo.");
+  expect(screen.getByRole("button", { name: "Guitar" })).not.toHaveAttribute(
+    "aria-keyshortcuts",
+  );
+  for (const code of ["Digit1", "ArrowRight", "KeyT"])
+    fireEvent.keyDown(surface, { code });
+  expect(controller.act.mock.calls.map(([action]) => action)).toEqual([
+    0,
+    "forward",
+    "listen",
+  ]);
+  touch = false;
+  act(() => {
+    changes.dispatchEvent(new Event("change"));
+  });
+  expect(screen.getByRole("button", { name: /^1\s*Guitar$/ })).toHaveAttribute(
+    "aria-keyshortcuts",
+    "1",
+  );
+  expect(surface).toHaveAccessibleDescription(/left and right arrow keys/);
+  expect(openVenue).toHaveBeenCalledOnce();
+});
+
+it("keeps the sound repair action distinct from mute and reduced motion", () => {
+  const { controller } = mount();
+  const button = (name: string) => screen.getByRole("button", { name });
+  expect(button("Test sound")).toBeVisible();
+  const publish = vi.mocked(openVenue).mock.calls[0]![5];
+  act(() => publish({ playing: true, started: true, direct: false }));
+  const restore = button("Restore sound");
+  expect(restore).toHaveAttribute("aria-keyshortcuts", "T");
+  fireEvent.click(restore);
+  expect(controller.act).toHaveBeenCalledWith("listen", undefined);
+  fireEvent.click(button("Mute"));
+  expect(button("Unmute")).toBeVisible();
+  fireEvent.click(button("Unmute"));
+  fireEvent.click(button("Less motion"));
+  expect(button("Less motion")).toHaveAttribute("aria-pressed", "true");
+  expect(controller.configure).toHaveBeenLastCalledWith(
+    expect.objectContaining({ reduced: true, muted: false }),
+  );
+  fireEvent.click(button("Less motion"));
+  expect(button("Less motion")).toHaveAttribute("aria-pressed", "false");
 });

@@ -3,10 +3,8 @@ import {
   PauseIcon,
   PlayIcon,
   RefreshIcon,
-  HeadphonesIcon,
-  Image01Icon,
   VolumeHighIcon,
-  VolumeMute01Icon,
+  VolumeOffIcon,
 } from "@hugeicons/core-free-icons";
 import {
   useEffect,
@@ -15,6 +13,7 @@ import {
   useRef,
   useState,
   useId,
+  useSyncExternalStore,
 } from "react";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -48,8 +47,10 @@ const keyActions: Record<string, Action> = {
   ArrowLeft: "back",
   ArrowRight: "forward",
 };
-const button =
-  "inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-full px-2 hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-current disabled:opacity-50 @lg:px-3";
+const control =
+  "inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-full hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-current disabled:opacity-50 @lg:px-3";
+const button = control + " px-2";
+const textButton = control + " min-w-10 px-1";
 const rail =
   "flex items-center rounded-full border p-1 text-xs font-medium @lg:text-sm";
 // Keep the brass and enamel finishes local to the lazy theatre chunk.
@@ -64,12 +65,18 @@ const brass = {
   outlineColor: "#fff3da",
 };
 const gold = { color: "#ffe3ae" };
-const titleShade = {
-  width: "clamp(260px, 39%, 370px)",
-  height: 136,
-  background:
-    "radial-gradient(ellipse farthest-side at top left, rgba(8,20,26,.97), rgba(8,20,26,.89) 61%, transparent)",
+const canopy = {
+  spring: "#43132a",
+  summer: "#063742",
+  autumn: "#241d3a",
+  winter: "#082a51",
 };
+const touchQuery = "(pointer: coarse), (hover: none)";
+function watchPointer(update: () => void) {
+  const media = window.matchMedia(touchQuery);
+  media.addEventListener("change", update);
+  return () => media.removeEventListener("change", update);
+}
 
 // Keep the listener's choices within this page session. Opening the theatre
 // never starts playback, even when the previous visit ended mid-phrase.
@@ -83,6 +90,11 @@ export default function PocketTheatre({
   onClose,
 }: Props) {
   const t = useT();
+  const touch = useSyncExternalStore(
+    watchPointer,
+    () => window.matchMedia(touchQuery).matches,
+    () => false,
+  );
   const help = useId();
   const root = useRef<HTMLElement>(null);
   const player = useRef<ReturnType<typeof transport> | null>(null);
@@ -184,6 +196,7 @@ export default function PocketTheatre({
   }, []);
   const live = mode === "live",
     loading = mode === "loading";
+  const shade = live && program ? canopy[program] : undefined;
   const name = names[cast.findIndex((id) => id === guest)] ?? m.beat;
   const { playing, notice } = state;
   const go = playing
@@ -196,6 +209,8 @@ export default function PocketTheatre({
           ? m.playAudio
           : m.playFilm;
   const sound = muted ? m.unmute : m.mute;
+  const repair = playing || !live ? m.reconnect : m.listen;
+  const showTip = live && !playing && !notice;
   const canDirect = live && notice && notice !== "quiet" && notice !== "hidden";
   return (
     <section
@@ -205,7 +220,7 @@ export default function PocketTheatre({
       style={{ backgroundColor: "#19373a", color: "#fff3da" }}
     >
       <span hidden={!live} id={help} className="sr-only">
-        {t(m.guide)}
+        {t(touch ? m.touchGuide : m.guide)}
       </span>
       <canvas
         key={guest}
@@ -215,7 +230,9 @@ export default function PocketTheatre({
         role="button"
         aria-label={t(m.title)}
         aria-describedby={help}
-        aria-keyshortcuts="ArrowLeft ArrowRight Space R M T 1 2 3"
+        aria-keyshortcuts={
+          touch ? undefined : "ArrowLeft ArrowRight Space R M T 1 2 3"
+        }
         className="absolute inset-0 h-full w-full touch-none focus-visible:outline-2 focus-visible:-outline-offset-4"
         style={{ outlineColor: "#ffe5a9" }}
       />
@@ -252,8 +269,19 @@ export default function PocketTheatre({
       )}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-        style={titleShade}
+        className="pointer-events-none absolute inset-x-0 top-0"
+        style={{
+          height: "clamp(85px, 15vh, 148px)",
+          backgroundImage: shade
+            ? `linear-gradient(to right, ${shade} 64%, transparent), linear-gradient(to left, ${shade} 72%, transparent)`
+            : "linear-gradient(to bottom, rgba(5,25,29,.48), transparent)",
+          backgroundSize: shade ? "398px 100%, 452px 100%" : undefined,
+          backgroundRepeat: "no-repeat",
+          backgroundPosition: "top left, top right",
+          maskImage: shade
+            ? "linear-gradient(black 76%, transparent)"
+            : undefined,
+        }}
       />
       <header className="pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 p-3 @4xl:p-6">
         <div
@@ -268,6 +296,18 @@ export default function PocketTheatre({
               {live
                 ? t(m.invited, { name: t(name) })
                 : t(reduced ? m.still : m.film)}
+            </p>
+          )}
+          {touch && showTip && (
+            <p
+              className="absolute top-full hidden max-w-32 text-xs text-balance [@media(min-width:512px)_and_(max-height:560px)]:block"
+              style={{
+                textShadow: "0 1px 4px #06171a",
+                backgroundColor: shade,
+                boxShadow: shade ? `0 0 10px 6px ${shade}` : undefined,
+              }}
+            >
+              {t(m.touchHint)}
             </p>
           )}
         </div>
@@ -346,12 +386,12 @@ export default function PocketTheatre({
               )}
             </div>
           )}
-          {live && !playing && !notice && (
+          {showTip && (
             <p
               style={{ backgroundColor: "rgba(13,37,40,.8)" }}
               className="rounded-full px-3 py-1 text-xs [@media(max-height:560px)]:hidden"
             >
-              {t(m.hint)}
+              {t(touch ? m.touchHint : m.hint)}
             </p>
           )}
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2">
@@ -373,13 +413,15 @@ export default function PocketTheatre({
                     className={
                       button + (state.solo === index ? " bg-white/20" : "")
                     }
-                    aria-keyshortcuts={String(index + 1)}
+                    aria-keyshortcuts={touch ? undefined : String(index + 1)}
                     title={t(names[index])}
                     onClick={(e) => act(index, e.timeStamp)}
                   >
-                    <span className="tabular-nums" style={gold}>
-                      {index + 1}
-                    </span>
+                    {!touch && (
+                      <span className="tabular-nums" style={gold}>
+                        {index + 1}
+                      </span>
+                    )}
                     {t(timbres[index])}
                   </button>
                 ))}
@@ -395,21 +437,23 @@ export default function PocketTheatre({
                 type="button"
                 className={
                   button +
-                  " min-w-30 font-semibold hover:brightness-110 @lg:min-w-38"
+                  " min-w-10 font-semibold hover:brightness-110 @lg:min-w-38"
                 }
                 style={brass}
-                aria-keyshortcuts="Space"
+                aria-label={t(go)}
+                title={t(go)}
+                aria-keyshortcuts={touch ? undefined : "Space"}
                 onClick={() => act("toggle")}
               >
                 <Icon icon={playing ? PauseIcon : PlayIcon} />
-                {t(go)}
+                <span className="hidden @sm:inline">{t(go)}</span>
               </button>
               <button
                 type="button"
                 className={button + " min-w-10"}
                 aria-label={t(m.reset)}
                 title={t(m.reset)}
-                aria-keyshortcuts="R"
+                aria-keyshortcuts={touch ? undefined : "R"}
                 onClick={() => act("reset")}
               >
                 <Icon icon={RefreshIcon} />
@@ -419,26 +463,23 @@ export default function PocketTheatre({
                 className={button + " min-w-10"}
                 aria-label={t(sound)}
                 title={t(sound)}
-                aria-keyshortcuts="M"
+                aria-keyshortcuts={touch ? undefined : "M"}
                 onClick={mute}
               >
-                <Icon icon={muted ? VolumeMute01Icon : VolumeHighIcon} />
+                <Icon icon={muted ? VolumeOffIcon : VolumeHighIcon} size={18} />
               </button>
               <button
                 type="button"
-                className={button + " min-w-10 @lg:min-w-25"}
-                title={t(playing || !live ? m.reconnect : m.listen)}
-                aria-keyshortcuts="T"
+                className={textButton + " @lg:min-w-25"}
+                title={t(repair)}
+                aria-keyshortcuts={touch ? undefined : "T"}
                 onClick={() => act("listen")}
               >
-                <Icon icon={HeadphonesIcon} className="@lg:hidden" />
-                <span className="sr-only @lg:not-sr-only">
-                  {t(playing || !live ? m.reconnect : m.listen)}
-                </span>
+                {t(repair)}
               </button>
               <button
                 type="button"
-                className={button + " min-w-10"}
+                className={textButton}
                 style={reduced ? brass : undefined}
                 title={t(m.reduced)}
                 aria-pressed={reduced}
@@ -448,8 +489,7 @@ export default function PocketTheatre({
                   setLess(still);
                 }}
               >
-                <Icon icon={Image01Icon} className="@lg:hidden" />
-                <span className="sr-only @lg:not-sr-only">{t(m.reduced)}</span>
+                {t(m.reduced)}
               </button>
             </div>
           </div>
