@@ -41,14 +41,18 @@ data class SanitizedSharedAttachment(
 data class PendingSystemShare(
     val id: String,
     val subject: String = "",
+    val subjectTruncated: Boolean = false,
     val text: String = "",
     val textTruncated: Boolean = false,
     val attachments: List<SanitizedSharedAttachment> = emptyList(),
     val rejectedUriCount: Int = 0,
     val droppedAttachmentCount: Int = 0,
+    /** Canonical `(hostId, nativeWorkspaceScope)` owner key bound once shown in an authenticated workspace. */
+    val boundOwnerKey: String? = null,
 ) {
     val hasText: Boolean get() = subject.isNotBlank() || text.isNotBlank()
     val hasAttachments: Boolean get() = attachments.isNotEmpty()
+    val anyTextTruncated: Boolean get() = subjectTruncated || textTruncated
 
     /** Text placed into the chosen room's composer after explicit confirmation. */
     val combinedComposerText: String
@@ -58,6 +62,37 @@ data class PendingSystemShare(
             else -> subject
         }
 }
+
+/** Strategy selected by the user when merging shared text into an existing room draft. */
+enum class SystemShareDraftMergeMode {
+    APPEND,
+    TRUNCATE_AND_APPEND,
+    REPLACE,
+}
+
+/** Result of checking whether merging shared text into an existing draft exceeds [ScopedDrafts.DEFAULT_MAX_DRAFT_CHARS]. */
+@Immutable
+data class DraftMergeEvaluation(
+    val existingLength: Int,
+    val sharedLength: Int,
+    val mergedText: String,
+    val wouldOverflow: Boolean,
+    val overflowChars: Int,
+    val truncatedAppendText: String,
+    val replaceText: String,
+)
+
+/** Active overflow warning displayed inside [ShareTargetSheet] before clearing a pending share. */
+@Immutable
+data class SystemShareOverflowPrompt(
+    val shareId: String,
+    val roomId: String,
+    val roomName: String,
+    val existingLength: Int,
+    val sharedLength: Int,
+    val overflowChars: Int,
+    val sharedText: String,
+)
 
 enum class SharePayloadRejectionReason {
     NOT_SHARE_ACTION,
@@ -72,15 +107,18 @@ sealed interface SystemShareParseResult {
     data class Rejected(val reason: SharePayloadRejectionReason) : SystemShareParseResult
 }
 
-/** Fail-closed presentation decision enforcing biometric lock and sign-in boundaries. */
+/** Fail-closed presentation decision enforcing biometric lock, startup reconnect, and sign-in boundaries. */
 enum class SystemShareGateDecision {
     /** Unlocked and signed in: show the in-app ShareTargetSheet room picker (still never auto-sends). */
     SHOW_PICKER,
 
-    /** Biometric-locked or startup reconnect/hydration in progress: stash in-memory ONLY, leak zero UI. */
+    /** Biometric-locked: stash in-memory ONLY, leak zero UI or room names. */
     HOLD_PENDING_LOCKED,
 
-    /** Signed out, restricted, or workspace-blocked: reject and discard cleanly. */
+    /** Same-host cold-start reconnect or workspace hydration in flight: hold silently until settled. */
+    HOLD_PENDING_RECONNECT,
+
+    /** Signed out, restricted (outside startup reconnect), or workspace-blocked: reject and discard cleanly. */
     REJECT_SIGNED_OUT,
 }
 
@@ -89,17 +127,21 @@ enum class SystemShareGateDecision {
  *
  * Security invariants:
  * - Strictly ignores `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` and recreated Activity instances.
- * - Sanitizes control/BiDi characters, bounds shared text to [MAX_SHARED_TEXT_CHARS] (16,384 chars)
- *   with an explicit truncation flag, and caps attachments to [MAX_SHARED_ATTACHMENTS] (8 items).
+ * - Sanitizes control/BiDi characters, performs Unicode code-point-safe truncation on BOTH subject
+ *   ([MAX_SHARED_SUBJECT_CHARS]) and text ([MAX_SHARED_TEXT_CHARS]) with explicit truncation flags,
+ *   and caps attachments to [MAX_SHARED_ATTACHMENTS] (8 items).
  * - Accepts ONLY external `content://` URIs; strictly rejects `file://`, network schemes, path
  *   traversal, and any URI targeting our own applicationId / FileProvider authorities.
- * - Never exposes room lists while biometric-locked or signed out, and NEVER auto-sends.
+ * - Binds displayed shares to `(hostId, nativeWorkspaceScope)` and invalidates immediately if host
+ *   or native workspace partition changes.
+ * - Never exposes room lists while biometric-locked, reconnecting, or signed out, and NEVER auto-sends.
  */
 object SystemShareIntentPolicy {
     const val MAX_SHARED_TEXT_CHARS: Int = 16_384
     const val MAX_SHARED_SUBJECT_CHARS: Int = 256
     const val MAX_SHARED_ATTACHMENTS: Int = 8
     const val MAX_URI_LENGTH: Int = 2_048
+    const val MAX_COMPOSER_DRAFT_CHARS: Int = ScopedDrafts.DEFAULT_MAX_DRAFT_CHARS
     const val DEFAULT_OWN_PACKAGE: String = "dev.oldwinter.lingerx.mobile"
 
     private const val INTERNAL_PACKAGE_PREFIX: String = "dev.oldwinter.lingerx."
@@ -194,8 +236,14 @@ object SystemShareIntentPolicy {
             return SystemShareParseResult.Rejected(SharePayloadRejectionReason.LAUNCHED_FROM_HISTORY)
         }
 
-        val cleanSubject = sanitizeSingleLine(input.subject.orEmpty(), MAX_SHARED_SUBJECT_CHARS)
-        val (cleanText, textTruncated) = sanitizeMultilineBounded(input.text.orEmpty(), MAX_SHARED_TEXT_CHARS)
+        val (cleanSubject, subjectTruncated) = sanitizeSingleLineBounded(
+            input.subject.orEmpty(),
+            MAX_SHARED_SUBJECT_CHARS,
+        )
+        val (cleanText, textTruncated) = sanitizeMultilineBounded(
+            input.text.orEmpty(),
+            MAX_SHARED_TEXT_CHARS,
+        )
 
         val candidates = input.streamUris + input.clipUris
         val seenUris = LinkedHashSet<String>()
@@ -238,6 +286,7 @@ object SystemShareIntentPolicy {
             PendingSystemShare(
                 id = idFactory(),
                 subject = cleanSubject,
+                subjectTruncated = subjectTruncated,
                 text = cleanText,
                 textTruncated = textTruncated,
                 attachments = acceptedAttachments,
@@ -283,8 +332,8 @@ object SystemShareIntentPolicy {
 
         val safeMime = sanitizeMimeType(fallbackMime)
         val fallbackLabel = rawPath.substringAfterLast('/').takeIf { it.isNotBlank() } ?: authority
-        val safeLabel = sanitizeSingleLine(displayLabel.orEmpty(), 96)
-            .ifEmpty { sanitizeSingleLine(fallbackLabel, 96).ifEmpty { "Shared item" } }
+        val safeLabel = sanitizeSingleLineBounded(displayLabel.orEmpty(), 96).first
+            .ifEmpty { sanitizeSingleLineBounded(fallbackLabel, 96).first.ifEmpty { "Shared item" } }
 
         return SanitizedSharedAttachment(
             uriString = trimmed,
@@ -296,7 +345,11 @@ object SystemShareIntentPolicy {
 
     /**
      * Determines whether an accepted external share can open the in-app picker, must be held
-     * silently in memory while locked/booting, or must be rejected when signed out / restricted.
+     * silently in memory while locked/reconnecting, or must be rejected when signed out / restricted.
+     *
+     * Note (P2-1): During same-host cold-start reconnect (`isStartupReconnectPending == true`),
+     * `restricted` may be transiently `true` while `verifyingHost` settles — hold cleanly without
+     * discarding the share or leaking room UI until verification completes or fails.
      */
     fun resolveGateDecision(
         biometricLocked: Boolean,
@@ -304,20 +357,100 @@ object SystemShareIntentPolicy {
         workspaceBlocked: Boolean,
         isSignedIn: Boolean,
         isStartupPending: Boolean = false,
+        isStartupReconnectPending: Boolean = false,
     ): SystemShareGateDecision {
-        if (restricted || workspaceBlocked) {
+        if (workspaceBlocked) {
+            return SystemShareGateDecision.REJECT_SIGNED_OUT
+        }
+        if (isStartupReconnectPending) {
+            return if (biometricLocked) {
+                SystemShareGateDecision.HOLD_PENDING_LOCKED
+            } else {
+                SystemShareGateDecision.HOLD_PENDING_RECONNECT
+            }
+        }
+        if (restricted) {
             return SystemShareGateDecision.REJECT_SIGNED_OUT
         }
         if (biometricLocked) {
             return SystemShareGateDecision.HOLD_PENDING_LOCKED
         }
         if (isStartupPending) {
-            return SystemShareGateDecision.HOLD_PENDING_LOCKED
+            return SystemShareGateDecision.HOLD_PENDING_RECONNECT
         }
         if (!isSignedIn) {
             return SystemShareGateDecision.REJECT_SIGNED_OUT
         }
         return SystemShareGateDecision.SHOW_PICKER
+    }
+
+    /**
+     * Builds the canonical `(hostId, nativeWorkspaceScope, tenantId, accountId)` binding key for a
+     * live authenticated workspace owner so switching hosts OR switching native workspace partitions
+     * on the same host strictly invalidates any previously bound share.
+     */
+    fun buildShareOwnerKey(
+        demoMode: Boolean,
+        hostId: String?,
+        nativeWorkspaceScope: String?,
+        tenantId: String?,
+        accountId: String?,
+    ): String? {
+        if (demoMode) return "demo"
+        val cleanHost = hostId?.trim().orEmpty()
+        if (cleanHost.isEmpty()) return null
+        val cleanNative = nativeWorkspaceScope?.trim().orEmpty()
+        val cleanTenant = tenantId?.trim().orEmpty()
+        val cleanAccount = accountId?.trim().orEmpty()
+        if (cleanNative.isEmpty() && (cleanTenant.isEmpty() || cleanAccount.isEmpty())) {
+            return null
+        }
+        return "host:$cleanHost|ws:$cleanNative|t:$cleanTenant|a:$cleanAccount"
+    }
+
+    /**
+     * Binds an unbound cold-start share to [liveOwnerKey], validates a bound share against
+     * [liveOwnerKey], and returns `null` (fail-closed invalidation) if the owner changed.
+     */
+    fun bindOrValidateOwner(
+        share: PendingSystemShare,
+        liveOwnerKey: String?,
+    ): PendingSystemShare? {
+        val cleanLive = liveOwnerKey?.trim().orEmpty()
+        if (cleanLive.isEmpty()) return null
+        val bound = share.boundOwnerKey?.trim().orEmpty()
+        if (bound.isEmpty()) {
+            return share.copy(boundOwnerKey = cleanLive)
+        }
+        return if (bound == cleanLive) share else null
+    }
+
+    /** Returns `true` when [share] is already bound to a different owner than [liveOwnerKey]. */
+    fun hasBoundOwnerMismatch(
+        share: PendingSystemShare,
+        liveOwnerKey: String?,
+    ): Boolean {
+        val bound = share.boundOwnerKey?.trim().orEmpty()
+        if (bound.isEmpty()) return false
+        val cleanLive = liveOwnerKey?.trim().orEmpty()
+        return cleanLive.isNotEmpty() && bound != cleanLive
+    }
+
+    /**
+     * Preserves the user's selected target room across live room list reorders/updates (P1-3).
+     * If the selected room disappears or becomes non-writable, clears selection to `null` so
+     * Confirm stays disabled until the user explicitly chooses a replacement room.
+     */
+    fun reconcileSelectedRoomId(
+        currentSelection: String?,
+        writableRooms: List<RoomListItemDto>,
+        initialized: Boolean,
+    ): String? {
+        if (!initialized) {
+            return writableRooms.firstOrNull()?.id
+        }
+        if (currentSelection == null) return null
+        return if (writableRooms.any { it.id == currentSelection }) currentSelection else null
     }
 
     /** Filters rooms strictly to active, writable destinations eligible for prefill. */
@@ -360,6 +493,58 @@ object SystemShareIntentPolicy {
             "\n\n"
         }
         return existingDraft + separator + cleanShared
+    }
+
+    /**
+     * Evaluates merging [sharedText] into [existingDraft] against [maxDraftChars] (32,768) so
+     * overflow is surfaced explicitly with Truncate & Append / Replace / Copy / Cancel choices
+     * rather than silently dropping shared text (P1-1 + P2-3).
+     */
+    fun evaluateDraftMerge(
+        existingDraft: String,
+        sharedText: String,
+        maxDraftChars: Int = MAX_COMPOSER_DRAFT_CHARS,
+    ): DraftMergeEvaluation {
+        val cleanShared = sharedText.trim()
+        val fullMerged = mergeSharedTextIntoDraft(existingDraft, cleanShared)
+        val cap = maxDraftChars.coerceAtLeast(1)
+        val overflow = (fullMerged.length - cap).coerceAtLeast(0)
+        val truncatedAppend = truncateCodePointSafe(fullMerged, cap).first
+        val replaceText = truncateCodePointSafe(cleanShared, cap).first
+        return DraftMergeEvaluation(
+            existingLength = existingDraft.length,
+            sharedLength = cleanShared.length,
+            mergedText = fullMerged,
+            wouldOverflow = overflow > 0,
+            overflowChars = overflow,
+            truncatedAppendText = truncatedAppend,
+            replaceText = replaceText,
+        )
+    }
+
+    /** Resolves the exact composer text to write for the user's chosen [SystemShareDraftMergeMode]. */
+    fun resolveMergedTextForMode(
+        evaluation: DraftMergeEvaluation,
+        mode: SystemShareDraftMergeMode,
+    ): String = when (mode) {
+        SystemShareDraftMergeMode.APPEND -> evaluation.mergedText
+        SystemShareDraftMergeMode.TRUNCATE_AND_APPEND -> evaluation.truncatedAppendText
+        SystemShareDraftMergeMode.REPLACE -> evaluation.replaceText
+    }
+
+    /**
+     * Truncates [raw] to at most [maxChars] UTF-16 code units without ever splitting a UTF-16
+     * surrogate pair (P3-1). Returns `(truncatedString, wasTruncated)`.
+     */
+    fun truncateCodePointSafe(raw: String, maxChars: Int): Pair<String, Boolean> {
+        val cap = maxChars.coerceAtLeast(0)
+        if (raw.length <= cap) return raw to false
+        if (cap == 0) return "" to true
+        var end = cap
+        if (Character.isHighSurrogate(raw[end - 1])) {
+            end -= 1
+        }
+        return raw.substring(0, end) to true
     }
 
     internal fun isOwnOrInternalAuthority(
@@ -423,44 +608,58 @@ object SystemShareIntentPolicy {
         return if (valid) cleaned else "application/octet-stream"
     }
 
-    private fun sanitizeSingleLine(raw: String, maxChars: Int): String {
-        if (raw.isEmpty()) return ""
-        val sb = StringBuilder(minOf(raw.length, maxChars))
+    private fun sanitizeSingleLineBounded(raw: String, maxChars: Int): Pair<String, Boolean> {
+        if (raw.isEmpty()) return "" to false
+        val cleaned = StringBuilder(raw.length)
         var lastWasSpace = true
-        for (ch in raw) {
-            val code = ch.code
-            val unsafe = code < 0x20 || code in 0x7F..0x9F || isBidiOrFormatChar(ch)
-            if (unsafe || ch.isWhitespace()) {
-                if (!lastWasSpace && sb.length < maxChars) {
-                    sb.append(' ')
+        var i = 0
+        while (i < raw.length) {
+            val cp = Character.codePointAt(raw, i)
+            val charCount = Character.charCount(cp)
+            val isSingleCharUnsafe = charCount == 1 && run {
+                val ch = raw[i]
+                val code = ch.code
+                code < 0x20 || code in 0x7F..0x9F || isBidiOrFormatChar(ch)
+            }
+            val isSpace = Character.isWhitespace(cp)
+            if (isSingleCharUnsafe || isSpace) {
+                if (!lastWasSpace) {
+                    cleaned.append(' ')
                     lastWasSpace = true
                 }
-            } else if (sb.length < maxChars) {
-                sb.append(ch)
+            } else {
+                cleaned.appendCodePoint(cp)
                 lastWasSpace = false
             }
+            i += charCount
         }
-        return sb.toString().trim()
+        val trimmed = cleaned.toString().trim()
+        val (bounded, truncated) = truncateCodePointSafe(trimmed, maxChars)
+        return bounded.trimEnd() to truncated
     }
 
     private fun sanitizeMultilineBounded(raw: String, maxChars: Int): Pair<String, Boolean> {
         if (raw.isEmpty()) return "" to false
         val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
-        val sb = StringBuilder(minOf(normalized.length, maxChars))
-        var truncated = false
-        for (ch in normalized) {
-            val code = ch.code
-            val allowedControl = ch == '\n' || ch == '\t'
-            val unsafe = (!allowedControl && code < 0x20) || code in 0x7F..0x9F || isBidiOrFormatChar(ch)
-            if (unsafe) continue
-            if (sb.length < maxChars) {
-                sb.append(ch)
-            } else {
-                truncated = true
-                break
+        val cleaned = StringBuilder(normalized.length)
+        var i = 0
+        while (i < normalized.length) {
+            val cp = Character.codePointAt(normalized, i)
+            val charCount = Character.charCount(cp)
+            val unsafe = charCount == 1 && run {
+                val ch = normalized[i]
+                val code = ch.code
+                val allowedControl = ch == '\n' || ch == '\t'
+                (!allowedControl && code < 0x20) || code in 0x7F..0x9F || isBidiOrFormatChar(ch)
             }
+            if (!unsafe) {
+                cleaned.appendCodePoint(cp)
+            }
+            i += charCount
         }
-        return sb.toString().trim() to truncated
+        val trimmed = cleaned.toString().trim()
+        val (bounded, truncated) = truncateCodePointSafe(trimmed, maxChars)
+        return bounded.trimEnd() to truncated
     }
 
     private fun isBidiOrFormatChar(ch: Char): Boolean =

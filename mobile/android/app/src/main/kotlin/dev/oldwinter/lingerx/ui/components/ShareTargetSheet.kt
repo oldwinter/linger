@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,15 +32,22 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.PendingSystemShare
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
+import dev.oldwinter.lingerx.core.SystemShareDraftMergeMode
+import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
+import dev.oldwinter.lingerx.core.SystemShareOverflowPrompt
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 /**
  * Explicit "Share to Room" confirmation sheet for external Android `ACTION_SEND` /
  * `ACTION_SEND_MULTIPLE` payloads.
  *
- * Security invariants:
+ * Security & UX invariants:
  * - Only composed when unlocked and signed in (zero room list exposure while locked).
  * - Displays a sanitized preview of the shared text and validated `content://` attachments.
+ * - Preserves the user's selected target room across live room updates (P1-3), clearing selection
+ *   and disabling Confirm if that room disappears or becomes non-writable.
+ * - Surfaces an explicit draft-overflow warning with recovery choices (Truncate & Append, Replace,
+ *   Copy Shared Text, Cancel) whenever merging exceeds the 32,768-char composer cap (P1-1 + P2-3).
  * - NEVER auto-sends: confirming places the payload into the chosen writable room's composer
  *   draft (preserving existing draft text) so the user explicitly reviews and sends it.
  */
@@ -48,13 +56,35 @@ fun ShareTargetSheet(
     pending: PendingSystemShare,
     writableRooms: List<RoomListItemDto>,
     actorAvatars: Map<String, ResolvedAvatarDto>,
-    onConfirmRoom: (roomId: String) -> Unit,
+    onConfirmRoom: (roomId: String, mode: SystemShareDraftMergeMode) -> Unit,
     onDismiss: () -> Unit,
+    overflowPrompt: SystemShareOverflowPrompt? = null,
+    onClearOverflow: () -> Unit = {},
+    onCopySharedText: (String) -> Unit = {},
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    var selectedRoomId by remember(pending.id, writableRooms) {
+
+    // P1-3: Key selection state strictly on pending.id so live room reorders never reset selection.
+    var selectedRoomId by remember(pending.id) {
         mutableStateOf(writableRooms.firstOrNull()?.id)
+    }
+    var selectionInitialized by remember(pending.id) {
+        mutableStateOf(writableRooms.isNotEmpty())
+    }
+    LaunchedEffect(pending.id, writableRooms) {
+        val next = SystemShareIntentPolicy.reconcileSelectedRoomId(
+            currentSelection = selectedRoomId,
+            writableRooms = writableRooms,
+            initialized = selectionInitialized,
+        )
+        if (next != selectedRoomId) {
+            selectedRoomId = next
+            if (overflowPrompt != null) onClearOverflow()
+        }
+        if (writableRooms.isNotEmpty()) {
+            selectionInitialized = true
+        }
     }
 
     TownModalSheet(
@@ -161,7 +191,7 @@ fun ShareTargetSheet(
                 }
             }
 
-            if (pending.textTruncated) {
+            if (pending.anyTextTruncated) {
                 TownNoticeBanner(
                     message = stringResource(R.string.share_target_text_truncated_notice),
                     isError = false,
@@ -187,6 +217,78 @@ fun ShareTargetSheet(
                     isError = false,
                     isWarning = true,
                 )
+            }
+
+            // P1-1 + P2-3: Explicit draft-overflow recovery deck (never silently drop shared text)
+            if (overflowPrompt != null && overflowPrompt.shareId == pending.id) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.warnSoft)
+                        .border(0.75.dp, colors.warn.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.share_target_draft_overflow_notice,
+                            overflowPrompt.roomName,
+                            overflowPrompt.overflowChars,
+                        ),
+                        style = TownTheme.typography.meta,
+                        color = colors.warnText,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownCompactButton(
+                            label = stringResource(R.string.share_target_overflow_truncate_append),
+                            primary = true,
+                            fillWidth = true,
+                            onClick = {
+                                haptics?.confirm()
+                                onConfirmRoom(overflowPrompt.roomId, SystemShareDraftMergeMode.TRUNCATE_AND_APPEND)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TownCompactButton(
+                            label = stringResource(R.string.share_target_overflow_replace),
+                            destructive = true,
+                            fillWidth = true,
+                            onClick = {
+                                haptics?.confirm()
+                                onConfirmRoom(overflowPrompt.roomId, SystemShareDraftMergeMode.REPLACE)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TownCompactButton(
+                            label = stringResource(R.string.share_target_overflow_copy),
+                            leadingIconRes = R.drawable.ic_town_copy,
+                            fillWidth = true,
+                            onClick = {
+                                haptics?.tick()
+                                onCopySharedText(overflowPrompt.sharedText)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TownCompactButton(
+                            label = stringResource(R.string.common_cancel),
+                            fillWidth = true,
+                            onClick = {
+                                haptics?.tick()
+                                onClearOverflow()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
             }
 
             // Writable room picker
@@ -223,6 +325,9 @@ fun ShareTargetSheet(
                                 .background(if (selected) colors.selectedRow else colors.surface)
                                 .clickable(role = Role.RadioButton) {
                                     haptics?.tick()
+                                    if (selectedRoomId != room.id && overflowPrompt != null) {
+                                        onClearOverflow()
+                                    }
                                     selectedRoomId = room.id
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -305,11 +410,11 @@ fun ShareTargetSheet(
                 )
                 TownPrimaryButton(
                     label = stringResource(R.string.share_target_confirm_action),
-                    enabled = selectedRoomId != null && writableRooms.isNotEmpty(),
+                    enabled = selectedRoomId != null && writableRooms.any { it.id == selectedRoomId },
                     onClick = {
                         val targetId = selectedRoomId ?: return@TownPrimaryButton
                         haptics?.confirm()
-                        onConfirmRoom(targetId)
+                        onConfirmRoom(targetId, SystemShareDraftMergeMode.APPEND)
                     },
                     modifier = Modifier.weight(1f),
                 )

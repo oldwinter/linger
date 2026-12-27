@@ -812,6 +812,7 @@
 "docs_editor_placeholder_markdown" = "Write Markdown notes here...";
 "docs_editor_preview_empty" = "Nothing to preview yet.";
 "docs_editor_reload_latest" = "Reload latest";
+"docs_editor_split_view_badge" = "Split view";
 "docs_editor_stats" = "%1$lld lines · %2$lld chars";
 "docs_editor_tab_preview" = "Preview";
 "docs_editor_tab_write" = "Write";
@@ -3655,9 +3656,13 @@
 "share_target_attachment_cap_notice" = "Attached the first 8 items; skipped %1$lld extra item(s).";
 "share_target_attachments_count" = "%1$lld attachment(s)";
 "share_target_confirm_action" = "Prefill composer";
+"share_target_draft_overflow_notice" = "Adding this to %1$@ exceeds the draft limit by %2$lld characters. Choose how to proceed:";
 "share_target_more_attachments" = "+%1$lld more";
 "share_target_never_autosend_note" = "Shared content is placed into the composer draft for review and is never sent automatically.";
 "share_target_no_writable_rooms" = "No writable rooms are available right now.";
+"share_target_overflow_copy" = "Copy shared text";
+"share_target_overflow_replace" = "Replace draft";
+"share_target_overflow_truncate_append" = "Truncate & append";
 "share_target_preview_heading" = "Shared preview";
 "share_target_room_pinned_badge" = "Pinned";
 "share_target_rooms_heading" = "Select writable room";

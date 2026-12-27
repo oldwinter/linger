@@ -167,15 +167,38 @@ class SystemShareIntentPolicyTest {
                 isSignedIn = true,
             ),
         )
-        // Startup reconnect/hydration pending -> held until session settles
+        // Startup reconnect/hydration pending -> held cleanly without discarding or leaking rooms
         assertEquals(
-            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
             SystemShareIntentPolicy.resolveGateDecision(
                 biometricLocked = false,
                 restricted = false,
                 workspaceBlocked = false,
                 isSignedIn = false,
                 isStartupPending = true,
+            ),
+        )
+        // P2-1: Same-host cold-start verifyingHost sets restricted=true transiently; must HOLD, not REJECT
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_RECONNECT,
+            SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = false,
+                restricted = true,
+                workspaceBlocked = false,
+                isSignedIn = false,
+                isStartupPending = true,
+                isStartupReconnectPending = true,
+            ),
+        )
+        assertEquals(
+            SystemShareGateDecision.HOLD_PENDING_LOCKED,
+            SystemShareIntentPolicy.resolveGateDecision(
+                biometricLocked = true,
+                restricted = true,
+                workspaceBlocked = false,
+                isSignedIn = false,
+                isStartupPending = true,
+                isStartupReconnectPending = true,
             ),
         )
         // Signed out -> rejected cleanly
@@ -234,5 +257,164 @@ class SystemShareIntentPolicyTest {
             "Existing unsent draft\n\nShared snippet",
             SystemShareIntentPolicy.mergeSharedTextIntoDraft("Existing unsent draft\n", "Shared snippet"),
         )
+    }
+
+    @Test
+    fun parse_truncatesSubjectAndBodyAtCodePointBoundariesWithoutSplittingSurrogates() {
+        val emoji = "\uD83D\uDE00" // 2 UTF-16 code units (surrogate pair)
+        // Position the surrogate pair right across MAX_SUBJECT_CHARS (256) and MAX_SHARED_TEXT_CHARS (16,384)
+        val subjectBoundary = "S".repeat(SystemShareIntentPolicy.MAX_SHARED_SUBJECT_CHARS - 1) + emoji + "tail"
+        val bodyBoundary = "B".repeat(SystemShareIntentPolicy.MAX_SHARED_TEXT_CHARS - 1) + emoji + "tail"
+
+        val result = SystemShareIntentPolicy.parse(
+            RawSystemShareInput(
+                action = Intent.ACTION_SEND,
+                subject = subjectBoundary,
+                text = bodyBoundary,
+            ),
+        )
+        assertTrue(result is SystemShareParseResult.Accepted)
+        val payload = (result as SystemShareParseResult.Accepted).payload
+        assertTrue(payload.subjectTruncated)
+        assertTrue(payload.textTruncated)
+        assertTrue(payload.anyTextTruncated)
+        assertEquals(SystemShareIntentPolicy.MAX_SHARED_SUBJECT_CHARS - 1, payload.subject.length)
+        assertEquals(SystemShareIntentPolicy.MAX_SHARED_TEXT_CHARS - 1, payload.text.length)
+        assertFalse(Character.isHighSurrogate(payload.subject.last()))
+        assertFalse(Character.isHighSurrogate(payload.text.last()))
+    }
+
+    @Test
+    fun boundOwnerValidation_invalidatesOnHostOrSameHostNativeWorkspaceScopeSwitch() {
+        val ownerA = SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = false,
+            hostId = "host_1",
+            nativeWorkspaceScope = "partition_alpha",
+            tenantId = "t1",
+            accountId = "a1",
+        )
+        val ownerB = SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = false,
+            hostId = "host_1",
+            nativeWorkspaceScope = "partition_beta",
+            tenantId = "t1",
+            accountId = "a1",
+        )
+        val ownerOtherHost = SystemShareIntentPolicy.buildShareOwnerKey(
+            demoMode = false,
+            hostId = "host_2",
+            nativeWorkspaceScope = "partition_alpha",
+            tenantId = "t1",
+            accountId = "a1",
+        )
+
+        val unbound = PendingSystemShare(id = "s1", text = "Notes")
+        val boundToA = SystemShareIntentPolicy.bindOrValidateOwner(unbound, ownerA)
+        assertEquals(ownerA, boundToA?.boundOwnerKey)
+        assertFalse(SystemShareIntentPolicy.hasBoundOwnerMismatch(boundToA!!, ownerA))
+
+        // Same host, different native workspace partition -> strict invalidation!
+        assertTrue(SystemShareIntentPolicy.hasBoundOwnerMismatch(boundToA, ownerB))
+        assertNull(SystemShareIntentPolicy.bindOrValidateOwner(boundToA, ownerB))
+
+        // Different host -> strict invalidation!
+        assertTrue(SystemShareIntentPolicy.hasBoundOwnerMismatch(boundToA, ownerOtherHost))
+        assertNull(SystemShareIntentPolicy.bindOrValidateOwner(boundToA, ownerOtherHost))
+    }
+
+    @Test
+    fun reconcileSelectedRoomId_preservesChoiceAcrossLiveReordersAndClearsIfRemoved() {
+        val initialRooms = listOf(
+            RoomListItemDto(id = "r1", name = "Alpha", updatedAt = "2026-12-27T10:00:00Z"),
+            RoomListItemDto(id = "r2", name = "Beta", updatedAt = "2026-12-27T09:00:00Z"),
+        )
+        val initialSelection = SystemShareIntentPolicy.reconcileSelectedRoomId(
+            currentSelection = null,
+            writableRooms = initialRooms,
+            initialized = false,
+        )
+        assertEquals("r1", initialSelection)
+
+        // User explicitly selects "r2", then a live message arrives in "r3" and reorders the list
+        val reorderedRooms = listOf(
+            RoomListItemDto(id = "r3", name = "Gamma", updatedAt = "2026-12-27T11:00:00Z"),
+            RoomListItemDto(id = "r1", name = "Alpha", updatedAt = "2026-12-27T10:00:00Z"),
+            RoomListItemDto(id = "r2", name = "Beta", updatedAt = "2026-12-27T09:00:00Z"),
+        )
+        assertEquals(
+            "r2",
+            SystemShareIntentPolicy.reconcileSelectedRoomId(
+                currentSelection = "r2",
+                writableRooms = reorderedRooms,
+                initialized = true,
+            ),
+        )
+
+        // If "r2" disappears or becomes non-writable, selection clears to null (never silently jumps to first!)
+        val withoutR2 = reorderedRooms.filterNot { it.id == "r2" }
+        assertNull(
+            SystemShareIntentPolicy.reconcileSelectedRoomId(
+                currentSelection = "r2",
+                writableRooms = withoutR2,
+                initialized = true,
+            ),
+        )
+    }
+
+    @Test
+    fun evaluateDraftMerge_detects32kOverflowAndOffersCodePointSafeRecoveryModes() {
+        val emoji = "\uD83D\uDE80"
+        val existingNearCap = "D".repeat(SystemShareIntentPolicy.MAX_COMPOSER_DRAFT_CHARS - 5)
+        val shared = "X".repeat(2) + emoji + "Y".repeat(20)
+
+        val eval = SystemShareIntentPolicy.evaluateDraftMerge(existingNearCap, shared)
+        assertTrue(eval.wouldOverflow)
+        assertTrue(eval.overflowChars > 0)
+
+        val truncatedAppend = SystemShareIntentPolicy.resolveMergedTextForMode(
+            eval,
+            SystemShareDraftMergeMode.TRUNCATE_AND_APPEND,
+        )
+        assertTrue(truncatedAppend.length <= SystemShareIntentPolicy.MAX_COMPOSER_DRAFT_CHARS)
+        assertFalse(Character.isHighSurrogate(truncatedAppend.last()))
+
+        val replaced = SystemShareIntentPolicy.resolveMergedTextForMode(
+            eval,
+            SystemShareDraftMergeMode.REPLACE,
+        )
+        assertEquals(shared, replaced)
+
+        // Under-cap merge does not trigger overflow
+        val smallEval = SystemShareIntentPolicy.evaluateDraftMerge("Unsaved draft", "Shared note")
+        assertFalse(smallEval.wouldOverflow)
+        assertEquals(0, smallEval.overflowChars)
+        assertEquals(
+            "Unsaved draft\n\nShared note",
+            SystemShareIntentPolicy.resolveMergedTextForMode(smallEval, SystemShareDraftMergeMode.APPEND),
+        )
+    }
+
+    @Test
+    fun pendingSharedAttachmentPlaceholder_blocksPrematureComposerSendUntilSettled() {
+        val preparingPlaceholder = ComposerUploadItem(
+            localId = "local_pending_1",
+            roomId = "r1",
+            filename = "cloud_report.pdf",
+            mediaType = "application/pdf",
+            sizeBytes = 0L,
+            stagedPath = "",
+            idempotencyKey = "idem_1",
+            status = ComposerUploadStatus.UPLOADING,
+        )
+        // P2-2: Even when shared text is already in composer, pending placeholder MUST block Send!
+        assertFalse(isComposerSendEnabled("See attached report", listOf(preparingPlaceholder)))
+
+        val uploaded = preparingPlaceholder.copy(
+            sizeBytes = 1024L,
+            stagedPath = "/cache/uploads/cloud_report.pdf",
+            status = ComposerUploadStatus.UPLOADED,
+            uploadId = "up_123",
+        )
+        assertTrue(isComposerSendEnabled("See attached report", listOf(uploaded)))
     }
 }

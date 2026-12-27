@@ -45,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,8 +57,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -76,6 +80,7 @@ import dev.oldwinter.lingerx.core.DocCommentThreadDto
 import dev.oldwinter.lingerx.core.DocContentClassifier
 import dev.oldwinter.lingerx.core.DocContentDto
 import dev.oldwinter.lingerx.core.DocEditSupport
+import dev.oldwinter.lingerx.core.DocEditorSessionState
 import dev.oldwinter.lingerx.core.DocHistoryEntryDto
 import dev.oldwinter.lingerx.core.DocMediaKind
 import dev.oldwinter.lingerx.core.DocReaderUiState
@@ -130,10 +135,12 @@ fun DocumentReaderScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    val adaptive = TownTheme.adaptive
     val posture = LocalDisplayPosture.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val ui by controller.readerState.collectAsState()
+    val editorSessions by controller.editorSessions.collectAsState()
+    val session = editorSessions[docId] ?: DocEditorSessionState()
 
     var versionsSheetOpen by remember(docId) { mutableStateOf(false) }
     var commentsSheetOpen by remember(docId) { mutableStateOf(false) }
@@ -143,17 +150,24 @@ fun DocumentReaderScreen(
     var restoreConfirmTarget by remember(docId) { mutableStateOf<DocHistoryEntryDto?>(null) }
     var renameDraft by remember(docId) { mutableStateOf("") }
 
-    var isEditing by remember(docId) { mutableStateOf(false) }
-    var editDraft by remember(docId) { mutableStateOf("") }
-    var editBaseline by remember(docId) { mutableStateOf("") }
-    var editorTab by remember(docId) { mutableStateOf("write") }
+    val isEditing = session.isEditing
+    val editDraft = session.editDraft
+    val editorTab = session.editorTab
+    val isDirty = session.isDirty
     var discardConfirmOpen by remember(docId) { mutableStateOf(false) }
     var pendingReloadReset by remember(docId) { mutableStateOf(false) }
 
-    val isDirty = isEditing && editDraft != editBaseline
-
+    // P1-7: Skip redundant reload when re-entering composition across a foldable posture/width
+    // transition while this document already has an active session in DocsController.
     LaunchedEffect(docId) {
-        controller.loadDocument(docId, initialTitle)
+        val hasActiveSession = controller.editorSessions.value.containsKey(docId)
+        val cur = controller.readerState.value
+        val alreadyHydrated = cur.docId == docId && cur.detail != null && cur.effectiveContent != null && !cur.loading
+        val activeEdit = controller.editorSessions.value[docId]?.isEditing == true
+        if (!(hasActiveSession && (alreadyHydrated || activeEdit))) {
+            controller.updateEditorSession(docId) { it }
+            controller.loadDocument(docId, initialTitle)
+        }
     }
 
     val detail = ui.detail?.takeIf { it.docId == docId || it.docId.isBlank() }
@@ -169,20 +183,30 @@ fun DocumentReaderScreen(
     LaunchedEffect(pendingReloadReset, ui.loading, detail?.effectiveCurrentVersionId(), content?.text) {
         if (pendingReloadReset && !ui.loading && ui.error == null && detail != null) {
             val fresh = content?.text.orEmpty()
-            editBaseline = fresh
-            editDraft = fresh
+            controller.updateEditorSession(docId) { cur ->
+                cur.copy(editBaseline = fresh, editDraft = fresh)
+            }
             pendingReloadReset = false
         }
     }
 
+    fun exitDocumentScreen() {
+        controller.clearEditorSession(docId)
+        onBack()
+    }
+
     fun enterEditMode() {
         val initialText = content?.text.orEmpty()
-        editBaseline = initialText
-        editDraft = initialText
-        editorTab = "write"
         pendingReloadReset = false
         controller.clearSaveError()
-        isEditing = true
+        controller.updateEditorSession(docId) { cur ->
+            cur.copy(
+                isEditing = true,
+                editBaseline = initialText,
+                editDraft = initialText,
+                editorTab = "write",
+            )
+        }
     }
 
     fun requestExitEditMode() {
@@ -191,7 +215,7 @@ fun DocumentReaderScreen(
             discardConfirmOpen = true
         } else {
             controller.clearSaveError()
-            isEditing = false
+            controller.updateEditorSession(docId) { cur -> cur.copy(isEditing = false) }
         }
     }
 
@@ -221,7 +245,7 @@ fun DocumentReaderScreen(
 
     PredictiveBackContainer(
         enabled = !isEditing && ui.viewingVersion == null,
-        onBack = onBack,
+        onBack = ::exitDocumentScreen,
         modifier = modifier,
     ) {
         Column(
@@ -242,15 +266,34 @@ fun DocumentReaderScreen(
                 draft = editDraft,
                 isDirty = isDirty,
                 editorTab = editorTab,
+                initialEditorScrollPx = session.editorScrollPx,
+                initialPreviewScrollPx = session.previewScrollPx,
                 saving = ui.savingContent,
                 saveConflict = ui.saveConflict,
                 error = ui.error,
-                onDraftChange = { editDraft = it },
-                onSelectTab = { editorTab = it },
+                onDraftChange = { next ->
+                    controller.updateEditorSession(docId) { cur -> cur.copy(editDraft = next) }
+                },
+                onSelectTab = { nextTab ->
+                    controller.updateEditorSession(docId) { cur -> cur.copy(editorTab = nextTab) }
+                },
+                onEditorScrollPxChanged = { px ->
+                    controller.updateEditorSession(docId) { cur ->
+                        if (cur.editorScrollPx == px) cur else cur.copy(editorScrollPx = px)
+                    }
+                },
+                onPreviewScrollPxChanged = { px ->
+                    controller.updateEditorSession(docId) { cur ->
+                        if (cur.previewScrollPx == px) cur else cur.copy(previewScrollPx = px)
+                    }
+                },
                 onCancel = { requestExitEditMode() },
                 onSave = {
-                    controller.saveDocumentContent(docId = docId, content = editDraft) {
-                        isEditing = false
+                    val draftToSave = editDraft
+                    controller.saveDocumentContent(docId = docId, content = draftToSave) {
+                        controller.updateEditorSession(docId) { cur ->
+                            cur.copy(isEditing = false, editBaseline = draftToSave)
+                        }
                     }
                 },
                 onReloadLatest = {
@@ -274,7 +317,7 @@ fun DocumentReaderScreen(
                     contentDescription = stringResource(R.string.chat_back_a11y),
                     onClick = {
                         haptics?.tick()
-                        onBack()
+                        exitDocumentScreen()
                     },
                 )
                 Column(
@@ -449,147 +492,108 @@ fun DocumentReaderScreen(
                 )
             }
 
-            // Main content area (adaptive Book / Dual-Pane / Tabletop foldable support)
-            val tabletopPosture = posture as? DisplayPostureState.TabletopPosture
-            if (tabletopPosture != null && content != null) {
-                TownTabletopLayout(
-                    topHalfHeight = (tabletopPosture.hingeBoundsDp.topDp - 116f).coerceAtLeast(160f).dp,
-                    hingeGap = tabletopPosture.hingeBoundsDp.heightDp.dp,
-                    seamColor = colors.canvas,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .navigationBarsPadding(),
-                    topPane = {
-                        TownReadableContainer(modifier = Modifier.fillMaxSize()) {
-                            DocumentContentBody(
-                                ui = ui,
-                                content = content,
-                                latestVersionId = versions.firstOrNull()?.id.orEmpty(),
-                                onLoadSignedHtmlPreview = { verId ->
-                                    controller.loadHtmlPreviewSession(docId, verId)
-                                },
-                                onCopyCode = {
-                                    onShowToast(copiedMsg, false)
-                                },
-                                onShareCopy = { triggerShare() },
-                            )
-                        }
+            // Main content area (measured local-coordinate Book / Dual-Pane / Tabletop foldable support)
+            var bodyWindowLeftDp by remember { mutableFloatStateOf(0f) }
+            var bodyWindowTopDp by remember { mutableFloatStateOf(0f) }
+            val onReaderScrollPxChanged: (Int) -> Unit = { px ->
+                controller.updateEditorSession(docId) { cur ->
+                    if (cur.readerScrollPx == px) cur else cur.copy(readerScrollPx = px)
+                }
+            }
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .onGloballyPositioned { coords ->
+                        val bounds = coords.boundsInWindow()
+                        bodyWindowLeftDp = with(density) { bounds.left.toDp().value }
+                        bodyWindowTopDp = with(density) { bounds.top.toDp().value }
                     },
-                    bottomPane = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(colors.canvas)
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 20.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
-                                style = TownTheme.typography.cardTitle,
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                if (canEditOnMobile) {
-                                    TownCompactButton(
-                                        label = stringResource(R.string.docs_reader_edit_btn),
-                                        leadingIconRes = R.drawable.ic_town_compose,
-                                        primary = true,
-                                        onClick = { enterEditMode() },
-                                    )
-                                }
-                                TownCompactButton(
-                                    label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
-                                    leadingIconRes = R.drawable.ic_town_history,
-                                    onClick = { versionsSheetOpen = true },
-                                )
-                                TownCompactButton(
-                                    label = stringResource(R.string.docs_reader_comments_btn, comments.size),
-                                    leadingIconRes = R.drawable.ic_town_rooms,
-                                    onClick = { commentsSheetOpen = true },
-                                )
-                                TownCompactButton(
-                                    label = stringResource(R.string.docs_reader_share_btn),
-                                    leadingIconRes = R.drawable.ic_town_send_up,
-                                    loading = ui.sharing,
-                                    enabled = !ui.sharing,
-                                    onClick = { triggerShare() },
-                                )
-                            }
-                        }
-                    },
-                )
-            } else {
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .navigationBarsPadding(),
-                ) {
-                    val splitMetrics = FoldablePosturePolicy.computeDualPaneSplit(
+            ) {
+                val tabletopSplit = if (content != null) {
+                    FoldablePosturePolicy.computeTabletopSplit(
+                        availableHeightDp = maxHeight.value,
+                        posture = posture,
+                        topInsetDp = bodyWindowTopDp,
+                    )
+                } else {
+                    null
+                }
+                val splitMetrics = if (tabletopSplit == null) {
+                    FoldablePosturePolicy.computeDualPaneSplit(
                         availableWidthDp = maxWidth.value,
                         posture = posture,
-                        leadingInsetDp = if (adaptive.useNavRail) adaptive.navRailWidth.value else 0f,
+                        leadingInsetDp = bodyWindowLeftDp,
                         minPaneDp = 240f,
                     )
-                    when {
-                        ui.loading && content == null -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(22.dp),
-                                        strokeWidth = 2.dp,
-                                        color = colors.inkMuted,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.docs_reader_loading),
-                                        style = TownTheme.typography.meta,
-                                        color = colors.inkMuted,
-                                    )
-                                }
-                            }
-                        }
+                } else {
+                    null
+                }
+                val singlePaneHinge = if (tabletopSplit == null && splitMetrics == null) {
+                    FoldablePosturePolicy.computeSinglePaneHingePlacement(
+                        availableWidthDp = maxWidth.value,
+                        posture = posture,
+                        leadingInsetDp = bodyWindowLeftDp,
+                    )
+                } else {
+                    null
+                }
 
-                        content == null -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(32.dp),
-                                contentAlignment = Alignment.Center,
+                when {
+                    ui.loading && content == null -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.inkMuted,
+                                )
                                 Text(
-                                    text = stringResource(R.string.docs_reader_empty_body),
+                                    text = stringResource(R.string.docs_reader_loading),
                                     style = TownTheme.typography.meta,
                                     color = colors.inkMuted,
-                                    textAlign = TextAlign.Center,
                                 )
                             }
                         }
+                    }
 
-                        splitMetrics != null && maxWidth >= 660.dp -> {
-                            TownTwoPaneLayout(
-                                masterWidth = splitMetrics.leadingPaneDp.dp,
-                                dividerWidth = splitMetrics.hingeGapDp.dp,
-                                hingeAligned = posture is DisplayPostureState.BookPosture && splitMetrics.avoidsHingeOcclusion,
-                                masterPane = {
+                    content == null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.docs_reader_empty_body),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+
+                    tabletopSplit != null -> {
+                        TownTabletopLayout(
+                            topHalfHeight = tabletopSplit.leadingPaneDp.dp,
+                            hingeGap = tabletopSplit.hingeGapDp.dp,
+                            seamColor = colors.canvas,
+                            modifier = Modifier.fillMaxSize(),
+                            topPane = {
+                                TownReadableContainer(modifier = Modifier.fillMaxSize()) {
                                     DocumentContentBody(
                                         ui = ui,
                                         content = content,
                                         latestVersionId = versions.firstOrNull()?.id.orEmpty(),
+                                        initialScrollPx = session.readerScrollPx,
+                                        onScrollPxChanged = onReaderScrollPxChanged,
                                         onLoadSignedHtmlPreview = { verId ->
                                             controller.loadHtmlPreviewSession(docId, verId)
                                         },
@@ -598,52 +602,137 @@ fun DocumentReaderScreen(
                                         },
                                         onShareCopy = { triggerShare() },
                                     )
-                                },
-                                detailPane = {
-                                    Column(
+                                }
+                            },
+                            bottomPane = {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(colors.canvas)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
+                                        style = TownTheme.typography.cardTitle,
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(
                                         modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(colors.canvas)
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Text(
-                                            text = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
-                                            style = TownTheme.typography.eyebrow,
-                                            color = colors.inkMuted,
-                                        )
+                                        if (canEditOnMobile) {
+                                            TownCompactButton(
+                                                label = stringResource(R.string.docs_reader_edit_btn),
+                                                leadingIconRes = R.drawable.ic_town_compose,
+                                                primary = true,
+                                                onClick = { enterEditMode() },
+                                            )
+                                        }
                                         TownCompactButton(
                                             label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
                                             leadingIconRes = R.drawable.ic_town_history,
-                                            fillWidth = true,
                                             onClick = { versionsSheetOpen = true },
                                         )
                                         TownCompactButton(
                                             label = stringResource(R.string.docs_reader_comments_btn, comments.size),
                                             leadingIconRes = R.drawable.ic_town_rooms,
-                                            fillWidth = true,
                                             onClick = { commentsSheetOpen = true },
                                         )
-                                        if (canEditOnMobile) {
-                                            TownPrimaryButton(
-                                                label = stringResource(R.string.docs_reader_edit_btn),
-                                                leadingIconRes = R.drawable.ic_town_compose,
-                                                onClick = { enterEditMode() },
-                                                modifier = Modifier.fillMaxWidth(),
-                                            )
-                                        }
+                                        TownCompactButton(
+                                            label = stringResource(R.string.docs_reader_share_btn),
+                                            leadingIconRes = R.drawable.ic_town_send_up,
+                                            loading = ui.sharing,
+                                            enabled = !ui.sharing,
+                                            onClick = { triggerShare() },
+                                        )
                                     }
-                                },
-                            )
-                        }
+                                }
+                            },
+                        )
+                    }
 
-                        else -> {
+                    splitMetrics != null -> {
+                        TownTwoPaneLayout(
+                            masterWidth = splitMetrics.leadingPaneDp.dp,
+                            dividerWidth = splitMetrics.hingeGapDp.dp,
+                            hingeAligned = posture is DisplayPostureState.BookPosture && splitMetrics.avoidsHingeOcclusion,
+                            masterPane = {
+                                DocumentContentBody(
+                                    ui = ui,
+                                    content = content,
+                                    latestVersionId = versions.firstOrNull()?.id.orEmpty(),
+                                    initialScrollPx = session.readerScrollPx,
+                                    onScrollPxChanged = onReaderScrollPxChanged,
+                                    onLoadSignedHtmlPreview = { verId ->
+                                        controller.loadHtmlPreviewSession(docId, verId)
+                                    },
+                                    onCopyCode = {
+                                        onShowToast(copiedMsg, false)
+                                    },
+                                    onShareCopy = { triggerShare() },
+                                )
+                            },
+                            detailPane = {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(colors.canvas)
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
+                                        style = TownTheme.typography.eyebrow,
+                                        color = colors.inkMuted,
+                                    )
+                                    TownCompactButton(
+                                        label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
+                                        leadingIconRes = R.drawable.ic_town_history,
+                                        fillWidth = true,
+                                        onClick = { versionsSheetOpen = true },
+                                    )
+                                    TownCompactButton(
+                                        label = stringResource(R.string.docs_reader_comments_btn, comments.size),
+                                        leadingIconRes = R.drawable.ic_town_rooms,
+                                        fillWidth = true,
+                                        onClick = { commentsSheetOpen = true },
+                                    )
+                                    if (canEditOnMobile) {
+                                        TownPrimaryButton(
+                                            label = stringResource(R.string.docs_reader_edit_btn),
+                                            leadingIconRes = R.drawable.ic_town_compose,
+                                            onClick = { enterEditMode() },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(
+                                    start = (singlePaneHinge?.startPaddingDp ?: 0f).dp,
+                                    end = (singlePaneHinge?.endPaddingDp ?: 0f).dp,
+                                ),
+                        ) {
                             TownReadableContainer(modifier = Modifier.fillMaxSize()) {
                                 DocumentContentBody(
                                     ui = ui,
                                     content = content,
                                     latestVersionId = versions.firstOrNull()?.id.orEmpty(),
+                                    initialScrollPx = session.readerScrollPx,
+                                    onScrollPxChanged = onReaderScrollPxChanged,
                                     onLoadSignedHtmlPreview = { verId ->
                                         controller.loadHtmlPreviewSession(docId, verId)
                                     },
@@ -673,7 +762,7 @@ fun DocumentReaderScreen(
             onConfirm = {
                 discardConfirmOpen = false
                 controller.clearSaveError()
-                isEditing = false
+                controller.updateEditorSession(docId) { cur -> cur.copy(isEditing = false) }
             },
         )
     }
@@ -818,6 +907,7 @@ fun DocumentReaderScreen(
             onConfirm = {
                 controller.deleteDocument(docId) {
                     deleteSheetOpen = false
+                    controller.clearEditorSession(docId)
                     onDeleted()
                 }
             },
@@ -834,11 +924,15 @@ private fun DocumentEditorSurface(
     draft: String,
     isDirty: Boolean,
     editorTab: String,
+    initialEditorScrollPx: Int,
+    initialPreviewScrollPx: Int,
     saving: Boolean,
     saveConflict: Boolean,
     error: String?,
     onDraftChange: (String) -> Unit,
     onSelectTab: (String) -> Unit,
+    onEditorScrollPxChanged: (Int) -> Unit,
+    onPreviewScrollPxChanged: (Int) -> Unit,
     onCancel: () -> Unit,
     onSave: () -> Unit,
     onReloadLatest: () -> Unit,
@@ -846,250 +940,298 @@ private fun DocumentEditorSurface(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    val adaptive = TownTheme.adaptive
     val posture = LocalDisplayPosture.current
+    val density = LocalDensity.current
     val isMarkdown = mediaKind == DocMediaKind.MARKDOWN
     val lineCount = remember(draft) {
         if (draft.isEmpty()) 0 else draft.count { it == '\n' } + 1
     }
     val charCount = draft.length
+    var editorWindowLeftDp by remember { mutableFloatStateOf(0f) }
 
-    Column(
-        modifier = modifier
-            .background(colors.canvasFlush)
-            .navigationBarsPadding()
-            .imePadding(),
+    BoxWithConstraints(
+        modifier = modifier.onGloballyPositioned { coords ->
+            editorWindowLeftDp = with(density) { coords.boundsInWindow().left.toDp().value }
+        },
     ) {
-        // Focused editorial top bar: Cancel, Title + Dirty indicator, Save
-        Row(
+        val splitMetrics = if (isMarkdown) {
+            FoldablePosturePolicy.computeDualPaneSplit(
+                availableWidthDp = maxWidth.value,
+                posture = posture,
+                leadingInsetDp = editorWindowLeftDp,
+                minPaneDp = 240f,
+            )
+        } else {
+            null
+        }
+        val isDualPaneMarkdown = isMarkdown && splitMetrics != null
+        val singlePaneHinge = if (!isDualPaneMarkdown) {
+            FoldablePosturePolicy.computeSinglePaneHingePlacement(
+                availableWidthDp = maxWidth.value,
+                posture = posture,
+                leadingInsetDp = editorWindowLeftDp,
+            )
+        } else {
+            null
+        }
+
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .background(colors.canvasFlush)
-                .statusBarsPadding()
-                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_close,
-                contentDescription = stringResource(R.string.docs_editor_cancel_a11y),
-                tint = colors.inkSecondary,
-                onClick = {
-                    haptics?.tick()
-                    onCancel()
-                },
-            )
-            Column(
+            // Focused editorial top bar: Cancel, Title + Dirty indicator, Save
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .fillMaxWidth()
+                    .background(colors.canvasFlush)
+                    .statusBarsPadding()
+                    .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = title,
-                    style = TownTheme.typography.subScreenTitle,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_close,
+                    contentDescription = stringResource(R.string.docs_editor_cancel_a11y),
+                    tint = colors.inkSecondary,
+                    onClick = {
+                        haptics?.tick()
+                        onCancel()
+                    },
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (isDirty) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(colors.warn),
-                        )
-                        Text(
-                            text = stringResource(R.string.docs_editor_unsaved),
-                            style = TownTheme.typography.badge,
-                            color = colors.warnText,
-                            maxLines = 1,
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.docs_editor_editing),
-                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-            TownCompactButton(
-                label = stringResource(R.string.common_save),
-                leadingIconRes = R.drawable.ic_town_check,
-                primary = true,
-                loading = saving,
-                enabled = isDirty && !saving,
-                onClick = onSave,
-            )
-        }
-
-        // Sub-bar: Write/Preview pill (Markdown) or language badge (Code) + tabular line/char count
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (isMarkdown) {
-                TownSegmentedPill(
-                    options = listOf(
-                        "write" to stringResource(R.string.docs_editor_tab_write),
-                        "preview" to stringResource(R.string.docs_editor_tab_preview),
-                    ),
-                    selectedKey = editorTab,
-                    onSelect = onSelectTab,
-                    width = null,
-                    modifier = Modifier.widthIn(min = 140.dp, max = 164.dp),
-                )
-            } else {
-                TownBadge(
-                    label = languageLabel,
-                    dotColor = colors.inkSubtle,
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = stringResource(R.string.docs_editor_stats, lineCount, charCount),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                color = colors.inkMuted,
-                maxLines = 1,
-            )
-        }
-
-        TownHairline(color = colors.borderHairline)
-
-        // Non-destructive conflict / save error banner (preserves user draft below)
-        if (saveConflict || !error.isNullOrBlank()) {
-            TownNoticeBanner(
-                message = error.orEmpty().ifBlank { stringResource(R.string.docs_err_save) },
-                isError = true,
-                actionLabel = if (saveConflict) stringResource(R.string.docs_editor_reload_latest) else null,
-                onAction = if (saveConflict) onReloadLatest else null,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        }
-
-        // Editor / Preview canvas (hinge-aware split Write + Live Preview on Book / Expanded Dual Pane)
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-        ) {
-            val splitMetrics = if (isMarkdown) {
-                FoldablePosturePolicy.computeDualPaneSplit(
-                    availableWidthDp = maxWidth.value,
-                    posture = posture,
-                    leadingInsetDp = if (adaptive.useNavRail) adaptive.navRailWidth.value else 0f,
-                    minPaneDp = 240f,
-                )
-            } else {
-                null
-            }
-            val editorTextStyle = if (mediaKind == DocMediaKind.CODE) {
-                TownTheme.typography.code.copy(
-                    fontSize = 13.sp,
-                    lineHeight = 20.sp,
-                    color = colors.ink,
-                )
-            } else {
-                TownTheme.typography.body.copy(color = colors.ink)
-            }
-            val placeholderText = stringResource(
-                if (mediaKind == DocMediaKind.CODE) {
-                    R.string.docs_editor_placeholder_code
-                } else {
-                    R.string.docs_editor_placeholder_markdown
-                },
-            )
-            val writePane: @Composable () -> Unit = {
                 Column(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.canvasFlush)
-                        .imeNestedScroll()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .weight(1f)
+                        .padding(horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    BasicTextField(
-                        value = draft,
-                        onValueChange = onDraftChange,
-                        enabled = !saving,
-                        textStyle = editorTextStyle,
-                        cursorBrush = SolidColor(colors.focus),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 320.dp),
-                        decorationBox = { innerTextField ->
-                            Box(modifier = Modifier.fillMaxWidth()) {
-                                if (draft.isEmpty()) {
-                                    Text(
-                                        text = placeholderText,
-                                        style = editorTextStyle,
-                                        color = colors.inkSubtle,
-                                    )
-                                }
-                                innerTextField()
-                            }
-                        },
+                    Text(
+                        text = title,
+                        style = TownTheme.typography.subScreenTitle,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(48.dp))
-                }
-            }
-            val previewPane: @Composable () -> Unit = {
-                if (draft.isBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(32.dp),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.docs_editor_preview_empty),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            textAlign = TextAlign.Center,
+                        if (isDirty) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.warn),
+                            )
+                            Text(
+                                text = stringResource(R.string.docs_editor_unsaved),
+                                style = TownTheme.typography.badge,
+                                color = colors.warnText,
+                                maxLines = 1,
+                            )
+                        } else {
+                            Text(
+                                text = stringResource(R.string.docs_editor_editing),
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+                TownCompactButton(
+                    label = stringResource(R.string.common_save),
+                    leadingIconRes = R.drawable.ic_town_check,
+                    primary = true,
+                    loading = saving,
+                    enabled = isDirty && !saving,
+                    onClick = onSave,
+                )
+            }
+
+            // Sub-bar: Split view indicator when dual-pane is active (P3-3), otherwise Write/Preview pill or language badge
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when {
+                    isDualPaneMarkdown -> {
+                        TownBadge(
+                            label = stringResource(R.string.docs_editor_split_view_badge),
+                            dotColor = colors.infoDot,
                         )
                     }
+
+                    isMarkdown -> {
+                        TownSegmentedPill(
+                            options = listOf(
+                                "write" to stringResource(R.string.docs_editor_tab_write),
+                                "preview" to stringResource(R.string.docs_editor_tab_preview),
+                            ),
+                            selectedKey = editorTab,
+                            onSelect = onSelectTab,
+                            width = null,
+                            modifier = Modifier.widthIn(min = 140.dp, max = 164.dp),
+                        )
+                    }
+
+                    else -> {
+                        TownBadge(
+                            label = languageLabel,
+                            dotColor = colors.inkSubtle,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = stringResource(R.string.docs_editor_stats, lineCount, charCount),
+                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                )
+            }
+
+            TownHairline(color = colors.borderHairline)
+
+            // Non-destructive conflict / save error banner (preserves user draft below)
+            if (saveConflict || !error.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = error.orEmpty().ifBlank { stringResource(R.string.docs_err_save) },
+                    isError = true,
+                    actionLabel = if (saveConflict) stringResource(R.string.docs_editor_reload_latest) else null,
+                    onAction = if (saveConflict) onReloadLatest else null,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+
+            // Editor / Preview canvas (hinge-aware split Write + Live Preview on Book / Expanded Dual Pane)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                val editorTextStyle = if (mediaKind == DocMediaKind.CODE) {
+                    TownTheme.typography.code.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                        color = colors.ink,
+                    )
                 } else {
-                    val mdStyle = TownMarkdownDefaults.peer().copy(surface = colors.canvasFlush)
+                    TownTheme.typography.body.copy(color = colors.ink)
+                }
+                val placeholderText = stringResource(
+                    if (mediaKind == DocMediaKind.CODE) {
+                        R.string.docs_editor_placeholder_code
+                    } else {
+                        R.string.docs_editor_placeholder_markdown
+                    },
+                )
+                val writeScrollState = rememberScrollState(initial = initialEditorScrollPx)
+                LaunchedEffect(writeScrollState.value) {
+                    onEditorScrollPxChanged(writeScrollState.value)
+                }
+                val previewScrollState = rememberScrollState(initial = initialPreviewScrollPx)
+                LaunchedEffect(previewScrollState.value) {
+                    onPreviewScrollPxChanged(previewScrollState.value)
+                }
+
+                val writePane: @Composable () -> Unit = {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .background(colors.canvasFlush)
                             .imeNestedScroll()
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(writeScrollState)
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                     ) {
-                        TownMarkdown(
-                            markdown = draft,
-                            style = mdStyle,
-                            modifier = Modifier.fillMaxWidth(),
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = onDraftChange,
+                            enabled = !saving,
+                            textStyle = editorTextStyle,
+                            cursorBrush = SolidColor(colors.focus),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 320.dp),
+                            decorationBox = { innerTextField ->
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    if (draft.isEmpty()) {
+                                        Text(
+                                            text = placeholderText,
+                                            style = editorTextStyle,
+                                            color = colors.inkSubtle,
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            },
                         )
-                        Spacer(Modifier.height(24.dp))
+                        Spacer(Modifier.height(48.dp))
                     }
                 }
-            }
-
-            if (splitMetrics != null && maxWidth >= 660.dp) {
-                TownTwoPaneLayout(
-                    masterWidth = splitMetrics.leadingPaneDp.dp,
-                    dividerWidth = splitMetrics.hingeGapDp.dp,
-                    hingeAligned = posture is DisplayPostureState.BookPosture && splitMetrics.avoidsHingeOcclusion,
-                    masterPane = writePane,
-                    detailPane = previewPane,
-                )
-            } else {
-                TownReadableContainer(modifier = Modifier.fillMaxSize()) {
-                    if (isMarkdown && editorTab == "preview") {
-                        previewPane()
+                val previewPane: @Composable () -> Unit = {
+                    if (draft.isBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.docs_editor_preview_empty),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     } else {
-                        writePane()
+                        val mdStyle = TownMarkdownDefaults.peer().copy(surface = colors.canvasFlush)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imeNestedScroll()
+                                .verticalScroll(previewScrollState)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                        ) {
+                            TownMarkdown(
+                                markdown = draft,
+                                style = mdStyle,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(24.dp))
+                        }
+                    }
+                }
+
+                if (splitMetrics != null) {
+                    TownTwoPaneLayout(
+                        masterWidth = splitMetrics.leadingPaneDp.dp,
+                        dividerWidth = splitMetrics.hingeGapDp.dp,
+                        hingeAligned = posture is DisplayPostureState.BookPosture && splitMetrics.avoidsHingeOcclusion,
+                        masterPane = writePane,
+                        detailPane = previewPane,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(
+                                start = (singlePaneHinge?.startPaddingDp ?: 0f).dp,
+                                end = (singlePaneHinge?.endPaddingDp ?: 0f).dp,
+                            ),
+                    ) {
+                        TownReadableContainer(modifier = Modifier.fillMaxSize()) {
+                            if (isMarkdown && editorTab == "preview") {
+                                previewPane()
+                            } else {
+                                writePane()
+                            }
+                        }
                     }
                 }
             }
@@ -1102,6 +1244,8 @@ private fun DocumentContentBody(
     ui: DocReaderUiState,
     content: DocContentDto,
     latestVersionId: String,
+    initialScrollPx: Int,
+    onScrollPxChanged: (Int) -> Unit,
     onLoadSignedHtmlPreview: (versionId: String) -> Unit,
     onCopyCode: () -> Unit,
     onShareCopy: () -> Unit,
@@ -1122,10 +1266,14 @@ private fun DocumentContentBody(
                 }
             } else {
                 val mdStyle = TownMarkdownDefaults.peer().copy(surface = colors.canvasFlush)
+                val scrollState = rememberScrollState(initial = initialScrollPx)
+                LaunchedEffect(scrollState.value) {
+                    onScrollPxChanged(scrollState.value)
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(scrollState)
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                 ) {
                     TownMarkdown(
@@ -1145,10 +1293,14 @@ private fun DocumentContentBody(
                     format = ui.detail?.document?.format,
                 )
             }
+            val scrollState = rememberScrollState(initial = initialScrollPx)
+            LaunchedEffect(scrollState.value) {
+                onScrollPxChanged(scrollState.value)
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
             ) {
                 DocumentCodePlate(

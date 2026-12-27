@@ -104,4 +104,7 @@ object PredictiveBackPolicy {
 
     /** Always returns the clean rest transform after gesture cancellation or completion. */
     fun resetTransform(): PredictiveBackTransform = PredictiveBackTransform.Identity
+
+    /** Returns `true` when router-level enter/exit animations must snap instantly (0ms). */
+    fun shouldUseInstantRouteTransition(reduceMotion: Boolean): Boolean = reduceMotion
 }

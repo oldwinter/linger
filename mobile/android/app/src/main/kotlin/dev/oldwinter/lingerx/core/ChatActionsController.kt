@@ -82,8 +82,9 @@ class ChatActionsController(
     private fun gateway(): ChatActionsGateway = gatewayProvider()
 
     /**
-     * Copies a picked photo or document [uri] into `<cacheDir>/linger-core/uploads/`,
-     * enforces [MAX_ATTACHMENT_UPLOAD_BYTES], adds a chip, and uploads via `rooms.uploadAttachment`.
+     * Synchronously registers a pending attachment chip (blocking premature Send while slow
+     * cloud ContentResolver copies run, P2-2), copies [uri] into `<cacheDir>/linger-core/uploads/`,
+     * enforces [MAX_ATTACHMENT_UPLOAD_BYTES], and uploads via `rooms.uploadAttachment`.
      */
     fun stageAndUploadUri(
         context: Context,
@@ -93,14 +94,31 @@ class ChatActionsController(
         tooLargeMessage: String,
         readFailedMessage: String,
         onError: (String) -> Unit,
+        initialDisplayLabel: String? = null,
     ) {
         val appContext = context.applicationContext
         val localId = "local_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val idemKey = "up_${UUID.randomUUID().toString().replace("-", "")}"
 
-        scope.launch(ioDispatcher) {
+        // P2-2: Register placeholder synchronously BEFORE async copy so isComposerSendEnabled
+        // blocks text-only Send ahead of slow cloud attachment copies.
+        val placeholder = ComposerUploadItem(
+            localId = localId,
+            roomId = roomId,
+            filename = sanitizeAttachmentFilename(initialDisplayLabel, "attachment"),
+            mediaType = defaultMediaType,
+            sizeBytes = 0L,
+            stagedPath = "",
+            idempotencyKey = idemKey,
+            status = ComposerUploadStatus.UPLOADING,
+        )
+        appendUploadItem(placeholder)
+
+        val stageJob = scope.launch(ioDispatcher) {
             val meta = queryUriMetadata(appContext, uri, defaultMediaType)
             if (meta.declaredSize > MAX_ATTACHMENT_UPLOAD_BYTES) {
+                removeUploadItem(roomId, localId)
+                uploadJobs.remove(localId)
                 withContext(mainDispatcher) { onError(tooLargeMessage) }
                 return@launch
             }
@@ -109,13 +127,21 @@ class ChatActionsController(
             val copyResult = copyUriBounded(appContext, uri, stagedFile, MAX_ATTACHMENT_UPLOAD_BYTES)
             val copiedBytes = copyResult.getOrElse { err ->
                 stagedFile.delete()
+                removeUploadItem(roomId, localId)
+                uploadJobs.remove(localId)
                 val msg = if (err is FileTooLargeException) tooLargeMessage else readFailedMessage
                 withContext(mainDispatcher) { onError(msg) }
                 return@launch
             }
             if (copiedBytes <= 0L) {
                 stagedFile.delete()
+                removeUploadItem(roomId, localId)
+                uploadJobs.remove(localId)
                 withContext(mainDispatcher) { onError(readFailedMessage) }
+                return@launch
+            }
+            if (!uploadJobs.containsKey(localId)) {
+                stagedFile.delete()
                 return@launch
             }
             val item = ComposerUploadItem(
@@ -128,15 +154,29 @@ class ChatActionsController(
                 idempotencyKey = idemKey,
                 status = ComposerUploadStatus.UPLOADING,
             )
-            appendUploadItem(item)
+            replaceUploadItem(item)
             startUploadJob(item)
         }
+        uploadJobs[localId] = stageJob
     }
 
     /** Directly queues an already-staged file path (used by tests and retry). */
     fun enqueueStagedUpload(item: ComposerUploadItem) {
         appendUploadItem(item)
         startUploadJob(item)
+    }
+
+    private fun removeUploadItem(roomId: String, localId: String) {
+        _uiState.update { st ->
+            val remaining = st.uploadsFor(roomId).filterNot { it.localId == localId }
+            st.copy(
+                uploadsByRoom = if (remaining.isEmpty()) {
+                    st.uploadsByRoom - roomId
+                } else {
+                    st.uploadsByRoom + (roomId to remaining)
+                },
+            )
+        }
     }
 
     fun retryUpload(roomId: String, localId: String) {
@@ -166,7 +206,9 @@ class ChatActionsController(
         }
         if (removed != null) {
             scope.launch(ioDispatcher) {
-                runCatching { File(removed.stagedPath).delete() }
+                if (removed.stagedPath.isNotBlank()) {
+                    runCatching { File(removed.stagedPath).delete() }
+                }
                 val remoteId = removed.uploadId
                 val gw = gateway()
                 if (!remoteId.isNullOrBlank() && gw.isActive) {

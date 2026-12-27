@@ -46,6 +46,18 @@ data class FoldableSplitMetrics(
     val avoidsHingeOcclusion: Boolean,
 )
 
+/**
+ * Single-pane placement strictly on the wider hinge-free side of a vertical fold when dual-pane
+ * does not fit both sides of the hinge (P2-5: zero text/controls rendered across the crease).
+ */
+@Immutable
+data class SinglePaneHingePlacement(
+    val startPaddingDp: Float,
+    val endPaddingDp: Float,
+    val paneWidthDp: Float,
+    val avoidsHingeOcclusion: Boolean,
+)
+
 val LocalDisplayPosture = staticCompositionLocalOf<DisplayPostureState> { DisplayPostureState.Normal }
 
 /**
@@ -54,9 +66,11 @@ val LocalDisplayPosture = staticCompositionLocalOf<DisplayPostureState> { Displa
  */
 object FoldablePosturePolicy {
     const val MIN_BOOK_PANE_DP: Float = 200f
+    const val MIN_SINGLE_PANE_SIDE_DP: Float = 260f
     const val MIN_TABLETOP_TOP_DP: Float = 160f
     const val MIN_TABLETOP_BOTTOM_DP: Float = 150f
     const val EXPANDED_DUAL_PANE_MIN_WIDTH_DP: Float = 660f
+    const val SPLIT_MIN_CONTENT_WIDTH_DP: Float = 660f
 
     fun classify(
         windowWidthDp: Float,
@@ -164,15 +178,22 @@ object FoldablePosturePolicy {
     }
 
     /**
-     * Computes left/right pane widths for a horizontal split inside [availableWidthDp] while
-     * accounting for an optional [leadingInsetDp] (e.g., navigation rail width) so content never
-     * renders across a physical vertical hinge.
+     * Computes left/right pane widths strictly in local content coordinates (`hingeLeftLocal =
+     * hingeWindowLeft - leadingInsetDp`) so content NEVER renders across a physical vertical hinge.
+     *
+     * Invariants (P2-4 + P2-5):
+     * - On [DisplayPostureState.BookPosture], returns a split ONLY when BOTH hinge-free sides meet
+     *   [minPaneDp]; NEVER returns an unaligned split that straddles the crease! Callers use
+     *   [computeSinglePaneHingePlacement] when dual-pane returns `null`.
+     * - On [DisplayPostureState.ExpandedDualPane], requires BOTH `availableWidthDp >= minContentWidthDp`
+     *   AND `availableWidthDp >= minPaneDp * 2 + divider`, evaluated uniformly on measured local content width.
      */
     fun computeDualPaneSplit(
         availableWidthDp: Float,
         posture: DisplayPostureState,
         leadingInsetDp: Float = 0f,
         minPaneDp: Float = MIN_BOOK_PANE_DP,
+        minContentWidthDp: Float = SPLIT_MIN_CONTENT_WIDTH_DP,
     ): FoldableSplitMetrics? {
         val safeAvail = availableWidthDp.coerceAtLeast(0f)
         val safeInset = leadingInsetDp.coerceAtLeast(0f)
@@ -188,22 +209,17 @@ object FoldablePosturePolicy {
                         trailingPaneDp = localRight,
                         avoidsHingeOcclusion = true,
                     )
-                } else if (safeAvail >= minPaneDp * 2f + 1f) {
-                    val half = (safeAvail - 1f) * 0.46f
-                    FoldableSplitMetrics(
-                        leadingPaneDp = half,
-                        hingeGapDp = 1f,
-                        trailingPaneDp = safeAvail - half - 1f,
-                        avoidsHingeOcclusion = false,
-                    )
                 } else {
+                    // P2-5: Never fall back to an arbitrary split that crosses the physical fold.
                     null
                 }
             }
 
             is DisplayPostureState.ExpandedDualPane -> {
                 val divider = posture.dividerWidthDp.coerceAtLeast(0.5f)
-                if (safeAvail < minPaneDp * 2f + divider) return null
+                if (safeAvail < minContentWidthDp || safeAvail < minPaneDp * 2f + divider) {
+                    return null
+                }
                 val ratio = posture.primaryRatio.coerceIn(0.32f, 0.55f)
                 val leading = ((safeAvail - divider) * ratio).coerceIn(minPaneDp, safeAvail - minPaneDp - divider)
                 val trailing = (safeAvail - leading - divider).coerceAtLeast(minPaneDp)
@@ -222,13 +238,64 @@ object FoldablePosturePolicy {
     }
 
     /**
-     * Computes upper/lower pane heights for Tabletop posture so preview content sits strictly
-     * above the horizontal hinge and touch controls sit ergonomically below the hinge.
+     * When [DisplayPostureState.BookPosture] cannot fit dual-pane on both sides of the vertical
+     * hinge (e.g. a navigation rail narrows the left pane below `minPaneDp`), places single-pane
+     * content strictly on the wider hinge-free side so text never straddles the physical crease (P2-5).
+     */
+    fun computeSinglePaneHingePlacement(
+        availableWidthDp: Float,
+        posture: DisplayPostureState,
+        leadingInsetDp: Float = 0f,
+        minSinglePaneDp: Float = MIN_SINGLE_PANE_SIDE_DP,
+    ): SinglePaneHingePlacement? {
+        if (posture !is DisplayPostureState.BookPosture) return null
+        val safeAvail = availableWidthDp.coerceAtLeast(0f)
+        val safeInset = leadingInsetDp.coerceAtLeast(0f)
+        val localLeft = (posture.hingeBoundsDp.leftDp - safeInset).coerceAtLeast(0f)
+        val gap = posture.hingeBoundsDp.widthDp.coerceAtLeast(1f)
+        val localRightStart = (localLeft + gap).coerceAtMost(safeAvail)
+        val localRight = (safeAvail - localRightStart).coerceAtLeast(0f)
+
+        // Hinge lies completely outside our local content container: full width is hinge-free.
+        if (posture.hingeBoundsDp.rightDp <= safeInset || localLeft >= safeAvail) {
+            return SinglePaneHingePlacement(
+                startPaddingDp = 0f,
+                endPaddingDp = 0f,
+                paneWidthDp = safeAvail,
+                avoidsHingeOcclusion = true,
+            )
+        }
+
+        return when {
+            localRight >= localLeft && localRight >= minSinglePaneDp -> SinglePaneHingePlacement(
+                startPaddingDp = localRightStart,
+                endPaddingDp = 0f,
+                paneWidthDp = localRight,
+                avoidsHingeOcclusion = true,
+            )
+
+            localLeft > localRight && localLeft >= minSinglePaneDp -> SinglePaneHingePlacement(
+                startPaddingDp = 0f,
+                endPaddingDp = (safeAvail - localLeft).coerceAtLeast(0f),
+                paneWidthDp = localLeft,
+                avoidsHingeOcclusion = true,
+            )
+
+            else -> null
+        }
+    }
+
+    /**
+     * Computes upper/lower pane heights for Tabletop posture using the measured container window
+     * top coordinate [topInsetDp] (`boundsInWindow().top`) so headers/banners never misalign the
+     * split, and verifies BOTH upper and lower partitions meet minimum usable heights (P2-6).
      */
     fun computeTabletopSplit(
         availableHeightDp: Float,
         posture: DisplayPostureState,
         topInsetDp: Float = 0f,
+        minTopDp: Float = MIN_TABLETOP_TOP_DP,
+        minBottomDp: Float = MIN_TABLETOP_BOTTOM_DP,
     ): FoldableSplitMetrics? {
         if (posture !is DisplayPostureState.TabletopPosture) return null
         val safeAvail = availableHeightDp.coerceAtLeast(0f)
@@ -236,7 +303,7 @@ object FoldablePosturePolicy {
         val localTop = posture.hingeBoundsDp.topDp - safeTopInset
         val gap = posture.hingeBoundsDp.heightDp.coerceAtLeast(1f)
         val localBottom = safeAvail - (localTop + gap)
-        if (localTop < MIN_TABLETOP_TOP_DP || localBottom < MIN_TABLETOP_BOTTOM_DP) {
+        if (localTop < minTopDp || localBottom < minBottomDp) {
             return null
         }
         return FoldableSplitMetrics(

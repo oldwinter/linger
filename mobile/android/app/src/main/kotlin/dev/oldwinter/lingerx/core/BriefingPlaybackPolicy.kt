@@ -70,6 +70,124 @@ data class BriefingNotificationPresentation(
     val redactedForLockScreen: Boolean,
 )
 
+/** Background track synchronization command computed by [BriefingTrackSyncCoordinator]. */
+enum class BriefingTrackSyncCommand {
+    NO_OP,
+    START_OR_UPDATE_TRACK,
+    APPLY_RATE,
+    PAUSE_FOR_BARGE_IN,
+    STOP_SERVICE,
+}
+
+data class BriefingTrackSyncInput(
+    val manifestId: String?,
+    val chapterIndex: Int,
+    val audioPath: String?,
+    val audioReloadToken: Long,
+    val autoPlayRequested: Boolean,
+    val audioLoading: Boolean,
+    val audioError: String?,
+    val playbackRate: Float,
+    val bargeInSubmitting: Boolean,
+    val serviceActive: Boolean,
+    val serviceAudioPath: String?,
+)
+
+data class BriefingTrackSyncDecision(
+    val command: BriefingTrackSyncCommand,
+    val restartIfSame: Boolean = false,
+)
+
+/**
+ * Process-scoped coordinator tracking consumed one-shot play/reload tokens and chapter transitions
+ * so background chapter auto-advance works while [BriefingScreen] is off-screen (P1-5), failed or
+ * blank chapter audio loads immediately stop stale playback (P1-5), and re-entering [BriefingScreen]
+ * never replays an already-consumed play token or seeks back to 0 (P1-6).
+ */
+class BriefingTrackSyncCoordinator {
+    var lastConsumedReloadToken: Long = 0L
+        private set
+    var lastDispatchedPath: String? = null
+        private set
+    var lastDispatchedManifestId: String? = null
+        private set
+    var lastAppliedRate: Float = 1.0f
+        private set
+
+    fun plan(input: BriefingTrackSyncInput): BriefingTrackSyncDecision {
+        val manifestId = input.manifestId?.trim().orEmpty()
+        val path = input.audioPath?.trim().orEmpty()
+
+        // Manifest cleared or chapter audio failed / unavailable while service still running -> STOP!
+        if (manifestId.isEmpty()) {
+            lastDispatchedPath = null
+            lastDispatchedManifestId = null
+            return if (input.serviceActive) {
+                BriefingTrackSyncDecision(BriefingTrackSyncCommand.STOP_SERVICE)
+            } else {
+                BriefingTrackSyncDecision(BriefingTrackSyncCommand.NO_OP)
+            }
+        }
+        if (!input.audioLoading && path.isEmpty() && (!input.audioError.isNullOrBlank() || input.serviceActive)) {
+            lastDispatchedPath = null
+            return if (input.serviceActive) {
+                BriefingTrackSyncDecision(BriefingTrackSyncCommand.STOP_SERVICE)
+            } else {
+                BriefingTrackSyncDecision(BriefingTrackSyncCommand.NO_OP)
+            }
+        }
+
+        if (input.bargeInSubmitting && input.serviceActive) {
+            return BriefingTrackSyncDecision(BriefingTrackSyncCommand.PAUSE_FOR_BARGE_IN)
+        }
+
+        if (path.isNotEmpty()) {
+            val isNewToken = input.audioReloadToken > lastConsumedReloadToken
+            val isNewPath = path != lastDispatchedPath || manifestId != lastDispatchedManifestId
+            val serviceAlreadyHasPath = input.serviceActive && path == input.serviceAudioPath
+            val shouldDispatch = if (isNewToken) {
+                input.autoPlayRequested || input.serviceActive
+            } else {
+                input.serviceActive && isNewPath && !serviceAlreadyHasPath
+            }
+            if (isNewToken) {
+                lastConsumedReloadToken = input.audioReloadToken
+            }
+            if (shouldDispatch) {
+                val restartIfSame = isNewToken && !isNewPath && input.autoPlayRequested
+                lastDispatchedPath = path
+                lastDispatchedManifestId = manifestId
+                lastAppliedRate = input.playbackRate
+                return BriefingTrackSyncDecision(
+                    command = BriefingTrackSyncCommand.START_OR_UPDATE_TRACK,
+                    restartIfSame = restartIfSame,
+                )
+            }
+            if (serviceAlreadyHasPath) {
+                lastDispatchedPath = path
+                lastDispatchedManifestId = manifestId
+            }
+            if (input.serviceActive && input.playbackRate != lastAppliedRate) {
+                lastAppliedRate = input.playbackRate
+                return BriefingTrackSyncDecision(BriefingTrackSyncCommand.APPLY_RATE)
+            }
+        }
+
+        return BriefingTrackSyncDecision(BriefingTrackSyncCommand.NO_OP)
+    }
+
+    fun onServiceStopped() {
+        lastDispatchedPath = null
+    }
+
+    fun reset() {
+        lastConsumedReloadToken = 0L
+        lastDispatchedPath = null
+        lastDispatchedManifestId = null
+        lastAppliedRate = 1.0f
+    }
+}
+
 /**
  * Pure policy governing Commute Briefing background playback continuity, headphone-unplug
  * auto-pause, lock-screen notification privacy redaction, session-token intent authorization,
@@ -208,10 +326,25 @@ object BriefingPlaybackPolicy {
     }
 
     /**
+     * Guards Android's `MediaPlayer.setPlaybackParams(nonZeroSpeed)`, which implicitly starts
+     * a prepared player: returns `true` ONLY while actively [BriefingPlaybackPhase.PLAYING] with
+     * granted audio focus and a finite positive speed (P1-4).
+     */
+    fun shouldApplyActivePlaybackParams(
+        phase: BriefingPlaybackPhase,
+        focusGranted: Boolean,
+        requestedRate: Float,
+    ): Boolean = phase == BriefingPlaybackPhase.PLAYING &&
+        focusGranted &&
+        requestedRate.isFinite() &&
+        requestedRate > 0f
+
+    /**
      * Resolves lock-screen notification visibility and redacted public copy.
      *
-     * Whenever [lockScreenHideSensitive], [biometricLocked], or [biometricLockEnabled] is `true`,
-     * returns `VISIBILITY_PRIVATE` paired with a strictly generic `publicTitle` (`LingerX · Audio Briefing`)
+     * Whenever [lockScreenHideSensitive], [biometricLocked], [biometricLockEnabled], or
+     * [forcePrivate] (e.g. inactive-host unpair privacy cleanup, P2-8) is `true`, returns
+     * `VISIBILITY_PRIVATE` paired with a strictly generic `publicTitle` (`LingerX · Audio Briefing`)
      * and `publicBody` containing ZERO briefing titles, chapter titles, or private summaries.
      */
     fun buildNotificationPresentation(
@@ -219,13 +352,14 @@ object BriefingPlaybackPolicy {
         lockScreenHideSensitive: Boolean,
         biometricLocked: Boolean,
         biometricLockEnabled: Boolean = false,
+        forcePrivate: Boolean = false,
         genericPublicTitle: String = DEFAULT_PUBLIC_TITLE,
         genericPublicBody: String = DEFAULT_PUBLIC_BODY,
         playingStatusLabel: String = "Playing",
         pausedStatusLabel: String = "Paused",
         loadingStatusLabel: String = "Loading",
     ): BriefingNotificationPresentation {
-        val redacted = lockScreenHideSensitive || biometricLocked || biometricLockEnabled
+        val redacted = lockScreenHideSensitive || biometricLocked || biometricLockEnabled || forcePrivate
         val visibility = if (redacted) {
             NotificationCompat.VISIBILITY_PRIVATE
         } else {

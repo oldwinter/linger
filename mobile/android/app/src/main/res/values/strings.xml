@@ -652,6 +652,11 @@
     <string name="share_target_sign_in_required">Sign in to a workspace before sharing content to a room.</string>
     <string name="share_target_all_uris_rejected_toast">Could not accept the shared item because its URI is unsupported.</string>
     <string name="share_target_room_pinned_badge">Pinned</string>
+    <string name="share_target_draft_overflow_notice">Adding this to %1$s exceeds the draft limit by %2$d characters. Choose how to proceed:</string>
+    <string name="share_target_overflow_truncate_append">Truncate &amp; append</string>
+    <string name="share_target_overflow_replace">Replace draft</string>
+    <string name="share_target_overflow_copy">Copy shared text</string>
+    <string name="docs_editor_split_view_badge">Split view</string>
     <string name="fold_workspace_select_item_body">Select a file or git diff on the left to inspect it beside your tree.</string>
     <string name="briefing_notif_channel_name">Audio briefing playback</string>
     <string name="briefing_notif_channel_desc">Background playback controls while listening to Commute Briefing.</string>

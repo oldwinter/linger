@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
@@ -604,6 +605,8 @@ fun TerminalDetailScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .imeNestedScroll()
+                            .verticalScroll(rememberScrollState())
                             .padding(14.dp),
                     ) {
                         Text(

@@ -44,6 +44,8 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -907,11 +909,22 @@ class MainActivity : FragmentActivity() {
                                     canWriteRoom = { rid -> state.canWriteRoom(rid) },
                                 )
                             }
+                            @Suppress("DEPRECATION")
+                            val shareClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                            val copiedMsg = stringResource(R.string.common_copied)
                             ShareTargetSheet(
                                 pending = pendingShare,
                                 writableRooms = writableRooms,
                                 actorAvatars = state.roomsScope.actorAvatars + state.libraryScope.actorAvatars,
-                                onConfirmRoom = { roomId -> viewModel.confirmSystemShareToRoom(roomId) },
+                                overflowPrompt = state.pendingShareOverflow?.takeIf { it.shareId == pendingShare.id },
+                                onConfirmRoom = { roomId, mode ->
+                                    viewModel.confirmSystemShareToRoom(pendingShare.id, roomId, mode)
+                                },
+                                onClearOverflow = { viewModel.clearPendingShareOverflow() },
+                                onCopySharedText = { text ->
+                                    shareClipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+                                    viewModel.showToast(copiedMsg)
+                                },
                                 onDismiss = { viewModel.dismissPendingSystemShare() },
                             )
                         }
@@ -1622,6 +1635,7 @@ private fun WorkspaceRouter(
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
+    val reduceMotion = TownTheme.powerState.reduceMotion
     var lastMainTab by remember { mutableStateOf(RootTab.FEED) }
     val currentMainTab = (state.route as? AppRoute.Main)?.tab
     if (currentMainTab != null) {
@@ -1650,6 +1664,13 @@ private fun WorkspaceRouter(
             val from = initialState
             val to = targetState
             val z = to.layerZIndex()
+            if (PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion)) {
+                return@AnimatedContent ContentTransform(
+                    targetContentEnter = EnterTransition.None,
+                    initialContentExit = ExitTransition.None,
+                    targetContentZIndex = z,
+                )
+            }
             when {
                 // Vertical modal presentation for Voice & Connect
                 to is TopLevelDestination.Voice || to is TopLevelDestination.Connect -> {
@@ -1989,7 +2010,7 @@ private fun WorkspaceRouter(
                     )
                     Crossfade(
                         targetState = activeMainTab,
-                        animationSpec = tween(durationMillis = 150),
+                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                         label = "main_tab_crossfade",
                         modifier = Modifier
                             .weight(1f)
@@ -2072,6 +2093,7 @@ private fun FoldableWorkspaceRouter(
 
     val railTab = resolveNavigationRailTab(route, activeMainTab)
     val colors = TownTheme.colors
+    val reduceMotion = TownTheme.powerState.reduceMotion
     var updateBannerVisible by remember { mutableStateOf(false) }
 
     Row(modifier = Modifier.fillMaxSize()) {
@@ -2135,7 +2157,11 @@ private fun FoldableWorkspaceRouter(
                                 AnimatedContent(
                                     targetState = route,
                                     transitionSpec = {
-                                        fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                        if (PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion)) {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        } else {
+                                            fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                        }
                                     },
                                     contentKey = { r ->
                                         when (r) {
@@ -2194,7 +2220,7 @@ private fun FoldableWorkspaceRouter(
                             detailPane = {
                                 Crossfade(
                                     targetState = activeSection,
-                                    animationSpec = tween(durationMillis = 150),
+                                    animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                                     label = "fold_more_detail",
                                 ) { sec ->
                                     if (sec != null) {
@@ -2282,7 +2308,7 @@ private fun FoldableWorkspaceRouter(
                         when (route) {
                             is AppRoute.Main -> Crossfade(
                                 targetState = route.tab,
-                                animationSpec = tween(durationMillis = 150),
+                                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150),
                                 label = "fold_single_tab",
                             ) { tab ->
                                 RenderMainTabContent(
@@ -2821,10 +2847,13 @@ private fun RenderWorkspaceDestination(
     viewModel: LingerAppViewModel,
     initialCwd: String?,
 ) {
+    val hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.identityKey().workspaceScope.orEmpty()}:${state.core.demoMode}:${state.core.phase}"
+    val controller = viewModel.workspaceController(hostKey, state.nativeCoreActive)
     WorkspaceScreen(
         initialCwd = initialCwd,
-        hostKey = "${state.core.activeHost?.id.orEmpty()}:${state.core.demoMode}:${state.core.phase}",
+        hostKey = hostKey,
         nativeCoreActive = state.nativeCoreActive,
+        controller = controller,
         onBack = { viewModel.navigateBack() },
         onOpenConnect = { viewModel.openConnect() },
         onShowToast = { msg, isError -> viewModel.showToast(message = msg, isError = isError) },

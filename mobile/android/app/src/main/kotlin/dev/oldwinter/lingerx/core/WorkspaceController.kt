@@ -48,6 +48,7 @@ data class WorkspaceUiState(
     // Files browser
     val treePath: String = "",
     val treeQuery: String = "",
+    val filesSearchOpen: Boolean = false,
     val treeData: WorkspaceTreeResponseDto? = null,
     val treeLoading: Boolean = false,
     val treeError: String? = null,
@@ -104,6 +105,25 @@ class WorkspaceController(
     private val fileGen = AtomicLong(0L)
     private val gitGen = AtomicLong(0L)
     private val diffGen = AtomicLong(0L)
+
+    /**
+     * Loads workspaces only when not already hydrated (or when a different [initialCwd] is requested),
+     * preserving active file, diff, tree path, and search state across foldable posture switches (P1-7).
+     */
+    fun ensureWorkspacesLoaded(initialCwd: String? = null) {
+        val cur = _state.value
+        val cleanCwd = initialCwd?.trim().orEmpty()
+        if (cur.workspacesLoaded && cur.activeWorkspace != null &&
+            (cleanCwd.isEmpty() || cleanCwd == cur.preferredCwd)
+        ) {
+            return
+        }
+        loadWorkspaces(initialCwd)
+    }
+
+    fun setFilesSearchOpen(open: Boolean) {
+        _state.update { it.copy(filesSearchOpen = open) }
+    }
 
     fun loadWorkspaces(initialCwd: String? = null) {
         val cleanedCwd = initialCwd?.trim().orEmpty()

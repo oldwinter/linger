@@ -94,4 +94,10 @@ class PredictiveBackPolicyTest {
         assertFalse(PredictiveBackPolicy.shouldEnableForSurface(canNavigateBack = true, isBiometricLocked = true))
         assertFalse(PredictiveBackPolicy.shouldEnableForSurface(canNavigateBack = true, isRestricted = true))
     }
+
+    @Test
+    fun instantRouteTransition_honorsReduceMotionFlag() {
+        assertTrue(PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion = true))
+        assertFalse(PredictiveBackPolicy.shouldUseInstantRouteTransition(reduceMotion = false))
+    }
 }

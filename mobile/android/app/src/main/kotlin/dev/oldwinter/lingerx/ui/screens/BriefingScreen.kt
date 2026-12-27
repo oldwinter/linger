@@ -117,47 +117,9 @@ fun BriefingScreen(
         }
     }
 
-    // Delegate chapter audio playback to BriefingPlaybackService so playback continues cleanly
-    // in the background with lock-screen-aware privacy redaction and SpeechAudioFocusGuard.
-    LaunchedEffect(state.audioPath, state.audioReloadToken) {
-        val path = state.audioPath
-        val manifest = state.manifest
-        if (path.isNullOrBlank() || manifest == null) return@LaunchedEffect
-        val chapter = state.currentChapter
-        val started = BriefingPlaybackService.startOrUpdate(
-            context = context,
-            audioPath = path,
-            briefingId = manifest.id,
-            briefingTitle = manifest.title,
-            chapterTitle = chapter?.title.orEmpty(),
-            chapterIndex = state.chapterIndex,
-            totalChapters = state.chapters.size.coerceAtLeast(1),
-            playbackRate = state.playbackRate,
-            autoPlay = state.autoPlayRequested,
-            restartIfSame = state.audioReloadToken > 0L,
-        )
-        if (!started) {
-            localPlaybackError = audioErrFallback
-            controller.setBriefingPlaying(false)
-        } else {
-            localPlaybackError = null
-        }
-    }
-
-    // Apply playback rate changes smoothly without restarting paused playback.
-    LaunchedEffect(state.playbackRate, prepared) {
-        if (prepared) {
-            BriefingPlaybackBridge.setPlaybackRate(state.playbackRate)
-        }
-    }
-
-    // Pause background playback when a barge-in submission starts.
-    LaunchedEffect(state.bargeInSubmitting) {
-        if (state.bargeInSubmitting) {
-            BriefingPlaybackService.sendControlAction(context, BriefingPlaybackPolicy.ACTION_PAUSE)
-            controller.setBriefingPlaying(false)
-        }
-    }
+    // Track loading, chapter auto-advance, playback rate, and barge-in pause are driven by
+    // LingerAppViewModel's BriefingTrackSyncCoordinator so background playback continues seamlessly
+    // when BriefingScreen leaves composition and re-entering never seeks to 0 or restarts (P1-5 + P1-6).
 
     fun togglePlayPause() {
         haptics?.tick()
@@ -260,7 +222,7 @@ fun BriefingScreen(
                     onClick = {
                         haptics?.confirm()
                         BriefingPlaybackService.stop(context)
-                        controller.setBriefingPlaying(false)
+                        controller.stopBriefingPlayback()
                     },
                 )
             }

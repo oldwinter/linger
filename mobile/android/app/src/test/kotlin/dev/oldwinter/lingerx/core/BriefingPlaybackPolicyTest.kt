@@ -1,10 +1,14 @@
 package dev.oldwinter.lingerx.core
 
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.JsonElement
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -292,5 +296,229 @@ class BriefingPlaybackPolicyTest {
         }
         assertTrue(allowed)
         assertEquals(1, publishAttempts)
+    }
+
+    @Test
+    fun shouldApplyActivePlaybackParams_blocksPausedLoadingStoppedAndDeniedFocus() {
+        // P1-4: Never call MediaPlayer.setPlaybackParams(nonZeroSpeed) while paused or focus-denied.
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.PAUSED, true, 1.5f))
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.LOADING, true, 1.25f))
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.STOPPED, true, 1.0f))
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.PLAYING, false, 1.0f))
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.PLAYING, true, 0f))
+        assertFalse(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.PLAYING, true, Float.NaN))
+        assertTrue(BriefingPlaybackPolicy.shouldApplyActivePlaybackParams(BriefingPlaybackPhase.PLAYING, true, 1.5f))
+    }
+
+    @Test
+    fun trackSyncCoordinator_handlesOffScreenAdvanceLoadFailureStopAndSingleConsumeToken() {
+        val coordinator = BriefingTrackSyncCoordinator()
+
+        // 1. Passive load (autoPlayRequested = false, serviceActive = false) consumes token without launching service
+        val passive = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 0,
+                audioPath = "/tmp/ch0.wav",
+                audioReloadToken = 1L,
+                autoPlayRequested = false,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = false,
+                serviceAudioPath = null,
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.NO_OP, passive.command)
+        assertEquals(1L, coordinator.lastConsumedReloadToken)
+
+        // 2. Explicit play load (token=2, autoPlayRequested=true) dispatches track once
+        val start = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 0,
+                audioPath = "/tmp/ch0.wav",
+                audioReloadToken = 2L,
+                autoPlayRequested = true,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = false,
+                serviceAudioPath = null,
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.START_OR_UPDATE_TRACK, start.command)
+        assertFalse(start.restartIfSame)
+
+        // 3. P1-6: Re-entering BriefingScreen with same already-consumed token emits NO_OP (never restarts/seeks to 0)
+        val reenterWhilePaused = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 0,
+                audioPath = "/tmp/ch0.wav",
+                audioReloadToken = 2L,
+                autoPlayRequested = false,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = true,
+                serviceAudioPath = "/tmp/ch0.wav",
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.NO_OP, reenterWhilePaused.command)
+
+        // 4. P1-5: Off-screen chapter auto-advance (token=3, new path) dispatches new chapter track
+        val nextChapter = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 1,
+                audioPath = "/tmp/ch1.wav",
+                audioReloadToken = 3L,
+                autoPlayRequested = true,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = true,
+                serviceAudioPath = "/tmp/ch0.wav",
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.START_OR_UPDATE_TRACK, nextChapter.command)
+        assertFalse(nextChapter.restartIfSame)
+
+        // 5. P1-5: Advancing to a chapter whose audio load fails / returns blank path immediately emits STOP_SERVICE
+        val failedChapter = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 2,
+                audioPath = null,
+                audioReloadToken = 3L,
+                autoPlayRequested = false,
+                audioLoading = false,
+                audioError = "Chapter synthesis failed",
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = true,
+                serviceAudioPath = "/tmp/ch1.wav",
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.STOP_SERVICE, failedChapter.command)
+
+        // 6. P1-6: After stop, stale already-consumed token does NOT restart service on re-entry
+        coordinator.onServiceStopped()
+        val afterStopReenter = coordinator.plan(
+            BriefingTrackSyncInput(
+                manifestId = "m1",
+                chapterIndex = 1,
+                audioPath = "/tmp/ch1.wav",
+                audioReloadToken = 3L,
+                autoPlayRequested = false,
+                audioLoading = false,
+                audioError = null,
+                playbackRate = 1.0f,
+                bargeInSubmitting = false,
+                serviceActive = false,
+                serviceAudioPath = null,
+            ),
+        )
+        assertEquals(BriefingTrackSyncCommand.NO_OP, afterStopReenter.command)
+    }
+
+    @Test
+    fun companionController_clearsAutoPlayOnPauseStopAndClearsAudioPathOnFailure() {
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(dispatcher)
+        var nativeActive = false
+        val controller = CompanionSurfacesController(
+            scope = testScope,
+            isNativeCoreActive = { nativeActive },
+            showToast = { _, _ -> },
+            strings = { "err" },
+            gateway = object : CompanionSurfacesGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto =
+                    ActionResponseDto(ok = false, code = "AUDIO_FAILED", message = "Audio failed")
+            },
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+
+        // Seed preview briefing then verify pause/stop clears autoPlayRequested
+        controller.loadBriefingLatest()
+        controller.setBriefingPlaying(false)
+        assertFalse(controller.briefing.value.isPlaying)
+        assertFalse(controller.briefing.value.autoPlayRequested)
+
+        controller.stopBriefingPlayback()
+        assertFalse(controller.briefing.value.isPlaying)
+        assertFalse(controller.briefing.value.autoPlayRequested)
+
+        // Failed chapter audio load clears audioPath to null so stale previous audio stops immediately
+        nativeActive = true
+        controller.loadBriefingChapterAudio(chapterIndex = 0, autoPlay = true)
+        assertNull(controller.briefing.value.audioPath)
+        assertFalse(controller.briefing.value.isPlaying)
+        assertFalse(controller.briefing.value.autoPlayRequested)
+    }
+
+    @Test
+    fun playbackBridgeInvalidateSession_resetsRuntimeToUnifiedStoppedState() {
+        // P2-7: Unified terminal stop resets runtime cleanly so UI never desyncs after failed notification update.
+        val (epochBefore, tokenBefore) = BriefingPlaybackBridge.ensureSessionToken()
+        BriefingPlaybackBridge.updateRuntime {
+            BriefingPlaybackRuntimeState(
+                snapshot = BriefingPlaybackSnapshot(
+                    phase = BriefingPlaybackPhase.PLAYING,
+                    briefingId = "b_1",
+                    briefingTitle = "Secret Briefing",
+                    chapterTitle = "Ch 1",
+                    sessionEpoch = epochBefore,
+                    sessionToken = tokenBefore,
+                ),
+                audioPath = "/tmp/ch1.wav",
+                prepared = true,
+                positionMs = 45_000,
+                durationMs = 120_000,
+            )
+        }
+        assertTrue(BriefingPlaybackBridge.runtime.value.snapshot.isActive)
+
+        BriefingPlaybackBridge.invalidateSession()
+        val stopped = BriefingPlaybackBridge.runtime.value
+        assertEquals(BriefingPlaybackPhase.STOPPED, stopped.snapshot.phase)
+        assertFalse(stopped.snapshot.isActive)
+        assertFalse(stopped.prepared)
+        assertNull(stopped.audioPath)
+        assertEquals(0, stopped.positionMs)
+        assertEquals("", stopped.snapshot.sessionToken)
+        assertTrue(stopped.snapshot.sessionEpoch > epochBefore)
+    }
+
+    @Test
+    fun forcePrivate_enforcesRedactedPrivateNotificationEvenWhenHideSensitiveDisabled() {
+        // P2-8: Inactive-host unpair cleanup forces VISIBILITY_PRIVATE + generic publicVersion even if
+        // lockScreenHideSensitive=false and biometricLocked=false.
+        val confidential = BriefingPlaybackSnapshot(
+            phase = BriefingPlaybackPhase.PLAYING,
+            briefingId = "br_secret",
+            briefingTitle = "Confidential Merger Brief",
+            chapterTitle = "Executive Term Sheet",
+            sessionEpoch = 2L,
+            sessionToken = "tok_2",
+        )
+        val forced = BriefingPlaybackPolicy.buildNotificationPresentation(
+            snapshot = confidential,
+            lockScreenHideSensitive = false,
+            biometricLocked = false,
+            biometricLockEnabled = false,
+            forcePrivate = true,
+        )
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, forced.visibility)
+        assertTrue(forced.redactedForLockScreen)
+        assertEquals(BriefingPlaybackPolicy.DEFAULT_PUBLIC_TITLE, forced.publicTitle)
+        assertFalse(forced.publicTitle.contains("Merger"))
+        assertFalse(forced.publicBody.contains("Term Sheet"))
     }
 }

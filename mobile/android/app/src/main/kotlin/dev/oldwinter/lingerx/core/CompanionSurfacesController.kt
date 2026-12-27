@@ -336,6 +336,8 @@ class CompanionSurfacesController(
                 it.copy(
                     chapterIndex = targetIdx,
                     audioLoading = false,
+                    audioPath = null,
+                    isPlaying = false,
                     audioError = strings(R.string.companion_briefing_script_only_notice),
                     autoPlayRequested = false,
                 )
@@ -348,6 +350,8 @@ class CompanionSurfacesController(
                 it.copy(
                     chapterIndex = targetIdx,
                     audioLoading = false,
+                    audioPath = null,
+                    isPlaying = false,
                     audioError = strings(R.string.companion_briefing_preview_audio_unavailable),
                     autoPlayRequested = false,
                 )
@@ -378,6 +382,8 @@ class CompanionSurfacesController(
                     _briefing.update {
                         it.copy(
                             audioLoading = false,
+                            audioPath = null,
+                            isPlaying = false,
                             autoPlayRequested = false,
                             audioError = resp.message ?: strings(R.string.companion_briefing_err_audio),
                         )
@@ -391,6 +397,8 @@ class CompanionSurfacesController(
                     _briefing.update {
                         it.copy(
                             audioLoading = false,
+                            audioPath = null,
+                            isPlaying = false,
                             autoPlayRequested = false,
                             audioError = strings(R.string.companion_briefing_err_audio),
                         )
@@ -440,9 +448,28 @@ class CompanionSurfacesController(
 
     fun setBriefingPlaying(playing: Boolean) {
         val prev = _briefing.value.isPlaying
-        _briefing.update { it.copy(isPlaying = playing) }
+        _briefing.update { cur ->
+            cur.copy(
+                isPlaying = playing,
+                // P1-6: Clear autoPlayRequested on pause/stop so re-entering BriefingScreen never restarts.
+                autoPlayRequested = if (!playing) false else cur.autoPlayRequested,
+            )
+        }
         if (prev != playing) {
             syncBriefingControl(action = if (playing) "play" else "pause")
+        }
+    }
+
+    fun stopBriefingPlayback() {
+        val prev = _briefing.value.isPlaying
+        _briefing.update {
+            it.copy(
+                isPlaying = false,
+                autoPlayRequested = false,
+            )
+        }
+        if (prev) {
+            syncBriefingControl(action = "pause")
         }
     }
 

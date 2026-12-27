@@ -1,6 +1,19 @@
 package dev.oldwinter.lingerx.ui.theme
 
+import dev.oldwinter.lingerx.core.ActionResponseDto
+import dev.oldwinter.lingerx.core.CoreBridgeJson
+import dev.oldwinter.lingerx.core.DocsController
+import dev.oldwinter.lingerx.core.DocsGateway
+import dev.oldwinter.lingerx.core.WorkspaceController
+import dev.oldwinter.lingerx.core.WorkspaceGateway
+import dev.oldwinter.lingerx.core.WorkspaceListResponseDto
+import dev.oldwinter.lingerx.core.WorkspaceSummaryDto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -123,5 +136,183 @@ class FoldablePosturePolicyTest {
             ),
         )
         assertEquals(DisplayPostureState.Normal, FoldablePosturePolicy.fromAdaptiveLayout(flatHorizontalPhone))
+    }
+
+    @Test
+    fun expandedDualPane_usesConsistentMeasuredContentWidthAt660To727dpWindowWithNavRail() {
+        // P2-4: At 700dp window width with a 68dp nav rail, measured local content width is 632dp (< 660dp).
+        // computeDualPaneSplit MUST return null so WorkspaceScreen keeps full-screen file/diff navigation enabled.
+        val posture = FoldablePosturePolicy.classify(windowWidthDp = 700f, windowHeightDp = 820f)
+        assertTrue(posture is DisplayPostureState.ExpandedDualPane)
+        assertNull(
+            FoldablePosturePolicy.computeDualPaneSplit(
+                availableWidthDp = 700f - 68f,
+                posture = posture,
+                leadingInsetDp = 68f,
+                minPaneDp = 240f,
+            ),
+        )
+
+        // Once measured local content width reaches 660dp+, dual-pane enables cleanly.
+        val wideSplit = FoldablePosturePolicy.computeDualPaneSplit(
+            availableWidthDp = 660f,
+            posture = posture,
+            leadingInsetDp = 68f,
+            minPaneDp = 240f,
+        )
+        assertNotNull(wideSplit)
+        assertTrue(wideSplit!!.avoidsHingeOcclusion)
+    }
+
+    @Test
+    fun bookPosture_neverStraddlesPhysicalHingeWhenNavRailNarrowsLeftPane() {
+        // P2-5: 820dp window, 68dp nav rail, vertical hinge at 300..312dp -> localLeft = 232dp (< 240dp minPaneDp).
+        // Dual-pane MUST return null (NEVER an unaligned split crossing the crease!), and single-pane placement
+        // MUST constrain content strictly to the wider hinge-free right side [244..752].
+        val book = DisplayPostureState.BookPosture(
+            hingeBoundsDp = HingeBoundsDp(leftDp = 300f, topDp = 0f, rightDp = 312f, bottomDp = 740f),
+        )
+        assertNull(
+            FoldablePosturePolicy.computeDualPaneSplit(
+                availableWidthDp = 820f - 68f,
+                posture = book,
+                leadingInsetDp = 68f,
+                minPaneDp = 240f,
+            ),
+        )
+
+        val singlePane = FoldablePosturePolicy.computeSinglePaneHingePlacement(
+            availableWidthDp = 820f - 68f,
+            posture = book,
+            leadingInsetDp = 68f,
+        )
+        assertNotNull(singlePane)
+        assertTrue(singlePane!!.avoidsHingeOcclusion)
+        assertEquals(244f, singlePane.startPaddingDp, 0.01f)
+        assertEquals(0f, singlePane.endPaddingDp, 0.01f)
+        assertEquals(508f, singlePane.paneWidthDp, 0.01f)
+    }
+
+    @Test
+    fun tabletopPosture_usesMeasuredLocalTopInsetAndFallsBackWhenEitherPaneTooSmall() {
+        // P2-6: Hinge at window Y 400..412dp. With headers/banners pushing body container top to 152dp,
+        // localTop = 248dp (>= 160) and localBottom = 648 - 260 = 388dp (>= 150) -> valid exact split.
+        val tabletop = DisplayPostureState.TabletopPosture(
+            hingeBoundsDp = HingeBoundsDp(leftDp = 0f, topDp = 400f, rightDp = 760f, bottomDp = 412f),
+        )
+        val aligned = FoldablePosturePolicy.computeTabletopSplit(
+            availableHeightDp = 648f,
+            posture = tabletop,
+            topInsetDp = 152f,
+        )
+        assertNotNull(aligned)
+        assertTrue(aligned!!.avoidsHingeOcclusion)
+        assertEquals(248f, aligned.leadingPaneDp, 0.01f)
+        assertEquals(12f, aligned.hingeGapDp, 0.01f)
+        assertEquals(388f, aligned.trailingPaneDp, 0.01f)
+
+        // Multiple error/version banners push topInsetDp to 260dp -> localTop = 140dp (< 160dp) -> fall back cleanly!
+        assertNull(
+            FoldablePosturePolicy.computeTabletopSplit(
+                availableHeightDp = 540f,
+                posture = tabletop,
+                topInsetDp = 260f,
+            ),
+        )
+
+        // Insufficient lower-pane height (availableHeightDp = 380dp -> localBottom = 120dp < 150dp) -> fall back cleanly!
+        assertNull(
+            FoldablePosturePolicy.computeTabletopSplit(
+                availableHeightDp = 380f,
+                posture = tabletop,
+                topInsetDp = 152f,
+            ),
+        )
+    }
+
+    @Test
+    fun hoistedDocsAndWorkspaceControllers_preserveUnsavedEditsAndSelectionAcrossPostureSwitches() {
+        val dispatcher = Dispatchers.Unconfined
+        val testScope = CoroutineScope(dispatcher)
+
+        // P1-7 (DocumentReaderScreen): Unsaved edits + scroll offset live in DocsController and survive re-parenting.
+        val docs = DocsController(
+            scope = testScope,
+            isNativeCoreActive = { false },
+            refreshScopes = {},
+            showToast = { _, _ -> },
+            strings = { "s" },
+            gatewayProvider = {
+                object : DocsGateway {
+                    override val isActive: Boolean = false
+                    override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto =
+                        ActionResponseDto(ok = false, code = "PREVIEW")
+                }
+            },
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+        docs.updateEditorSession("doc_42") {
+            it.copy(
+                isEditing = true,
+                editBaseline = "Original",
+                editDraft = "Original + unsaved foldable edit",
+                editorTab = "preview",
+                readerScrollPx = 640,
+                editorScrollPx = 320,
+            )
+        }
+        val preservedDoc = docs.editorSessions.value["doc_42"]
+        assertNotNull(preservedDoc)
+        assertTrue(preservedDoc!!.isEditing)
+        assertTrue(preservedDoc.isDirty)
+        assertEquals("Original + unsaved foldable edit", preservedDoc.editDraft)
+        assertEquals(640, preservedDoc.readerScrollPx)
+        assertEquals(320, preservedDoc.editorScrollPx)
+
+        // Workspace switch / sign-out clears hoisted editor sessions cleanly.
+        docs.clearCaches()
+        assertTrue(docs.editorSessions.value.isEmpty())
+
+        // P1-7 (WorkspaceScreen): ensureWorkspacesLoaded keeps active file & search state across fold transitions
+        // without issuing a redundant workspace.list reload.
+        var workspaceListCalls = 0
+        val fakeWorkspaceGateway = object : WorkspaceGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "workspace.list" -> {
+                    workspaceListCalls += 1
+                    ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.encodeToJsonElement(
+                            WorkspaceListResponseDto(
+                                workspaces = listOf(WorkspaceSummaryDto(id = "ws_1", name = "linger")),
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val workspace = WorkspaceController(
+            scope = testScope,
+            gateway = fakeWorkspaceGateway,
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+        )
+        workspace.ensureWorkspacesLoaded()
+        assertTrue(workspace.state.value.workspacesLoaded)
+        assertEquals(1, workspaceListCalls)
+        workspace.setFilesSearchOpen(true)
+        workspace.openFile("README.md")
+        assertEquals("README.md", workspace.state.value.activeFilePath)
+        assertTrue(workspace.state.value.filesSearchOpen)
+
+        // Simulated fold/unfold re-entry calls ensureWorkspacesLoaded again: MUST skip reload & preserve state!
+        workspace.ensureWorkspacesLoaded()
+        assertEquals(1, workspaceListCalls)
+        assertEquals("README.md", workspace.state.value.activeFilePath)
+        assertTrue(workspace.state.value.filesSearchOpen)
+        assertFalse(workspace.state.value.loadingWorkspaces)
     }
 }
