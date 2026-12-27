@@ -847,6 +847,25 @@ function readBoundedPrivateText(filePath: string): string | undefined {
   }
 }
 
+/**
+ * Awaits every promise in a fixed-arity tuple via `Promise.allSettled` before
+ * rethrowing the first rejection. Used by parallel OS probes so sibling child
+ * processes always finish terminating before an abort or failure propagates.
+ */
+async function awaitAllSettledTuple<
+  const T extends readonly Promise<unknown>[],
+>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
+  return results.map((result) =>
+    result.status === "fulfilled" ? result.value : undefined,
+  ) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 export interface DefaultPlatformProbeOptions {
   readonly platform?: NodeJS.Platform;
   readonly runner?: BoundedCommandRunner;
@@ -914,7 +933,7 @@ export function createDefaultMeetingCallProbe(
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [ioregRes, pmsetRes, dndActive] = await Promise.all([
+        const [ioregRes, pmsetRes, dndActive] = await awaitAllSettledTuple([
           runner
             .run("ioreg", ["-r", "-w0", "-c", "IOAudioEngine"], {
               ...(signal ? { signal } : {}),
@@ -1106,7 +1125,7 @@ export function createDefaultMeetingCallProbe(
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [rawClients, dndActive] = await Promise.all([
+        const [rawClients, dndActive] = await awaitAllSettledTuple([
           (async (): Promise<readonly RawActiveMicClient[]> => {
             if (backend === "pactl") {
               const res = await runner

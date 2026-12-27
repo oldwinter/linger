@@ -39,6 +39,46 @@ import {
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const COUNTDOWN_TICK_MS = 1_000;
 const AUTO_STOP_TICK_MS = 1_000;
+const ATTRIBUTION_TEARDOWN_DRAIN_MS = 50;
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<
+  { readonly aborted: true } | { readonly aborted: false; readonly value: T }
+> {
+  if (!signal) {
+    return promise.then((value) => ({ aborted: false as const, value }));
+  }
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.resolve({ aborted: true as const });
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      promise.catch(() => undefined);
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value });
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 export interface MeetingCallScreenMonitor {
   subscribe(
@@ -102,9 +142,15 @@ interface ActiveAutoStop {
 }
 
 interface ActiveAttributionLookup {
+  readonly generation: number;
   readonly abortController: AbortController;
   readonly sessionId: string;
   readonly meetingId: string;
+}
+
+interface TrackedAttributionTask {
+  readonly abortController: AbortController;
+  readonly settledPromise: Promise<void>;
 }
 
 /**
@@ -184,6 +230,8 @@ export class MeetingCallDetectorController implements Module {
   #activeProbeAbort: AbortController | null = null;
   #activeProbePromise: Promise<void> | null = null;
   #activeAttribution: ActiveAttributionLookup | null = null;
+  #attributionGeneration = 0;
+  readonly #trackedAttributionTasks = new Set<TrackedAttributionTask>();
   #started = false;
   #startPromise: Promise<void> | null = null;
   #startAbort: AbortController | null = null;
@@ -222,21 +270,31 @@ export class MeetingCallDetectorController implements Module {
         ),
       );
     }
-    if (this.#startPromise) return this.#startPromise;
-    if (this.#started) return Promise.resolve();
+    if (
+      this.#startPromise &&
+      !this.#stopPromise &&
+      !this.#startAbort?.signal.aborted
+    ) {
+      return this.#startPromise;
+    }
+    if (this.#started && !this.#stopPromise) return Promise.resolve();
     if (ctx.signal?.aborted) return Promise.resolve();
 
+    const priorStart = this.#startPromise;
+    const priorStop = this.#stopPromise;
     const startAbort = new AbortController();
     this.#startAbort = startAbort;
 
-    const run = this.#runStart(ctx, startAbort).finally(() => {
-      if (this.#startPromise === run) {
-        this.#startPromise = null;
-      }
-      if (this.#startAbort === startAbort) {
-        this.#startAbort = null;
-      }
-    });
+    const run = this.#runStart(ctx, startAbort, priorStart, priorStop).finally(
+      () => {
+        if (this.#startPromise === run) {
+          this.#startPromise = null;
+        }
+        if (this.#startAbort === startAbort) {
+          this.#startAbort = null;
+        }
+      },
+    );
     this.#startPromise = run;
     return run;
   }
@@ -244,16 +302,26 @@ export class MeetingCallDetectorController implements Module {
   async #runStart(
     ctx: ModuleContext,
     startAbort: AbortController,
+    priorStart: Promise<void> | null,
+    priorStop: Promise<void> | null,
   ): Promise<void> {
+    let registeredForThisStart = false;
+    let finalizingStart = true;
     const onContextAbort = (): void => {
       startAbort.abort();
-      if (!this.#started) {
+      if (registeredForThisStart && finalizingStart) {
         this.#rollbackFailedStart();
       }
     };
     ctx.signal?.addEventListener("abort", onContextAbort, { once: true });
 
     try {
+      if (priorStart || priorStop) {
+        await Promise.allSettled([
+          ...(priorStart ? [priorStart] : []),
+          ...(priorStop ? [priorStop] : []),
+        ]);
+      }
       if (this.#stopPromise) {
         await this.#stopPromise;
       }
@@ -270,6 +338,7 @@ export class MeetingCallDetectorController implements Module {
       this.#dictationActive =
         this.#dictationMonitor?.isGlobalDictationActive() ?? false;
 
+      registeredForThisStart = true;
       this.#registerSubscriptions(ctx);
 
       try {
@@ -301,6 +370,18 @@ export class MeetingCallDetectorController implements Module {
       this.#emitState();
 
       if (
+        this.#disposed ||
+        !this.#started ||
+        startAbort.signal.aborted ||
+        ctx.signal?.aborted
+      ) {
+        this.#rollbackFailedStart();
+        return;
+      }
+
+      finalizingStart = false;
+
+      if (
         this.#settings.enabled &&
         this.#capability.supported &&
         !this.#isSystemPaused()
@@ -309,9 +390,12 @@ export class MeetingCallDetectorController implements Module {
         void this.pollNow();
       }
     } catch (error) {
-      this.#rollbackFailedStart();
+      if (registeredForThisStart) {
+        this.#rollbackFailedStart();
+      }
       throw error;
     } finally {
+      finalizingStart = false;
       ctx.signal?.removeEventListener("abort", onContextAbort);
     }
   }
@@ -369,9 +453,8 @@ export class MeetingCallDetectorController implements Module {
     this.#clearSubscriptions();
     this.#abortActiveProbe();
     this.#abortActiveAttribution();
+    this.#abortAllTrackedAttributions();
     this.#ctx = undefined;
-    this.#screenLocked = false;
-    this.#suspended = false;
     this.#dndActive = false;
     this.#activeCall = null;
     this.#excludedDetectedApp = null;
@@ -385,13 +468,25 @@ export class MeetingCallDetectorController implements Module {
    * Reversible lifecycle stop: removes all subscriptions, stops polling,
    * cancels active countdowns/auto-stops, and aborts in-flight probes and
    * attribution lookups without disposing the underlying platform probe.
+   * Preserves known lock/suspend pause flags until positively cleared by
+   * unlock/resume, and resets note context so restart requires fresh context.
    * When `dispose()` has already started, awaits that terminal shutdown.
    */
   stop(): Promise<void> {
     if (this.#disposed) {
       return this.#disposePromise ?? Promise.resolve();
     }
-    if (this.#stopPromise) return this.#stopPromise;
+    if (this.#startAbort) {
+      this.#startAbort.abort();
+    }
+    if (this.#stopPromise) {
+      const activeStop = this.#stopPromise;
+      const queuedStart = this.#startPromise;
+      return Promise.allSettled([
+        activeStop,
+        ...(queuedStart ? [queuedStart] : []),
+      ]).then(() => undefined);
+    }
 
     const run = this.#teardownRuntime("disabled", false).finally(() => {
       if (this.#stopPromise === run) {
@@ -419,6 +514,7 @@ export class MeetingCallDetectorController implements Module {
   ): Promise<void> {
     this.#started = false;
     this.#countdownAttemptSeq += 1;
+    this.#attributionGeneration += 1;
 
     const activeStart = this.#startPromise;
     const activeStop = disposeProbe ? this.#stopPromise : null;
@@ -433,21 +529,33 @@ export class MeetingCallDetectorController implements Module {
     this.#cancelAutoStopInternal(reason, false);
     this.#abortActiveProbe();
     this.#abortActiveAttribution();
+    this.#abortAllTrackedAttributions();
 
     const activeProbe = this.#activeProbePromise;
+    const attributionDrain = [...this.#trackedAttributionTasks].map(
+      (task) => task.settledPromise,
+    );
     await Promise.allSettled([
       ...(activeStop ? [activeStop] : []),
       ...(activeStart ? [activeStart] : []),
       ...(activeProbe ? [activeProbe] : []),
+      ...(attributionDrain.length > 0
+        ? [this.#drainAttributionCleanup(attributionDrain)]
+        : []),
       ...(disposeProbe ? [this.#probe.dispose()] : []),
     ]);
 
     this.#stopPolling();
     this.#clearSubscriptions();
     this.#ctx = undefined;
-    this.#screenLocked = false;
-    this.#suspended = false;
     this.#dndActive = false;
+    this.#windowMeetingRecordingActive = false;
+    this.#dictationActive = false;
+    this.#noteContext = {
+      meetingId: null,
+      isRecording: false,
+      isUnrecordedNote: false,
+    };
     this.#activeCall = null;
     this.#excludedDetectedApp = null;
     this.#monitoredRecordingCall = null;
@@ -458,6 +566,25 @@ export class MeetingCallDetectorController implements Module {
     if (disposeProbe || !this.#disposed) {
       this.#state = "disabled";
       this.#reason = disposeProbe ? "disposed" : reason;
+    }
+  }
+
+  async #drainAttributionCleanup(
+    tasks: readonly Promise<void>[],
+  ): Promise<void> {
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const boundedWait = new Promise<void>((resolve) => {
+      // Keep the 50ms drain timer referenced while dispose()/stop() is actively
+      // awaited so a hanging pre-fetch promise cannot leave an unsettled await;
+      // the timer is always cleared immediately once cooperative tasks settle.
+      drainTimer = setTimeout(resolve, ATTRIBUTION_TEARDOWN_DRAIN_MS);
+    });
+    try {
+      await Promise.race([Promise.allSettled(tasks), boundedWait]);
+    } finally {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+      }
     }
   }
 
@@ -553,9 +680,11 @@ export class MeetingCallDetectorController implements Module {
 
     if (!next.enabled) {
       this.#countdownAttemptSeq += 1;
+      this.#attributionGeneration += 1;
       this.#stopPolling();
       this.#abortActiveProbe();
       this.#abortActiveAttribution();
+      this.#abortAllTrackedAttributions();
       this.#cancelCountdownInternal("disabled", true);
       this.#cancelAutoStopInternal("disabled", true);
       this.#activeCall = null;
@@ -615,6 +744,26 @@ export class MeetingCallDetectorController implements Module {
       this.#reason = "app_excluded";
     }
 
+    if (this.#activeCall && !this.#hasMetDetectDelay(this.#activeCall)) {
+      if (this.#activeAttribution) {
+        this.#countdownAttemptSeq += 1;
+        this.#attributionGeneration += 1;
+        this.#abortActiveAttribution();
+      }
+      if (
+        !this.#activeCountdown &&
+        !this.#isSystemPaused() &&
+        !this.#isAnyRecordingActive() &&
+        !(next.respectDoNotDisturb && this.#dndActive) &&
+        !this.#isDictationBusy() &&
+        this.#skippedSessionId !== this.#activeCall.sessionId &&
+        this.#triggeredSessionId !== this.#activeCall.sessionId
+      ) {
+        this.#state = "debouncing";
+        this.#reason = "active_call_detected";
+      }
+    }
+
     if (!prev.enabled && next.enabled) {
       if (this.#isSystemPaused()) {
         this.#state = "suppressed";
@@ -628,7 +777,8 @@ export class MeetingCallDetectorController implements Module {
     } else if (
       this.#activeCall &&
       !this.#activeCountdown &&
-      !this.#isSystemPaused()
+      !this.#isSystemPaused() &&
+      this.#hasMetDetectDelay(this.#activeCall)
     ) {
       void this.#evaluateCurrentCallState();
     }
@@ -797,6 +947,7 @@ export class MeetingCallDetectorController implements Module {
       this.#capability.supported &&
       !this.#isSystemPaused() &&
       this.#activeCall &&
+      this.#noteContext === next &&
       next.isUnrecordedNote &&
       next.meetingId
     ) {
@@ -834,9 +985,7 @@ export class MeetingCallDetectorController implements Module {
       active.timer = undefined;
     }
 
-    const attribution = await this.#resolveAttribution(
-      active.abortController.signal,
-    );
+    const attribution = await this.#resolveAttribution(active.abortController);
 
     if (
       this.#disposed ||
@@ -1054,6 +1203,18 @@ export class MeetingCallDetectorController implements Module {
     active.abortController.abort();
   }
 
+  #abortAllTrackedAttributions(): void {
+    for (const task of [...this.#trackedAttributionTasks]) {
+      task.abortController.abort();
+    }
+  }
+
+  #hasMetDetectDelay(call: ActiveCallSession): boolean {
+    const requiredMs = this.#settings.detectDelaySeconds * 1_000;
+    const elapsedMs = Math.max(0, this.#now() - call.firstDetectedAtMs);
+    return elapsedMs >= requiredMs;
+  }
+
   #isAnyRecordingActive(): boolean {
     return (
       this.#noteContext.isRecording ||
@@ -1177,11 +1338,19 @@ export class MeetingCallDetectorController implements Module {
         this.#suspended = true;
       }
       this.#countdownAttemptSeq += 1;
+      this.#attributionGeneration += 1;
       this.#stopPolling();
       this.#abortActiveProbe();
       this.#abortActiveAttribution();
+      this.#abortAllTrackedAttributions();
       if (this.#activeCountdown) {
         this.#cancelCountdownInternal("screen_locked", true);
+      }
+      if (this.#activeAutoStop) {
+        // Cancel pending auto-stop grace timer across lock/suspend because
+        // polling is paused and a reconnected mic cannot be observed until
+        // unlock/resume; post-unlock requires a fresh negative probe + grace.
+        this.#cancelAutoStopInternal("disabled", true);
       }
       // Reset continuous call debounce across lock/suspend boundaries so
       // unlocking or resuming later requires a fresh uninterrupted delay window.
@@ -1190,8 +1359,7 @@ export class MeetingCallDetectorController implements Module {
       if (
         this.#started &&
         this.#settings.enabled &&
-        this.#capability.supported &&
-        !this.#activeAutoStop
+        this.#capability.supported
       ) {
         this.#state = "suppressed";
         this.#reason = "screen_locked";
@@ -1418,12 +1586,41 @@ export class MeetingCallDetectorController implements Module {
     // Eligible to start the 5-second countdown! Resolve transcription
     // destination honestly (fail-closed to "cloud" if unknown or cloud) with
     // an abort signal cancelled immediately on shutdown or state transitions.
-    this.#abortActiveAttribution();
+    // Reserve a monotonic generation BEFORE aborting any prior lookup so a
+    // synchronous abort listener re-entering reportMeetingNoteContext cannot
+    // be overwritten or orphaned by this outer frame.
+    const generation = ++this.#attributionGeneration;
     const attemptSeq = ++this.#countdownAttemptSeq;
     const expectedSessionId = call.sessionId;
     const expectedMeetingId = this.#noteContext.meetingId!;
+    this.#abortActiveAttribution();
+
+    if (
+      generation !== this.#attributionGeneration ||
+      attemptSeq !== this.#countdownAttemptSeq ||
+      this.#disposed ||
+      !this.#started ||
+      !this.#settings.enabled ||
+      !this.#capability.supported ||
+      this.#activeCountdown !== null ||
+      this.#isSystemPaused() ||
+      this.#isAnyRecordingActive() ||
+      this.#isDictationBusy() ||
+      (this.#settings.respectDoNotDisturb && this.#dndActive) ||
+      this.#activeCall?.sessionId !== expectedSessionId ||
+      isMeetingAppExcluded(this.#activeCall.app, this.#settings.excludedApps) ||
+      !this.#noteContext.isUnrecordedNote ||
+      this.#noteContext.meetingId !== expectedMeetingId ||
+      this.#skippedSessionId === expectedSessionId ||
+      this.#triggeredSessionId === expectedSessionId ||
+      !this.#hasMetDetectDelay(this.#activeCall)
+    ) {
+      return;
+    }
+
     const abortController = new AbortController();
     const lookup: ActiveAttributionLookup = {
+      generation,
       abortController,
       sessionId: expectedSessionId,
       meetingId: expectedMeetingId,
@@ -1432,7 +1629,7 @@ export class MeetingCallDetectorController implements Module {
 
     let attribution: ResolvedTranscriptionAttribution;
     try {
-      attribution = await this.#resolveAttribution(abortController.signal);
+      attribution = await this.#resolveAttribution(abortController);
     } finally {
       if (this.#activeAttribution === lookup) {
         this.#activeAttribution = null;
@@ -1443,6 +1640,7 @@ export class MeetingCallDetectorController implements Module {
     if (
       this.#disposed ||
       !this.#started ||
+      generation !== this.#attributionGeneration ||
       abortController.signal.aborted ||
       attemptSeq !== this.#countdownAttemptSeq ||
       !this.#settings.enabled ||
@@ -1457,7 +1655,8 @@ export class MeetingCallDetectorController implements Module {
       !this.#noteContext.isUnrecordedNote ||
       this.#noteContext.meetingId !== expectedMeetingId ||
       this.#skippedSessionId === expectedSessionId ||
-      this.#triggeredSessionId === expectedSessionId
+      this.#triggeredSessionId === expectedSessionId ||
+      !this.#hasMetDetectDelay(this.#activeCall)
     ) {
       return;
     }
@@ -1602,13 +1801,38 @@ export class MeetingCallDetectorController implements Module {
   }
 
   async #resolveAttribution(
-    signal?: AbortSignal,
+    abortController?: AbortController,
   ): Promise<ResolvedTranscriptionAttribution> {
     let mainRoute: ResolvedTranscriptionAttribution | null = null;
     const hasMainResolver = Boolean(this.#resolveTranscriptionRoute);
+    const signal = abortController?.signal;
     if (this.#resolveTranscriptionRoute && !signal?.aborted) {
+      let rawPromise: Promise<ResolvedTranscriptionAttribution | null>;
       try {
-        mainRoute = await this.#resolveTranscriptionRoute(signal);
+        rawPromise = Promise.resolve(this.#resolveTranscriptionRoute(signal));
+      } catch (error) {
+        rawPromise = Promise.reject(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+      let trackedTask: TrackedAttributionTask | undefined;
+      if (abortController) {
+        const settledPromise = rawPromise
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+          .finally(() => {
+            if (trackedTask) {
+              this.#trackedAttributionTasks.delete(trackedTask);
+            }
+          });
+        trackedTask = { abortController, settledPromise };
+        this.#trackedAttributionTasks.add(trackedTask);
+      }
+      try {
+        const outcome = await raceWithAbort(rawPromise, signal);
+        mainRoute = outcome.aborted ? null : outcome.value;
       } catch {
         // Fail closed on resolver errors.
         mainRoute = null;
@@ -1629,6 +1853,7 @@ export class MeetingCallDetectorController implements Module {
   async #tickCountdown(active: ActiveCountdown): Promise<void> {
     if (
       this.#disposed ||
+      !this.#started ||
       this.#activeCountdown !== active ||
       active.actionInFlight
     ) {
@@ -1643,12 +1868,11 @@ export class MeetingCallDetectorController implements Module {
 
     // Revalidate live transcription destination before emitting EVERY tick
     // AND before emitting `auto_capture_triggered` at countdown completion.
-    const attribution = await this.#resolveAttribution(
-      active.abortController.signal,
-    );
+    const attribution = await this.#resolveAttribution(active.abortController);
 
     if (
       this.#disposed ||
+      !this.#started ||
       this.#activeCountdown !== active ||
       active.actionInFlight ||
       active.abortController.signal.aborted
@@ -1789,7 +2013,15 @@ export class MeetingCallDetectorController implements Module {
 
   #tickAutoStop(): void {
     const pending = this.#activeAutoStop;
-    if (!pending || this.#disposed) return;
+    if (!pending || this.#disposed || !this.#started) return;
+
+    if (this.#isSystemPaused()) {
+      this.#cancelAutoStopInternal("disabled", true);
+      this.#state = "suppressed";
+      this.#reason = "screen_locked";
+      this.#emitState();
+      return;
+    }
 
     if (!this.#settings.enabled || !this.#settings.autoStopOnCallEnd) {
       this.#cancelAutoStopInternal("disabled", true);

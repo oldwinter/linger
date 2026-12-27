@@ -1758,4 +1758,755 @@ describe("MeetingCallDetectorController state machine", () => {
       expect(disposeProbe).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("preserves lock-screen/suspend pause state and clears stale note context across stop() -> start()", async () => {
+    vi.useFakeTimers();
+    const h = createHarness({
+      initialProbe: {
+        micActive: true,
+        activeApps: [ZOOM],
+        dndActive: false,
+        rawClientCount: 1,
+      },
+      resolveTranscriptionRoute: async () => ({
+        destination: "local",
+        providerLabel: "Local ASR (SenseVoice)",
+      }),
+    });
+
+    await h.host.start();
+    await h.controller.reportMeetingNoteContext({
+      meetingId: "note-stale-before-stop",
+      isRecording: false,
+      isUnrecordedNote: true,
+      transcriptionDestination: "local",
+    });
+    h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+
+    // Lock + suspend, then stop() -> start() WITHOUT unlock/resume.
+    h.emitScreen("lock-screen");
+    h.emitScreen("suspend");
+    await h.controller.stop();
+
+    const pollsBeforeRestart = h.probeFn.mock.calls.length;
+    await h.controller.start(h.host.ctx);
+
+    expect(h.controller.getState().screenLocked).toBe(true);
+    expect(h.controller.getState().state).toBe("suppressed");
+    expect(h.controller.getState().reason).toBe("screen_locked");
+    expect(h.controller.getState().isUnrecordedNote).toBe(false);
+    expect(h.controller.getState().meetingId).toBeNull();
+
+    // Still locked/suspended: 0 polls, 0 countdowns, 0 auto_capture_triggered.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.probeFn.mock.calls.length - pollsBeforeRestart).toBe(0);
+    expect(h.events.filter((e) => e.kind === "countdown_started")).toHaveLength(
+      0,
+    );
+    expect(
+      h.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+
+    // Resume alone keeps screen locked -> still 0 polls.
+    h.emitScreen("resume");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.probeFn.mock.calls.length - pollsBeforeRestart).toBe(0);
+
+    // Unlock -> polling resumes, mic active past 5s, but stale note context was cleared!
+    h.emitScreen("unlock-screen");
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(h.probeFn.mock.calls.length - pollsBeforeRestart).toBeGreaterThan(0);
+    expect(h.events.filter((e) => e.kind === "countdown_started")).toHaveLength(
+      0,
+    );
+    expect(
+      h.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+
+    // Fresh reportMeetingNoteContext after restart now triggers countdown cleanly.
+    await h.controller.reportMeetingNoteContext({
+      meetingId: "note-fresh-after-restart",
+      isRecording: false,
+      isUnrecordedNote: true,
+      transcriptionDestination: "local",
+    });
+    expect(h.controller.getState().state).toBe("countdown");
+    expect(h.controller.getState().meetingId).toBe("note-fresh-after-restart");
+
+    await h.controller.dispose();
+  });
+
+  it("cancels pending auto-stop grace timer on lock-screen/suspend and requires fresh negative probe and full grace after unlock", async () => {
+    vi.useFakeTimers();
+
+    for (const pauseEvent of ["lock-screen", "suspend"] as const) {
+      const resumeEvent =
+        pauseEvent === "lock-screen" ? "unlock-screen" : "resume";
+      const h = createHarness();
+      await h.host.start();
+      h.controller.updateSettings({
+        enabled: true,
+        detectDelaySeconds: 5,
+        autoStopOnCallEnd: true,
+        autoStopGraceSeconds: 10,
+      });
+
+      await h.controller.reportMeetingNoteContext({
+        meetingId: `meeting-autostop-${pauseEvent}`,
+        isRecording: true,
+        isUnrecordedNote: false,
+      });
+      h.setProbe({
+        micActive: true,
+        activeApps: [ZOOM],
+        dndActive: false,
+        rawClientCount: 1,
+      });
+      await h.controller.pollNow();
+      expect(h.controller.getState().state).toBe("recording_monitored");
+
+      // Mic drops -> starts 10s auto-stop grace timer; advance 5s (5s remaining).
+      h.setProbe({
+        micActive: false,
+        activeApps: [],
+        dndActive: false,
+        rawClientCount: 0,
+      });
+      await h.controller.pollNow();
+      expect(h.controller.getState().state).toBe("auto_stop_pending");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBe(5);
+
+      // Pause event MUST cancel pending auto-stop grace timer immediately!
+      h.emitScreen(pauseEvent);
+      expect(h.controller.getState().state).toBe("suppressed");
+      expect(h.controller.getState().reason).toBe("screen_locked");
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBeNull();
+      expect(h.events.some((e) => e.kind === "auto_stop_cancelled")).toBe(true);
+
+      // Advance 20s while paused -> 0 polls and 0 false auto_stop_triggered!
+      const pollsAtPause = h.probeFn.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(h.probeFn.mock.calls.length - pollsAtPause).toBe(0);
+      expect(
+        h.events.filter((e) => e.kind === "auto_stop_triggered"),
+      ).toHaveLength(0);
+
+      // Unlock/resume: before any post-unlock negative probe, auto-stop has NOT restarted.
+      h.emitScreen(resumeEvent);
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBeNull();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBeNull();
+      expect(
+        h.events.filter((e) => e.kind === "auto_stop_triggered"),
+      ).toHaveLength(0);
+
+      // Fresh negative mic probe after unlock restarts a FULL fresh 10s grace window.
+      await h.controller.pollNow();
+      expect(h.controller.getState().state).toBe("auto_stop_pending");
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBe(10);
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(h.controller.getState().autoStopGraceRemainingSeconds).toBe(1);
+      expect(
+        h.events.filter((e) => e.kind === "auto_stop_triggered"),
+      ).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(
+        h.events.filter((e) => e.kind === "auto_stop_triggered"),
+      ).toHaveLength(1);
+
+      await h.controller.dispose();
+    }
+  });
+
+  it("bounds dispose() on hanging pre-fetch getSessionCookie() and drains note-triggered, startNow, and tickCountdown abort cleanups", async () => {
+    // 1. Real DefaultGlobalDictationAsrClient with a permanently hanging getSessionCookie() before fetch().
+    {
+      let cookieRequested!: () => void;
+      const cookieStarted = new Promise<void>((r) => {
+        cookieRequested = r;
+      });
+      const asrClient = new DefaultGlobalDictationAsrClient({
+        getServerUrl: () => "https://linger.example.test",
+        getTenantId: () => "tenant-cookie-hang",
+        getSessionCookie: () => {
+          cookieRequested();
+          return new Promise<string | undefined>(() => {
+            // Intentionally never settles.
+          });
+        },
+        isAirgapEnabled: () => false,
+        discoverLocalSidecar: () => null,
+      });
+
+      let nowMs = 1_000_000;
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          }),
+          dispose: async () => undefined,
+        },
+        resolveTranscriptionRoute: async (signal) => {
+          const route = await asrClient.resolveRoute(signal);
+          return {
+            destination: route.transcriptionDestination,
+            providerLabel: route.providerLabel,
+          };
+        },
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+      });
+      const host = new ModuleHost([controller], { config, log, bus });
+      await host.start();
+      await controller.reportMeetingNoteContext({
+        meetingId: "note-cookie-hang",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+      await controller.pollNow();
+      nowMs += 5_000;
+      const pollPromise = controller.pollNow();
+      await cookieStarted;
+
+      const t0 = performance.now();
+      await controller.dispose();
+      const disposeMs = performance.now() - t0;
+      await pollPromise;
+
+      expect(disposeMs).toBeLessThan(200);
+      expect(controller.getState().countdown).toBeNull();
+    }
+
+    // 2. Cooperative async abort cleanup drains before dispose() returns across
+    // note-triggered lookup, startNow(), and tickCountdown().
+    for (const source of [
+      "note_context",
+      "start_now",
+      "tick_countdown",
+    ] as const) {
+      let lookupCount = 0;
+      let cleanupSettled = false;
+      let lookupStarted!: () => void;
+      let startedPromise = new Promise<void>((r) => {
+        lookupStarted = r;
+      });
+      const resetBarrier = (): void => {
+        startedPromise = new Promise<void>((r) => {
+          lookupStarted = r;
+        });
+      };
+
+      let nowMs = 2_000_000;
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          }),
+          dispose: async () => undefined,
+        },
+        resolveTranscriptionRoute: (signal) => {
+          lookupCount += 1;
+          if (source !== "note_context" && lookupCount === 1) {
+            return Promise.resolve({
+              destination: "local" as const,
+              providerLabel: "Local ASR",
+            });
+          }
+          lookupStarted();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                setTimeout(() => {
+                  cleanupSettled = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                }, 15);
+              },
+              { once: true },
+            );
+          });
+        },
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+      });
+      const host = new ModuleHost([controller], { config, log, bus });
+      await host.start();
+      controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+
+      if (source === "note_context") {
+        // Call passes detectDelaySeconds while no unrecorded note is open, so poll settles first.
+        await controller.pollNow();
+        nowMs += 5_000;
+        await controller.pollNow();
+        // Now note context alone triggers the attribution lookup (no poll in flight!).
+        const notePromise = controller.reportMeetingNoteContext({
+          meetingId: "note-direct-drain",
+          isRecording: false,
+          isUnrecordedNote: true,
+        });
+        await startedPromise;
+        expect(cleanupSettled).toBe(false);
+        await controller.dispose();
+        expect(cleanupSettled).toBe(true);
+        await notePromise;
+      } else if (source === "start_now") {
+        await controller.reportMeetingNoteContext({
+          meetingId: "note-startnow-drain",
+          isRecording: false,
+          isUnrecordedNote: true,
+        });
+        await controller.pollNow();
+        nowMs += 5_000;
+        await controller.pollNow();
+        const cdId = controller.getState().countdown!.countdownId;
+        resetBarrier();
+        const startNowPromise = controller.startNow(cdId);
+        await startedPromise;
+        expect(cleanupSettled).toBe(false);
+        await controller.dispose();
+        expect(cleanupSettled).toBe(true);
+        expect((await startNowPromise).ok).toBe(false);
+      } else {
+        await controller.reportMeetingNoteContext({
+          meetingId: "note-tick-drain",
+          isRecording: false,
+          isUnrecordedNote: true,
+        });
+        await controller.pollNow();
+        nowMs += 5_000;
+        await controller.pollNow();
+        resetBarrier();
+        // Wait for the real 1_000ms countdown tick to enter attribution lookup.
+        await startedPromise;
+        expect(cleanupSettled).toBe(false);
+        await controller.dispose();
+        expect(cleanupSettled).toBe(true);
+      }
+    }
+  });
+
+  it("prevents synchronous abort listener re-entering reportMeetingNoteContext from orphaning live attribution signals", async () => {
+    for (const termination of ["lock-screen", "dispose"] as const) {
+      const capturedSignals: AbortSignal[] = [];
+      let reentered = false;
+      let nowMs = 3_000_000;
+      const screenListeners = new Set<
+        (event: "lock-screen" | "unlock-screen" | "suspend" | "resume") => void
+      >();
+
+      const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+      const bus = new EventBus();
+      const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const controller = new MeetingCallDetectorController({
+        probe: {
+          platform: "linux",
+          getCapability: async () => ({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          }),
+          probe: async () => ({
+            micActive: true,
+            activeApps: [ZOOM],
+            dndActive: false,
+            rawClientCount: 1,
+          }),
+          dispose: async () => undefined,
+        },
+        screenMonitor: {
+          subscribe: (listener) => {
+            screenListeners.add(listener);
+            return () => screenListeners.delete(listener);
+          },
+        },
+        resolveTranscriptionRoute: (signal) => {
+          if (signal) {
+            capturedSignals.push(signal);
+            if (!reentered) {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  if (reentered) return;
+                  reentered = true;
+                  void controller.reportMeetingNoteContext({
+                    meetingId: "note-reentrant",
+                    isRecording: false,
+                    isUnrecordedNote: true,
+                  });
+                },
+                { once: true },
+              );
+            }
+          }
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        },
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+      });
+      const host = new ModuleHost([controller], { config, log, bus });
+      await host.start();
+      await controller.reportMeetingNoteContext({
+        meetingId: "note-initial",
+        isRecording: false,
+        isUnrecordedNote: true,
+      });
+      controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+      await controller.pollNow();
+      nowMs += 5_000;
+
+      // Start lookup #1 (note-initial).
+      const poll1 = controller.pollNow();
+      await vi.waitFor(() => expect(capturedSignals).toHaveLength(1));
+
+      // Trigger outer #evaluateCurrentCallState() which aborts lookup #1 ->
+      // synchronous abort listener re-enters reportMeetingNoteContext(note-reentrant) -> lookup #2!
+      controller.updateSettings({ respectDoNotDisturb: false });
+      await vi.waitFor(() =>
+        expect(capturedSignals.length).toBeGreaterThanOrEqual(2),
+      );
+      expect(capturedSignals[0]!.aborted).toBe(true);
+      const innerSignal = capturedSignals[capturedSignals.length - 1]!;
+      expect(innerSignal.aborted).toBe(false);
+
+      if (termination === "lock-screen") {
+        for (const listener of screenListeners) listener("lock-screen");
+      } else {
+        await controller.dispose();
+      }
+
+      // Every single attribution signal (including the re-entrant inner one) MUST be aborted!
+      expect(capturedSignals.every((s) => s.aborted)).toBe(true);
+      await poll1;
+      await controller.dispose();
+    }
+  });
+
+  it("rolls back all 5 subscriptions and skips polling when ctx.signal aborts synchronously inside initial state callback", async () => {
+    vi.useFakeTimers();
+    let activeSubscriptions = 0;
+    const bus = new EventBus();
+    const origOn = bus.on.bind(bus);
+    bus.on = <K extends keyof BusEvents>(
+      event: K,
+      listener: (...args: BusEvents[K]) => void,
+    ) => {
+      const off = origOn(event, listener);
+      if (
+        event === "meeting-recording.changed" ||
+        event === "global-dictation.changed"
+      ) {
+        activeSubscriptions += 1;
+      }
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        if (
+          event === "meeting-recording.changed" ||
+          event === "global-dictation.changed"
+        ) {
+          activeSubscriptions -= 1;
+        }
+        off();
+      };
+    };
+
+    const trackMonitor = () => {
+      activeSubscriptions += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        activeSubscriptions -= 1;
+      };
+    };
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
+      meetingCallDetector: {
+        enabled: true,
+        detectDelaySeconds: 15,
+        excludedApps: [],
+        autoStopOnCallEnd: false,
+        autoStopGraceSeconds: 10,
+        respectDoNotDisturb: true,
+      },
+    });
+    const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const probeFn = vi.fn(async () => ({
+      micActive: false,
+      activeApps: [],
+      dndActive: false,
+      rawClientCount: 0,
+    }));
+
+    const controller = new MeetingCallDetectorController({
+      probe: {
+        platform: "linux",
+        getCapability: async () => ({
+          supported: true,
+          platform: "linux",
+          mode: "linux_pipewire_pulse_probe",
+        }),
+        probe: probeFn,
+        dispose: async () => undefined,
+      },
+      screenMonitor: { subscribe: trackMonitor },
+      recordingMonitor: {
+        isMeetingRecordingActive: () => false,
+        subscribe: trackMonitor,
+      },
+      dictationMonitor: {
+        isGlobalDictationActive: () => false,
+        subscribe: trackMonitor,
+      },
+      pollIntervalMs: 2_000,
+    });
+
+    const ac = new AbortController();
+    let abortedInCallback = false;
+    controller.subscribeState(() => {
+      if (!abortedInCallback) {
+        abortedInCallback = true;
+        ac.abort();
+      }
+    });
+
+    await controller.start({
+      config,
+      log,
+      bus,
+      signal: ac.signal,
+      get: () => {
+        throw new Error("Unused");
+      },
+    });
+
+    expect(abortedInCallback).toBe(true);
+    expect(activeSubscriptions).toBe(0);
+    expect(controller.getState().state).toBe("disabled");
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(probeFn).not.toHaveBeenCalled();
+  });
+
+  it("queues a subsequent start() behind an in-flight stop() instead of coalescing onto a cancelled start()", async () => {
+    let activeSubscriptions = 0;
+    const bus = new EventBus();
+    const origOn = bus.on.bind(bus);
+    bus.on = <K extends keyof BusEvents>(
+      event: K,
+      listener: (...args: BusEvents[K]) => void,
+    ) => {
+      const off = origOn(event, listener);
+      if (
+        event === "meeting-recording.changed" ||
+        event === "global-dictation.changed"
+      ) {
+        activeSubscriptions += 1;
+      }
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        if (
+          event === "meeting-recording.changed" ||
+          event === "global-dictation.changed"
+        ) {
+          activeSubscriptions -= 1;
+        }
+        off();
+      };
+    };
+    const trackMonitor = () => {
+      activeSubscriptions += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        activeSubscriptions -= 1;
+      };
+    };
+
+    let capCall = 0;
+    const probeFn = vi.fn(async () => ({
+      micActive: true,
+      activeApps: [ZOOM],
+      dndActive: false,
+      rawClientCount: 1,
+    }));
+    const controller = new MeetingCallDetectorController({
+      probe: {
+        platform: "linux",
+        getCapability: (signal) => {
+          capCall += 1;
+          if (capCall === 1) {
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => reject(new CallProbeAbortedError()),
+                { once: true },
+              );
+            });
+          }
+          return Promise.resolve({
+            supported: true,
+            platform: "linux",
+            mode: "linux_pipewire_pulse_probe",
+          });
+        },
+        probe: probeFn,
+        dispose: async () => undefined,
+      },
+      screenMonitor: { subscribe: trackMonitor },
+      recordingMonitor: {
+        isMeetingRecordingActive: () => false,
+        subscribe: trackMonitor,
+      },
+      dictationMonitor: {
+        isGlobalDictationActive: () => false,
+        subscribe: trackMonitor,
+      },
+      pollIntervalMs: 60_000,
+    });
+
+    const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+    const log: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const ctx: ModuleContext = {
+      config,
+      log,
+      bus,
+      get: () => {
+        throw new Error("Unused");
+      },
+    };
+
+    // Start -> stop mid-capability -> immediate start synchronously.
+    const p1 = controller.start(ctx);
+    const pStop = controller.stop();
+    const p2 = controller.start(ctx);
+    expect(p2).not.toBe(p1);
+
+    await Promise.all([p1, pStop, p2]);
+    expect(capCall).toBe(2);
+    expect(activeSubscriptions).toBe(5);
+    expect(controller.getCapability().supported).toBe(true);
+
+    controller.updateSettings({ enabled: true, detectDelaySeconds: 15 });
+    const snapshot = await controller.pollNow();
+    expect(snapshot.state).toBe("debouncing");
+    expect(snapshot.detected_app?.id).toBe("zoom");
+
+    await controller.dispose();
+    expect(activeSubscriptions).toBe(0);
+  });
+
+  it("aborts in-flight attribution and returns to debouncing when detectDelaySeconds increases during lookup", async () => {
+    vi.useFakeTimers();
+    const capturedSignals: AbortSignal[] = [];
+    let allowResolve = false;
+
+    const h = createHarness({
+      initialProbe: {
+        micActive: true,
+        activeApps: [ZOOM],
+        dndActive: false,
+        rawClientCount: 1,
+      },
+      resolveTranscriptionRoute: (signal) => {
+        if (signal) capturedSignals.push(signal);
+        if (allowResolve) {
+          return Promise.resolve({
+            destination: "local" as const,
+            providerLabel: "Local ASR",
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    await h.host.start();
+    await h.controller.reportMeetingNoteContext({
+      meetingId: "note-delay-increase",
+      isRecording: false,
+      isUnrecordedNote: true,
+    });
+    h.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("debouncing");
+
+    // Advance 5s and enter attribution lookup.
+    await vi.advanceTimersByTimeAsync(5_000);
+    const pollAt5s = h.controller.pollNow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(capturedSignals).toHaveLength(1);
+    expect(capturedSignals[0]!.aborted).toBe(false);
+
+    // Increase detectDelaySeconds 5 -> 60s while attribution lookup is in flight.
+    h.controller.updateSettings({ detectDelaySeconds: 60 });
+    expect(capturedSignals[0]!.aborted).toBe(true);
+
+    await pollAt5s;
+    expect(h.controller.getState().state).toBe("debouncing");
+    expect(h.controller.getState().countdown).toBeNull();
+    expect(h.events.filter((e) => e.kind === "countdown_started")).toHaveLength(
+      0,
+    );
+
+    // At 59s total (54s more): still debouncing even with fast attribution enabled.
+    allowResolve = true;
+    await vi.advanceTimersByTimeAsync(54_000);
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("debouncing");
+    expect(h.controller.getState().countdown).toBeNull();
+
+    // At 60s total (1s more): now enters countdown cleanly.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await h.controller.pollNow();
+    expect(h.controller.getState().state).toBe("countdown");
+    expect(h.controller.getState().countdown_seconds).toBe(5);
+
+    await h.controller.dispose();
+  });
 });
