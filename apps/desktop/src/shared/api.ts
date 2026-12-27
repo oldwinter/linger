@@ -152,6 +152,11 @@ import {
 export * from "./power-awake-api.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
+import {
+  GLOBAL_DICTATION_IPC,
+  type DesktopGlobalDictationApi,
+} from "./global-dictation-api.js";
+export * from "./global-dictation-api.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -1162,6 +1167,7 @@ export interface LingerDesktopApi {
   readonly haptics?: DesktopHapticsApi;
   readonly powerAwake?: DesktopPowerAwakeApi;
   readonly soulGrowth?: import("./soul-growth-lingerx.js").DesktopSoulGrowthApi;
+  readonly globalDictation?: DesktopGlobalDictationApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1614,6 +1620,7 @@ export const IPC = {
   ...DOCK_VISIBILITY_IPC,
   ...HAPTICS_IPC,
   ...POWER_AWAKE_IPC,
+  ...GLOBAL_DICTATION_IPC,
   setupTelemetryState: "setup-telemetry.state",
   setupTelemetryRespond: "setup-telemetry.respond",
 } as const;

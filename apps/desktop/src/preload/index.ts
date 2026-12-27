@@ -21,6 +21,7 @@ import {
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DockVisibilityStateSnapshot,
+  type GlobalDictationStateSnapshot,
   type HapticsStateSnapshot,
   type IMessageStatus,
   type LingerDesktopApi,
@@ -849,6 +850,35 @@ const api: LingerDesktopApi = {
     },
   },
   soulGrowth: createSoulGrowthPreloadApi(ipcRenderer),
+  globalDictation: {
+    getSettings: () => ipcRenderer.invoke(IPC.globalDictationGetSettings),
+    updateSettings: (patch) =>
+      ipcRenderer.invoke(IPC.globalDictationUpdateSettings, patch),
+    getState: () => ipcRenderer.invoke(IPC.globalDictationGetState),
+    subscribeState: (listener) => {
+      const handler = (
+        _event: unknown,
+        state: GlobalDictationStateSnapshot,
+      ): void => listener(state);
+      ipcRenderer.on(IPC.globalDictationStateEvent, handler);
+      return () => {
+        ipcRenderer.off(IPC.globalDictationStateEvent, handler);
+      };
+    },
+    startTestSession: () =>
+      ipcRenderer.invoke(IPC.globalDictationStartTestSession),
+    stopTestSession: () =>
+      ipcRenderer.invoke(IPC.globalDictationStopTestSession),
+    cancelSession: () => ipcRenderer.invoke(IPC.globalDictationCancelSession),
+    copyLastDictation: () =>
+      ipcRenderer.invoke(IPC.globalDictationCopyLastDictation),
+    clearLastDictation: () =>
+      ipcRenderer.invoke(IPC.globalDictationClearLastDictation),
+    openAccessibilitySettings: () =>
+      ipcRenderer.invoke(IPC.globalDictationOpenAccessibilitySettings),
+    setPreviewExpanded: (expanded) =>
+      ipcRenderer.invoke(IPC.globalDictationSetPreviewExpanded, expanded),
+  },
 };
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
