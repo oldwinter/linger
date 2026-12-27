@@ -174,6 +174,71 @@ func (s *localActivity) control(owner string, input api.NetworkActivityControl, 
 	return true
 }
 
+func (a *App) canParticipateInRooms(ctx context.Context, owner string, roomIDs []string) map[string]bool {
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(roomIDs))
+	seen := make(map[string]struct{}, len(roomIDs))
+	for _, room := range roomIDs {
+		if room == "" {
+			continue
+		}
+		if _, dup := seen[room]; dup {
+			continue
+		}
+		seen[room] = struct{}{}
+		unique = append(unique, room)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	if a.roomParticipationLookup != nil {
+		return a.roomParticipationLookup(ctx, owner, unique)
+	}
+	if a.collaboration == nil {
+		return nil
+	}
+	return a.collaboration.CanParticipateInRooms(ctx, owner, unique)
+}
+
+func collectNetworkActivityRooms(
+	ownerEvents, unscopedAppEvents, deviceEvents, nodeEvents, pending []networkactivity.Event,
+) []string {
+	seen := make(map[string]struct{})
+	rooms := make([]string, 0)
+	add := func(room string) {
+		if room == "" {
+			return
+		}
+		if _, dup := seen[room]; dup {
+			return
+		}
+		seen[room] = struct{}{}
+		rooms = append(rooms, room)
+	}
+	for _, e := range ownerEvents {
+		add(e.Room)
+	}
+	for _, e := range unscopedAppEvents {
+		if e.Reason == networkactivity.ReasonBlockedByAirgap {
+			add(e.Room)
+		}
+	}
+	for _, e := range deviceEvents {
+		if e.Reason == networkactivity.ReasonBlockedByAirgap {
+			add(e.Room)
+		}
+	}
+	for _, e := range nodeEvents {
+		add(e.Room)
+	}
+	for _, e := range pending {
+		add(e.Room)
+	}
+	return rooms
+}
+
 func (a *App) networkActivity(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	if !localDisplay(c.Request) {
@@ -181,15 +246,16 @@ func (a *App) networkActivity(c *gin.Context) {
 		return
 	}
 	owner := currentPrincipal(c).Session.AccountID
-	rooms := map[string]bool{"": true}
-	visible := func(room string) bool {
-		if ok, found := rooms[room]; found {
-			return ok
-		}
-		rooms[room] = a.collaboration.CanParticipateInRoom(c.Request.Context(), owner, room)
-		return rooms[room]
-	}
 	if c.Request.Method == http.MethodPost {
+		rooms := map[string]bool{"": true}
+		visible := func(room string) bool {
+			if ok, found := rooms[room]; found {
+				return ok
+			}
+			allowed := a.canParticipateInRooms(c.Request.Context(), owner, []string{room})
+			rooms[room] = allowed[room]
+			return rooms[room]
+		}
 		var input api.NetworkActivityControl
 		if decodeJSON(c, &input) != nil || !a.activity.control(owner, input, visible) {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or expired network decision")
@@ -204,20 +270,27 @@ func (a *App) networkActivity(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	filter := func(events []networkactivity.Event) []networkactivity.Event {
-		kept := events[:0]
-		for _, e := range events {
-			if visible(e.Room) {
-				kept = append(kept, e)
-			}
-		}
-		return kept
-	}
+
 	pending, confirm := a.activity.snapshot(owner)
-	events := filter(a.activity.ledger.Snapshot(owner))
-	seen := make(map[string]struct{}, len(events))
-	for _, e := range events {
+	ownerEvents := a.activity.ledger.Snapshot(owner)
+	unscopedAppEvents := a.activity.ledger.Snapshot("")
+	deviceEvents := networkactivity.Device.Snapshot("")
+	_, _, nodeEvents := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodGet, nil)
+
+	roomIDs := collectNetworkActivityRooms(ownerEvents, unscopedAppEvents, deviceEvents, nodeEvents, pending)
+	allowedRooms := a.canParticipateInRooms(c.Request.Context(), owner, roomIDs)
+	visible := func(room string) bool {
+		return room == "" || allowedRooms[room]
+	}
+
+	events := make([]networkactivity.Event, 0, len(ownerEvents)+len(nodeEvents))
+	seen := make(map[string]struct{}, len(ownerEvents))
+	for _, e := range ownerEvents {
+		if !visible(e.Room) {
+			continue
+		}
 		seen[e.ID] = struct{}{}
+		events = append(events, e)
 	}
 	appendBlocked := func(source []networkactivity.Event) {
 		for _, e := range source {
@@ -234,10 +307,18 @@ func (a *App) networkActivity(c *gin.Context) {
 	// Include unscoped process-level blocked_by_airgap records (from both the
 	// App ledger and package-global Device ledger used by standalone helpers)
 	// plus Node Services blocked events on this local computer.
-	appendBlocked(a.activity.ledger.Snapshot(""))
-	appendBlocked(networkactivity.Device.Snapshot(""))
-	if _, _, nodeEvents := a.syncNodeServicesAirgap(c.Request.Context(), http.MethodGet, nil); len(nodeEvents) > 0 {
-		events = append(events, filter(nodeEvents)...)
+	appendBlocked(unscopedAppEvents)
+	appendBlocked(deviceEvents)
+	for _, e := range nodeEvents {
+		if visible(e.Room) {
+			events = append(events, e)
+		}
 	}
-	c.JSON(http.StatusOK, gin.H{"events": events, "pending": filter(pending), "confirm": confirm})
+	filteredPending := make([]networkactivity.Event, 0, len(pending))
+	for _, e := range pending {
+		if visible(e.Room) {
+			filteredPending = append(filteredPending, e)
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"events": events, "pending": filteredPending, "confirm": confirm})
 }

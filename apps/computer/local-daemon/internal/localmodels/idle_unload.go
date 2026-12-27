@@ -504,6 +504,15 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
 			active.cancel()
 			delete(l.prefixWarmups, id)
+			if retry, hasRetry := l.prefixWarmupRetries[id]; hasRetry && retry.fp == active.fp && retry.attempts <= l.prefixWarmupRetryLimit() {
+				if retry.timer != nil {
+					retry.timer.Stop()
+					retry.timer = nil
+				}
+				retry.awaitingIdle = true
+				retry.stopGen = l.stopGen
+				l.prefixWarmupRetries[id] = retry
+			}
 		}
 		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
 	}
@@ -521,6 +530,8 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		once.Do(func() {
 			releasePrefetchPreemption()
 			var deferred []deferredEngineUpgradeLaunch
+			var retrySnap *wire.LocalModelsSnapshot
+			var retryStopGen uint64
 			l.mu.Lock()
 			for _, id := range leased {
 				current := l.activity[id]
@@ -538,10 +549,21 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
 							deferred = append(deferred, *launch)
 						}
+					} else if l.takeIdleDeferredPrefixWarmupRetryLocked(id) && retrySnap == nil {
+						copied := cloneSnapshot(*l.current)
+						retrySnap = &copied
+						retryStopGen = l.stopGen
+						l.wg.Add(1)
 					}
 				}
 			}
 			l.mu.Unlock()
+			if retrySnap != nil {
+				go func(snap wire.LocalModelsSnapshot, stopGen uint64) {
+					defer l.wg.Done()
+					l.reconcilePrefixWarmups(&snap, stopGen)
+				}(*retrySnap, retryStopGen)
+			}
 			for _, item := range deferred {
 				if item.overlayID != 0 {
 					l.publishEngineUpgradeSnapshot(true)

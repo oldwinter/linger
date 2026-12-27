@@ -8,6 +8,7 @@ import { useState } from "react";
 
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { Icon } from "@/components/ui/icon";
+import { shellDeclutterMessages as sm } from "@/i18n/shell-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -92,7 +93,7 @@ export function StarterCards({
       index: 2,
       icon: Message01Icon,
       title: t(m.starterChatTitle),
-      description: t(m.starterChatDesc),
+      description: t(sm.starterChatDesc),
       onClick: () => onFillPrompt(),
     },
   ];

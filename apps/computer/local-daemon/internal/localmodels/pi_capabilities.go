@@ -94,6 +94,7 @@ type PiModelBinding struct {
 	CatalogWindow        int
 	LoadedWindow         int
 	RoomWarmup           bool
+	DirectOMLXWarmup     bool
 	PromptExceedsContext func(context.Context, string, string) bool
 }
 
@@ -190,6 +191,8 @@ func (l *Library) piBindingLocked(norm string) (PiModelBinding, bool) {
 			} else if isOMLXOrMLXEngine(row.Engine) || l.backendHandlesRowLocked(*row) {
 				if engine := l.rowEngineLocked(*row); engine != "" {
 					b.Engine = engine
+					// Only a loaded direct backend may prefill without a Kit plan.
+					b.DirectOMLXWarmup = row.State == "loaded" && isOMLXOrMLXEngine(engine)
 				}
 				if l.backendSupportsNativeJSONSchemaLocked(*row) || EngineSupportsNativeJSONSchema(row.Engine) {
 					b.NativeSchema = true

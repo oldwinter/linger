@@ -39,6 +39,10 @@ import {
   parseDomainCommand,
   unknownCommand,
 } from "./domain-commands.js";
+import {
+  formatJsonWithBudget,
+  hasOutputBudgetOptions,
+} from "./output-budget.js";
 
 interface CliDependencies {
   readonly cwd: string;
@@ -232,16 +236,19 @@ export async function runCli(
       const input = { ...(command.body.input as Record<string, unknown>) };
       const result = await selected.offlineExecute(input, {
         cwd: dependencies.cwd,
+        env: dependencies.env,
+        fetch: dependencies.fetch,
         localPath,
         timing: dependencies.timing,
         target: command.target,
       });
       const projected = selected.project ? selected.project(result) : result;
-      const output = json
-        ? JSON.stringify(projected)
+      const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
+      const output = emitJson
+        ? formatJsonWithBudget(projected, command.outputBudget)
         : selected.render
           ? selected.render(projected, input)
-          : JSON.stringify(projected);
+          : formatJsonWithBudget(projected, command.outputBudget);
       if (output) await dependencies.stdout(output + "\n");
       return 0;
     }
@@ -356,13 +363,14 @@ export async function runCli(
           : result;
         const pendingConfirmation =
           !selected!.readOnly && isPendingConfirmationResult(projected);
-        const output = json
-          ? JSON.stringify(projected)
+        const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
+        const output = emitJson
+          ? formatJsonWithBudget(projected, command.outputBudget)
           : pendingConfirmation
             ? renderPendingConfirmation(projected)
             : selected!.render
               ? selected!.render(projected, input)
-              : JSON.stringify(projected);
+              : formatJsonWithBudget(projected, command.outputBudget);
         if (output) await dependencies.stdout(output + "\n");
         return pendingConfirmation ? EXIT_CODE_PENDING_CONFIRMATION : 0;
       };

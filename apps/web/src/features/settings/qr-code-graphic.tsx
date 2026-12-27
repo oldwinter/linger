@@ -1,5 +1,5 @@
 import qrcode from "qrcode-generator";
-import { useMemo } from "react";
+import { type ReactNode, useMemo } from "react";
 
 import { cn } from "@/lib/cn";
 
@@ -13,17 +13,20 @@ qrcode.stringToBytes = (text) => Array.from(utf8Encoder.encode(text));
 export function QrCodeGraphic({
   className,
   errorCorrection = "M",
+  fallback,
   label,
   sizePx,
   value,
 }: {
   className?: string;
   errorCorrection?: "L" | "M" | "Q" | "H";
+  fallback?: ReactNode;
   label: string;
   sizePx?: number;
   value: string;
 }) {
   const qrData = useMemo(() => {
+    if (!value) return undefined;
     try {
       const qr = qrcode(0, errorCorrection);
       qr.addData(value);
@@ -43,7 +46,7 @@ export function QrCodeGraphic({
     }
   }, [errorCorrection, value]);
 
-  if (!qrData) return null;
+  if (!qrData) return fallback ?? null;
 
   return (
     <svg

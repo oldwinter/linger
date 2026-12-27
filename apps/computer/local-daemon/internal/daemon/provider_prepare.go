@@ -355,6 +355,12 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 		return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
 	}
 	spec = bindOperationSpec(command, spec)
+	// Provider prepares for Meta Rooms are the only prepares whose later
+	// run.start can carry the managed run-communication bridge. The native
+	// executor reapplies runtime and policy gates before shaping the resident.
+	_, _, isMetaRoom := parseMetaRoomContextKey(command.ExecutionContextKey)
+	spec.PrepareRunCommunicationShape = isMetaRoom && d.runCommunicationPrepareAllowed(command.ExecutionContextKey) &&
+		command.RuntimeType != "codex" && native.RuntimeSupportsRunCommunication(command.RuntimeType)
 	// A Claude or Pi pre-start may create its session. Codex and Antigravity
 	// also prepare blank rooms that have no retained session yet.
 	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -26,22 +27,29 @@ type PiWarmupRequest struct {
 // PiPrefixWarmupOptions configures scratch files, Pi child working directory,
 // and optional skills directory for a one-shot Pi prefix warm-up turn.
 type PiPrefixWarmupOptions struct {
-	AllowEffortClamp bool
-	ScratchDir       string
-	WorkDir          string
-	SkillsDir        string
+	ContextWindow      int
+	DisableMicroPrefix bool
+	AllowEffortClamp   bool
+	ScratchDir         string
+	WorkDir            string
+	SkillsDir          string
 	// ToolFree matches model calls, which declare no tools in the prompt.
 	ToolFree bool
 }
 
 // PiOMLXWarmupOptions configures an oMLX standard OpenAI max_tokens=1 Pi prefix
-// warm-up turn so its deferred MCP exposure matches real Runs on the model.
+// warm-up turn so its deferred MCP exposure, thinking level, working/scratch
+// directories, and optional skills match real Runs on the model.
 // Prompt optionally sets the user turn message (default "."); hybrid GDN models
 // (Qwen3.5/Qwen3.6) run two forked prompts ("a" and "b") against the identical
 // static system prompt to establish a shared boundary snapshot (CD-10).
 type PiOMLXWarmupOptions struct {
-	ContextWindow int
-	Prompt        string
+	ContextWindow      int
+	DisableMicroPrefix bool
+	Effort             string
+	Prompt             string
+	ScratchDir         string
+	SkillsDir          string
 }
 
 // WarmupPiPrefix runs one tool-0-matching Pi RPC turn with prefill-only KV
@@ -50,11 +58,18 @@ type PiOMLXWarmupOptions struct {
 // --thinking level and reconciled against get_state before sending the warm-up
 // prompt. When mcpConfig configures managed MCP servers, Pi loads them and
 // exposes mcp__* tools in the warm-up turn's tool declarations.
-func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, request PiWarmupRequest, mcpConfig json.RawMessage) error {
-	_, err := WarmupPiPrefixWithResult(ctx, profile, PiPrefixWarmupOptions{
-		ScratchDir: dir,
-		WorkDir:    dir,
-	}, instructionsFile, model, effort, request, mcpConfig)
+func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, request PiWarmupRequest, mcpConfig json.RawMessage, opts ...PiPrefixWarmupOptions) error {
+	var opt PiPrefixWarmupOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if strings.TrimSpace(opt.ScratchDir) == "" {
+		opt.ScratchDir = dir
+	}
+	if strings.TrimSpace(opt.WorkDir) == "" {
+		opt.WorkDir = dir
+	}
+	_, err := WarmupPiPrefixWithResult(ctx, profile, opt, instructionsFile, model, effort, request, mcpConfig)
 	return err
 }
 
@@ -89,24 +104,37 @@ func WarmupPiPrefixWithResult(
 // persists the static system prompt + tool declaration prefix into its paged
 // RAM / SSD KV cache.
 func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...PiOMLXWarmupOptions) error {
-	extraEnv := map[string]string{
-		piOMLXWarmupEnvKey:       "1",
-		piDeferExternalMCPEnvKey: "1",
-	}
-	prompt := "."
+	_, err := WarmupPiOMLXPrefixWithResult(ctx, profile, dir, instructionsFile, model, mcpConfig, opts...)
+	return err
+}
+
+// WarmupPiOMLXPrefixWithResult runs one tool-0-matching Pi RPC turn for oMLX
+// using standard OpenAI max_tokens=1 prefill and returns the reported prompt
+// token count from Pi's turn usage.
+func WarmupPiOMLXPrefixWithResult(
+	ctx context.Context,
+	profile Profile,
+	dir, instructionsFile, model string,
+	mcpConfig json.RawMessage,
+	opts ...PiOMLXWarmupOptions,
+) (int, error) {
+	var opt PiOMLXWarmupOptions
 	if len(opts) > 0 {
-		if trimmed := strings.TrimSpace(opts[0].Prompt); trimmed != "" {
-			prompt = trimmed
-		}
+		opt = opts[0]
 	}
 	if strings.TrimSpace(profile.LocalEngine) == "" {
 		profile.LocalEngine = "omlx"
 	}
-	_, err := warmupPiPrefixCore(ctx, profile, PiPrefixWarmupOptions{
-		ScratchDir: dir,
-		WorkDir:    dir,
-	}, instructionsFile, model, "", mcpConfig, "", extraEnv, prompt)
-	return err
+	return warmupPiPrefixCore(ctx, profile, PiPrefixWarmupOptions{
+		ScratchDir:         opt.ScratchDir,
+		WorkDir:            dir,
+		SkillsDir:          opt.SkillsDir,
+		ContextWindow:      opt.ContextWindow,
+		DisableMicroPrefix: opt.DisableMicroPrefix,
+		AllowEffortClamp:   true,
+	}, instructionsFile, model, opt.Effort, mcpConfig, "", map[string]string{
+		piOMLXWarmupEnvKey: "1",
+	}, strings.TrimSpace(opt.Prompt))
 }
 
 func warmupPiPrefixCore(
@@ -179,6 +207,11 @@ func warmupPiPrefixCore(
 		}
 		env[key] = value
 	}
+	if usesMinimalSkillIndex(RunSpec{Model: model, ContextWindow: opts.ContextWindow, DisableMicroPrefix: opts.DisableMicroPrefix}) {
+		env[piDeferExternalMCPEnvKey] = "1"
+	} else {
+		env[piDeferExternalMCPEnvKey] = "0"
+	}
 	piExtensionNodePath(env, profile.ManagedMCPExtension)
 	hasWindowsGitBash := runtime.GOOS == "windows" && strings.TrimSpace(profile.WindowsGitBashPath) != ""
 	if hasWindowsGitBash {
@@ -196,7 +229,9 @@ func warmupPiPrefixCore(
 		args = append(args, "--thinking", thinking)
 	}
 	if skillsDir != "" {
-		args = append(args, "--skill", skillsDir)
+		if info, statErr := os.Stat(skillsDir); statErr == nil && info.IsDir() {
+			args = append(args, "--skill", skillsDir)
+		}
 	}
 	args = append(args, "--extension", profile.ManagedMCPExtension)
 	if opts.ToolFree {
@@ -284,6 +319,7 @@ func warmupPiPrefixCore(
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)
 	turn.operationID = profile.TaskID
 	turn.oneShot = true
+	turn.contextWindow = opts.ContextWindow
 	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
 	// Prefill-only warm-up stops generation right after prefilling the static
 	// prefix, so backends may legitimately emit stopReason="length".
@@ -295,7 +331,15 @@ func warmupPiPrefixCore(
 		prompt = "."
 	}
 	go turn.drive(prompt)
-	for range turn.events {
+	var eventPromptTokens int64
+	for ev := range turn.events {
+		if ev.Kind == EventModelResponse && !ev.IsError && ev.Response != nil {
+			u := ev.Response.Usage
+			eventPromptTokens = piSaturatingAddInt64(
+				eventPromptTokens,
+				piSaturatingAddInt64(piSaturatingAddInt64(u.Input, u.CacheRead), u.CacheWrite),
+			)
+		}
 	}
 	outcome := <-turn.outcome
 	if outcome.Status != statusCompleted {
@@ -308,6 +352,9 @@ func warmupPiPrefixCore(
 	for _, count := range outcome.Usage {
 		promptTokens := piSaturatingAddInt64(piSaturatingAddInt64(count.Input, count.CacheRead), count.CacheWrite)
 		totalPromptTokens = piSaturatingAddInt64(totalPromptTokens, promptTokens)
+	}
+	if totalPromptTokens == 0 && eventPromptTokens > 0 {
+		totalPromptTokens = eventPromptTokens
 	}
 	if totalPromptTokens > math.MaxInt {
 		totalPromptTokens = math.MaxInt

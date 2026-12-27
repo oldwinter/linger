@@ -160,7 +160,7 @@
     When the query is unavailable, continue the resume. Never cache the
     answer. New sessions, warm sessions and resumes after yield bypass
     the query.
-    Only a valid `localmodels.prefix-warmup/v1` plan authorizes warm-up.
+    Managed loads require a valid `localmodels.prefix-warmup/v1` plan for static warm-up.
     The Kit owns the additive request options. Linger supplies prefix IDs and
     anchors, and Pi owns the static prompt, tools and session-free execution.
     User leases preempt idle steps. Never infer opt-ins from engine names.
@@ -169,6 +169,9 @@
     with an idle step's request. A plan without idle steps skips it, because
     voice must not hold RAM between calls. The anchor stops the prefill before
     the call context, so renaming an assistant or a Room keeps it valid.
+    Retry failed static warm-ups after 15, 30 and 60 seconds per load and
+    prefix fingerprint. Never mark a failure as warmed. A direct oMLX retry
+    due during a user lease waits for the final lease to end.
   - For a pending `runtime.probe_key`, wait in the background for Kit's
     instance-bound HTTP capacity measurement and publish the result immediately.
     Keep the loaded endpoint usable with one slot while capacity is pending
@@ -641,20 +644,24 @@
   cold prepare, upgrading an in-flight prepare, and already-parked Pi residents;
   read-only `parkedOnly` compose resolves never hold a runtime home claim and
   are canceled and skipped immediately with zero join wait on `operation.start`
-  or `session.compact`) for a single-Agent Meta Room on a Kit-supported engine with no
-  persisted Pi session history (`Executor.PiSessionHasHistory`, failing closed
+  or `session.compact`) for a single-Agent Meta Room on a Kit-supported engine
+  or a loaded direct oMLX backend with no persisted Pi session history
+  (`Executor.PiSessionHasHistory`, failing closed
   on errors). Source builds reporting `dev` follow the current wire contract
   (upgrading together with Agent Service), while released Daemons `< 0.80.0`
   never receive `warm_prefix`.
-  After a 300 ms debounce the Daemon asks the Kit for a `room_warmup` plan.
-  The Daemon executes one bounded metadata GET on the matching loaded loopback
-  endpoint and keeps credentials local. The Kit owns engine eligibility,
-  transactional support, offload and speed thresholds, RAM fallback and all
-  prefill request options. Recheck the load identity and execute at most one
-  prefill-only Pi turn. Only conclusive skips are cached for 30 s. Invalidation
-  clears them. Never reuse approval or cache a failed probe.
-  The Daemon deduplicates the latest warmed fingerprint per model for 5 minutes (a warmed-fingerprint cache hit still
-  establishes the newest compose sequence and cancels any pending older warm-up,
+  After a 300 ms debounce, managed loads require a fresh `room_warmup` plan.
+  Use the Kit HTTP client for a bounded metadata request and keep credentials
+  local. The Kit owns eligibility, transactional support, resource thresholds and
+  prefill options. Check the load identity before accepting the plan and
+  execute at most one prefill-only Pi turn. Cache only conclusive skips
+  for 30 s and clear them on invalidation.
+  Direct oMLX uses OpenAI `max_tokens=1` prefill without a Kit probe. Hybrid GDN
+  models use two forked prompts (`a` and `b`) sharing the same system prompt.
+  Match the live context window, skill index, effort and MCP exposure on both
+  paths. Deduplicate the latest warmed fingerprint per model for 5 minutes
+  (a cache hit still establishes the newest compose sequence and cancels any
+  pending older warm-up,
   pre-admission skips keep the prior cached fingerprint intact, and admitting a
   different prefix to prefill retires that model's prior cached fingerprint so
   returning to Room A after Room B was admitted re-warms A), leaves an in-flight

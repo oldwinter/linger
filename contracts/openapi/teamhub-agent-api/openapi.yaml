@@ -2137,6 +2137,8 @@ paths:
     $ref: "../paths/agent-briefing.yaml#/transcribe"
   /api/agent/v1/briefing/dj/speak:
     $ref: "../paths/agent-briefing.yaml#/djSpeak"
+  /api/agent/v1/whoami/capabilities:
+    $ref: "../paths/agent-whoami.yaml#/capabilities"
 components:
   schemas:
     AgentMessageCommitMetadata:

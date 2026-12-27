@@ -112,13 +112,17 @@ export function DecisionAnswerReceiptBubble({
       ) : null}
       <div
         className={cn(
-          "decision-answer-receipt-bubble min-w-0 w-fit overflow-hidden border border-[hsl(var(--town-border-hover)/0.55)] bg-[color-mix(in_srgb,var(--app-surface)_72%,var(--app-surface-soft))] text-left shadow-[var(--town-shadow-sm)]",
+          "decision-answer-receipt-bubble min-w-0 w-fit overflow-hidden border border-[hsl(var(--town-border-hover)/0.55)] text-left shadow-sm",
           isOwn
             ? "max-w-[min(490px,84%,calc(100%_-_var(--chat-avatar-size,36px)_-_var(--chat-own-avatar-gap,8px)))] rounded-[14px_14px_4px_14px]"
             : "max-w-[min(490px,84%,calc(100%_-_var(--chat-avatar-size,36px)_-_var(--chat-avatar-gap,4px)))] rounded-[14px_14px_14px_4px]",
           receipt.items.length > 1 &&
             "divide-y divide-[hsl(var(--town-border)/0.85)]",
         )}
+        style={{
+          backgroundColor:
+            "color-mix(in srgb, var(--app-surface) 72%, var(--app-surface-soft))",
+        }}
       >
         {receipt.items.map((item, index) => (
           <ReceiptSection

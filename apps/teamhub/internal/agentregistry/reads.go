@@ -134,6 +134,61 @@ func (s *Service) AgentIdentity(ctx context.Context, agentID string) (teamhubint
 		}
 		identity.KnowledgeSources = &projected
 	}
+	if provider := s.getZoneContextProvider(); provider != nil {
+		zoneSources, zoneErr := provider(ctx, registration.TenantID, registration.ActorID)
+		if zoneErr != nil {
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "agentregistry.zone_context_resolve_failed",
+					"tenant_id", registration.TenantID,
+					"agent_actor_id", registration.ActorID,
+					"error", zoneErr,
+				)
+			}
+		} else if len(zoneSources) > 0 {
+			const maxIdentityKnowledgeSources = 50
+			var projected []teamhubinternal.AgentIdentityKnowledgeSource
+			if identity.KnowledgeSources != nil {
+				projected = append(projected, (*identity.KnowledgeSources)...)
+			}
+			for _, zs := range zoneSources {
+				if len(projected) >= maxIdentityKnowledgeSources {
+					break
+				}
+				if strings.TrimSpace(zs.ID) == "" || strings.TrimSpace(zs.Title) == "" {
+					continue
+				}
+				kind := teamhubinternal.HelperKnowledgeSourceKind(zs.SourceKind)
+				if kind != teamhubinternal.HelperKnowledgeSourceKindDocument && kind != teamhubinternal.HelperKnowledgeSourceKindWikiPage {
+					continue
+				}
+				item := teamhubinternal.AgentIdentityKnowledgeSource{
+					Id:         zs.ID,
+					SourceKind: kind,
+					Title:      truncateKnowledgeExcerpt(zs.Title, 200),
+				}
+				if zs.DocumentID != "" {
+					docID := zs.DocumentID
+					item.DocumentId = &docID
+				}
+				if zs.WikiPageKey != "" {
+					pageKey := zs.WikiPageKey
+					item.WikiPageKey = &pageKey
+				}
+				if zs.ProvenanceLabel != "" {
+					label := truncateKnowledgeExcerpt(zs.ProvenanceLabel, 200)
+					item.ProvenanceLabel = &label
+				}
+				if zs.Excerpt != "" {
+					excerpt := truncateKnowledgeExcerpt(zs.Excerpt, 1200)
+					item.Excerpt = &excerpt
+				}
+				projected = append(projected, item)
+			}
+			if len(projected) > 0 {
+				identity.KnowledgeSources = &projected
+			}
+		}
+	}
 	return identity, nil
 }
 

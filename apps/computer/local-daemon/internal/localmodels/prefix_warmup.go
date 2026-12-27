@@ -8,12 +8,16 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-// Supported prefix warm-up modes selected from a model's inference engine.
 const (
+	defaultPrefixWarmupRetryBaseDelay = 15 * time.Second
+	defaultPrefixWarmupMaxRetries     = 3
+
+	// Supported prefix warm-up modes selected from a model's inference engine.
 	PrefixWarmupModeNone        = ""
 	PrefixWarmupModeStrataPin   = "strata_pin"
 	PrefixWarmupModeOMLXPrefill = "omlx_prefill"
@@ -35,6 +39,8 @@ func PrefixWarmupModeForEngine(engine string) string {
 // static system-prompt prefix warm-up and KV pinning.
 type PrefixWarmupTarget struct {
 	Plan            *PrefixWarmupPlan
+	Efforts         []string
+	DefaultEffort   string
 	EngineFamily    string
 	Engine          string
 	WarmupMode      string
@@ -58,8 +64,18 @@ type idleWarmupHandle struct {
 }
 
 type prefixWarmupFingerprint struct {
+	EffortsKey, DefaultEffort                                                   string
 	InstanceID, PiModel, EndpointBaseURL, ToolVersion, Plan, Engine, WarmupMode string
 	ContextTokens                                                               uint64
+}
+
+type prefixWarmupRetryState struct {
+	fp           prefixWarmupFingerprint
+	attempts     int
+	nextRetryAt  time.Time
+	timer        *time.Timer
+	stopGen      uint64
+	awaitingIdle bool
 }
 
 type activePrefixWarmup struct {
@@ -186,17 +202,17 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 		}
 		modelID := model.ID
 		observed := l.runtimeByModel[modelID]
-		if observed.matches(*model) && observed.warmup != nil && l.probes[modelID] == nil {
-			desired[modelID] = true
-			l.schedulePrefixWarmupLocked(modelID, observed, effectiveContextTokens(*model), snapshot.ToolVersion)
+		if observed.matches(*model) {
+			if observed.warmup != nil && l.probes[modelID] == nil {
+				desired[modelID] = true
+				l.schedulePrefixWarmupLocked(modelID, observed, effectiveContextTokens(*model), snapshot.ToolVersion)
+			}
+			// A managed load without a plan must not fall back to direct prefill.
 			continue
 		}
 		if l.warmupOMLXPrefix != nil && isOMLXOrMLXEngine(model.Engine) && model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
 			desired[modelID] = true
-			// Never launch a competing oMLX background prefill while an active user
-			// Run or model_invoke holds a lease on this model; leave it unmarked so
-			// the next idle Refresh warms cleanly without blocking first-token TTFT.
-			if act := l.activity[modelID]; act != nil && act.activeLeases > 0 {
+			if l.deferOMLXWarmupLocked(modelID) {
 				continue
 			}
 			omlxCandidates = append(omlxCandidates, pendingOMLXWarmup{
@@ -208,6 +224,11 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 		}
 	}
 	// A refresh of on-device deployments cannot evict independent Kit loads.
+	for id := range l.prefixWarmupRetries {
+		if !desired[id] && !IsRemoteKitModel(id) {
+			l.clearPrefixWarmupRetryLocked(id)
+		}
+	}
 	for id := range l.prefixWarmed {
 		if !desired[id] && !IsRemoteKitModel(id) {
 			invalidated = append(invalidated, l.cancelPrefixWarmupLocked(id)...)
@@ -228,13 +249,29 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot, exp
 			l.mu.Unlock()
 			return
 		}
-		if act := l.activity[cand.model.ID]; act != nil && act.activeLeases > 0 {
+		if l.deferOMLXWarmupLocked(cand.model.ID) {
 			l.mu.Unlock()
 			continue
 		}
 		l.scheduleOMLXPrefixWarmupLocked(snapshot, cand.model, cand.engine, cand.endpoint, apiKey, cand.ctxTokens, snapshot.ToolVersion)
 		l.mu.Unlock()
 	}
+}
+
+// A retry due during a user lease resumes as soon as the final lease ends.
+func (l *Library) deferOMLXWarmupLocked(id string) bool {
+	if act := l.activity[id]; act == nil || act.activeLeases == 0 {
+		return false
+	}
+	if retry, ok := l.prefixWarmupRetries[id]; ok && retry.attempts <= l.prefixWarmupRetryLimit() && !l.now().Before(retry.nextRetryAt) {
+		if retry.timer != nil {
+			retry.timer.Stop()
+			retry.timer = nil
+		}
+		retry.awaitingIdle = true
+		l.prefixWarmupRetries[id] = retry
+	}
+	return true
 }
 
 func (l *Library) scheduleOMLXPrefixWarmupLocked(
@@ -264,7 +301,16 @@ func (l *Library) scheduleOMLXPrefixWarmupLocked(
 			return l.beginIdleWarmupStep(stepParentCtx, waitCtx, key)
 		},
 	}
+	for _, spec := range l.specs {
+		if sameLocalPiModel(spec.PiModel, model.PiModel) {
+			target.Efforts = normalizedLocalEfforts(spec.Efforts)
+			target.DefaultEffort = ResolveLocalDefaultEffort(spec.Efforts, spec.DefaultEffort)
+			break
+		}
+	}
 	fp := prefixWarmupFingerprint{
+		EffortsKey:      strings.Join(target.Efforts, ","),
+		DefaultEffort:   target.DefaultEffort,
 		PiModel:         target.PiModel,
 		EndpointBaseURL: endpointURL,
 		ToolVersion:     version,
@@ -272,28 +318,7 @@ func (l *Library) scheduleOMLXPrefixWarmupLocked(
 		WarmupMode:      PrefixWarmupModeOMLXPrefill,
 		ContextTokens:   window,
 	}
-	if warmed, ok := l.prefixWarmed[key]; ok && warmed == fp {
-		return
-	}
-	if active := l.prefixWarmups[key]; active != nil && active.fp == fp {
-		return
-	}
-	var replaced []string
-	if _, ok := l.prefixWarmed[key]; ok || l.prefixWarmups[key] != nil {
-		replaced = l.cancelPrefixWarmupLocked(key)
-	}
-	warmupCtx, cancel := context.WithCancel(l.ctx)
-	waitFor := slices.Clone(l.prefixWarmupInFlight[key])
-	active := &activePrefixWarmup{fp: fp, cancel: cancel, done: make(chan struct{})}
-	l.prefixWarmupInFlight[key] = append(l.prefixWarmupInFlight[key], active.done)
-	l.prefixWarmups[key] = active
-	l.wg.Add(1)
-	stopGen := l.stopGen
-	runner := l.warmupOMLXPrefix
-	go func() {
-		l.notifyPrefixWarmupInvalidatedModels(replaced)
-		l.runPrefixWarmup(warmupCtx, active, waitFor, target, fp, runner, stopGen)
-	}()
+	l.launchPrefixWarmupLocked(target, fp, l.warmupOMLXPrefix)
 }
 
 // key is a local library ID or a fully qualified remote selector. Two servers
@@ -321,6 +346,26 @@ func (l *Library) schedulePrefixWarmupLocked(key string, observed runtimeObserva
 		ContextTokens: window, ToolVersion: version, Plan: string(encoded), Engine: target.EngineFamily,
 		WarmupMode: PrefixWarmupModeStrataPin,
 	}
+	l.launchPrefixWarmupLocked(target, fp, l.warmupPrefix)
+}
+
+func (l *Library) launchPrefixWarmupLocked(target PrefixWarmupTarget, fp prefixWarmupFingerprint, runner func(context.Context, PrefixWarmupTarget) (bool, error)) {
+	key := target.ModelID
+	if retry, ok := l.prefixWarmupRetries[key]; ok {
+		if retry.fp != fp {
+			l.clearPrefixWarmupRetryLocked(key)
+		} else {
+			if retry.attempts > l.prefixWarmupRetryLimit() || l.now().Before(retry.nextRetryAt) {
+				return
+			}
+			if retry.timer != nil {
+				retry.timer.Stop()
+				retry.timer = nil
+			}
+			retry.awaitingIdle = false
+			l.prefixWarmupRetries[key] = retry
+		}
+	}
 	if warmed, ok := l.prefixWarmed[key]; ok && warmed == fp {
 		return
 	}
@@ -338,7 +383,6 @@ func (l *Library) schedulePrefixWarmupLocked(key string, observed runtimeObserva
 	l.prefixWarmups[key] = active
 	l.wg.Add(1)
 	stopGen := l.stopGen
-	runner := l.warmupPrefix
 	go func() {
 		l.notifyPrefixWarmupInvalidatedModels(replaced)
 		l.runPrefixWarmup(warmupCtx, active, waitFor, target, fp, runner, stopGen)
@@ -389,12 +433,20 @@ func (l *Library) runPrefixWarmup(
 	}
 	done, err := runner(ctx, target)
 
+	var retryAttempt int
+	var retryDelay time.Duration
 	l.mu.Lock()
 	current := l.prefixWarmups[target.ModelID]
 	if current == active {
 		delete(l.prefixWarmups, target.ModelID)
-		if ctx.Err() == nil && !l.closed && l.stoppingCount == 0 && l.stopGen == expectedStopGen && (done || err != nil) {
-			l.prefixWarmed[target.ModelID] = fp
+		if ctx.Err() == nil && !l.closed && l.stoppingCount == 0 && l.stopGen == expectedStopGen {
+			switch {
+			case done && err == nil:
+				l.clearPrefixWarmupRetryLocked(target.ModelID)
+				l.prefixWarmed[target.ModelID] = fp
+			case err != nil:
+				retryAttempt, retryDelay = l.recordPrefixWarmupFailureLocked(target.ModelID, fp, expectedStopGen)
+			}
 		}
 	}
 	l.mu.Unlock()
@@ -403,12 +455,125 @@ func (l *Library) runPrefixWarmup(
 		return
 	}
 	if err != nil {
-		slog.Warn("local_models.prefix_warmup_failed", "model", target.ModelID, "pi_model", target.PiModel, "error", err)
+		slog.Warn("local_models.prefix_warmup_failed",
+			"model", target.ModelID,
+			"pi_model", target.PiModel,
+			"attempt", retryAttempt,
+			"next_retry_in", retryDelay,
+			"error", err,
+		)
 		return
 	}
 	if done {
 		slog.Info("local_models.prefix_warmed", "model", target.ModelID, "pi_model", target.PiModel)
 	}
+}
+
+func (l *Library) prefixWarmupRetryLimit() int {
+	if l.prefixWarmupMaxRetries > 0 {
+		return l.prefixWarmupMaxRetries
+	}
+	return defaultPrefixWarmupMaxRetries
+}
+
+func (l *Library) prefixWarmupRetryDelay(failureCount int) time.Duration {
+	base := l.prefixWarmupRetryBaseDelay
+	if base <= 0 {
+		base = defaultPrefixWarmupRetryBaseDelay
+	}
+	shift := max(failureCount-1, 0)
+	if shift > 10 {
+		shift = 10
+	}
+	return base << shift
+}
+
+func (l *Library) clearPrefixWarmupRetryLocked(modelID string) {
+	if retry, ok := l.prefixWarmupRetries[modelID]; ok {
+		if retry.timer != nil {
+			retry.timer.Stop()
+		}
+		delete(l.prefixWarmupRetries, modelID)
+	}
+}
+
+func (l *Library) recordPrefixWarmupFailureLocked(modelID string, fp prefixWarmupFingerprint, expectedStopGen uint64) (int, time.Duration) {
+	if l.prefixWarmupRetries == nil {
+		l.prefixWarmupRetries = make(map[string]prefixWarmupRetryState)
+	}
+	prev := l.prefixWarmupRetries[modelID]
+	if prev.timer != nil {
+		prev.timer.Stop()
+		prev.timer = nil
+	}
+	attempts := 1
+	if prev.fp == fp {
+		attempts = prev.attempts + 1
+	}
+	state := prefixWarmupRetryState{
+		fp:       fp,
+		attempts: attempts,
+		stopGen:  expectedStopGen,
+	}
+	var delay time.Duration
+	if attempts <= l.prefixWarmupRetryLimit() {
+		delay = l.prefixWarmupRetryDelay(attempts)
+		state.nextRetryAt = l.now().Add(delay)
+		state.timer = time.AfterFunc(delay, func() {
+			l.triggerPrefixWarmupRetry(modelID, fp, expectedStopGen)
+		})
+	}
+	l.prefixWarmupRetries[modelID] = state
+	return attempts, delay
+}
+
+func (l *Library) triggerPrefixWarmupRetry(modelID string, fp prefixWarmupFingerprint, expectedStopGen uint64) {
+	l.mu.Lock()
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.stopGen != expectedStopGen {
+		l.mu.Unlock()
+		return
+	}
+	retry, ok := l.prefixWarmupRetries[modelID]
+	if !ok || retry.fp != fp || retry.attempts > l.prefixWarmupRetryLimit() || l.now().Before(retry.nextRetryAt) {
+		l.mu.Unlock()
+		return
+	}
+	// Independent Kit loads are absent from the on-device snapshot.
+	if IsRemoteKitModel(modelID) {
+		if load := l.remote[modelID]; load != nil && load.spec.kit != nil && isRemoteKitOriginAllowedByAirgap(load.spec.kit.origin) {
+			l.schedulePrefixWarmupLocked(modelID, load.spec.runtime, load.spec.ContextTokens, "")
+		}
+		l.mu.Unlock()
+		return
+	}
+	if l.current == nil || !l.current.Available {
+		l.mu.Unlock()
+		return
+	}
+	snap := cloneSnapshot(*l.current)
+	l.wg.Add(1)
+	l.mu.Unlock()
+	defer l.wg.Done()
+	l.reconcilePrefixWarmups(&snap, expectedStopGen)
+}
+
+func (l *Library) takeIdleDeferredPrefixWarmupRetryLocked(modelID string) bool {
+	if l.closed || l.ctx.Err() != nil || l.stoppingCount > 0 || l.current == nil || !l.current.Available {
+		return false
+	}
+	if l.isUnloadingLocked(modelID) || l.isEngineRestartingLocked(modelID) {
+		return false
+	}
+	retry, ok := l.prefixWarmupRetries[modelID]
+	if !ok || !retry.awaitingIdle || retry.stopGen != l.stopGen || retry.attempts > l.prefixWarmupRetryLimit() {
+		return false
+	}
+	if l.now().Before(retry.nextRetryAt) {
+		return false
+	}
+	retry.awaitingIdle = false
+	l.prefixWarmupRetries[modelID] = retry
+	return true
 }
 
 func (l *Library) notifyBeforeModelTeardown() {
@@ -463,6 +628,7 @@ func (l *Library) cancelPrefixWarmupLocked(modelID string) []string {
 		}
 		delete(l.prefixWarmed, modelID)
 	}
+	l.clearPrefixWarmupRetryLocked(modelID)
 	if active, ok := l.prefixWarmups[modelID]; ok {
 		if active.fp.PiModel != "" && !slices.Contains(piModels, active.fp.PiModel) {
 			piModels = append(piModels, active.fp.PiModel)
@@ -512,6 +678,9 @@ func (l *Library) stopAllPrefixWarmupsLocked() {
 		for _, cancel := range l.takeIdlePreemptLocked(id) {
 			cancel()
 		}
+	}
+	for id := range l.prefixWarmupRetries {
+		l.clearPrefixWarmupRetryLocked(id)
 	}
 	clear(l.prefixWarmed)
 }

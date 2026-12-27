@@ -44,6 +44,8 @@ export interface NormalizedCommandInput {
 
 export interface OfflineCommandContext {
   readonly cwd: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetch?: typeof fetch;
   readonly localPath?: (source: string, relativeTo?: string) => string;
   readonly timing?: CliTiming;
   readonly target?: CommandTarget;

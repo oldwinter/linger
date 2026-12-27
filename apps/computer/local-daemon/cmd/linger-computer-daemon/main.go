@@ -313,6 +313,7 @@ func run(args []string) (resultErr error) {
 		}
 	}
 	var localDaemon *daemon.Daemon
+	var activeDaemon atomic.Pointer[daemon.Daemon]
 	var controller *controlController
 	localModelsTool := configuredKit(computer)
 	localModelsToolHandle, startupKitRes := resolveStartupLocalModelsToolWithChannel(localModelsTool, computer.LocalModelsUpdateChannel, environment, true, nil)
@@ -384,8 +385,14 @@ func run(args []string) (resultErr error) {
 		WithPiSettingsSync:       withPiSettingsSync,
 		// The library publishes only from Act and Refresh, which the Daemon
 		// calls once it runs.
-		Publish:        func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
-		RuntimeChanged: requestRuntimeRefresh,
+		Publish: func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
+		BeforeModelTeardown: func() {
+			activeDaemon.Load().InvalidateRoomPrefixWarmups()
+		},
+		RuntimeChanged: func() {
+			activeDaemon.Load().InvalidateRoomPrefixWarmups()
+			requestRuntimeRefresh()
+		},
 		CatalogChanged: requestRuntimeRefresh,
 		OnModelUnloaded: func(modelID string) {
 			if fn := onLocalModelUnloaded.Load(); fn != nil {
@@ -821,6 +828,16 @@ func run(args []string) (resultErr error) {
 		ToolGuide:            resolver.ToolGuide,
 		HostEnvironmentGuide: resolver.HostEnvironmentGuide,
 		TeamHubCLI:           teamhubBin != "",
+		WindowsGitBashPath:   resolvedGitBashPath,
+		WindowsGitBashReport: func() *bool {
+			if localDaemon == nil {
+				return nil
+			}
+			return localDaemon.WindowsGitBashReport()
+		},
+		ContextViewsDir:      filepath.Join(computer.StateDirectory, "context-views"),
+		DisableMicroPrefix:   !computer.UIFeatures.MicroPrefix,
+		PinnedSkills:         pinnedMinimalSkills,
 		TempBase:             operationTempBase,
 		HostTotalMemoryBytes: hostUnifiedBytes,
 		WarmupMCPServers:     warmupMCPServers,
@@ -858,6 +875,7 @@ func run(args []string) (resultErr error) {
 		)
 	}
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
+		activeDaemon.Load().InvalidateRoomPrefixWarmups()
 		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
 		probeStarted := time.Now()
@@ -1134,6 +1152,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	activeDaemon.Store(localDaemon)
 	defer registerDaemonIdleMemorySweeper(localDaemon)()
 	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)

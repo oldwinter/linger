@@ -677,7 +677,7 @@ describe("EvolutionAtlasPage", () => {
     }
   });
 
-  it("opens the localized v0.14.0 milestone without borrowing a film from an earlier release", async () => {
+  it("opens the localized v0.14.0 milestone with its own v0.14.0 release film instead of borrowing from an earlier release", async () => {
     await setLanguage("zh-CN");
     window.localStorage.setItem(
       EVOLUTION_ATLAS_SEEN_VERSION_KEY,
@@ -693,12 +693,14 @@ describe("EvolutionAtlasPage", () => {
     expect(inspector).toHaveTextContent(copy.node_model_storage_v014_summary);
     expect(inspector).toHaveTextContent(copy.node_model_storage_v014_after);
     expect(getActiveSpineTickLabels()).toEqual(["v0.14.0"]);
+    const v14FilmCard = within(inspector).getByTestId(
+      "evolution-inspector-release-film",
+    );
+    expect(v14FilmCard).toHaveAttribute("data-version", "v0.14.0");
+    expect(v14FilmCard).toHaveAttribute("data-availability", "ready");
     expect(
-      within(inspector).queryByTestId("evolution-inspector-release-film"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByTestId("evolution-spine-video-badge-v0.14.0"),
-    ).not.toBeInTheDocument();
+      screen.getByTestId("evolution-spine-video-badge-v0.14.0"),
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.13.0"));
     expect(
       within(inspector).getByTestId("evolution-inspector-release-film"),

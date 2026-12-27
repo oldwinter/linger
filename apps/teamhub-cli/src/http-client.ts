@@ -74,6 +74,7 @@ export function createTeamHubClient(
     timing?: CliTiming;
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
     maxUpgradeRetries?: number;
+    timeoutMs?: number;
   },
 ): TeamHubHttpClient {
   const sleep = dependencies.sleep ?? defaultSleep;
@@ -81,6 +82,7 @@ export function createTeamHubClient(
     0,
     dependencies.maxUpgradeRetries ?? DEFAULT_UPGRADE_MAX_RETRIES,
   );
+  const defaultTimeoutMs = dependencies.timeoutMs ?? 180_000;
   const request = async (endpoint: string, options: RequestInit = {}) => {
     const requestPath = endpoint.split("?")[0]!;
     if (
@@ -124,7 +126,7 @@ export function createTeamHubClient(
           ...options,
           headers,
           redirect: "error",
-          signal: options.signal ?? AbortSignal.timeout(180_000),
+          signal: options.signal ?? AbortSignal.timeout(defaultTimeoutMs),
         });
       } catch (error) {
         timing?.record("http", timing.now() - started, {

@@ -32,6 +32,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { documentCommentsFilterMessages as fm } from "./document-comments-filter.messages";
 import { documentCommentsMessages as m } from "./document-comments.messages";
 import { scrollDocumentPaneIndependently } from "./room-document-scroll";
 import { resolveCommentAnchorPosition } from "./room-document-comment-position";
@@ -170,7 +171,7 @@ export function RoomDocumentCommentsController({
           size="compact"
           tone={showResolved ? "ghost" : "subtle"}
         >
-          Open
+          {t(fm.open)}
         </Button>
         <Button
           aria-pressed={showResolved}
@@ -178,7 +179,7 @@ export function RoomDocumentCommentsController({
           size="compact"
           tone={showResolved ? "subtle" : "ghost"}
         >
-          Resolved
+          {t(m.resolved)}
         </Button>
       </div>
       <div

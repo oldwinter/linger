@@ -4275,6 +4275,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/whoami/capabilities": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Introspect the authenticated Agent identity, effective policy tiers, SandboxPassport, and supported CLI output controls. */
+    get: operations["getAgentWhoamiCapabilities"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -10928,6 +10945,80 @@ export interface components {
       content_type?: string;
       duration_ms?: number;
       skipped_reason?: string;
+    };
+    /** @enum {string} */
+    AgentWhoamiActorKind: "anotherme" | "general";
+    AgentWhoamiActor: {
+      kind: components["schemas"]["AgentWhoamiActorKind"];
+      agent_id: string;
+      tenant_id: string;
+      room_id?: string;
+      task_context: boolean;
+      sponsor_bound: boolean;
+    };
+    /** @enum {string} */
+    AgentWhoamiPolicyMode: "default" | "read_only_sweep";
+    /** @enum {string} */
+    AgentWhoamiActionTier: "tier_a" | "tier_b" | "tier_c" | "legacy";
+    /** @enum {string} */
+    AgentWhoamiRestrictedReason:
+      | "read_only_sweep"
+      | "external_taint"
+      | "task_context"
+      | "general_agent"
+      | "unbound_sponsor"
+      | "unbound_human_owner"
+      | "document_context";
+    AgentWhoamiPolicy: {
+      mode: components["schemas"]["AgentWhoamiPolicyMode"];
+      read_only_sweep: boolean;
+      external_taint: boolean;
+      allowed_tiers: components["schemas"]["AgentWhoamiActionTier"][];
+      allowed_action_count: number;
+      restricted_reasons: components["schemas"]["AgentWhoamiRestrictedReason"][];
+    };
+    /** @enum {string} */
+    LocalSandboxPassportBackend:
+      | "none"
+      | "seatbelt"
+      | "landlock"
+      | "bubblewrap"
+      | "windows-dacl-job";
+    /** @enum {string} */
+    LocalSandboxPassportNetworkMode:
+      | "outbound_allowed"
+      | "loopback_only"
+      | "airgap_blocked";
+    LocalSandboxPassportSymbol: string;
+    /** @enum {string} */
+    LocalSandboxPassportDegradedReason:
+      | "enforcement_unverified"
+      | "sandbox_unavailable"
+      | "nested_sandbox"
+      | "helper_missing"
+      | "unsupported_kernel"
+      | "unsupported_os";
+    /** @enum {string} */
+    AgentWhoamiOutputControlFlag: "fields" | "compact" | "max_tokens";
+    AgentWhoamiOutputControls: {
+      supported_flags: components["schemas"]["AgentWhoamiOutputControlFlag"][];
+    };
+    /** @description Sanitized self-introspection snapshot for the authenticated Agent identity, dynamically derived from current server authorization policy and local SandboxPassport state. */
+    AgentWhoamiCapabilitiesResponse: {
+      actor: components["schemas"]["AgentWhoamiActor"];
+      policy: components["schemas"]["AgentWhoamiPolicy"];
+      /** @description Sanitized LocalSandboxPassport when the authenticated Agent has an active local placement on an online/ready Local Computer; fails closed to null otherwise. */
+      sandbox_passport: {
+        backend: components["schemas"]["LocalSandboxPassportBackend"];
+        enforced: boolean;
+        read_only_sweep: boolean;
+        network_mode: components["schemas"]["LocalSandboxPassportNetworkMode"];
+        writable_scope_labels: components["schemas"]["LocalSandboxPassportSymbol"][];
+        denied_categories: components["schemas"]["LocalSandboxPassportSymbol"][];
+        git_gateway_repos: string[];
+        degraded_reason?: components["schemas"]["LocalSandboxPassportDegradedReason"];
+      } | null;
+      output_controls: components["schemas"]["AgentWhoamiOutputControls"];
     };
   };
   responses: {
@@ -19034,6 +19125,30 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWhoamiCapabilities: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized self-introspection snapshot for the authenticated Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWhoamiCapabilitiesResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

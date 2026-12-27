@@ -18,7 +18,14 @@ import {
   TaskAdd01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -54,7 +61,12 @@ import {
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
   type PersonalGoalRecommendation,
+  type PersonalGoalStatus,
 } from "./queries";
+
+const MONOCHROME_TAB_INDICATOR_STYLE = {
+  "--app-focus": "var(--app-ink)",
+} as CSSProperties;
 
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
 
@@ -195,6 +207,204 @@ function checkpointKindMessage(
   }
 }
 
+interface GoalStatusBucketStats {
+  readonly count: number;
+  readonly lockedContracts: number;
+  readonly totalCheckpoints: number;
+  readonly verifiedCheckpoints: number;
+}
+
+type GoalBucketsByStatus = Record<PersonalGoalStatus, GoalStatusBucketStats>;
+
+interface GoalSummaryValues {
+  readonly achieved: number;
+  readonly active: number;
+  readonly locked_contracts: number;
+  readonly total_checkpoints: number;
+  readonly verified_checkpoints: number;
+}
+
+interface GoalSummaryBaselineState {
+  readonly buckets: GoalBucketsByStatus;
+  readonly tenantId: string;
+}
+
+const EMPTY_GOAL_BUCKET: GoalStatusBucketStats = {
+  count: 0,
+  lockedContracts: 0,
+  totalCheckpoints: 0,
+  verifiedCheckpoints: 0,
+};
+
+function createEmptyGoalBuckets(): GoalBucketsByStatus {
+  return {
+    achieved: EMPTY_GOAL_BUCKET,
+    active: EMPTY_GOAL_BUCKET,
+    archived: EMPTY_GOAL_BUCKET,
+    paused: EMPTY_GOAL_BUCKET,
+  };
+}
+
+function safeNonNegativeCount(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function normalizeGoalSummary(
+  raw: Partial<GoalSummaryValues> | null | undefined,
+): GoalSummaryValues {
+  return {
+    achieved: safeNonNegativeCount(raw?.achieved),
+    active: safeNonNegativeCount(raw?.active),
+    locked_contracts: safeNonNegativeCount(raw?.locked_contracts),
+    total_checkpoints: safeNonNegativeCount(raw?.total_checkpoints),
+    verified_checkpoints: safeNonNegativeCount(raw?.verified_checkpoints),
+  };
+}
+
+function hasPositiveGoalSummary(summary: GoalSummaryValues): boolean {
+  return (
+    summary.active > 0 ||
+    summary.achieved > 0 ||
+    summary.locked_contracts > 0 ||
+    summary.total_checkpoints > 0 ||
+    summary.verified_checkpoints > 0
+  );
+}
+
+function goalBucketEqual(
+  a: GoalStatusBucketStats,
+  b: GoalStatusBucketStats,
+): boolean {
+  return (
+    a.count === b.count &&
+    a.lockedContracts === b.lockedContracts &&
+    a.totalCheckpoints === b.totalCheckpoints &&
+    a.verifiedCheckpoints === b.verifiedCheckpoints
+  );
+}
+
+function goalBucketsEqual(
+  a: GoalBucketsByStatus,
+  b: GoalBucketsByStatus,
+): boolean {
+  return (
+    goalBucketEqual(a.active, b.active) &&
+    goalBucketEqual(a.achieved, b.achieved) &&
+    goalBucketEqual(a.paused, b.paused) &&
+    goalBucketEqual(a.archived, b.archived)
+  );
+}
+
+function goalStatusKey(
+  status: PersonalGoal["status"] | undefined,
+): PersonalGoalStatus {
+  switch (status) {
+    case "achieved":
+    case "paused":
+    case "archived":
+      return status;
+    case "active":
+    default:
+      return "active";
+  }
+}
+
+function buildGoalBuckets(items: readonly PersonalGoal[]): GoalBucketsByStatus {
+  const mutable: Record<
+    PersonalGoalStatus,
+    {
+      count: number;
+      lockedContracts: number;
+      totalCheckpoints: number;
+      verifiedCheckpoints: number;
+    }
+  > = {
+    achieved: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    active: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    archived: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+    paused: {
+      count: 0,
+      lockedContracts: 0,
+      totalCheckpoints: 0,
+      verifiedCheckpoints: 0,
+    },
+  };
+  for (const goal of items) {
+    const bucket = mutable[goalStatusKey(goal.status)];
+    bucket.count += 1;
+    if (goal.contract_locked) bucket.lockedContracts += 1;
+    const checkpoints = safeList(goal.checkpoints);
+    bucket.totalCheckpoints += checkpoints.length;
+    bucket.verifiedCheckpoints += checkpoints.filter(
+      (cp) => cp.verified,
+    ).length;
+  }
+  return mutable;
+}
+
+function mergeFilteredGoalBuckets(
+  baseline: GoalBucketsByStatus,
+  statusFilter: GoalStatusFilter,
+  derived: GoalBucketsByStatus,
+): GoalBucketsByStatus {
+  if (statusFilter === "all") {
+    return derived;
+  }
+  const pickBucket = (status: PersonalGoalStatus): GoalStatusBucketStats => {
+    if (statusFilter === status) {
+      return derived[status];
+    }
+    return derived[status].count > baseline[status].count
+      ? derived[status]
+      : baseline[status];
+  };
+  return {
+    achieved: pickBucket("achieved"),
+    active: pickBucket("active"),
+    archived: pickBucket("archived"),
+    paused: pickBucket("paused"),
+  };
+}
+
+function summarizeGoalBuckets(buckets: GoalBucketsByStatus): GoalSummaryValues {
+  return {
+    achieved: buckets.achieved.count,
+    active: buckets.active.count,
+    locked_contracts:
+      buckets.active.lockedContracts +
+      buckets.achieved.lockedContracts +
+      buckets.paused.lockedContracts +
+      buckets.archived.lockedContracts,
+    total_checkpoints:
+      buckets.active.totalCheckpoints +
+      buckets.achieved.totalCheckpoints +
+      buckets.paused.totalCheckpoints +
+      buckets.archived.totalCheckpoints,
+    verified_checkpoints:
+      buckets.active.verifiedCheckpoints +
+      buckets.achieved.verifiedCheckpoints +
+      buckets.paused.verifiedCheckpoints +
+      buckets.archived.verifiedCheckpoints,
+  };
+}
+
 export function GoalsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   return <GoalsPageContent key={tenantId} tenantId={tenantId} />;
@@ -231,6 +441,9 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     onAction?: () => void;
   } | null>(null);
 
+  const [fallbackBaseline, setFallbackBaseline] =
+    useState<GoalSummaryBaselineState | null>(null);
+
   const goalsQuery = usePersonalGoals(tenantId, statusFilter);
   const createGoal = useCreatePersonalGoal(tenantId);
   const promoteIdea = usePromoteIdeaToGoal(tenantId);
@@ -239,6 +452,13 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
   const spawnWorkItem = useSpawnGoalWorkItem(tenantId);
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
+  const activeResponse = goalsQuery.isPlaceholderData
+    ? undefined
+    : goalsQuery.data;
+  const activeGoals = useMemo(
+    () => safeList(activeResponse?.items),
+    [activeResponse?.items],
+  );
   const goals = useMemo(
     () => safeList(goalsQuery.data?.items),
     [goalsQuery.data?.items],
@@ -247,14 +467,182 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     () => safeList(goalsQuery.data?.recommendations),
     [goalsQuery.data?.recommendations],
   );
-  const rawSummary = goalsQuery.data?.summary;
-  const summary = {
-    achieved: rawSummary?.achieved ?? 0,
-    active: rawSummary?.active ?? 0,
-    locked_contracts: rawSummary?.locked_contracts ?? 0,
-    total_checkpoints: rawSummary?.total_checkpoints ?? 0,
-    verified_checkpoints: rawSummary?.verified_checkpoints ?? 0,
-  };
+  const serverSummary = useMemo(
+    () => normalizeGoalSummary(activeResponse?.summary),
+    [activeResponse?.summary],
+  );
+  const hasServerSummary =
+    Boolean(activeResponse) && hasPositiveGoalSummary(serverSummary);
+  const scopedFallback =
+    fallbackBaseline?.tenantId === tenantId ? fallbackBaseline : null;
+  const shouldFetchAllBaseline =
+    statusFilter !== "all" && Boolean(activeResponse) && !hasServerSummary;
+  const allGoalsFallbackQuery = usePersonalGoals(tenantId, "all", {
+    enabled: shouldFetchAllBaseline,
+  });
+  const allFallbackResponse = allGoalsFallbackQuery.isPlaceholderData
+    ? undefined
+    : allGoalsFallbackQuery.data;
+  const activeUpdatedAt = goalsQuery.isPlaceholderData
+    ? 0
+    : goalsQuery.dataUpdatedAt;
+  const allFallbackUpdatedAt = allGoalsFallbackQuery.isPlaceholderData
+    ? 0
+    : allGoalsFallbackQuery.dataUpdatedAt;
+
+  useEffect(() => {
+    if (!allFallbackResponse) return;
+    const nextBuckets = buildGoalBuckets(safeList(allFallbackResponse.items));
+    const hasPositiveAll = hasPositiveGoalSummary(
+      summarizeGoalBuckets(nextBuckets),
+    );
+    setFallbackBaseline((prev) => {
+      if (!hasPositiveAll) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        goalBucketsEqual(prev.buckets, nextBuckets)
+      ) {
+        return prev;
+      }
+      return {
+        buckets: nextBuckets,
+        tenantId,
+      };
+    });
+  }, [allFallbackResponse, allFallbackUpdatedAt, tenantId]);
+
+  useEffect(() => {
+    if (!activeResponse) return;
+    if (hasServerSummary) {
+      setFallbackBaseline((prev) =>
+        prev?.tenantId === tenantId ? null : prev,
+      );
+      return;
+    }
+    if (statusFilter !== "all" && allFallbackUpdatedAt > activeUpdatedAt) {
+      return;
+    }
+    const derived = buildGoalBuckets(activeGoals);
+    setFallbackBaseline((prev) => {
+      const base =
+        prev?.tenantId === tenantId ? prev.buckets : createEmptyGoalBuckets();
+      const nextBuckets = mergeFilteredGoalBuckets(base, statusFilter, derived);
+      if (!hasPositiveGoalSummary(summarizeGoalBuckets(nextBuckets))) {
+        return prev?.tenantId === tenantId ? null : prev;
+      }
+      if (
+        prev &&
+        prev.tenantId === tenantId &&
+        goalBucketsEqual(prev.buckets, nextBuckets)
+      ) {
+        return prev;
+      }
+      return {
+        buckets: nextBuckets,
+        tenantId,
+      };
+    });
+  }, [
+    activeGoals,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    hasServerSummary,
+    statusFilter,
+    tenantId,
+  ]);
+
+  const lastActiveSyncRef = useRef<{
+    readonly allUpdatedAt: number;
+    readonly fetchStatus: typeof goalsQuery.fetchStatus;
+    readonly statusFilter: GoalStatusFilter;
+    readonly tenantId: string;
+    readonly updatedAt: number;
+  } | null>(null);
+  const refetchAllFallback = allGoalsFallbackQuery.refetch;
+  const allFallbackFetchStatus = allGoalsFallbackQuery.fetchStatus;
+  useEffect(() => {
+    const prev = lastActiveSyncRef.current;
+    const finishedSameTabRefetch =
+      prev !== null &&
+      prev.tenantId === tenantId &&
+      prev.statusFilter === statusFilter &&
+      ((prev.fetchStatus === "fetching" && goalsQuery.fetchStatus === "idle") ||
+        activeUpdatedAt > prev.updatedAt);
+    lastActiveSyncRef.current = {
+      allUpdatedAt: allFallbackUpdatedAt,
+      fetchStatus: goalsQuery.fetchStatus,
+      statusFilter,
+      tenantId,
+      updatedAt: activeUpdatedAt,
+    };
+    if (
+      finishedSameTabRefetch &&
+      Boolean(activeResponse) &&
+      !hasServerSummary &&
+      statusFilter !== "all" &&
+      allFallbackUpdatedAt > 0 &&
+      allFallbackUpdatedAt <= (prev?.allUpdatedAt ?? 0) &&
+      allFallbackFetchStatus === "idle"
+    ) {
+      void refetchAllFallback({ cancelRefetch: false });
+    }
+  }, [
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackFetchStatus,
+    allFallbackUpdatedAt,
+    goalsQuery.fetchStatus,
+    hasServerSummary,
+    refetchAllFallback,
+    statusFilter,
+    tenantId,
+  ]);
+
+  async function handleRefreshGoals() {
+    const result = await goalsQuery.refetch();
+    if (
+      statusFilter !== "all" &&
+      !hasPositiveGoalSummary(normalizeGoalSummary(result.data?.summary))
+    ) {
+      await refetchAllFallback({ cancelRefetch: false });
+    }
+  }
+
+  const summary = useMemo(() => {
+    if (hasServerSummary) {
+      return serverSummary;
+    }
+    const base = scopedFallback?.buckets ?? createEmptyGoalBuckets();
+    if (!activeResponse) {
+      return scopedFallback
+        ? summarizeGoalBuckets(base)
+        : normalizeGoalSummary(goalsQuery.data?.summary);
+    }
+    if (statusFilter === "all") {
+      return summarizeGoalBuckets(buildGoalBuckets(activeGoals));
+    }
+    if (allFallbackUpdatedAt > activeUpdatedAt) {
+      return summarizeGoalBuckets(base);
+    }
+    const derived = buildGoalBuckets(activeGoals);
+    return summarizeGoalBuckets(
+      mergeFilteredGoalBuckets(base, statusFilter, derived),
+    );
+  }, [
+    activeGoals,
+    activeResponse,
+    activeUpdatedAt,
+    allFallbackUpdatedAt,
+    goalsQuery.data?.summary,
+    hasServerSummary,
+    scopedFallback,
+    serverSummary,
+    statusFilter,
+  ]);
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);
@@ -360,13 +748,16 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               className="rounded-lg"
-              loading={goalsQuery.isFetching}
-              onClick={() => void goalsQuery.refetch()}
+              loading={
+                goalsQuery.isFetching || allGoalsFallbackQuery.isFetching
+              }
+              onClick={() => void handleRefreshGoals()}
               size="compact"
               tone="secondary"
               type="button"
             >
-              {goalsQuery.isFetching ? null : (
+              {goalsQuery.isFetching ||
+              allGoalsFallbackQuery.isFetching ? null : (
                 <Icon icon={RefreshIcon} size={13} />
               )}
               {t(m.refresh)}
@@ -460,12 +851,14 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           </div>
         ) : null}
 
-        <UnderlineTabs
-          items={statusTabs}
-          label={t(m.goalsTitle)}
-          onChange={setStatusFilter}
-          value={statusFilter}
-        />
+        <div style={MONOCHROME_TAB_INDICATOR_STYLE}>
+          <UnderlineTabs
+            items={statusTabs}
+            label={t(m.goalsTitle)}
+            onChange={setStatusFilter}
+            value={statusFilter}
+          />
+        </div>
 
         {/* Master-Detail Command Deck */}
         {goalsQuery.isError ? (
@@ -476,7 +869,7 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
               className="rounded-lg"
-              onClick={() => void goalsQuery.refetch()}
+              onClick={() => void handleRefreshGoals()}
               size="compact"
               tone="secondary"
               type="button"

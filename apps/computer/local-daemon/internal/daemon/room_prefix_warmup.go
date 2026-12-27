@@ -383,15 +383,18 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	if d.isLocalModelStandby("pi", model) {
 		return roomPrefixWarmupTarget{}, false
 	}
+	if spec.LocalEngine == "" || spec.ContextWindow <= 0 {
+		spec.ContextWindow = d.applyLocalModelContextPresetCeiling("pi", model, binding.RunContextWindow(spec.ContextWindow))
+	}
 	if spec.LocalEngine == "" {
 		spec.LocalEngine = binding.Engine
 		spec.ThinkingLevel = binding.ThinkingLevel(spec.ThinkingLevel)
-		spec.ContextWindow = d.applyLocalModelContextPresetCeiling("pi", model, binding.RunContextWindow(spec.ContextWindow))
 	}
 	if spec.ThinkingLevel == "" {
 		spec.ThinkingLevel = binding.ThinkingLevel(spec.ThinkingLevel)
 	}
-	if !binding.RoomWarmup {
+	directOMLX := binding.DirectOMLXWarmup && native.IsOMLXLocalEngine(spec.LocalEngine)
+	if !binding.RoomWarmup && !directOMLX {
 		return roomPrefixWarmupTarget{}, false
 	}
 	agentID, roomID, ok := parseMetaRoomContextKey(command.ExecutionContextKey)
@@ -420,6 +423,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 
 	runSpec := native.RunSpec{
 		Dir:                workingDir,
+		SkillsDir:          spec.ContextWorkspaceDir(),
 		Model:              spec.Model,
 		DefaultModel:       spec.DefaultModel,
 		ContextWindow:      spec.ContextWindow,
@@ -449,12 +453,14 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 		fingerprint: roomPrefixWarmupFingerprint(model, spec.ThinkingLevel, workingDir, skillsDir, spec.ContextSkillDigest, effectivePrompt),
 		spec:        spec,
 		req: RoomPrefixWarmupRequest{
-			Model:        model,
-			Effort:       spec.ThinkingLevel,
-			Engine:       spec.LocalEngine,
-			WorkingDir:   workingDir,
-			SkillsDir:    skillsDir,
-			SystemPrompt: effectivePrompt,
+			Model:         model,
+			Effort:        spec.ThinkingLevel,
+			Engine:        spec.LocalEngine,
+			ContextWindow: spec.ContextWindow,
+			DirectOMLX:    directOMLX,
+			WorkingDir:    workingDir,
+			SkillsDir:     skillsDir,
+			SystemPrompt:  effectivePrompt,
 		},
 	}, true
 }
@@ -536,21 +542,23 @@ func (d *Daemon) runRoomPrefixWarmup(
 		return
 	}
 
-	caps := d.probeRoomWarmupCapabilities(warmCtx, target.req.Model)
-	if warmCtx.Err() != nil {
-		return
+	if !target.req.DirectOMLX {
+		caps := d.probeRoomWarmupCapabilities(warmCtx, target.req.Model)
+		if warmCtx.Err() != nil {
+			return
+		}
+		if caps.Request == nil {
+			slog.Info("local_models.room_prefix_warmup_skipped",
+				"agent_id", target.agentID,
+				"room_id", target.roomID,
+				"model", target.req.Model,
+				"engine", target.req.Engine,
+				"reason", caps.Reason,
+			)
+			return
+		}
+		target.req.Request = *caps.Request
 	}
-	if caps.Request == nil {
-		slog.Info("local_models.room_prefix_warmup_skipped",
-			"agent_id", target.agentID,
-			"room_id", target.roomID,
-			"model", target.req.Model,
-			"engine", target.req.Engine,
-			"reason", caps.Reason,
-		)
-		return
-	}
-	target.req.Request = *caps.Request
 	if d.executor.PiSessionHasHistory(target.spec) {
 		slog.Info("local_models.room_prefix_warmup_skipped",
 			"agent_id", target.agentID,
@@ -627,7 +635,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 }
 
 // maybeScheduleRoomPrefixWarmup schedules one detached, single-flight,
-// best-effort Layer-2 ephemeral warm-up for a cold single-Agent managed
+// best-effort Layer-2 warm-up for a cold single-Agent Kit or direct oMLX
 // Meta Room after compose-intent provider.prepare.
 func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec provider.OperationSpec, expectedEpoch, composeSeq uint64) {
 	if d == nil || d.warmupRoomPrefix == nil {

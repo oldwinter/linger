@@ -13,6 +13,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createMediaQueryList } from "@/test/global-properties";
 
 import { applyTeamHubEventSignal } from "./event-sync";
 import { DEFAULT_PRIMARY_NAV_PREFERENCES } from "./primary-navigation/primary-nav-registry";
@@ -45,13 +46,11 @@ describe("Room navigation", () => {
   });
 
   it("opens the mobile navigation in one dialog with one close action", async () => {
-    const matchMedia = window.matchMedia.bind(window);
     const viewport = vi
       .spyOn(window, "matchMedia")
-      .mockImplementation((query) => ({
-        ...matchMedia(query),
-        matches: query === "(width < 48rem)",
-      }));
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 48rem)"),
+      );
     try {
       const fixture = await navigationFixture();
       renderNavigation(fixture, new QueryClient());
@@ -754,13 +753,11 @@ describe("Room navigation", () => {
   });
 
   it("expands the primary rail with visible labels in the mobile drawer on non-Room routes", async () => {
-    const matchMedia = window.matchMedia.bind(window);
     const viewport = vi
       .spyOn(window, "matchMedia")
-      .mockImplementation((query) => ({
-        ...matchMedia(query),
-        matches: query === "(width < 48rem)",
-      }));
+      .mockImplementation((query) =>
+        createMediaQueryList(query, query === "(width < 48rem)"),
+      );
     try {
       const fixture = await navigationFixture();
       renderNavigation(

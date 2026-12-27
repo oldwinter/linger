@@ -82,6 +82,41 @@ func (s *Service) CanParticipateInRoom(ctx context.Context, accountID, roomID st
 	return roomParticipationAllowed(ctx, s.queries, accountID, roomID)
 }
 
+// CanParticipateInRooms rechecks active membership across a batch of Rooms in
+// a single query and returns the subset of Room IDs the Account may observe.
+func (s *Service) CanParticipateInRooms(ctx context.Context, accountID string, roomIDs []string) map[string]bool {
+	if s == nil || s.queries == nil || accountID == "" || len(roomIDs) == 0 {
+		return map[string]bool{}
+	}
+	unique := make([]string, 0, len(roomIDs))
+	seen := make(map[string]struct{}, len(roomIDs))
+	for _, roomID := range roomIDs {
+		if roomID == "" {
+			continue
+		}
+		if _, dup := seen[roomID]; dup {
+			continue
+		}
+		seen[roomID] = struct{}{}
+		unique = append(unique, roomID)
+	}
+	if len(unique) == 0 {
+		return map[string]bool{}
+	}
+	rows, err := s.queries.ListParticipatingRoomsForAccount(ctx, store.ListParticipatingRoomsForAccountParams{
+		AccountID: textValue(accountID),
+		RoomIds:   unique,
+	})
+	if err != nil {
+		return map[string]bool{}
+	}
+	allowed := make(map[string]bool, len(rows))
+	for _, roomID := range rows {
+		allowed[roomID] = true
+	}
+	return allowed
+}
+
 func roomParticipationAllowed(ctx context.Context, queries *store.Queries, accountID, roomID string) bool {
 	left, err := queries.GetRoomParticipationForAccount(ctx, store.GetRoomParticipationForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 	return err == nil && left.Valid && !left.Bool

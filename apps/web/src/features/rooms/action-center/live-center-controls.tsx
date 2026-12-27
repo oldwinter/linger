@@ -744,7 +744,10 @@ export function LiveCenterTabBar({
           <button
             aria-selected={selected}
             className={cn(
-              "inline-flex h-7 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              tabs.length <= 3
+                ? "flex-1 px-2 text-xs"
+                : "flex-auto px-1.5 text-[11px]",
               selected
                 ? "bg-card text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",

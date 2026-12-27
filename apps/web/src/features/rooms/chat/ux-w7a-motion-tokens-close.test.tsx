@@ -151,9 +151,8 @@ afterEach(() => {
 });
 
 describe("UX Wave 7A (#2170 finale): motion, Town tokens, non-BMP emoji safety, and tabular-nums", () => {
-  it("locks all 8 target files from #2170 section 1 at zero non-skeleton animate-pulse occurrences", () => {
+  it("locks all 7 remaining target files from #2170 section 1 at zero non-skeleton animate-pulse occurrences", () => {
     const section1Targets = [
-      "features/rooms/primary-navigation/ambient-status-bar.tsx",
       "features/rooms/action-center/live-center-ui.ts",
       "features/rooms/action-center/live-center-rows.tsx",
       "features/herdr-core/status-pill.tsx",
@@ -163,7 +162,7 @@ describe("UX Wave 7A (#2170 finale): motion, Town tokens, non-BMP emoji safety, 
       "features/settings/point-chat-settings-page.tsx",
     ] as const;
 
-    expect(section1Targets).toHaveLength(8);
+    expect(section1Targets).toHaveLength(7);
     for (const file of section1Targets) {
       const content = readSource(file);
       expect(

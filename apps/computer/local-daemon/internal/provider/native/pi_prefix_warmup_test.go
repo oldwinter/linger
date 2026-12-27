@@ -486,6 +486,82 @@ func TestWarmupPiPrefixWithResult(t *testing.T) {
 		t.Fatalf("unexpected room request: %s", rec.Warmup)
 	}
 
+	t.Run("nonexistent_skills_dir_is_ignored_cleanly", func(t *testing.T) {
+		missingArgvPath := filepath.Join(temp, "missing-skill-argv.txt")
+		missingProfile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:     "prefix-warmup",
+				piFakeArgvEnv: missingArgvPath,
+			},
+		}
+		gotTokens, err := WarmupPiPrefixWithResult(
+			t.Context(),
+			missingProfile,
+			PiPrefixWarmupOptions{
+				ScratchDir: scratchDir,
+				WorkDir:    workDir,
+				SkillsDir:  filepath.Join(temp, "does-not-exist"),
+			},
+			instructionsPath,
+			"localmodels/test-qwen",
+			"",
+			request,
+			nil,
+		)
+		if err != nil || gotTokens != 200 {
+			t.Fatalf("WarmupPiPrefixWithResult(missing skillsDir) = (%d, %v), want (200, nil)", gotTokens, err)
+		}
+		rawMissingArgv, err := os.ReadFile(missingArgvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawMissingArgv), "--skill") {
+			t.Fatalf("argv unexpectedly passed --skill for nonexistent dir: %q", rawMissingArgv)
+		}
+	})
+
+	t.Run("zero_usage_never_fabricates_tokens_and_error_returns_zero", func(t *testing.T) {
+		zeroProfile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env:                 map[string]string{piFakeEnv: "prefix-warmup-zero-usage"},
+		}
+		gotTokens, err := WarmupPiPrefixWithResult(
+			t.Context(),
+			zeroProfile,
+			PiPrefixWarmupOptions{ScratchDir: scratchDir, WorkDir: workDir},
+			instructionsPath,
+			"localmodels/test-qwen",
+			"",
+			request,
+			nil,
+		)
+		if err != nil || gotTokens != 0 {
+			t.Fatalf("zero-usage WarmupPiPrefixWithResult = (%d, %v), want (0, nil)", gotTokens, err)
+		}
+
+		errProfile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env:                 map[string]string{piFakeEnv: "prefix-warmup-error"},
+		}
+		gotTokens, err = WarmupPiPrefixWithResult(
+			t.Context(),
+			errProfile,
+			PiPrefixWarmupOptions{ScratchDir: scratchDir, WorkDir: workDir},
+			instructionsPath,
+			"localmodels/test-qwen",
+			"",
+			request,
+			nil,
+		)
+		if err == nil || gotTokens != 0 {
+			t.Fatalf("error WarmupPiPrefixWithResult = (%d, %v), want (0, error)", gotTokens, err)
+		}
+	})
+
 	t.Run("resident cache clamps unsupported or non-reasoning effort instead of failing closed", func(t *testing.T) {
 		for _, tc := range []struct {
 			name               string
@@ -1137,4 +1213,308 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 			t.Fatal("warm-up sent prompt despite model drift after set_thinking_level")
 		}
 	})
+}
+
+func TestWarmupPiOMLXPrefixForwardsContextWindowDisableMicroPrefixEffortAndSkills(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extDir := filepath.Join(temp, "tools", "ext")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extPath := filepath.Join(extDir, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static oMLX prefix"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scratchDir := filepath.Join(temp, "scratch")
+	workDir := filepath.Join(temp, "workspace")
+	skillsDir := filepath.Join(workDir, ".agents", "skills")
+	for _, dir := range []string{scratchDir, skillsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("disable_micro_prefix_honors_context_window_for_external_mcp_deferral", func(t *testing.T) {
+		for _, tc := range []struct {
+			name              string
+			contextWindow     int
+			disableMicro      bool
+			wantDeferExternal string
+		}{
+			{name: "legacy_16k_defers", contextWindow: 16 * 1024, disableMicro: true, wantDeferExternal: "1"},
+			{name: "legacy_64k_does_not_defer", contextWindow: 64 * 1024, disableMicro: true, wantDeferExternal: "0"},
+			{name: "legacy_128k_does_not_defer", contextWindow: 128 * 1024, disableMicro: true, wantDeferExternal: "0"},
+			{name: "default_128k_defers", contextWindow: 128 * 1024, disableMicro: false, wantDeferExternal: "1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recordPath := filepath.Join(temp, "defer-"+tc.name+".json")
+				profile := Profile{
+					Program:             program,
+					ManagedMCPExtension: extPath,
+					Env: map[string]string{
+						piFakeEnv:       "prefix-warmup-length",
+						piFakeRecordEnv: recordPath,
+					},
+				}
+				tokens, err := WarmupPiOMLXPrefixWithResult(
+					t.Context(),
+					profile,
+					workDir,
+					instructionsPath,
+					"localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+					nil,
+					PiOMLXWarmupOptions{
+						ContextWindow:      tc.contextWindow,
+						DisableMicroPrefix: tc.disableMicro,
+					},
+				)
+				if err != nil {
+					t.Fatalf("WarmupPiOMLXPrefixWithResult: %v", err)
+				}
+				if tokens != 200 {
+					t.Fatalf("tokens = %d, want 200", tokens)
+				}
+				raw, err := os.ReadFile(recordPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rec struct {
+					DeferExternalMCP string `json:"defer_external_mcp"`
+					OMLXWarmup       string `json:"omlx_warmup"`
+					Warmup           string `json:"warmup"`
+				}
+				if err := json.Unmarshal(raw, &rec); err != nil {
+					t.Fatal(err)
+				}
+				if rec.DeferExternalMCP != tc.wantDeferExternal || rec.OMLXWarmup != "1" || rec.Warmup != "" {
+					t.Fatalf("record = %+v, want defer=%q omlx_warmup=1 warmup=''", rec, tc.wantDeferExternal)
+				}
+			})
+		}
+	})
+
+	t.Run("forwards_effort_skills_dir_scratch_dir_and_prompt_with_real_tokens", func(t *testing.T) {
+		argvPath := filepath.Join(temp, "omlx-effort-argv.txt")
+		recordPath := filepath.Join(temp, "omlx-effort-record.json")
+		mcpConfig := json.RawMessage(`{"mcpServers":{"computer":{"type":"http","url":"http://127.0.0.1:4321/mcp/warmup","tool_timeout_sec":600}}}`)
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:       "prefix-warmup-reasoning",
+				piFakeArgvEnv:   argvPath,
+				piFakeRecordEnv: recordPath,
+			},
+		}
+		tokens, err := WarmupPiOMLXPrefixWithResult(
+			t.Context(),
+			profile,
+			workDir,
+			instructionsPath,
+			"localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			mcpConfig,
+			PiOMLXWarmupOptions{
+				ContextWindow: 64 * 1024,
+				Effort:        "high",
+				Prompt:        "a",
+				ScratchDir:    scratchDir,
+				SkillsDir:     skillsDir,
+			},
+		)
+		if err != nil {
+			t.Fatalf("WarmupPiOMLXPrefixWithResult: %v", err)
+		}
+		if tokens != 200 {
+			t.Fatalf("tokens = %d, want 200", tokens)
+		}
+		rawArgv, err := os.ReadFile(argvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv := strings.Split(strings.TrimSpace(string(rawArgv)), "\n")
+		thinkIdx := slices.Index(argv, "--thinking")
+		if thinkIdx < 0 || thinkIdx+1 >= len(argv) || argv[thinkIdx+1] != "high" {
+			t.Fatalf("argv = %q, want --thinking high", argv)
+		}
+		skillIdx := slices.Index(argv, "--skill")
+		if skillIdx < 0 || skillIdx+1 >= len(argv) || argv[skillIdx+1] != skillsDir {
+			t.Fatalf("argv = %q, want --skill %q", argv, skillsDir)
+		}
+		rawRec, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec struct {
+			Prompt           string `json:"prompt"`
+			Cwd              string `json:"cwd"`
+			MCPConfigPath    string `json:"mcp_config_path"`
+			SetThinkingLevel string `json:"set_thinking_level"`
+		}
+		if err := json.Unmarshal(rawRec, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Prompt != "a" || rec.SetThinkingLevel != "high" {
+			t.Fatalf("record = %+v, want prompt=a set_thinking_level=high", rec)
+		}
+		resolvedWork, err := filepath.EvalSymlinks(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedCwd, err := filepath.EvalSymlinks(rec.Cwd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resolvedCwd != resolvedWork {
+			t.Fatalf("child cwd = %q, want %q", resolvedCwd, resolvedWork)
+		}
+		if !strings.HasPrefix(rec.MCPConfigPath, scratchDir+string(os.PathSeparator)) {
+			t.Fatalf("mcp_config_path = %q, want inside scratchDir %q", rec.MCPConfigPath, scratchDir)
+		}
+	})
+
+	t.Run("clamps_unsupported_effort_on_omlx_matching_live_runs", func(t *testing.T) {
+		recordPath := filepath.Join(temp, "omlx-clamped-record.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:       "prefix-warmup-clamped",
+				piFakeRecordEnv: recordPath,
+			},
+		}
+		tokens, err := WarmupPiOMLXPrefixWithResult(
+			t.Context(),
+			profile,
+			workDir,
+			instructionsPath,
+			"localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			nil,
+			PiOMLXWarmupOptions{ContextWindow: 64 * 1024, Effort: "xhigh"},
+		)
+		if err != nil {
+			t.Fatalf("WarmupPiOMLXPrefixWithResult clamped: %v", err)
+		}
+		if tokens != 200 {
+			t.Fatalf("tokens = %d, want 200", tokens)
+		}
+		rawRec, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec struct {
+			SetThinkingLevel string `json:"set_thinking_level"`
+		}
+		if err := json.Unmarshal(rawRec, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec.SetThinkingLevel != "high" {
+			t.Fatalf("set_thinking_level = %q, want high", rec.SetThinkingLevel)
+		}
+	})
+}
+
+func TestWarmupPiPrefixDeferExternalMCPAndOptionsForwarding(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static prefix"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillsDir := filepath.Join(temp, "workspace", ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pin := fixtureWarmup("linger-meta", "ram")
+
+	for _, tc := range []struct {
+		name              string
+		ambientDefer      string
+		opts              []PiPrefixWarmupOptions
+		wantDeferExternal string
+		wantSkillsDir     string
+	}{
+		{
+			name:              "default_without_opts_overrides_ambient_zero_to_one",
+			ambientDefer:      "0",
+			wantDeferExternal: "1",
+		},
+		{
+			name:              "disable_micro_prefix_64k_overrides_ambient_one_to_zero_and_forwards_skills",
+			ambientDefer:      "1",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 64 * 1024, DisableMicroPrefix: true, SkillsDir: skillsDir}},
+			wantDeferExternal: "0",
+			wantSkillsDir:     skillsDir,
+		},
+		{
+			name:              "disable_micro_prefix_16k_defers_external_mcp",
+			ambientDefer:      "0",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 16 * 1024, DisableMicroPrefix: true}},
+			wantDeferExternal: "1",
+		},
+		{
+			name:              "default_micro_prefix_128k_defers_external_mcp",
+			ambientDefer:      "0",
+			opts:              []PiPrefixWarmupOptions{{ContextWindow: 128 * 1024, DisableMicroPrefix: false}},
+			wantDeferExternal: "1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argvPath := filepath.Join(temp, tc.name+"-argv.txt")
+			recordPath := filepath.Join(temp, tc.name+"-record.json")
+			profile := Profile{
+				Program:             program,
+				ManagedMCPExtension: extPath,
+				Env: map[string]string{
+					piFakeEnv:                "prefix-warmup",
+					piFakeArgvEnv:            argvPath,
+					piFakeRecordEnv:          recordPath,
+					piDeferExternalMCPEnvKey: tc.ambientDefer,
+				},
+			}
+			if err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels/test-qwen", "", pin, nil, tc.opts...); err != nil {
+				t.Fatalf("WarmupPiPrefix: %v", err)
+			}
+			rawRec, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rec struct {
+				DeferExternalMCP string `json:"defer_external_mcp"`
+			}
+			if err := json.Unmarshal(rawRec, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if rec.DeferExternalMCP != tc.wantDeferExternal {
+				t.Fatalf("LINGER_PI_DEFER_EXTERNAL_MCP = %q, want %q", rec.DeferExternalMCP, tc.wantDeferExternal)
+			}
+			rawArgv, err := os.ReadFile(argvPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			argv := strings.Split(strings.TrimSpace(string(rawArgv)), "\n")
+			skillIdx := slices.Index(argv, "--skill")
+			if tc.wantSkillsDir != "" {
+				if skillIdx < 0 || skillIdx+1 >= len(argv) || argv[skillIdx+1] != tc.wantSkillsDir {
+					t.Fatalf("argv = %q, want --skill %q", argv, tc.wantSkillsDir)
+				}
+			} else if skillIdx >= 0 {
+				t.Fatalf("argv unexpectedly passed --skill: %q", argv)
+			}
+		})
+	}
 }

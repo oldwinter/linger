@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -24,6 +27,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicekey"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -589,5 +593,264 @@ func TestAirgapGenerationMonotonicAndInternalIMChannelsHeadersPostDB(t *testing.
 	}
 	if !bytes.Contains(staleErrRec.Body.Bytes(), []byte("CONFLICT")) {
 		t.Fatalf("expected CONFLICT in response body, got %s", staleErrRec.Body.String())
+	}
+}
+
+func TestNodeServicesLoopbackClientReusesSingletonTransportAndConnection(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(false, "test", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	var newConns atomic.Int64
+	var reqCount atomic.Int64
+	nodeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/v1/local/airgap" && r.Method == http.MethodGet:
+			reqCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enabled":       false,
+				"blocked_count": 0,
+				"events":        []any{},
+			})
+		case r.URL.Path == "/internal/v1/local/runtime-modules" && r.Method == http.MethodPut:
+			reqCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.URL.Path == "/internal/v1/local/airgap/clear" && r.Method == http.MethodPost:
+			reqCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	nodeSrv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	nodeSrv.Start()
+	defer nodeSrv.Close()
+
+	a := &App{
+		cfg: config.Config{
+			NodeServicesURL:           nodeSrv.URL,
+			NodeServicesInternalToken: "test-internal-token",
+		},
+	}
+	defer a.closeNodeServicesLoopbackClient()
+
+	firstClient := a.nodeServicesLoopbackClient()
+	if firstClient == nil {
+		t.Fatal("nodeServicesLoopbackClient returned nil")
+	}
+	firstTransport, ok := firstClient.Transport.(*http.Transport)
+	if !ok || firstTransport == nil {
+		t.Fatalf("expected *http.Transport, got %T", firstClient.Transport)
+	}
+	if firstTransport.MaxIdleConnsPerHost != nodeServicesLoopbackMaxIdlePerHost {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", firstTransport.MaxIdleConnsPerHost, nodeServicesLoopbackMaxIdlePerHost)
+	}
+	if firstTransport.IdleConnTimeout != nodeServicesLoopbackIdleConnTimeout {
+		t.Fatalf("IdleConnTimeout = %v, want %v", firstTransport.IdleConnTimeout, nodeServicesLoopbackIdleConnTimeout)
+	}
+
+	// Verify PolicyLoopbackOnly rejects non-loopback targets without dialing off-device.
+	nonLoopbackReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://198.51.100.1:80/probe", nil)
+	if err != nil {
+		t.Fatalf("build non-loopback request: %v", err)
+	}
+	if resp, err := firstClient.Do(nonLoopbackReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected PolicyLoopbackOnly to reject non-loopback IP")
+	} else if !errors.Is(err, netaddr.ErrNonLoopbackIP) && !errors.Is(err, netaddr.ErrDisallowedIP) {
+		t.Fatalf("expected ErrNonLoopbackIP or ErrDisallowedIP, got %v", err)
+	}
+
+	// Concurrent calls must all observe the exact same singleton client & transport.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				got := a.nodeServicesLoopbackClient()
+				if got != firstClient || got.Transport != firstTransport {
+					t.Errorf("expected singleton loopback client/transport reuse")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 100 consecutive GET /v0/local/network-activity polls plus runtime-modules
+	// sync and clear must all reuse the single keep-alive loopback TCP socket.
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("request_id", "test-req")
+		c.Set(principalKey, principal{Session: store.GetActiveSessionRow{AccountID: "acct-1"}})
+		c.Next()
+	})
+	r.GET("/v0/local/network-activity", a.networkActivity)
+
+	for i := range 100 {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v0/local/network-activity", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("poll %d status = %d, want 200; body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	a.syncNodeServicesRuntimeModules(context.Background(), []string{"routines-proactive"})
+	a.clearNodeServicesAirgapEvents(context.Background())
+
+	if got := reqCount.Load(); got != 102 {
+		t.Fatalf("upstream requests = %d, want 102", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("new loopback TCP connections across 102 requests = %d, want 1", got)
+	}
+}
+
+func TestSyncNodeServicesAirgapSingleflightCoalescesAndInvalidatesOnMutation(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(false, "test", false)
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+	})
+
+	var (
+		mu             sync.Mutex
+		enabled        bool
+		events         = []networkactivity.Event{{ID: "node-ev-1", Room: "room-a", State: "blocked", Reason: networkactivity.ReasonBlockedByAirgap}}
+		getHits        atomic.Int64
+		gateFirstGet   atomic.Bool
+		firstGetInside = make(chan struct{})
+		releaseGet     = make(chan struct{})
+		closeInside    sync.Once
+	)
+	gateFirstGet.Store(true)
+
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/v1/local/airgap" && r.Method == http.MethodGet:
+			getHits.Add(1)
+			if gateFirstGet.Load() {
+				closeInside.Do(func() { close(firstGetInside) })
+				<-releaseGet
+			}
+			mu.Lock()
+			reply := map[string]any{
+				"enabled":       enabled,
+				"blocked_count": int64(len(events)),
+				"events":        events,
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(reply)
+		case r.URL.Path == "/internal/v1/local/airgap" && r.Method == http.MethodPut:
+			var body struct {
+				Enabled bool `json:"enabled"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			enabled = body.Enabled
+			reply := map[string]any{
+				"enabled":       enabled,
+				"blocked_count": int64(len(events)),
+				"events":        events,
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(reply)
+		case r.URL.Path == "/internal/v1/local/airgap/clear" && r.Method == http.MethodPost:
+			mu.Lock()
+			events = nil
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer nodeSrv.Close()
+
+	a := &App{
+		cfg: config.Config{
+			NodeServicesURL:           nodeSrv.URL,
+			NodeServicesInternalToken: "test-token",
+		},
+	}
+	defer a.closeNodeServicesLoopbackClient()
+
+	// 1. Leader cancels while 15 peers wait on the same singleflight GET:
+	//    upstream sees 1 GET, leader returns Unreachable, all 15 peers succeed
+	//    with independent event slices.
+	const peers = 15
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan api.AirgapEnforcementStatus, 1)
+	go func() {
+		status, _, _ := a.syncNodeServicesAirgap(leaderCtx, http.MethodGet, nil)
+		leaderDone <- status
+	}()
+	<-firstGetInside
+
+	var wg sync.WaitGroup
+	peerStatuses := make([]api.AirgapEnforcementStatus, peers)
+	peerEvents := make([][]networkactivity.Event, peers)
+	for i := range peers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			st, _, evs := a.syncNodeServicesAirgap(context.Background(), http.MethodGet, nil)
+			peerStatuses[idx] = st
+			peerEvents[idx] = evs
+			// Mutating caller-owned slice must not race with peers.
+			if len(evs) > 0 {
+				evs[0].Target = "mutated-by-caller"
+			}
+		}(i)
+	}
+	// Give peers a brief window to join the singleflight group before cancelling leader.
+	time.Sleep(15 * time.Millisecond)
+	cancelLeader()
+	if got := <-leaderDone; got != api.AirgapEnforcementStatusUnreachable {
+		t.Fatalf("canceled leader status = %q, want unreachable", got)
+	}
+	gateFirstGet.Store(false)
+	close(releaseGet)
+	wg.Wait()
+
+	if hits := getHits.Load(); hits != 1 {
+		t.Fatalf("coalesced GET hits = %d, want 1", hits)
+	}
+	for i := range peers {
+		if peerStatuses[i] != api.AirgapEnforcementStatusInactive {
+			t.Fatalf("peer %d status = %q, want inactive", i, peerStatuses[i])
+		}
+		if len(peerEvents[i]) != 1 || peerEvents[i][0].ID != "node-ev-1" {
+			t.Fatalf("peer %d events = %+v, want [node-ev-1]", i, peerEvents[i])
+		}
+	}
+
+	// 2. PUT mutation immediately reflects in the next GET.
+	st, _, _ := a.syncNodeServicesAirgap(context.Background(), http.MethodPut, map[string]any{"enabled": true})
+	if st != api.AirgapEnforcementStatusActive {
+		t.Fatalf("PUT status = %q, want active", st)
+	}
+	st, blocked, evs := a.syncNodeServicesAirgap(context.Background(), http.MethodGet, nil)
+	if st != api.AirgapEnforcementStatusActive || blocked != 1 || len(evs) != 1 {
+		t.Fatalf("post-PUT GET = (%q, %d, %d), want (active, 1, 1)", st, blocked, len(evs))
+	}
+
+	// 3. Clear mutation immediately reflects in the next GET.
+	a.clearNodeServicesAirgapEvents(context.Background())
+	st, blocked, evs = a.syncNodeServicesAirgap(context.Background(), http.MethodGet, nil)
+	if st != api.AirgapEnforcementStatusActive || blocked != 0 || len(evs) != 0 {
+		t.Fatalf("post-clear GET = (%q, %d, %d), want (active, 0, 0)", st, blocked, len(evs))
 	}
 }

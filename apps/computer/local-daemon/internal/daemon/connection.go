@@ -540,6 +540,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	if command.ConnectionEpoch == 0 {
 		return errors.New("Runner Gateway welcome omitted connection epoch")
 	}
+	d.observeRunCommunicationWelcome(command)
 	d.setConnectionWelcome(command.ConnectionEpoch, time.Now())
 	if d.selfUpdate != nil {
 		d.selfUpdate.WelcomeAccepted(ctx, command.TargetRelease)

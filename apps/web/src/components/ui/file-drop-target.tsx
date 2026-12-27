@@ -1,3 +1,5 @@
+import "@/app/room-chat-surface.css";
+
 import { Upload04Icon } from "@hugeicons/core-free-icons";
 import { type DragEventHandler, type ReactNode, useState } from "react";
 import { Icon } from "@/components/ui/icon";
