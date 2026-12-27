@@ -6,9 +6,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { BenchmarkLeaderboardPanel } from "./benchmark-leaderboard-panel";
@@ -36,7 +37,10 @@ const GiB = 1024 ** 3;
 const tenantId = "tenant-northstar";
 const computerId = "computer-mac-24";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function makeHistory(count = 4): SystemTelemetryHistorySample[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -423,6 +427,85 @@ describe("System Monitor Phase P2 features", () => {
     expect(
       container.querySelectorAll("[data-incident-event-kind]"),
     ).toHaveLength(0);
+  });
+
+  it("IncidentTimelineStrip formats same-day, prior-day, prior-year, and invalid timestamps in en and zh-CN (#2171)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-26T08:30:00.000Z"));
+    const OriginalDateTimeFormat = Intl.DateTimeFormat;
+    const dtfSpy = vi
+      .spyOn(Intl, "DateTimeFormat")
+      .mockImplementation(function MockDateTimeFormat(locales, options) {
+        return new OriginalDateTimeFormat(locales, {
+          timeZone: "Asia/Shanghai",
+          ...options,
+        });
+      });
+    try {
+      const events: SystemTelemetryEvent[] = [
+        {
+          id: "ev-same",
+          timestamp_ms: Date.parse("2026-12-26T06:15:09.000Z"),
+          kind: "soft_yield",
+          severity: "info",
+          subsystem: "arbiter",
+          summary: "Same-day event",
+        },
+        {
+          id: "ev-prior-day",
+          timestamp_ms: Date.parse("2026-12-20T06:15:09.000Z"),
+          kind: "thermal_throttle",
+          severity: "warn",
+          subsystem: "telemetry",
+          summary: "Prior-day event",
+        },
+        {
+          id: "ev-prior-year",
+          timestamp_ms: Date.parse("2025-11-15T06:15:09.000Z"),
+          kind: "oom_stepdown",
+          severity: "error",
+          subsystem: "localmodels",
+          summary: "Prior-year event",
+        },
+        {
+          id: "ev-invalid",
+          timestamp_ms: 0,
+          kind: "device_fallback",
+          severity: "warn",
+          subsystem: "speech",
+          summary: "Zero timestamp event",
+        },
+      ];
+
+      const { container, rerender } = render(
+        <IncidentTimelineStrip defaultExpanded events={events} />,
+      );
+
+      const getTimes = () =>
+        Array.from(container.querySelectorAll("ol time")).map(
+          (el) => el.textContent?.trim() ?? "",
+        );
+
+      expect(getTimes()).toEqual([
+        "14:15:09",
+        "Dec 20, 14:15:09",
+        "Nov 15, 2025, 14:15:09",
+        "\u2014",
+      ]);
+
+      await setLanguage("zh-CN");
+      rerender(<IncidentTimelineStrip defaultExpanded events={events} />);
+
+      expect(getTimes()).toEqual([
+        "14:15:09",
+        "12\u670820\u65e5 14:15:09",
+        "2025\u5e7411\u670815\u65e5 14:15:09",
+        "\u2014",
+      ]);
+    } finally {
+      vi.useRealTimers();
+      dtfSpy.mockRestore();
+    }
   });
 
   it("ModelPerfComparisonPanel renders grouped Prefill vs Decode bars, BW ceiling badge, and 7d/30d window switch", async () => {

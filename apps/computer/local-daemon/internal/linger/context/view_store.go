@@ -207,6 +207,11 @@ type ViewStore struct {
 	mu         sync.Mutex
 	closed     bool
 	// ensureMu serializes Ensure per Context, so one fetch serves concurrent
+	// contextDirMu serializes creation of a brand-new context hash directory +
+	// its initial .generation-* lease in materialize against empty-orphan
+	// deletion during asynchronous RunStartupMaintenance so concurrent Ensure
+	// calls never hit ENOENT on an empty context root.
+	contextDirMu sync.Mutex
 	// Operations of that Context, and tracks in-flight keys for hygiene.
 	ensureMu       sync.Mutex
 	ensureLocks    map[string]*sync.Mutex
@@ -627,10 +632,21 @@ func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSn
 }
 
 func OpenViewStore(path, root string, client *http.Client) (*ViewStore, error) {
-	return openViewStore(path, root, client, defaultDownloadWarm)
+	return openViewStoreWithOptions(path, root, client, defaultDownloadWarm, false)
+}
+
+// OpenViewStoreDeferredMaintenance opens the Context View store without running
+// synchronous startup disk sweep or SQLite VACUUM hygiene so the caller can
+// bind control sockets first and run RunStartupMaintenance asynchronously.
+func OpenViewStoreDeferredMaintenance(path, root string, client *http.Client) (*ViewStore, error) {
+	return openViewStoreWithOptions(path, root, client, defaultDownloadWarm, true)
 }
 
 func openViewStore(path, root string, client *http.Client, warm downloadWarmSettings) (*ViewStore, error) {
+	return openViewStoreWithOptions(path, root, client, warm, false)
+}
+
+func openViewStoreWithOptions(path, root string, client *http.Client, warm downloadWarmSettings, deferStartupMaintenance bool) (*ViewStore, error) {
 	if !filepath.IsAbs(root) {
 		return nil, errors.New("Context View store requires an absolute root")
 	}
@@ -668,14 +684,89 @@ func openViewStore(path, root string, client *http.Client, warm downloadWarmSett
 		verifiedProjectionFiles: make(map[string]verifiedProjectionFile), connected: time.Now(),
 		skills: skillPackageCache{root: skillPackages, locks: make(map[string]*sync.Mutex)},
 	}
-	if _, sweepErr := sweepContextViewsStartup(db, root, store.logger); sweepErr != nil {
-		store.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
-	}
-	if _, hygieneErr := store.RunSharedTaskHygiene(context.Background(), SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil {
-		store.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
+	if !deferStartupMaintenance {
+		store.RunStartupMaintenance(context.Background())
 	}
 	store.startDownloadWarmer(warm)
 	return store, nil
+}
+
+// RunStartupMaintenance executes the startup Context View staging/orphan sweep
+// and shared-task link hygiene/VACUUM pass. Safe to call asynchronously after
+// OpenViewStoreDeferredMaintenance and respects ctx cancellation and Close().
+func (s *ViewStore) RunStartupMaintenance(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, sweepErr := s.sweepContextViewsStartupSafe(ctx); sweepErr != nil && !errors.Is(sweepErr, ErrContextClosed) && !errors.Is(sweepErr, context.Canceled) {
+		s.logger.Warn("runner.context_view.startup_sweep_failed", "error", sweepErr)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, hygieneErr := s.RunSharedTaskHygiene(ctx, SharedTaskHygieneOptions{AllowVacuum: true}); hygieneErr != nil && !errors.Is(hygieneErr, ErrContextClosed) && !errors.Is(hygieneErr, context.Canceled) {
+		s.logger.Warn("runner.shared_task.startup_hygiene_failed", "error", hygieneErr)
+	}
+}
+
+func (s *ViewStore) isContextHashInFlight(hashName string) bool {
+	s.ensureMu.Lock()
+	defer s.ensureMu.Unlock()
+	for key, count := range s.inFlightEnsure {
+		if count > 0 {
+			sum := sha256.Sum256([]byte(key))
+			if hex.EncodeToString(sum[:16]) == hashName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *ViewStore) isContextHashReferencedInDB(hashName string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return true
+	}
+	refs, err := loadReferencedContextViewHashes(s.db, filepath.Clean(s.root))
+	if err != nil {
+		// Fail closed when the database cannot be re-checked.
+		return true
+	}
+	_, referenced := refs[hashName]
+	return referenced
+}
+
+func (s *ViewStore) sweepContextViewsStartupSafe(ctx context.Context) (ContextViewsSweepReport, error) {
+	if ctx.Err() != nil {
+		return ContextViewsSweepReport{}, ctx.Err()
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ContextViewsSweepReport{}, ErrContextClosed
+	}
+	referencedHashes, refErr := loadReferencedContextViewHashes(s.db, filepath.Clean(s.root))
+	s.mu.Unlock()
+	opts := contextViewsSweepOptions{
+		ctx: ctx,
+		withHashGuard: func(hashName string, sweep func(canRemoveEmptyOrphan bool)) {
+			s.contextDirMu.Lock()
+			defer s.contextDirMu.Unlock()
+			if ctx.Err() != nil || s.isContextHashInFlight(hashName) {
+				return
+			}
+			sweep(!s.isContextHashReferencedInDB(hashName))
+		},
+	}
+	return sweepContextViewsStartupWithRefs(s.root, s.logger, opts, referencedHashes, refErr)
 }
 
 const (
@@ -1641,14 +1732,18 @@ func (s *ViewStore) materialize(ctx context.Context, view View, previous ViewRec
 	var timing materializeTiming
 	contextDigest := sha256.Sum256([]byte(view.ExecutionContextKey))
 	contextRoot := filepath.Join(s.root, hex.EncodeToString(contextDigest[:16]))
+	s.contextDirMu.Lock()
 	if err := os.MkdirAll(contextRoot, 0o700); err != nil {
+		s.contextDirMu.Unlock()
 		return "", nil, timing, err
 	}
 	temporary, err := os.MkdirTemp(contextRoot, ".generation-*")
 	if err != nil {
+		s.contextDirMu.Unlock()
 		return "", nil, timing, err
 	}
 	lease, err := acquireGenerationLease(temporary)
+	s.contextDirMu.Unlock()
 	if err != nil {
 		_ = os.RemoveAll(temporary)
 		return "", nil, timing, err

@@ -168,6 +168,32 @@ export function createRunStatusTransport({
   };
 }
 
+function parseGoalState(
+  value: unknown,
+): TeamHubRunStatus["goal_state"] | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    candidate.status !== "active" &&
+    candidate.status !== "completed" &&
+    candidate.status !== "cancelled"
+  ) {
+    return undefined;
+  }
+  return {
+    status: candidate.status,
+    ...(typeof candidate.objective === "string"
+      ? { objective: candidate.objective }
+      : {}),
+    ...(typeof candidate.started_at === "string"
+      ? { started_at: candidate.started_at }
+      : {}),
+    ...(typeof candidate.updated_at === "string"
+      ? { updated_at: candidate.updated_at }
+      : {}),
+  };
+}
+
 function parseRunStatus(
   value: unknown,
   roomId: string,
@@ -201,7 +227,17 @@ function parseRunStatus(
   ) {
     return null;
   }
-  return runStatusView(run as unknown as Parameters<typeof runStatusView>[0]);
+  const goalState = parseGoalState(run.goal_state);
+  const normalizedRun =
+    run.goal_state === undefined
+      ? run
+      : {
+          ...run,
+          goal_state: goalState,
+        };
+  return runStatusView(
+    normalizedRun as unknown as Parameters<typeof runStatusView>[0],
+  );
 }
 
 // Receipt time only: this does not assert React committed or the spinner stopped.

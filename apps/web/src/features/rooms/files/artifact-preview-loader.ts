@@ -65,7 +65,38 @@ export async function downloadArtifactPreview({
   ).blob;
 }
 
+let artifactDownloadHandlerForTest:
+  | ((blob: Blob, filename: string) => void)
+  | null = null;
+
+export function setArtifactDownloadHandlerForTest(
+  handler: ((blob: Blob, filename: string) => void) | null,
+): void {
+  artifactDownloadHandlerForTest = handler;
+}
+
+let loadArtifactPreviewForTest: typeof loadArtifactPreview | null = null;
+
+export function setLoadArtifactPreviewForTest(
+  handler: typeof loadArtifactPreview | null,
+) {
+  loadArtifactPreviewForTest = handler;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    artifactDownloadHandlerForTest = null;
+    loadArtifactPreviewForTest = null;
+  });
+}
+
 export function triggerArtifactDownload(blob: Blob, filename: string) {
+  if (import.meta.env.MODE === "test" && artifactDownloadHandlerForTest) {
+    artifactDownloadHandlerForTest(blob, filename);
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -74,28 +105,36 @@ export function triggerArtifactDownload(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function hasNonEmptyArtifactId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /**
  * `knownVersion` is immutable metadata already returned by a server read check,
  * such as Document open. It is used only when it names the requested Version.
  */
-export async function loadArtifactPreview({
-  client,
-  documentId,
-  knownVersion,
-  signal,
-  versionId,
-}: {
+export async function loadArtifactPreview(input: {
   client: TeamHubClient;
   documentId: string;
   knownVersion?: TeamHubDocumentVersion;
   signal: AbortSignal;
   versionId: string;
 }): Promise<LoadedArtifactPreview> {
+  if (import.meta.env.MODE === "test" && loadArtifactPreviewForTest !== null) {
+    return loadArtifactPreviewForTest(input);
+  }
+  const { client, documentId, knownVersion, signal, versionId } = input;
   signal.throwIfAborted();
+  if (!hasNonEmptyArtifactId(documentId) || !hasNonEmptyArtifactId(versionId)) {
+    throw new Error(translate(filePreviewErrorMessages.versionNotInDocument));
+  }
   const revision = artifactPreviewCache.revision;
   try {
     const version =
-      knownVersion?.id === versionId && knownVersion.document_id === documentId
+      knownVersion !== undefined &&
+      knownVersion !== null &&
+      knownVersion.id === versionId &&
+      knownVersion.document_id === documentId
         ? knownVersion
         : await teamHubData(
             client.api.GET("/v0/document-versions/{documentVersionId}", {
@@ -382,9 +421,13 @@ function assertDocumentVersionScope(
     documentId: string;
     versionId: string;
   },
-  version: TeamHubDocumentVersion,
-) {
+  version: TeamHubDocumentVersion | null | undefined,
+): asserts version is TeamHubDocumentVersion {
   if (
+    !version ||
+    typeof version !== "object" ||
+    !hasNonEmptyArtifactId(version.id) ||
+    !hasNonEmptyArtifactId(version.document_id) ||
     version.id !== scope.versionId ||
     version.document_id !== scope.documentId
   ) {
@@ -401,18 +444,47 @@ function createPreviewSession(client: TeamHubClient, versionId: string) {
   );
 }
 
+const RAW_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,}$/u;
+const RAW_JS_RUNTIME_ERROR_PATTERN =
+  /^(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError):|Cannot read propert(?:y|ies) of (?:undefined|null)|(?:undefined|null) is not an object|can't access property|is not (?:a function|defined|iterable|a constructor)/iu;
+
+export function isRawJsRuntimeError(error: unknown): boolean {
+  if (
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    error instanceof RangeError ||
+    error instanceof URIError ||
+    error instanceof EvalError
+  ) {
+    return true;
+  }
+  if (error instanceof Error) {
+    return RAW_JS_RUNTIME_ERROR_PATTERN.test(error.message.trim());
+  }
+  return false;
+}
+
 /**
  * Formats a preview load failure for display without exposing raw low-level
- * English JS exceptions (`Failed to fetch`, `ECONNRESET`, etc.). Preserves
- * structured `TeamHubError` messages and known localized integrity/policy
- * messages, falling back to the localized `fallback` string for all others.
+ * English JS exceptions (`Failed to fetch`, `TypeError`, `ECONNRESET`, etc.).
+ * Preserves structured `TeamHubError` messages and known localized
+ * integrity/policy messages, falling back to the localized `fallback` string
+ * for all others.
  */
 export function formatSafePreviewLoadError(
   loadError: unknown,
   fallback: string,
 ): string {
-  if (loadError instanceof TeamHubError && loadError.message) {
-    return loadError.message;
+  if (isRawJsRuntimeError(loadError)) {
+    return fallback;
+  }
+  if (loadError instanceof TeamHubError) {
+    const trimmed = loadError.message.trim();
+    if (trimmed.length > 0 && !RAW_ERROR_CODE_PATTERN.test(trimmed)) {
+      return trimmed;
+    }
+    return fallback;
   }
   if (loadError instanceof Error) {
     const knownLocalizedMessages = new Set([

@@ -162,6 +162,26 @@ class OnDeviceEngineRouter(
         }
     }
 
+    override fun handleLowMemory() {
+        liteRtEngine.handleLowMemory()
+        fastGgmlEngine.handleLowMemory()
+        if (activeEngine?.loadedModelId == null) {
+            activeEngine = null
+        }
+    }
+
+    override fun parkExpertMemory(targetBudgetBytes: Long): ExpertMemoryParkResult {
+        val current = activeEngine ?: return ExpertMemoryParkResult(ok = true)
+        return current.parkExpertMemory(targetBudgetBytes)
+    }
+
+    override fun setHudTelemetryListener(listener: ((LiveInferenceHudSample) -> Unit)?) {
+        liteRtEngine.setHudTelemetryListener(listener)
+        fastGgmlEngine.setHudTelemetryListener(listener)
+    }
+
+    override fun resetHtpSafeMode(): Boolean = fastGgmlEngine.resetHtpSafeMode()
+
     override fun close() {
         runCatching { liteRtEngine.close() }
         runCatching { fastGgmlEngine.close() }

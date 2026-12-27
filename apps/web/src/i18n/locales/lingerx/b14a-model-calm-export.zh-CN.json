@@ -1,0 +1,25 @@
+{
+  "b14aModelCalmExport": {
+    "browserPreferenceLabel": "各 Agent 与模型记住的思考深度",
+    "resetToDefaultModel": "恢复默认模型",
+    "resetToDefaultModelWithName": "恢复默认模型（{name}）",
+    "resetToDefaultModelAria": "恢复为默认模型（{name}）",
+    "powerSavingTitle": "省电模式",
+    "powerSavingDescription": "降低流式输出刷新频率并暂停空闲动画，减少笔记本耗电与发热。",
+    "powerSavingToggleLabel": "切换省电模式",
+    "powerSavingOnBadge": "已开启",
+    "powerSavingOffBadge": "已关闭",
+    "exportMarkdownAction": "导出 Markdown",
+    "exportMarkdownAria": "将「{title}」导出为 Markdown",
+    "exportBtwMarkdownAria": "将 /btw 旁聊舱导出为 Markdown",
+    "exportMarkdownEmptyNotice": "暂无可导出的消息，请先发送一条消息。",
+    "exportMarkdownSuccessNotice": "已导出 Markdown（{filename}）。",
+    "exportMarkdownFailedNotice": "暂时无法导出 Markdown，请稍后重试。",
+    "exportMarkdownExporting": "正在导出 Markdown…",
+    "exportMarkdownHeadingParent": "主 Room",
+    "exportMarkdownHeadingExportedAt": "导出时间",
+    "exportMarkdownHeadingMessages": "消息数",
+    "exportMarkdownDefaultSideChatTitle": "旁聊",
+    "exportMarkdownDefaultBtwTitle": "/btw 旁聊舱"
+  }
+}

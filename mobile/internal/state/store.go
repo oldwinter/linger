@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -176,69 +177,79 @@ type AppStore struct {
 
 	platformFields
 
-	mu                   sync.RWMutex
-	sessionTheme         *config.ThemePreference
-	sessionLang          *config.LanguagePreference
-	connGen              uint64
-	selection            uint64
-	workspaceMu          sync.Mutex
-	workspaceScope       string
-	profileAddedAt       time.Time
-	workspaceGen         uint64
-	workspaceKey         config.CredentialBinding
-	workspaceCtx         context.Context
-	workspaceCancel      context.CancelFunc
-	workspaceDrafts      map[string]map[string]string
-	connectCancel        context.CancelFunc
-	connSessionCtx       context.Context
-	connSessionCancel    context.CancelFunc
-	refreshRunning       bool
-	refreshPending       bool
-	refreshSeq           uint64
-	appliedRefreshSeq    uint64
-	pendingRoutines      routineRooms
-	routineSession       *routineSession
-	streamSeen           bool
-	uiPending            []func()
-	activeTab            int
-	phase                ConnectionPhase
-	sseState             realtime.StreamState
-	online               bool
-	offlineGen           uint64
-	recheckIdentity      bool
-	rechecking           chan struct{}
-	suspended            bool
-	biometricLocked      bool
-	rttMs                int
-	rttPinned            bool
-	activeVia            string
-	activeRouteTier      string
-	activeEndpoint       string
-	relayEncrypted       bool
-	relayPendingCode     string
-	routeDiag            relaytransport.RouteDiagnostics
-	companionCloudStatus *companion.ReadOnlySummary
-	pushStatus           pushbridge.Status
-	needsYouAvailable    bool
-	needsYouCounts       api.NeedsYouInboxCounts
-	blockedTerminals     []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems     []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions    []PendingDecisionItem
-	snoozedDecisions     []PendingDecisionItem
-	snoozedWorkItems     []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals     []api.NeedsYouInboxHerdrTerminalItem
-	lastHB               time.Time
-	statusMessage        string
-	transientError       string
-	pendingPairURI       string
-	pendingDeepLink      string
-	liveHandoff          *pushbridge.LiveHandoffState
-	pendingQuickAsks     int
-	memQuickAsks         []quickAskMemJob
-	onQuickAskFlushed    func(count int)
-	messageDrainMu       sync.Mutex
-	edgeHandoffDrainMu   sync.Mutex
-	quickAskDrainMu      sync.Mutex
+	mu                          sync.RWMutex
+	sessionTheme                *config.ThemePreference
+	sessionLang                 *config.LanguagePreference
+	connGen                     uint64
+	selection                   uint64
+	workspaceMu                 sync.Mutex
+	workspaceScope              string
+	profileAddedAt              time.Time
+	workspaceGen                uint64
+	workspaceKey                config.CredentialBinding
+	workspaceCtx                context.Context
+	workspaceCancel             context.CancelFunc
+	workspaceDrafts             map[string]map[string]string
+	connectCancel               context.CancelFunc
+	connSessionCtx              context.Context
+	connSessionCancel           context.CancelFunc
+	refreshRunning              bool
+	refreshPending              bool
+	refreshSeq                  uint64
+	appliedRefreshSeq           uint64
+	pendingRoutines             routineRooms
+	routineSession              *routineSession
+	streamSeen                  bool
+	uiPending                   []func()
+	activeTab                   int
+	phase                       ConnectionPhase
+	sseState                    realtime.StreamState
+	online                      bool
+	offlineGen                  uint64
+	recheckIdentity             bool
+	rechecking                  chan struct{}
+	suspended                   bool
+	suspendedAtomic             atomic.Bool
+	suspendSeq                  uint64
+	resumeEpoch                 uint64
+	resumeEpochAtomic           atomic.Uint64
+	suspendApplyMu              sync.Mutex
+	resumeCancel                context.CancelFunc
+	testBeforeLANRoutePublish   func()
+	testAfterRelayWithdraw      func()
+	biometricLocked             bool
+	rttMs                       int
+	rttPinned                   bool
+	activeVia                   string
+	activeRouteTier             string
+	activeEndpoint              string
+	relayEncrypted              bool
+	relayPendingCode            string
+	routeDiag                   relaytransport.RouteDiagnostics
+	lastCommittedRouteSeq       uint64
+	preferredRouteSaveSeqByHost map[string]uint64
+	companionCloudStatus        *companion.ReadOnlySummary
+	pushStatus                  pushbridge.Status
+	needsYouAvailable           bool
+	needsYouCounts              api.NeedsYouInboxCounts
+	blockedTerminals            []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems            []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions           []PendingDecisionItem
+	snoozedDecisions            []PendingDecisionItem
+	snoozedWorkItems            []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals            []api.NeedsYouInboxHerdrTerminalItem
+	lastHB                      time.Time
+	statusMessage               string
+	transientError              string
+	pendingPairURI              string
+	pendingDeepLink             string
+	liveHandoff                 *pushbridge.LiveHandoffState
+	pendingQuickAsks            int
+	memQuickAsks                []quickAskMemJob
+	onQuickAskFlushed           func(count int)
+	messageDrainMu              sync.Mutex
+	edgeHandoffDrainMu          sync.Mutex
+	quickAskDrainMu             sync.Mutex
 
 	client               *api.Client
 	stream               *realtime.StreamManager
@@ -247,6 +258,8 @@ type AppStore struct {
 	cacheStore           *cache.Store
 	browser              *discovery.Browser
 	browserCancel        context.CancelFunc
+	discoveryWanted      bool
+	discoveryParentCtx   context.Context
 	discovered           []discovery.DiscoveredHost
 	companionStatus      *api.CompanionStatus
 	identity             *api.CurrentIdentity
@@ -307,6 +320,9 @@ type AppStore struct {
 	orgPutCancel         context.CancelFunc
 	orgGetCancel         context.CancelFunc
 	orgSyncWG            sync.WaitGroup
+	bgWG                 sync.WaitGroup
+	closeCtx             context.Context
+	closeCancel          context.CancelFunc
 
 	studioRefreshDebounce      time.Duration
 	studioRefreshTimer         *time.Timer
@@ -364,8 +380,11 @@ func NewAppStore(opts Options) *AppStore {
 	if studioDebounce <= 0 {
 		studioDebounce = DefaultStudioRefreshDebounce
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &AppStore{
 		cfg:                   cfgStore,
+		closeCtx:              closeCtx,
+		closeCancel:           closeCancel,
 		dataDir:               opts.DataDir,
 		deviceName:            sanitizeDeviceName(opts.DeviceName),
 		onNotify:              opts.OnNotify,
@@ -573,12 +592,12 @@ func (s *AppStore) Snapshot() Snapshot {
 	if upd != nil {
 		updateSnap = upd.Snapshot()
 	}
-	liveDiag := snapshotClientRouteDiagnostics(clientRef)
+	liveRouteSnap := snapshotClientRoute(clientRef)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.client != clientRef {
-		liveDiag = nil
+		liveRouteSnap = nil
 	}
 	prefs := s.effectivePreferencesLocked()
 	hosts := s.cfg.Hosts()
@@ -658,7 +677,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		liveHandoffCopy = &lh
 	}
 
-	routeDiagCopy, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveDiag)
+	routeFields, cloudStatusCopy, rttMs := s.snapshotRouteAndCompanionLocked(liveRouteSnap)
 	return Snapshot{
 		WorkspaceScope: session.Scope, WorkspaceGeneration: session.Generation, WorkspaceVerified: session.Verified,
 		ActiveTab:                  s.activeTab,
@@ -671,12 +690,12 @@ func (s *AppStore) Snapshot() Snapshot {
 		Suspended:                  s.suspended,
 		BiometricLocked:            s.biometricLocked,
 		RTTMs:                      rttMs,
-		ActiveVia:                  s.activeVia,
-		ActiveRouteTier:            s.activeRouteTier,
-		ActiveEndpoint:             s.activeEndpoint,
-		RelayEncrypted:             s.relayEncrypted,
+		ActiveVia:                  routeFields.activeVia,
+		ActiveRouteTier:            routeFields.activeRouteTier,
+		ActiveEndpoint:             routeFields.activeEndpoint,
+		RelayEncrypted:             routeFields.relayEncrypted,
 		RelayPendingCode:           s.relayPendingCode,
-		RouteDiagnostics:           routeDiagCopy,
+		RouteDiagnostics:           routeFields.routeDiag,
 		CompanionCloudStatus:       cloudStatusCopy,
 		PushStatus:                 s.pushStatus,
 		NeedsYouAvailable:          s.needsYouAvailable,
@@ -954,9 +973,41 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.setBiometricLockedLocked(locked)
 	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
 	ctx := s.connSessionCtx
+	var (
+		reconcileClient *api.Client
+		reconcileGen    uint64
+		reconcileEpoch  uint64
+		reconcileCtx    context.Context
+	)
+	if !locked && !s.suspended && s.client != nil &&
+		s.phase != PhaseExpired && s.relayPendingCode == "" &&
+		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
+		reconcileClient = s.client
+		reconcileGen = s.connGen
+		reconcileEpoch = s.resumeEpoch
+		if s.connSessionCtx != nil {
+			reconcileCtx = s.connSessionCtx
+		} else {
+			reconcileCtx = context.Background()
+		}
+	}
 	s.mu.Unlock()
+	if reconcileClient != nil && reconcileCtx.Err() == nil {
+		s.publishUpgradedRoute(
+			reconcileGen,
+			reconcileEpoch,
+			reconcileClient,
+			reconcileCtx,
+			reconcileCtx,
+			func() bool {
+				return reconcileCtx.Err() == nil &&
+					!s.suspendedAtomic.Load() &&
+					s.resumeEpochAtomic.Load() == reconcileEpoch
+			},
+		)
+	}
 	if resume && ctx != nil {
-		go s.resumeWorkspace(ctx)
+		s.bgWG.Go(func() { s.resumeWorkspace(ctx) })
 	}
 	s.notify()
 }
@@ -1099,9 +1150,9 @@ func (s *AppStore) SetOnline(online bool) {
 	}
 	if recover {
 		if ctx == nil {
-			ctx = context.Background()
+			ctx = s.closeContext()
 		}
-		go func() {
+		s.bgWG.Go(func() {
 			s.TryLANUpgrade(ctx)
 			if ready != nil {
 				err := s.refreshHost(ctx, nil, ready)
@@ -1123,39 +1174,167 @@ func (s *AppStore) SetOnline(online bool) {
 			} else if ready == nil {
 				s.resumeWorkspace(ctx)
 			}
-		}()
+		})
 	}
 	s.notify()
 }
 
-// SetSuspended propagates OS background/sleep transitions to the SSE engine and biometric lock.
+// Suspended reports whether the store is currently in OS background/suspended state.
+func (s *AppStore) Suspended() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.suspended
+}
+
+// syncSuspendTargets serializes delivery of the latest suspend state to the
+// active SSE stream and API/Relay client outside s.mu, re-reading until
+// suspendSeq converges so concurrent SetSuspended / connectHost / startStream
+// edges can never overwrite a newer resume with a stale suspend.
+func (s *AppStore) syncSuspendTargets() {
+	s.suspendApplyMu.Lock()
+	defer s.suspendApplyMu.Unlock()
+	for {
+		s.mu.RLock()
+		seq := s.suspendSeq
+		suspended := s.suspended
+		stream := s.stream
+		client := s.client
+		s.mu.RUnlock()
+
+		if stream != nil {
+			stream.SetSuspended(suspended)
+		}
+		if client != nil {
+			client.SetSuspended(suspended)
+		}
+
+		s.mu.RLock()
+		done := s.suspendSeq == seq
+		s.mu.RUnlock()
+		if done {
+			return
+		}
+	}
+}
+
+// SetSuspended propagates OS background/sleep transitions to the SSE engine,
+// Noise_XK relay transport keepalives, mDNS discovery browser, and biometric lock.
 func (s *AppStore) SetSuspended(suspended bool) {
+	var (
+		cancelBrowser     context.CancelFunc
+		restartBrowser    *discovery.Browser
+		restartBrowserCtx context.Context
+		prevResumeCancel  context.CancelFunc
+		resumeCtx         context.Context
+	)
 	s.mu.Lock()
 	s.suspended = suspended
-	stream := s.stream
+	s.suspendedAtomic.Store(suspended)
+	s.suspendSeq++
+	seq := s.suspendSeq
+	s.resumeEpoch++
+	epoch := s.resumeEpoch
+	s.resumeEpochAtomic.Store(epoch)
+	prevResumeCancel = s.resumeCancel
+	s.resumeCancel = nil
+	if prevResumeCancel != nil {
+		prevResumeCancel()
+		prevResumeCancel = nil
+	}
 	client := s.client
 	sessCtx := s.connSessionCtx
+	if suspended {
+		cancelBrowser = s.browserCancel
+		s.browserCancel = nil
+	} else {
+		if s.discoveryWanted && s.browserCancel == nil && s.browser != nil {
+			parent := s.discoveryParentCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			if parent.Err() == nil {
+				ctx, cancel := context.WithCancel(parent)
+				s.browserCancel = cancel
+				restartBrowser = s.browser
+				restartBrowserCtx = ctx
+			}
+		}
+		if client != nil {
+			parent := sessCtx
+			if parent == nil {
+				parent = s.closeCtx
+			}
+			if parent == nil {
+				parent = context.Background()
+			}
+			if parent.Err() == nil {
+				ctx, cancel := context.WithCancel(parent)
+				s.resumeCancel = cancel
+				resumeCtx = ctx
+			}
+		}
+	}
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
-	if stream != nil {
-		stream.SetSuspended(suspended)
+	if cancelBrowser != nil {
+		cancelBrowser()
 	}
-	if !suspended && client != nil {
-		if sessCtx == nil {
-			sessCtx = context.Background()
+	if restartBrowser != nil {
+		go func() {
+			if restartBrowserCtx.Err() != nil {
+				return
+			}
+			_ = restartBrowser.Run(restartBrowserCtx)
+		}()
+	}
+	s.syncSuspendTargets()
+	if !suspended && resumeCtx != nil {
+		s.mu.RLock()
+		stillActive := !s.suspended && s.suspendSeq == seq && s.resumeEpoch == epoch && s.client == client && resumeCtx.Err() == nil
+		locked := s.biometricLocked
+		needsReconcileLAN := stillActive &&
+			!locked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
+			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN
+		connGen := s.connGen
+		s.mu.RUnlock()
+		if needsReconcileLAN {
+			s.publishUpgradedRoute(connGen, epoch, client, resumeCtx, resumeCtx, func() bool {
+				return resumeCtx.Err() == nil && !s.suspendedAtomic.Load() && s.resumeEpochAtomic.Load() == epoch
+			})
 		}
-		s.onRoomOrgOnlineRecovered()
-		go s.TryLANUpgrade(sessCtx)
+		if stillActive {
+			s.onRoomOrgOnlineRecovered()
+			if !locked {
+				go func() {
+					if resumeCtx.Err() != nil {
+						return
+					}
+					s.mu.RLock()
+					ok := !s.suspended && !s.biometricLocked && s.resumeEpoch == epoch && s.client == client
+					s.mu.RUnlock()
+					if !ok {
+						return
+					}
+					s.tryLANUpgrade(resumeCtx, epoch)
+				}()
+			}
+		}
 	}
 	s.notify()
 }
 
 // StartDiscovery begins LAN mDNS browsing for _linger._tcp.local. hosts.
+// If the app is currently suspended, browsing is deferred until SetSuspended(false).
 func (s *AppStore) StartDiscovery(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	s.mu.Lock()
-	if s.browserCancel != nil {
+	s.discoveryWanted = true
+	s.discoveryParentCtx = parent
+	if s.suspended || s.browserCancel != nil || parent.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -1169,15 +1348,24 @@ func (s *AppStore) StartDiscovery(parent context.Context) {
 	}()
 }
 
-// StopDiscovery stops the background mDNS browser.
+// StopDiscovery stops the background mDNS browser and clears desired discovery state.
 func (s *AppStore) StopDiscovery() {
 	s.mu.Lock()
+	s.discoveryWanted = false
+	s.discoveryParentCtx = nil
 	cancel := s.browserCancel
 	s.browserCancel = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// DiscoveryActive reports whether the mDNS LAN browser is currently running.
+func (s *AppStore) DiscoveryActive() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.browserCancel != nil
 }
 
 // InjectDiscoveredHosts injects hosts into discovery state (used by UI tests and preview harnesses).
@@ -1262,6 +1450,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.transientError = ""
 	s.relayPendingCode = ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
+	s.lastCommittedRouteSeq = 0
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1335,7 +1524,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			s.mergeRelayWelcome(hostID, myGen, profile.AddedAt, w)
 		},
 		OnRelayRevoked: func(err error) {
-			s.handleRelayRevoked(hostID, myGen, err)
+			s.handleRelayRevokedForPairing(hostID, myGen, profile.HostPublicKey, profile.AddedAt, err)
 		},
 	})
 	if err != nil {
@@ -1414,7 +1603,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				s.phase = PhaseConnecting
 				s.transientError = ""
 				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": pendingCode})
+				s.suspendSeq++
 				s.mu.Unlock()
+				s.syncSuspendTargets()
 				s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 				s.notify()
 				connCancel()
@@ -1433,7 +1624,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.client = client
 	s.syncClientRouteLocked(client)
+	s.suspendSeq++
 	s.mu.Unlock()
+	s.syncSuspendTargets()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if asyncAfterPair {
@@ -1456,8 +1649,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		s.notify()
 
 		refreshDone := make(chan struct{})
-		go func(bgCtx context.Context, prof config.HostProfile) {
+		s.bgWG.Go(func() {
 			defer close(refreshDone)
+			bgCtx, prof := sessCtx, profile
 			if err := s.RefreshActiveHost(bgCtx); err != nil {
 				if isSuperseded() || bgCtx.Err() != nil {
 					return
@@ -1497,7 +1691,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
 			}
-		}(sessCtx, profile)
+		})
 
 		timer := time.NewTimer(pairInitialRefreshWait)
 		defer timer.Stop()
@@ -1584,12 +1778,12 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	// immediate StateConnected callback does not trigger a redundant full refresh,
 	// then drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
-	go func(ctx context.Context) {
-		s.drainOutboxes(ctx)
+	s.bgWG.Go(func() {
+		s.drainOutboxes(sessCtx)
 		if profile.PushEnabled {
-			_, _ = s.SyncPushGrant(ctx)
+			_, _ = s.SyncPushGrant(sessCtx)
 		}
-	}(sessCtx)
+	})
 	return nil
 }
 
@@ -1644,6 +1838,10 @@ func (s *AppStore) disconnectLocked() {
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
+	resumeCancel := s.resumeCancel
+	s.resumeCancel = nil
+	s.resumeEpoch++
+	s.resumeEpochAtomic.Store(s.resumeEpoch)
 	sessionCancel := s.connSessionCancel
 	s.connSessionCancel = nil
 	s.connSessionCtx = nil
@@ -1660,6 +1858,7 @@ func (s *AppStore) disconnectLocked() {
 	s.sseState = realtime.StateDisconnected
 	s.activeVia, s.activeRouteTier, s.activeEndpoint = "", "", ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
+	s.lastCommittedRouteSeq = 0
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.mu.Unlock()
@@ -1667,6 +1866,9 @@ func (s *AppStore) disconnectLocked() {
 	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
 		connectCancel()
+	}
+	if resumeCancel != nil {
+		resumeCancel()
 	}
 	if sessionCancel != nil {
 		sessionCancel()
@@ -1942,19 +2144,19 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		mgr.SetRoomCursor(id, s.roomBodies.applied[id])
 	}
 	online := s.online
-	suspended := s.suspended
 	s.stream = mgr
 	s.streamCancel = cancel
+	s.suspendSeq++
 	s.mu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
 
 	mgr.SetOnline(online)
-	mgr.SetSuspended(suspended)
-	go func() {
+	s.syncSuspendTargets()
+	s.bgWG.Go(func() {
 		_ = mgr.Run(ctx)
-	}()
+	})
 }
 
 // applyRealtimeState updates connection state from an SSE lifecycle transition
@@ -2002,7 +2204,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
 		} else {
-			go s.drainOutboxes(ctx)
+			s.bgWG.Go(func() { s.drainOutboxes(ctx) })
 		}
 	}
 	if changed {

@@ -4,6 +4,16 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
+  MAX_SUMMARY_LENGTH,
+  MAX_TITLE_LENGTH,
+  formatViolationForFinding,
+  parseFormalReportBatch,
+  sanitizeRepoRelativePath,
+  sanitizeReproCommand,
+  sanitizeTextPaths,
+  truncateDeterministic,
+} from "../formal-report-parser.mjs";
+import {
   SCHEMA_VERSION,
   extractEvidenceFromBody,
   extractFindingIdFromBody,
@@ -14,7 +24,7 @@ import {
 
 const USAGE = [
   "Usage: node evolution/intake/ingest-findings.mjs",
-  "  (--input <findings.json|jsonl> | --from-formal-result <result.json>)",
+  "  (--input <findings.json|jsonl> | --from-formal-result <result.json> [--from-formal-result <more.json>...])",
   "  [--repo <owner/repo>]",
   "  [--existing-issues <issues.json>]",
   "  [--dry-run]",
@@ -22,6 +32,59 @@ const USAGE = [
   "  [--json]",
   "  [--now <ISO8601>]",
 ].join(" ");
+
+/**
+ * Adapts a single formal report or batch of reports into validated `p0`
+ * `formal-verify` findings using the shared fail-closed SSOT formal report
+ * parser (`evolution/formal-report-parser.mjs`).
+ */
+export function adaptFormalVerificationBatch(input, options = {}) {
+  const findings = [];
+  const parsed = parseFormalReportBatch(input, options);
+  const errors = [...parsed.errors];
+  const defaultNow = options.now ?? new Date().toISOString();
+
+  for (const violation of parsed.violations) {
+    const formatted = formatViolationForFinding(violation, options.repoRoot);
+    const raw = violation.rawEntry ?? {};
+    const candidate = {
+      schema_version: SCHEMA_VERSION,
+      source: "formal-verify",
+      severity: "p0",
+      owner_role: raw.owner_role ?? options.ownerRole ?? "evolver",
+      title: formatted.title,
+      summary: formatted.summary,
+      repro_command: violation.reproCommand,
+      evidence_paths: violation.evidencePaths,
+      estimated_score_impact: raw.estimated_score_impact ?? 15,
+      upstream_touch_risk: raw.upstream_touch_risk ?? "low",
+      created_at: violation.createdAt ?? defaultNow,
+    };
+
+    if (raw.autonomy_tier !== undefined) {
+      candidate.autonomy_tier = raw.autonomy_tier;
+    }
+    if (raw.touches_evaluator !== undefined) {
+      candidate.touches_evaluator = raw.touches_evaluator;
+    }
+    if (raw.schema_breaking !== undefined) {
+      candidate.schema_breaking = raw.schema_breaking;
+    }
+
+    const validation = validateFinding(candidate, options);
+    if (!validation.valid) {
+      errors.push(validation.errors.join("; "));
+      continue;
+    }
+    findings.push(validation.normalized);
+  }
+
+  return {
+    findings,
+    skippedNonBugCount: parsed.passedCount,
+    errors,
+  };
+}
 
 /**
  * Parses a single JSON object, JSON array, `{ findings: [...] }` wrapper, or
@@ -111,33 +174,41 @@ export function adaptFormalVerificationResult(result, options = {}) {
   }
 
   const evidencePaths = [];
-  if (
-    typeof result.patch_path === "string" &&
-    result.patch_path.trim() !== ""
-  ) {
-    evidencePaths.push(result.patch_path.trim());
-  }
+  const pushEvidence = (entry) => {
+    const safe = sanitizeRepoRelativePath(entry, options.repoRoot);
+    if (safe && !evidencePaths.includes(safe)) {
+      evidencePaths.push(safe);
+    }
+  };
+  pushEvidence(result.patch_path);
   if (Array.isArray(result.evidence_paths)) {
     for (const entry of result.evidence_paths) {
-      if (typeof entry === "string" && entry.trim() !== "") {
-        evidencePaths.push(entry.trim());
-      }
+      pushEvidence(entry);
     }
   }
 
-  const summary =
+  const sanitizedSuite = sanitizeTextPaths(suite, options.repoRoot);
+  const sanitizedInvariant = sanitizeTextPaths(invariant, options.repoRoot);
+  const rawSummary =
     typeof result.summary === "string" && result.summary.trim().length > 0
-      ? result.summary.trim()
-      : `Formal verification suite ${suite} found a code bug violating invariant ${invariant}.`;
+      ? sanitizeTextPaths(result.summary, options.repoRoot)
+      : `Formal verification suite ${sanitizedSuite} found a code bug violating invariant ${sanitizedInvariant}.`;
 
   const candidate = {
     schema_version: SCHEMA_VERSION,
     source: "formal-verify",
     severity: "p0",
     owner_role: result.owner_role ?? "evolver",
-    title: `[formal-verify] ${suite}: ${invariant} violated`,
-    summary,
-    repro_command: result.repro_command ?? "",
+    title: truncateDeterministic(
+      `[formal-verify] ${sanitizedSuite}: ${sanitizedInvariant} violated`,
+      MAX_TITLE_LENGTH,
+    ),
+    summary: truncateDeterministic(rawSummary, MAX_SUMMARY_LENGTH),
+    repro_command:
+      typeof result.repro_command === "string" &&
+      result.repro_command.trim().length > 0
+        ? sanitizeReproCommand(result.repro_command, "", options.repoRoot)
+        : "",
     evidence_paths: evidencePaths,
     estimated_score_impact: result.estimated_score_impact ?? 15,
     upstream_touch_risk: result.upstream_touch_risk ?? "low",
@@ -487,6 +558,7 @@ export function parseArguments(argv) {
   const options = {
     input: null,
     fromFormalResult: null,
+    fromFormalResults: [],
     repo: null,
     existingIssues: null,
     dryRun: false,
@@ -507,9 +579,14 @@ export function parseArguments(argv) {
     };
 
     if (flag === "--input") options.input = readValue();
-    else if (flag === "--from-formal-result")
-      options.fromFormalResult = readValue();
-    else if (flag === "--repo") options.repo = readValue();
+    else if (flag === "--from-formal-result") {
+      const formalPath = readValue();
+      if (!formalPath || formalPath.startsWith("-")) {
+        throw new Error(`${flag} requires a value`);
+      }
+      options.fromFormalResult = formalPath;
+      options.fromFormalResults.push(formalPath);
+    } else if (flag === "--repo") options.repo = readValue();
     else if (flag === "--existing-issues") options.existingIssues = readValue();
     else if (flag === "--dry-run") options.dryRun = true;
     else if (flag === "--comment-on-repeat") options.commentOnRepeat = true;
@@ -524,7 +601,7 @@ export function parseArguments(argv) {
 
   if (options.help) return options;
 
-  if (!options.input && !options.fromFormalResult) {
+  if (!options.input && options.fromFormalResults.length === 0) {
     throw new Error(
       "Provide at least one of --input <path> or --from-formal-result <path>",
     );
@@ -586,19 +663,13 @@ function main() {
     rawFindings.push(...parseFindingsInput(content, options.input));
   }
 
-  if (options.fromFormalResult) {
-    const content = readFileSync(options.fromFormalResult, "utf8");
-    const formalItems = parseFindingsInput(content, options.fromFormalResult);
-    for (const item of formalItems) {
-      const adapted = adaptFormalVerificationResult(item, { now });
-      if (adapted.adapted) {
-        rawFindings.push(adapted.finding);
-      } else if (adapted.skipped) {
-        skippedNonBugCount += 1;
-      } else {
-        formalErrors.push(adapted.errors.join("; "));
-      }
-    }
+  for (const formalPath of options.fromFormalResults) {
+    const content = readFileSync(formalPath, "utf8");
+    const formalItems = parseFindingsInput(content, formalPath);
+    const batch = adaptFormalVerificationBatch(formalItems, { now });
+    rawFindings.push(...batch.findings);
+    skippedNonBugCount += batch.skippedNonBugCount;
+    formalErrors.push(...batch.errors);
   }
 
   if (formalErrors.length > 0) {

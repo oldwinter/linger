@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 )
 
 const (
@@ -326,6 +328,7 @@ type desktopBridge struct {
 	onModuleSet              func(module string, enabled bool) error
 	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
+	onRuntimeProxyUpdate     func(override computerconfig.RuntimeProxyOverride)
 	onPrepareShutdown        func(stopManagedServices bool)
 	statusSource             desktopStatusSource
 	shutdown                 func(reason string)
@@ -423,6 +426,12 @@ func (b *desktopBridge) SetUpdateDrainSnapshotHandler(onEnterSnapshot func(reaso
 func (b *desktopBridge) SetWorldRadioAirGapHandler(onSet func(enabled bool)) {
 	b.mu.Lock()
 	b.onSetWorldRadioAirGapped = onSet
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) SetRuntimeProxyUpdateHandler(onUpdate func(override computerconfig.RuntimeProxyOverride)) {
+	b.mu.Lock()
+	b.onRuntimeProxyUpdate = onUpdate
 	b.mu.Unlock()
 }
 
@@ -648,11 +657,16 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	b.lastClientPeer = peer
 	b.lastClientExplicitDetach = false
 	b.permissions = slices.Contains(hello.Features, desktopPermissionsFeature)
+	proxyOverride, hasProxy := hello.runtimeProxyOverride()
+	proxyCb := b.onRuntimeProxyUpdate
 	b.failPendingLocked()
 	b.mu.Unlock()
 
 	if prev != nil {
 		_ = prev.conn.Close()
+	}
+	if hasProxy && proxyCb != nil {
+		proxyCb(proxyOverride)
 	}
 	b.serveClient(ctx, client, lines, source)
 }
@@ -859,7 +873,20 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		return false
 	case "hello":
 		b.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
+		proxyOverride, hasProxy := line.runtimeProxyOverride()
+		proxyCb := b.onRuntimeProxyUpdate
 		b.mu.Unlock()
+		if hasProxy && proxyCb != nil {
+			proxyCb(proxyOverride)
+		}
+		return false
+	case "update_runtime_proxy":
+		proxyOverride, _ := line.runtimeProxyOverride()
+		proxyCb := b.onRuntimeProxyUpdate
+		b.mu.Unlock()
+		if proxyCb != nil {
+			proxyCb(proxyOverride)
+		}
 		return false
 	case "detach":
 		client.detached.Store(true)

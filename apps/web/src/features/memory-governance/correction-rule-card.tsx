@@ -7,7 +7,7 @@ import {
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -99,7 +99,12 @@ export interface CorrectionRuleCardProps {
  * Non-intrusive inline confirmation card surfaced when the user repeats a
  * similar correction (>= 2 times) in the same helper conversation.
  */
-export function CorrectionRuleCard({
+export function CorrectionRuleCard(props: CorrectionRuleCardProps) {
+  const roomKey = `${props.tenantId}:${props.roomId}`;
+  return <CorrectionRuleCardBody key={roomKey} {...props} />;
+}
+
+function CorrectionRuleCardBody({
   currentActorId,
   directAgent,
   hidden = false,
@@ -117,6 +122,16 @@ export function CorrectionRuleCard({
   );
 
   const roomKey = `${tenantId}:${roomId}`;
+  const mountedRef = useRef(true);
+  const scopeRef = useRef(roomKey);
+  useEffect(() => {
+    mountedRef.current = true;
+    scopeRef.current = roomKey;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [roomKey]);
+
   const [dismissVersion, setDismissVersion] = useState(0);
   const [showEvidence, setShowEvidence] = useState(false);
   const [draftState, setDraftState] = useState<{
@@ -189,19 +204,25 @@ export function CorrectionRuleCard({
 
   const saveMutation = useMutation({
     mutationFn: async (input: {
+      readonly capturedScope: string;
+      readonly capturedTenantId: string;
       readonly fingerprint: string;
       readonly text: string;
     }) => {
-      const updatedBook = await createMyPermanentRule(client, tenantId, {
-        note: "Saved from repeated conversation correction",
-        text: input.text,
-      });
+      const updatedBook = await createMyPermanentRule(
+        client,
+        input.capturedTenantId,
+        {
+          note: "Saved from repeated conversation correction",
+          text: input.text,
+        },
+      );
 
       // Resolve the automatic pre_rules_edit Time Machine snapshot captured by
       // TeamHub before writing so the user can roll back in one click.
       let snapshotId: string | null = null;
       try {
-        const page = await mirrorClient.listSnapshots(tenantId, {
+        const page = await mirrorClient.listSnapshots(input.capturedTenantId, {
           limit: 1,
           trigger: "pre_rules_edit",
         });
@@ -223,7 +244,10 @@ export function CorrectionRuleCard({
           await teamHubData(
             client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
               params: {
-                path: { agentId: editableHelper.id, tenantId },
+                path: {
+                  agentId: editableHelper.id,
+                  tenantId: input.capturedTenantId,
+                },
               },
               body: {
                 expected_configuration_revision: editableHelper.revision,
@@ -237,24 +261,37 @@ export function CorrectionRuleCard({
       }
 
       return {
+        capturedScope: input.capturedScope,
+        capturedTenantId: input.capturedTenantId,
         fingerprint: input.fingerprint,
         helperWarning,
         snapshotId,
         updatedBook,
       };
     },
-    onSettled: () => {
+    onSettled: (_data, _error, variables) => {
+      if (!mountedRef.current || scopeRef.current !== variables.capturedScope) {
+        return;
+      }
       savePendingRef.current = false;
     },
     onSuccess: async (result) => {
-      queryClient.setQueryData(myRulesQueryKey(tenantId), result.updatedBook);
+      queryClient.setQueryData(
+        myRulesQueryKey(result.capturedTenantId),
+        result.updatedBook,
+      );
       await Promise.all([
         queryClient.invalidateQueries({
-          queryKey: tenantAgentsQueryKey(tenantId),
+          queryKey: tenantAgentsQueryKey(result.capturedTenantId),
         }),
-        queryClient.invalidateQueries({ queryKey: ["vault-mirror", tenantId] }),
+        queryClient.invalidateQueries({
+          queryKey: ["vault-mirror", result.capturedTenantId],
+        }),
       ]);
-      recordDismissal(roomKey, result.fingerprint);
+      recordDismissal(result.capturedScope, result.fingerprint);
+      if (!mountedRef.current || scopeRef.current !== result.capturedScope) {
+        return;
+      }
       setDismissVersion((v) => v + 1);
       setSavedBanner({
         rolledBack: false,
@@ -268,19 +305,33 @@ export function CorrectionRuleCard({
   const rollbackPendingRef = useRef(false);
 
   const rollbackMutation = useMutation({
-    mutationFn: async (snapshotId: string) =>
-      mirrorClient.restoreSnapshot(tenantId, snapshotId),
-    onSettled: () => {
+    mutationFn: async (input: {
+      readonly capturedScope: string;
+      readonly capturedTenantId: string;
+      readonly snapshotId: string;
+    }) =>
+      mirrorClient.restoreSnapshot(input.capturedTenantId, input.snapshotId),
+    onSettled: (_data, _error, variables) => {
+      if (!mountedRef.current || scopeRef.current !== variables.capturedScope) {
+        return;
+      }
       rollbackPendingRef.current = false;
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, variables) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: myRulesQueryKey(tenantId) }),
         queryClient.invalidateQueries({
-          queryKey: tenantAgentsQueryKey(tenantId),
+          queryKey: myRulesQueryKey(variables.capturedTenantId),
         }),
-        queryClient.invalidateQueries({ queryKey: ["vault-mirror", tenantId] }),
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentsQueryKey(variables.capturedTenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["vault-mirror", variables.capturedTenantId],
+        }),
       ]);
+      if (!mountedRef.current || scopeRef.current !== variables.capturedScope) {
+        return;
+      }
       setSavedBanner((current) =>
         current ? { ...current, rolledBack: true } : null,
       );
@@ -330,7 +381,11 @@ export function CorrectionRuleCard({
                   return;
                 }
                 rollbackPendingRef.current = true;
-                rollbackMutation.mutate(savedBanner.snapshotId);
+                rollbackMutation.mutate({
+                  capturedScope: roomKey,
+                  capturedTenantId: tenantId,
+                  snapshotId: savedBanner.snapshotId,
+                });
               }}
               size="compact"
               tone="secondary"
@@ -454,6 +509,8 @@ export function CorrectionRuleCard({
                   }
                   savePendingRef.current = true;
                   saveMutation.mutate({
+                    capturedScope: roomKey,
+                    capturedTenantId: tenantId,
                     fingerprint: suggestion.fingerprint,
                     text: cleanText,
                   });

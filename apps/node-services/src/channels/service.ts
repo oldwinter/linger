@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import { isRecord } from "@linger/service-kit";
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { readBodyWithLimit, type HttpHost } from "../http-host.js";
@@ -390,6 +391,13 @@ export async function startChannelsService(
           ...(result.message ? { message: result.message } : {}),
         });
       } catch (err) {
+        if (err instanceof AirgapBlockedError) {
+          return errorResponse(
+            403,
+            "AIRGAP_BLOCKED",
+            "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+          );
+        }
         options.logger.log("warn", "channels.provider_test_failed", {
           provider: body.provider,
           error: String(err),
@@ -431,6 +439,13 @@ export async function startChannelsService(
         const started = await provider.startPairing();
         return Response.json(formatPairingResponse(started), { status: 201 });
       } catch (err) {
+        if (err instanceof AirgapBlockedError) {
+          return errorResponse(
+            403,
+            "AIRGAP_BLOCKED",
+            "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+          );
+        }
         options.logger.log("warn", "channels.pairing_start_failed", {
           provider: body.provider,
           error: String(err),
@@ -465,12 +480,23 @@ export async function startChannelsService(
       }
       for (const provider of pairingProviders.values()) {
         if (!provider.submitVerifyCode) continue;
-        const result = await provider.submitVerifyCode(
-          pairingId,
-          body.verify_code,
-        );
-        if (result) {
-          return Response.json(formatPairingResponse(result));
+        try {
+          const result = await provider.submitVerifyCode(
+            pairingId,
+            body.verify_code,
+          );
+          if (result) {
+            return Response.json(formatPairingResponse(result));
+          }
+        } catch (err) {
+          if (err instanceof AirgapBlockedError) {
+            return errorResponse(
+              403,
+              "AIRGAP_BLOCKED",
+              "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+            );
+          }
+          throw err;
         }
       }
       return errorResponse(
@@ -489,9 +515,20 @@ export async function startChannelsService(
         return errorResponse(400, "INVALID_REQUEST", "Invalid pairing_id");
       }
       for (const provider of pairingProviders.values()) {
-        const result = await provider.pollPairing(pairingId);
-        if (result) {
-          return Response.json(formatPairingResponse(result));
+        try {
+          const result = await provider.pollPairing(pairingId);
+          if (result) {
+            return Response.json(formatPairingResponse(result));
+          }
+        } catch (err) {
+          if (err instanceof AirgapBlockedError) {
+            return errorResponse(
+              403,
+              "AIRGAP_BLOCKED",
+              "Air-Gapped Mode is active or not yet synchronized: external IM channel access is blocked.",
+            );
+          }
+          throw err;
         }
       }
       return errorResponse(

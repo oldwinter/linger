@@ -436,6 +436,7 @@ export const runnerGatewayEnvelopeSchema = {
         "runtime_identity_diagnostics",
         "runtime_health",
         "runtime_commands",
+        "sandbox_passport",
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
@@ -444,6 +445,8 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions",
         "model_response_truncation",
         "system_telemetry_pinned_source",
+        "runtime_catalog_diagnostic_codes",
+        "runtime_diagnostics_pending",
       ],
     },
     ReasoningEffort: {
@@ -552,6 +555,11 @@ export const runnerGatewayEnvelopeSchema = {
                 "RUNTIME_AUTHENTICATION_REQUIRED",
                 "RUNTIME_INCOMPATIBLE",
                 "RUNTIME_DIAGNOSTIC_FAILED",
+                "RUNTIME_PROXY_UNREACHABLE",
+                "RUNTIME_CATALOG_UPSTREAM_FAILED",
+                "RUNTIME_CATALOG_TIMEOUT",
+                "RUNTIME_CATALOG_EMPTY",
+                "RUNTIME_CATALOG_STALE",
               ],
             },
             message: {
@@ -676,7 +684,104 @@ export const runnerGatewayEnvelopeSchema = {
         permissions: {
           $ref: "#/$defs/RuntimeHealthObservation",
         },
+        sandbox_passport: {
+          description:
+            "Read-only sandbox summary sent only after runner.welcome advertises both runtime_health and sandbox_passport.",
+          $ref: "#/$defs/SandboxPassport",
+        },
       },
+    },
+    SandboxPassport: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "backend",
+        "enforced",
+        "read_only_sweep",
+        "network_mode",
+        "writable_scope_labels",
+        "denied_categories",
+        "git_gateway_repos",
+      ],
+      properties: {
+        backend: {
+          enum: [
+            "none",
+            "seatbelt",
+            "landlock",
+            "bubblewrap",
+            "windows-dacl-job",
+          ],
+        },
+        enforced: {
+          description:
+            "Backend availability alone does not establish enforcement.",
+          type: "boolean",
+        },
+        read_only_sweep: {
+          type: "boolean",
+        },
+        network_mode: {
+          enum: ["outbound_allowed", "loopback_only", "airgap_blocked"],
+        },
+        writable_scope_labels: {
+          type: "array",
+          maxItems: 16,
+          uniqueItems: true,
+          items: {
+            $ref: "#/$defs/SandboxPassportSymbol",
+          },
+        },
+        denied_categories: {
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            $ref: "#/$defs/SandboxPassportSymbol",
+          },
+        },
+        git_gateway_repos: {
+          description:
+            "Effective host policy allowlist. Inclusion does not imply an active operation lease.",
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            type: "string",
+            maxLength: 128,
+            pattern:
+              "^(?!\\.{1,2}/)[A-Za-z0-9_.-]{1,64}/(?!\\.{1,2}$)[A-Za-z0-9_.-]{1,64}$",
+          },
+        },
+        degraded_reason: {
+          enum: [
+            "enforcement_unverified",
+            "sandbox_unavailable",
+            "nested_sandbox",
+            "helper_missing",
+            "unsupported_kernel",
+            "unsupported_os",
+          ],
+        },
+      },
+      if: {
+        properties: {
+          backend: {
+            const: "none",
+          },
+        },
+      },
+      then: {
+        properties: {
+          enforced: {
+            const: false,
+          },
+        },
+      },
+    },
+    SandboxPassportSymbol: {
+      type: "string",
+      pattern: "^[a-z][a-z0-9_]{0,47}$",
     },
     RuntimeHealthObservation: {
       type: "object",
@@ -4011,6 +4116,9 @@ export const runnerGatewayEnvelopeSchema = {
         "dsh_extensions_uninstall",
         "dsh_extensions_probe",
         "dsh_extensions_refresh_market",
+        "cua_blocked_apps_get",
+        "cua_blocked_apps_set",
+        "cua_blocked_apps_list_running",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",
@@ -7420,6 +7528,12 @@ export const runnerGatewayEnvelopeSchema = {
       pattern: "^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*)$",
       maxLength: 32,
     },
+    LocalSpokenLanguage: {
+      type: "string",
+      pattern: "^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+      minLength: 2,
+      maxLength: 32,
+    },
     LocalSpeechEngine: {
       description:
         "Speech inference engine identifier (such as sherpa-onnx, whisper.cpp, or a newer localmodels speech engine). Engines outside sherpa-onnx and whisper.cpp travel only when runner.welcome service_features names local_speech_forward_compat.",
@@ -7976,6 +8090,22 @@ export const runnerGatewayEnvelopeSchema = {
             },
             language: {
               $ref: "#/$defs/LocalSpeechLanguage",
+            },
+            spoken_languages: {
+              type: "array",
+              maxItems: 8,
+              items: {
+                $ref: "#/$defs/LocalSpokenLanguage",
+              },
+            },
+            custom_vocabulary: {
+              type: "array",
+              maxItems: 200,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+              },
             },
             use_gpu: {
               type: "boolean",
@@ -9358,6 +9488,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         runtime_diagnostics: {
           $ref: "#/$defs/RuntimeDiagnostics",
+        },
+        runtime_diagnostics_pending: {
+          description:
+            "Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.",
+          type: "boolean",
         },
         windows_git_bash: {
           description:

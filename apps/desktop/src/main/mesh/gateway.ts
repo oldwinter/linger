@@ -1,5 +1,4 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import { posix } from "node:path";
 import type { Duplex } from "node:stream";
@@ -16,8 +15,10 @@ import {
   isRfc1918Ipv4,
   isTailscaleIpv4,
   isTailscaleIpv6,
+  listenWithDualStackFallback,
   validateManualVirtualNetHost,
   type DiscoveredAddresses,
+  type ListenerAddressFamily,
 } from "../companion/network.js";
 import type { Logger } from "../log.js";
 import type { MeshInviteManager } from "./invite.js";
@@ -133,16 +134,49 @@ export function isAllowedMeshPeerIp(
   return false;
 }
 
+const FORBIDDEN_RAW_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00)/iu;
+const FORBIDDEN_DECODED_PATH_ESCAPES_RE = /%(?:23|3f|2f|5c|00|2e)/iu;
+
+function hasDotSegment(pathValue: string): boolean {
+  return pathValue
+    .split("/")
+    .some((segment) => segment === "." || segment === "..");
+}
+
 function isLocalOnlyPath(rawUrl = "/"): boolean {
   if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
     return true;
   }
+  // Go treats a literal hash as request-target data, not a fragment delimiter.
+  if (rawUrl.includes("#")) return true;
+  const rawPath = rawUrl.split("?", 1)[0] ?? "/";
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.startsWith("//") ||
+    rawPath.includes("\\") ||
+    FORBIDDEN_RAW_PATH_ESCAPES_RE.test(rawPath) ||
+    hasDotSegment(rawPath) ||
+    /^\/v0\/local(?:\/|$)/iu.test(posix.normalize(rawPath))
+  ) {
+    return true;
+  }
   try {
-    const decoded = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
-    if (!decoded.startsWith("/") || decoded.startsWith("//")) {
-      return true;
+    let decoded = rawPath;
+    for (let round = 0; round < 4 && decoded.includes("%"); round++) {
+      decoded = decodeURIComponent(decoded);
+      if (
+        !decoded.startsWith("/") ||
+        decoded.startsWith("//") ||
+        decoded.includes("\\") ||
+        FORBIDDEN_DECODED_PATH_ESCAPES_RE.test(decoded) ||
+        hasDotSegment(decoded) ||
+        /^\/v0\/local(?:\/|$)/iu.test(posix.normalize(decoded))
+      ) {
+        return true;
+      }
     }
-    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
+    if (decoded.includes("%")) return true;
+    const path = decoded.toLowerCase();
     return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
   } catch {
     return true;
@@ -387,6 +421,7 @@ export class TailscaleMeshGateway {
   readonly #redeemAttempts = new Map<string, number[]>();
   #server: http.Server | undefined;
   #listenPort: number | undefined;
+  #listenFamily: ListenerAddressFamily | undefined;
   #cachedDiscovered:
     | {
         readonly at: number;
@@ -411,6 +446,10 @@ export class TailscaleMeshGateway {
     return this.#listenPort;
   }
 
+  listenFamily(): ListenerAddressFamily | undefined {
+    return this.#listenFamily;
+  }
+
   activeConnections(): number {
     return this.#activeSockets.size;
   }
@@ -433,24 +472,22 @@ export class TailscaleMeshGateway {
       this.#trackSocket(socket);
     });
 
-    const bindHost = this.#options.bindHost ?? "0.0.0.0";
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        server.off("listening", onListening);
-        reject(error);
-      };
-      const onListening = (): void => {
-        server.off("error", onError);
-        resolve();
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(this.#options.port, bindHost);
+    const bound = await listenWithDualStackFallback(server, {
+      port: this.#options.port,
+      ...(this.#options.bindHost !== undefined
+        ? { bindHost: this.#options.bindHost }
+        : {}),
+      onIpv6Fallback: (error) => {
+        this.#options.log?.warn("tailscale_mesh.ipv6_listen_fallback", {
+          port: this.#options.port,
+          error: error.message,
+        });
+      },
     });
 
-    const address = server.address() as AddressInfo | null;
     this.#server = server;
-    this.#listenPort = address?.port ?? this.#options.port;
+    this.#listenPort = bound.port;
+    this.#listenFamily = bound.family;
     return this.#listenPort;
   }
 
@@ -458,6 +495,7 @@ export class TailscaleMeshGateway {
     const server = this.#server;
     this.#server = undefined;
     this.#listenPort = undefined;
+    this.#listenFamily = undefined;
     if (!server) return;
 
     for (const socket of [...this.#activeSockets]) {
@@ -735,7 +773,7 @@ export class TailscaleMeshGateway {
     const pathname = rawUrl.split("?", 1)[0] ?? "/";
 
     // Mesh is a remote display even via loopback Tailscale Serve.
-    if (isLocalOnlyPath(rawUrl)) {
+    if (/[\r\n\0\\#]/u.test(rawUrl) || isLocalOnlyPath(rawUrl)) {
       sendJson(res, 403, { ok: false, error: "MESH_PATH_FORBIDDEN" });
       return;
     }
@@ -997,7 +1035,7 @@ export class TailscaleMeshGateway {
       typeof rawUrl !== "string" ||
       !rawUrl.startsWith("/") ||
       rawUrl.startsWith("//") ||
-      /[\r\n\0\\]/u.test(rawUrl)
+      /[\r\n\0\\#]/u.test(rawUrl)
     ) {
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
       return;

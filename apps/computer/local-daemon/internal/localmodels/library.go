@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +25,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Defaults for Options left zero.
@@ -192,17 +195,18 @@ type Library struct {
 	// loaded identifies the loaded models of the last status read; nil
 	// before the first one.
 	loaded *string
-	// testWaiting and testInstallerBusy let tests order goroutines: they
-	// are told when waitLoaded starts and when a lock probe finds the
-	// installer busy. Nil outside tests.
-	testWaiting       func(id string)
-	testInstallerBusy func()
+	// testWaiting, testInstallerBusy, and testAfterDiskLookup let tests order
+	// goroutines deterministically. Nil outside tests.
+	testWaiting         func(id string)
+	testInstallerBusy   func()
+	testAfterDiskLookup func()
 	// catalog identifies the models the Pi catalog lists from the last
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
 	unreadable         bool
 	jobs               map[string]*job
+	cancelledDownloads map[string]bool
 	downloadTracker    *downloadProgressTracker
 	probes             map[string]*activeProbe
 	probeUnknown       map[string]probeTarget
@@ -219,11 +223,15 @@ type Library struct {
 	onPrefixWarmupInvalidated    func(piModel string)
 	prefetchCancel               context.CancelFunc
 	prefetchActive               bool
+	prefetchYieldInFlight        int
 	prefetchUserPreempt          int
 	stagedPrefetchTargets        map[string]string
 	prefixWarmupInFlight         map[string][]<-chan struct{}
 	prefixWarmups                map[string]*activePrefixWarmup
 	prefixWarmed                 map[string]prefixWarmupFingerprint
+	prefixWarmupRetries          map[string]prefixWarmupRetryState
+	prefixWarmupRetryBaseDelay   time.Duration
+	prefixWarmupMaxRetries       int
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -268,6 +276,13 @@ type Library struct {
 	// engine_update without altering model.State.
 	engineUpgradeNotices map[string]*engineUpgradeNotice
 	engineUpgradeSeq     uint64
+	// activeUpgradeModels reserves per-model engine-upgrade occupancy under
+	// l.mu before unlocking for pre-launch and holds it until
+	// superviseEngineUpgrade claims engineUpgrades or the child exits (or
+	// launch fails). activeUpgradeLaunches counts started engine-upgrade
+	// processes after leavePreLaunch until engineUpgrades or child exit.
+	activeUpgradeLaunches int
+	activeUpgradeModels   map[string]int
 	// healthURLs caches validated explicit loopback health_url endpoints from
 	// runtime-index.json keyed by model ID so warm-cache health probes honor
 	// custom health paths without extra disk I/O.
@@ -406,7 +421,7 @@ func New(options Options) *Library {
 		now:                       nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeTarget), probeDriftAttempts: make(map[string]probeDriftState),
 		polySlots:           make(map[string]polySlotResult),
 		polySlotGenerations: make(map[string]uint64),
-		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint),
+		prefixWarmups:       make(map[string]*activePrefixWarmup), prefixWarmupInFlight: make(map[string][]<-chan struct{}), prefixWarmed: make(map[string]prefixWarmupFingerprint), prefixWarmupRetries: make(map[string]prefixWarmupRetryState),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
@@ -415,6 +430,7 @@ func New(options Options) *Library {
 		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
 		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
 		engineUpgradeNotices:  make(map[string]*engineUpgradeNotice),
+		activeUpgradeModels:   make(map[string]int),
 		healthURLs:            make(map[string]cachedHealthEndpoint),
 		diskEngines:           make(map[string]string),
 		thinkingControls:      make(map[string]string),
@@ -507,9 +523,9 @@ func (l *Library) ActiveInferenceLeaseCount() int {
 }
 
 func (l *Library) cancelBackgroundPrefetchLocked() {
-	if l.prefetchCancel != nil {
-		l.prefetchCancel()
+	if cancel := l.prefetchCancel; cancel != nil {
 		l.prefetchCancel = nil
+		cancel()
 	}
 }
 
@@ -549,7 +565,7 @@ func (l *Library) ActiveJobCount() int {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	count := len(l.jobs) + l.activePreLaunch + len(l.unloading)
+	count := len(l.jobs) + l.activePreLaunch + l.activeUpgradeLaunches + len(l.unloading)
 	for id := range l.engineUpgrades {
 		if _, counted := l.jobs[id]; !counted {
 			count++
@@ -612,6 +628,7 @@ func (l *Library) Close() {
 	}
 	l.stopAllPrefixWarmupsLocked()
 	l.cancelStartupRestoreLocked()
+	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
 	closeCrashLogs := l.crashAutoRestartCancelAllLocked("close")
 	if l.launchCancel != nil {
@@ -692,9 +709,7 @@ func (l *Library) checkLaunchAllowed(gen uint64) *wire.LocalModelActionRefusal {
 	return l.launchRefusalLocked(gen)
 }
 
-func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelActionRefusal) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *Library) enterPreLaunchLocked() (context.Context, uint64, *wire.LocalModelActionRefusal) {
 	if l.closed {
 		refusal := closedRefusal
 		return nil, 0, &refusal
@@ -703,6 +718,7 @@ func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelAct
 		refusal := stoppingRefusal
 		return nil, 0, &refusal
 	}
+	l.cancelBackgroundPrefetchLocked()
 	l.wg.Add(1)
 	if l.activePreLaunch == 0 {
 		l.preLaunchZero = make(chan struct{})
@@ -711,13 +727,25 @@ func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelAct
 	return l.launchCtx, l.stopGen, nil
 }
 
-func (l *Library) leavePreLaunch() {
+func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelActionRefusal) {
 	l.mu.Lock()
-	l.activePreLaunch--
+	defer l.mu.Unlock()
+	return l.enterPreLaunchLocked()
+}
+
+func (l *Library) leavePreLaunchLocked() {
+	if l.activePreLaunch > 0 {
+		l.activePreLaunch--
+	}
 	if l.activePreLaunch == 0 && l.preLaunchZero != nil {
 		close(l.preLaunchZero)
 		l.preLaunchZero = nil
 	}
+}
+
+func (l *Library) leavePreLaunch() {
+	l.mu.Lock()
+	l.leavePreLaunchLocked()
 	l.mu.Unlock()
 }
 
@@ -731,17 +759,28 @@ func (l *Library) reserveLaunch(gen uint64) *wire.LocalModelActionRefusal {
 	return nil
 }
 
-// beginStopAll cancels any in-flight startup restore and fences all in-flight
-// and incoming pre-launch startLoad / startJob goroutines so none can spawn a
-// detached localmodels child after StopAll starts. Cancelling restore contexts
-// before launchCancel ensures a preempted RestoreOnStartup observes
-// context.Canceled rather than treating stoppingRefusal as a load error and
-// clearing resume-models.json. The returned release function must be called
-// when StopAll returns.
+// beginStopAll cancels any in-flight startup restore and background engine
+// prefetch and fences all in-flight and incoming pre-launch startLoad /
+// startJob goroutines so none can spawn a detached localmodels child after
+// StopAll starts. Cancelling restore contexts before launchCancel ensures a
+// preempted RestoreOnStartup observes context.Canceled rather than treating
+// stoppingRefusal as a load error and clearing resume-models.json. The
+// returned release function must be called when StopAll returns.
 func (l *Library) beginStopAll() func() {
 	l.mu.Lock()
 	l.cancelStartupRestoreLocked()
+	l.cancelBackgroundPrefetchLocked()
 	clear(l.pendingEngineUpgrades)
+	for id, active := range l.prefixWarmups {
+		delete(l.prefixWarmups, id)
+		if active.cancel != nil {
+			active.cancel()
+		}
+	}
+	for id := range l.prefixWarmupRetries {
+		l.clearPrefixWarmupRetryLocked(id)
+	}
+	clear(l.prefixWarmed)
 	stopCrashLogs := l.crashAutoRestartCancelAllLocked("stop_all")
 	l.stoppingCount++
 	l.stopGen++
@@ -1205,7 +1244,7 @@ func (l *Library) PublishCachedIfFresh(ctx context.Context) bool {
 		l.mu.Unlock()
 		return false
 	}
-	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
+	if len(l.jobs) > 0 || len(l.unloading) > 0 || len(l.engineUpgrades) > 0 || len(l.activeUpgradeModels) > 0 || len(l.pendingEngineUpgrades) > 0 || l.hasAdoptedJobLocked(*l.current) {
 		l.mu.Unlock()
 		return false
 	}
@@ -2913,6 +2952,12 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 	case ActionCancel:
 		defer l.beginUserPrefetchPreemption()()
 		l.mu.Lock()
+		if active, ok := l.jobs[action.Model]; ok && active != nil && active.action.Name == ActionDownload {
+			if l.cancelledDownloads == nil {
+				l.cancelledDownloads = make(map[string]bool)
+			}
+			l.cancelledDownloads[action.Model] = true
+		}
 		disarmLogs, settleChans := l.crashAutoRestartDisarmAndCaptureLocked(action.Model, "explicit_cancel")
 		l.mu.Unlock()
 		emitCrashLogEntries(disarmLogs)
@@ -2935,6 +2980,50 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		return l.runAction(ctx, action, deadline, settleChans)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
+}
+
+// RemoveModelIfIdle deletes an installed local model only when it has no active
+// inference leases and no in-flight download/load job. It atomically reserves
+// the non-forced unload barrier so concurrent AcquireUseChecked callers cannot
+// race into a deleting model, and fails closed with CodeModelBusy without
+// running the localmodels tool when the model is busy.
+func (l *Library) RemoveModelIfIdle(ctx context.Context, modelID string, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
+	if l == nil {
+		return &wire.LocalModelActionRefusal{Code: CodeToolNotInstalled}, true
+	}
+	id := strings.TrimSpace(modelID)
+	if !ValidModelID(id) {
+		return &wire.LocalModelActionRefusal{Code: "INVALID_MODEL_ID", Detail: "invalid local model id"}, true
+	}
+	l.mu.Lock()
+	if l.hasActiveLeasesLocked(id) || l.isUnloadingLocked(id) {
+		l.mu.Unlock()
+		return &wire.LocalModelActionRefusal{
+			Code:   CodeModelBusy,
+			Detail: "model has active inference requests or an unload in progress",
+		}, true
+	}
+	if active := l.jobs[id]; active != nil {
+		l.mu.Unlock()
+		return &wire.LocalModelActionRefusal{
+			Code:   CodeModelBusy,
+			Detail: "model has an active download or load job",
+		}, true
+	}
+	if row := l.rowByIDLocked(id); row != nil && (row.State == "downloading" || row.State == "loading") {
+		state := row.State
+		l.mu.Unlock()
+		return &wire.LocalModelActionRefusal{
+			Code:   CodeModelBusy,
+			Detail: "model is currently " + state,
+		}, true
+	}
+	l.mu.Unlock()
+	return l.Act(ctx, Action{
+		Name:          ActionRemove,
+		Model:         id,
+		RespectLeases: true,
+	}, deadline)
 }
 
 // runOnce runs a call that prints one JSON document and returns its stdout.
@@ -2991,8 +3080,27 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
 		releaseUnload := func() {}
 		if marksUnloading {
-			force := action.Force || action.ForceTerminate || action.Name == ActionRemove
+			force := action.Force || action.ForceTerminate || (action.Name == ActionRemove && !action.RespectLeases)
 			l.mu.Lock()
+			if action.RespectLeases {
+				if l.jobs[action.Model] != nil {
+					l.mu.Unlock()
+					answer.give(&wire.LocalModelActionRefusal{
+						Code:   CodeModelBusy,
+						Detail: "model has an active download or load job",
+					})
+					return
+				}
+				if row := l.rowByIDLocked(action.Model); row != nil && (row.State == "downloading" || row.State == "loading") {
+					state := row.State
+					l.mu.Unlock()
+					answer.give(&wire.LocalModelActionRefusal{
+						Code:   CodeModelBusy,
+						Detail: "model is currently " + state,
+					})
+					return
+				}
+			}
 			var reserveErr error
 			releaseUnload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, force)
 			if reserveErr != nil {
@@ -4297,11 +4405,33 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	var final *libraryEvent
 	phaseGroup := ""
+	var (
+		sawDownloadPhase   bool
+		maxDownloadDone    uint64
+		maxDownloadTotal   uint64
+		downloadSourceHint string
+	)
 	for event := range events {
 		switch event.Event {
 		case "progress":
 			reply(nil)
 			nextGroup := libraryEventPhaseGroup(event)
+			if nextGroup == "download" {
+				sawDownloadPhase = true
+				if !math.IsNaN(event.Done) && !math.IsInf(event.Done, 0) && event.Done > 0 && event.Done < float64(math.MaxInt64) {
+					if d := uint64(event.Done); d > maxDownloadDone {
+						maxDownloadDone = d
+					}
+				}
+				if !math.IsNaN(event.Total) && !math.IsInf(event.Total, 0) && event.Total > 0 && event.Total < float64(math.MaxInt64) {
+					if tot := uint64(event.Total); tot > maxDownloadTotal {
+						maxDownloadTotal = tot
+					}
+				}
+				if src := strings.TrimSpace(event.Source); src != "" {
+					downloadSourceHint = src
+				}
+			}
 			if nextGroup != phaseGroup {
 				phaseGroup = nextGroup
 				if nextGroup == "download" {
@@ -4370,6 +4500,8 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	l.mu.Lock()
 	delete(l.jobs, action.Model)
+	wasCancelledDownload := l.cancelledDownloads[action.Model]
+	delete(l.cancelledDownloads, action.Model)
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	if action.Name == ActionLoad {
@@ -4393,6 +4525,31 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 		}
 	}
 	l.mu.Unlock()
+	if action.Name == ActionDownload || sawDownloadPhase {
+		transferState := "failed"
+		if final != nil && final.Event == "result" {
+			transferState = "complete"
+		} else if wasCancelledDownload || (final != nil && final.Event == "error" && strings.EqualFold(strings.TrimSpace(final.Code), "CANCELLED")) {
+			transferState = "cancelled"
+		}
+		receivedBytes := int64(maxDownloadDone)
+		estimated := false
+		if transferState == "complete" && receivedBytes == 0 && maxDownloadTotal > 0 {
+			receivedBytes = int64(maxDownloadTotal)
+			estimated = true
+		}
+		host := l.resolveDownloadTransferHost(action.Model, downloadSourceHint)
+		networkactivity.Device.RecordTransfer(
+			networkactivity.Scope{},
+			networkactivity.SourceModel,
+			"download",
+			host,
+			0,
+			receivedBytes,
+			estimated,
+			transferState,
+		)
+	}
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
 		if opts.hasValidatedPreset {
 			l.FreezeLoadedPresetIfGeneration(action.Model, presetGen, opts.validatedPreset)
@@ -4430,6 +4587,36 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	if action.Name == ActionLoad {
 		l.runtimeChanged()
 	}
+}
+
+func (l *Library) resolveDownloadTransferHost(modelID, sourceHint string) string {
+	trimmedHint := strings.TrimSpace(sourceHint)
+	if trimmedHint != "" {
+		if strings.EqualFold(trimmedHint, "modelscope") {
+			return "modelscope.cn"
+		}
+		if strings.EqualFold(trimmedHint, "huggingface") {
+			return "huggingface.co"
+		}
+		if parsed, err := url.Parse(trimmedHint); err == nil && parsed.Hostname() != "" {
+			return parsed.Hostname()
+		}
+	}
+	snap := l.Snapshot()
+	if snap != nil {
+		for _, m := range snap.Models {
+			if strings.TrimSpace(m.ID) == modelID {
+				if parsed, err := url.Parse(strings.TrimSpace(m.SourceURL)); err == nil && parsed.Hostname() != "" {
+					return parsed.Hostname()
+				}
+				if m.Download != nil && strings.EqualFold(strings.TrimSpace(m.Download.Source), "modelscope") {
+					return "modelscope.cn"
+				}
+				break
+			}
+		}
+	}
+	return "huggingface.co"
 }
 
 // phaseStarted rereads the library when a supervised job enters a phase.

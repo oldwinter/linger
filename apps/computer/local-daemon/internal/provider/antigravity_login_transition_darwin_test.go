@@ -252,7 +252,7 @@ func TestAntigravityProbeScheduling(t *testing.T) {
 		if err != nil || len(probed) != 1 {
 			t.Fatal("requested probe skipped")
 		}
-		updateBackoffForDiagnostics(b, ready, ready, next.Diagnostics, probed, false, now, time.Now(), time.Minute, time.Minute)
+		updateBackoffForDiagnosticsWithLKG(b, ready, ready, next.Diagnostics, probed, false, now, time.Now(), time.Minute, time.Minute, false)
 		retained := retainReadyRuntimesDuringTransientFailures(ready, ready, next, map[string]int{}, false, nil)
 		raw, visible := next.Diagnostics[0], retained.Diagnostics[0]
 		failed := code == "1"

@@ -12,9 +12,12 @@ import {
 } from "@linger/service-kit/executable-artifact";
 
 import type {
+  ArtifactExportFormat,
   ArtifactFileActionResult,
   ArtifactFileRequest,
   DownloadArtifactFileRequest,
+  ExportArtifactHtmlToPdfRequest,
+  SaveExportedArtifactRequest,
 } from "../shared/api.js";
 import {
   placeFileWithoutClobber,
@@ -30,10 +33,21 @@ export { isBlockedExecutableFile };
 
 const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_ARTIFACT_FILE_BYTES = 512 * 1024 * 1024;
+const MAX_EXPORTED_ARTIFACT_BYTES = 50 * 1024 * 1024;
+const MAX_EXPORT_HTML_BYTES = 10 * 1024 * 1024;
+const MAX_TRACKED_EXPORTED_PATHS = 64;
 const MAX_PREVIEW_METADATA_BYTES = 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
 const MAX_ACCEPTED_RETRIES = 5;
 const COMPLETE_MARKER = ".complete.json";
+
+const ALLOWED_EXPORT_FORMATS = new Set<ArtifactExportFormat>([
+  "md",
+  "docx",
+  "pptx",
+  "pdf",
+  "png",
+]);
 
 function isHtmlFilename(filename: string): boolean {
   const ext = path.extname(filename).toLowerCase();
@@ -71,6 +85,13 @@ export interface ArtifactFilesHost {
   revealInFolder(
     request: ArtifactFileRequest,
   ): Promise<ArtifactFileActionResult>;
+  saveExportedFile?(
+    request: SaveExportedArtifactRequest,
+  ): Promise<ArtifactFileActionResult>;
+  exportHtmlToPdf?(
+    request: ExportArtifactHtmlToPdfRequest,
+  ): Promise<ArtifactFileActionResult>;
+  revealExportedFile?(savedPath: string): Promise<ArtifactFileActionResult>;
   dispose(): void;
 }
 
@@ -86,8 +107,13 @@ export interface ArtifactFilesOptions {
   ) => Promise<Response>;
   readonly openPath: (filePath: string) => Promise<string>;
   readonly openExternal?: (url: string) => Promise<void>;
+  readonly openFileWithXdg?: (
+    filePath: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly openWithXdg?: (filePath: string) => Promise<void>;
   readonly showItemInFolder: (targetPath: string) => void;
+  readonly renderHtmlToPdf?: (html: string) => Promise<Uint8Array>;
   readonly fetchTimeoutMs?: number;
 }
 
@@ -150,10 +176,16 @@ export class ArtifactFiles implements ArtifactFilesHost {
   ) => Promise<Response>;
   readonly #openPath: (filePath: string) => Promise<string>;
   readonly #openExternal?: (url: string) => Promise<void>;
+  readonly #openFileWithXdg?: (
+    filePath: string,
+    options?: { readonly allowedRoots?: readonly string[] },
+  ) => Promise<void>;
   readonly #openWithXdg?: (filePath: string) => Promise<void>;
   readonly #showItemInFolder: (targetPath: string) => void;
+  readonly #renderHtmlToPdf?: (html: string) => Promise<Uint8Array>;
   readonly #fetchTimeoutMs: number;
   readonly #downloadedPaths = new Map<string, string>();
+  readonly #exportedPaths = new Set<string>();
   readonly #inFlightOpen = new Map<string, Promise<ArtifactFileActionResult>>();
   readonly #inFlightDownload = new Map<
     string,
@@ -174,8 +206,10 @@ export class ArtifactFiles implements ArtifactFilesHost {
     this.#fetchFile = options.fetchFile;
     this.#openPath = options.openPath;
     this.#openExternal = options.openExternal;
+    this.#openFileWithXdg = options.openFileWithXdg;
     this.#openWithXdg = options.openWithXdg;
     this.#showItemInFolder = options.showItemInFolder;
+    this.#renderHtmlToPdf = options.renderHtmlToPdf;
     this.#fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   }
 
@@ -319,20 +353,20 @@ export class ArtifactFiles implements ArtifactFilesHost {
     //    Re-check the on-disk filename against the executable blocklist so a
     //    previously downloaded executable cannot be launched under a safe alias.
     if (isImmutableVersion) {
-      const downloadedPath = await this.#resolveVerifiedDownloadedPath(
+      const downloaded = await this.#resolveVerifiedDownloadedPath(
         validated.key,
       );
-      if (downloadedPath) {
+      if (downloaded) {
         if (
           isBlockedExecutableFile(
-            path.basename(downloadedPath),
+            path.basename(downloaded.path),
             validated.mediaType,
             this.#platform,
           )
         ) {
           return { ok: false, code: "EXECUTABLE_BLOCKED" };
         }
-        return this.#launchDefaultApp(downloadedPath, true);
+        return this.#launchDefaultApp(downloaded.path, true, downloaded.root);
       }
     }
 
@@ -369,7 +403,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
         ) {
           return { ok: false, code: "EXECUTABLE_BLOCKED" };
         }
-        return this.#launchDefaultApp(cachedPath, true);
+        return this.#launchDefaultApp(cachedPath, true, realCacheRoot);
       }
     }
 
@@ -441,7 +475,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
         await fs.rm(finalTargetDir, { force: true, recursive: true });
         return { ok: false, code: "EXECUTABLE_BLOCKED" };
       }
-      return this.#launchDefaultApp(finalPath, false);
+      return this.#launchDefaultApp(finalPath, false, realCacheRoot);
     } catch (error) {
       await fs.rm(stagingDir, { force: true, recursive: true });
       return {
@@ -523,7 +557,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
       validated.key,
     );
     if (verifiedDownloaded) {
-      return this.#revealFile(verifiedDownloaded, false);
+      return this.#revealFile(verifiedDownloaded.path, false);
     }
 
     // The user previously downloaded this file, then moved or deleted it:
@@ -560,16 +594,19 @@ export class ArtifactFiles implements ArtifactFilesHost {
     return this.#revealFile(downloaded.path, false);
   }
 
-  async #resolveVerifiedDownloadedPath(key: string): Promise<string | null> {
+  async #resolveVerifiedDownloadedPath(
+    key: string,
+  ): Promise<{ readonly path: string; readonly root: string } | null> {
     const recorded = this.#downloadedPaths.get(key);
     if (!recorded) return null;
     try {
       const realDownloadsDir = await fs.realpath(this.#downloadsDir);
-      return await isExistingRegularFile(
+      const verified = await isExistingRegularFile(
         recorded,
         realDownloadsDir,
         this.#platform,
       );
+      return verified ? { path: verified, root: realDownloadsDir } : null;
     } catch {
       return null;
     }
@@ -946,6 +983,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
   async #launchDefaultApp(
     realFilePath: string,
     cached: boolean,
+    allowedRoot: string,
   ): Promise<ArtifactFileActionResult> {
     const cleanTarget = normalizePlatformPath(realFilePath, this.#platform);
     // Final local-launch boundary: never launch an HTML file via file:// when
@@ -958,10 +996,27 @@ export class ArtifactFiles implements ArtifactFilesHost {
         path: cleanTarget,
       };
     }
+    if (
+      isBlockedExecutableFile(
+        path.basename(cleanTarget),
+        undefined,
+        this.#platform,
+      )
+    ) {
+      return { ok: false, code: "EXECUTABLE_BLOCKED" };
+    }
     try {
-      if (this.#platform === "linux" && this.#openWithXdg) {
-        await this.#openWithXdg(cleanTarget);
-        return { ok: true, path: cleanTarget, cached };
+      if (this.#platform === "linux") {
+        if (this.#openFileWithXdg) {
+          await this.#openFileWithXdg(cleanTarget, {
+            allowedRoots: [allowedRoot],
+          });
+          return { ok: true, path: cleanTarget, cached };
+        }
+        if (this.#openWithXdg) {
+          await this.#openWithXdg(cleanTarget);
+          return { ok: true, path: cleanTarget, cached };
+        }
       }
       const errMsg = await this.#openPath(cleanTarget);
       if (errMsg) {
@@ -998,6 +1053,179 @@ export class ArtifactFiles implements ArtifactFilesHost {
         message: error instanceof Error ? error.message : String(error),
         path: cleanTarget,
       };
+    }
+  }
+
+  #rememberExportedPath(realPath: string): void {
+    this.#exportedPaths.delete(realPath);
+    this.#exportedPaths.add(realPath);
+    if (this.#exportedPaths.size > MAX_TRACKED_EXPORTED_PATHS) {
+      const oldest = this.#exportedPaths.values().next().value;
+      if (oldest) this.#exportedPaths.delete(oldest);
+    }
+  }
+
+  #normalizeExportFilename(
+    rawFilename: string,
+    format: ArtifactExportFormat,
+  ): string | null {
+    if (!ALLOWED_EXPORT_FORMATS.has(format)) {
+      return null;
+    }
+    const rawLeaf = path.posix.basename(rawFilename.replaceAll("\\", "/"));
+    const safe = sanitizeFolderSegment(rawLeaf);
+    if (!safe) return null;
+    const expectedExt = `.${format}`;
+    if (safe.toLowerCase().endsWith(expectedExt)) {
+      return safe;
+    }
+    const stem = safe.replace(/\.[^.]+$/u, "") || "artifact";
+    return `${stem}${expectedExt}`;
+  }
+
+  async saveExportedFile(
+    request: SaveExportedArtifactRequest,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (
+      !request ||
+      typeof request.filename !== "string" ||
+      !(request.bytes instanceof Uint8Array) ||
+      request.bytes.byteLength === 0
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    if (request.bytes.byteLength > MAX_EXPORTED_ARTIFACT_BYTES) {
+      return { ok: false, code: "FILE_TOO_LARGE" };
+    }
+    const safeFilename = this.#normalizeExportFilename(
+      request.filename,
+      request.format,
+    );
+    if (!safeFilename) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    let stagingPath: string | undefined;
+    try {
+      await fs.mkdir(this.#downloadsDir, { recursive: true });
+      const realDownloadsDir = await fs.realpath(this.#downloadsDir);
+      stagingPath = path.join(
+        realDownloadsDir,
+        `.linger-export-${crypto.randomUUID()}.tmp`,
+      );
+      await fs.writeFile(stagingPath, request.bytes, { mode: 0o644 });
+      if (this.#disposed) {
+        return { ok: false, code: "CANCELLED" };
+      }
+      const targetPath = await placeFileWithoutClobber(
+        stagingPath,
+        realDownloadsDir,
+        safeFilename,
+        this.#platform,
+      );
+      const realTarget = await isExistingRegularFile(
+        targetPath,
+        realDownloadsDir,
+        this.#platform,
+      );
+      if (!realTarget) {
+        return { ok: false, code: "DOWNLOAD_FAILED" };
+      }
+      const cleanPath = normalizePlatformPath(realTarget, this.#platform);
+      this.#rememberExportedPath(cleanPath);
+      this.#rememberExportedPath(realTarget);
+      return {
+        ok: true,
+        path: cleanPath,
+        sizeBytes: request.bytes.byteLength,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DOWNLOAD_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (stagingPath) {
+        await fs.rm(stagingPath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  async exportHtmlToPdf(
+    request: ExportArtifactHtmlToPdfRequest,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed || !this.#renderHtmlToPdf) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (
+      !request ||
+      typeof request.filename !== "string" ||
+      typeof request.html !== "string" ||
+      !request.html.trim()
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    if (Buffer.byteLength(request.html, "utf8") > MAX_EXPORT_HTML_BYTES) {
+      return { ok: false, code: "FILE_TOO_LARGE" };
+    }
+    try {
+      const pdfBytes = await this.#renderHtmlToPdf(request.html);
+      return await this.saveExportedFile({
+        bytes: pdfBytes,
+        filename: request.filename,
+        format: "pdf",
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: "DOWNLOAD_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async revealExportedFile(
+    savedPath: string,
+  ): Promise<ArtifactFileActionResult> {
+    if (this.#disposed) {
+      return { ok: false, code: "NOT_AVAILABLE" };
+    }
+    if (typeof savedPath !== "string" || !savedPath.trim()) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    const normalized = normalizePlatformPath(
+      path.resolve(savedPath),
+      this.#platform,
+    );
+    if (
+      !this.#exportedPaths.has(savedPath) &&
+      !this.#exportedPaths.has(normalized)
+    ) {
+      return { ok: false, code: "INVALID_REQUEST" };
+    }
+    try {
+      const realDownloadsDir = await fs.realpath(this.#downloadsDir);
+      const verified = await isExistingRegularFile(
+        normalized,
+        realDownloadsDir,
+        this.#platform,
+      );
+      if (!verified) {
+        return { ok: false, code: "NOT_FOUND" };
+      }
+      const cleanVerified = normalizePlatformPath(verified, this.#platform);
+      if (
+        !this.#exportedPaths.has(verified) &&
+        !this.#exportedPaths.has(cleanVerified)
+      ) {
+        return { ok: false, code: "INVALID_REQUEST" };
+      }
+      return this.#revealFile(verified, false);
+    } catch {
+      return { ok: false, code: "NOT_FOUND" };
     }
   }
 }

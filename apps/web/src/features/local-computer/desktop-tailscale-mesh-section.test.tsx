@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -386,5 +387,204 @@ describe("DesktopTailscaleMeshSection", () => {
 
     expect(await screen.findByText("Virtual LAN: 10.126.126.2")).toBeTruthy();
     expect(screen.getByText("http://10.126.126.2:48220")).toBeTruthy();
+  });
+
+  it("blocks same-tick double-clicks on invite.create and releases the lock after success, rejection, and synchronous throw", async () => {
+    let resolveFirst!: (state: DesktopTailscaleMeshState) => void;
+    let rejectSecond!: (error: Error) => void;
+    let callCount = 0;
+
+    const baseState = makeState({
+      hubRunning: true,
+      hubUrls: ["http://192.168.1.10:48220"],
+      hubEndpoints: [{ url: "http://192.168.1.10:48220", kind: "lan" }],
+      config: { enabled: true, port: 48220, allowLan: true },
+    });
+
+    const run = vi.fn((command: DesktopTailscaleMeshCommand) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<DesktopTailscaleMeshState>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (callCount === 2) {
+        return new Promise<DesktopTailscaleMeshState>((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      }
+      if (callCount === 3) {
+        throw new Error("sync bridge failure");
+      }
+      return Promise.resolve({
+        ...baseState,
+        invite: {
+          inviteToken: `linger-mesh-v1.token-${callCount}`,
+          hubUrl:
+            command.op === "invite.create" && command.hubUrl
+              ? command.hubUrl
+              : "http://192.168.1.10:48220",
+          expiresAt: Date.now() + 300_000,
+        },
+      });
+    });
+
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => baseState),
+      onState: () => () => undefined,
+      run,
+    };
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+    const inviteButton = await screen.findByRole("button", {
+      name: "Generate Join Invite",
+    });
+
+    // Two clicks in the same tick before React commits disabled={busy}.
+    act(() => {
+      inviteButton.click();
+      inviteButton.click();
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith({
+      op: "invite.create",
+      hubUrl: "http://192.168.1.10:48220",
+    });
+
+    // Resolve first call -> lock releases and a second click can fire.
+    resolveFirst({
+      ...baseState,
+      invite: {
+        inviteToken: "linger-mesh-v1.token-1",
+        hubUrl: "http://192.168.1.10:48220",
+        expiresAt: Date.now() + 300_000,
+      },
+    });
+    expect(await screen.findByText("linger-mesh-v1.token-1")).toBeTruthy();
+    await waitFor(() => {
+      expect(inviteButton).toBeEnabled();
+    });
+
+    // Second call rejects -> lock still releases in finally.
+    act(() => {
+      inviteButton.click();
+      inviteButton.click();
+    });
+    expect(run).toHaveBeenCalledTimes(2);
+    rejectSecond(new Error("invite backend failed"));
+    expect(await screen.findByText("invite backend failed")).toBeTruthy();
+    await waitFor(() => {
+      expect(inviteButton).toBeEnabled();
+    });
+
+    // Third call throws synchronously -> lock still releases in finally.
+    fireEvent.click(inviteButton);
+    expect(await screen.findByText("sync bridge failure")).toBeTruthy();
+    await waitFor(() => {
+      expect(inviteButton).toBeEnabled();
+    });
+
+    // Fourth call succeeds cleanly after prior failures.
+    fireEvent.click(inviteButton);
+    expect(await screen.findByText("linger-mesh-v1.token-4")).toBeTruthy();
+    expect(run).toHaveBeenCalledTimes(4);
+  });
+
+  it("blocks same-tick double submit on Join Hub without prematurely clearing joining state", async () => {
+    let resolveJoin!: (state: DesktopTailscaleMeshState) => void;
+    const baseState = makeState({
+      hubRunning: false,
+      config: { enabled: false, port: 48220, allowLan: true },
+    });
+
+    const run = vi.fn(
+      () =>
+        new Promise<DesktopTailscaleMeshState>((resolve) => {
+          resolveJoin = resolve;
+        }),
+    );
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => baseState),
+      onState: () => () => undefined,
+      run,
+    };
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+    const joinInput = await screen.findByLabelText<HTMLInputElement>(
+      "Invite Token or Hub URL",
+    );
+    fireEvent.change(joinInput, {
+      target: { value: "http://100.64.10.2:48220" },
+    });
+
+    const form = joinInput.closest("form")!;
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith({
+      op: "hub.join",
+      target: "http://100.64.10.2:48220",
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Connecting…" }),
+      ).toBeDisabled();
+    });
+
+    resolveJoin({
+      ...baseState,
+      mode: "remote_spoke",
+      currentServerUrl: "http://100.64.10.2:48220",
+    });
+    expect(await screen.findByText("Connected to Remote Hub")).toBeTruthy();
+  });
+
+  it("blocks same-tick double-clicks on Retry after initial getState failure and releases the lock on settle", async () => {
+    let rejectRetry!: (error: Error) => void;
+    let attempt = 0;
+    const getState = vi.fn(() => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.reject(new Error("initial IPC failure"));
+      }
+      if (attempt === 2) {
+        return new Promise<DesktopTailscaleMeshState>((_resolve, reject) => {
+          rejectRetry = reject;
+        });
+      }
+      return Promise.resolve(makeState());
+    });
+
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState,
+      onState: () => () => undefined,
+      run: vi.fn(async () => makeState()),
+    };
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+    expect(await screen.findByText("initial IPC failure")).toBeTruthy();
+
+    const retryButton = screen.getByRole("button", { name: "Retry" });
+    act(() => {
+      retryButton.click();
+      retryButton.click();
+    });
+    expect(getState).toHaveBeenCalledTimes(2);
+
+    rejectRetry(new Error("retry IPC failure"));
+    expect(await screen.findByText("retry IPC failure")).toBeTruthy();
+    await waitFor(() => expect(retryButton).toBeEnabled());
+
+    fireEvent.click(retryButton);
+    expect(await screen.findByText("LAN 192.168.1.10")).toBeTruthy();
+    expect(getState).toHaveBeenCalledTimes(3);
   });
 });

@@ -632,8 +632,9 @@ export interface PreviewViewState {
 export type PreviewCommand = "back" | "forward" | "reload";
 
 export interface PreviewViewApi {
-  // Creates the view, hidden, or loads url in an existing one.
-  open(id: string, url: string): Promise<void>;
+  // Creates the view, hidden, or loads url in an existing one (optionally
+  // scoped to a named isolated browser environment partition).
+  open(id: string, url: string, envId?: string): Promise<void>;
   // Shows the view over bounds.
   place(id: string, bounds: PreviewBounds): Promise<void>;
   // Hides the view, such as while a menu or dialog covers the panel.
@@ -691,6 +692,19 @@ export interface ArtifactFileRequest {
 
 export interface DownloadArtifactFileRequest extends ArtifactFileRequest {
   readonly saveCopy?: boolean;
+}
+
+export type ArtifactExportFormat = "md" | "docx" | "pptx" | "pdf" | "png";
+
+export interface SaveExportedArtifactRequest {
+  readonly filename: string;
+  readonly bytes: Uint8Array;
+  readonly format: ArtifactExportFormat;
+}
+
+export interface ExportArtifactHtmlToPdfRequest {
+  readonly filename: string;
+  readonly html: string;
 }
 
 export type ArtifactFileActionResult =
@@ -1106,6 +1120,13 @@ export interface LingerDesktopApi {
     revealInFolder(
       request: ArtifactFileRequest,
     ): Promise<ArtifactFileActionResult>;
+    saveExportedFile?(
+      request: SaveExportedArtifactRequest,
+    ): Promise<ArtifactFileActionResult>;
+    exportHtmlToPdf?(
+      request: ExportArtifactHtmlToPdfRequest,
+    ): Promise<ArtifactFileActionResult>;
+    revealExportedFile?(savedPath: string): Promise<ArtifactFileActionResult>;
   };
   // Native Save As dialog & session-scoped Reveal in Finder / Explorer for
   // exported Agent packages (.linger-agent.zip / .linger-backup.enc).
@@ -1463,6 +1484,9 @@ export const IPC = {
   artifactFilesOpenDefault: "artifact-files.open-default",
   artifactFilesDownload: "artifact-files.download",
   artifactFilesReveal: "artifact-files.reveal",
+  artifactFilesSaveExport: "artifact-files.save-export",
+  artifactFilesExportPdf: "artifact-files.export-pdf",
+  artifactFilesRevealExport: "artifact-files.reveal-export",
   agentPackageSave: "agent-package.save",
   agentPackageReveal: "agent-package.reveal",
   piRuntimePrewarm: "pi-runtime.prewarm",

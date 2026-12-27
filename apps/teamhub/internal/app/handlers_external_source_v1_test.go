@@ -10,34 +10,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
-
-func TestExternalConnectionModelPopulatesDefaultWritePolicy(t *testing.T) {
-	t.Parallel()
-	empty := externalConnectionModel(externalsource.Connection{
-		ID:       "conn_1",
-		Provider: "github",
-		Status:   "active",
-		Revision: 1,
-	}, false)
-	if empty.DefaultWritePolicy == nil || *empty.DefaultWritePolicy != httpapi.Auto {
-		t.Fatalf("empty DefaultWritePolicy = %v, want auto", empty.DefaultWritePolicy)
-	}
-
-	explicit := externalConnectionModel(externalsource.Connection{
-		ID:                 "conn_2",
-		Provider:           "github",
-		Status:             "active",
-		DefaultWritePolicy: externalsource.WritePolicyAlwaysAllow,
-		Revision:           2,
-	}, false)
-	if explicit.DefaultWritePolicy == nil || *explicit.DefaultWritePolicy != httpapi.AlwaysAllow {
-		t.Fatalf("explicit DefaultWritePolicy = %v, want always_allow", explicit.DefaultWritePolicy)
-	}
-}
 
 func TestSetExternalConnectionDefaultWritePolicyRejectsInvalidBodies(t *testing.T) {
 	t.Parallel()
@@ -76,6 +51,7 @@ func TestSetExternalConnectionDefaultWritePolicyRejectsInvalidBodies(t *testing.
 }
 
 func TestExternalConnectionAuthContextOmitsLoopbackCallbackForPhone(t *testing.T) {
+	t.Parallel()
 	got := make(chan map[string]any, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any

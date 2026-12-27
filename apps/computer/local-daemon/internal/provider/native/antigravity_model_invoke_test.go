@@ -35,6 +35,7 @@ func seedFakeAntigravityHome(t *testing.T, base string) string {
 }
 
 func TestAntigravityOutputLimitLogs(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ stage, wire, field string }{
 		{"frame", "private-reply" + strings.Repeat("x", modelStreamMaxLineBytes), "max_bytes=4194304"},
 		{"stream", `{"event":"step_update","step_update":{"text_delta":"private-reply"}}`, "max_output_chars=4"},
@@ -51,6 +52,7 @@ func TestAntigravityOutputLimitLogs(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelIsolatedWithoutJSONSchema(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +79,7 @@ func TestInvokeAntigravityModelIsolatedWithoutJSONSchema(t *testing.T) {
 
 	outcome, reportedModel, err := InvokeAntigravityModel(
 		t.Context(),
-		Profile{Program: program, Env: env},
+		Profile{Program: program, Env: withFakeGoRace(env)},
 		AntigravityModelInvokeOptions{
 			WorkDir:      workDir,
 			ScratchDir:   scratchDir,
@@ -147,6 +149,7 @@ func TestInvokeAntigravityModelIsolatedWithoutJSONSchema(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelHookDeniesAllTools(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +164,7 @@ func TestInvokeAntigravityModelHookDeniesAllTools(t *testing.T) {
 	// Every tool (including run_command, read_file, and finish) is denied.
 	out, _, err := InvokeAntigravityModel(
 		t.Context(),
-		Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool"}},
+		Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool"})},
 		AntigravityModelInvokeOptions{
 			WorkDir:    workDir,
 			ScratchDir: t.TempDir(),
@@ -178,6 +181,7 @@ func TestInvokeAntigravityModelHookDeniesAllTools(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
+	t.Parallel()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -188,12 +192,12 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{
 				"HOME":           emptyHome,
 				"GEMINI_API_KEY": "unused-when-signed-in",
 				agyFakeEnv:       "model-invoke",
 				agyFakeMetaEnv:   metaPath,
-			}},
+			})},
 			AntigravityModelInvokeOptions{
 				WorkDir:    t.TempDir(),
 				ScratchDir: t.TempDir(),
@@ -236,7 +240,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 			}
 			outcome, _, err := InvokeAntigravityModel(
 				t.Context(),
-				Profile{Program: program, Env: env},
+				Profile{Program: program, Env: withFakeGoRace(env)},
 				AntigravityModelInvokeOptions{
 					WorkDir:    t.TempDir(),
 					ScratchDir: t.TempDir(),
@@ -264,7 +268,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		userHome := seedFakeAntigravityHome(t, t.TempDir())
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "signed-out"}},
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "signed-out"})},
 			AntigravityModelInvokeOptions{
 				WorkDir:    t.TempDir(),
 				ScratchDir: t.TempDir(),
@@ -283,7 +287,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		userHome := seedFakeAntigravityHome(t, t.TempDir())
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}},
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"})},
 			AntigravityModelInvokeOptions{
 				WorkDir:    t.TempDir(),
 				ScratchDir: t.TempDir(),
@@ -305,7 +309,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		userHome := seedFakeAntigravityHome(t, t.TempDir())
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}},
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"})},
 			AntigravityModelInvokeOptions{
 				WorkDir:       t.TempDir(),
 				ScratchDir:    t.TempDir(),
@@ -329,7 +333,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		metaPath := filepath.Join(t.TempDir(), "meta.json")
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke", agyFakeMetaEnv: metaPath}},
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke", agyFakeMetaEnv: metaPath})},
 			AntigravityModelInvokeOptions{
 				WorkDir:    t.TempDir(),
 				ScratchDir: t.TempDir(),
@@ -350,7 +354,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		userHome := seedFakeAntigravityHome(t, t.TempDir())
 		outcome, _, err := InvokeAntigravityModel(
 			t.Context(),
-			Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "prompt-error-429"}},
+			Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "prompt-error-429"})},
 			AntigravityModelInvokeOptions{
 				WorkDir:    t.TempDir(),
 				ScratchDir: t.TempDir(),
@@ -373,7 +377,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 		go func() {
 			out, _, _ := InvokeAntigravityModel(
 				ctx,
-				Profile{Program: program, Env: map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-hang", agyFakeRecordEnv: recordPath}},
+				Profile{Program: program, Env: withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-hang", agyFakeRecordEnv: recordPath})},
 				AntigravityModelInvokeOptions{
 					WorkDir:    base,
 					ScratchDir: t.TempDir(),
@@ -406,6 +410,7 @@ func TestInvokeAntigravityModelFailuresAndCancel(t *testing.T) {
 }
 
 func TestAntigravityPrintEffortNormalization(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"":        "",
 		"none":    "low",
@@ -454,6 +459,7 @@ func readAgyPrintRecords(t *testing.T, path string) []agyPrintRecord {
 }
 
 func TestAntigravityProbeHomeCaseInsensitiveLookup(t *testing.T) {
+	t.Parallel()
 	wantWin := filepath.Join(`C:\Users\Alice`, ".gemini", "antigravity-cli")
 	if got := localworkspace.AntigravityUserAppDataDir(map[string]string{"UserProfile": `  C:\Users\Alice  `}); got != wantWin {
 		t.Fatalf("UserProfile = %q, want %q", got, wantWin)
@@ -500,7 +506,7 @@ func TestInvokeAntigravityModelUnconfirmedRetainsTempAndUnlocksOnStop(t *testing
 			t.Context(),
 			Profile{
 				Program:           program,
-				Env:               map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"},
+				Env:               withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke"}),
 				RetainProcessTemp: opTemp.Retain,
 			},
 			AntigravityModelInvokeOptions{
@@ -537,6 +543,7 @@ func TestInvokeAntigravityModelUnconfirmedRetainsTempAndUnlocksOnStop(t *testing
 }
 
 func TestAntigravityPrintErrorFailureClassifiesStructuredRPCAndHTTP(t *testing.T) {
+	t.Parallel()
 	code, _, diag := antigravityPrintErrorFailure(
 		"rpc error: code = ResourceExhausted desc = HTTP 429 quota exceeded",
 		"",
@@ -554,6 +561,7 @@ func TestAntigravityPrintErrorFailureClassifiesStructuredRPCAndHTTP(t *testing.T
 }
 
 func TestReadAntigravityTurnStreamStepsUsageDedupAndCircuitBreaker(t *testing.T) {
+	t.Parallel()
 	t.Run("normal_single_turn_and_empty_step_type_frames", func(t *testing.T) {
 		wire := strings.Join([]string{
 			`{"event":"step_update","step_update":{"text_delta":"pre-"}}`,
@@ -845,6 +853,7 @@ func TestReadAntigravityTurnStreamStepsUsageDedupAndCircuitBreaker(t *testing.T)
 }
 
 func TestReconcileAntigravityUsage(t *testing.T) {
+	t.Parallel()
 	stepSum := antigravityPrintUsage{InputTokens: 130, OutputTokens: 35, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
 	underReported := antigravityPrintUsage{InputTokens: 30, OutputTokens: 15, ThinkingTokens: 3, CacheReadTokens: 110}
 	higherReported := antigravityPrintUsage{InputTokens: 200, OutputTokens: 40, ThinkingTokens: 8, CacheReadTokens: 120, CacheWriteTokens: 4}
@@ -876,6 +885,7 @@ func TestReconcileAntigravityUsage(t *testing.T) {
 }
 
 func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
+	// Asserts tool_loop abort finishes in < 1.5s wall time; keep non-parallel to avoid 4-vCPU contention.
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -889,7 +899,7 @@ func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
 			t.Context(),
 			Profile{
 				Program: program,
-				Env:     map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-multi-step-recovery"},
+				Env:     withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-multi-step-recovery"}),
 				Logger:  logger,
 			},
 			AntigravityModelInvokeOptions{
@@ -928,7 +938,7 @@ func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
 			t.Context(),
 			Profile{
 				Program: program,
-				Env:     map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool-loop"},
+				Env:     withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-tool-loop"}),
 				Logger:  logger,
 			},
 			AntigravityModelInvokeOptions{
@@ -974,7 +984,7 @@ func TestInvokeAntigravityModelMultiStepRecoveryAndToolLoopAbort(t *testing.T) {
 			t.Context(),
 			Profile{
 				Program: program,
-				Env:     map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-reminder-loop"},
+				Env:     withFakeGoRace(map[string]string{"HOME": userHome, agyFakeEnv: "model-invoke-reminder-loop"}),
 				Logger:  logger,
 			},
 			AntigravityModelInvokeOptions{

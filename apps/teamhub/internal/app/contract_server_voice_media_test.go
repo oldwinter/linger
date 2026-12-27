@@ -14,6 +14,7 @@ import (
 )
 
 func TestVoiceDictationCommitRequestIDMatchesPublicContract(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, id string
 		valid    bool
@@ -64,6 +65,7 @@ func TestVoiceDictationCommitRequestIDMatchesPublicContract(t *testing.T) {
 }
 
 func TestGetActiveVoiceSessionRequiresAuthentication(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	context.Request = httptest.NewRequest(http.MethodGet, "/v0/rooms/room-1/voice-sessions", nil)
@@ -77,6 +79,7 @@ func TestGetActiveVoiceSessionRequiresAuthentication(t *testing.T) {
 }
 
 func TestListVoiceTranscriptEventsRequiresAuthentication(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(response)
 	context.Request = httptest.NewRequest(http.MethodGet, "/v0/voice-sessions/voice-1/transcript-events", nil)
@@ -90,6 +93,7 @@ func TestListVoiceTranscriptEventsRequiresAuthentication(t *testing.T) {
 }
 
 func TestVoiceCaptureModelIncludesGapEvidence(t *testing.T) {
+	t.Parallel()
 	model := voice.VoiceCaptureModel(voicemedia.Capture{
 		ID: "capture-1", VoiceSessionID: "voice-1", RoomID: "room-1",
 		Status:   "finalized",
@@ -102,6 +106,7 @@ func TestVoiceCaptureModelIncludesGapEvidence(t *testing.T) {
 }
 
 func TestVoiceCaptureModelIncludesRequestedStartOffset(t *testing.T) {
+	t.Parallel()
 	for _, offset := range []int64{0, 2000} {
 		model := voice.VoiceCaptureModel(voicemedia.Capture{RequestedStartOffsetMS: offset})
 		encoded, err := json.Marshal(model)

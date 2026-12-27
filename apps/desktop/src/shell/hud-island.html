@@ -2655,6 +2655,12 @@
       let hubItems = [];
       let selectedTargetRoomId = "";
       let lastConfirmDecisionId = "";
+      let isComposing = false;
+
+      const validObjectList = (list) =>
+        Array.isArray(list)
+          ? list.filter((entry) => entry !== null && typeof entry === "object")
+          : [];
 
       const syncExpandedIpc = (expanded, height, options) => {
         const collapsedSig =
@@ -2691,14 +2697,15 @@
         (item.riskTier === "high" || item.requiresSecondStepConfirm);
 
       const needsYouSignature = (items) => {
-        if (!Array.isArray(items) || items.length === 0) return "";
-        return [...new Set(items.map((item) => item.decisionId))]
+        const list = validObjectList(items);
+        if (list.length === 0) return "";
+        return [...new Set(list.map((item) => item.decisionId))]
           .sort()
           .join(",");
       };
 
       const currentItem = () => {
-        const items = snapshot.needsYouItems || [];
+        const items = validObjectList(snapshot.needsYouItems);
         if (items.length === 0) return null;
         if (activeIndex >= items.length) activeIndex = 0;
         if (activeIndex < 0) activeIndex = items.length - 1;
@@ -3012,7 +3019,7 @@
       };
 
       const syncDropTargets = () => {
-        const targets = (snapshot.dropTargets || []).slice(
+        const targets = validObjectList(snapshot.dropTargets).slice(
           0,
           MAX_DROP_TARGET_PILLS,
         );
@@ -3143,7 +3150,7 @@
       };
 
       const renderHub = () => {
-        const agents = (snapshot.activeAgents || []).slice(0, 4);
+        const agents = validObjectList(snapshot.activeAgents).slice(0, 4);
         const waiting = snapshot.waitingWorkItemsCount || 0;
         const blocked = snapshot.blockedTerminalsCount || 0;
         const shortcut = snapshot.quickPanelShortcut || "";
@@ -3355,7 +3362,10 @@
       };
 
       const computeHubHeight = () => {
-        const agentsCount = Math.min(4, (snapshot.activeAgents || []).length);
+        const agentsCount = Math.min(
+          4,
+          validObjectList(snapshot.activeAgents).length,
+        );
         const agentsHeight = agentsCount > 0 ? 22 + agentsCount * 34 + 6 : 0;
         const commandsHeight = 22 + 4 * 34;
         // 44 header + 16 scroll pad + sections + 34 footer
@@ -3502,7 +3512,7 @@
         pillMetaDot.hidden = true;
         if (hubToRadioBtn) hubToRadioBtn.hidden = !radioActive;
 
-        const blocked = snapshot.activeAgents?.find(
+        const blocked = validObjectList(snapshot.activeAgents).find(
           (agent) => agent.status === "blocked" && agent.terminal,
         );
         blockedTerminalBtn.hidden =
@@ -3562,7 +3572,7 @@
           agentBadge.hidden = false;
           agentBadge.textContent = initialsFor(item.requesterName);
           pillPrimary.textContent = `${item.requesterName} · ${t("needsYouBadge")}`;
-          const total = snapshot.needsYouItems.length;
+          const total = validObjectList(snapshot.needsYouItems).length;
           if (total > 1 && !showNeedsYouDrawer) {
             countPill.hidden = false;
             countPill.textContent = `${activeIndex + 1}/${total}`;
@@ -3681,7 +3691,7 @@
         } else if (state === "drop_hungry") {
           const targetsCount = Math.min(
             MAX_DROP_TARGET_PILLS,
-            (snapshot.dropTargets || []).length,
+            validObjectList(snapshot.dropTargets).length,
           );
           const dropHeight = targetsCount > 2 ? 280 : 244;
           syncExpandedIpc(true, dropHeight);
@@ -3706,7 +3716,7 @@
         nyRiskBadge.textContent = t(riskKey);
         nyRequester.textContent = item.roomName || item.requesterName;
 
-        const total = snapshot.needsYouItems.length;
+        const total = validObjectList(snapshot.needsYouItems).length;
         nyPager.hidden = total <= 1;
         nyPagerCount.textContent = `${activeIndex + 1} / ${total}`;
 
@@ -3764,7 +3774,7 @@
             expectedVersion: item.expectedVersion,
             decision,
           });
-          if (result.ok) {
+          if (result?.ok) {
             setDecisionFeedback(
               t(decision === "approve" ? "approvedDone" : "declinedDone"),
               "ok",
@@ -3777,7 +3787,7 @@
             }, DECISION_CONFIRM_MS);
             return;
           }
-          setDecisionFeedback(result.message || t("decisionFailed"), "error");
+          setDecisionFeedback(result?.message || t("decisionFailed"), "error");
         } catch {
           setDecisionFeedback(t("decisionFailed"), "error");
         } finally {
@@ -3810,7 +3820,7 @@
             targetRoomId,
             filePaths,
           });
-          if (result.ok) {
+          if (result?.ok) {
             setDropFeedback(
               t("handedOffTo", { name: result.targetName }),
               "ok",
@@ -3822,7 +3832,7 @@
             }, DROP_CONFIRM_MS);
             return;
           }
-          setDropFeedback(result.message || t("dropFailed"), "error");
+          setDropFeedback(result?.message || t("dropFailed"), "error");
           armDropErrorCollapse();
         } catch {
           setDropFeedback(t("dropFailed"), "error");
@@ -3836,7 +3846,7 @@
       const collapseNeedsYou = () => {
         userCollapsedNeedsYou = true;
         collapsedNeedsYouIds = new Set(
-          (snapshot.needsYouItems || []).map((i) => i.decisionId),
+          validObjectList(snapshot.needsYouItems).map((i) => i.decisionId),
         );
         render();
       };
@@ -3854,7 +3864,7 @@
       };
 
       const cycleItem = (delta) => {
-        const items = snapshot.needsYouItems || [];
+        const items = validObjectList(snapshot.needsYouItems);
         if (items.length <= 1) return;
         activeIndex = (activeIndex + delta + items.length) % items.length;
         setDecisionFeedback("", "");
@@ -4153,8 +4163,15 @@
       });
 
       // Keyboard-first Raycast controls when focused.
+      document.addEventListener("compositionstart", () => {
+        isComposing = true;
+      });
+      document.addEventListener("compositionend", () => {
+        isComposing = false;
+      });
+
       document.addEventListener("keydown", (event) => {
-        if (event.isComposing || event.keyCode === 229) return;
+        if (event.isComposing || event.keyCode === 229 || isComposing) return;
         const item = currentItem();
         if (event.key === "Escape") {
           event.preventDefault();
@@ -4279,8 +4296,14 @@
       });
 
       const applySnapshot = (next) => {
-        if (!next) return;
-        const nextItems = next.needsYouItems || [];
+        if (!next || typeof next !== "object") return;
+        const normalized = {
+          ...next,
+          activeAgents: validObjectList(next.activeAgents),
+          needsYouItems: validObjectList(next.needsYouItems),
+          dropTargets: validObjectList(next.dropTargets),
+        };
+        const nextItems = normalized.needsYouItems;
         if (nextItems.length === 0) {
           userCollapsedNeedsYou = false;
           collapsedNeedsYouIds.clear();
@@ -4297,28 +4320,31 @@
             );
           }
         }
-        if (next.state !== "drop_hungry") {
+        if (normalized.state !== "drop_hungry") {
           clearDropTimers();
           dragDepth = 0;
           clearDropPillHover();
         }
-        if (next.state !== "ambient" && next.state !== "live_pulse") {
+        if (
+          normalized.state !== "ambient" &&
+          normalized.state !== "live_pulse"
+        ) {
           userExpandedHub = false;
           userExpandedRadio = false;
           hoverExpandedRadio = false;
           clearRadioHoverTimers();
         }
-        if (!isWorldRadioActive(next)) {
+        if (!isWorldRadioActive(normalized)) {
           userExpandedRadio = false;
           hoverExpandedRadio = false;
           clearRadioHoverTimers();
         }
-        if (!isWorldRadioRecalled(next)) {
+        if (!isWorldRadioRecalled(normalized)) {
           userCollapsedRecall = false;
         } else if (!isWorldRadioRecalled(snapshot)) {
           userCollapsedRecall = false;
         }
-        snapshot = next;
+        snapshot = normalized;
         render();
       };
 
@@ -4339,9 +4365,11 @@
         render();
       });
 
-      void window.lingerHudIsland
-        ?.getSnapshot?.()
-        .then(applySnapshot)
+      void Promise.resolve(window.lingerHudIsland?.getSnapshot?.())
+        .then((next) => {
+          if (next && typeof next === "object") applySnapshot(next);
+          else render();
+        })
         .catch(() => render());
     </script>
   </body>

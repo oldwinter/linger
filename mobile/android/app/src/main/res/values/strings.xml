@@ -556,4 +556,31 @@
     <string name="companion_status_counters_value">%1$d upgrades &#183; %2$d fallbacks</string>
     <string name="companion_status_unavailable_notice">Companion Cloud status is not enabled on this host. Live route diagnostics are still shown below.</string>
     <string name="companion_status_disconnected_notice">Connect to your desktop host to load live Companion sync and entitlement status.</string>
+
+    <!-- Phase 1: Tactile choreography, power-save motion guard, and swipe-to-reply -->
+    <string name="ux_pref_rich_haptics_label">Rich haptics</string>
+    <string name="ux_pref_rich_haptics_subtitle">Use layered tactile cues for approvals, streaming, and gestures. Turn off for subtle ticks only.</string>
+    <string name="ux_pref_power_save_motion_label">Power-save motion guard</string>
+    <string name="ux_pref_power_save_motion_subtitle">Pause ambient animations and non-critical haptics while Battery Saver is active.</string>
+    <string name="ux_pref_swipe_to_reply_label">Swipe to reply</string>
+    <string name="ux_pref_swipe_to_reply_subtitle">Swipe right on chat messages to quickly start or jump into a reply.</string>
+    <string name="companion_quicktalk_hold_to_talk_hint">Hold to talk and release to send, or tap for hands-free.</string>
+    <string name="companion_quicktalk_slide_up_lock">Slide up to lock &#183; Release to send</string>
+    <string name="companion_quicktalk_locked_recording">Hands-free recording locked</string>
+    <string name="chat_swipe_reply_a11y">Reply</string>
+
+    <!-- Phase 2: Active-session voice sensors and lock-screen voice call continuity -->
+    <string name="ux_pref_proximity_earpiece_label">Proximity earpiece</string>
+    <string name="ux_pref_proximity_earpiece_subtitle">Switch to earpiece and turn off the screen when holding the phone to your ear during a voice call.</string>
+    <string name="ux_pref_flip_to_mute_label">Flip to mute</string>
+    <string name="ux_pref_flip_to_mute_subtitle">Place the phone face-down during a voice call to mute your microphone.</string>
+    <string name="voice_flip_muted_status">Flipped face-down &#183; Mic muted</string>
+    <string name="voice_call_notif_channel_name">Ongoing voice call</string>
+    <string name="voice_call_notif_channel_desc">Silent persistent controls while a live voice session is active.</string>
+    <string name="voice_call_notif_fallback_caller">LingerX Voice</string>
+    <string name="voice_call_notif_ongoing_status">Live voice call</string>
+    <string name="voice_call_notif_unmute_action">Unmute</string>
+    <string name="voice_call_notif_earpiece_action">Earpiece</string>
+    <string name="voice_lockscreen_captions_hidden">Captions hidden while locked</string>
+    <string name="voice_lockscreen_unlock_action">Unlock for captions &amp; chat</string>
 </resources>

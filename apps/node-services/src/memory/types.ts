@@ -96,10 +96,37 @@ export interface RecordingSessionSource {
   endedAt: string;
   readyAt: string;
   outputLanguage?: "en" | "zh-CN";
+  /** Decoupled summary output language from voice_settings ("auto_dominant" or BCP-47 code). */
+  summaryOutputLanguage?: string;
   /** Generated quick-notes title when available. */
   title?: string;
   /** Transcript version and the recorder's private context only. */
   sourceVersion?: string;
+  /** Formatted meeting duration label (e.g. "12m 30s"). */
+  durationLabel?: string;
+  /** Resolved meeting speaker/attendee display names for {{attendees}}. */
+  attendees?: string[];
+  /** Selected built-in or custom summary template ID. */
+  summaryTemplateId?: string;
+  /** Resolved custom template display name when using a custom template. */
+  summaryTemplateName?: string;
+  /** Resolved custom template section definitions when using a custom template. */
+  summaryTemplateSections?: Array<{
+    key: string;
+    heading_en: string;
+    heading_zh_cn?: string;
+    guidance?: string;
+  }>;
+  /** Resolved custom template prompt instructions when using a custom template. */
+  summaryTemplatePromptInstructions?: string;
+  /** Allowlisted variables declared on a custom template. */
+  summaryTemplateAllowedVariables?: string[];
+  /** Selected summary length density mode. */
+  summaryLengthMode?: "concise" | "standard" | "detailed";
+  /** Custom Auto natural-language format preference. */
+  autoFormatInstructions?: string;
+  /** Allowlisted template placeholders declared on Auto format preference. */
+  autoFormatVariables?: string[];
 }
 
 export interface SessionlyMessageCursor {

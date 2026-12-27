@@ -343,7 +343,7 @@
     <string name="ondevice_vlm_res_1024">HD OCR (1024)</string>
     <string name="ondevice_vlm_res_label">Image clarity</string>
     <string name="ondevice_vlm_image_copy_error">Could not read the selected image.</string>
-    <string name="ondevice_vlm_image_too_large">Image is too large (16 MB max). Pick a smaller photo.</string>
+    <string name="ondevice_vlm_image_too_large">This photo is too large. Pick a smaller photo.</string>
     <string name="ondevice_vlm_image_invalid">This file is not a supported photo.</string>
 
     <!-- Round 2 Rework Strings -->
@@ -362,4 +362,172 @@
     <string name="ondevice_engine_routing_value">Automatic by model format (GGUF routes to LingerFast, LiteRT packages route to LiteRT-LM)</string>
     <string name="ondevice_status_notice_storage_simple">This phone\'s storage reads more slowly for very large models; compact picks will feel smoother.</string>
     <string name="ondevice_chat_source_switch_stopped">Stopped the current reply before switching mode.</string>
+
+    <!-- Phase 2/3 Track A: Flagship MoE Activation, Q3_K Opt-In, Launch Preflight, Elastic HUD & v0.3.0 Pack Upgrade -->
+    <string name="ondevice_catalog_sub_simple">Downloaded on demand · Storage used: %1$s</string>
+    <string name="ondevice_fidelity_daily_flagship_simple">Daily flagship pick</string>
+    <string name="ondevice_fidelity_daily_flagship_expert">Q4 Daily Flagship</string>
+    <string name="ondevice_fidelity_flagship_moe_simple">High-fidelity flagship</string>
+    <string name="ondevice_fidelity_flagship_moe_expert">Q4 High-Fidelity MoE</string>
+    <string name="ondevice_model_recommended_highlight_badge">Recommended for this phone</string>
+
+    <!-- 8 GB gentle gate + one-tap jump CTA -->
+    <string name="ondevice_model_8gb_gate_title">Needs a larger-memory phone</string>
+    <string name="ondevice_model_8gb_gate_simple_body">This model needs 12 GB or more phone memory and at least 40 GB of free space. Spark-X2.6-4B runs smoothly offline on this phone.</string>
+    <string name="ondevice_model_8gb_gate_expert_body">Qwen4-35B-A3B requires 12 GB+ RAM and >=40 GB free storage (Q4-first policy, no silent Q2 downgrade). Recommended on 8 GB phones: Spark-X2.6-4B Q4_K_M.</string>
+    <string name="ondevice_model_8gb_jump_spark_simple">Jump to Spark-X2.6-4B</string>
+    <string name="ondevice_model_8gb_jump_spark_expert">Jump to Spark-X2.6-4B Q4_K_M</string>
+
+    <!-- 12 GB honest Q4 primary lock + MiniCPM5 daily recommendation + Q3_K folded manual opt-in -->
+    <string name="ondevice_model_12gb_q4_simple_note">Standard high-fidelity edition (~35.2 GB, requires at least 40 GB free space). Runs slower in streaming mode on 12 GB phones to protect answer quality. For everyday speed, MiniCPM5-15B is recommended.</string>
+    <string name="ondevice_model_12gb_q4_expert_note">Default Q4 high-fidelity 2-split bundle (~35.2 GB, requires >=40 GB free space). Runs via 12 GB elastic streaming with slower throughput—never silently downgrades to Q2. Daily driver pick: MiniCPM5-15B Q4.</string>
+    <string name="ondevice_model_12gb_jump_minicpm5_simple">See MiniCPM5-15B</string>
+    <string name="ondevice_model_12gb_jump_minicpm5_expert">Jump to MiniCPM5-15B Q4</string>
+    <string name="ondevice_model_q3k_drawer_show_simple">More versions (compact storage option)</string>
+    <string name="ondevice_model_q3k_drawer_show_expert">More versions (manual Q3_K storage saver)</string>
+    <string name="ondevice_model_q3k_drawer_hide">Hide more versions</string>
+    <string name="ondevice_model_q3k_title_simple">Compact storage edition (%1$s)</string>
+    <string name="ondevice_model_q3k_title_expert">Qwen4-35B-A3B Q3_K · UD-Q3_K_XL 2-split (%1$s)</string>
+    <string name="ondevice_model_q3k_tradeoff_simple">Saves about %1$s of space with slightly lower answer precision than the standard high-fidelity edition. Still requires at least 40 GB free space.</string>
+    <string name="ondevice_model_q3k_tradeoff_expert">Manual opt-in only: saves %1$s vs full Q4_K_M (~35.2 GB) with minor precision tradeoff. Requires >=40 GB free space; LingerX never silently downgrades to Q2.</string>
+    <string name="ondevice_model_q3k_confirm_checkbox_simple">I understand the precision tradeoff and want this compact edition</string>
+    <string name="ondevice_model_q3k_confirm_checkbox_expert">I confirm manual opt-in to Q3_K (UD-Q3_K_XL) instead of default Q4</string>
+    <string name="ondevice_model_q3k_download_btn">Download compact edition</string>
+    <string name="ondevice_model_q3k_download_expert_btn">Download Q3_K</string>
+
+    <!-- Multi-file manifest display -->
+    <string name="ondevice_model_simple_parts_fmt">%1$d main files</string>
+    <string name="ondevice_model_simple_parts_with_opt_fmt">%1$d main files · %2$d optional speed add-on</string>
+    <string name="ondevice_artifact_role_weights">WEIGHTS</string>
+    <string name="ondevice_artifact_role_shard">SHARD</string>
+    <string name="ondevice_artifact_role_draft">DRAFT · Optional</string>
+    <string name="ondevice_artifact_role_mmproj">MMPROJ</string>
+    <string name="ondevice_artifact_role_engram">ENGRAM</string>
+    <string name="ondevice_artifact_role_experts">EXPERTS</string>
+
+    <!-- Preflight extensions (Download & Launch) -->
+    <string name="ondevice_preflight_40gb_simple_note">Requires at least 40 GB of free storage and runs slower in streaming mode on 12 GB phones to preserve full quality.</string>
+    <string name="ondevice_preflight_40gb_expert_note">Requires >=40 GB free storage for 2-split Q4 streaming. 12 GB devices use elastic streaming without silent Q2 downgrade.</string>
+    <string name="ondevice_preflight_test_speed_btn">Test storage speed</string>
+    <string name="ondevice_preflight_block_storage_simple">Not enough free storage on this phone. Free up space before downloading.</string>
+    <string name="ondevice_preflight_block_ram_simple">This model needs a phone with more memory. Try the recommended lighter model instead.</string>
+    <string name="ondevice_preflight_block_battery_simple">Battery is low. Plug in a charger before starting this download.</string>
+    <string name="ondevice_preflight_block_thermal_simple">Phone is warm right now. Wait a moment for it to cool down before downloading.</string>
+    <string name="ondevice_preflight_block_optin_simple">Please confirm the compact storage option first before downloading.</string>
+    <string name="ondevice_preflight_block_coming_soon_simple">This model is not ready to download yet.</string>
+    <string name="ondevice_preflight_block_generic_simple">This phone cannot download this model right now. Check the items above.</string>
+    <string name="ondevice_ufs_tier_fast_ufs4">Fast flash (UFS 4 class)</string>
+    <string name="ondevice_ufs_tier_good_ufs3">Standard flash (UFS 3 class)</string>
+    <string name="ondevice_ufs_tier_slow_ufs2">Slower flash (UFS 2 class)</string>
+    <string name="ondevice_ufs_tier_untested">Not measured yet</string>
+    <string name="ondevice_launch_preflight_title">Before loading · %1$s</string>
+    <string name="ondevice_launch_preflight_subtitle_simple">Check phone memory and storage speed so the phone stays smooth.</string>
+    <string name="ondevice_launch_preflight_subtitle_expert">Launch preflight checks RAM headroom, UFS read tier, and v%1$s engine pack.</string>
+    <string name="ondevice_launch_preflight_ram_title">Available memory</string>
+    <string name="ondevice_launch_preflight_ram_ok_simple">Enough free memory to start smoothly</string>
+    <string name="ondevice_launch_preflight_ram_tight_simple">Phone memory is currently tight; loading may feel slow or close other apps.</string>
+    <string name="ondevice_launch_preflight_ram_expert_fmt">%1$d MB free · model estimates ~%2$d MB</string>
+    <string name="ondevice_launch_preflight_ufs_slow_simple">Storage speed is slower for large models; replies may take longer to start.</string>
+    <string name="ondevice_launch_preflight_ufs_untested_simple">Storage speed has not been checked yet; loading still works.</string>
+    <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s (%2$d MB/s)</string>
+    <string name="ondevice_launch_preflight_ufs_untested_expert">Storage speed not measured yet — run benchmark for an accurate streaming estimate</string>
+    <string name="ondevice_launch_preflight_continue_btn">Load anyway</string>
+    <string name="ondevice_launch_preflight_free_cache_simple">Free current model memory</string>
+    <string name="ondevice_launch_preflight_free_cache_expert">Release cache / unload model</string>
+    <string name="ondevice_launch_preflight_lighter_simple">Pick a lighter model</string>
+    <string name="ondevice_launch_preflight_lighter_expert">Switch to %1$s</string>
+
+    <!-- Engine Pack Upgrade Guidance (v0.1.0 / v0.2.0 -> v0.3.0) -->
+    <string name="ondevice_pack_upgrade_simple_title">Update offline acceleration component</string>
+    <string name="ondevice_pack_upgrade_simple_body">Update offline acceleration component to enable larger models.</string>
+    <string name="ondevice_pack_upgrade_simple_btn">Update component</string>
+    <string name="ondevice_pack_upgrade_simple_busy">Updating offline acceleration component…</string>
+    <string name="ondevice_pack_upgrade_bundled_simple_body">Update the LingerX app to get the latest offline acceleration component.</string>
+    <string name="ondevice_pack_upgrade_bundled_expert_body">Bundled %1$s (v%2$s) cannot be replaced in place. Update the LingerX app package to get v%3$s.</string>
+    <string name="ondevice_pack_upgrade_bundled_tile_note">Bundled · update app</string>
+    <string name="ondevice_pack_upgrade_expert_title">Engine pack update available</string>
+    <string name="ondevice_pack_upgrade_expert_body">%1$s · v%2$s → v%3$s · %4$d KB ELF aligned</string>
+    <string name="ondevice_pack_upgrade_expert_btn">Upgrade to v%1$s</string>
+    <string name="ondevice_pack_upgrade_expert_busy">Upgrading to v%1$s…</string>
+    <string name="ondevice_pack_sig_verified_fmt">%1$d KB aligned · Signature verified</string>
+    <string name="ondevice_pack_sig_pending_fmt">%1$d KB ELF check on install</string>
+    <string name="ondevice_pack_missing_moe_simple">Enable offline acceleration component to run large offline models smoothly.</string>
+    <string name="ondevice_pack_missing_moe_expert">%1$s v%2$s required for Phase 2 MoE acceleration (%3$d KB ELF · signed).</string>
+
+    <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
+    <string name="ondevice_hud_simple_memory_protected">Freed some cache · keeping phone smooth</string>
+    <string name="ondevice_hud_expert_moe_section">Elastic Flash-MoE</string>
+    <string name="ondevice_hud_expert_experts_mem_fmt">Resident %1$d MB · Parked %2$d MB</string>
+    <string name="ondevice_hud_expert_io_stall_fmt">I/O stall %1$.1f ms</string>
+    <string name="ondevice_hud_expert_spec_accept_fmt">Spec accept %1$d%%</string>
+    <string name="ondevice_hud_expert_trim_state_fmt">Trim: %1$s</string>
+    <string name="ondevice_hud_expert_last_park_fmt">Last park %1$d ms</string>
+    <string name="ondevice_hud_expert_park_btn">Release expert cache now</string>
+    <string name="ondevice_hud_expert_parking_btn">Releasing expert cache…</string>
+    <string name="ondevice_hud_expert_park_done_fmt">Released %1$d MB in %2$d ms (%3$d MB resident)</string>
+    <string name="ondevice_hud_expert_park_noop_fmt">Already within budget (%1$d ms · %2$d MB resident)</string>
+    <string name="ondevice_hud_expert_park_error_fmt">Release failed: %1$s</string>
+
+    <!-- Phase 3 Track A: Qualcomm Hexagon HTP Pack, Safe Mode Recovery & Native IQ4_NL Engram UFS Offload -->
+    <string name="ondevice_hw_unload_simple_btn">Unload model</string>
+    <string name="ondevice_hw_pack_bundled_note">Bundled in app</string>
+    <string name="ondevice_hw_dimensity_accel_simple">On-device graphics &amp; chip parallel acceleration active</string>
+    <string name="ondevice_hw_dimensity_accel_expert_fmt">Active acceleration: %1$s · LiteRT-LM ready</string>
+
+    <string name="ondevice_hex_pack_simple_title">Qualcomm chip accelerator</string>
+    <string name="ondevice_hex_pack_simple_desc">Optional accelerator built for Snapdragon phones for smoother offline replies.</string>
+    <string name="ondevice_hex_pack_simple_install_btn">Install chip accelerator</string>
+    <string name="ondevice_hex_pack_simple_busy_fmt">Installing chip accelerator… %1$d%%</string>
+    <string name="ondevice_hex_pack_simple_busy">Preparing chip accelerator…</string>
+    <string name="ondevice_hex_pack_simple_removing">Removing chip accelerator…</string>
+    <string name="ondevice_hex_pack_simple_installed">Installed</string>
+    <string name="ondevice_hex_pack_simple_bundled">Built into app</string>
+    <string name="ondevice_hex_pack_simple_remove_btn">Uninstall</string>
+    <string name="ondevice_hex_pack_simple_retry_btn">Retry install</string>
+    <string name="ondevice_hex_pack_simple_err_network">Network error while downloading. Check your connection and try again.</string>
+    <string name="ondevice_hex_pack_simple_err_unsupported">This chip accelerator is only available on Qualcomm Snapdragon phones.</string>
+    <string name="ondevice_hex_pack_simple_err_generic">Could not finish installing the chip accelerator. Tap retry to try again.</string>
+
+    <string name="ondevice_hex_pack_expert_title">Hexagon HTP Accelerator</string>
+    <string name="ondevice_hex_pack_expert_arch_fmt">Detected arch %1$s</string>
+    <string name="ondevice_hex_pack_expert_ready_arch_fmt">v%1$s · %2$s</string>
+    <string name="ondevice_hex_pack_expert_ready_ver_fmt">v%1$s</string>
+    <string name="ondevice_hex_pack_expert_active_hint">Active backend: %1$s</string>
+    <string name="ondevice_hex_pack_expert_fallback_hint">Currently running on %1$s. Install the Snapdragon Hexagon pack to enable HTP acceleration.</string>
+    <string name="ondevice_hex_pack_expert_installed_standby_hint">Installed · Current active backend: %1$s</string>
+    <string name="ondevice_hex_pack_expert_install_btn">Install Hexagon HTP</string>
+    <string name="ondevice_hex_pack_expert_bundled">Bundled in app</string>
+    <string name="ondevice_hex_pack_expert_err_unsupported_soc">Unsupported SoC (UNSUPPORTED_SOC): Hexagon HTP pack requires Qualcomm Snapdragon.</string>
+    <string name="ondevice_hex_pack_expert_err_unsupported_api">Android 10+ (API 29) is required for Hexagon HTP.</string>
+    <string name="ondevice_hex_pack_expert_err_network">Network error while fetching Hexagon pack. Retry or check connection.</string>
+    <string name="ondevice_hex_pack_expert_err_sig">Package signature or SHA-256 verification failed. Retry download.</string>
+    <string name="ondevice_hex_pack_expert_err_declined">Split APK installation was declined.</string>
+    <string name="ondevice_hex_pack_expert_err_remove">Failed to remove Hexagon Split APK. Try again.</string>
+    <string name="ondevice_hex_pack_expert_err_generic">Hexagon pack error. Tap retry to try again.</string>
+
+    <string name="ondevice_htp_safe_simple_body">Automatically switched to stable mode — offline chat continues normally.</string>
+    <string name="ondevice_htp_safe_simple_btn">Retry chip acceleration</string>
+    <string name="ondevice_htp_safe_simple_busy">Checking chip acceleration…</string>
+    <string name="ondevice_htp_safe_simple_recovered">Chip acceleration is back on.</string>
+    <string name="ondevice_htp_safe_simple_still_tripped">Could not re-enable chip acceleration yet; continuing in stable mode.</string>
+    <string name="ondevice_htp_safe_simple_failed">Reset did not complete. Please try again later.</string>
+    <string name="ondevice_htp_safe_dismiss_a11y">Dismiss notice</string>
+
+    <string name="ondevice_htp_safe_expert_title_fmt">Safe Mode · Fallback to %1$s</string>
+    <string name="ondevice_htp_safe_expert_body_fmt">FastRPC circuit breaker tripped to prevent crashes; running safely on %1$s.</string>
+    <string name="ondevice_htp_safe_expert_btn">Reset HTP safe mode &amp; re-probe</string>
+    <string name="ondevice_htp_safe_expert_busy">Resetting safe mode &amp; re-probing…</string>
+    <string name="ondevice_htp_safe_expert_recovered">HTP safe mode cleared · Hardware probe refreshed.</string>
+    <string name="ondevice_htp_safe_expert_still_tripped_fmt">Safe mode remains tripped after re-probe; staying on %1$s.</string>
+    <string name="ondevice_htp_safe_expert_failed">Failed to reset HTP safe mode. Try again later.</string>
+
+    <string name="ondevice_engram_preflight_title_simple">Low-memory flash acceleration</string>
+    <string name="ondevice_engram_active_simple">Low-memory flash acceleration active</string>
+    <string name="ondevice_engram_upgrade_simple">Update acceleration component to save more memory</string>
+    <string name="ondevice_engram_preflight_title_expert">IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_active_expert_fmt">Native IQ4_NL Engram UFS offload active (ABI v3 · v%1$s)</string>
+    <string name="ondevice_engram_upgrade_expert_fmt">Engine pack v%1$s (ABI v2) · Upgrade to v%2$s for native IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_missing_expert_fmt">Install v%1$s engine pack (ABI v3) to enable native IQ4_NL Engram UFS offload</string>
+    <string name="ondevice_engram_hud_active_expert_fmt">IQ4_NL Engram UFS · Active (ABI v3 · v%1$s)</string>
+    <string name="ondevice_engram_hud_upgrade_expert_fmt">ABI v2 (v%1$s) · Upgrade to v%2$s for IQ4_NL UFS offload</string>
 </resources>

@@ -820,6 +820,7 @@ func computeHealthScore(top, secondary []Finding, m WindowMetrics) int {
 
 func rulePriorityRank(ruleID string) int {
 	order := []string{
+		RuleOMLXSecurityVersion,
 		RuleR01OOMStepdown,
 		RuleR10OMLXStallOrErrorSpike,
 		RuleR09StandbyBgStarvation,
@@ -827,7 +828,9 @@ func rulePriorityRank(ruleID string) int {
 		RuleR03QueueContention,
 		RuleR11ThermalThrottleSustained,
 		RuleR04KVCacheThrash,
+		RuleOMLXRecommendKVAffine8,
 		RuleR05DecodeTooSlowForTier,
+		RuleOMLXMissingNativeKernels,
 		RuleR06ReasoningBloat,
 		RuleR08TTLTooLongMemPressure,
 		RuleR07TTLTooShortColdChurn,

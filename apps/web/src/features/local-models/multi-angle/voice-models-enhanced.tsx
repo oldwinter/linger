@@ -101,7 +101,11 @@ const PHASE3_VOICE_LABELS: Readonly<Record<string, Message<string>>> = {
 export function getPhase3VoiceModelMeta(
   modelId: string | null | undefined,
 ): Phase3VoiceModelMeta | undefined {
-  if (!modelId || !Object.hasOwn(PHASE3_VOICE_MODELS, modelId)) {
+  if (
+    typeof modelId !== "string" ||
+    !modelId ||
+    !Object.hasOwn(PHASE3_VOICE_MODELS, modelId)
+  ) {
     return undefined;
   }
   return PHASE3_VOICE_MODELS[modelId as Phase3VoiceModelId];
@@ -121,12 +125,20 @@ export function phase3VoiceModelDisplayName(
   return meta ? t(meta.name) : undefined;
 }
 
-function appleSiliconSupport(
+function normalizedHostToken(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+export function appleSiliconSupport(
   host: VoiceHostPlatform | null | undefined,
 ): boolean | undefined {
+  if (!host || typeof host !== "object" || Array.isArray(host)) {
+    return undefined;
+  }
   // TeamHub projects LocalModelHost.platform. The audio probe calls it os.
-  const platform = (host?.platform?.trim() || host?.os?.trim())?.toLowerCase();
-  const arch = (host?.arch ?? "").trim().toLowerCase();
+  const platform =
+    normalizedHostToken(host.platform) || normalizedHostToken(host.os);
+  const arch = normalizedHostToken(host.arch);
   if (platform === "windows" || platform === "win32" || platform === "linux")
     return false;
   if (platform !== "darwin") return undefined;
@@ -160,7 +172,13 @@ export function formatPhase3TtsVoiceLabel(
   voice: TeamHubLocalTtsVoice,
   t: Translate,
 ): string | undefined {
-  if (!voice.id || !Object.hasOwn(PHASE3_VOICE_LABELS, voice.id)) {
+  if (
+    !voice ||
+    typeof voice !== "object" ||
+    typeof voice.id !== "string" ||
+    !voice.id ||
+    !Object.hasOwn(PHASE3_VOICE_LABELS, voice.id)
+  ) {
     return undefined;
   }
   return t(PHASE3_VOICE_LABELS[voice.id]!);
@@ -177,12 +195,14 @@ export function VoiceModelEngineMetadataStrip({
   onRecheck,
   host,
   modelId,
+  showEngineDetails = true,
 }: {
   readonly hint?: string;
   readonly hintId: string;
   readonly onRecheck?: () => void;
   readonly host?: VoiceHostPlatform | null;
   readonly modelId: string;
+  readonly showEngineDetails?: boolean;
 }) {
   const t = useT();
   const meta = getPhase3VoiceModelMeta(modelId);
@@ -200,7 +220,28 @@ export function VoiceModelEngineMetadataStrip({
       {message}
     </p>
   ) : null;
-  if (!meta) return description;
+  const recheckButton = onRecheck ? (
+    <Button
+      aria-label={meta ? `${t(m.checkAgain)} ${t(meta.name)}` : t(m.checkAgain)}
+      aria-describedby={description ? hintId : undefined}
+      size="compact"
+      tone="secondary"
+      onClick={onRecheck}
+      type="button"
+    >
+      {t(m.checkAgain)}
+    </Button>
+  ) : null;
+  if (!meta || !showEngineDetails) {
+    if (!description && !recheckButton) return null;
+    if (!recheckButton) return description;
+    return (
+      <div className="mt-1 space-y-1" data-voice-engine-guidance={modelId}>
+        {description}
+        {recheckButton}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -241,18 +282,7 @@ export function VoiceModelEngineMetadataStrip({
         </span>
       </div>
       {description}
-      {onRecheck ? (
-        <Button
-          aria-label={`${t(m.checkAgain)} ${t(meta.name)}`}
-          aria-describedby={hintId}
-          size="compact"
-          tone="secondary"
-          onClick={onRecheck}
-          type="button"
-        >
-          {t(m.checkAgain)}
-        </Button>
-      ) : null}
+      {recheckButton}
     </div>
   );
 }

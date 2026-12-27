@@ -79,8 +79,9 @@ export interface HybridRouterRuntimeBridgeOptions {
 export function classifyExecutionTarget(
   runtimeType: UsageLocalRuntimeType,
   model?: string,
+  provider?: string,
 ): "local" | "cloud" {
-  return classifyExecutionTargetHardened(runtimeType, model);
+  return classifyExecutionTargetHardened(runtimeType, model, provider);
 }
 
 function readNonNegativeInt(value: unknown): number {
@@ -90,10 +91,14 @@ function readNonNegativeInt(value: unknown): number {
   return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value));
 }
 
+type BridgeUsageEntry = Omit<UsageTotalsEntry, "provider"> & {
+  readonly provider: string;
+};
+
 function parseRawRunUsageEntry(
   raw: unknown,
   fallbackRuntime: UsageLocalRuntimeType,
-): UsageTotalsEntry | null {
+): BridgeUsageEntry | null {
   if (!isRecord(raw)) {
     return null;
   }
@@ -112,8 +117,23 @@ function parseRawRunUsageEntry(
     !isDangerousKey(modelRaw)
       ? modelRaw
       : fallbackRuntime;
+  let provider = "unknown";
+  if (raw.provider !== undefined) {
+    const providerRaw =
+      typeof raw.provider === "string" ? raw.provider.trim() : "";
+    if (
+      providerRaw.length > 0 &&
+      providerRaw.length <= MAX_MODEL_ID_LENGTH &&
+      !hasAsciiControlChars(providerRaw) &&
+      !isDangerousKey(providerRaw)
+    ) {
+      provider = providerRaw;
+    } else if (providerRaw.length > 0 || typeof raw.provider !== "string") {
+      provider = "cloud";
+    }
+  }
   return {
-    provider: "unknown",
+    provider,
     model,
     input,
     cache_read: cacheRead,
@@ -125,7 +145,7 @@ function parseRawRunUsageEntry(
 function toTokenUsageRecord(params: {
   readonly taskKind: HybridTaskKind;
   readonly runtimeType: UsageLocalRuntimeType;
-  readonly entry: UsageTotalsEntry;
+  readonly entry: BridgeUsageEntry;
   readonly timestamp: number;
 }): TokenUsageRecord | null {
   const totalInputTokens = saturatingAddSafeInt(
@@ -139,6 +159,7 @@ function toTokenUsageRecord(params: {
   const executedOn = classifyExecutionTarget(
     params.runtimeType,
     params.entry.model,
+    params.entry.provider,
   );
   return {
     taskKind: params.taskKind,

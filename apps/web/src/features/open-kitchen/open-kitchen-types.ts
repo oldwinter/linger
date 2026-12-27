@@ -65,6 +65,9 @@ export interface OpenKitchenSessionView {
   readonly canTakeOver: boolean;
   readonly interactive: boolean;
   readonly isolated: boolean;
+  readonly browserEnvId?: string;
+  readonly browserEnvName?: string;
+  readonly browserEnvColor?: string;
   readonly updatedAt: string;
   readonly errorMessage?: string;
   readonly takeoverCount?: number;
@@ -92,6 +95,39 @@ export interface CuaHumanTakeoverPreferences {
   readonly resumeDelaySeconds: CuaHumanTakeoverResumeDelaySeconds;
 }
 
+export interface CuaHumanTakeoverHintCapsule {
+  readonly capsuleId?: string;
+  readonly pauseId?: string;
+  readonly roomId?: string;
+  readonly agentId?: string;
+  readonly appBundleId?: string;
+  readonly appName?: string;
+  readonly windowTitlePattern?: string;
+  readonly summary?: string;
+  readonly sensitiveSkipped: boolean;
+  readonly createdAt?: string;
+  readonly expiresAt?: string;
+}
+
+export interface CuaHumanTakeoverCapsuleOutcome {
+  readonly pauseId?: string;
+  readonly roomId?: string;
+  readonly sensitiveSkipped: boolean;
+  readonly hasCapsule: boolean;
+  readonly updatedAt?: string;
+}
+
+export interface CuaTakeoverHintEntry {
+  readonly id: string;
+  readonly appBundleId: string;
+  readonly appName?: string;
+  readonly windowTitlePattern: string;
+  readonly conciseHint: string;
+  readonly createdAt: string;
+  readonly lastUsedAt: string;
+  readonly useCount: number;
+}
+
 export interface CuaHumanTakeoverRoomState {
   readonly status: CuaHumanTakeoverStatus;
   readonly paused: boolean;
@@ -101,6 +137,8 @@ export interface CuaHumanTakeoverRoomState {
   readonly remainingMs: number;
   readonly lastInputKind?: CuaHumanTakeoverInputKind;
   readonly activeOperations: number;
+  readonly pendingCapsule?: CuaHumanTakeoverHintCapsule;
+  readonly lastCapsuleOutcome?: CuaHumanTakeoverCapsuleOutcome;
 }
 
 export interface CuaHumanTakeoverState {
@@ -124,6 +162,8 @@ export interface CuaHumanTakeoverState {
   readonly listenerHealth?: CuaHumanTakeoverListenerHealth;
   readonly listenerDegraded?: boolean;
   readonly listenerDegradedReason?: string;
+  readonly pendingCapsule?: CuaHumanTakeoverHintCapsule;
+  readonly lastCapsuleOutcome?: CuaHumanTakeoverCapsuleOutcome;
   readonly pausedAt?: string;
   readonly updatedAt: string;
 }
@@ -173,6 +213,14 @@ export type OpenKitchenTakeoverInput =
       readonly reason?: "listener_unavailable";
       readonly faultStopToken?: string;
       readonly monitorGeneration?: number;
+    }
+  | {
+      readonly type: "human_takeover_hint_action";
+      readonly action: "remember" | "dismiss" | "list" | "delete" | "clear_all";
+      readonly capsuleId?: string;
+      readonly hintId?: string;
+      readonly roomId?: string;
+      readonly agentId?: string;
     };
 
 export interface OpenKitchenProfileSite {
@@ -183,7 +231,65 @@ export interface OpenKitchenProfileSite {
   readonly activeSession: boolean;
 }
 
+export type BrowserEnvironmentColor =
+  | "blue"
+  | "green"
+  | "orange"
+  | "red"
+  | "purple"
+  | "pink"
+  | "teal"
+  | "yellow";
+
+export interface BrowserEnvironment {
+  readonly id: string;
+  readonly name: string;
+  readonly color: BrowserEnvironmentColor | "neutral";
+  readonly isDefault: boolean;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface BrowserEnvironmentsSnapshot {
+  readonly defaultEnvId: string;
+  readonly environments: readonly BrowserEnvironment[];
+}
+
+export interface BrowserEnvActionResult {
+  readonly ok: boolean;
+  readonly environment?: BrowserEnvironment;
+  readonly snapshot?: BrowserEnvironmentsSnapshot;
+  readonly error?: string;
+  readonly code?: string;
+}
+
+export interface BrowserEnvCookieImportPreview {
+  readonly envId: string;
+  readonly domain: string;
+  readonly format: string;
+  readonly validCount: number;
+  readonly rejectedCount: number;
+  readonly rejectedDomains?: readonly string[];
+  readonly cookieNames?: readonly string[];
+  readonly canImport: boolean;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+}
+
+export interface BrowserEnvCookieImportResult {
+  readonly ok: boolean;
+  readonly envId?: string;
+  readonly domain?: string;
+  readonly format?: string;
+  readonly importedCount?: number;
+  readonly appliedLive?: boolean;
+  readonly profileSites?: OpenKitchenProfileSitesSnapshot;
+  readonly error?: string;
+  readonly code?: string;
+}
+
 export interface OpenKitchenProfileSitesSnapshot {
+  readonly envId?: string;
   readonly profileIsolated: boolean;
   readonly sites: readonly OpenKitchenProfileSite[];
 }
@@ -191,6 +297,8 @@ export interface OpenKitchenProfileSitesSnapshot {
 export interface OpenKitchenActionResult {
   readonly ok: boolean;
   readonly snapshot?: OpenKitchenSnapshot;
+  readonly hint?: CuaTakeoverHintEntry;
+  readonly hints?: readonly CuaTakeoverHintEntry[];
   readonly error?: string;
   readonly code?: string;
 }
@@ -219,9 +327,33 @@ export interface OpenKitchenBridgeApi {
     input: OpenKitchenTakeoverInput,
   ): Promise<OpenKitchenActionResult>;
   stopSession(sessionId: string): Promise<OpenKitchenActionResult>;
-  listProfileSites(): Promise<OpenKitchenProfileSitesSnapshot>;
-  clearSiteSession(domain: string): Promise<OpenKitchenProfileActionResult>;
-  clearAllSessions(): Promise<OpenKitchenProfileActionResult>;
+  listProfileSites(envId?: string): Promise<OpenKitchenProfileSitesSnapshot>;
+  clearSiteSession(
+    domain: string,
+    envId?: string,
+  ): Promise<OpenKitchenProfileActionResult>;
+  clearAllSessions(envId?: string): Promise<OpenKitchenProfileActionResult>;
+  listEnvironments?: () => Promise<BrowserEnvironmentsSnapshot>;
+  createEnvironment?: (input: {
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }) => Promise<BrowserEnvActionResult>;
+  updateEnvironment?: (input: {
+    readonly id: string;
+    readonly name: string;
+    readonly color: BrowserEnvironmentColor;
+  }) => Promise<BrowserEnvActionResult>;
+  deleteEnvironment?: (id: string) => Promise<BrowserEnvActionResult>;
+  previewCookieImport?: (input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }) => Promise<BrowserEnvCookieImportPreview>;
+  importCookies?: (input: {
+    readonly envId: string;
+    readonly domain: string;
+    readonly rawText: string;
+  }) => Promise<BrowserEnvCookieImportResult>;
 }
 
 export interface OptionalPacksBridgeApi {

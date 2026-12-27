@@ -182,6 +182,13 @@ type ModelInvokeRequest struct {
 	// managed local model (never empty/default or BYOK), decoupled from
 	// LocalEngine so PolyStrata BYOK endpoints work normally when LocalOnly=false.
 	LocalOnly bool
+	// OMLXCacheOff instructs Pi extensions to send X-oMLX-Cache: off on local
+	// oMLX requests (incognito/ephemeral chats and clean probes) so prefix
+	// cache blocks are neither read nor written.
+	OMLXCacheOff bool
+	// OMLXController optionally bridges a managed loopback oMLX backend for
+	// millisecond single-request abort when the invocation context is canceled.
+	OMLXController native.OMLXRequestController
 	// PiPromptExceedsContext checks an ambiguous rejection with the local
 	// model's tokenizer. It is only set for managed PolyStrata calls.
 	PiPromptExceedsContext func(ctx context.Context, instructions, input string) bool
@@ -678,7 +685,8 @@ func modelInvokeEnvironment(source map[string]string, scratch string) map[string
 	for key, value := range source {
 		upper := strings.ToUpper(key)
 		if strings.HasPrefix(upper, "LINGER_") ||
-			strings.HasPrefix(upper, "TEAMHUB_") || strings.HasPrefix(upper, "RUNNER_GATEWAY_") {
+			strings.HasPrefix(upper, "TEAMHUB_") || strings.HasPrefix(upper, "RUNNER_GATEWAY_") ||
+			upper == "TMPPREFIX" || upper == "CLAUDE_CODE_TMPDIR" {
 			continue
 		}
 		environment[key] = value
@@ -686,6 +694,7 @@ func modelInvokeEnvironment(source map[string]string, scratch string) map[string
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR", "CLAUDE_CODE_TMPDIR"} {
 		environment[key] = scratch
 	}
+	environment["TMPPREFIX"] = filepath.Join(scratch, "zsh")
 	return environment
 }
 

@@ -733,6 +733,7 @@ func TestOutboundQueueCleanupLeavesNoStreamEntries(t *testing.T) {
 }
 
 func TestWSWireSurvivesWebSocketPingUnderBackpressureAndCancelsWrite(t *testing.T) {
+	t.Parallel()
 	serverReady := make(chan *websocket.Conn, 1)
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

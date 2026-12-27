@@ -48,6 +48,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/selfupdate"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 func main() {
@@ -139,15 +140,22 @@ func main() {
 }
 
 type daemonArgs struct {
-	configPath    string
-	desktopSocket string
-	gatewayOnly   bool
+	configPath        string
+	desktopSocket     string
+	gatewayOnly       bool
+	standaloneGateway bool
 }
 
 func parseDaemonArgs(args []string) (daemonArgs, error) {
 	var parsed daemonArgs
 	for rest := args; len(rest) > 0; {
 		if rest[0] == "--gateway-only" {
+			parsed.gatewayOnly = true
+			rest = rest[1:]
+			continue
+		}
+		if rest[0] == "--standalone-gateway" {
+			parsed.standaloneGateway = true
 			parsed.gatewayOnly = true
 			rest = rest[1:]
 			continue
@@ -228,6 +236,8 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	standaloneGateway := computer.StandaloneGatewayOnly || parsed.standaloneGateway
+	gatewayOnlyBoot := parsed.gatewayOnly || standaloneGateway
 	absoluteConfig, err := filepath.Abs(parsed.configPath)
 	if err != nil {
 		return err
@@ -255,15 +265,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	operationTempBase := filepath.Join(computer.StateDirectory, "operation-tmp")
-	if removed, bytesFreed, err := localworkspace.PruneOperationTemps(operationTempBase, slog.Default()); err != nil {
-		return err
-	} else if removed > 0 {
-		slog.Info("pruned abandoned Operation temp directories", "removed", removed, "bytes_freed", bytesFreed)
-	}
 	runtimeHomeRoot := filepath.Join(computer.StateDirectory, "runtime-homes")
-	if _, err := localworkspace.PruneRuntimeHomes(runtimeHomeRoot, localworkspace.DefaultRuntimeHomePruneOptions(), slog.Default()); err != nil {
-		slog.Warn("runtime_homes.startup_prune_failed", "root", runtimeHomeRoot, "error", err)
-	}
 	native.ConfigureAntigravityHookTempBase(operationTempBase)
 	defer func() { _ = native.CloseAntigravitySharedHookEndpoint() }()
 	baseProviderEnvironment := runtimeProviderEnvironment(environment, computer.GatewayToken, computer.CodexAuthFile)
@@ -304,6 +306,7 @@ func run(args []string) (resultErr error) {
 		}
 	}
 	var localDaemon *daemon.Daemon
+	var activeDaemon atomic.Pointer[daemon.Daemon]
 	var controller *controlController
 	var localModelsTool *localmodels.Tool
 	if tool := computer.LocalModels; tool != nil {
@@ -368,8 +371,14 @@ func run(args []string) (resultErr error) {
 		WithPiSettingsSync:       withPiSettingsSync,
 		// The library publishes only from Act and Refresh, which the Daemon
 		// calls once it runs.
-		Publish:        func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
-		RuntimeChanged: requestRuntimeRefresh,
+		Publish: func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
+		BeforeModelTeardown: func() {
+			activeDaemon.Load().InvalidateRoomPrefixWarmups()
+		},
+		RuntimeChanged: func() {
+			activeDaemon.Load().InvalidateRoomPrefixWarmups()
+			requestRuntimeRefresh()
+		},
 		CatalogChanged: requestRuntimeRefresh,
 		OnModelUnloaded: func(modelID string) {
 			if fn := onLocalModelUnloaded.Load(); fn != nil {
@@ -470,14 +479,27 @@ func run(args []string) (resultErr error) {
 	if len(backfillRuntimes) > 0 {
 		initialOptions.Runtimes = initialRuntimes
 	}
-	// The monitor refreshes from what Discover found, not from the shaped
-	// result, so it gets the unshaped one.
-	rawDiscovered, err := terminalCache.Discover(context.Background(), initialOptions)
-	if err != nil {
-		return err
+	antigravityLKGCache := provider.NewAntigravityLKGCache(computer.StateDirectory)
+	var rawDiscovered provider.DiscoveryResult
+	if standaloneGateway {
+		// Standalone zero-DB gateway mode skips external agent CLI runtime
+		// discovery probes at startup for instant cold boot.
+		rawDiscovered = provider.DiscoveryResult{
+			Installations: make(map[string]provider.RuntimeDiagnostic),
+		}
+	} else {
+		// The monitor refreshes from what Discover found, not from the shaped
+		// result, so it gets the unshaped one.
+		rawDiscovered, err = terminalCache.Discover(context.Background(), initialOptions)
+		if err != nil {
+			return err
+		}
+		rawDiscovered = applyStartupAntigravityLKGCache(rawDiscovered, providerEnvironment, antigravityLKGCache)
 	}
 	discovered := shapeDiscovered(rawDiscovered)
-	discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
+	if !standaloneGateway {
+		discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
+	}
 	logRuntimeDiagnostics(discovered.Diagnostics)
 	diagnostics, err := provider.DiagnosticsJSON(provider.GatewayDiagnostics(discovered.Diagnostics))
 	if err != nil {
@@ -493,7 +515,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	views, err := lingercontext.OpenViewStore(
+	views, err := lingercontext.OpenViewStoreDeferredMaintenance(
 		filepath.Join(computer.StateDirectory, "context-views.sqlite"),
 		filepath.Join(computer.StateDirectory, "context-views"), nil,
 	)
@@ -598,7 +620,7 @@ func run(args []string) (resultErr error) {
 		}
 		return b.Close()
 	}
-	if !parsed.gatewayOnly {
+	if !gatewayOnlyBoot {
 		if err := ensureWebAccessBridge(); err != nil {
 			return err
 		}
@@ -755,7 +777,7 @@ func run(args []string) (resultErr error) {
 	if toolManager != nil && resolver.ToolGuide != "" {
 		warmupMCPServers = localtools.OpenWarmupComputerMCP
 	}
-	warmupPrefixFn = (&daemon.PrefixWarmupRunner{
+	prefixWarmupRunner := &daemon.PrefixWarmupRunner{
 		ContentURL: func() string {
 			if localDaemon == nil {
 				return ""
@@ -782,7 +804,8 @@ func run(args []string) (resultErr error) {
 		PinnedSkills:       pinnedMinimalSkills,
 		TempBase:           operationTempBase,
 		WarmupMCPServers:   warmupMCPServers,
-	}).Warmup
+	}
+	warmupPrefixFn = prefixWarmupRunner.Warmup
 	warmupOMLXPrefixFn = (&omlxPrefixWarmupRunner{
 		ContentURL: func() string {
 			if localDaemon == nil {
@@ -798,6 +821,16 @@ func run(args []string) (resultErr error) {
 		ToolGuide:            resolver.ToolGuide,
 		HostEnvironmentGuide: resolver.HostEnvironmentGuide,
 		TeamHubCLI:           teamhubBin != "",
+		WindowsGitBashPath:   resolvedGitBashPath,
+		WindowsGitBashReport: func() *bool {
+			if localDaemon == nil {
+				return nil
+			}
+			return localDaemon.WindowsGitBashReport()
+		},
+		ContextViewsDir:      filepath.Join(computer.StateDirectory, "context-views"),
+		DisableMicroPrefix:   !computer.UIFeatures.MicroPrefix,
+		PinnedSkills:         pinnedMinimalSkills,
 		TempBase:             operationTempBase,
 		HostTotalMemoryBytes: hostUnifiedBytes,
 		WarmupMCPServers:     warmupMCPServers,
@@ -835,6 +868,7 @@ func run(args []string) (resultErr error) {
 		)
 	}
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
+		activeDaemon.Load().InvalidateRoomPrefixWarmups()
 		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
 		probeStarted := time.Now()
@@ -995,21 +1029,27 @@ func run(args []string) (resultErr error) {
 	}
 	desktopBridgeSocket := normalizeDesktopBridgeSocketArg(parsed.desktopSocket)
 	initialDaemonMode := daemon.DaemonModeFull
-	if parsed.gatewayOnly {
+	if gatewayOnlyBoot {
 		initialDaemonMode = daemon.DaemonModeGatewayOnly
+	}
+	var controlPlane transport.ControlPlane
+	if !standaloneGateway && strings.TrimSpace(computer.GatewayURL) != "" {
+		controlPlane = transport.GatewayControlPlane{URL: computer.GatewayURL, BearerToken: computer.GatewayToken}
 	}
 	var modeChangeHook atomic.Pointer[func(string)]
 	localDaemon, err = daemon.New(daemon.Options{
-		InitialMode: initialDaemonMode,
+		InitialMode:           initialDaemonMode,
+		StandaloneGatewayOnly: standaloneGateway,
 		OnModeChange: func(mode string) {
 			if fn := modeChangeHook.Load(); fn != nil {
 				(*fn)(mode)
 			}
 		},
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
-		Runtimes:           runtimes,
-		EnabledRuntimes:    computer.EnabledRuntimes,
-		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
+		Runtimes:               runtimes,
+		EnabledRuntimes:        computer.EnabledRuntimes,
+		StartupBackfillPending: len(backfillRuntimes) > 0 && !parsed.gatewayOnly,
+		RuntimeDiagnostics:     diagnostics, WorkspaceGrants: encodedGrants,
 		WorkspaceGrantRoots:            workspaceGrants,
 		StateDirectory:                 computer.StateDirectory,
 		RuntimeHomeRoot:                filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -1031,7 +1071,7 @@ func run(args []string) (resultErr error) {
 		ModelInvokeUnready: func(runtimeType string) bool {
 			return runtimeType == "pi" && piCatalog.LibraryOnly()
 		},
-		ControlPlane:  transport.GatewayControlPlane{URL: computer.GatewayURL, BearerToken: computer.GatewayToken},
+		ControlPlane:  controlPlane,
 		IdentityStore: transport.IdentityFileStore{Path: filepath.Join(computer.StateDirectory, "daemon-identity.json")},
 		Executor: provider.Executor{
 			TempBase: operationTempBase, RuntimeHomeRoot: filepath.Join(computer.StateDirectory, "runtime-homes"),
@@ -1098,6 +1138,15 @@ func run(args []string) (resultErr error) {
 			return installed.ExecutablePath, installed.Version, installed.Environment, true, nil
 		},
 		PinnedMinimalSkills: pinnedMinimalSkills,
+		WarmupRoomPrefix:    prefixWarmupRunner.WarmupRoomPrefix,
+		ProbeRoomWarmupCapabilities: func(probeCtx context.Context, model string) localmodels.PolyStrataWarmupCapabilities {
+			baseURL, apiKey, ok := localModels.PolyStrataWarmupEndpoint(model)
+			if !ok {
+				return localmodels.PolyStrataWarmupCapabilities{}
+			}
+			return localmodels.ProbePolyStrataWarmupCapabilities(probeCtx, nil, baseURL, apiKey)
+		},
+		HostRAMBytes: localModels.HostRAMBytes,
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
@@ -1114,6 +1163,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	activeDaemon.Store(localDaemon)
 	defer registerDaemonIdleMemorySweeper(localDaemon)()
 	localDaemon.ReconcileAntigravityDiscoveryBeforeCatalog(discovered.Diagnostics)
 	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
@@ -1131,7 +1181,11 @@ func run(args []string) (resultErr error) {
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)
-	defer cancel()
+	var startupMaintenanceWG sync.WaitGroup
+	defer func() {
+		cancel()
+		startupMaintenanceWG.Wait()
+	}()
 	closeCLITools := localDaemon.LocalAiControl().ConfigureCLITools(ctx, terminalCache, currentProviderEnvironment, refreshDiagnostics)
 	defer closeCLITools()
 	kitUpdater := buildDaemonKitUpdater(
@@ -1151,9 +1205,10 @@ func run(args []string) (resultErr error) {
 	defer kitUpdater.Close()
 	localDaemon.SetLocalModelsKitUpdater(kitUpdater)
 	// The Desktop app ships and updates its Daemon; an upgrade request only
-	// shows as the upgrade-required Gateway state.
+	// shows as the upgrade-required Gateway state. Standalone gateway mode has
+	// no TeamHub control plane to drive self-updates.
 	var updates *selfupdate.Manager
-	if computer.Desktop == nil {
+	if computer.Desktop == nil && !standaloneGateway {
 		var stager selfupdate.Stager = selfupdate.ScriptStager{}
 		if runtime.GOOS == "windows" {
 			stager = selfupdate.WindowsStager{}
@@ -1168,7 +1223,13 @@ func run(args []string) (resultErr error) {
 	controller = &controlController{
 		healthRefresh:       make(chan struct{}, 1),
 		manualHealthRefresh: make(chan struct{}, 1),
-		daemon:              localDaemon, assignments: assignmentStore, diagnostics: discovered.Diagnostics,
+		onManualRefresh: func() {
+			select {
+			case runtimeRefreshTarget <- "antigravity":
+			default:
+			}
+		},
+		daemon: localDaemon, assignments: assignmentStore, diagnostics: discovered.Diagnostics,
 		health:   runtimeHealthByIdentity(discovered.Diagnostics),
 		services: managedServices, computerID: computer.ComputerID,
 		launchNonce: os.Getenv("LINGER_DAEMON_LAUNCH_NONCE"), cancel: cancel,
@@ -1190,6 +1251,7 @@ func run(args []string) (resultErr error) {
 		localModelsDir,
 		localSpeech,
 		localTts,
+		localDaemon.LocalMedia(),
 	)
 	if unifiedGateway != nil {
 		defer func() {
@@ -1304,6 +1366,7 @@ func run(args []string) (resultErr error) {
 				MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 				QuotaCooldown:  localDaemon.QuotaCooldown(),
 				HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
+				CatalogLKGCache:               antigravityLKGCache,
 				Refresh:                       runtimeRefresh,
 				RefreshRuntime:                runtimeRefreshTarget,
 				CheckCredentials:              startAntigravityCredentialCheckChannel(subCtx, currentProviderEnvironment),
@@ -1314,6 +1377,11 @@ func run(args []string) (resultErr error) {
 				OnCatalogObserved:             inventory.reconcileOffered,
 				OnChanged: func(next provider.DiscoveryResult) error {
 					return applyDiscovered(subCtx, next)
+				},
+				OnBackfillComplete: func() {
+					if err := localDaemon.CompleteStartupBackfill(subCtx); err != nil {
+						slog.Warn("Runtime diagnostic backfill completion publish failed", "error", err)
+					}
 				},
 				OnError: func(err error) {
 					slog.Warn("Runtime diagnostic refresh failed", "error", err)
@@ -1391,6 +1459,8 @@ func run(args []string) (resultErr error) {
 	}
 	defer closeControlServer()
 	storageManager.StartHistoryReclaimAutoHygiene(ctx)
+	storageManager.StartDropWatcher(ctx)
+	defer storageManager.StopDropWatcher()
 	if toolManager != nil {
 		unregisterNativeHost, regErr := toolManager.RegisterBrowserNativeHost()
 		if regErr != nil {
@@ -1404,8 +1474,25 @@ func run(args []string) (resultErr error) {
 		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
 	}, controller.InterruptForUpdate)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
+	handleRuntimeProxyUpdate := func(override computerconfig.RuntimeProxyOverride) {
+		if airgap.Enabled() {
+			computerconfig.ClearRuntimeProxyOverride()
+			return
+		}
+		computerconfig.SetRuntimeProxyOverride(override)
+		slog.Info("desktop_bridge.runtime_proxy_updated",
+			"https_proxy", computerconfig.SanitizeProxyURLForLog(override.HTTPSProxy),
+			"http_proxy", computerconfig.SanitizeProxyURLForLog(override.HTTPProxy),
+			"has_no_proxy", strings.TrimSpace(override.NoProxy) != "",
+		)
+		select {
+		case runtimeRefreshTarget <- "antigravity":
+		default:
+		}
+	}
 	desktopStatusSrc := newDaemonDesktopStatusSource(localDaemon, unifiedGateway, localModels, localSpeech, localTts, herdrAwake)
 	if desktopBridgeServer != nil {
+		desktopBridgeServer.SetRuntimeProxyUpdateHandler(handleRuntimeProxyUpdate)
 		desktopBridgeServer.onPrepareShutdown = func(stopManagedServices bool) {
 			if stopManagedServices {
 				controller.stopManagedServices.Store(true)
@@ -1416,6 +1503,7 @@ func run(args []string) (resultErr error) {
 		}
 		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
 	} else if desktop != nil {
+		desktop.onRuntimeProxyUpdate = handleRuntimeProxyUpdate
 		desktop.onPrepareShutdown = func(stopManagedServices bool) {
 			if stopManagedServices {
 				controller.stopManagedServices.Store(true)
@@ -1424,6 +1512,14 @@ func run(args []string) (resultErr error) {
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, desktopStatusSrc, desktopStatusInterval)
 	}
+	// Run non-blocking startup disk/DB maintenance AFTER desktopBridgeServer.Start()
+	// so heavy pruning or SQLite VACUUM never delays Desktop Bridge socket binding
+	// past Desktop's SPAWN_SOCKET_CONNECT_TIMEOUT_MS.
+	startupMaintenanceWG.Add(1)
+	go func() {
+		defer startupMaintenanceWG.Done()
+		runDeferredStartupMaintenance(ctx, operationTempBase, runtimeHomeRoot, views)
+	}()
 	inventory.start(ctx, localDaemon)
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
 	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
@@ -1508,6 +1604,7 @@ type controlController struct {
 	health              map[healthIdentity]provider.RuntimeHealth
 	healthRefresh       chan struct{}
 	manualHealthRefresh chan struct{}
+	onManualRefresh     func()
 	healthUpdated       func([]provider.RuntimeDiagnostic)
 	daemon              *daemon.Daemon
 	assignments         assignment.Store
@@ -1539,11 +1636,12 @@ func (c *controlController) Status(ctx context.Context) (map[string]any, error) 
 	}
 	result := map[string]any{
 		"pid": os.Getpid(), "computer_id": c.computerID, "state": "running", "daemon_version": transport.ReleaseVersion,
-		"daemon_mode":    c.daemon.DaemonMode(),
-		"gateway_state":  c.daemon.GatewayState(),
-		"reconciled":     c.daemon.Reconciled(),
-		"draining":       c.daemon.IsDraining(),
-		"active_runners": activeRunners, "active_operations": c.daemon.ActiveOperationCount(),
+		"daemon_mode":             c.daemon.DaemonMode(),
+		"standalone_gateway_only": c.daemon.StandaloneGatewayOnly(),
+		"gateway_state":           c.daemon.GatewayState(),
+		"reconciled":              c.daemon.Reconciled(),
+		"draining":                c.daemon.IsDraining(),
+		"active_runners":          activeRunners, "active_operations": c.daemon.ActiveOperationCount(),
 		"active_model_invokes": c.daemon.ActiveModelInvokeCount(),
 	}
 	if health := c.healthSnapshot(); len(health) > 0 {
@@ -1569,7 +1667,14 @@ func (c *controlController) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
 }
 
 func (c *controlController) Runtimes(context.Context) (any, error) {
-	return c.diagnosticsSnapshot(), nil
+	diagnostics := c.diagnosticsSnapshot()
+	for i := range diagnostics {
+		if h := diagnostics[i].Health; h != nil {
+			projected := c.daemon.ProjectRuntimeHealth(*h)
+			diagnostics[i].Health = &projected
+		}
+	}
+	return diagnostics, nil
 }
 
 func (c *controlController) RecheckRuntimeHealth(context.Context) (map[string]any, error) {
@@ -1579,6 +1684,9 @@ func (c *controlController) RecheckRuntimeHealth(context.Context) (map[string]an
 	select {
 	case c.manualHealthRefresh <- struct{}{}:
 	default:
+	}
+	if c.onManualRefresh != nil {
+		c.onManualRefresh()
 	}
 	return map[string]any{"queued": true, "outbound_messages": false}, nil
 }
@@ -2520,11 +2628,60 @@ func withBundledWindowsRuntimeDir(env map[string]string, executablePath, goos st
 // environment also starts detached jobs that can outlive Desktop's relay.
 func agentRuntimeEnvironment(base map[string]string, stateDir string) map[string]string {
 	env := localmodels.OverlayEnvironment(base, stateDir)
+	probeCtx := context.Background()
+	computerconfig.StripDeadLoopbackProxyFromEnv(probeCtx, env)
 	// Some clients prefer lowercase variables even when their value is empty.
-	for name, proxy := range computerconfig.RuntimeProxyEnvironment() {
+	for name, proxy := range computerconfig.ResolveHealthyRuntimeProxyEnvironment(probeCtx) {
 		setEnvFold(env, name, proxy)
 	}
 	return env
+}
+
+func runDeferredStartupMaintenance(ctx context.Context, operationTempBase, runtimeHomeRoot string, views *lingercontext.ViewStore) {
+	if ctx.Err() != nil {
+		return
+	}
+	if removed, bytesFreed, err := localworkspace.PruneOperationTempsContext(ctx, operationTempBase, slog.Default()); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("operation_temps.startup_prune_failed", "base", operationTempBase, "error", err)
+		}
+	} else if removed > 0 {
+		slog.Info("pruned abandoned Operation temp directories", "removed", removed, "bytes_freed", bytesFreed)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if _, err := localworkspace.PruneRuntimeHomesContext(ctx, runtimeHomeRoot, localworkspace.DefaultRuntimeHomePruneOptions(), slog.Default()); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("runtime_homes.startup_prune_failed", "root", runtimeHomeRoot, "error", err)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	views.RunStartupMaintenance(ctx)
+}
+
+func applyStartupAntigravityLKGCache(discovered provider.DiscoveryResult, env map[string]string, cache *provider.AntigravityLKGCache) provider.DiscoveryResult {
+	if cache == nil {
+		return discovered
+	}
+	idx := slices.IndexFunc(discovered.Diagnostics, func(d provider.RuntimeDiagnostic) bool {
+		return d.Type == "antigravity"
+	})
+	if idx < 0 {
+		return discovered
+	}
+	updated, applied := cache.ReconcileAntigravityDiagnostic(discovered.Diagnostics[idx], env, "")
+	if !applied {
+		return discovered
+	}
+	diagnostics := slices.Clone(discovered.Diagnostics)
+	diagnostics[idx] = updated
+	return provider.DiscoveryResult{
+		Diagnostics:   diagnostics,
+		Installations: provider.InstallationsFromDiagnostics(diagnostics),
+	}
 }
 
 func runtimeProviderEnvironment(source map[string]string, gatewayToken, codexAuthFile string) map[string]string {

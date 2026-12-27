@@ -18,6 +18,7 @@ import { sessionPath } from "../../src/memory/session-source.js";
 import { memoryFilePath } from "../../src/memory/paths.js";
 import { filesystemMemoryTaskState } from "../../src/memory/task-state.js";
 import type { MemoryScheduleConfig } from "../../src/memory/config.js";
+import { deferred } from "./deferred.js";
 import { SessionTriggerFixture } from "./scheduler-state-fixture.js";
 
 const config: MemoryScheduleConfig = {
@@ -913,6 +914,65 @@ describe("source-triggered Sessionly", () => {
     expect(store.pending.size).toBe(0);
   });
 
+  it.each(["success", "failure"])(
+    "keeps a new recording version through an older run's %s at the same source time",
+    async (outcome) => {
+      const v1 = {
+        ...target(),
+        recordingId: "capture_busy",
+        version: "v1:hash",
+      };
+      const v2 = { ...v1, version: "v2:hash" };
+      const key = sessionTriggerTargetKey(v1);
+      const started = deferred();
+      const release = deferred();
+      const periods: string[] = [];
+      const monitor = new SessionTriggerMonitor(
+        root,
+        store,
+        async (_, period) => {
+          periods.push(period);
+          if (period === key + ":" + v1.version) {
+            started.resolve();
+            await release.promise;
+            if (outcome === "failure") throw new Error("old recording failed");
+            await complete(v1);
+          }
+        },
+        async () => [v1],
+      );
+      await monitor.enqueueRecording(v1, at("10:00:00"));
+      await monitor.poll(at("10:00:00"));
+      await started.promise;
+      const prepare = vi.fn(async () => "enqueue" as const);
+      try {
+        expect(
+          await monitor.enqueueRecording(v2, at("10:00:05"), prepare),
+        ).toBe("enqueued");
+        expect(
+          await monitor.enqueueRecording(v1, at("10:00:06"), prepare),
+        ).toBe("running");
+        expect(
+          await monitor.enqueueRecording(v2, at("10:00:07"), prepare),
+        ).toBe("running");
+        expect(prepare).not.toHaveBeenCalled();
+        expect(store.pending.get(key)?.target.version).toBe(v2.version);
+      } finally {
+        release.resolve();
+        await monitor.idle();
+      }
+      expect(store.pending.get(key)).toEqual({
+        target: v2,
+        attempts: 0,
+        nextAttemptAt: at("10:00:05").toISOString(),
+      });
+      await monitor.poll(at("10:00:10"));
+      await monitor.idle();
+      expect(periods).toEqual([key + ":v1:hash", key + ":v2:hash"]);
+      expect(store.pending.size).toBe(0);
+    },
+  );
+
   it("aborts enqueue without persisting when prepare reports summary already ready", async () => {
     const capture: SessionTriggerTarget = {
       ...target("10:00"),
@@ -995,6 +1055,93 @@ describe("source-triggered Sessionly", () => {
     await monitor.poll(at("10:00:10"));
     await monitor.idle();
     expect(run).toHaveBeenCalledTimes(1);
+    expect(store.pending.size).toBe(0);
+  });
+
+  it("serializes poll dispatch through keyLane so concurrent enqueueRecording is never overwritten or dropped by stale pending v1", async () => {
+    const v1: SessionTriggerTarget = {
+      ...target("09:50", "msg_v1"),
+      recordingId: "capture_race_v1_v2",
+      version: "v1:hash",
+    };
+    const v2: SessionTriggerTarget = {
+      ...target("10:00", "msg_v2"),
+      recordingId: "capture_race_v1_v2",
+      version: "v2:hash",
+    };
+    const key = sessionTriggerTargetKey(v1);
+    store.cursor = {
+      activatedAt: at("09:00:00").toISOString(),
+      scannedAt: at("09:55:00").toISOString(),
+    };
+    store.pending.set(key, {
+      target: v1,
+      attempts: 1,
+      nextAttemptAt: at("09:55:00").toISOString(),
+      started: false,
+    });
+
+    const saveOrder: Array<{
+      version: string;
+      attempts: number;
+      started?: boolean;
+    }> = [];
+    const originalSave = store.savePending.bind(store);
+    vi.spyOn(store, "savePending").mockImplementation(async (k, pending) => {
+      saveOrder.push({
+        version: pending.target.version,
+        attempts: pending.attempts,
+        started: pending.started,
+      });
+      await originalSave(k, pending);
+    });
+
+    let prepareEntered!: () => void;
+    const onPrepareEntered = new Promise<void>((resolve) => {
+      prepareEntered = resolve;
+    });
+    let releasePrepare!: () => void;
+    const prepareGate = new Promise<void>((resolve) => {
+      releasePrepare = resolve;
+    });
+
+    const executedVersions: string[] = [];
+    const run = vi.fn(async (_input, period) => {
+      executedVersions.push(period);
+    });
+    const monitor = new SessionTriggerMonitor(root, store, run, async () => []);
+
+    // Start enqueueRecording(v2) which enters #keyLane(key) and suspends inside prepare().
+    const enqueuePromise = monitor.enqueueRecording(
+      v2,
+      at("10:00:05"),
+      async () => {
+        prepareEntered();
+        await prepareGate;
+        return "enqueue";
+      },
+    );
+    await onPrepareEntered;
+
+    // While enqueueRecording(v2) holds #keyLane(key), poll() fires at 10:00:00 (when v1 was due, v2 is at 10:00:05).
+    const pollPromise = monitor.poll(at("10:00:00"));
+    await Promise.resolve();
+    releasePrepare();
+    await Promise.all([enqueuePromise, pollPromise]);
+    await monitor.idle();
+
+    // v1 must never have executed, overwritten v2, or deleted the key.
+    expect(executedVersions).toEqual([]);
+    expect(saveOrder).toEqual([
+      { version: "v2:hash", attempts: 0, started: undefined },
+    ]);
+    expect(store.pending.get(key)?.target.version).toBe("v2:hash");
+    expect(store.pending.get(key)?.attempts).toBe(0);
+
+    // At 10:00:05, poll() runs v2 cleanly.
+    await monitor.poll(at("10:00:05"));
+    await monitor.idle();
+    expect(executedVersions).toEqual([`${key}:v2:hash`]);
     expect(store.pending.size).toBe(0);
   });
 });

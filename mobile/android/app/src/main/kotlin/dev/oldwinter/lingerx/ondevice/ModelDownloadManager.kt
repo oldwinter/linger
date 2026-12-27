@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import dev.oldwinter.lingerx.core.WorldRadioUrlGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +21,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
@@ -130,6 +133,9 @@ data class DownloadPreflightResult(
     val wifiBlocked: Boolean = false,
     val batteryOk: Boolean = true,
     val thermalOk: Boolean = true,
+    val ramOk: Boolean = true,
+    val ufsTier: UfsReadSpeedTier = UfsReadSpeedTier.UNTESTED,
+    val recommendedAlternativeModelId: String? = null,
 )
 
 @Serializable
@@ -164,6 +170,7 @@ class OnDeviceModelStorage(
     private val modelsRootDir: File,
     private val availableStorageProvider: () -> Long = { defaultAvailableStorageBytes(modelsRootDir) },
     private val enforceTwoGiBHeadroom: Boolean = true,
+    private val allowLoopbackHttpForTest: Boolean = false,
 ) {
     private val importedDir: File = File(modelsRootDir, "imported")
     private val bundlesDir: File = File(modelsRootDir, "bundles")
@@ -406,21 +413,25 @@ class OnDeviceModelStorage(
         val remaining = remainingBytesFor(spec)
         val avail = availableStorageBytes()
         val minHeadroom = if (enforceTwoGiBHeadroom) policy.minAbsoluteHeadroomBytes else MIN_LEGACY_HEADROOM_BYTES
-        val requiredFree = if (remaining > 0L) {
-            maxOf(remaining * policy.remainingMultiplier, minHeadroom)
-        } else {
-            0L
+        val requiredFree = when {
+            remaining <= 0L -> 0L
+            spec.minRequiredFreeStorageBytes > 0L ->
+                maxOf(spec.minRequiredFreeStorageBytes, remaining + minHeadroom)
+            else ->
+                maxOf(remaining * policy.remainingMultiplier, minHeadroom)
         }
 
-        val ufsAdvisory = if (
-            spec.requiresFastUfs &&
-            hardware.ufsSequentialReadMbPerSec > 0.0 &&
-            hardware.ufsSequentialReadMbPerSec < RECOMMENDED_FAST_UFS_MB_PER_SEC
-        ) {
-            "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s) is below recommended ${RECOMMENDED_FAST_UFS_MB_PER_SEC.toInt()} MB/s for MoE streaming."
-        } else {
-            null
-        }
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
 
         val storageOk = avail == Long.MAX_VALUE || requiredFree <= 0L || avail >= requiredFree
         val wifiBlocked = policy.wifiOnly && isMeteredNetwork
@@ -431,8 +442,18 @@ class OnDeviceModelStorage(
         val blockReason = when {
             spec.comingSoon ->
                 spec.comingSoonNote.ifBlank { "${spec.displayName} is not yet available for download." }
-            !storageOk ->
-                "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
+            ramBlocked ->
+                "${spec.displayName} requires at least 12 GB RAM (this device has ${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB). Use Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID}) instead."
+            !storageOk -> {
+                val neededGb = (requiredFree + (1024L * 1024L * 1024L - 1L)) / (1024L * 1024L * 1024L)
+                if (spec.minRequiredFreeStorageBytes >= OnDeviceModelCatalog.QWEN4_35B_MIN_FREE_STORAGE_BYTES) {
+                    "Not enough free storage on device for ${spec.displayName} (requires >= $neededGb GB free)."
+                } else {
+                    "Not enough free storage on device for ${spec.displayName} (need ${requiredFree / (1024L * 1024L)} MB free)."
+                }
+            }
             !batteryOk ->
                 "Battery is low (${hardware.batteryPercent}%); connect a charger to download large models."
             !thermalOk ->
@@ -452,7 +473,70 @@ class OnDeviceModelStorage(
             wifiBlocked = wifiBlocked,
             batteryOk = batteryOk,
             thermalOk = thermalOk,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
         )
+    }
+
+    /**
+     * Evaluates runtime launch preflight for a downloaded model (RAM tier gate & UFS speed warning)
+     * without re-requiring download storage headroom that was already consumed by the downloaded files.
+     */
+    fun evaluateLaunchPreflight(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+    ): DownloadPreflightResult {
+        val avail = availableStorageBytes()
+        val ufsTier = hardware.ufsReadSpeedTier
+        val ufsAdvisory = buildUfsAdvisory(spec, hardware, ufsTier)
+        val forbiddenQuant = !spec.isImported && (
+            OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.quantization) ||
+                OnDeviceModelCatalog.isForbiddenSilentDowngradeQuant(spec.fileName)
+            )
+        val isQwen435b = spec.modelFamilyHint.equals("qwen4", ignoreCase = true) ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q4_ID ||
+            spec.id == OnDeviceModelCatalog.QWEN4_35B_Q3K_STORAGE_SAVER_ID
+        val ramBlocked = isQwen435b && hardware.isLowRam8GbClass
+        val recommendedAlt = if (ramBlocked) OnDeviceModelCatalog.SPARK_X2_6_4B_ID else null
+        val blockReason = when {
+            forbiddenQuant ->
+                "Quantization '${spec.quantization}' for ${spec.displayName} is blocked by LingerX quality policy (silent Q2/IQ2 downgrade is forbidden)."
+            ramBlocked ->
+                "${spec.displayName} is blocked on 8 GB devices (${String.format(Locale.US, "%.1f", hardware.totalRamGb)} GB RAM). Recommended model: Spark-X2.6-4B (${OnDeviceModelCatalog.SPARK_X2_6_4B_ID})."
+            else -> null
+        }
+        return DownloadPreflightResult(
+            allowed = blockReason == null,
+            requiredFreeBytes = 0L,
+            availableFreeBytes = avail,
+            blockReason = blockReason,
+            ufsAdvisory = ufsAdvisory,
+            storageOk = true,
+            wifiBlocked = false,
+            batteryOk = true,
+            thermalOk = true,
+            ramOk = !ramBlocked,
+            ufsTier = ufsTier,
+            recommendedAlternativeModelId = recommendedAlt,
+        )
+    }
+
+    private fun buildUfsAdvisory(
+        spec: OnDeviceModelSpec,
+        hardware: DeviceHardwareProfile,
+        ufsTier: UfsReadSpeedTier,
+    ): String? {
+        if (!spec.requiresFastUfs) return null
+        return when (ufsTier) {
+            UfsReadSpeedTier.FAST_UFS4 -> null
+            UfsReadSpeedTier.GOOD_UFS3 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, UFS 3.x tier) is below UFS 4.0 (${UfsReadSpeedTier.UFS4_MIN_MB_PER_SEC.toInt()} MB/s); MoE streaming throughput will be moderately reduced."
+            UfsReadSpeedTier.SLOW_UFS2 ->
+                "Storage sequential read speed (${hardware.ufsSequentialReadMbPerSec.toInt()} MB/s, slow UFS tier) is below recommended ${UfsReadSpeedTier.UFS3_MIN_MB_PER_SEC.toInt()} MB/s for MoE streaming."
+            UfsReadSpeedTier.UNTESTED ->
+                "Storage sequential read speed has not been benchmarked yet; run the UFS read benchmark before streaming large MoE models."
+        }
     }
 
     fun totalDiskUsageBytes(): Long {
@@ -716,9 +800,10 @@ class OnDeviceModelStorage(
         tracker: SteadyDownloadTracker,
         onProgress: (ModelDownloadProgress) -> Unit,
     ): String {
-        require(urlStr.startsWith("https://") || urlStr.startsWith("http://127.0.0.1")) {
-            "Model download URL must use HTTPS"
-        }
+        val validatedStartUri = validateDownloadUrl(
+            rawUrl = urlStr,
+            allowLoopbackHttpForTest = allowLoopbackHttpForTest,
+        )
         if (!isValidSha256Hex(artifact.sha256)) {
             throw IOException(
                 "Missing or invalid expected SHA-256 checksum for ${artifact.fileName}; refusing unverified remote download.",
@@ -752,7 +837,7 @@ class OnDeviceModelStorage(
 
         var conn: HttpURLConnection? = null
         try {
-            conn = openFollowingRedirects(urlStr, existingBytes, ifRangeToken)
+            conn = openFollowingRedirects(validatedStartUri.toASCIIString(), existingBytes, ifRangeToken)
             val code = conn.responseCode
             val responseEtag = conn.getHeaderField("ETag")?.trim().orEmpty()
             val responseLastMod = conn.getHeaderField("Last-Modified")?.trim().orEmpty()
@@ -1274,36 +1359,62 @@ class OnDeviceModelStorage(
         rangeOffset: Long,
         ifRangeToken: String?,
     ): HttpURLConnection {
-        var current = startUrl
-        repeat(MAX_REDIRECTS) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "LingerX-Android-OnDevice/2.0")
-                setRequestProperty("Accept", "application/octet-stream, */*")
-                if (rangeOffset > 0L) {
-                    setRequestProperty("Range", "bytes=$rangeOffset-")
-                    if (!ifRangeToken.isNullOrBlank()) {
-                        setRequestProperty("If-Range", ifRangeToken)
+        var currentUri = validateDownloadUrl(startUrl, allowLoopbackHttpForTest = allowLoopbackHttpForTest)
+        var hopAllowLoopbackHttp = allowLoopbackHttpForTest &&
+            !currentUri.scheme.equals("https", ignoreCase = true)
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            if (currentUri.scheme.equals("https", ignoreCase = true)) {
+                hopAllowLoopbackHttp = false
+            }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(currentUri.toASCIIString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "LingerX-Android-OnDevice/2.0")
+                    setRequestProperty("Accept", "application/octet-stream, */*")
+                    if (rangeOffset > 0L) {
+                        setRequestProperty("Range", "bytes=$rangeOffset-")
+                        if (!ifRangeToken.isNullOrBlank()) {
+                            setRequestProperty("If-Range", ifRangeToken)
+                        }
                     }
                 }
-            }
-            val code = conn.responseCode
-            if (code in setOf(301, 302, 303, 307, 308)) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IOException("Redirect response missing Location header")
+                val code = conn.responseCode
+                if (code in setOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    conn.disconnect()
+                    conn = null
+                    if (hop >= MAX_REDIRECTS) {
+                        throw IOException("Too many redirects while downloading model")
+                    }
+                    if (location.isNullOrBlank()) {
+                        throw IOException("Redirect response missing Location header")
+                    }
+                    val resolvedUri = try {
+                        resolveRedirectUri(currentUri, location)
+                    } catch (err: IllegalArgumentException) {
+                        throw IOException("Refusing insecure redirect with invalid Location header", err)
+                    }
+                    currentUri = try {
+                        validateDownloadUrl(
+                            rawUrl = resolvedUri.toASCIIString(),
+                            allowLoopbackHttpForTest = hopAllowLoopbackHttp,
+                        )
+                    } catch (err: IOException) {
+                        throw IOException(
+                            "Refusing insecure redirect to ${resolvedUri.toASCIIString()}: ${err.message}",
+                            err,
+                        )
+                    }
+                } else {
+                    return conn
                 }
-                val resolved = URL(URL(current), location).toString()
-                if (!resolved.startsWith("https://") && !resolved.startsWith("http://127.0.0.1")) {
-                    throw IOException("Refusing insecure redirect to $resolved")
-                }
-                current = resolved
-            } else {
-                return conn
+            } catch (err: Throwable) {
+                conn?.disconnect()
+                throw err
             }
         }
         throw IOException("Too many redirects while downloading model")
@@ -1320,6 +1431,111 @@ class OnDeviceModelStorage(
         private const val RECOMMENDED_FAST_UFS_MB_PER_SEC = 1500.0
         private val SUPPORTED_IMPORT_EXTENSIONS = setOf("litertlm", "task", "gguf")
         private val SHARD_SUFFIX_REGEX = Regex("-(\\d{5})-of-(\\d{5})\\.gguf$", RegexOption.IGNORE_CASE)
+
+        /**
+         * Resolves a redirect `Location` reference against [base] per RFC 3986 §5.2.2.
+         *
+         * Java's [URI.resolve] drops the last path segment when resolving query-only references
+         * (e.g. `https://cdn.example.com/models/model.gguf` + `?download=1` becomes
+         * `https://cdn.example.com/models/?download=1`), so `?query` and `#fragment` relative
+         * references preserve [base]'s scheme, raw authority, and raw path explicitly.
+         */
+        internal fun resolveRedirectUri(base: URI, location: String): URI {
+            val trimmed = location.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Redirect Location header is empty")
+            }
+            if (trimmed.startsWith("?") || trimmed.startsWith("#")) {
+                val scheme = base.scheme
+                    ?: throw IllegalArgumentException("Base redirect URI is missing scheme")
+                val rawAuthority = base.rawAuthority
+                    ?: throw IllegalArgumentException("Base redirect URI is missing authority")
+                val rawPath = base.rawPath.orEmpty()
+                val assembled = if (trimmed.startsWith("?")) {
+                    "$scheme://$rawAuthority$rawPath$trimmed"
+                } else {
+                    val querySuffix = base.rawQuery?.let { "?$it" }.orEmpty()
+                    "$scheme://$rawAuthority$rawPath$querySuffix$trimmed"
+                }
+                return try {
+                    URI(assembled)
+                } catch (err: URISyntaxException) {
+                    throw IllegalArgumentException("Malformed relative redirect URI", err)
+                }
+            }
+            return base.resolve(trimmed)
+        }
+
+        /**
+         * Strictly validates a model download URL using both [URI] and [URL] parsing plus
+         * offline syntactic host/IP validation (zero DNS lookups):
+         * - Rejects malformed URLs, control/backslash characters, missing hosts, invalid ports,
+         *   percent-encoded authorities, and any embedded `userInfo` credentials (including `@`
+         *   authority confusion tricks).
+         * - Allows `https` ONLY for public hosts (rejecting private/loopback/CGNAT/link-local/
+         *   metadata/multicast/reserved numeric IPv4 literals, non-canonical numeric IPv4 forms,
+         *   ULA/link-local/unspecified/loopback/IPv4-mapped/IPv4-compatible/NAT64 IPv6 literals,
+         *   and local/internal/metadata hostnames).
+         * - Allows plaintext `http` ONLY when [allowLoopbackHttpForTest] is true AND `host == "127.0.0.1"`.
+         */
+        internal fun validateDownloadUrl(
+            rawUrl: String,
+            allowLoopbackHttpForTest: Boolean = false,
+        ): URI {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) {
+                throw IOException("Model download URL is empty")
+            }
+            for (ch in trimmed) {
+                if (ch.code <= 0x20 || ch.code == 0x7f || ch == '\\') {
+                    throw IOException("Model download URL contains invalid characters")
+                }
+            }
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+                ?: throw IOException("Malformed model download URL")
+            val rawAuthority = uri.rawAuthority.orEmpty()
+            if (uri.userInfo != null || uri.rawUserInfo != null || rawAuthority.contains('@')) {
+                throw IOException("Model download URL must not contain userInfo credentials")
+            }
+            if (rawAuthority.contains('%')) {
+                throw IOException("Model download URL authority must not contain percent-encoding or zone IDs")
+            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            if (host.isEmpty()) {
+                throw IOException("Model download URL is missing a valid host")
+            }
+            if (uri.port != -1 && uri.port !in 1..65535) {
+                throw IOException("Model download URL has an invalid port")
+            }
+            val parsedUrl = runCatching { URL(uri.toASCIIString()) }.getOrNull()
+                ?: throw IOException("Malformed model download URL")
+            if (parsedUrl.userInfo != null ||
+                !parsedUrl.protocol.equals(scheme, ignoreCase = true) ||
+                !parsedUrl.host.equals(host, ignoreCase = true)
+            ) {
+                throw IOException("Model download URL failed strict URI/URL consistency check")
+            }
+            when (scheme) {
+                "https" -> {
+                    val trimmedHost = host.trimEnd('.')
+                    if (trimmedHost == "invalid" ||
+                        trimmedHost.endsWith(".invalid") ||
+                        !WorldRadioUrlGuard.isPublicHostSyntax(host)
+                    ) {
+                        throw IOException("Model download URL must target a public host")
+                    }
+                    return uri
+                }
+                "http" -> {
+                    if (allowLoopbackHttpForTest && host == "127.0.0.1") {
+                        return uri
+                    }
+                    throw IOException("Model download URL must use HTTPS")
+                }
+                else -> throw IOException("Unsupported model download URL scheme: $scheme")
+            }
+        }
 
         fun isActiveNetworkMetered(context: Context): Boolean = runCatching {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

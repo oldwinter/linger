@@ -242,6 +242,9 @@ else process.exit(1);`;
         content: `export const fixture = ${JSON.stringify(name)};\n`,
       })),
       ...teamhubEntries(version, options.legacy, launcherBytes),
+      ...(!options.legacy
+        ? [{ name: "installer/linger-computer.ps1", content: "template" }]
+        : []),
     ];
     const next = {} as Release;
     const paths: string[] = [];
@@ -571,6 +574,9 @@ describe("Windows installer trust boundary", () => {
     const { paths: good } = await f.publish("1.0.0");
     const staged = path.join(f.root, "staged");
     const extracted = await extractWindowsBundle(good, staged, privatePlatform);
+    await expect(
+      readFile(path.join(staged, "installer/linger-computer.ps1")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
     const checkFiles = vi.fn(async (files: string[]) => {
       for (const file of files) await privatePlatform.check(file, "file");
     });

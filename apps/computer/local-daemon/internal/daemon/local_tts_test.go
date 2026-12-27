@@ -39,6 +39,7 @@ func (f *fakeLocalTtsLibrary) Synthesize(_ context.Context, req localmodels.TtsS
 }
 
 func TestLocalTtsFeatureGateAndHandlers(t *testing.T) {
+	t.Parallel()
 	stream := &captureEventStream{}
 	fake := &fakeLocalTtsLibrary{
 		actAnswered: true,
@@ -184,6 +185,7 @@ func (s *syncedEventStream) Receive(context.Context) (protocol.Command, error) {
 func (s *syncedEventStream) Close() error { return nil }
 
 func TestLocalTtsStreamAndCancelHandlers(t *testing.T) {
+	t.Parallel()
 	stream := &syncedEventStream{ch: make(chan protocol.Event, 16)}
 	meta := localmodels.TtsStreamMeta{
 		SampleRate:      48000,

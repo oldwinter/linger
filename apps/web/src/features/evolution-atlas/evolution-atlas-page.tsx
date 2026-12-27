@@ -49,7 +49,7 @@ import {
 } from "./evolution-atlas.messages";
 import {
   EvolutionGenesisStrip,
-  buildSpineTicks,
+  buildSpineTicksWithPublishedFilms,
   type MilestoneTick,
 } from "./evolution-genesis-strip";
 import {
@@ -72,7 +72,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "model-storage-v014";
+const DEFAULT_SELECTED_NODE_ID = "agent-ops-canvas-v015";
 
 interface DesktopVersionHost {
   readonly version?: string;
@@ -761,7 +761,7 @@ export function EvolutionAtlasPage() {
   const handleLocateVersionFromTheater = useCallback(
     (version: string) => {
       setActiveTheaterVersion(null);
-      const ticks = buildSpineTicks(currentVersionTag);
+      const ticks = buildSpineTicksWithPublishedFilms(currentVersionTag);
       const matchedTick =
         ticks.find((tick) => matchesSpineTickVersion(version, tick)) ?? null;
       if (matchedTick) {

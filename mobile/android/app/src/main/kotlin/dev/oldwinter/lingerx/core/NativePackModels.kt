@@ -7,33 +7,56 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
-/** Canonical Android split name for the Phase 1 GGML/Vulkan native inference engine pack. */
+/** Canonical Android split name for the GGML/Vulkan native inference engine pack. */
 const val INFER_PACK_BASE_SPLIT_NAME: String = "infer_pack_base_arm64"
 
-/** Reserved Android split name for the Phase 2 Qualcomm Hexagon HTP native inference pack. */
+/** Canonical Android split name for the on-demand Qualcomm Snapdragon Hexagon HTP native pack. */
 const val INFER_PACK_HEXAGON_SPLIT_NAME: String = "infer_pack_hexagon_arm64"
 
 /** Minimum required ELF PT_LOAD page alignment in bytes (Android 15+ 16 KiB page requirement). */
 const val NATIVE_PACK_MIN_PAGE_ALIGN_BYTES: Int = 16_384
 
 /** Pinned upstream `oldwinter/linger-infer-android` engine version for `infer_pack_base_arm64`. */
-const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.1.0"
+const val INFER_PACK_BASE_PINNED_ENGINE_VERSION: String = "0.3.0"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball URL for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_URL: String =
-    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.1.0/linger-infer-android-0.1.0-arm64-v8a.tar.gz"
+    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-android-0.3.0-arm64-v8a.tar.gz"
 
 /** Pinned upstream `oldwinter/linger-infer-android` release tarball SHA-256 for `infer_pack_base_arm64`. */
 const val INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256: String =
-    "0c0ba94ec9b2b3bdd3ee74eadc608bcaf49583253c55c10db08e738b7a087a02"
+    "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a"
+
+/** Pinned upstream `oldwinter/linger-infer-android` engine version for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION: String = "0.3.0"
+
+/** Pinned upstream `oldwinter/linger-infer-android` release tarball URL for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_URL: String =
+    "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-hexagon-0.3.0-arm64-v8a.tar.gz"
+
+/** Pinned upstream `oldwinter/linger-infer-android` release tarball SHA-256 for `infer_pack_hexagon_arm64`. */
+const val INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256: String =
+    "1168cba5690f2b6c63c460210302328e06d3ddc939d7b50f2566978f7436cfd0"
+
+/** Required Hexagon QDSP6 skeleton entries cryptographically bound under `assets/htp/`. */
+val INFER_PACK_HEXAGON_REQUIRED_HTP_ASSETS: List<String> = listOf(
+    "assets/htp/libggml-htp-v73.so",
+    "assets/htp/libggml-htp-v75.so",
+    "assets/htp/libggml-htp-v79.so",
+    "assets/htp/libggml-htp-v81.so",
+    "assets/htp/libggml-htp-v85.so",
+    "assets/htp/manifest.json",
+)
 
 /** Maximum allowed download size for an inference native pack Split APK (128 MiB). */
 const val NATIVE_PACK_MAX_DOWNLOAD_BYTES: Long = 128L * 1024L * 1024L
@@ -72,6 +95,8 @@ data class NativePackSpec(
     val pinnedEngineVersion: String = "",
     val pinnedUpstreamArchiveUrl: String = "",
     val pinnedUpstreamArchiveSha256: String = "",
+    val requiredAssetEntries: List<String> = emptyList(),
+    val requiresQualcommSnapdragon: Boolean = false,
     val availableInCurrentPhase: Boolean = true,
 ) {
     fun manifestFilename(abi: String): String = "$manifestPrefix-${abi.trim().lowercase(Locale.ROOT)}.json"
@@ -97,7 +122,7 @@ data class NativePackSpec(
             requiredLibraryNames = listOf("linger_infer", "linger_infer_jni"),
             supportedAbis = listOf("arm64-v8a"),
             minAndroidApi = 29,
-            estimatedBytes = 66_073_082L,
+            estimatedBytes = 65_194_896L,
             maxDownloadBytes = NATIVE_PACK_MAX_DOWNLOAD_BYTES,
             engineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
             pinnedEngineVersion = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
@@ -110,13 +135,18 @@ data class NativePackSpec(
             id = NativePackId.INFER_PACK_HEXAGON_ARM64,
             splitName = INFER_PACK_HEXAGON_SPLIT_NAME,
             manifestPrefix = "infer-pack-hexagon-manifest",
-            requiredLibraryNames = listOf("linger_infer_htp"),
+            requiredLibraryNames = listOf("ggml-hexagon"),
             supportedAbis = listOf("arm64-v8a"),
-            minAndroidApi = 31,
-            estimatedBytes = 24L * 1024L * 1024L,
+            minAndroidApi = 29,
+            estimatedBytes = 7_759_802L,
             maxDownloadBytes = NATIVE_PACK_MAX_DOWNLOAD_BYTES,
-            engineVersion = "0.2.0",
-            availableInCurrentPhase = false,
+            engineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+            pinnedEngineVersion = INFER_PACK_HEXAGON_PINNED_ENGINE_VERSION,
+            pinnedUpstreamArchiveUrl = INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_URL,
+            pinnedUpstreamArchiveSha256 = INFER_PACK_HEXAGON_PINNED_UPSTREAM_ARCHIVE_SHA256,
+            requiredAssetEntries = INFER_PACK_HEXAGON_REQUIRED_HTP_ASSETS,
+            requiresQualcommSnapdragon = true,
+            availableInCurrentPhase = true,
         )
 
         val ALL: List<NativePackSpec> = listOf(
@@ -190,6 +220,7 @@ enum class NativePackErrorCode {
     INVALID_APK,
     UNSUPPORTED_ABI,
     UNSUPPORTED_ANDROID_API,
+    UNSUPPORTED_SOC,
     INSTALL_DECLINED,
     INSTALL_FAILED,
     REMOVE_FAILED,
@@ -298,6 +329,18 @@ data class InstalledHostIdentity(
  */
 object NativePackCatalog {
     private val json = Json { ignoreUnknownKeys = true }
+    private const val ELF64_HEADER_SIZE: Int = 64
+    private const val ELF64_MIN_PHENTSIZE: Int = 56
+    private const val ELF64_MAX_PHENTSIZE: Int = 1024
+    private const val ELF64_MAX_PHNUM: Int = 4096
+    private const val ELF64_MAX_HEADER_WINDOW_BYTES: Long = 256L * 1024L
+
+    private data class Elf64ProgramHeaderMeta(
+        val order: ByteOrder,
+        val ePhoff: Long,
+        val ePhentsize: Int,
+        val ePhnum: Int,
+    )
 
     fun decodeManifest(raw: String): NativePackManifestDto = json.decodeFromString(raw)
 
@@ -307,6 +350,31 @@ object NativePackCatalog {
             if (clean in spec.supportedAbis) return clean
         }
         return null
+    }
+
+    /**
+     * Pure JVM-testable device eligibility gate enforced at the [NativePackManager] boundary:
+     * validates both minimum Android API level and SoC vendor requirements (e.g. Qualcomm
+     * Snapdragon-only `infer_pack_hexagon_arm64`) so non-Qualcomm devices never download,
+     * install, or resolve a Hexagon split APK.
+     */
+    fun requireDeviceEligibility(
+        spec: NativePackSpec,
+        deviceSdkInt: Int,
+        isQualcommDevice: Boolean,
+    ) {
+        if (deviceSdkInt < spec.minAndroidApi) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_ANDROID_API,
+                "${spec.splitName} requires Android API ${spec.minAndroidApi}+ (current API $deviceSdkInt).",
+            )
+        }
+        if (spec.requiresQualcommSnapdragon && !isQualcommDevice) {
+            throw NativePackException(
+                NativePackErrorCode.UNSUPPORTED_SOC,
+                "${spec.splitName} is only supported on Qualcomm Snapdragon devices.",
+            )
+        }
     }
 
     fun resolveEndpointCandidates(
@@ -500,9 +568,15 @@ object NativePackCatalog {
                 "Native pack signing certificate does not match the installed app.",
             )
         }
-        if (!checksumsContent.isNullOrBlank()) {
+        if (checksumsContent != null) {
             val fromSums = VoicePackCatalog.parseSha256Sums(checksumsContent, manifest.apkFilename)
-            if (fromSums != null && fromSums != expectedSha) {
+            if (fromSums == null) {
+                throw NativePackException(
+                    NativePackErrorCode.CHECKSUM_MISMATCH,
+                    "SHA256SUMS.txt does not contain a valid unambiguous entry for ${manifest.apkFilename.trim()}.",
+                )
+            }
+            if (!VoicePackCatalog.digestsEqual(fromSums, expectedSha)) {
                 throw NativePackException(
                     NativePackErrorCode.CHECKSUM_MISMATCH,
                     "Native pack manifest SHA-256 disagrees with SHA256SUMS.txt.",
@@ -540,11 +614,56 @@ object NativePackCatalog {
         }
     }
 
+    private fun normalizeZipEntryName(rawName: String, isDirectory: Boolean): String {
+        if (rawName.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains an empty ZIP entry path.",
+            )
+        }
+        for (ch in rawName) {
+            if (ch.code < 0x20 || ch.code == 0x7f || ch == '\\') {
+                throw NativePackException(
+                    NativePackErrorCode.INVALID_APK,
+                    "Split APK contains an unsafe ZIP entry path: $rawName",
+                )
+            }
+        }
+        if (rawName.startsWith("/")) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains an absolute ZIP entry path: $rawName",
+            )
+        }
+        val stripped = if (isDirectory && rawName.endsWith("/")) {
+            rawName.dropLast(1)
+        } else {
+            rawName
+        }
+        if (stripped.isEmpty()) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "Split APK contains a non-canonical ZIP entry path: $rawName",
+            )
+        }
+        val segments = stripped.split('/')
+        for (segment in segments) {
+            if (segment.isEmpty() || segment == "." || segment == "..") {
+                throw NativePackException(
+                    NativePackErrorCode.INVALID_APK,
+                    "Split APK contains a non-canonical ZIP entry path: $rawName",
+                )
+            }
+        }
+        return stripped
+    }
+
     /**
      * Pure JVM-testable verifier for a downloaded Split APK's native `.so` entries:
-     * ensures all required libraries for [expectedAbi] are present and every ELF64 `PT_LOAD`
-     * segment satisfies 16 KiB (`>= 16384` and multiple of `16384`) alignment so manifest-only
-     * metadata cannot bypass runtime page-alignment enforcement.
+     * ensures all required libraries for [expectedAbi] are present, rejects duplicate or
+     * non-canonical ZIP entries fail-closed, and validates every ELF64 `PT_LOAD` segment via a
+     * bounded header + program header table reader so manifest-only metadata cannot bypass
+     * 16 KiB runtime page-alignment enforcement or exhaust heap memory.
      */
     fun verifySplitApkElfAlignment(
         apkFile: File,
@@ -564,9 +683,31 @@ object NativePackCatalog {
         val requiredEntries = spec.requiredLibraryNames.map { "${prefix}lib$it.so" }
         try {
             ZipFile(apkFile).use { zip ->
-                val entriesByName = zip.entries().asSequence().associateBy { it.name }
+                val seenRawNames = HashSet<String>()
+                val seenLowerNames = HashSet<String>()
+                val entriesByNormalizedName = LinkedHashMap<String, ZipEntry>()
+                val entriesEnum = zip.entries()
+                while (entriesEnum.hasMoreElements()) {
+                    val entry = entriesEnum.nextElement()
+                    val rawName = entry.name
+                    if (!seenRawNames.add(rawName)) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK contains duplicate ZIP entry: $rawName",
+                        )
+                    }
+                    val normalizedName = normalizeZipEntryName(rawName, entry.isDirectory)
+                    val lowerName = normalizedName.lowercase(Locale.ROOT)
+                    if (!seenLowerNames.add(lowerName)) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK contains duplicate or case-colliding ZIP entry: $rawName",
+                        )
+                    }
+                    entriesByNormalizedName[normalizedName] = entry
+                }
                 for (req in requiredEntries) {
-                    val entry = entriesByName[req]
+                    val entry = entriesByNormalizedName[req]
                     if (entry == null || entry.isDirectory || entry.size <= 0L) {
                         throw NativePackException(
                             NativePackErrorCode.INVALID_APK,
@@ -574,26 +715,56 @@ object NativePackCatalog {
                         )
                     }
                 }
-                if (spec.id == NativePackId.INFER_PACK_BASE_ARM64 &&
-                    entriesByName.containsKey("${prefix}libomp.so")
+                if ((spec.id == NativePackId.INFER_PACK_BASE_ARM64 || spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) &&
+                    entriesByNormalizedName.keys.any { name ->
+                        val lower = name.lowercase(Locale.ROOT)
+                        lower.startsWith(prefix) && lower.substringAfter(prefix) == "libomp.so"
+                    }
                 ) {
                     throw NativePackException(
                         NativePackErrorCode.INVALID_APK,
                         "Infer pack Split APK must not contain forbidden libomp.so.",
                     )
                 }
-                val soEntries = entriesByName.values
-                    .filter { !it.isDirectory && it.name.startsWith(prefix) && it.name.endsWith(".so") }
-                    .sortedBy { it.name }
+                if (spec.id == NativePackId.INFER_PACK_HEXAGON_ARM64) {
+                    val misplacedSkels = entriesByNormalizedName.keys
+                        .filter { name ->
+                            val lower = name.lowercase(Locale.ROOT)
+                            lower.startsWith(prefix) && lower.substringAfter(prefix).startsWith("libggml-htp-")
+                        }
+                        .sorted()
+                    if (misplacedSkels.isNotEmpty()) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Hexagon QDSP6 skels must live in assets/htp/, never $prefix: ${misplacedSkels.joinToString()}",
+                        )
+                    }
+                }
+                for (reqAsset in spec.requiredAssetEntries) {
+                    val assetEntry = entriesByNormalizedName[reqAsset]
+                    if (assetEntry == null || assetEntry.isDirectory || assetEntry.size <= 0L) {
+                        throw NativePackException(
+                            NativePackErrorCode.INVALID_APK,
+                            "Split APK is missing required signed asset entry: $reqAsset",
+                        )
+                    }
+                }
+                val soEntries = entriesByNormalizedName.entries
+                    .filter { (name, entry) ->
+                        val lower = name.lowercase(Locale.ROOT)
+                        !entry.isDirectory && lower.startsWith(prefix) && lower.endsWith(".so")
+                    }
+                    .sortedBy { it.key }
                 if (soEntries.isEmpty()) {
                     throw NativePackException(
                         NativePackErrorCode.INVALID_APK,
                         "Split APK contains no native libraries under $prefix.",
                     )
                 }
-                for (entry in soEntries) {
-                    val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                    verifyElf64PageAlignment(bytes, entry.name, minPageAlignBytes)
+                for ((name, entry) in soEntries) {
+                    zip.getInputStream(entry).use { input ->
+                        verifyElf64PageAlignment(input, name, minPageAlignBytes)
+                    }
                 }
             }
         } catch (err: NativePackException) {
@@ -607,29 +778,20 @@ object NativePackCatalog {
         }
     }
 
-    /**
-     * Parses ELF64 program headers and rejects any library with zero `PT_LOAD` segments or any
-     * `PT_LOAD` `p_align < minPageAlignBytes` (default 16 KiB) or non-multiple of 16 KiB.
-     */
-    fun verifyElf64PageAlignment(
-        elfBytes: ByteArray,
-        entryName: String,
-        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
-    ) {
-        requireValidMinPageAlignBytes(minPageAlignBytes)
-        if (elfBytes.size < 64 ||
-            elfBytes[0] != 0x7f.toByte() ||
-            elfBytes[1] != 'E'.code.toByte() ||
-            elfBytes[2] != 'L'.code.toByte() ||
-            elfBytes[3] != 'F'.code.toByte()
+    private fun parseElf64Header(headerBytes: ByteArray, entryName: String): Elf64ProgramHeaderMeta {
+        if (headerBytes.size < ELF64_HEADER_SIZE ||
+            headerBytes[0] != 0x7f.toByte() ||
+            headerBytes[1] != 'E'.code.toByte() ||
+            headerBytes[2] != 'L'.code.toByte() ||
+            headerBytes[3] != 'F'.code.toByte()
         ) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
                 "$entryName is not a valid ELF binary.",
             )
         }
-        val eiClass = elfBytes[4].toInt() and 0xff
-        val eiData = elfBytes[5].toInt() and 0xff
+        val eiClass = headerBytes[4].toInt() and 0xff
+        val eiData = headerBytes[5].toInt() and 0xff
         if (eiClass != 2) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
@@ -644,30 +806,41 @@ object NativePackCatalog {
                 "$entryName has invalid ELF endianness ($eiData).",
             )
         }
-        val buf = ByteBuffer.wrap(elfBytes).order(order)
+        val buf = ByteBuffer.wrap(headerBytes, 0, ELF64_HEADER_SIZE).order(order)
         val ePhoff = buf.getLong(32)
         val ePhentsize = buf.getShort(54).toInt() and 0xffff
         val ePhnum = buf.getShort(56).toInt() and 0xffff
-        if (ePhnum == 0 || ePhentsize < 56 || ePhoff < 0L) {
+        if (ePhnum !in 1..ELF64_MAX_PHNUM ||
+            ePhentsize !in ELF64_MIN_PHENTSIZE..ELF64_MAX_PHENTSIZE ||
+            ePhoff < ELF64_HEADER_SIZE.toLong()
+        ) {
             throw NativePackException(
                 NativePackErrorCode.INVALID_APK,
-                "$entryName has invalid ELF64 program headers (phnum=$ePhnum, phentsize=$ePhentsize).",
+                "$entryName has invalid ELF64 program headers (phoff=$ePhoff, phnum=$ePhnum, phentsize=$ePhentsize).",
             )
         }
+        return Elf64ProgramHeaderMeta(
+            order = order,
+            ePhoff = ePhoff,
+            ePhentsize = ePhentsize,
+            ePhnum = ePhnum,
+        )
+    }
+
+    private fun verifyElf64ProgramHeaders(
+        phtBuf: ByteBuffer,
+        phtBaseOffset: Int,
+        meta: Elf64ProgramHeaderMeta,
+        entryName: String,
+        minPageAlignBytes: Int,
+    ) {
         var ptLoadCount = 0
-        for (i in 0 until ePhnum) {
-            val phOff = ePhoff + i.toLong() * ePhentsize.toLong()
-            if (phOff < 0L || phOff + 56L > elfBytes.size.toLong()) {
-                throw NativePackException(
-                    NativePackErrorCode.INVALID_APK,
-                    "$entryName has truncated ELF64 program header table.",
-                )
-            }
-            val off = phOff.toInt()
-            val pType = buf.getInt(off)
+        for (i in 0 until meta.ePhnum) {
+            val off = phtBaseOffset + i * meta.ePhentsize
+            val pType = phtBuf.getInt(off)
             if (pType == 1) { // PT_LOAD
                 ptLoadCount += 1
-                val pAlign = buf.getLong(off + 48)
+                val pAlign = phtBuf.getLong(off + 48)
                 if (pAlign < minPageAlignBytes.toLong() ||
                     (pAlign % NATIVE_PACK_MIN_PAGE_ALIGN_BYTES.toLong()) != 0L
                 ) {
@@ -684,6 +857,107 @@ object NativePackCatalog {
                 "$entryName contains zero PT_LOAD segments.",
             )
         }
+    }
+
+    private fun readFullyOrNull(input: InputStream, target: ByteArray): Boolean {
+        var offset = 0
+        while (offset < target.size) {
+            val read = input.read(target, offset, target.size - offset)
+            if (read < 0) return false
+            offset += read
+        }
+        return true
+    }
+
+    private fun discardFullyOrFalse(input: InputStream, bytesToDiscard: Long): Boolean {
+        if (bytesToDiscard <= 0L) return true
+        val scratch = ByteArray(4096)
+        var remaining = bytesToDiscard
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val read = input.read(scratch, 0, toRead)
+            if (read < 0) return false
+            remaining -= read.toLong()
+        }
+        return true
+    }
+
+    /**
+     * Parses ELF64 program headers from a stream within a bounded header + PHT window (at most
+     * 256 KiB total) without buffering the full shared library in memory.
+     */
+    fun verifyElf64PageAlignment(
+        input: InputStream,
+        entryName: String,
+        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
+    ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
+        val headerBytes = ByteArray(ELF64_HEADER_SIZE)
+        if (!readFullyOrNull(input, headerBytes)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName is not a valid ELF binary.",
+            )
+        }
+        val meta = parseElf64Header(headerBytes, entryName)
+        val phtBytes = meta.ePhnum.toLong() * meta.ePhentsize.toLong()
+        if (phtBytes > ELF64_MAX_HEADER_WINDOW_BYTES ||
+            meta.ePhoff > ELF64_MAX_HEADER_WINDOW_BYTES - phtBytes
+        ) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName ELF64 program header table exceeds bounded inspection window.",
+            )
+        }
+        val skipBytes = meta.ePhoff - ELF64_HEADER_SIZE.toLong()
+        if (!discardFullyOrFalse(input, skipBytes)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        val phtArray = ByteArray(phtBytes.toInt())
+        if (!readFullyOrNull(input, phtArray)) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        verifyElf64ProgramHeaders(
+            phtBuf = ByteBuffer.wrap(phtArray).order(meta.order),
+            phtBaseOffset = 0,
+            meta = meta,
+            entryName = entryName,
+            minPageAlignBytes = minPageAlignBytes,
+        )
+    }
+
+    /**
+     * Parses ELF64 program headers and rejects any library with zero `PT_LOAD` segments or any
+     * `PT_LOAD` `p_align < minPageAlignBytes` (default 16 KiB) or non-multiple of 16 KiB.
+     */
+    fun verifyElf64PageAlignment(
+        elfBytes: ByteArray,
+        entryName: String,
+        minPageAlignBytes: Int = NATIVE_PACK_MIN_PAGE_ALIGN_BYTES,
+    ) {
+        requireValidMinPageAlignBytes(minPageAlignBytes)
+        val meta = parseElf64Header(elfBytes, entryName)
+        val totalLen = elfBytes.size.toLong()
+        val phtBytes = meta.ePhnum.toLong() * meta.ePhentsize.toLong()
+        if (phtBytes > totalLen || meta.ePhoff > totalLen - phtBytes) {
+            throw NativePackException(
+                NativePackErrorCode.INVALID_APK,
+                "$entryName has truncated ELF64 program header table.",
+            )
+        }
+        verifyElf64ProgramHeaders(
+            phtBuf = ByteBuffer.wrap(elfBytes).order(meta.order),
+            phtBaseOffset = meta.ePhoff.toInt(),
+            meta = meta,
+            entryName = entryName,
+            minPageAlignBytes = minPageAlignBytes,
+        )
     }
 
     /**

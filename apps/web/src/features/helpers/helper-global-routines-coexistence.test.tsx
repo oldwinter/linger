@@ -36,10 +36,6 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { restoreHelper } from "./helper-contract";
 
-vi.mock("@/features/rooms/room-mention-notifications", () => ({
-  useRoomMentionNotifications: () => {},
-}));
-
 const TENANT_ID = "tenant-northstar";
 
 function makeHelperRoom({

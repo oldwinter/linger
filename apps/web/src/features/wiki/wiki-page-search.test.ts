@@ -168,4 +168,36 @@ describe("Wiki page search", () => {
       href: "/t/tenant/documents/doc-adr",
     });
   });
+
+  it("ignores malformed or null-field server search hits without throwing", () => {
+    const merged = mergeWikiSearchResults({
+      labelForCollection: (collection) =>
+        formatWikiCollectionSlug(collection) || "Other pages",
+      localItems: [],
+      resolveServerHref: (hit) =>
+        hit.document_id ? `/t/tenant/documents/${hit.document_id}` : undefined,
+      serverHits: [
+        null as unknown as never,
+        {
+          collection: null as unknown as string,
+          document_id: "doc-null-hit",
+          match_source: null as unknown as "lexical",
+          page_key: "topics/null-hit.md",
+          score: 0.5,
+          snippet: null as unknown as string,
+          title: null as unknown as string,
+        },
+      ],
+    });
+
+    expect(merged.totalMatches).toBe(1);
+    expect(merged.flatItems[0]).toMatchObject({
+      collection: "",
+      href: "/t/tenant/documents/doc-null-hit",
+      key: "topics/null-hit",
+      matchSource: "lexical",
+      snippet: "",
+      title: "topics/null-hit.md",
+    });
+  });
 });

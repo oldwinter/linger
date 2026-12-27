@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"image/jpeg"
+	"image/png"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
@@ -103,27 +107,183 @@ func decodeStrictOCRJSONObject(trimmed []byte) (ocrJSONRequestBody, string, stri
 	return body, "", ""
 }
 
-// detectGatewayOCRImageMimeType validates PNG, JPEG, WebP, BMP, and TIFF magic bytes.
+// detectGatewayOCRImageMimeType validates PNG, JPEG, WebP, BMP, and TIFF
+// headers and positive dimensions so truncated magic-only stubs fail closed
+// before reaching the OCR worker.
 func detectGatewayOCRImageMimeType(raw []byte) (string, bool) {
 	if len(raw) < 2 {
 		return "", false
 	}
 	if len(raw) >= 8 && bytes.HasPrefix(raw, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}) {
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return "", false
+		}
 		return "image/png", true
 	}
 	if len(raw) >= 3 && bytes.HasPrefix(raw, []byte{0xff, 0xd8, 0xff}) {
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return "", false
+		}
 		return "image/jpeg", true
 	}
 	if len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP")) {
+		if !hasValidWebPConfig(raw) {
+			return "", false
+		}
 		return "image/webp", true
 	}
 	if bytes.HasPrefix(raw, []byte("BM")) {
+		if !hasValidBMPConfig(raw) {
+			return "", false
+		}
 		return "image/bmp", true
 	}
 	if len(raw) >= 4 && (bytes.HasPrefix(raw, []byte{'I', 'I', '*', 0x00}) || bytes.HasPrefix(raw, []byte{'M', 'M', 0x00, '*'})) {
+		if !hasValidTIFFConfig(raw) {
+			return "", false
+		}
 		return "image/tiff", true
 	}
 	return "", false
+}
+
+func hasValidWebPConfig(raw []byte) bool {
+	if len(raw) < 20 {
+		return false
+	}
+	rawLen := uint64(len(raw))
+	riffSize := uint64(binary.LittleEndian.Uint32(raw[4:8]))
+	if riffSize < 12 || riffSize+8 > rawLen {
+		return false
+	}
+	chunkType := string(raw[12:16])
+	chunkSize := uint64(binary.LittleEndian.Uint32(raw[16:20]))
+	if 12+chunkSize > riffSize || 20+chunkSize > rawLen {
+		return false
+	}
+	switch chunkType {
+	case "VP8 ":
+		if chunkSize < 10 || len(raw) < 30 {
+			return false
+		}
+		if raw[20]&0x01 != 0 {
+			return false
+		}
+		if raw[23] != 0x9d || raw[24] != 0x01 || raw[25] != 0x2a {
+			return false
+		}
+		w := binary.LittleEndian.Uint16(raw[26:28]) & 0x3fff
+		h := binary.LittleEndian.Uint16(raw[28:30]) & 0x3fff
+		return w > 0 && h > 0
+	case "VP8L":
+		if chunkSize < 5 || len(raw) < 25 || raw[20] != 0x2f {
+			return false
+		}
+		bits := binary.LittleEndian.Uint32(raw[21:25])
+		w := (bits & 0x3fff) + 1
+		h := ((bits >> 14) & 0x3fff) + 1
+		return w > 0 && h > 0
+	case "VP8X":
+		if chunkSize < 10 || len(raw) < 30 {
+			return false
+		}
+		w := (uint32(raw[24]) | uint32(raw[25])<<8 | uint32(raw[26])<<16) + 1
+		h := (uint32(raw[27]) | uint32(raw[28])<<8 | uint32(raw[29])<<16) + 1
+		return w > 0 && h > 0
+	default:
+		return false
+	}
+}
+
+func hasValidBMPConfig(raw []byte) bool {
+	if len(raw) < 26 {
+		return false
+	}
+	dibSize := binary.LittleEndian.Uint32(raw[14:18])
+	if dibSize == 12 {
+		w := binary.LittleEndian.Uint16(raw[18:20])
+		h := binary.LittleEndian.Uint16(raw[20:22])
+		return w > 0 && h > 0
+	}
+	if dibSize < 40 || dibSize > 256 || uint64(len(raw)) < 14+uint64(dibSize) {
+		return false
+	}
+	w := int32(binary.LittleEndian.Uint32(raw[18:22]))
+	h := int32(binary.LittleEndian.Uint32(raw[22:26]))
+	return w > 0 && h != 0 && h != math.MinInt32
+}
+
+func hasValidTIFFConfig(raw []byte) bool {
+	if len(raw) < 8 {
+		return false
+	}
+	var bo binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(raw, []byte{'I', 'I', '*', 0x00}):
+		bo = binary.LittleEndian
+	case bytes.HasPrefix(raw, []byte{'M', 'M', 0x00, '*'}):
+		bo = binary.BigEndian
+	default:
+		return false
+	}
+	rawLen := uint64(len(raw))
+	ifdOffset := uint64(bo.Uint32(raw[4:8]))
+	if ifdOffset < 8 || ifdOffset+2 > rawLen {
+		return false
+	}
+	entryCount := uint64(bo.Uint16(raw[ifdOffset : ifdOffset+2]))
+	if entryCount == 0 || entryCount > 4096 {
+		return false
+	}
+	ifdEnd := ifdOffset + 2 + entryCount*12 + 4
+	if ifdEnd < ifdOffset || ifdEnd > rawLen {
+		return false
+	}
+	var width, height uint32
+	for i := uint64(0); i < entryCount; i++ {
+		off := ifdOffset + 2 + i*12
+		tag := bo.Uint16(raw[off : off+2])
+		if tag != 256 && tag != 257 {
+			continue
+		}
+		fieldType := bo.Uint16(raw[off+2 : off+4])
+		count := bo.Uint32(raw[off+4 : off+8])
+		if count != 1 {
+			continue
+		}
+		var val uint32
+		switch fieldType {
+		case 3: // SHORT
+			val = uint32(bo.Uint16(raw[off+8 : off+10]))
+		case 4: // LONG
+			val = bo.Uint32(raw[off+8 : off+12])
+		default:
+			continue
+		}
+		if tag == 256 {
+			width = val
+		} else {
+			height = val
+		}
+		if width > 0 && height > 0 {
+			return true
+		}
+	}
+	return width > 0 && height > 0
+}
+
+func validateOCRRecognizeOutput(out OCRRecognizeOutput) error {
+	if out.LatencyMs < 0 {
+		return errors.New("local OCR engine returned negative latency")
+	}
+	for _, line := range out.Lines {
+		if math.IsNaN(line.Confidence) || math.IsInf(line.Confidence, 0) || line.Confidence < 0 || line.Confidence > 1 {
+			return errors.New("local OCR engine returned an invalid confidence score")
+		}
+	}
+	return nil
 }
 
 func isAllowedRawOCRImageMediaType(mediaType string) bool {
@@ -225,7 +385,13 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		return
 	}
 
+	modelID := strings.TrimSpace(parsed.ModelID)
 	if s.ocr == nil {
+		if modelID != "" && !s.isRecognizedOCRModelID(modelID) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Requested local model is not installed.")
+			s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusNotFound, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
+			return
+		}
 		if s.isAirgapActive() {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusConflict, "conflict_error", "airgap_blocked", "Air-Gapped Mode is active and the local OCR engine is unavailable locally.")
 			s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusConflict, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
@@ -236,7 +402,6 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		return
 	}
 
-	modelID := strings.TrimSpace(parsed.ModelID)
 	if modelID == "" {
 		resolved, resolveErr := s.resolveDefaultOCRModelID(r.Context())
 		if resolveErr != nil {
@@ -266,7 +431,7 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 		}
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
-			if rErr.Code == "model_not_found" && s.isAirgapActive() {
+			if rErr.Code == "model_not_found" && s.isAirgapActive() && (s.isRecognizedOCRModelID(modelID) || strings.EqualFold(modelID, defaultOCRModelID)) {
 				writeProtocolError(cw, protoOpenAIChat, http.StatusConflict, "conflict_error", "airgap_blocked", "Air-Gapped Mode is active: requested local OCR model is not installed locally.")
 				s.recordRequestMetric(started, "ocr", "unknown", boundary, http.StatusConflict, 0, 0, 0, parsed.RequestBytes, cw.written, "failed")
 				return
@@ -307,18 +472,21 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 	if strings.TrimSpace(out.Model) == "" {
 		out.Model = model.ID
 	}
+	if valErr := validateOCRRecognizeOutput(out); valErr != nil {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "ocr_failed", "Local OCR engine returned an invalid response payload.")
+		s.recordRequestMetric(started, "ocr", model.ID, boundary, http.StatusBadGateway, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "failed")
+		return
+	}
 
-	cw.Header().Set("Cache-Control", "no-store")
-	cw.Header().Set("X-Content-Type-Options", "nosniff")
 	var writeErr error
 	if responseFormat == "text" {
+		cw.Header().Set("Cache-Control", "no-store")
+		cw.Header().Set("X-Content-Type-Options", "nosniff")
 		cw.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		cw.WriteHeader(http.StatusOK)
 		_, writeErr = cw.WriteString(out.Text)
 	} else {
-		cw.Header().Set("Content-Type", "application/json")
-		cw.WriteHeader(http.StatusOK)
-		writeErr = json.NewEncoder(cw).Encode(map[string]any{
+		encoded, encErr := marshalJSONResponse(map[string]any{
 			"object":     "ocr",
 			"model":      out.Model,
 			"text":       out.Text,
@@ -326,6 +494,16 @@ func (s *Service) handleOCR(w http.ResponseWriter, r *http.Request, boundary str
 			"latency_ms": out.LatencyMs,
 			"provider":   out.Provider,
 		})
+		if encErr != nil {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode OCR response.")
+			s.recordRequestMetric(started, "ocr", model.ID, boundary, http.StatusInternalServerError, ttftMs, 0, 0, parsed.RequestBytes, cw.written, "failed")
+			return
+		}
+		cw.Header().Set("Cache-Control", "no-store")
+		cw.Header().Set("X-Content-Type-Options", "nosniff")
+		cw.Header().Set("Content-Type", "application/json")
+		cw.WriteHeader(http.StatusOK)
+		_, writeErr = cw.Write(encoded)
 	}
 	status := http.StatusOK
 	state := "complete"

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -84,11 +85,54 @@ func airgapHonestBoundary() api.AirgapHonestBoundary {
 	}
 }
 
-func (a *App) nodeServicesLoopbackClient() *http.Client {
-	return netaddr.NewHTTPClient(netaddr.ClientOptions{
+const (
+	nodeServicesLoopbackTimeout         = 1500 * time.Millisecond
+	nodeServicesLoopbackMaxIdleConns    = 16
+	nodeServicesLoopbackMaxIdlePerHost  = 8
+	nodeServicesLoopbackIdleConnTimeout = 60 * time.Second
+	nodeServicesLoopbackDrainLimit      = 64 << 10
+)
+
+type nodeServicesAirgapSnapshot struct {
+	status       api.AirgapEnforcementStatus
+	blockedCount int64
+	events       []networkactivity.Event
+}
+
+func newNodeServicesLoopbackClient() *http.Client {
+	client := netaddr.NewHTTPClient(netaddr.ClientOptions{
 		Policy:  netaddr.PolicyLoopbackOnly,
-		Timeout: 1500 * time.Millisecond,
+		Timeout: nodeServicesLoopbackTimeout,
 	})
+	if transport, ok := client.Transport.(*http.Transport); ok {
+		transport.MaxIdleConns = nodeServicesLoopbackMaxIdleConns
+		transport.MaxIdleConnsPerHost = nodeServicesLoopbackMaxIdlePerHost
+		transport.IdleConnTimeout = nodeServicesLoopbackIdleConnTimeout
+	}
+	return client
+}
+
+func (a *App) nodeServicesLoopbackClient() *http.Client {
+	if client := a.nodeServicesLoopbackHTTP.Load(); client != nil {
+		return client
+	}
+	a.nodeServicesLoopbackOnce.Do(func() {
+		a.nodeServicesLoopbackHTTP.Store(newNodeServicesLoopbackClient())
+	})
+	return a.nodeServicesLoopbackHTTP.Load()
+}
+
+func (a *App) closeNodeServicesLoopbackClient() {
+	if client := a.nodeServicesLoopbackHTTP.Load(); client != nil {
+		client.CloseIdleConnections()
+	}
+}
+
+func drainResponseBody(body io.Reader) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, nodeServicesLoopbackDrainLimit))
 }
 
 func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload any) (api.AirgapEnforcementStatus, int64, []networkactivity.Event) {
@@ -100,6 +144,40 @@ func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload
 		}
 		return api.AirgapEnforcementStatusInactive, 0, nil
 	}
+	if method == http.MethodGet && payload == nil {
+		if ctx.Err() != nil {
+			return api.AirgapEnforcementStatusUnreachable, 0, nil
+		}
+		ch := a.airgapGetFlight.DoChan(baseURL, func() (any, error) {
+			execCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeServicesLoopbackTimeout)
+			defer cancel()
+			status, blocked, events := a.doNodeServicesAirgapRequest(execCtx, baseURL, token, http.MethodGet, nil)
+			return nodeServicesAirgapSnapshot{
+				status:       status,
+				blockedCount: blocked,
+				events:       events,
+			}, nil
+		})
+		select {
+		case <-ctx.Done():
+			return api.AirgapEnforcementStatusUnreachable, 0, nil
+		case res := <-ch:
+			if res.Err != nil {
+				return api.AirgapEnforcementStatusUnreachable, 0, nil
+			}
+			snap := res.Val.(nodeServicesAirgapSnapshot)
+			return snap.status, snap.blockedCount, slices.Clone(snap.events)
+		}
+	}
+	a.airgapGetFlight.Forget(baseURL)
+	callCtx, cancel := context.WithTimeout(ctx, nodeServicesLoopbackTimeout)
+	defer cancel()
+	status, blocked, events := a.doNodeServicesAirgapRequest(callCtx, baseURL, token, method, payload)
+	a.airgapGetFlight.Forget(baseURL)
+	return status, blocked, events
+}
+
+func (a *App) doNodeServicesAirgapRequest(ctx context.Context, baseURL, token, method string, payload any) (api.AirgapEnforcementStatus, int64, []networkactivity.Event) {
 	var bodyReader *bytes.Reader
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
@@ -110,9 +188,7 @@ func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload
 	} else {
 		bodyReader = bytes.NewReader(nil)
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(callCtx, method, baseURL+"/internal/v1/local/airgap", bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+"/internal/v1/local/airgap", bodyReader)
 	if err != nil {
 		return api.AirgapEnforcementStatusUnreachable, 0, nil
 	}
@@ -124,7 +200,10 @@ func (a *App) syncNodeServicesAirgap(ctx context.Context, method string, payload
 	if err != nil {
 		return api.AirgapEnforcementStatusUnreachable, 0, nil
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainResponseBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return api.AirgapEnforcementStatusUnreachable, 0, nil
 	}
@@ -152,7 +231,7 @@ func (a *App) syncNodeServicesRuntimeModules(ctx context.Context, disabled []str
 	if err != nil {
 		return
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	callCtx, cancel := context.WithTimeout(ctx, nodeServicesLoopbackTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPut, baseURL+"/internal/v1/local/runtime-modules", bytes.NewReader(encoded))
 	if err != nil {
@@ -164,6 +243,7 @@ func (a *App) syncNodeServicesRuntimeModules(ctx context.Context, disabled []str
 	if err != nil {
 		return
 	}
+	drainResponseBody(resp.Body)
 	_ = resp.Body.Close()
 }
 
@@ -173,6 +253,7 @@ func (a *App) clearNodeServicesAirgapEvents(ctx context.Context) {
 	if baseURL == "" || token == "" {
 		return
 	}
+	a.airgapGetFlight.Forget(baseURL)
 	callCtx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+"/internal/v1/local/airgap/clear", nil)
@@ -184,7 +265,9 @@ func (a *App) clearNodeServicesAirgapEvents(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	drainResponseBody(resp.Body)
 	_ = resp.Body.Close()
+	a.airgapGetFlight.Forget(baseURL)
 }
 
 func (a *App) buildAirgapStatus(ctx context.Context, nodeStatus api.AirgapEnforcementStatus, nodeBlocked int64) api.AirgapStatus {

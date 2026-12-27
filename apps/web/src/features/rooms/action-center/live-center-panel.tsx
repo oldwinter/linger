@@ -34,6 +34,7 @@ import { createPath, useLocation, useNavigate } from "react-router";
 import type { ActionHomeItem } from "@/features/action-home/types";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouHerdrTerminalItem,
@@ -51,6 +52,7 @@ import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
 import { tenantRoutinesQueryOptions } from "../../routines/routines-queries";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
   tenantAgentsQueryOptions,
   tenantRoutinesQueryKey,
@@ -283,8 +285,14 @@ export function LiveCenterPanel({
   const requestedSeq = tabRequest?.seq ?? 0;
   const requestedTab = tabRequest?.tab ?? initialTab;
   const initialTarget = resolveLiveCenterTargetForTab(requestedTab);
+  const isEveryday = Boolean(useInterfaceMode()?.simple);
+  const pinnedCardsEnabled = useExperimentalFeature("tear-off-pinned-cards");
 
-  const [view, setView] = useState<LiveCenterView>(initialTarget.view);
+  const [rawView, setView] = useState<LiveCenterView>(initialTarget.view);
+  const view: LiveCenterView =
+    isEveryday && (rawView === "unreads" || rawView === "schedule")
+      ? "all"
+      : rawView;
   const [filter, setFilter] = useState<LiveCenterFilterState>(
     initialTarget.filter,
   );
@@ -1255,30 +1263,57 @@ export function LiveCenterPanel({
     [nowMs, rooms, routinesQuery.data?.items],
   );
 
-  const tabs: readonly LiveCenterTabItem[] = [
-    {
-      count: resolveAllTabCount({
-        live: model.counts.live,
-        needsYou: model.counts.needsYou,
-        totalOpen: model.counts.totalOpen,
-      }),
-      id: "all",
-      label: t(m.viewAll),
-    },
-    { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
-    {
-      count: unreadsModel.badgeCount,
-      id: "unreads",
-      label: t(um.viewUnreads),
-    },
-    {
-      count: model.counts.live,
-      id: "live",
-      label: t(m.viewLive),
-      liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
-    },
-    { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
-  ];
+  const tabs: readonly LiveCenterTabItem[] = isEveryday
+    ? [
+        {
+          count: resolveAllTabCount({
+            live: model.counts.live,
+            needsYou: model.counts.needsYou,
+            totalOpen: model.counts.totalOpen,
+          }),
+          id: "all",
+          label: t(m.viewAll),
+        },
+        {
+          count: model.counts.needsYou,
+          id: "needs-you",
+          label: t(m.viewNeedsYou),
+        },
+        {
+          count: model.counts.live,
+          id: "live",
+          label: t(m.viewLive),
+          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+        },
+      ]
+    : [
+        {
+          count: resolveAllTabCount({
+            live: model.counts.live,
+            needsYou: model.counts.needsYou,
+            totalOpen: model.counts.totalOpen,
+          }),
+          id: "all",
+          label: t(m.viewAll),
+        },
+        {
+          count: model.counts.needsYou,
+          id: "needs-you",
+          label: t(m.viewNeedsYou),
+        },
+        {
+          count: unreadsModel.badgeCount,
+          id: "unreads",
+          label: t(um.viewUnreads),
+        },
+        {
+          count: model.counts.live,
+          id: "live",
+          label: t(m.viewLive),
+          liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
+        },
+        { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
+      ];
 
   const activeAgentCount = model.agentOptions.filter(
     (agent) => agent.count > 0,
@@ -1733,279 +1768,279 @@ export function LiveCenterPanel({
     />
   );
 
-  const panelBody = (
-    <>
-      {mode === "sidebar" && onCollapse ? (
-        <header
-          aria-label={t(m.title)}
-          className={LIVE_CENTER_DESKTOP_HEADER_CLASS}
-          role="toolbar"
-        >
-          <span
-            aria-hidden="true"
-            className="hidden size-8 shrink-0 md:inline-block"
-            data-chat-list-toggle-slot=""
-            data-desktop-no-drag=""
-          />
+  const desktopHeader =
+    mode === "sidebar" && onCollapse ? (
+      <header
+        aria-hidden={handoffOpen ? "true" : undefined}
+        aria-label={handoffOpen ? undefined : t(m.title)}
+        className={LIVE_CENTER_DESKTOP_HEADER_CLASS}
+        role={handoffOpen ? undefined : "toolbar"}
+      >
+        <span
+          aria-hidden="true"
+          className="hidden size-8 shrink-0 md:inline-block"
+          data-chat-list-toggle-slot=""
+          data-desktop-no-drag=""
+        />
+        {!handoffOpen ? (
           <div className="ml-auto flex shrink-0 items-center">
             {toolbarActions}
           </div>
+        ) : null}
+      </header>
+    ) : null;
+
+  const panelBody = (
+    <div className="live-center-sidebar-surface flex min-h-0 flex-1 flex-col">
+      {mode === "sidebar" && onCollapse ? (
+        <div className="flex shrink-0 items-center gap-2 px-3 pt-2.5 pb-2">
+          <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-foreground">
+            <Icon icon={Pulse01Icon} size={14} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2
+              className="truncate text-sm leading-5 font-semibold text-foreground"
+              id={titleId}
+            >
+              {t(m.title)}
+            </h2>
+            <p className="truncate text-[11px] leading-4 text-muted-foreground">
+              {subtitleText}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <header className="flex shrink-0 items-center gap-2 px-3 pt-3 pb-2">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-app-surface-soft text-foreground">
+            <Icon icon={Pulse01Icon} size={15} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2
+              className="truncate text-sm leading-5 font-semibold text-foreground"
+              id={titleId}
+            >
+              {t(m.title)}
+            </h2>
+            <p className="truncate text-[11px] leading-4 text-muted-foreground">
+              {subtitleText}
+            </p>
+          </div>
+          {toolbarActions}
         </header>
-      ) : null}
+      )}
 
-      <div className="live-center-sidebar-surface flex min-h-0 flex-1 flex-col">
-        {mode === "sidebar" && onCollapse ? (
-          <div className="flex shrink-0 items-center gap-2 px-3 pt-2.5 pb-2">
-            <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-app-surface-soft text-foreground">
-              <Icon icon={Pulse01Icon} size={14} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h2
-                className="truncate text-sm leading-5 font-semibold text-foreground"
-                id={titleId}
-              >
-                {t(m.title)}
-              </h2>
-              <p className="truncate text-[11px] leading-4 text-muted-foreground">
-                {subtitleText}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <header className="flex shrink-0 items-center gap-2 px-3 pt-3 pb-2">
-            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-app-surface-soft text-foreground">
-              <Icon icon={Pulse01Icon} size={15} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <h2
-                className="truncate text-sm leading-5 font-semibold text-foreground"
-                id={titleId}
-              >
-                {t(m.title)}
-              </h2>
-              <p className="truncate text-[11px] leading-4 text-muted-foreground">
-                {subtitleText}
-              </p>
-            </div>
-            {toolbarActions}
-          </header>
-        )}
-
-        <div className="flex shrink-0 flex-col gap-2 border-b border-border/75 px-3 pb-2.5">
-          <div className="relative">
-            <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
-              <Icon icon={Search01Icon} size={13} />
-            </span>
-            <input
-              aria-label={t(m.searchLabel)}
-              className="h-8 w-full rounded-lg border border-border/80 bg-app-surface-soft/75 pr-7 pl-7.5 text-xs text-foreground placeholder:text-app-placeholder transition-colors focus:border-ring focus:bg-background focus:outline-none"
-              data-testid="live-center-search"
-              onChange={(event) =>
-                setFilter((current) => ({
-                  ...current,
-                  query: event.target.value,
-                }))
+      <div className="flex shrink-0 flex-col gap-2 border-b border-border/75 px-3 pb-2.5">
+        <div className="relative">
+          <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
+            <Icon icon={Search01Icon} size={13} />
+          </span>
+          <input
+            aria-label={t(m.searchLabel)}
+            className="h-8 w-full rounded-lg border border-border/80 bg-app-surface-soft/75 pr-7 pl-7.5 text-xs text-foreground placeholder:text-app-placeholder transition-colors focus:border-ring focus:bg-background focus:outline-none"
+            data-testid="live-center-search"
+            onChange={(event) =>
+              setFilter((current) => ({
+                ...current,
+                query: event.target.value,
+              }))
+            }
+            onKeyDown={(event) => {
+              if (isImeComposition(event)) return;
+              if (event.key === "Escape" && filter.query) {
+                event.preventDefault();
+                event.stopPropagation();
+                setFilter((current) => ({ ...current, query: "" }));
               }
-              onKeyDown={(event) => {
-                if (isImeComposition(event)) return;
-                if (event.key === "Escape" && filter.query) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setFilter((current) => ({ ...current, query: "" }));
-                }
-              }}
-              placeholder={t(m.searchPlaceholder)}
-              type="text"
-              value={filter.query}
-            />
-            {filter.query ? (
-              <button
-                aria-label={t(m.clearSearch)}
-                className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-                onClick={() =>
-                  setFilter((current) => ({ ...current, query: "" }))
-                }
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={11} />
-              </button>
-            ) : null}
-          </div>
-
-          <LiveCenterTabBar
-            onSelectView={handleSelectView}
-            tabs={tabs}
-            titleId={titleId}
-            view={view}
+            }}
+            placeholder={t(m.searchPlaceholder)}
+            type="text"
+            value={filter.query}
           />
-
-          {filterActive ? (
-            <div className="flex flex-wrap items-center gap-1">
-              {filter.status !== "all" ? (
-                <LiveCenterFilterChip
-                  label={t(GROUP_LABEL_MESSAGES[filter.status])}
-                  onRemove={() =>
-                    setFilter((current) => ({ ...current, status: "all" }))
-                  }
-                />
-              ) : null}
-              {selectedAgentOption ? (
-                <LiveCenterFilterChip
-                  label={selectedAgentOption.displayName}
-                  onRemove={() =>
-                    setFilter((current) => ({
-                      ...current,
-                      agentActorId: null,
-                    }))
-                  }
-                />
-              ) : null}
-              {filter.kind !== "all" ? (
-                <LiveCenterFilterChip
-                  label={t(
-                    FILTER_KIND_OPTIONS.find((opt) => opt.id === filter.kind)!
-                      .label,
-                  )}
-                  onRemove={() =>
-                    setFilter((current) => ({ ...current, kind: "all" }))
-                  }
-                />
-              ) : null}
-              {filter.snoozedOnly ? (
-                <LiveCenterFilterChip
-                  label={t(m.filterSnoozedOnly)}
-                  onRemove={() =>
-                    setFilter((current) => ({
-                      ...current,
-                      snoozedOnly: false,
-                    }))
-                  }
-                />
-              ) : null}
-              {!filter.showSnoozed ? (
-                <LiveCenterFilterChip
-                  label={t(tm.filterShowSnoozed)}
-                  onRemove={() =>
-                    setFilter((current) => ({
-                      ...current,
-                      showSnoozed: true,
-                    }))
-                  }
-                />
-              ) : null}
-            </div>
+          {filter.query ? (
+            <button
+              aria-label={t(m.clearSearch)}
+              className="absolute top-1/2 right-1.5 flex size-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              onClick={() =>
+                setFilter((current) => ({ ...current, query: "" }))
+              }
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={11} />
+            </button>
           ) : null}
         </div>
 
-        <div
-          aria-labelledby={`${titleId}-tab-${view}`}
-          className="workspace-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-2.5"
-          data-testid="live-center-feed"
-          role="tabpanel"
-        >
-          {actions.actionError ? (
-            <p
-              className="mb-2.5 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {actions.actionError}
-            </p>
-          ) : null}
+        <LiveCenterTabBar
+          onSelectView={handleSelectView}
+          tabs={tabs}
+          titleId={titleId}
+          view={view}
+        />
 
-          {actions.actionStatus ? (
-            <p
-              className="mb-2.5 flex items-center gap-1.5 rounded-lg border border-border bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-foreground"
-              role="status"
-            >
-              <Icon
-                className="shrink-0 text-app-success"
-                icon={Tick02Icon}
-                size={13}
-              />
-              <span>{actions.actionStatus}</span>
-            </p>
-          ) : null}
-
-          {inbox.error && !showDedicatedInboxError ? (
-            <div
-              className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2.5 py-2 text-xs text-muted-foreground"
-              role="alert"
-            >
-              <span>{t(m.loadFailed)}</span>
-              <button
-                className="shrink-0 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground hover:bg-accent"
-                onClick={() => void inbox.refresh()}
-                type="button"
-              >
-                {t(commonMessages.retry)}
-              </button>
-            </div>
-          ) : null}
-
-          {showInitialSkeleton ? (
-            <LiveCenterLoadingSkeleton />
-          ) : showDedicatedInboxError ? (
-            <LiveCenterErrorState
-              onRetry={() => void inbox.refresh()}
-              retrying={inbox.isRefreshing}
-            />
-          ) : view === "all" ? (
-            <div className="flex flex-col gap-3.5">
-              {actionHomeStrip}
-              {renderNeedsYouBlock()}
-              {renderInProgressBlock()}
-              {renderWorkGroupBlock("waiting")}
-              {renderWorkGroupBlock("planned")}
-              {renderSnoozedExtrasBlock()}
-
-              {!hasAllViewContent && !actionHomeActive ? (
-                <LiveCenterEmptyState
-                  description={
-                    filterActive
-                      ? t(m.emptyFilteredDescription)
-                      : t(m.emptyDescription)
-                  }
-                  onClearFilter={
-                    filterActive
-                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
-                      : undefined
-                  }
-                  title={
-                    filterActive ? t(m.emptyFilteredTitle) : t(m.emptyTitle)
-                  }
-                />
-              ) : null}
-              {historicalFailureDistribution}
-
-              <LiveCenterAutomationsSection
-                agentActorId={filter.agentActorId}
-                compact
-                hasDraft={hasPopoverDraft}
-                nowMs={nowMs}
-                onJumpToRoom={handleJumpToRoom}
-                onSelectRoutine={canFetch ? handleSelectRoutine : undefined}
-                onViewAll={() => setView("schedule")}
-                query={filter.query}
-                rooms={rooms}
-                selectedTargetKey={selectedTargetKey}
-                tenantId={tenantId}
-              />
-
-              <LiveCenterUpNextSection
-                agentActorId={filter.agentActorId}
-                agentOptions={upNextAgentOptions}
-                compact
-                hasDraft={hasPopoverDraft}
-                onPromoted={handleOpenItem}
-                onSelectSuggestion={
-                  canFetch ? handleSelectSuggestion : undefined
+        {filterActive ? (
+          <div className="flex flex-wrap items-center gap-1">
+            {filter.status !== "all" ? (
+              <LiveCenterFilterChip
+                label={t(GROUP_LABEL_MESSAGES[filter.status])}
+                onRemove={() =>
+                  setFilter((current) => ({ ...current, status: "all" }))
                 }
-                onViewAll={() => setView("schedule")}
-                query={filter.query}
-                selectedTargetKey={selectedTargetKey}
-                tenantId={tenantId}
               />
+            ) : null}
+            {selectedAgentOption ? (
+              <LiveCenterFilterChip
+                label={selectedAgentOption.displayName}
+                onRemove={() =>
+                  setFilter((current) => ({
+                    ...current,
+                    agentActorId: null,
+                  }))
+                }
+              />
+            ) : null}
+            {filter.kind !== "all" ? (
+              <LiveCenterFilterChip
+                label={t(
+                  FILTER_KIND_OPTIONS.find((opt) => opt.id === filter.kind)!
+                    .label,
+                )}
+                onRemove={() =>
+                  setFilter((current) => ({ ...current, kind: "all" }))
+                }
+              />
+            ) : null}
+            {filter.snoozedOnly ? (
+              <LiveCenterFilterChip
+                label={t(m.filterSnoozedOnly)}
+                onRemove={() =>
+                  setFilter((current) => ({
+                    ...current,
+                    snoozedOnly: false,
+                  }))
+                }
+              />
+            ) : null}
+            {!filter.showSnoozed ? (
+              <LiveCenterFilterChip
+                label={t(tm.filterShowSnoozed)}
+                onRemove={() =>
+                  setFilter((current) => ({
+                    ...current,
+                    showSnoozed: true,
+                  }))
+                }
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </div>
 
+      <div
+        aria-labelledby={`${titleId}-tab-${view}`}
+        className="workspace-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-2.5"
+        data-testid="live-center-feed"
+        role="tabpanel"
+      >
+        {actions.actionError ? (
+          <p
+            className="mb-2.5 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-xs text-(--app-status-danger-text)"
+            role="alert"
+          >
+            {actions.actionError}
+          </p>
+        ) : null}
+
+        {actions.actionStatus ? (
+          <p
+            className="mb-2.5 flex items-center gap-1.5 rounded-lg border border-border bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-foreground"
+            role="status"
+          >
+            <Icon
+              className="shrink-0 text-app-success"
+              icon={Tick02Icon}
+              size={13}
+            />
+            <span>{actions.actionStatus}</span>
+          </p>
+        ) : null}
+
+        {inbox.error && !showDedicatedInboxError ? (
+          <div
+            className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2.5 py-2 text-xs text-muted-foreground"
+            role="alert"
+          >
+            <span>{t(m.loadFailed)}</span>
+            <button
+              className="shrink-0 rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground hover:bg-accent"
+              onClick={() => void inbox.refresh()}
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </button>
+          </div>
+        ) : null}
+
+        {showInitialSkeleton ? (
+          <LiveCenterLoadingSkeleton />
+        ) : showDedicatedInboxError ? (
+          <LiveCenterErrorState
+            onRetry={() => void inbox.refresh()}
+            retrying={inbox.isRefreshing}
+          />
+        ) : view === "all" ? (
+          <div className="flex flex-col gap-3.5">
+            {actionHomeStrip}
+            {renderNeedsYouBlock()}
+            {renderInProgressBlock()}
+            {renderWorkGroupBlock("waiting")}
+            {renderWorkGroupBlock("planned")}
+            {renderSnoozedExtrasBlock()}
+
+            {!hasAllViewContent && !actionHomeActive ? (
+              <LiveCenterEmptyState
+                description={
+                  filterActive
+                    ? t(m.emptyFilteredDescription)
+                    : t(m.emptyDescription)
+                }
+                onClearFilter={
+                  filterActive
+                    ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                    : undefined
+                }
+                title={filterActive ? t(m.emptyFilteredTitle) : t(m.emptyTitle)}
+              />
+            ) : null}
+            {historicalFailureDistribution}
+
+            <LiveCenterAutomationsSection
+              agentActorId={filter.agentActorId}
+              compact
+              hasDraft={hasPopoverDraft}
+              nowMs={nowMs}
+              onJumpToRoom={handleJumpToRoom}
+              onSelectRoutine={canFetch ? handleSelectRoutine : undefined}
+              onViewAll={() => setView("schedule")}
+              query={filter.query}
+              rooms={rooms}
+              selectedTargetKey={selectedTargetKey}
+              tenantId={tenantId}
+            />
+
+            <LiveCenterUpNextSection
+              agentActorId={filter.agentActorId}
+              agentOptions={upNextAgentOptions}
+              compact
+              hasDraft={hasPopoverDraft}
+              onPromoted={handleOpenItem}
+              onSelectSuggestion={canFetch ? handleSelectSuggestion : undefined}
+              onViewAll={() => setView("schedule")}
+              query={filter.query}
+              selectedTargetKey={selectedTargetKey}
+              tenantId={tenantId}
+            />
+
+            {!isEveryday && pinnedCardsEnabled ? (
               <Suspense fallback={null}>
                 <LazyLiveCenterLivePanelsDock
                   onNavigate={handleExplicitJump}
@@ -2013,145 +2048,145 @@ export function LiveCenterPanel({
                   tenantId={tenantId}
                 />
               </Suspense>
+            ) : null}
 
-              {renderWorkGroupBlock("closed")}
+            {renderWorkGroupBlock("closed")}
 
-              <LiveCenterNetworkStrip
+            <LiveCenterNetworkStrip
+              onNavigate={handleExplicitJump}
+              tenantId={tenantId}
+            />
+            <Suspense fallback={null}>
+              <LazyLiveCenterCheckupStrip
                 onNavigate={handleExplicitJump}
                 tenantId={tenantId}
               />
-              <Suspense fallback={null}>
-                <LazyLiveCenterCheckupStrip
-                  onNavigate={handleExplicitJump}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            </div>
-          ) : view === "needs-you" ? (
-            <div className="flex flex-col gap-3.5">
-              {actionHomeStrip}
-              {renderNeedsYouBlock()}
-              {renderSnoozedExtrasBlock()}
-              {!hasNeedsYouContent && !hasSnoozedExtras && !actionHomeActive ? (
-                <LiveCenterEmptyState
-                  actionLabel={
-                    model.counts.live > 0 && !filterActive
-                      ? t(m.viewRunningTab)
-                      : undefined
-                  }
-                  description={
-                    filterActive
-                      ? t(m.emptyFilteredDescription)
-                      : model.counts.live > 0
-                        ? t(m.emptyNeedsYouRunningDescription, {
-                            count: model.counts.live,
-                          })
-                        : t(m.emptyDescription)
-                  }
-                  onAction={
-                    model.counts.live > 0 && !filterActive
-                      ? () => setView("live")
-                      : undefined
-                  }
-                  onClearFilter={
-                    filterActive
-                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
-                      : undefined
-                  }
-                  title={
-                    filterActive
-                      ? t(m.emptyFilteredTitle)
-                      : t(m.emptyNeedsYouTitle)
-                  }
-                />
-              ) : null}
-              {historicalFailureDistribution}
-            </div>
-          ) : view === "unreads" ? (
-            <div className="flex flex-col gap-3.5">
-              <LiveCenterUnreadsView
-                filterActive={filterActive}
-                nowMs={nowMs}
-                onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
-                onJumpToRoom={handleJumpToRoom}
-                onOpenTerminal={setActiveTerminal}
-                onSelectItem={handleSelectUnreadItem}
-                selectedTargetKey={selectedTargetKey}
-                selectedUnreadId={selectedUnreadId}
-                unreads={unreadsModel}
+            </Suspense>
+          </div>
+        ) : view === "needs-you" ? (
+          <div className="flex flex-col gap-3.5">
+            {actionHomeStrip}
+            {renderNeedsYouBlock()}
+            {renderSnoozedExtrasBlock()}
+            {!hasNeedsYouContent && !hasSnoozedExtras && !actionHomeActive ? (
+              <LiveCenterEmptyState
+                actionLabel={
+                  model.counts.live > 0 && !filterActive
+                    ? t(m.viewRunningTab)
+                    : undefined
+                }
+                description={
+                  filterActive
+                    ? t(m.emptyFilteredDescription)
+                    : model.counts.live > 0
+                      ? t(m.emptyNeedsYouRunningDescription, {
+                          count: model.counts.live,
+                        })
+                      : t(m.emptyDescription)
+                }
+                onAction={
+                  model.counts.live > 0 && !filterActive
+                    ? () => setView("live")
+                    : undefined
+                }
+                onClearFilter={
+                  filterActive
+                    ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                    : undefined
+                }
+                title={
+                  filterActive
+                    ? t(m.emptyFilteredTitle)
+                    : t(m.emptyNeedsYouTitle)
+                }
               />
-            </div>
-          ) : view === "live" ? (
-            <div className="flex flex-col gap-3.5">
-              {renderInProgressBlock()}
-
-              {effectiveRecentlyCompleted.length > 0 ? (
-                <LiveCenterRecentlyCompletedSection
-                  expanded={completedExpanded}
-                  items={effectiveRecentlyCompleted}
-                  now={workingClock.now}
-                  onInspectWorkItem={canFetch ? handleOpenItem : undefined}
-                  onNavigate={handleExplicitJump}
-                  onToggle={() => setCompletedExpanded((open) => !open)}
-                  roomsById={roomsById}
-                  tenantId={tenantId}
-                />
-              ) : null}
-
-              {!hasLiveViewContent ? (
-                <LiveCenterEmptyState
-                  description={
-                    filterActive
-                      ? t(m.emptyFilteredDescription)
-                      : t(m.emptyRunningDescription)
-                  }
-                  onClearFilter={
-                    filterActive
-                      ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
-                      : undefined
-                  }
-                  title={
-                    filterActive
-                      ? t(m.emptyFilteredTitle)
-                      : t(m.emptyRunningTitle)
-                  }
-                />
-              ) : null}
-
-              <LiveCenterNetworkStrip
-                alwaysShow
-                onNavigate={handleExplicitJump}
-                tenantId={tenantId}
-              />
-              <Suspense fallback={null}>
-                <LazyLiveCenterCheckupStrip
-                  onNavigate={handleExplicitJump}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            </div>
-          ) : (
-            <LiveCenterScheduleView
-              agentActorId={filter.agentActorId}
-              agentOptions={upNextAgentOptions}
-              hasDraft={hasPopoverDraft}
+            ) : null}
+            {historicalFailureDistribution}
+          </div>
+        ) : view === "unreads" ? (
+          <div className="flex flex-col gap-3.5">
+            <LiveCenterUnreadsView
+              filterActive={filterActive}
               nowMs={nowMs}
               onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
               onJumpToRoom={handleJumpToRoom}
-              onPromoted={handleOpenItem}
-              onSelectRoutine={canFetch ? handleSelectRoutine : undefined}
-              onSelectSuggestion={canFetch ? handleSelectSuggestion : undefined}
-              query={filter.query}
-              rooms={rooms}
-              routines={routinesQuery.data?.items}
-              routinesLoading={routinesQuery.isLoading && !routinesQuery.data}
+              onOpenTerminal={setActiveTerminal}
+              onSelectItem={handleSelectUnreadItem}
               selectedTargetKey={selectedTargetKey}
+              selectedUnreadId={selectedUnreadId}
+              unreads={unreadsModel}
+            />
+          </div>
+        ) : view === "live" ? (
+          <div className="flex flex-col gap-3.5">
+            {renderInProgressBlock()}
+
+            {effectiveRecentlyCompleted.length > 0 ? (
+              <LiveCenterRecentlyCompletedSection
+                expanded={completedExpanded}
+                items={effectiveRecentlyCompleted}
+                now={workingClock.now}
+                onInspectWorkItem={canFetch ? handleOpenItem : undefined}
+                onNavigate={handleExplicitJump}
+                onToggle={() => setCompletedExpanded((open) => !open)}
+                roomsById={roomsById}
+                tenantId={tenantId}
+              />
+            ) : null}
+
+            {!hasLiveViewContent ? (
+              <LiveCenterEmptyState
+                description={
+                  filterActive
+                    ? t(m.emptyFilteredDescription)
+                    : t(m.emptyRunningDescription)
+                }
+                onClearFilter={
+                  filterActive
+                    ? () => setFilter(DEFAULT_LIVE_CENTER_FILTER)
+                    : undefined
+                }
+                title={
+                  filterActive
+                    ? t(m.emptyFilteredTitle)
+                    : t(m.emptyRunningTitle)
+                }
+              />
+            ) : null}
+
+            <LiveCenterNetworkStrip
+              alwaysShow
+              onNavigate={handleExplicitJump}
               tenantId={tenantId}
             />
-          )}
-        </div>
+            <Suspense fallback={null}>
+              <LazyLiveCenterCheckupStrip
+                onNavigate={handleExplicitJump}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          </div>
+        ) : (
+          <LiveCenterScheduleView
+            agentActorId={filter.agentActorId}
+            agentOptions={upNextAgentOptions}
+            hasDraft={hasPopoverDraft}
+            nowMs={nowMs}
+            onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+            onJumpToRoom={handleJumpToRoom}
+            onPromoted={handleOpenItem}
+            onSelectRoutine={canFetch ? handleSelectRoutine : undefined}
+            onSelectSuggestion={canFetch ? handleSelectSuggestion : undefined}
+            query={filter.query}
+            rooms={rooms}
+            routines={routinesQuery.data?.items}
+            routinesLoading={routinesQuery.isLoading && !routinesQuery.data}
+            selectedTargetKey={selectedTargetKey}
+            tenantId={tenantId}
+          />
+        )}
       </div>
-    </>
+    </div>
   );
 
   const dialogs = (
@@ -2246,6 +2281,7 @@ export function LiveCenterPanel({
       data-voice-area="sidebar"
       ref={panelRef}
     >
+      {desktopHeader}
       {handoffOpen ? handoffPanel : panelBody}
       {dialogs}
     </section>

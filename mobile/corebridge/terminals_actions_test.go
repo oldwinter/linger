@@ -484,6 +484,7 @@ func waitForTerminalEvent(t *testing.T, host *fakeHostBridge, pred func(Terminal
 }
 
 func TestTerminalRepaintKeepsScrollbackAndRepeatedLiveLines(t *testing.T) {
+	t.Parallel()
 	st := terminalsRuntimeState{attachBuffer: "history\nold line\nprompt"}
 	paint := herdr.AttachOutput{RepaintRows: 2, Text: "same\r\nprompt\x1b[2;7H"}
 	for range 2 {
@@ -504,6 +505,7 @@ func TestTerminalRepaintKeepsScrollbackAndRepeatedLiveLines(t *testing.T) {
 }
 
 func TestTerminalsActionsHTTPAndWebSocketAttach(t *testing.T) {
+	t.Parallel()
 	harness := newFakeHerdrHarness()
 	rt, host := startConnectedTerminalsRuntime(t, harness)
 
@@ -658,6 +660,7 @@ func TestTerminalsActionsHTTPAndWebSocketAttach(t *testing.T) {
 }
 
 func TestTerminalsAttachPollingFallbackAndUnavailable(t *testing.T) {
+	t.Parallel()
 	harness := newFakeHerdrHarness()
 	harness.disableWS = true
 	rt, host := startConnectedTerminalsRuntime(t, harness)
@@ -688,6 +691,7 @@ func TestTerminalsAttachPollingFallbackAndUnavailable(t *testing.T) {
 }
 
 func TestTerminalsDemoModeEndToEnd(t *testing.T) {
+	t.Parallel()
 	host := newFakeHostBridge()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
@@ -814,6 +818,7 @@ func TestTerminalsDemoModeEndToEnd(t *testing.T) {
 }
 
 func TestMergeHerdrMachinesPreservesNonZeroCountsAndMetadata(t *testing.T) {
+	t.Parallel()
 	online := true
 	machRes := []herdr.MachineView{
 		{Name: "remote-a", State: "connected", Version: "0.1.21", LiveCount: 0, BlockedCount: 0},
@@ -844,6 +849,7 @@ func TestMergeHerdrMachinesPreservesNonZeroCountsAndMetadata(t *testing.T) {
 }
 
 func TestTerminalsListMergesAndDerivesRemoteMachineCounts(t *testing.T) {
+	t.Parallel()
 	t.Run("merges non-zero counts when machines endpoint returns zero", func(t *testing.T) {
 		online := true
 		fakeTeamHub, err := testutil.NewFakeServer(false)

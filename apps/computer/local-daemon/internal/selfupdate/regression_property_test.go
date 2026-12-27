@@ -173,6 +173,7 @@ func propRenderWindowsInstaller(target string, app, deps protocol.ReleaseFile, p
 
 // Covers commit 4afb16f4a (windows-stager-digest-utf8-and-tamper-verification).
 func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testing.T) {
+	t.Parallel()
 	t.Run("writeExclusivePrivateFile_creates_0600_and_never_overwrites", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			dir := t.TempDir()
@@ -269,15 +270,22 @@ func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testi
 	t.Run("prepare_enforces_installer_digest_and_utf8_for_downloaded_and_embedded", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			target := rapid.SampledFrom([]string{"win32-x64", "win32-arm64"}).Draw(rt, "target")
-			depsBytes := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "deps_bytes")
+			depsPayload := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "deps_bytes")
+			depsBytes := appArchive(t, archiveEntry{name: "runtime/bin/node.exe", typeflag: tar.TypeReg, content: string(depsPayload)})
 			depsSHA := sha256Hex(depsBytes)
 			depsPath := "/install/files/deps-" + target + "-" + depsSHA + ".tar.gz"
 
 			mode := rapid.IntRange(0, 4).Draw(rt, "mode")
 			switch mode {
 			case 0, 1, 2:
-				// Separate downloaded installer path (app archive is plain bytes without embedded ps1).
-				appBytes := rapid.SliceOfN(rapid.Byte(), 1, 64).Draw(rt, "app_bytes")
+				// Separate downloaded installer path (valid app tar.gz without embedded ps1).
+				appPayload := rapid.StringMatching(`^[A-Za-z0-9]{1,32}$`).Draw(rt, "app_payload")
+				appBytes, tarErr := propBuildTarGz([]archiveEntry{
+					{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: appPayload},
+				})
+				if tarErr != nil {
+					rt.Fatalf("build valid app tar.gz: %v", tarErr)
+				}
 				appSHA := sha256Hex(appBytes)
 				appPath := "/install/files/app-" + target + "-" + appSHA + ".tar.gz"
 				req := StageRequest{
@@ -292,14 +300,15 @@ func TestPropertyWindowsStagerDigestUTF8AndTamperVerification_4afb16f4a(t *testi
 				wantOK := false
 				switch mode {
 				case 0:
-					// Valid UTF-8 script with matching metadata and optional pinned digest.
+					// Valid UTF-8 script with matching metadata succeeds only when InstallerSHA256 is pinned.
 					prefix := rapid.StringMatching(`^[A-Za-z0-9 #_\-\n]{0,32}$`).Draw(rt, "prefix")
 					suffix := rapid.StringMatching(`^[A-Za-z0-9 #_\-\n]{0,32}$`).Draw(rt, "suffix")
 					scriptBytes = propRenderWindowsInstaller(target, req.App, req.Deps, prefix, suffix)
-					if rapid.Bool().Draw(rt, "pin_digest") {
+					pinDigest := rapid.Bool().Draw(rt, "pin_digest")
+					if pinDigest {
 						req.InstallerSHA256 = sha256Hex(scriptBytes)
 					}
-					wantOK = true
+					wantOK = pinDigest
 				case 1:
 					// Valid script but mismatched InstallerSHA256.
 					scriptBytes = propRenderWindowsInstaller(target, req.App, req.Deps, "", "")
@@ -565,6 +574,7 @@ func propFlipASCIICase(t *rapid.T, s, label string) string {
 
 // Covers commit 4afb16f4a (windows-stager-download-origin-redirect-and-proxy-hardening).
 func TestPropertyWindowsStagerOriginRedirectAndProxyHardening_4afb16f4a(t *testing.T) {
+	t.Parallel()
 	t.Run("sameURLOrigin_nil_safety_symmetry_and_case_folding", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			schemeA := rapid.SampledFrom([]string{"http", "https", "HTTP", "HTTPS", "HtTpS"}).Draw(rt, "schemeA")
@@ -836,6 +846,7 @@ func TestPropertyWindowsStagerOriginRedirectAndProxyHardening_4afb16f4a(t *testi
 
 // Covers commit 2b8499941 (selfupdate-bounded-archive-entry-and-stager-origin).
 func TestPropertySelfUpdateBoundedArchiveEntryAndStagerOrigin_2b8499941(t *testing.T) {
+	t.Parallel()
 	t.Run("extractArchiveEntry_enforces_type_and_size_bounds", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			targetEntry := rapid.SampledFrom([]string{installerEntry, windowsInstallerEntry, "dir/entry.txt"}).Draw(rt, "target_entry")
@@ -1004,6 +1015,7 @@ func propExpectedValidWebOrigin(origin string) bool {
 
 // Covers commit 5b4adc6b7 (selfupdate-web-origin-https-and-loopback-validation).
 func TestPropertySelfUpdateWebOriginHTTPSAndLoopbackValidation_5b4adc6b7(t *testing.T) {
+	t.Parallel()
 	t.Run("isLoopbackWebOriginHost_matches_exact_loopback_set", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			var host string

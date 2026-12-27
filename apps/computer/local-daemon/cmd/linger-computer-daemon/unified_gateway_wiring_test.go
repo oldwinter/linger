@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -15,9 +19,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/unifiedgateway"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 type fakePiSpecLookup struct {
@@ -266,6 +274,109 @@ func TestSpeechGatewayAdapterRejectsUnsupportedPrompt(t *testing.T) {
 	}
 }
 
+func TestParseDaemonArgsStandaloneGateway(t *testing.T) {
+	parsed, err := parseDaemonArgs([]string{"--config", "/tmp/standalone.json", "--standalone-gateway"})
+	if err != nil {
+		t.Fatalf("parseDaemonArgs: %v", err)
+	}
+	if !parsed.standaloneGateway || !parsed.gatewayOnly || parsed.configPath != "/tmp/standalone.json" {
+		t.Fatalf("unexpected parsed args: %+v", parsed)
+	}
+}
+
+func TestImageGatewayAdapterGeneratesFromLocalMedia(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nmock-image")
+	fakeMFlux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer fakeMFlux.Close()
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BaseURL: fakeMFlux.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer mediaSvc.Close(context.Background())
+
+	adapter := &imageGatewayAdapter{media: mediaSvc}
+	models := adapter.ListImageModels(context.Background())
+	if len(models) == 0 {
+		t.Fatal("expected attached mflux adapter to advertise built-in image presets")
+	}
+	out, err := adapter.GenerateImages(context.Background(), unifiedgateway.ImageGenerateInput{
+		ModelID:        multimodal.PresetFlux2Klein4BID,
+		Prompt:         "minimalist ceramic mug",
+		Width:          512,
+		Height:         512,
+		N:              1,
+		ResponseFormat: "b64_json",
+	})
+	if err != nil {
+		t.Fatalf("GenerateImages: %v", err)
+	}
+	if len(out.Data) != 1 || out.Data[0].B64JSON == "" {
+		t.Fatalf("unexpected GenerateImages output: %+v", out)
+	}
+}
+
+func TestCatalogAdapterDownloadHonorsAirgap(t *testing.T) {
+	_, _ = airgap.SetEnabled(true, "test", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	defer func() {
+		_, _ = airgap.SetEnabled(false, "test", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	}()
+
+	adapter := &localModelsCatalogAdapter{}
+	err := adapter.DownloadModel(context.Background(), "qwen3.5-9b")
+	var gErr *unifiedgateway.GatewayError
+	if !errors.As(err, &gErr) || gErr.Code != "AIRGAP_BLOCKED" || gErr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 AIRGAP_BLOCKED, got %v", err)
+	}
+	events := networkactivity.Device.Snapshot("")
+	foundBlocked := false
+	for _, ev := range events {
+		if ev.Source == networkactivity.SourceModel && ev.Kind == "download" && ev.State == "blocked" && ev.Reason == networkactivity.ReasonBlockedByAirgap {
+			foundBlocked = true
+		}
+	}
+	if !foundBlocked {
+		t.Fatalf("expected blocked_by_airgap networkactivity event, got %+v", events)
+	}
+}
+
+func TestCatalogAdapterRejectsInvalidModelIDs(t *testing.T) {
+	adapter := &localModelsCatalogAdapter{}
+	badIDs := []string{"", "--help", "-v", "../etc/passwd", "org/model", "bad model"}
+	for _, bad := range badIDs {
+		for _, tc := range []struct {
+			name string
+			fn   func(string) error
+		}{
+			{"DownloadModel", func(id string) error { return adapter.DownloadModel(context.Background(), id) }},
+			{"CancelModelDownload", func(id string) error { return adapter.CancelModelDownload(context.Background(), id) }},
+			{"RemoveModel", func(id string) error { return adapter.RemoveModel(context.Background(), id) }},
+		} {
+			err := tc.fn(bad)
+			var gErr *unifiedgateway.GatewayError
+			if !errors.As(err, &gErr) || gErr.Status != http.StatusBadRequest || gErr.Code != "INVALID_MODEL_ID" {
+				t.Fatalf("%s(%q): want 400 INVALID_MODEL_ID, got %v", tc.name, bad, err)
+			}
+		}
+	}
+}
+
 type countingRoundTripper struct {
 	base  http.RoundTripper
 	calls atomic.Int32
@@ -413,8 +524,8 @@ func TestOCRGatewayAdapterLoopbackDescriptorSecurityAndEndToEnd(t *testing.T) {
 		t.Fatalf("svc.Start: %v", err)
 	}
 	apiKey, _ := svc.SecretAPIKey()
-	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
-	req, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", strings.NewReader(string(png)))
+	png := minimalValidTestPNG(t)
+	req, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", bytes.NewReader(png))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "image/png")
 	res, err := http.DefaultClient.Do(req)
@@ -583,7 +694,7 @@ func TestOCRGatewayAdapterProbeFailuresAndErrorRedaction(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	apiKey, _ := svc.SecretAPIKey()
-	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d}
+	png := minimalValidTestPNG(t)
 
 	// 1. Probe 5xx under Air-Gap MUST return 503 (never 404/409) for both default and explicit model.
 	statusMode.Store(1)
@@ -724,4 +835,15 @@ func TestOCRGatewayAdapterProbeFailuresAndErrorRedaction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func minimalValidTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
 }

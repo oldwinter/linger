@@ -51,6 +51,7 @@ func mustHex(t *testing.T, raw string) []byte {
 }
 
 func TestContractSessionVectorsMatchByteForByte(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join("..", "..", "..", "contracts", "mobile-session", "vectors.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {

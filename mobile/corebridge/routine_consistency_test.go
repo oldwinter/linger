@@ -19,6 +19,7 @@ import (
 )
 
 func TestRoutineOfflineConsistency(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		status        int
@@ -34,6 +35,7 @@ func TestRoutineOfflineConsistency(t *testing.T) {
 		{"timeout", 408, true, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			srv, err := testutil.NewFakeServer(false)
 			if err != nil {
 				t.Fatal(err)
@@ -109,6 +111,7 @@ func TestRoutineOfflineConsistency(t *testing.T) {
 // The writer exits without Stop. Restore only still-authorized sources in a
 // fresh process with the server offline, even for a shared canonical RoomID.
 func TestRoutineColdStart(t *testing.T) {
+	t.Parallel()
 	if dir := os.Getenv("LINGER_TEST_ROUTINE_DIR"); dir != "" {
 		cfg, _ := json.Marshal(StartConfig{DataDir: dir})
 		rt, err := Start(cfg, newFakeHostBridge())
@@ -161,7 +164,7 @@ func TestRoutineColdStart(t *testing.T) {
 	defer proxy.Close()
 	dir := t.TempDir()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRoutineColdStart$")
-	cmd.Env = append(os.Environ(), "LINGER_TEST_ROUTINE_DIR="+dir, "LINGER_TEST_HOST_URL="+proxy.URL)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", "LINGER_TEST_ROUTINE_DIR="+dir, "LINGER_TEST_HOST_URL="+proxy.URL)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("writer: %v %s", err, out)
 	}
@@ -197,6 +200,7 @@ func TestRoutineColdStart(t *testing.T) {
 }
 
 func TestRoutineFilteredReadCannotCrossHosts(t *testing.T) {
+	t.Parallel()
 	a, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatal(err)
@@ -279,13 +283,14 @@ func TestRoutineFilteredReadCannotCrossHosts(t *testing.T) {
 // An initial /me failure skips connectHost's success path. SSE recovery must
 // persist the tenant before the next launch, without an explicit refresh.
 func TestRoutineRecoveredColdStart(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := os.Getenv("LINGER_TEST_RECOVERY_DIR")
 	writer := dir != ""
 	if !writer {
 		dir = t.TempDir()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRoutineRecoveredColdStart$")
-		cmd.Env = append(os.Environ(), "LINGER_TEST_RECOVERY_DIR="+dir)
+		cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", "LINGER_TEST_RECOVERY_DIR="+dir)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("writer: %v %s", err, out)
 		}
@@ -325,10 +330,22 @@ func TestRoutineRecoveredColdStart(t *testing.T) {
 		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			snap := rt.store.Snapshot()
 			if snap.TenantID == srv.TenantID && len(snap.Routines) == 1 && me.Load() >= 2 {
-				return
+				// The snapshot can precede the SQLite transaction. Stop only
+				// after the source page used by offline hydration is durable.
+				cs := rt.store.Cache()
+				if cs == nil {
+					t.Fatal("recovered without a workspace cache")
+				}
+				pages, err := cs.RoutinePages(ctx, srv.TenantID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if items := pages["room_general"]; len(items) == 1 && items[0].ID == "saved" {
+					return
+				}
 			}
 		}
-		t.Fatal("SSE did not recover the authorized routine")
+		t.Fatal("SSE did not recover and persist the authorized routine")
 	}
 	defer rt.Stop()
 	profile, ok := rt.cfgStore.ActiveHost()

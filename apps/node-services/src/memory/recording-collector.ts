@@ -38,6 +38,36 @@ import type { CliOptions } from "./options.js";
 
 export const MAX_TRANSCRIPT_BYTES = 4_000_000;
 
+/**
+ * Holds owner-private meeting memos strictly in memory per SessionlyCollection
+ * instance so raw memo_markdown is NEVER serialized into collection.json on disk.
+ */
+const transientOwnerMemos = new WeakMap<SessionlyCollection, string>();
+
+/**
+ * Holds personal vocabulary hints strictly in memory per SessionlyCollection
+ * instance so raw custom_vocabulary terms are NEVER serialized into
+ * collection.json on disk.
+ */
+const transientCustomVocabularies = new WeakMap<
+  SessionlyCollection,
+  readonly string[]
+>();
+
+/** Reads an in-memory owner memo attached to a SessionlyCollection, if present. */
+export function getTransientOwnerMemo(
+  collection: SessionlyCollection,
+): string | undefined {
+  return transientOwnerMemos.get(collection);
+}
+
+/** Reads in-memory personal vocabulary terms attached to a SessionlyCollection, if present. */
+export function getTransientCustomVocabulary(
+  collection: SessionlyCollection,
+): readonly string[] | undefined {
+  return transientCustomVocabularies.get(collection);
+}
+
 export interface RecordingCandidate extends RecordingSessionSource {
   tenantId: string;
   roomId: string;
@@ -48,6 +78,10 @@ export interface RecordingCandidate extends RecordingSessionSource {
   creatorName: string;
   agentIsMember: boolean;
   humanIsMember: boolean;
+  /** Owner-private meeting memo kept strictly in memory (never written to collection.json). */
+  ownerMemoMarkdown?: string;
+  /** Personal vocabulary terms kept strictly in memory (never written to collection.json). */
+  customVocabulary?: readonly string[];
   /** The recorder's private questions and task requests; set only when the recorder is the represented Human. */
   privateContext?: string;
 }
@@ -166,15 +200,36 @@ export async function queryRecordingCandidates(
       private_questions: RecordingPrivateRows["questions"] | null;
       title?: string | null;
       output_language: RecordingSessionSource["outputLanguage"] | null;
+      owner_memo_markdown?: string | null;
+      summary_template_id?: string | null;
+      summary_template_name_en?: string | null;
+      summary_template_sections?:
+        | RecordingSessionSource["summaryTemplateSections"]
+        | null;
+      summary_template_prompt_instructions?: string | null;
+      summary_template_allowed_variables?: string[] | null;
+      summary_length_mode?: RecordingSessionSource["summaryLengthMode"] | null;
+      auto_format_instructions?: string | null;
+      auto_format_variables?: string[] | null;
+      summary_attendees?: string[] | null;
+      custom_vocabulary?: string[] | null;
+      summary_output_language?: string | null;
     }[]
   >`
     SELECT capture_id AS id, tenant_id, room_id, room_name, document_id,
       version_id, sha256, size_bytes, started_at, ready_at, source_date_at,
       duration_ms, creator_id, creator_name, agent_is_member, human_is_member,
-      recording_start_offset_ms, private_questions, title, output_language
+      recording_start_offset_ms, private_questions, title, output_language,
+      owner_memo_markdown, summary_template_id, summary_template_name_en,
+      summary_template_sections, summary_template_prompt_instructions,
+      summary_template_allowed_variables, summary_length_mode,
+      auto_format_instructions, auto_format_variables, summary_attendees,
+      custom_vocabulary, summary_output_language
     FROM memory_source.meeting_summary_inputs
     WHERE agent_management_id = ${subject.agentManagementId}
       AND (${captureId ?? null}::text IS NULL OR capture_id = ${captureId ?? null})
+      AND (${captureId ?? null}::text IS NOT NULL
+        OR (auto_summarize_meetings = true OR manual_summary_requested_at IS NOT NULL))
       AND (${captureId ?? null}::text IS NOT NULL
         OR ready_at >= ${since}::timestamptz
         OR private_changed_at >= ${since}::timestamptz)
@@ -182,6 +237,11 @@ export async function queryRecordingCandidates(
   `;
   return rows.map((row) => {
     const title = row.title?.trim();
+    const durationMs = Number(row.duration_ms);
+    const durationLabel =
+      Number.isFinite(durationMs) && durationMs > 0
+        ? formatRecordingDurationLabel(durationMs)
+        : undefined;
     return {
       captureId: row.id,
       tenantId: row.tenant_id,
@@ -192,9 +252,7 @@ export async function queryRecordingCandidates(
       sha256: row.sha256,
       sizeBytes: Number(row.size_bytes),
       startedAt: row.started_at.toISOString(),
-      endedAt: new Date(
-        row.started_at.getTime() + Number(row.duration_ms),
-      ).toISOString(),
+      endedAt: new Date(row.started_at.getTime() + durationMs).toISOString(),
       readyAt: row.ready_at.toISOString(),
       date: localDate(row.source_date_at),
       creatorId: row.creator_id,
@@ -202,10 +260,77 @@ export async function queryRecordingCandidates(
       agentIsMember: row.agent_is_member,
       humanIsMember: row.human_is_member,
       ...(title ? { title } : {}),
+      ...(durationLabel ? { durationLabel } : {}),
+      ...(Array.isArray(row.summary_attendees)
+        ? (() => {
+            const attendees = row.summary_attendees
+              .map((name) => (typeof name === "string" ? name.trim() : ""))
+              .filter(Boolean);
+            return attendees.length > 0 ? { attendees } : {};
+          })()
+        : {}),
       ...(row.output_language ? { outputLanguage: row.output_language } : {}),
+      ...(row.summary_output_language?.trim()
+        ? { summaryOutputLanguage: row.summary_output_language.trim() }
+        : {}),
+      ...(Array.isArray(row.custom_vocabulary)
+        ? (() => {
+            const vocab = row.custom_vocabulary
+              .map((term) => (typeof term === "string" ? term.trim() : ""))
+              .filter(Boolean);
+            return vocab.length > 0 ? { customVocabulary: vocab } : {};
+          })()
+        : {}),
+      ...(row.owner_memo_markdown?.trim()
+        ? { ownerMemoMarkdown: row.owner_memo_markdown.trim() }
+        : {}),
+      ...(row.summary_template_id?.trim()
+        ? { summaryTemplateId: row.summary_template_id.trim() }
+        : {}),
+      ...(row.summary_template_name_en?.trim()
+        ? { summaryTemplateName: row.summary_template_name_en.trim() }
+        : {}),
+      ...(Array.isArray(row.summary_template_sections) &&
+      row.summary_template_sections.length > 0
+        ? { summaryTemplateSections: row.summary_template_sections }
+        : {}),
+      ...(row.summary_template_prompt_instructions?.trim()
+        ? {
+            summaryTemplatePromptInstructions:
+              row.summary_template_prompt_instructions.trim(),
+          }
+        : {}),
+      ...(Array.isArray(row.summary_template_allowed_variables) &&
+      row.summary_template_allowed_variables.length > 0
+        ? {
+            summaryTemplateAllowedVariables:
+              row.summary_template_allowed_variables,
+          }
+        : {}),
+      ...(row.summary_length_mode
+        ? { summaryLengthMode: row.summary_length_mode }
+        : {}),
+      ...(row.auto_format_instructions?.trim()
+        ? { autoFormatInstructions: row.auto_format_instructions.trim() }
+        : {}),
+      ...(Array.isArray(row.auto_format_variables) &&
+      row.auto_format_variables.length > 0
+        ? { autoFormatVariables: row.auto_format_variables }
+        : {}),
       ...privateContextField(row),
     };
   });
+}
+
+function formatRecordingDurationLabel(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
+  }
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 function privateContextField(row: {
@@ -443,7 +568,7 @@ export function recordingCollection(
     privateContext,
   } = candidate;
   const normalizedTitle = title?.trim();
-  return {
+  const collection: SessionlyCollection = {
     schemaVersion: 1,
     date: candidate.date,
     timeZone: localTimeZone(),
@@ -463,7 +588,46 @@ export function recordingCollection(
       endedAt,
       readyAt,
       ...(normalizedTitle ? { title: normalizedTitle } : {}),
+      ...(candidate.durationLabel
+        ? { durationLabel: candidate.durationLabel }
+        : {}),
+      ...(candidate.attendees && candidate.attendees.length > 0
+        ? { attendees: candidate.attendees }
+        : {}),
       outputLanguage: candidate.outputLanguage,
+      ...(candidate.summaryOutputLanguage
+        ? { summaryOutputLanguage: candidate.summaryOutputLanguage }
+        : {}),
+      ...(candidate.summaryTemplateId
+        ? { summaryTemplateId: candidate.summaryTemplateId }
+        : {}),
+      ...(candidate.summaryTemplateName
+        ? { summaryTemplateName: candidate.summaryTemplateName }
+        : {}),
+      ...(candidate.summaryTemplateSections
+        ? { summaryTemplateSections: candidate.summaryTemplateSections }
+        : {}),
+      ...(candidate.summaryTemplatePromptInstructions
+        ? {
+            summaryTemplatePromptInstructions:
+              candidate.summaryTemplatePromptInstructions,
+          }
+        : {}),
+      ...(candidate.summaryTemplateAllowedVariables
+        ? {
+            summaryTemplateAllowedVariables:
+              candidate.summaryTemplateAllowedVariables,
+          }
+        : {}),
+      ...(candidate.summaryLengthMode
+        ? { summaryLengthMode: candidate.summaryLengthMode }
+        : {}),
+      ...(candidate.autoFormatInstructions
+        ? { autoFormatInstructions: candidate.autoFormatInstructions }
+        : {}),
+      ...(candidate.autoFormatVariables
+        ? { autoFormatVariables: candidate.autoFormatVariables }
+        : {}),
       sourceVersion: recordingSourceVersion(candidate),
     },
     rooms: [
@@ -510,6 +674,18 @@ export function recordingCollection(
       after: { messageId: documentVersionId, createdAt: readyAt },
     },
   };
+  // Attach ownerMemoMarkdown and customVocabulary strictly in memory so
+  // writeAtomicJsonFile never persists raw owner memos or personal vocabulary
+  // terms to collection.json on disk.
+  if (candidate.ownerMemoMarkdown?.trim()) {
+    transientOwnerMemos.set(collection, candidate.ownerMemoMarkdown.trim());
+  }
+  if (candidate.customVocabulary && candidate.customVocabulary.length > 0) {
+    transientCustomVocabularies.set(collection, [
+      ...candidate.customVocabulary,
+    ]);
+  }
+  return collection;
 }
 
 function assertRecordingScope(

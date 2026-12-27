@@ -13,6 +13,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // Recheck only an unresolved wrapper fallback. Ask for empty sessions in
@@ -100,6 +101,14 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Open agy and sign in with Google, or set GEMINI_API_KEY, as the Computer user"}
 	}
 	if err != nil {
+		if errors.Is(err, airgap.ErrBlocked) {
+			logFailure("runner.runtime_auth.airgap_blocked")
+			return runtimeProbeOutcome{
+				Status:  "error",
+				Code:    RuntimeErrorCodeDiagnosticFailed,
+				Message: err.Error(),
+			}
+		}
 		if errors.Is(err, native.ErrAntigravityProbePrepare) {
 			logFailure("runner.runtime_auth.prepare_failed")
 			return runtimeProbeOutcome{
@@ -143,11 +152,26 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		}
 	}
 	if len(probe.Models.Models) == 0 {
-		logFailure("runner.runtime_auth.empty_catalog")
+		code, message := antigravityEmptyCatalogOutcome(probe.CatalogFailure)
+		deadline, _ := ctx.Deadline()
+		fields := []any{
+			"runtime_type", "antigravity",
+			"stage", probe.Stage,
+			"duration_ms", time.Since(started).Milliseconds(),
+			"budget_ms", max(0, deadline.Sub(started).Milliseconds()),
+			"error_code", code,
+		}
+		if probe.CatalogFailure != nil {
+			fields = append(fields,
+				"failure_kind", string(probe.CatalogFailure.Kind),
+				"summary", probe.CatalogFailure.Summary,
+			)
+		}
+		slog.Warn("runner.runtime_auth.empty_catalog", fields...)
 		return runtimeProbeOutcome{
 			Status:  "error",
-			Code:    "RUNTIME_DIAGNOSTIC_FAILED",
-			Message: "Antigravity returned no selectable models",
+			Code:    code,
+			Message: message,
 		}
 	}
 	return runtimeProbeOutcome{
@@ -162,6 +186,27 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		catalog:                     &probe.Models,
 		availableCommands:           newRuntimeCommandList(probe.AvailableCommands),
 	}
+}
+
+func antigravityEmptyCatalogOutcome(failure *native.AntigravityCatalogFailure) (code, message string) {
+	code = RuntimeErrorCodeCatalogEmpty
+	if failure != nil {
+		switch failure.Kind {
+		case native.CatalogFailureProxyRefused, native.CatalogFailureProxyError:
+			code = RuntimeErrorCodeProxyUnreachable
+		case native.CatalogFailureUpstreamNetwork, native.CatalogFailureUpstreamQuotaOrServer:
+			code = RuntimeErrorCodeCatalogUpstreamFailed
+		case native.CatalogFailureWaitTimeout:
+			code = RuntimeErrorCodeCatalogTimeout
+		case native.CatalogFailureEmptyResponse:
+			code = RuntimeErrorCodeCatalogEmpty
+		}
+	}
+	base := "Antigravity returned no selectable models"
+	if failure == nil || failure.Kind == native.CatalogFailureEmptyResponse || strings.TrimSpace(failure.Summary) == "" {
+		return code, base
+	}
+	return code, truncateRunes(base+": "+strings.TrimSpace(failure.Summary), 240)
 }
 
 // antigravityLiveReply runs the live-check prompt as one ACP turn in HOME.

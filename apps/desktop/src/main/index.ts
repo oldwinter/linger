@@ -55,6 +55,7 @@ import {
 } from "./computer-daemon.js";
 import {
   configuredUpdateFeedUrl,
+  isStandaloneGatewayInstall,
   openConfig,
   type UnreadableConfig,
 } from "./config.js";
@@ -131,6 +132,10 @@ import {
   ensureLinuxDesktopEntry,
   LINUX_DESKTOP_ENTRY_NAME,
 } from "./linux-desktop-entry.js";
+import {
+  openObsidianPathWithXdg,
+  openSafeArtifactFileWithXdg,
+} from "./linux-desktop-open.js";
 import { fileLogger, type Logger } from "./log.js";
 import { macRelaunchEnv, scheduleMacAppRelaunch } from "./macos-relaunch.js";
 import { MacPermissions } from "./mac-permissions.js";
@@ -466,7 +471,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Start resolving the active local home in parallel with module construction
   // so cold-start daemon lookup avoids an extra serial disk wait.
   const activeLocalHomePromise = localServer.activeHome();
-  const needsSetup = !config.get().computerId;
+  const needsSetup =
+    !config.get().computerId && !isStandaloneGatewayInstall(config.get());
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({
@@ -569,7 +575,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     preload: path.join(here, "../preload/setup.cjs"),
     version: VERSION,
     defaultDisplayName,
-    show: () => !background && !config.get().computerId,
+    show: () =>
+      !background &&
+      !config.get().computerId &&
+      !isStandaloneGatewayInstall(config.get()),
     loginItem: {
       get: () => app.getLoginItemSettings().openAtLogin,
       set: (on) =>
@@ -1573,7 +1582,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }),
       pinnedCards,
       optionalPacks: optionalPacks.manager,
-      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal),
+      ...storageHosts(daemon, localServer, shell, openWithXdg, openExternal, {
+        openObsidianWithXdg: openObsidianPathWithXdg,
+      }),
       artifactFiles: new ArtifactFiles({
         cacheRoot: path.join(userData, "artifact-files"),
         downloadsDir: app.getPath("downloads"),
@@ -1581,7 +1592,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         fetchFile: fetchWithSession,
         openPath: (filePath) => shell.openPath(filePath),
         openExternal,
-        openWithXdg,
+        openFileWithXdg: openSafeArtifactFileWithXdg,
+        renderHtmlToPdf,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
       agentPackages: createWindowAgentPackages(

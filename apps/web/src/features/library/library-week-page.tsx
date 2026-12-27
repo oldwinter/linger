@@ -43,24 +43,46 @@ export function LibraryWeekPage() {
     queryKey: libraryDocumentsQueryKey(tenantId, "week"),
   });
   const picture = useMemo(() => {
-    const items = documents.data?.items ?? [];
+    const items = Array.isArray(documents.data?.items)
+      ? documents.data.items.filter(
+          (document): document is NonNullable<typeof document> =>
+            Boolean(document) &&
+            typeof document === "object" &&
+            typeof document.id === "string",
+        )
+      : [];
     const files: LibraryWeekFile[] = [];
     for (const document of items) {
-      const date = dayKey(new Date(document.updated_at));
+      if (typeof document.updated_at !== "string" || !document.updated_at) {
+        continue;
+      }
+      const parsedUpdatedAt = new Date(document.updated_at);
+      if (!Number.isFinite(parsedUpdatedAt.getTime())) continue;
+      const date = dayKey(parsedUpdatedAt);
       if (!days.has(date)) continue;
       files.push({
         date,
         id: document.id,
-        owner: document.owner.display_name,
+        owner:
+          typeof document.owner?.display_name === "string"
+            ? document.owner.display_name
+            : "",
         title: documentFileName(document),
       });
     }
     const more =
-      documents.data?.page.has_more === true &&
+      documents.data?.page?.has_more === true &&
       items.length > 0 &&
-      items.every((document) =>
-        days.has(dayKey(new Date(document.updated_at))),
-      );
+      items.every((document) => {
+        if (typeof document.updated_at !== "string" || !document.updated_at) {
+          return false;
+        }
+        const parsedUpdatedAt = new Date(document.updated_at);
+        return (
+          Number.isFinite(parsedUpdatedAt.getTime()) &&
+          days.has(dayKey(parsedUpdatedAt))
+        );
+      });
     return { ...describeLibraryWeek(files, t, locale), more };
   }, [days, documents.data, locale, t]);
   const span = weekDates(today);
@@ -124,9 +146,11 @@ export function LibraryWeekPage() {
                       })}
                     >
                       <span className="min-w-0 truncate">{file.title}</span>
-                      <span className="shrink-0 text-muted-foreground">
-                        {file.owner}
-                      </span>
+                      {file.owner ? (
+                        <span className="shrink-0 text-muted-foreground">
+                          {file.owner}
+                        </span>
+                      ) : null}
                     </Link>
                   </li>
                 ))}

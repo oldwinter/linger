@@ -50,6 +50,7 @@ import { cn } from "@/lib/cn";
 
 import {
   fetchTodayPocketNote,
+  pocketNotePageItems,
   pocketNotesQueryKey,
   pocketNotesQueryOptions,
   removePocketNote,
@@ -105,6 +106,28 @@ const autosaveDelayMs = 800;
 const copiedFeedbackMs = 1200;
 /** Long enough for the eye to find today's card, short enough to forget. */
 const todayMarkMs = 1200;
+
+export interface PocketNoteTimingsForTest {
+  readonly autosaveDelayMs?: number;
+  readonly copiedFeedbackMs?: number;
+  readonly todayMarkMs?: number;
+}
+
+let pocketNoteTimingsForTest: PocketNoteTimingsForTest | null = null;
+
+export function setPocketNoteTimingsForTest(
+  timings: PocketNoteTimingsForTest | null,
+) {
+  pocketNoteTimingsForTest = timings;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    pocketNoteTimingsForTest = null;
+  });
+}
 const maximumNoteLength = 20000;
 const panelWidth = 360;
 const panelHeight = 440;
@@ -274,9 +297,12 @@ export default function PocketNotePanel({
   }, [anchor, onClose]);
 
   const firstPage = notes.data?.pages[0];
-  const items = notes.data?.pages.flatMap((page) => page.items) ?? [];
+  const items =
+    notes.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
   const today = firstPage?.today;
-  const todayNote = items.find((item) => item.date === today);
+  const todayNote = today
+    ? items.find((item) => item.date === today)
+    : undefined;
   const waitingForIdentity = !accountIdProp && identity.isPending;
   const offlineDate = localPocketNoteDate();
   const offlineDraft =
@@ -307,7 +333,8 @@ export default function PocketNotePanel({
         result = await notes.fetchNextPage();
       }
       if (result.isError) throw result.error;
-      const pages = result.data?.pages.flatMap((page) => page.items) ?? [];
+      const pages =
+        result.data?.pages.flatMap((page) => pocketNotePageItems(page)) ?? [];
       triggerArtifactDownload(
         new Blob([pocketNotesMarkdown(pages)], {
           type: "text/markdown;charset=utf-8",
@@ -343,8 +370,12 @@ export default function PocketNotePanel({
     <>
       <div
         aria-hidden="true"
-        className="fixed inset-0 z-[47] bg-black/25 backdrop-blur-[1px] sm:hidden"
+        className="fixed inset-0 z-[47] bg-black/25 sm:hidden"
         onClick={() => void close()}
+        style={{
+          WebkitBackdropFilter: "blur(1px)",
+          backdropFilter: "blur(1px)",
+        }}
       />
       <div
         aria-label={t(m.panel)}
@@ -884,7 +915,12 @@ function TodayPocketNote({
     ) {
       return;
     }
-    const timer = window.setTimeout(() => persist(), autosaveDelayMs);
+    const delay =
+      import.meta.env.MODE === "test" &&
+      pocketNoteTimingsForTest?.autosaveDelayMs !== undefined
+        ? pocketNoteTimingsForTest.autosaveDelayMs
+        : autosaveDelayMs;
+    const timer = window.setTimeout(() => persist(), delay);
     return () => window.clearTimeout(timer);
   }, [conflict, offlineLoad, restoredDraft, savedTextState, text, userEdited]);
 
@@ -1527,7 +1563,10 @@ function AllPocketNotes({
     window.clearTimeout(markTimer.current);
     markTimer.current = window.setTimeout(
       () => setTodayMarked(false),
-      todayMarkMs,
+      import.meta.env.MODE === "test" &&
+        pocketNoteTimingsForTest?.todayMarkMs !== undefined
+        ? pocketNoteTimingsForTest.todayMarkMs
+        : todayMarkMs,
     );
   }
 
@@ -1797,7 +1836,7 @@ function HeaderButton({
   return (
     <button
       aria-label={label}
-      className="flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-[background-color,color] hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-40 sm:size-8"
+      className="flex size-9 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-40 sm:size-8"
       data-voice-close={closes || undefined}
       disabled={disabled}
       onClick={onClick}
@@ -1831,7 +1870,10 @@ function PocketNoteCopyAction({ text }: { text: string }) {
         setCopied(true);
         resetTimer.current = window.setTimeout(
           () => setCopied(false),
-          copiedFeedbackMs,
+          import.meta.env.MODE === "test" &&
+            pocketNoteTimingsForTest?.copiedFeedbackMs !== undefined
+            ? pocketNoteTimingsForTest.copiedFeedbackMs
+            : copiedFeedbackMs,
         );
       })
       .catch(() => setFailed(true));

@@ -3641,6 +3641,7 @@ const bridgeBytecode =
   };
   const revisions = {browser:0, computer:0};
   let lastPageURL = '';
+  let lastPageEnv = '';
   const normalizeLF = text => {
     if (typeof text !== 'string') return '';
     return text.indexOf('\\r') >= 0 ? text.replace(/\\r\\n/g, '\\n') : text;
@@ -3988,6 +3989,7 @@ const bridgeBytecode =
     return !hasInteractiveSnapshotControl(body);
   };
   const fatalAutoContextCodes = new Set([
+    'CUA_APP_BLOCKED_BY_USER',
     'COMPUTER_USER_TOOK_OVER',
     'COMPUTER_BOT_WALL',
     'COMPUTER_ROUTE_HUMANLIKE',
@@ -4019,7 +4021,7 @@ const bridgeBytecode =
     'COMPUTER_INPUT_PARTIAL',
     'UI_LOOP_GUARD',
   ]);
-  const structuredErrorCodePattern = /\\b(?:COMPUTER|BROWSER|UI|FILE_URL)_[A-Z0-9_]+\\b/g;
+  const structuredErrorCodePattern = /\\b(?:COMPUTER|BROWSER|UI|FILE_URL|CUA)_[A-Z0-9_]+\\b/g;
   const isFatalAutoContextCode = code => (
     fatalAutoContextCodes.has(code) ||
     code.startsWith('COMPUTER_PERMISSION_') ||
@@ -7559,38 +7561,64 @@ const bridgeBytecode =
       }
       const wantCompact = !(pageOpts && typeof pageOpts === 'object' && pageOpts.compact === false);
       const requestedScope = normalizePageScope(pageOpts);
+      const hasRequestedEnv = Boolean(
+        pageOpts &&
+        typeof pageOpts === 'object' &&
+        (hasOwn.call(pageOpts, 'browser_env') ||
+          hasOwn.call(pageOpts, 'browserEnv'))
+      );
+      const requestedEnv = hasRequestedEnv
+        ? (hasOwn.call(pageOpts, 'browser_env') ? pageOpts.browser_env : pageOpts.browserEnv)
+        : undefined;
+      const envKey = typeof requestedEnv === 'string' ? requestedEnv.trim().toLowerCase() : '';
+      const withPageArgs = (base) => {
+        const out = { ...base };
+        if (requestedScope) out.scope = requestedScope;
+        if (hasRequestedEnv && requestedEnv !== undefined) out.browser_env = requestedEnv;
+        return out;
+      };
       return (async () => {
-        const read = async () => {
-          const pending = b.snapshot(requestedScope ? { scope: requestedScope } : {});
+        const read = async (includeEnv) => {
+          const snapArgs = {};
+          if (requestedScope) snapArgs.scope = requestedScope;
+          if (includeEnv && hasRequestedEnv && requestedEnv !== undefined) snapArgs.browser_env = requestedEnv;
+          const pending = b.snapshot(snapArgs);
           const revision = revisions.browser;
           return buildPageView(await pending, revision, ui, { compact: wantCompact, scope: requestedScope });
         };
         let didNavigateHTTP = false;
         let navResult = null;
         let navRevision = -1;
+        let switchedEnv = hasRequestedEnv && requestedEnv !== undefined && envKey !== lastPageEnv;
         if (typeof navURL === 'string') {
           const target = navURL.trim();
           const forceReload = Boolean(pageOpts && typeof pageOpts === 'object' && pageOpts.reload === true);
           const isHTTP = /^https?:\\/\\//i.test(target);
-          if (!forceReload && isHTTP && target && lastPageURL && lastPageURL === target) {
-            const current = await read();
+          if (!forceReload && !switchedEnv && isHTTP && target && lastPageURL && lastPageURL === target) {
+            const current = await read(true);
             if (!current._meta?.bot_wall?.detected && current.url === target) return current;
           }
-          const navPending = b.navigate(requestedScope ? { url: target, scope: requestedScope } : { url: target });
+          const navPending = b.navigate(withPageArgs({ url: target }));
           navRevision = revisions.browser;
           navResult = await navPending;
           didNavigateHTTP = isHTTP;
+          if (hasRequestedEnv && requestedEnv !== undefined) lastPageEnv = envKey;
           lastPageURL = (isHTTP && !navResult?._meta?.bot_wall?.detected) ? target : '';
         } else if (navURL !== undefined) {
-          const navPending = b.navigate(requestedScope ? { url: navURL, scope: requestedScope } : { url: navURL });
+          const navPending = b.navigate(withPageArgs({ url: navURL }));
           navRevision = revisions.browser;
           navResult = await navPending;
+          if (hasRequestedEnv && requestedEnv !== undefined) lastPageEnv = envKey;
         }
         // Reuse the snapshot serialized by browser_navigate when no concurrent
         // browser call interleaved; fall back to snapshot() only when navigate
         // returned no snapshot block or the browser revision advanced.
         const canReuseNav = Boolean(navResult && navRevision === revisions.browser && hasSnapshotBlock(navResult));
-        let view = canReuseNav ? buildPageView(navResult, navRevision, ui, { compact: wantCompact, scope: requestedScope }) : await read();
+        let view = canReuseNav ? buildPageView(navResult, navRevision, ui, { compact: wantCompact, scope: requestedScope }) : await read(navURL === undefined);
+        if (navURL === undefined && hasRequestedEnv && requestedEnv !== undefined) {
+          lastPageEnv = envKey;
+          if (switchedEnv) lastPageURL = '';
+        }
         const navVpScope = navResult && typeof navResult === 'object' && wmHas(rawReplyViewportScope, navResult)
           ? wmGet(rawReplyViewportScope, navResult)
           : null;
@@ -7607,7 +7635,7 @@ const bridgeBytecode =
               throw waitErr;
             }
           }
-          view = await read();
+          view = await read(false);
         }
         return view;
       })();

@@ -37,6 +37,7 @@ import (
 )
 
 func TestSignHerdrCoreAttachTokenMatchesNodeServicesFormat(t *testing.T) {
+	t.Parallel()
 	claims := HerdrCoreAttachTokenClaims{
 		V:            1,
 		SessionID:    "hcs_123",
@@ -79,6 +80,7 @@ func TestSignHerdrCoreAttachTokenMatchesNodeServicesFormat(t *testing.T) {
 }
 
 func TestHerdrCoreQuestionSupportsKeysAndTextOptions(t *testing.T) {
+	t.Parallel()
 	keys := []string{"y", "Enter"}
 	q, optionKeys, ok := herdrCoreQuestion(agentapi.AgentHerdrCoreAskRequest{
 		Address:  "vps/t7",
@@ -116,6 +118,7 @@ func TestHerdrCoreQuestionSupportsKeysAndTextOptions(t *testing.T) {
 }
 
 func TestFilterHerdrCoreTerminalsResult(t *testing.T) {
+	t.Parallel()
 	raw := map[string]any{
 		"terminals": []any{
 			map[string]any{
@@ -150,6 +153,7 @@ func TestFilterHerdrCoreTerminalsResult(t *testing.T) {
 }
 
 func TestHerdrCoreOpCacheIdempotencyAndConflict(t *testing.T) {
+	t.Parallel()
 	cache := newHerdrCoreOpCache()
 	now := time.Now()
 	hashA := sha256.Sum256([]byte("req-a"))
@@ -185,6 +189,7 @@ func (f *fakeHerdrCoreTools) CallLocalComputerTool(_ context.Context, call api.L
 }
 
 func TestDeliverHerdrCoreAnswerDispatchesKeysOrText(t *testing.T) {
+	t.Parallel()
 	fake := &fakeHerdrCoreTools{}
 	application := &App{localComputers: fake}
 
@@ -223,6 +228,7 @@ func TestDeliverHerdrCoreAnswerDispatchesKeysOrText(t *testing.T) {
 }
 
 func TestBuildHerdrCoreSendArgsAcceptsBlockedAndRejectsUnknownIf(t *testing.T) {
+	t.Parallel()
 	blocked := httpapi.HerdrCoreTerminalSendRequestIfBlocked
 	turn := int64(7)
 	args, deadlineMs, reason := buildHerdrCoreSendArgs(httpapi.HerdrCoreTerminalSendRequest{
@@ -264,6 +270,7 @@ func TestBuildHerdrCoreSendArgsAcceptsBlockedAndRejectsUnknownIf(t *testing.T) {
 }
 
 func TestProxyWebSocketsForwardsBinaryAndTextFrames(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -325,6 +332,7 @@ func TestProxyWebSocketsForwardsBinaryAndTextFrames(t *testing.T) {
 }
 
 func TestClassifyHerdrCoreResultPreservesOSCStatusAndFlagsErrors(t *testing.T) {
+	t.Parallel()
 	for _, okResult := range []map[string]any{
 		{"status": "ok", "turn": 1, "started": true},
 		{"status": "working", "turn": 2, "started": true},
@@ -349,6 +357,7 @@ func TestClassifyHerdrCoreResultPreservesOSCStatusAndFlagsErrors(t *testing.T) {
 }
 
 func TestHerdrCoreReportFromRequestPreservesStatusKindAndMsg(t *testing.T) {
+	t.Parallel()
 	raw := `{
 		"computer_id": "comp-1",
 		"kind": "agent_blocked",
@@ -395,6 +404,7 @@ func TestHerdrCoreReportFromRequestPreservesStatusKindAndMsg(t *testing.T) {
 }
 
 func TestHerdrCoreOpCacheConcurrentLazyInit(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 	now := time.Now()
 	var wg sync.WaitGroup
@@ -420,6 +430,7 @@ func TestHerdrCoreOpCacheConcurrentLazyInit(t *testing.T) {
 }
 
 func TestAllowHerdrCoreWSOriginRequiresExactSchemeAndHost(t *testing.T) {
+	t.Parallel()
 	application := &App{
 		cfg: config.Config{
 			PublicWebURL:       "https://app.example.com",
@@ -493,6 +504,7 @@ func TestAllowHerdrCoreWSOriginRequiresExactSchemeAndHost(t *testing.T) {
 }
 
 func TestHerdrCoreAttachUpstreamURLOmitsTokenQuery(t *testing.T) {
+	t.Parallel()
 	got, err := herdrCoreAttachUpstreamURL("https://node-services.internal:8090/")
 	if err != nil {
 		t.Fatalf("herdrCoreAttachUpstreamURL: %v", err)
@@ -507,6 +519,7 @@ func TestHerdrCoreAttachUpstreamURLOmitsTokenQuery(t *testing.T) {
 }
 
 func TestPutHerdrCoreTerminalFileRejectsUnsafeFilenames(t *testing.T) {
+	t.Parallel()
 	application := &App{}
 	for _, badName := range []string{"", ".", "..", "../etc/passwd", "dir/file.txt", `dir\file.txt`, "bad\x00name", "bad\nname", strings.Repeat("a", 256)} {
 		if validHerdrCorePutFilename(badName) {
@@ -530,6 +543,7 @@ func TestPutHerdrCoreTerminalFileRejectsUnsafeFilenames(t *testing.T) {
 }
 
 func TestProxyWebSocketsEnforcesReadLimit(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -581,6 +595,7 @@ func TestProxyWebSocketsEnforcesReadLimit(t *testing.T) {
 }
 
 func TestAttachHerdrCoreTerminalStopStreamsClosesBothSidesAndExits(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstreamClosed := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -708,6 +723,7 @@ func TestAttachHerdrCoreTerminalStopStreamsClosesBothSidesAndExits(t *testing.T)
 }
 
 func TestProxyWebSocketsKeepaliveTimesOutSilentPeer(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstreamClosed := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -780,6 +796,7 @@ func TestProxyWebSocketsKeepaliveTimesOutSilentPeer(t *testing.T) {
 }
 
 func TestProxyWebSocketsKeepaliveKeepsIdleHealthyConnectionAlive(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -859,6 +876,7 @@ func TestProxyWebSocketsKeepaliveKeepsIdleHealthyConnectionAlive(t *testing.T) {
 }
 
 func TestProxyWebSocketsSessionRenewalAndRevocation(t *testing.T) {
+	t.Parallel()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -1027,6 +1045,7 @@ func (f *fakeOwnerHerdrCoreCaller) CallLocalComputerHerdrCore(_ context.Context,
 }
 
 func TestHerdrCoreConversationReadAndGuardedInput(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	caller := &fakeOwnerHerdrCoreCaller{result: map[string]any{"text": "screen", "conversation": map[string]any{"agent": "pi"}}}
 	a := &App{
@@ -1072,6 +1091,7 @@ func TestHerdrCoreConversationReadAndGuardedInput(t *testing.T) {
 }
 
 func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T) {
+	t.Parallel()
 	now := time.Now().UTC()
 	p := testPrincipal("acct_hc_lbl", "tenant_hc_lbl", "actor_hc_lbl", "tok_hc_lbl", time.Now().Add(time.Hour))
 
@@ -1202,6 +1222,7 @@ func TestLabelHerdrCoreTerminalValidatesAndForwardsNormalizedLabels(t *testing.T
 }
 
 func TestHerdrCoreEventsRelay(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"live", "old", "offline", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -29,15 +29,17 @@ type piTurn struct {
 	oneShot     bool
 	// prefillOnly marks a prefill-only prefix warm-up turn so stopReason=length
 	// is accepted when the backend stops immediately after prefix prefill.
-	prefillOnly       bool
-	strataPinActive   bool
-	localEngine       string
-	contextWindow     int
-	maxTokens         int
-	requestedModel    string
-	requestedThinking string
-	fence             releaseFence
-	logger            *slog.Logger
+	prefillOnly        bool
+	strataPinActive    bool
+	localEngine        string
+	omlxController     OMLXRequestController
+	omlxPrefillEnabled bool
+	contextWindow      int
+	maxTokens          int
+	requestedModel     string
+	requestedThinking  string
+	fence              releaseFence
+	logger             *slog.Logger
 
 	runCtx context.Context
 	cancel context.CancelFunc
@@ -54,20 +56,24 @@ type piTurn struct {
 	// reviewer judges the calls the managed extension asks about; nil
 	// allows them all. dir is the workspace commands and file edits are
 	// judged in, and sharedTaskLink is the Context's verified shared Task link.
-	reviewer       *permission.Reviewer
-	dir            string
-	sharedTaskLink permission.CodexTaskLink
-	stopHook       StopHookFunc
-	profile        *Profile
+	reviewer                     *permission.Reviewer
+	runCommunicationBridgeActive bool
+	dir                          string
+	sharedTaskLink               permission.CodexTaskLink
+	stopHook                     StopHookFunc
+	profile                      *Profile
 
 	// steering is the steer waiting for Pi to show its user message; at most
 	// one, as steerMu serializes steers.
 	steering *piSteering
 
-	mu            sync.Mutex
-	settled       chan struct{}
-	settledClosed bool
-	promptWait    *piPromptWait
+	mu             sync.Mutex
+	settled        chan struct{}
+	settledClosed  bool
+	promptWait     *piPromptWait
+	activeOMLXReq  *piOMLXActiveRequest
+	omlxPollCancel context.CancelFunc
+	omlxPollWG     sync.WaitGroup
 	piTurnState
 }
 
@@ -223,6 +229,7 @@ func (t *piTurn) emit(event Event) {
 // deliver closes the event stream and sends the single Outcome.
 func (t *piTurn) deliver(outcome Outcome) {
 	t.cancel()
+	t.stopAndWaitOMLXPrefillPoll()
 	t.emitMu.Lock()
 	t.eventsClosed = true
 	close(t.events)

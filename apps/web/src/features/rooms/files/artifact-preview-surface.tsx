@@ -26,6 +26,14 @@ import {
 import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
+import { isDiffableArtifactKind } from "@/features/artifacts/artifact-diff";
+import { ArtifactExportMenu } from "@/features/artifacts/artifact-export-menu";
+import { useArtifactLastViewedSession } from "@/features/artifacts/artifact-last-viewed";
+import {
+  ArtifactChangeBanner,
+  ArtifactDiffViewLoader,
+  ArtifactViewModeToggle,
+} from "@/features/artifacts/artifact-version-controls";
 import {
   MarkdownPreviewEditorLoader,
   type MarkdownEditorLeaveGuard,
@@ -105,6 +113,8 @@ export function ArtifactPreviewSurface({
   openDocumentHref,
   onToggleFullScreen,
   pinnedVersion,
+  roomId,
+  tenantId,
   variant = "default",
   versionId: requestedVersionId,
 }: {
@@ -118,6 +128,8 @@ export function ArtifactPreviewSurface({
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
   pinnedVersion?: boolean;
+  roomId?: string;
+  tenantId?: string;
   variant?: "default" | "sidebar";
   versionId?: string;
 }) {
@@ -132,6 +144,10 @@ export function ArtifactPreviewSurface({
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [appliedLoadAttempt, setAppliedLoadAttempt] = useState(0);
   const [sessionRefreshCount, setSessionRefreshCount] = useState(0);
+  const [diffModeScope, setDiffModeScope] = useState<{
+    readonly active: boolean;
+    readonly documentId: string;
+  }>({ active: false, documentId: node.id });
   const mountedRef = useRef(true);
   const activeTransferRef = useRef<AbortController | null>(null);
   const leaveGuardRef = useRef<MarkdownEditorLeaveGuard | null>(null);
@@ -669,7 +685,40 @@ export function ArtifactPreviewSurface({
       ? (effectiveDownloadState.errorMessage ?? t(m.downloadFailed))
       : null;
 
+  const resolvedTenantId = tenantId ?? fullDocument?.tenant_id;
+  const resolvedRoomId =
+    roomId ??
+    (Array.isArray(fullDocument?.from)
+      ? fullDocument.from.find((source) => source?.binding_kind === "room")
+          ?.context_id
+      : undefined);
+  const latestVersionNumber =
+    preview?.version.version_number ?? incomingVersionNumber;
+  const lastViewedSession = useArtifactLastViewedSession({
+    artifactId: documentId,
+    disabled: isHistoricalVersion || Boolean(error) || !preview,
+    latestVersionNumber,
+    roomId: resolvedRoomId,
+    tenantId: resolvedTenantId,
+  });
+  const diffable = isDiffableArtifactKind(preview?.decision.kind);
+  const diffActive =
+    diffable && diffModeScope.documentId === documentId && diffModeScope.active;
+  const canShowDiffToggle = Boolean(
+    preview &&
+    diffable &&
+    ((latestVersionNumber ?? 0) > 1 ||
+      lastViewedSession.baselineVersionNumber !== null),
+  );
+  const toggleDiffMode = useCallback(
+    (next: boolean) => {
+      setDiffModeScope({ active: next, documentId });
+    },
+    [documentId],
+  );
+
   function performClose() {
+    lastViewedSession.commitViewed();
     activeTransferRef.current?.abort();
     effectiveOnCancel?.();
     onClose?.();
@@ -978,7 +1027,10 @@ export function ArtifactPreviewSurface({
         </div>
       ) : (
         <ArtifactPreviewHeader
+          canShowDiffToggle={canShowDiffToggle}
+          client={client}
           desktopActions={desktopActions}
+          diffActive={diffActive}
           documentActions={documentActions}
           displayName={displayName}
           downloadState={effectiveDownloadState}
@@ -986,11 +1038,26 @@ export function ArtifactPreviewSurface({
           onCancelDownload={effectiveOnCancel}
           onClose={onClose ? close : undefined}
           onDownload={effectiveOnDownload}
+          onToggleDiff={toggleDiffMode}
           openDocumentHref={openDocumentHref}
           onToggleFullScreen={onToggleFullScreen}
           preview={preview}
         />
       )}
+
+      {!error && preview && lastViewedSession.baselineVersionNumber !== null ? (
+        <ArtifactChangeBanner
+          baselineVersionNumber={lastViewedSession.baselineVersionNumber}
+          client={client}
+          currentText={preview.textContent}
+          currentVersion={preview.version}
+          diffActive={diffActive}
+          diffable={diffable}
+          documentId={documentId}
+          onMarkAsRead={lastViewedSession.markAsRead}
+          onOpenDiff={() => toggleDiffMode(true)}
+        />
+      ) : null}
 
       {!error &&
       preview &&
@@ -1071,92 +1138,143 @@ export function ArtifactPreviewSurface({
       <div className="relative flex min-h-0 flex-1 flex-col">
         {variant === "sidebar" ? (
           <ArtifactPreviewSidebarActions
+            canShowDiffToggle={canShowDiffToggle}
+            client={client}
             desktopActions={desktopActions}
+            diffActive={diffActive}
             displayName={displayName}
             downloadState={effectiveDownloadState}
             onCancelDownload={effectiveOnCancel}
             onDownload={effectiveOnDownload}
+            onToggleDiff={toggleDiffMode}
             openDocumentHref={openDocumentHref}
             preview={preview}
           />
         ) : null}
-        <ArtifactReadingViewport
-          position={
-            preview && ["text", "markdown"].includes(preview.decision.kind)
-              ? preview.readingPosition
-              : undefined
-          }
-        >
-          {error ? (
-            <PreviewFallback
-              description={error}
-              desktopActions={preview ? desktopActions : undefined}
-              downloadError={downloadError}
-              downloadState={effectiveDownloadState}
-              filename={displayName}
-              onCancelDownload={effectiveOnCancel}
-              onDownload={preview ? effectiveOnDownload : undefined}
-              onRetry={
-                versionId
-                  ? () => setLoadAttempt((attempt) => attempt + 1)
-                  : undefined
-              }
-            />
-          ) : !preview ? (
-            <div
-              className="flex h-full items-center justify-center gap-2 text-sm text-app-muted"
-              role="status"
-            >
-              <Spinner size={16} />
-              {t(m.loadingPreview)}
-            </div>
-          ) : preview.decision.kind === "download" ? (
-            <PreviewFallback
-              description={
-                desktopActions && !desktopActions.blockedExecutable
-                  ? t(m.desktopPreviewFallbackDescription)
-                  : (preview.decision.reason ?? t(m.previewUnavailable))
-              }
-              desktopActions={desktopActions}
-              downloadError={downloadError}
-              downloadState={effectiveDownloadState}
-              filename={preview.version.filename}
-              onCancelDownload={effectiveOnCancel}
-              onDownload={effectiveOnDownload}
-            />
-          ) : canEditMarkdownPreview ? (
-            <MarkdownPreviewEditorLoader
-              ariaLabel={preview.version.filename}
-              assetBaseUrl={preview.previewUrl}
-              documentId={documentId}
-              initialMarkdown={preview.textContent ?? ""}
-              leaveGuardRef={leaveGuardRef}
-              onDirtyChange={(dirty) => {
-                isDirtyRef.current = dirty;
-              }}
-              onSave={(nextMarkdown) => performSaveMarkdown(nextMarkdown)}
-              remoteConflict={remoteConflict}
-              resetKey={documentId}
-            />
-          ) : (
-            <ArtifactContentRendererLoader
-              blob={preview.blob}
-              filename={preview.version.filename}
-              kind={preview.decision.kind}
-              mediaType={resolveArtifactPreviewMediaType(
-                preview.version.filename,
-                preview.version.media_type,
-              )}
-              objectUrl={preview.objectUrl}
-              onError={setError}
-              previewRefreshKey={appliedLoadAttempt}
-              previewUrl={preview.previewUrl}
-              sourceSizeBytes={preview.sourceSizeBytes}
-              readingPosition={preview.readingPosition}
-              textContent={preview.textContent}
-            />
-          )}
-        </ArtifactReadingViewport>
+        {diffActive && preview ? (
+          <ArtifactDiffViewLoader
+            canRestore={Boolean(
+              fullDocument &&
+              fullDocument.status === "active" &&
+              fullDocument.capabilities?.write &&
+              !isWikiPage,
+            )}
+            client={client}
+            currentText={preview.textContent}
+            currentVersion={preview.version}
+            documentId={documentId}
+            fullDocument={fullDocument}
+            initialBaselineVersionNumber={
+              lastViewedSession.baselineVersionNumber
+            }
+            onVersionRestored={(restoredVersion, restoredText) => {
+              setDiffModeScope({ active: false, documentId });
+              recordKnownVersion(
+                documentId,
+                restoredVersion.id,
+                restoredVersion.version_number,
+              );
+              loadedScopeRef.current = {
+                documentId,
+                versionId: restoredVersion.id,
+              };
+              lastSavedRef.current = {
+                documentId,
+                markdown: restoredText,
+                version: restoredVersion,
+              };
+              setPreview((current) =>
+                current
+                  ? {
+                      ...current,
+                      textContent: restoredText,
+                      version: restoredVersion,
+                    }
+                  : current,
+              );
+              lastViewedSession.markAsRead(restoredVersion.version_number);
+              onVersionSaved?.(restoredVersion);
+            }}
+          />
+        ) : (
+          <ArtifactReadingViewport
+            position={
+              preview && ["text", "markdown"].includes(preview.decision.kind)
+                ? preview.readingPosition
+                : undefined
+            }
+          >
+            {error ? (
+              <PreviewFallback
+                description={error}
+                desktopActions={preview ? desktopActions : undefined}
+                downloadError={downloadError}
+                downloadState={effectiveDownloadState}
+                filename={displayName}
+                onCancelDownload={effectiveOnCancel}
+                onDownload={preview ? effectiveOnDownload : undefined}
+                onRetry={
+                  versionId
+                    ? () => setLoadAttempt((attempt) => attempt + 1)
+                    : undefined
+                }
+              />
+            ) : !preview ? (
+              <div
+                className="flex h-full items-center justify-center gap-2 text-sm text-app-muted"
+                role="status"
+              >
+                <Spinner size={16} />
+                {t(m.loadingPreview)}
+              </div>
+            ) : preview.decision.kind === "download" ? (
+              <PreviewFallback
+                description={
+                  desktopActions && !desktopActions.blockedExecutable
+                    ? t(m.desktopPreviewFallbackDescription)
+                    : (preview.decision.reason ?? t(m.previewUnavailable))
+                }
+                desktopActions={desktopActions}
+                downloadError={downloadError}
+                downloadState={effectiveDownloadState}
+                filename={preview.version.filename}
+                onCancelDownload={effectiveOnCancel}
+                onDownload={effectiveOnDownload}
+              />
+            ) : canEditMarkdownPreview ? (
+              <MarkdownPreviewEditorLoader
+                ariaLabel={preview.version.filename}
+                assetBaseUrl={preview.previewUrl}
+                documentId={documentId}
+                initialMarkdown={preview.textContent ?? ""}
+                leaveGuardRef={leaveGuardRef}
+                onDirtyChange={(dirty) => {
+                  isDirtyRef.current = dirty;
+                }}
+                onSave={(nextMarkdown) => performSaveMarkdown(nextMarkdown)}
+                remoteConflict={remoteConflict}
+                resetKey={documentId}
+              />
+            ) : (
+              <ArtifactContentRendererLoader
+                blob={preview.blob}
+                filename={preview.version.filename}
+                kind={preview.decision.kind}
+                mediaType={resolveArtifactPreviewMediaType(
+                  preview.version.filename,
+                  preview.version.media_type,
+                )}
+                objectUrl={preview.objectUrl}
+                onError={setError}
+                previewRefreshKey={appliedLoadAttempt}
+                previewUrl={preview.previewUrl}
+                sourceSizeBytes={preview.sourceSizeBytes}
+                readingPosition={preview.readingPosition}
+                textContent={preview.textContent}
+              />
+            )}
+          </ArtifactReadingViewport>
+        )}
       </div>
       {desktopActions?.feedbackToast && typeof document !== "undefined"
         ? createPortal(
@@ -1172,19 +1290,27 @@ export function ArtifactPreviewSurface({
 }
 
 function ArtifactPreviewSidebarActions({
+  canShowDiffToggle,
+  client,
   desktopActions,
+  diffActive,
   displayName,
   downloadState,
   onCancelDownload,
   onDownload,
+  onToggleDiff,
   openDocumentHref,
   preview,
 }: {
+  canShowDiffToggle: boolean;
+  client: ReturnType<typeof useTeamHubRuntime>["client"];
   desktopActions?: DesktopArtifactFileActions;
+  diffActive: boolean;
   displayName: string;
   downloadState: FileDownloadState;
   onCancelDownload?: () => void;
   onDownload?: () => void;
+  onToggleDiff: (next: boolean) => void;
   openDocumentHref?: string;
   preview: LoadedArtifactPreview | null;
 }) {
@@ -1209,6 +1335,19 @@ function ArtifactPreviewSidebarActions({
           : "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-0 shadow-md transition-opacity group-hover/artifact:opacity-100 focus-within:opacity-100"
       }
     >
+      {canShowDiffToggle ? (
+        <ArtifactViewModeToggle
+          compact
+          diffActive={diffActive}
+          onToggleDiff={onToggleDiff}
+        />
+      ) : null}
+      <ArtifactExportMenu
+        client={client}
+        compact
+        displayName={displayName}
+        preview={preview}
+      />
       {openDocumentHref ? (
         <a
           aria-label={t(m.openDocument)}
@@ -1268,7 +1407,10 @@ function ArtifactPreviewSidebarActions({
 }
 
 function ArtifactPreviewHeader({
+  canShowDiffToggle,
+  client,
   desktopActions,
+  diffActive,
   documentActions,
   displayName,
   downloadState,
@@ -1276,11 +1418,15 @@ function ArtifactPreviewHeader({
   onCancelDownload,
   onClose,
   onDownload,
+  onToggleDiff,
   openDocumentHref,
   onToggleFullScreen,
   preview,
 }: {
+  canShowDiffToggle: boolean;
+  client: ReturnType<typeof useTeamHubRuntime>["client"];
   desktopActions?: DesktopArtifactFileActions;
+  diffActive: boolean;
   documentActions?: RoomDocumentMenuActions;
   displayName: string;
   downloadState: FileDownloadState;
@@ -1288,6 +1434,7 @@ function ArtifactPreviewHeader({
   onCancelDownload?: () => void;
   onClose?: () => void;
   onDownload?: () => void;
+  onToggleDiff: (next: boolean) => void;
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
   preview: LoadedArtifactPreview | null;
@@ -1316,6 +1463,17 @@ function ArtifactPreviewHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {canShowDiffToggle ? (
+          <ArtifactViewModeToggle
+            diffActive={diffActive}
+            onToggleDiff={onToggleDiff}
+          />
+        ) : null}
+        <ArtifactExportMenu
+          client={client}
+          displayName={displayName}
+          preview={preview}
+        />
         {openDocumentHref ? (
           <a
             aria-label={t(m.openDocument)}
@@ -1353,7 +1511,7 @@ function ArtifactPreviewHeader({
           <span className="artifact-hdr-tip-wrap">
             <button
               aria-label={desktopActions.revealLabel}
-              className="ui-button-icon relative inline-flex shrink-0 items-center justify-center font-medium text-muted-foreground transition-[color,background-color,transform] duration-150 hover:bg-accent hover:text-foreground active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none motion-reduce:active:scale-100"
+              className="ui-button-icon relative inline-flex shrink-0 items-center justify-center font-medium text-muted-foreground transition-[background-color,color,transform] duration-150 hover:bg-accent hover:text-foreground active:scale-(--chat-press-scale) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40 motion-reduce:transition-none motion-reduce:active:scale-100"
               data-preview-reveal-folder
               disabled={desktopActions.revealing}
               onClick={desktopActions.revealInFolder}

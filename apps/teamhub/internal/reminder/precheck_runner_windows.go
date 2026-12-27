@@ -54,6 +54,15 @@ func buildPrecheckCommand(command string) *exec.Cmd {
 	return cmd
 }
 
+func buildDirectPrecheckCommand(program string, args []string) *exec.Cmd {
+	cmd := voicemedia.NewCommandContext(context.Background(), program, args...)
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
+	return cmd
+}
+
 func killProcessGroup(proc *os.Process) {
 	if proc == nil || proc.Pid <= 0 {
 		return

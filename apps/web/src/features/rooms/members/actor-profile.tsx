@@ -72,6 +72,7 @@ import type {
   AgentRuntimeField,
   AgentRuntimeUpdateInput,
 } from "./edit-agent-runtime-dialog";
+import { rememberConfirmedAgentRuntimeTransition } from "./model-reasoning-effort-memory";
 import {
   reasoningEffortLabel,
   useResolvedAgentModelLabel,
@@ -333,14 +334,35 @@ export function AgentProfileContent({
     agentRegistration,
     roomId,
   );
+  const pendingRuntimePreviousRef = useRef<TeamHubTenantAgent | undefined>(
+    undefined,
+  );
   const updateAgentMutation = useMutation({
-    mutationFn: submitUpdate,
-    onSuccess: async () => {
+    mutationFn: (
+      input:
+        | { name: string }
+        | { instructions: string }
+        | AgentRuntimeUpdateInput,
+    ) => {
+      pendingRuntimePreviousRef.current =
+        "runtime" in input ? agentRegistration : undefined;
+      return submitUpdate(input);
+    },
+    onSuccess: async (updated, variables) => {
+      if ("runtime" in variables && updated) {
+        rememberConfirmedAgentRuntimeTransition({
+          previousRegistration: pendingRuntimePreviousRef.current,
+          tenantId,
+          updated,
+        });
+      }
+      pendingRuntimePreviousRef.current = undefined;
       setRuntimeDialogOpen(false);
       setProfileDialogOpen(false);
       await invalidateAgentProfileQueries(queryClient, tenantId);
     },
     onSettled: () => {
+      pendingRuntimePreviousRef.current = undefined;
       updateInFlightRef.current = false;
     },
   });
@@ -392,7 +414,14 @@ export function AgentProfileContent({
 
   return (
     <AgentInfoContent
+      accountId={identity.account.id}
       batchAccountId={canRunBatch ? identity.account.id : undefined}
+      canEditBackgroundCard={Boolean(
+        currentActorId &&
+        agentRegistration &&
+        currentActorId === agentRegistration.created_by.id &&
+        agentRegistration.status === "active",
+      )}
       canEditIdentity={canEditAvatar}
       canEditName={canEditName && !agentBusy}
       initialTab={initialTab}

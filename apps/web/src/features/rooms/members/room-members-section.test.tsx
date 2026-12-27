@@ -21,7 +21,7 @@ import {
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
-import { writeClipboardText } from "@/lib/clipboard";
+import { setClipboardWriterForTest } from "@/lib/clipboard";
 
 import {
   roomMembersQueryOptions,
@@ -32,14 +32,13 @@ import {
 import { roomSettingsMessages } from "../room-settings.messages";
 import { RoomMembersSection } from "./room-members-section";
 
-vi.mock("@/lib/clipboard", () => ({ writeClipboardText: vi.fn() }));
-
-const copy = vi.mocked(writeClipboardText);
+const copy = vi.fn<(value: string) => Promise<void>>();
 
 describe("RoomMembersSection", () => {
   beforeEach(() => {
     copy.mockReset();
     copy.mockResolvedValue(undefined);
+    setClipboardWriterForTest(copy);
   });
 
   afterEach(() => {

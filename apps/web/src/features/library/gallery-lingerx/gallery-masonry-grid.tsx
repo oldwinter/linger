@@ -48,7 +48,8 @@ interface GalleryMasonryGridProps {
   readonly revocationEpoch: number;
 }
 
-function formatGalleryDate(iso: string): string {
+function formatGalleryDate(iso: string | null | undefined): string {
+  if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   try {

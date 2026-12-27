@@ -76,10 +76,21 @@ type modelInvokeRequest struct {
 	StreamDeltas              bool                       `json:"stream_deltas,omitempty"`
 	QueueWaitMs               *uint64                    `json:"queue_wait_ms,omitempty"`
 	Warmup                    bool                       `json:"warmup,omitempty"`
+	Ephemeral                 bool                       `json:"ephemeral,omitempty"`
+	Incognito                 bool                       `json:"incognito,omitempty"`
+	PureProbe                 bool                       `json:"pure_probe,omitempty"`
+	OMLXCacheOff              bool                       `json:"omlx_cache_off,omitempty"`
 }
 
 func (r modelInvokeRequest) wakeLocalModel() bool {
 	return r.WakeLocalModel == nil || *r.WakeLocalModel
+}
+
+func (r modelInvokeRequest) isEphemeralChat() bool {
+	if r.Warmup {
+		return false
+	}
+	return r.Ephemeral || r.Incognito || r.PureProbe || r.OMLXCacheOff
 }
 
 // handleModelInvoke admits one model call and runs it off the receive loop.
@@ -434,6 +445,8 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
 		LocalOnly:               command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
+		OMLXCacheOff:            request.isEphemeralChat(),
+		OMLXController:          d.omlxRequestController(),
 		Environment:             envOverrides,
 		StreamDeltas:            request.StreamDeltas,
 		Warmup:                  request.Warmup,

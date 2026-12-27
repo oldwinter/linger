@@ -23,6 +23,7 @@ func (emptyResponseHostBridge) CallHost([]byte) ([]byte, error) {
 }
 
 func TestMediaFetchMimeExtensionNoSelfOverwriteAndLockReclaim(t *testing.T) {
+	t.Parallel()
 	payload := []byte("0123456789abcdef-report-mime-exact-41byte")
 	if len(payload) != 41 {
 		t.Fatalf("expected 41-byte payload, got %d", len(payload))
@@ -60,6 +61,7 @@ func TestMediaFetchMimeExtensionNoSelfOverwriteAndLockReclaim(t *testing.T) {
 }
 
 func TestMediaFetchRejectsCrossOriginAndRedirects(t *testing.T) {
+	t.Parallel()
 	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Errorf("evil server must never be contacted by media.fetch")
 		w.WriteHeader(http.StatusOK)
@@ -96,6 +98,7 @@ func TestMediaFetchRejectsCrossOriginAndRedirects(t *testing.T) {
 }
 
 func TestDisconnectCacheClearAndUnpairClearHTTPClientAndMediaDisk(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -194,6 +197,7 @@ func TestDisconnectCacheClearAndUnpairClearHTTPClientAndMediaDisk(t *testing.T) 
 }
 
 func TestInvokeHostOpRejectsEmptyResponse(t *testing.T) {
+	t.Parallel()
 	sec := hostSecretsBackend{host: emptyResponseHostBridge{}}
 	if err := sec.Set("host_token_1", []byte("secret")); err == nil {
 		t.Fatal("expected error when HostBridge returns empty response on secrets.set")
@@ -208,6 +212,7 @@ func TestInvokeHostOpRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestFailedPairingPreservesDemoMode(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),
@@ -237,6 +242,7 @@ func TestFailedPairingPreservesDemoMode(t *testing.T) {
 }
 
 func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
+	t.Parallel()
 	srv, err := testutil.NewFakeServer(false)
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
@@ -249,7 +255,7 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 		pol.VoiceMediaSupported = true
 		pol.LiveSupported = &tVal
 		pol.LiveEnabled = &tVal
-		st.LiveKitEndpoint = "javascript://untrusted-endpoint"
+		st.LiveKitEndpoint = "wss://livekit.example.com"
 	})
 
 	cfg, _ := json.Marshal(StartConfig{
@@ -274,11 +280,27 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
 	}
 
-	sess, err := rt.Store().Client().CreateVoiceSession(context.Background(), "room_general", api.VoicePurposeChatLive)
-	if err != nil {
-		t.Fatalf("CreateVoiceSession: %v", err)
+	prepPayload, _ := json.Marshal(map[string]any{"room_id": "room_general", "purpose": "chat_live"})
+	prepReq, _ := json.Marshal(ActionRequest{ID: "vprep", Type: "voice.prepareSession", Payload: prepPayload})
+	rawPrep, prepErr := rt.Dispatch(prepReq)
+	if prepErr != nil {
+		t.Fatalf("voice.prepareSession: %v (%s)", prepErr, string(rawPrep))
 	}
-	reqPayload, _ := json.Marshal(map[string]any{"session_id": sess.ID})
+	var prepResp struct {
+		Data struct {
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawPrep, &prepResp); err != nil || prepResp.Data.SessionID == "" {
+		t.Fatalf("decode prepareSession: %v (%s)", err, string(rawPrep))
+	}
+
+	// Server now switches to an untrusted LiveKit endpoint on token refresh.
+	srv.ConfigureVoiceMedia(func(_ *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		st.LiveKitEndpoint = "javascript://untrusted-endpoint"
+	})
+
+	reqPayload, _ := json.Marshal(map[string]any{"session_id": prepResp.Data.SessionID})
 	reqBytes, _ := json.Marshal(ActionRequest{ID: "vref", Type: "voice.refreshToken", Payload: reqPayload})
 	rawResp, dErr := rt.Dispatch(reqBytes)
 	if dErr == nil || !strings.Contains(string(rawResp), `"code":"INVALID_LIVEKIT_ENDPOINT"`) {
@@ -287,6 +309,7 @@ func TestVoiceRefreshTokenValidatesLiveKitEndpoint(t *testing.T) {
 }
 
 func TestDemoDecideCardAcceptsApproveDenyVerbs(t *testing.T) {
+	t.Parallel()
 	cfg, _ := json.Marshal(StartConfig{
 		DataDir:  t.TempDir(),
 		CacheDir: t.TempDir(),

@@ -10,6 +10,7 @@ import (
 )
 
 func TestSQLiteCloseWaitsForActiveWriter(t *testing.T) {
+	t.Parallel()
 	db, err := builtinDefaultOpener(t.Context(), filepath.Join(t.TempDir(), "host.sqlite"), time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +46,7 @@ func TestSQLiteCloseWaitsForActiveWriter(t *testing.T) {
 }
 
 func TestSQLiteBusyTimeoutFeaturesAndSpecialPaths(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	// Verify URI-escaped paths containing spaces, '#', and '?' open cleanly.
 	dir := filepath.Join(t.TempDir(), "dir with spaces", "#cache?v=1")
@@ -114,6 +116,7 @@ func TestSQLiteBusyTimeoutFeaturesAndSpecialPaths(t *testing.T) {
 }
 
 func TestSQLiteStorePersistsAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "persist.sqlite")
 
