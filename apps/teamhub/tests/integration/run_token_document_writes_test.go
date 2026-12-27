@@ -548,8 +548,134 @@ func TestRunTokenDocumentWritesEndToEnd(t *testing.T) {
 	}
 	crossDocBodyPath := fmt.Sprintf("/api/agent/v1/files/%s/body?base_revision_id=%s&operation_id=%s&format=html",
 		url.PathEscape(secondaryDoc.ID), url.QueryEscape(secondaryRevID), url.QueryEscape("rt-cli-cross-doc-1"))
-	if code, body := doRawHTTP(http.MethodPost, crossDocBodyPath, docToken.AccessToken, "text/plain", []byte("<p>Hijack</p>")); code != http.StatusNotFound {
-		t.Fatalf("cross-doc body replace status=%d want 404 body=%s", code, body)
+	if code, body := doRawHTTP(http.MethodPost, crossDocBodyPath, docToken.AccessToken, "text/plain", []byte("<p>Hijack</p>")); code != http.StatusForbidden {
+		t.Fatalf("cross-doc body replace status=%d want 403 body=%s", code, body)
+	}
+	crossDocAssetUploadPath := fmt.Sprintf("/api/agent/v1/files/%s/assets?filename=%s&operation_id=%s",
+		url.PathEscape(secondaryDoc.ID), url.QueryEscape("hijack.png"), url.QueryEscape("op-cross-doc-asset-1"))
+	if code, body := doRawHTTP(http.MethodPost, crossDocAssetUploadPath, docToken.AccessToken, "application/octet-stream", png); code != http.StatusForbidden {
+		t.Fatalf("cross-doc asset upload status=%d want 403 body=%s", code, body)
+	}
+	secondaryAssetUploadPath := fmt.Sprintf("/api/agent/v1/files/%s/assets?filename=%s&operation_id=%s",
+		url.PathEscape(secondaryDoc.ID), url.QueryEscape("secondary.png"), url.QueryEscape("op-secondary-asset-1"))
+	secAssetCode, secAssetBody := doRawHTTP(http.MethodPost, secondaryAssetUploadPath, roomToken.AccessToken, "application/octet-stream", png)
+	if secAssetCode != http.StatusOK {
+		t.Fatalf("seed secondary asset with room token: status=%d body=%s", secAssetCode, secAssetBody)
+	}
+	var secAssetResp struct {
+		AssetID string `json:"asset_id"`
+	}
+	if err := json.Unmarshal(secAssetBody, &secAssetResp); err != nil || secAssetResp.AssetID == "" {
+		t.Fatalf("decode secondary asset response %s: %v", secAssetBody, err)
+	}
+	crossDocAssetDownloadPath := fmt.Sprintf("/api/agent/v1/files/%s/assets/%s/content",
+		url.PathEscape(secondaryDoc.ID), url.PathEscape(secAssetResp.AssetID))
+	if code, body := doRawHTTP(http.MethodGet, crossDocAssetDownloadPath, docToken.AccessToken, "", nil); code != http.StatusForbidden {
+		t.Fatalf("cross-doc asset download status=%d want 403 body=%s", code, body)
+	}
+	crossDocFileDownloadPath := fmt.Sprintf("/api/agent/v1/files/%s/content", url.PathEscape(secondaryDoc.ID))
+	if code, body := doRawHTTP(http.MethodGet, crossDocFileDownloadPath, docToken.AccessToken, "", nil); code != http.StatusForbidden {
+		t.Fatalf("cross-doc file download status=%d want 403 body=%s", code, body)
+	}
+	doRawHTTPWithHeaders := func(method, path, token, contentType string, headers map[string]string, body []byte) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, env.server.URL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := env.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out
+	}
+
+	listFileIDs := func(token string, headers map[string]string, limit int, afterID string) []string {
+		t.Helper()
+		path := fmt.Sprintf("/api/agent/v1/files?limit=%d", limit)
+		if afterID != "" {
+			path += "&after_id=" + url.QueryEscape(afterID)
+		}
+		code, body := doRawHTTPWithHeaders(http.MethodGet, path, token, "", headers, nil)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s status=%d want 200 body=%s", path, code, body)
+		}
+		var payload struct {
+			Files []struct {
+				DocumentID string `json:"document_id"`
+			} `json:"files"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode file list %s: %v", body, err)
+		}
+		ids := make([]string, 0, len(payload.Files))
+		for _, f := range payload.Files {
+			ids = append(ids, f.DocumentID)
+		}
+		return ids
+	}
+
+	walkFileIDs := func(token string, headers map[string]string, pageLimit int) []string {
+		t.Helper()
+		var collected []string
+		after := ""
+		for range 16 {
+			page := listFileIDs(token, headers, pageLimit, after)
+			if len(page) == 0 {
+				break
+			}
+			collected = append(collected, page...)
+			after = page[len(page)-1]
+		}
+		return collected
+	}
+
+	if got := listFileIDs(docToken.AccessToken, nil, 500, ""); !slices.Equal(got, []string{primaryDoc.ID}) {
+		t.Fatalf("doc-scoped run token file list (limit=500) = %v, want [%s]", got, primaryDoc.ID)
+	}
+	if walked := walkFileIDs(docToken.AccessToken, nil, 1); !slices.Equal(walked, []string{primaryDoc.ID}) {
+		t.Fatalf("doc-scoped run token file list (limit=1 walk) = %v, want [%s]", walked, primaryDoc.ID)
+	}
+
+	// Legacy th_agent_* credential with Document Context targeting the later of
+	// primaryDoc and secondaryDoc must return identical exact document IDs under
+	// both limit=500 and limit=1 cursor pagination.
+	laterDocID := primaryDoc.ID
+	if secondaryDoc.ID > laterDocID {
+		laterDocID = secondaryDoc.ID
+	}
+	legacyDocHeaders := map[string]string{
+		"X-TeamHub-Context-Kind": "document",
+		"X-TeamHub-Context-Id":   laterDocID,
+	}
+	legacyFullIDs := listFileIDs(bootstrap.AccessToken, legacyDocHeaders, 500, "")
+	if !slices.Equal(legacyFullIDs, []string{laterDocID}) {
+		t.Fatalf("legacy doc-context file list (limit=500) = %v, want [%s]", legacyFullIDs, laterDocID)
+	}
+	legacyWalkedIDs := walkFileIDs(bootstrap.AccessToken, legacyDocHeaders, 1)
+	if !slices.Equal(legacyWalkedIDs, legacyFullIDs) {
+		t.Fatalf("legacy doc-context file list (limit=1 walk) = %v, want %v", legacyWalkedIDs, legacyFullIDs)
+	}
+	sameDocAssetDownloadPath := fmt.Sprintf("/api/agent/v1/files/%s/assets/%s/content",
+		url.PathEscape(primaryDoc.ID), url.PathEscape(assetResp.AssetID))
+	if code, body := doRawHTTP(http.MethodGet, sameDocAssetDownloadPath, docToken.AccessToken, "", nil); code != http.StatusOK || !bytes.Equal(body, png) {
+		t.Fatalf("same-doc asset download status=%d len=%d", code, len(body))
+	}
+	sameDocFileDownloadPath := fmt.Sprintf("/api/agent/v1/files/%s/content", url.PathEscape(primaryDoc.ID))
+	if code, body := doRawHTTP(http.MethodGet, sameDocFileDownloadPath, docToken.AccessToken, "", nil); code != http.StatusOK {
+		t.Fatalf("same-doc file download status=%d want 200 body=%s", code, body)
 	}
 
 	// 4d. Agent without write access to target document (read-only Wiki page) -> HTTP 404.

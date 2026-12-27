@@ -233,6 +233,7 @@ type App struct {
 	agentDocumentCreations          agentDocumentCreateService
 	agentDocumentComments           *agentdocument.CommentTool
 	agentDocumentSemanticMutations  agentDocumentSemanticService
+	agentCLIDocuments               agentCLIDocumentService
 	agentSendMessages               agentSendMessageService
 	runCommunication                *runcommunication.Service
 	agentCreationApprovals          agentCreationApprovalService
