@@ -188,6 +188,15 @@ export interface GatewayModeResourceSnapshot {
   }>;
 }
 
+export interface GatewayModeDaemonSnapshot {
+  readonly generation: number;
+  readonly connected: boolean;
+  readonly kind?: "standalone" | "managed";
+  readonly state: string;
+  readonly mode?: "full" | "gateway_only";
+  readonly modeEpoch?: number;
+}
+
 export interface GatewayModeTargets {
   readonly daemon?: {
     running(): number;
@@ -198,6 +207,7 @@ export interface GatewayModeTargets {
     ): Promise<{
       readonly ok: boolean;
       readonly mode?: string;
+      readonly daemonGeneration?: number;
       readonly running?: number;
       readonly modelInvokes?: number;
       readonly errorCode?:
@@ -209,6 +219,12 @@ export interface GatewayModeTargets {
       readonly error?: string;
     }>;
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
+    daemonInstanceSnapshot?(): GatewayModeDaemonSnapshot;
+    confirmObservedDaemonMode?(
+      generation: number,
+      mode: "full" | "gateway_only",
+      expectedModeEpoch?: number,
+    ): boolean;
     ensureStandaloneGatewayStarted?(timeoutMs?: number): Promise<boolean>;
     stopStandaloneGateway?(reason?: string): Promise<void>;
     waitForManagedDaemonForUpgrade?(
@@ -835,24 +851,133 @@ export class GatewayModeController implements Module {
   ): Promise<{
     readonly ok: boolean;
     readonly actualMode?: "full" | "gateway_only";
+    readonly daemonGeneration?: number;
     readonly notSent?: boolean;
     readonly rejected?: boolean;
     readonly error?: string;
   }> {
     if (!targets.daemon) return { ok: true, actualMode: desired };
+    const snapBefore = targets.daemon.daemonInstanceSnapshot?.();
+    const genBefore = snapBefore?.generation;
     const res = await targets.daemon.setDaemonMode(desired);
     if (res.ok) {
-      if (!res.mode || res.mode === desired) {
-        return { ok: true, actualMode: desired };
+      const ackedMode = typeof res.mode === "string" ? res.mode.trim() : "";
+      const snapAfterAck = targets.daemon.daemonInstanceSnapshot?.();
+      const ackGen = res.daemonGeneration ?? snapAfterAck?.generation;
+      if (
+        genBefore !== undefined &&
+        ackGen !== undefined &&
+        ackGen !== genBefore
+      ) {
+        return {
+          ok: false,
+          error: `Local Computer Daemon restarted while switching to ${desired} mode.`,
+        };
+      }
+      if (ackedMode === desired) {
+        if (
+          snapAfterAck &&
+          (!snapAfterAck.connected ||
+            (ackGen !== undefined && snapAfterAck.generation !== ackGen) ||
+            (snapAfterAck.mode !== undefined && snapAfterAck.mode !== desired))
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterAck.mode ? { actualMode: snapAfterAck.mode } : {}),
+            error: `Local Computer Daemon changed state immediately after acknowledging ${desired} mode.`,
+          };
+        }
+        return {
+          ok: true,
+          actualMode: desired,
+          ...(ackGen !== undefined ? { daemonGeneration: ackGen } : {}),
+        };
+      }
+      if (!ackedMode) {
+        // Legacy or malformed ACK omitted `mode` (or returned an empty string):
+        // never commit without an authoritative readback confirming `desired`.
+        const modeEpochBeforeReadback = snapAfterAck?.modeEpoch;
+        const readback = await this.#readActualDaemonMode(targets);
+        const snapAfterReadback = targets.daemon.daemonInstanceSnapshot?.();
+        if (
+          snapAfterReadback &&
+          (!snapAfterReadback.connected ||
+            (genBefore !== undefined &&
+              snapAfterReadback.generation !== genBefore))
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterReadback.mode
+              ? { actualMode: snapAfterReadback.mode }
+              : {}),
+            error: `Local Computer Daemon restarted while verifying ${desired} mode readback.`,
+          };
+        }
+        if (readback.mode === desired) {
+          if (snapAfterReadback) {
+            if (
+              modeEpochBeforeReadback !== undefined &&
+              snapAfterReadback.modeEpoch !== undefined &&
+              snapAfterReadback.modeEpoch !== modeEpochBeforeReadback &&
+              snapAfterReadback.mode !== desired
+            ) {
+              return {
+                ok: false,
+                ...(snapAfterReadback.mode
+                  ? { actualMode: snapAfterReadback.mode }
+                  : {}),
+                error: `Local Computer Daemon mode changed during ${desired} readback verification.`,
+              };
+            }
+            if (
+              snapAfterReadback.mode !== desired &&
+              typeof targets.daemon.confirmObservedDaemonMode === "function"
+            ) {
+              const confirmed = targets.daemon.confirmObservedDaemonMode(
+                snapAfterReadback.generation,
+                desired,
+                modeEpochBeforeReadback,
+              );
+              if (!confirmed) {
+                return {
+                  ok: false,
+                  error: `Local Computer Daemon changed generation before ${desired} mode could be bound.`,
+                };
+              }
+            }
+          }
+          this.#ctx?.log.warn(
+            "gateway_mode.daemon_mode_ack_missing_mode_verified",
+            { desired },
+          );
+          const verifiedGen = snapAfterReadback?.generation ?? ackGen;
+          return {
+            ok: true,
+            actualMode: readback.mode,
+            ...(verifiedGen !== undefined
+              ? { daemonGeneration: verifiedGen }
+              : {}),
+          };
+        }
+        const baseError = readback.mode
+          ? `Local Computer Daemon remained in ${readback.mode} mode instead of ${desired} after ACK without mode.`
+          : `Local Computer Daemon acknowledged ${desired} mode without reporting mode and readback did not confirm ${desired}.`;
+        return {
+          ok: false,
+          ...(readback.mode ? { actualMode: readback.mode } : {}),
+          error: readback.error
+            ? `${baseError} (Readback failed: ${readback.error})`
+            : baseError,
+        };
       }
       const reportedMode =
-        res.mode === "full" || res.mode === "gateway_only"
-          ? res.mode
+        ackedMode === "full" || ackedMode === "gateway_only"
+          ? ackedMode
           : undefined;
       return {
         ok: false,
         ...(reportedMode ? { actualMode: reportedMode } : {}),
-        error: `Local Computer Daemon remained in ${res.mode} mode instead of ${desired}.`,
+        error: `Local Computer Daemon remained in ${ackedMode} mode instead of ${desired}.`,
       };
     }
     // Never mask a command that was never transmitted (no active daemon child
@@ -886,13 +1011,53 @@ export class GatewayModeController implements Module {
     // ACK may have been lost over the bridge even though the daemon applied the
     // transition; read back the authoritative daemon mode before deciding
     // whether to proceed or compensate.
+    const modeEpochBeforeReadback =
+      targets.daemon.daemonInstanceSnapshot?.().modeEpoch;
     const readback = await this.#readActualDaemonMode(targets);
+    const snapAfterReadback = targets.daemon.daemonInstanceSnapshot?.();
     if (readback.mode === desired) {
+      if (snapAfterReadback) {
+        if (
+          !snapAfterReadback.connected ||
+          (genBefore !== undefined &&
+            snapAfterReadback.generation !== genBefore)
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterReadback.mode
+              ? { actualMode: snapAfterReadback.mode }
+              : {}),
+            error: `Local Computer Daemon restarted while recovering ${desired} mode ACK.`,
+          };
+        }
+        if (
+          snapAfterReadback.mode !== desired &&
+          typeof targets.daemon.confirmObservedDaemonMode === "function"
+        ) {
+          const confirmed = targets.daemon.confirmObservedDaemonMode(
+            snapAfterReadback.generation,
+            desired,
+            modeEpochBeforeReadback,
+          );
+          if (!confirmed) {
+            return {
+              ok: false,
+              error: `Local Computer Daemon changed state while recovering ${desired} mode ACK.`,
+            };
+          }
+        }
+      }
       this.#ctx?.log.warn("gateway_mode.daemon_mode_ack_recovered", {
         desired,
         error: res.error,
       });
-      return { ok: true, actualMode: readback.mode };
+      return {
+        ok: true,
+        actualMode: readback.mode,
+        ...(snapAfterReadback
+          ? { daemonGeneration: snapAfterReadback.generation }
+          : {}),
+      };
     }
     const baseError =
       res.error ?? `Failed to switch Local Computer Daemon to ${desired} mode.`;
@@ -1931,6 +2096,10 @@ export class GatewayModeController implements Module {
     const isRemoteServer = isExplicitRemoteServerConfig(prevConfig);
 
     let concurrentIdentityMutation = false;
+    let daemonBridgeSwappedAfterConfirm = false;
+    let daemonModeVerifiedPhase = false;
+    let requireLiveManagedFullCheck = false;
+    let confirmedDaemonGen: number | undefined;
     const offComputerChanged = ctx.bus.on("computer.changed", (nextId) => {
       if (!nextId || nextId.trim() !== expectedComputerId) {
         concurrentIdentityMutation = true;
@@ -1941,6 +2110,11 @@ export class GatewayModeController implements Module {
     });
     const offLocalReset = ctx.bus.on("local-server.reset", () => {
       concurrentIdentityMutation = true;
+    });
+    const offBridgeConnected = ctx.bus.on("computer.bridge_connected", () => {
+      if (requireLiveManagedFullCheck) {
+        daemonBridgeSwappedAfterConfirm = true;
+      }
     });
 
     let attemptedDaemonFull = false;
@@ -1997,27 +2171,38 @@ export class GatewayModeController implements Module {
           !daemonConfirmedGatewayOnly &&
           targets.daemon
         ) {
-          const preRollback = daemonSwitchedToFull
-            ? { mode: "full" as const }
-            : await this.#readActualDaemonMode(targets);
-          if (preRollback.mode !== "gateway_only") {
-            try {
-              const restoreRes = await this.#setDaemonModeWithReadback(
-                targets,
-                "gateway_only",
-              );
-              if (!restoreRes.ok) {
+          const liveSnap = targets.daemon.daemonInstanceSnapshot?.();
+          const swappedOrDisconnected =
+            liveSnap !== undefined &&
+            confirmedDaemonGen !== undefined &&
+            liveSnap.generation !== confirmedDaemonGen;
+          const skipDaemonRevert =
+            swappedOrDisconnected &&
+            (!liveSnap.connected || liveSnap.mode === "gateway_only");
+          if (!skipDaemonRevert) {
+            const preRollback =
+              daemonSwitchedToFull && !swappedOrDisconnected
+                ? { mode: "full" as const }
+                : await this.#readActualDaemonMode(targets);
+            if (preRollback.mode !== "gateway_only") {
+              try {
+                const restoreRes = await this.#setDaemonModeWithReadback(
+                  targets,
+                  "gateway_only",
+                );
+                if (!restoreRes.ok) {
+                  daemonRollbackFailed = true;
+                  compensationErrors.push(
+                    restoreRes.error ??
+                      "Failed to restore Local Computer Daemon to gateway_only mode.",
+                  );
+                }
+              } catch (rollbackErr) {
                 daemonRollbackFailed = true;
                 compensationErrors.push(
-                  restoreRes.error ??
-                    "Failed to restore Local Computer Daemon to gateway_only mode.",
+                  `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
                 );
               }
-            } catch (rollbackErr) {
-              daemonRollbackFailed = true;
-              compensationErrors.push(
-                `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-              );
             }
           }
         }
@@ -2035,6 +2220,10 @@ export class GatewayModeController implements Module {
           readonly kind: "state_mutated";
           readonly enrollmentDrifted: boolean;
           readonly modeDrifted: boolean;
+        }
+      | {
+          readonly kind: "daemon_changed";
+          readonly reason: string;
         };
 
     const checkUnchangedSync = (): PreCommitViolation | undefined => {
@@ -2060,6 +2249,45 @@ export class GatewayModeController implements Module {
       if (enrollmentDrifted || modeDrifted) {
         return { kind: "state_mutated", enrollmentDrifted, modeDrifted };
       }
+      if (requireLiveManagedFullCheck && targets.daemon) {
+        if (daemonBridgeSwappedAfterConfirm) {
+          return {
+            kind: "daemon_changed",
+            reason:
+              "Managed Local Computer Daemon restarted or reconnected after full mode confirmation.",
+          };
+        }
+        if (typeof targets.daemon.daemonInstanceSnapshot === "function") {
+          const snap = targets.daemon.daemonInstanceSnapshot();
+          if (
+            !snap.connected ||
+            snap.kind === "standalone" ||
+            (confirmedDaemonGen !== undefined &&
+              snap.generation !== confirmedDaemonGen) ||
+            snap.mode !== "full"
+          ) {
+            return {
+              kind: "daemon_changed",
+              reason: `Managed Local Computer Daemon changed state before commit (connected=${String(snap.connected)}, kind=${snap.kind ?? "unknown"}, gen=${String(snap.generation)} vs ${String(confirmedDaemonGen)}, mode=${snap.mode ?? "unknown"}).`,
+            };
+          }
+        }
+      } else if (
+        daemonModeVerifiedPhase &&
+        targets.daemon &&
+        typeof targets.daemon.daemonInstanceSnapshot === "function"
+      ) {
+        const snap = targets.daemon.daemonInstanceSnapshot();
+        if (
+          snap.connected &&
+          (snap.kind === "standalone" || snap.mode === "gateway_only")
+        ) {
+          return {
+            kind: "daemon_changed",
+            reason: `Local Computer Daemon became active in ${snap.mode ?? snap.kind ?? "non-full"} state before commit.`,
+          };
+        }
+      }
       return undefined;
     };
 
@@ -2068,7 +2296,7 @@ export class GatewayModeController implements Module {
       violation: PreCommitViolation,
     ): Promise<DesktopGatewayModeResult> => {
       const rollback = await rollbackPartialUpgrade();
-      let code: "UNAVAILABLE" | "INVALID_REQUEST";
+      let code: "UNAVAILABLE" | "INVALID_REQUEST" | "TRANSITION_FAILED";
       let baseMessage: string;
       switch (violation.kind) {
         case "stopping":
@@ -2094,6 +2322,17 @@ export class GatewayModeController implements Module {
               stage,
               enrollment_drifted: violation.enrollmentDrifted,
               mode_drifted: violation.modeDrifted,
+            },
+          );
+          break;
+        case "daemon_changed":
+          code = "TRANSITION_FAILED";
+          baseMessage = violation.reason;
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_daemon_changed",
+            {
+              stage,
+              reason: violation.reason,
             },
           );
           break;
@@ -2201,6 +2440,15 @@ export class GatewayModeController implements Module {
         );
       }
       if (managedDaemonReadiness === "ready") {
+        const preSetSnap = targets.daemon.daemonInstanceSnapshot?.();
+        if (
+          preSetSnap &&
+          (!preSetSnap.connected || preSetSnap.kind === "standalone")
+        ) {
+          throw new Error(
+            "Managed Local Computer Daemon is not connected for full mode.",
+          );
+        }
         attemptedDaemonFull = true;
         const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
         if (!modeRes.ok) {
@@ -2215,6 +2463,11 @@ export class GatewayModeController implements Module {
           );
         }
         daemonSwitchedToFull = true;
+        confirmedDaemonGen =
+          modeRes.daemonGeneration ??
+          targets.daemon.daemonInstanceSnapshot?.().generation;
+        requireLiveManagedFullCheck = true;
+        daemonModeVerifiedPhase = true;
       } else {
         const readback = await this.#readActualDaemonMode(targets);
         if (readback.mode === "gateway_only") {
@@ -2222,6 +2475,7 @@ export class GatewayModeController implements Module {
             "Local Computer Daemon is still running in gateway_only mode.",
           );
         }
+        daemonModeVerifiedPhase = true;
       }
 
       const postDaemonModeViolation = checkUnchangedSync();
@@ -2320,6 +2574,7 @@ export class GatewayModeController implements Module {
       offComputerChanged();
       offServerChanged();
       offLocalReset();
+      offBridgeConnected();
     }
   }
 

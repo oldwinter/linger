@@ -76,7 +76,9 @@ function createFakeTargets() {
   let modelInvokes = 0;
   let voiceActive = false;
   let updateTransitioning = false;
-  let daemonModeResult: { ok: boolean; error?: string } = { ok: true };
+  let daemonModeResult:
+    | { ok: boolean; mode?: string; error?: string }
+    | undefined;
   let actualDaemonMode: "full" | "gateway_only" | undefined = "full";
   let stopServicesErr: Error | null = null;
   let resumeServicesErr: Error | null = null;
@@ -89,8 +91,12 @@ function createFakeTargets() {
       modelInvokes: () => modelInvokes,
       setDaemonMode: vi.fn(async (mode) => {
         events.push(`daemon:${mode}`);
-        if (daemonModeResult.ok) actualDaemonMode = mode;
-        return daemonModeResult;
+        if (daemonModeResult) {
+          if (daemonModeResult.ok) actualDaemonMode = mode;
+          return daemonModeResult;
+        }
+        actualDaemonMode = mode;
+        return { ok: true, mode };
       }),
       getDaemonMode: vi.fn(async () => {
         events.push("daemon:readback");
@@ -163,7 +169,9 @@ function createFakeTargets() {
       if (opts.updateTransitioning !== undefined)
         updateTransitioning = opts.updateTransitioning;
     },
-    setDaemonModeResult: (res: { ok: boolean; error?: string }) => {
+    setDaemonModeResult: (
+      res: { ok: boolean; mode?: string; error?: string } | undefined,
+    ) => {
       daemonModeResult = res;
     },
     setActualDaemonMode: (mode: "full" | "gateway_only" | undefined) => {
@@ -3670,5 +3678,378 @@ describe("GatewayModeController", () => {
         stage: "catch",
       }),
     );
+  });
+
+  it("rejects empty or missing mode in daemon_mode.ack unless authoritative readback confirms full (R3 P1-4)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r3-p1-4-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+
+    type EmptyAckStyle = "missing_mode" | "empty_string_mode";
+    let ackStyle: EmptyAckStyle = "missing_mode";
+    let readbackMode: "full" | "gateway_only" | undefined = "gateway_only";
+    let readbackCalls = 0;
+    let spawnCount = 0;
+
+    const daemon = new ComputerDaemonModule({
+      directory: path.join(dir, "computer"),
+      credentials,
+      env: {},
+      initialGatewayOnly: () => config.get().appMode === "gateway",
+      stopGraceMs: 500,
+      killFallbackMs: 500,
+      spawn: (_configFile, _env, launchOptions) => {
+        spawnCount += 1;
+        const isStandalone = launchOptions?.standaloneGateway === true;
+        const exits: Array<(code: number | null, reason?: string) => void> = [];
+        const lines: Array<(line: string) => void> = [];
+        let exited = false;
+        const finishExit = () => {
+          if (exited) return;
+          exited = true;
+          for (const listener of exits.splice(0)) listener(0);
+        };
+        queueMicrotask(() => {
+          const frame = JSON.stringify({
+            type: "status",
+            gateway_state: isStandalone ? "gateway_only" : "connected",
+            active_operations: 0,
+          });
+          for (const listener of lines) listener(frame);
+        });
+        return {
+          mode: "stdio" as const,
+          onExit: (listener) => {
+            if (exited) listener(0);
+            else exits.push(listener);
+          },
+          onLine: (listener) => {
+            lines.push(listener);
+          },
+          write: (raw) => {
+            const msg = JSON.parse(raw) as {
+              type?: string;
+              id?: string;
+              mode?: string;
+            };
+            if (!isStandalone && msg.type === "daemon_mode.set" && msg.id) {
+              if (msg.mode === "gateway_only") {
+                const ack = JSON.stringify({
+                  type: "daemon_mode.ack",
+                  id: msg.id,
+                  ok: true,
+                  mode: "gateway_only",
+                });
+                queueMicrotask(() => {
+                  for (const listener of lines) listener(ack);
+                });
+                return;
+              }
+              const ackPayload =
+                ackStyle === "missing_mode"
+                  ? { type: "daemon_mode.ack", id: msg.id, ok: true }
+                  : { type: "daemon_mode.ack", id: msg.id, ok: true, mode: "" };
+              const ack = JSON.stringify(ackPayload);
+              queueMicrotask(() => {
+                for (const listener of lines) listener(ack);
+              });
+            }
+          },
+          stop: () => finishExit(),
+          kill: () => finishExit(),
+        };
+      },
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon,
+      }),
+      getDaemonMode: async () => {
+        readbackCalls += 1;
+        return readbackMode;
+      },
+      now: () => "2026-12-27T13:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+
+    credentials.write({
+      computerId: "cmp_r3_p1_4",
+      gatewayUrl: "wss://team.linger.example/v1/runner-gateway",
+      token: "sr1.test-credential-0123456789abcdefghij",
+    });
+    config.update({
+      computerId: "cmp_r3_p1_4",
+      tenantId: "tenant_1",
+      localServer: false,
+    });
+    bus.emit("computer.changed", "cmp_r3_p1_4");
+    await vi.waitFor(() => expect(spawnCount).toBe(2));
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+
+    // 1. Missing mode in ACK + readback sees gateway_only -> MUST fail closed!
+    ackStyle = "missing_mode";
+    readbackMode = "gateway_only";
+    const missingFail = await ctrl.completeStandaloneUpgrade();
+    expect(missingFail.ok).toBe(false);
+    if (!missingFail.ok) expect(missingFail.code).toBe("TRANSITION_FAILED");
+    expect(readbackCalls).toBe(1);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+
+    // 2. Empty string mode in ACK + readback returns undefined -> MUST fail closed!
+    ackStyle = "empty_string_mode";
+    readbackMode = undefined;
+    const emptyFail = await ctrl.completeStandaloneUpgrade();
+    expect(emptyFail.ok).toBe(false);
+    if (!emptyFail.ok) expect(emptyFail.code).toBe("TRANSITION_FAILED");
+    expect(readbackCalls).toBeGreaterThanOrEqual(2);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+
+    // 3. Missing mode in ACK + no readback reader configured -> MUST fail closed!
+    const ctrlNoReader = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon,
+      }),
+      now: () => "2026-12-27T13:01:00.000Z",
+    });
+    await ctrlNoReader.start(ctx);
+    ackStyle = "missing_mode";
+    const noReaderFail = await ctrlNoReader.completeStandaloneUpgrade();
+    expect(noReaderFail.ok).toBe(false);
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+
+    // 4. Empty string mode in ACK + authoritative readback confirms "full" -> commits cleanly!
+    ackStyle = "empty_string_mode";
+    readbackMode = "full";
+    const verifiedOk = await ctrl.completeStandaloneUpgrade();
+    expect(verifiedOk.ok).toBe(true);
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+    expect(daemon.daemonInstanceSnapshot().mode).toBe("full");
+
+    await daemon.stop("quit");
+  });
+
+  it("rejects stale full-mode ACK when managed daemon restarts or swaps generation during module restore or window exit (R3 P1-5)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r3-p1-5-"));
+    tempDirs.push(dir);
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      appMode: "gateway",
+      standaloneGatewaySetup: true,
+    });
+    const credentials = new CredentialStore(path.join(dir, "cred.json"));
+    const bus = new EventBus();
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      get: () => {
+        throw new Error("not used");
+      },
+    };
+
+    const spawned: Array<{
+      readonly isStandalone: boolean;
+      mode: "gateway_only" | "full";
+      readonly crash: () => void;
+    }> = [];
+
+    const daemon = new ComputerDaemonModule({
+      directory: path.join(dir, "computer"),
+      credentials,
+      env: {},
+      initialGatewayOnly: () => config.get().appMode === "gateway",
+      stopGraceMs: 500,
+      killFallbackMs: 500,
+      spawn: (_configFile, _env, launchOptions) => {
+        const isStandalone = launchOptions?.standaloneGateway === true;
+        const exits: Array<(code: number | null, reason?: string) => void> = [];
+        const lines: Array<(line: string) => void> = [];
+        let exited = false;
+        const initialMode: "gateway_only" | "full" = launchOptions?.gatewayOnly
+          ? "gateway_only"
+          : "full";
+        const record = {
+          isStandalone,
+          mode: initialMode,
+          crash: () => {
+            if (exited) return;
+            exited = true;
+            for (const listener of exits.splice(0))
+              listener(1, "simulated crash");
+          },
+        };
+        spawned.push(record);
+        const finishExit = () => {
+          if (exited) return;
+          exited = true;
+          for (const listener of exits.splice(0)) listener(0);
+        };
+        queueMicrotask(() => {
+          const frame = JSON.stringify({
+            type: "status",
+            gateway_state: isStandalone ? "gateway_only" : "connected",
+            active_operations: 0,
+          });
+          for (const listener of lines) listener(frame);
+        });
+        return {
+          mode: "stdio" as const,
+          onExit: (listener) => {
+            if (exited) listener(0);
+            else exits.push(listener);
+          },
+          onLine: (listener) => {
+            lines.push(listener);
+          },
+          write: (raw) => {
+            const msg = JSON.parse(raw) as {
+              type?: string;
+              id?: string;
+              mode?: string;
+            };
+            if (
+              !isStandalone &&
+              msg.type === "daemon_mode.set" &&
+              msg.id &&
+              (msg.mode === "full" || msg.mode === "gateway_only")
+            ) {
+              record.mode = msg.mode;
+              const ack = JSON.stringify({
+                type: "daemon_mode.ack",
+                id: msg.id,
+                ok: true,
+                mode: msg.mode,
+              });
+              queueMicrotask(() => {
+                for (const listener of lines) listener(ack);
+              });
+            }
+          },
+          stop: () => finishExit(),
+          kill: () => finishExit(),
+        };
+      },
+    });
+
+    await daemon.start(ctx);
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+    expect(spawned).toHaveLength(1);
+
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon,
+      }),
+      now: () => "2026-12-27T14:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+
+    credentials.write({
+      computerId: "cmp_r3_p1_5",
+      gatewayUrl: "wss://team.linger.example/v1/runner-gateway",
+      token: "sr1.test-credential-0123456789abcdefghij",
+    });
+    config.update({
+      computerId: "cmp_r3_p1_5",
+      tenantId: "tenant_1",
+      localServer: false,
+    });
+    bus.emit("computer.changed", "cmp_r3_p1_5");
+    await vi.waitFor(() => expect(spawned).toHaveLength(2));
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+    const genBeforeSwap = daemon.daemonInstanceGeneration();
+    expect(daemon.daemonInstanceSnapshot()).toMatchObject({
+      generation: genBeforeSwap,
+      connected: true,
+      kind: "managed",
+      mode: "gateway_only",
+    });
+
+    // 1. Managed daemon rotates to a brand-new gateway_only generation DURING
+    //    await targets.coreModules.setGatewayModeSuspended(false)!
+    vi.mocked(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementationOnce(async (suspended) => {
+      if (!suspended) {
+        await daemon.rotateToExpectedBinaryNow();
+        await vi.waitFor(() => expect(spawned).toHaveLength(3));
+        await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+      }
+    });
+
+    const swappedRes = await ctrl.completeStandaloneUpgrade();
+    expect(swappedRes.ok).toBe(false);
+    if (!swappedRes.ok) {
+      expect(swappedRes.code).toBe("TRANSITION_FAILED");
+    }
+    // New generation came up in gateway_only; controller MUST NOT commit full!
+    expect(daemon.daemonInstanceGeneration()).toBeGreaterThan(genBeforeSwap);
+    expect(daemon.daemonInstanceSnapshot().mode).toBe("gateway_only");
+    expect(spawned[2]!.mode).toBe("gateway_only");
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).toHaveBeenLastCalledWith(true);
+    expect(fake.targets.windows!.exitGatewayConsole).not.toHaveBeenCalled();
+
+    // 2. Managed daemon crashes synchronously DURING exitGatewayConsole right before
+    //    ctx.config.update -> zero-await pre-commit check catches it and rolls back!
+    vi.mocked(fake.targets.windows!.exitGatewayConsole).mockImplementationOnce(
+      () => {
+        spawned[2]!.crash();
+      },
+    );
+    const preCommitCrashRes = await ctrl.completeStandaloneUpgrade();
+    expect(preCommitCrashRes.ok).toBe(false);
+    if (!preCommitCrashRes.ok) {
+      expect(preCommitCrashRes.code).toBe("TRANSITION_FAILED");
+    }
+    expect(config.get().appMode).toBe("gateway");
+    expect(config.get().standaloneGatewaySetup).toBe(true);
+    expect(fake.targets.windows!.showGatewayConsole).toHaveBeenCalled();
+    expect(
+      fake.targets.coreModules!.setGatewayModeSuspended,
+    ).toHaveBeenLastCalledWith(true);
+
+    // 3. After managed daemon recovers via rotateToExpectedBinaryNow, retry
+    //    confirms "full" on the live generation and commits cleanly!
+    await daemon.rotateToExpectedBinaryNow();
+    await vi.waitFor(() => expect(spawned).toHaveLength(4));
+    await vi.waitFor(() => expect(daemon.state()).toBe("ready"));
+    expect(daemon.daemonInstanceSnapshot().mode).toBe("gateway_only");
+
+    const okRes = await ctrl.completeStandaloneUpgrade();
+    expect(okRes.ok).toBe(true);
+    expect(daemon.daemonInstanceSnapshot().mode).toBe("full");
+    expect(spawned[3]!.mode).toBe("full");
+    expect(config.get().appMode).toBe("full");
+    expect(config.get().standaloneGatewaySetup).toBe(false);
+
+    await daemon.stop("quit");
   });
 });
