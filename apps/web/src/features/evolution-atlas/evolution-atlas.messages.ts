@@ -1078,6 +1078,148 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Long sessions could accumulate background caches, and stale quota files or TUN proxies could stall requests.",
   node_daemon_quota_hygiene_v014_after:
     "Idle eviction and streaming bounds hold daemon memory steady, Antigravity refreshes quota and sign-in checks reliably, and web search and relays work behind proxy setups.",
+  node_agent_ops_canvas_v015_title: "Agent Ops Canvas and 3D room suites",
+  node_agent_ops_canvas_v015_summary:
+    "See live multi-agent topology in Live Studio's 2D Ops Canvas with semantic zoom, conflict radar, draggable groups, in-place approvals, and 3D room suites.",
+  node_agent_ops_canvas_v015_before:
+    "Coordinating several busy assistants meant bouncing between separate rooms and guessing which runs overlapped.",
+  node_agent_ops_canvas_v015_after:
+    "Wire queue-after steps or live handoffs directly on the canvas, confirm a wire cut to cancel pending handoffs while running tasks continue, and export to JSON Canvas 1.0.",
+  node_active_goal_steering_v015_title: "Active Goal Bar and safer approvals",
+  node_active_goal_steering_v015_summary:
+    "Pin your active goal above long chats, keep the current question strip in view, and steer or cancel runs in two clear steps.",
+  node_active_goal_steering_v015_before:
+    "Long runs made it easy to lose track of the original question, and hasty clicks could approve or cancel the wrong step.",
+  node_active_goal_steering_v015_after:
+    "Soft-stop or force-cancel runs cleanly, rely on anti-misclick cooldowns before approving actions, and keep background sub-sessions quiet by default.",
+  node_channel_reliability_run_bridge_v015_title:
+    "Unified run bridge and channel safeguards",
+  node_channel_reliability_run_bridge_v015_summary:
+    "Standardize agent run communication across all runtimes while tightening IM channel cursors, card locks, and code chunking.",
+  node_channel_reliability_run_bridge_v015_before:
+    "Transient IM reconnects or long code replies could split fenced blocks awkwardly or reorder command cursors.",
+  node_channel_reliability_run_bridge_v015_after:
+    "Channels guard command timestamps before advancing cursors, keep multi-part code blocks intact, redact webhook payloads, and honor port-specific proxy exceptions.",
+  node_android_multi_engine_ai_v015_title:
+    "Android multi-engine on-device AI hub",
+  node_android_multi_engine_ai_v015_summary:
+    "Upgrade Android on-device AI with a multi-engine runtime, resumable bundle downloads, signed ARM64 inference packs, and a refreshed MoE model center.",
+  node_android_multi_engine_ai_v015_before:
+    "Phone-side model downloads broke easily on flaky networks, and switching local inference packs left little visibility into hardware headroom.",
+  node_android_multi_engine_ai_v015_after:
+    "Check the hardware health card and live HUD telemetry before running local models, resume interrupted downloads cleanly, and keep cumulative memory bounded.",
+  node_mobile_dual_mode_tactile_v015_title:
+    "Mobile dual modes, haptics, and pairing UX",
+  node_mobile_dual_mode_tactile_v015_summary:
+    "Bring Everyday and Engineering modes to both iOS and Android, add Android haptics and thermal guards, and refine Paired Phone settings.",
+  node_mobile_dual_mode_tactile_v015_before:
+    "Mobile clients lacked the Everyday/Engineering switch, and stopping one of several overlapping runs could target the wrong task.",
+  node_mobile_dual_mode_tactile_v015_after:
+    "Switch modes on iOS and Android alike, enjoy power-aware haptics on Android, stop the intended overlapping run accurately, and rely on steadier QR pairing and IPv6 fallback.",
+  node_desktop_cua_pip_containers_v015_title:
+    "Unified CUA PiP and isolated browser containers",
+  node_desktop_cua_pip_containers_v015_summary:
+    "Unify macOS floating picture-in-picture Computer Use controls with a cross-platform preview feed, takeover guidance, and color-tagged isolated browsers.",
+  node_desktop_cua_pip_containers_v015_before:
+    "Desktop Computer Use overlays behaved differently across platforms, and separate work or test accounts could mix inside one browser profile.",
+  node_desktop_cua_pip_containers_v015_after:
+    "PiP resumes cleanly after screen unlock while retiring stale frames, shows privacy-guarded takeover hints, and isolates browser environments in color-tagged containers.",
+  node_agent_cli_diagnostics_dryrun_v015_title:
+    "CLI whoami, offline doctor, and --dry-run",
+  node_agent_cli_diagnostics_dryrun_v015_summary:
+    "Inspect agent permissions with whoami, run offline-ready doctor checks, cap output budgets, and preview mutations safely with unified --dry-run plans.",
+  node_agent_cli_diagnostics_dryrun_v015_before:
+    "Automating LingerX from scripts meant guessing permission scopes and applying state changes without a dry-run preview or version check.",
+  node_agent_cli_diagnostics_dryrun_v015_after:
+    "Receive structured recovery hints on errors, inspect exact change plans before writing, and prevent accidental overwrites with atomic version conflict guards.",
+  node_cli_approval_stream_mcp_v015_title:
+    "Approval wait, NDJSON stream, and local MCP",
+  node_cli_approval_stream_mcp_v015_summary:
+    "Wait on human approvals without polling, tail live NDJSON events, and expose LingerX capabilities over a local MCP server.",
+  node_cli_approval_stream_mcp_v015_before:
+    "External scripts had to poll repeatedly for approvals and lacked a standard local MCP bridge into Rooms and tools.",
+  node_cli_approval_stream_mcp_v015_after:
+    "Use event-driven approval waiting and real-time NDJSON streams, or start the local MCP server with progressive discovery and approval bridging.",
+  node_terminal_schedules_keepawake_v015_title:
+    "Terminal schedules, pills, and Mac keep-awake",
+  node_terminal_schedules_keepawake_v015_summary:
+    "Manage scheduled tasks, model and permission pills, recap quick replies, and landed badges inside the built-in terminal.",
+  node_terminal_schedules_keepawake_v015_before:
+    "Long local terminal runs on macOS could stall when the laptop slept, and Linux lacked dedicated openers for artifacts and Obsidian vaults.",
+  node_terminal_schedules_keepawake_v015_after:
+    "macOS stays awake while local terminal agents work, Linux opens artifacts and Obsidian vaults cleanly, and terminal headers surface model, permission, and landed state.",
+  node_meeting_workspace_3view_v015_title:
+    "3-view Meeting Workspace and bilingual templates",
+  node_meeting_workspace_3view_v015_summary:
+    "Review recordings, edit transcript revisions with speaker labels, apply bilingual summary templates, and generate fused meeting memos in one workspace.",
+  node_meeting_workspace_3view_v015_before:
+    "Meeting notes were read-only summaries, leaving no clean way to correct misheard terms or tailor templates across languages.",
+  node_meeting_workspace_3view_v015_after:
+    "Fix transcript lines while preserving revision history, customize bilingual summary templates, and fuse your live notes with the final meeting memo.",
+  node_chat_infographics_media_annotation_v015_title:
+    "In-chat infographics and local media annotation",
+  node_chat_infographics_media_annotation_v015_summary:
+    "Explore sandboxed native infographics in chat with zoom and offline export, plus local mosaic redaction, box OCR, and video speech jump.",
+  node_chat_infographics_media_annotation_v015_before:
+    "Visual explanations were static text or images, and redacting sensitive screenshots or finding a spoken line in a clip meant switching apps.",
+  node_chat_infographics_media_annotation_v015_after:
+    "Zoom, pan, and export native chat infographics offline; blur private areas locally before OCR, jump straight to spoken moments in video, and undo gallery hides within 5 seconds.",
+  node_wiki_rollback_drop_inbox_v015_title:
+    "Lossless Wiki rollback and Drop-Folder Inbox",
+  node_wiki_rollback_drop_inbox_v015_summary:
+    "Restore earlier Personal Wiki versions without data loss and define local Drop-Folder Inbox rules that organize incoming files automatically.",
+  node_wiki_rollback_drop_inbox_v015_before:
+    "Undoing a broad Wiki edit required manual copy-pasting, and sorting dropped local files relied on ad-hoc prompts.",
+  node_wiki_rollback_drop_inbox_v015_after:
+    "Roll back any Wiki page safely with optimistic version locking, and edit confined Drop-Folder rules in Markdown with preview validation before saving.",
+  node_standalone_unified_gateway_v015_title:
+    "Standalone Unified Gateway, OCR, and local media",
+  node_standalone_unified_gateway_v015_summary:
+    "Install and upgrade the local Unified Gateway without a database, adding local OCR, timestamped speech transcription, local image generation, and response continuation.",
+  node_standalone_unified_gateway_v015_before:
+    "Running the local Unified Gateway required the full stack, and local OCR, timestamped ASR, and image endpoints were not yet unified.",
+  node_standalone_unified_gateway_v015_after:
+    "Deploy standalone zero-DB installs with smooth upgrades, call local OCR and verbose timestamped ASR, generate images locally, and continue multi-turn responses.",
+  node_privacy_shield_sandbox_passport_v015_title:
+    "Room-scoped Privacy Shield and OS sandbox card",
+  node_privacy_shield_sandbox_passport_v015_summary:
+    "Isolate pending Privacy Shield banners per room with structured receipts, surface read-only OS sandbox boundaries, and tighten agent token scopes.",
+  node_privacy_shield_sandbox_passport_v015_before:
+    "Privacy prompts could surface across rooms without showing which OS sandbox boundaries applied to a local action.",
+  node_privacy_shield_sandbox_passport_v015_after:
+    "Every room keeps its own Privacy Shield decision state, guardrails and action receipts display read-only OS sandbox boundaries, and document and sweep tokens enforce strict scopes.",
+  node_daemon_adaptive_memory_v015_title:
+    "Adaptive daemon memory return and model stability",
+  node_daemon_adaptive_memory_v015_summary:
+    "Pace local daemon memory dynamically and return idle pages to the OS, while tightening 24 GB model budgets, warmup parity, and volume space checks.",
+  node_daemon_adaptive_memory_v015_before:
+    "Long-running desktop sessions held onto peak daemon memory, and local model warmup or free-space checks could misreport across drives.",
+  node_daemon_adaptive_memory_v015_after:
+    "The local daemon sheds idle memory back to the OS, drains stopped inference workers cleanly, aligns oMLX prefix warmup, and reports free space on the actual model volume.",
+  node_everyday_mode_declutter_v015_title:
+    "Everyday Mode declutter and model capability card",
+  node_everyday_mode_declutter_v015_summary:
+    "Streamline chat, Cmd+K, onboarding, Settings, Briefing, and Live Center in Everyday Mode, plus a model capability card, remembered effort, and power saving mode.",
+  node_everyday_mode_declutter_v015_before:
+    "Everyday surfaces still showed dense controls, and picking a model gave no quick breakdown of capabilities or remembered thinking effort.",
+  node_everyday_mode_declutter_v015_after:
+    "Work inside a calmer Everyday interface with progressive composer disclosure, inspect model capabilities before switching, remember effort per model, and export side chats to Markdown.",
+  node_temporary_chat_composer_polish_v015_title:
+    "Temporary Chat guards, layered slash menu, and table copy",
+  node_temporary_chat_composer_polish_v015_summary:
+    "Add stop, scroll-lock, copy, and clear confirmation to Temporary Chat alongside a layered slash menu, chained prefixes, and formula-safe table copy.",
+  node_temporary_chat_composer_polish_v015_before:
+    "Temporary Chat missed everyday controls like stopping a reply or confirming clear, and copying rendered chat tables could drop formulas.",
+  node_temporary_chat_composer_polish_v015_after:
+    "Stop, lock scroll, retry with preserved history, and confirm before clearing Temporary Chat; browse layered slash commands and copy rendered tables with math formulas intact.",
+  node_horizon_story_atlas_film_v015_title:
+    "Horizon Story Wrapped, v0.14.0 Atlas film, and polish",
+  node_horizon_story_atlas_film_v015_summary:
+    "Introduce the Horizon Story annual summary style in Wrapped, publish the v0.14.0 Evolution Atlas film, localize six surfaces, and trim initial web CSS.",
+  node_horizon_story_atlas_film_v015_before:
+    "Wrapped offered only one storytelling style, a few labels remained untranslated in Chinese, and touch users had to hover to find Live Center actions.",
+  node_horizon_story_atlas_film_v015_after:
+    "Switch between 5-Act Theater and Horizon Story in Wrapped, watch the v0.14.0 Atlas film, tap Live Center quick actions directly on touch screens, and enjoy leaner web startup CSS.",
 });
 
 const nodeMessages: Record<string, Message<string>> = {
