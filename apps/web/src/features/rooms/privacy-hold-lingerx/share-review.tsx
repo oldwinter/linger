@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectItem } from "@/components/ui/select";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -122,6 +122,8 @@ export function ShareReview({
   );
 }
 
+export const ROOM_CONTACT_SHARE_EVENT = "linger:room-contact-share";
+
 // Contact trust authorizes a connection, never a new disclosure. Only the
 // exchange owner sees this local card. No proposal is posted to Room history.
 export default function RoomSharing({
@@ -147,6 +149,19 @@ export default function RoomSharing({
     text: string;
   }>();
   const lock = useRef(false);
+
+  useEffect(() => {
+    const handleOpen = (event: Event) => {
+      const targetRoomId = (event as CustomEvent<{ roomId?: string }>).detail
+        ?.roomId;
+      if (targetRoomId === roomId) {
+        setOpen(true);
+      }
+    };
+    window.addEventListener(ROOM_CONTACT_SHARE_EVENT, handleOpen);
+    return () =>
+      window.removeEventListener(ROOM_CONTACT_SHARE_EVENT, handleOpen);
+  }, [roomId]);
   const exchanges = useQuery({
     ...trustExchangesQueryOptions(client, tenantId, accountId),
     refetchInterval: 30_000,
@@ -239,46 +254,42 @@ export default function RoomSharing({
       </div>
     );
   }
-  if (!text.trim()) return null;
+  if (!open || !text.trim()) return null;
   return (
     <div className="room-readable mb-1 flex flex-wrap items-center gap-2">
-      <Button type="button" size="compact" onClick={() => setOpen(!open)}>
-        {open ? t(m.cancel) : t(m.contact)}
+      <Button type="button" size="compact" onClick={() => setOpen(false)}>
+        {t(m.cancel)}
       </Button>
-      {open ? (
+      {contacts.length ? (
         <>
-          {contacts.length ? (
-            <>
-              <Select
-                aria-label={t(m.choose)}
-                value={peerId}
-                onValueChange={setPeerId}
-                placeholder={t(m.choose)}
-              >
-                {contacts.map((contact) => (
-                  <SelectItem value={contact.id} key={contact.id}>
-                    {contact.display_name}
-                  </SelectItem>
-                ))}
-              </Select>
-              <Button
-                type="button"
-                size="compact"
-                data-voice-risk="never"
-                disabled={!peerId || proposeFile.isPending}
-                onClick={() => void stage()}
-              >
-                {t(m.preview)}
-              </Button>
-            </>
-          ) : peers.isPending ? null : (
-            <span className="text-xs text-app-muted">
-              {peers.isError ? t(m.blocked) : t(m.noContacts)}
-            </span>
-          )}
-          {error ? <p role="alert">{error}</p> : null}
+          <Select
+            aria-label={t(m.choose)}
+            value={peerId}
+            onValueChange={setPeerId}
+            placeholder={t(m.choose)}
+          >
+            {contacts.map((contact) => (
+              <SelectItem value={contact.id} key={contact.id}>
+                {contact.display_name}
+              </SelectItem>
+            ))}
+          </Select>
+          <Button
+            type="button"
+            size="compact"
+            data-voice-risk="never"
+            disabled={!peerId || proposeFile.isPending}
+            onClick={() => void stage()}
+          >
+            {t(m.preview)}
+          </Button>
         </>
-      ) : null}
+      ) : peers.isPending ? null : (
+        <span className="text-xs text-app-muted">
+          {peers.isError ? t(m.blocked) : t(m.noContacts)}
+        </span>
+      )}
+      {error ? <p role="alert">{error}</p> : null}
     </div>
   );
 }

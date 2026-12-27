@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type {
   TeamHubRoom,
   TeamHubTenantAgent,
@@ -20,6 +21,10 @@ export function BackgroundCardSlot({
   readonly room: TeamHubRoom;
   readonly tenantId: string;
 }) {
+  const interfaceMode = useInterfaceMode();
+  if (interfaceMode?.simple) {
+    return null;
+  }
   return directAgent &&
     room.kind === "direct" &&
     !room.side_chat_of_room_id &&

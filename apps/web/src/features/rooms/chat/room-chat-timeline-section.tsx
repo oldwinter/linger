@@ -8,6 +8,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
@@ -131,7 +132,58 @@ export function DeferredChatHistoryRail({
   return Rail ? <Rail {...props} /> : null;
 }
 
-const HISTORY_RAIL_THRESHOLD = 3;
+const HISTORY_RAIL_THRESHOLD = 8;
+const MOBILE_HISTORY_RAIL_QUERY = "(max-width: 767px)";
+
+function readIsNarrowMobileViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia(MOBILE_HISTORY_RAIL_QUERY).matches;
+  }
+  return window.innerWidth < 768;
+}
+
+function subscribeNarrowMobileViewport(onStoreChange: () => void): () => void {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return () => undefined;
+  }
+  const media = window.matchMedia(MOBILE_HISTORY_RAIL_QUERY);
+  if (typeof media.addEventListener === "function") {
+    media.addEventListener("change", onStoreChange);
+    return () => media.removeEventListener("change", onStoreChange);
+  }
+  return () => undefined;
+}
+
+function useIsNarrowMobileViewport(): boolean {
+  return useSyncExternalStore(
+    subscribeNarrowMobileViewport,
+    readIsNarrowMobileViewport,
+    () => false,
+  );
+}
+
+function findLatestAgentMessageId(
+  messages: readonly TeamHubMessage[],
+): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (
+      message &&
+      message.author?.kind === "agent" &&
+      !message.card &&
+      !message.card_context_message_id &&
+      message.message_kind !== "agent_runtime" &&
+      message.message_kind !== "room_notice"
+    ) {
+      return message.id;
+    }
+  }
+  return null;
+}
 
 function hasEnoughHistoryRailPrompts(
   messages: readonly TeamHubMessage[],
@@ -429,8 +481,17 @@ export function RoomChatTimelineSection({
     },
     [spotlightKey],
   );
+  const isNarrowMobileViewport = useIsNarrowMobileViewport();
+  const suppressMobileHistoryRail =
+    Boolean(interfaceMode?.simple) && isNarrowMobileViewport;
   const showHistoryRail = useMemo(
-    () => hasEnoughHistoryRailPrompts(visibleMessages),
+    () =>
+      !suppressMobileHistoryRail &&
+      hasEnoughHistoryRailPrompts(visibleMessages),
+    [suppressMobileHistoryRail, visibleMessages],
+  );
+  const latestAgentMessageId = useMemo(
+    () => findLatestAgentMessageId(visibleMessages),
     [visibleMessages],
   );
   const { composerRef, holdReply } = interactions;
@@ -764,6 +825,7 @@ export function RoomChatTimelineSection({
               />
             ) : null
           }
+          latestAgentMessageId={latestAgentMessageId}
           onJumpToUnread={timeline.jumpToUnreadDivider}
           showUnreadJump={showUnreadJump}
           unreadDividerIndex={unreadDividerIndex}
@@ -852,6 +914,7 @@ type RoomTimelineViewportProps = ComponentProps<typeof MessageTimeline> & {
   awayFromLatest: boolean;
   historyRail?: ReactNode;
   initialScrollReady: boolean;
+  latestAgentMessageId: string | null;
   onJumpToLatest: () => void;
   onJumpToUnread: () => void;
   showUnreadJump: boolean;
@@ -866,6 +929,7 @@ function RoomTimelineViewport({
   awayFromLatest,
   historyRail,
   initialScrollReady,
+  latestAgentMessageId,
   onJumpToLatest,
   onJumpToUnread,
   showUnreadJump,
@@ -894,6 +958,7 @@ function RoomTimelineViewport({
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div
           aria-label={t(chatMessages.roomTimeline)}
+          data-latest-agent-message-id={latestAgentMessageId ?? ""}
           data-voice-scroll="main"
           className={`room-timeline workspace-scrollbar flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-scroll [overflow-anchor:none] ${
             initialScrollReady ? "" : "invisible"

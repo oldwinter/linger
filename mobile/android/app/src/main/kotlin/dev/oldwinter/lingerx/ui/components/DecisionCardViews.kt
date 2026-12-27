@@ -198,7 +198,17 @@ fun DecisionCardView(
         armedTwoStep = null
         inlineError = null
         busyAction = actionKey
-        haptics?.confirm()
+        when (sanitized.decision) {
+            DecisionVerb.DENY,
+            DecisionVerb.SKIPPED,
+            -> haptics?.reject()
+            DecisionVerb.APPROVE,
+            DecisionVerb.SUBMIT,
+            DecisionVerb.CONNECTED,
+            DecisionVerb.DONE,
+            -> haptics?.approve()
+            else -> haptics?.confirm()
+        }
         onSubmit(sanitized) { ok, err ->
             busyAction = null
             if (!ok && !err.isNullOrBlank()) {
@@ -1922,7 +1932,7 @@ private fun CliActionConfirmationBody(
     )
     val onApproveClick: () -> Unit = {
         if (payload.requiresTwoStep) {
-            haptics?.confirm()
+            haptics?.destructiveWarning()
             onArmTwoStep(ArmedTwoStepAction(DecisionVerb.APPROVE, approveSubmission, displayTitle))
         } else {
             onDispatch(DecisionVerb.APPROVE, approveSubmission)
