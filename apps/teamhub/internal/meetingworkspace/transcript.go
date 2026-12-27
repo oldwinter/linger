@@ -24,7 +24,8 @@ var ErrInvalidTranscriptEdit = errors.New("transcript edit request is invalid")
 
 // StoredSegment is the persisted non-destructive revision representation of one
 // transcript utterance. Original ASR rows in voice_transcript_segments remain
-// immutable and are linked via SourceSegmentIDs.
+// immutable and are linked via SourceSegmentIDs. CaptureSegmentID carries the
+// immutable resumed continuation segment ID (empty for segment 0 original audio).
 type StoredSegment struct {
 	ID                  string   `json:"id"`
 	SourceSegmentIDs    []string `json:"source_segment_ids"`
@@ -35,6 +36,7 @@ type StoredSegment struct {
 	Edited              bool     `json:"edited"`
 	SplitFromID         string   `json:"split_from_id,omitempty"`
 	MergedFromIDs       []string `json:"merged_from_ids,omitempty"`
+	CaptureSegmentID    string   `json:"capture_segment_id,omitempty"`
 	CaptureSegmentIndex int      `json:"capture_segment_index,omitempty"`
 }
 
@@ -64,7 +66,9 @@ type TranscriptEditInput struct {
 }
 
 // SegmentsFromOriginal converts immutable voice_transcript_segments rows into
-// initial StoredSegments preserving exact ASR timestamps and IDs.
+// initial StoredSegments preserving exact ASR timestamps and IDs. Runtime
+// recorder restart media_epochs belong to original capture segment 0 and are
+// NEVER conflated with resumed continuation segments.
 func SegmentsFromOriginal(rows []store.VoiceTranscriptSegment, clipEndMS *int64) []StoredSegment {
 	out := make([]StoredSegment, 0, len(rows))
 	for _, row := range rows {
@@ -91,10 +95,122 @@ func SegmentsFromOriginal(rows []store.VoiceTranscriptSegment, clipEndMS *int64)
 			SpeakerID:           speakerID,
 			Text:                text,
 			Edited:              false,
-			CaptureSegmentIndex: int(row.MediaEpoch),
+			CaptureSegmentID:    strings.TrimSpace(row.CaptureSegmentID.String),
+			CaptureSegmentIndex: 0,
 		})
 	}
 	return out
+}
+
+// SegmentsFromJoinedOriginal converts joined original + resumed
+// voice_transcript_segments rows carrying explicit capture_segment_id and
+// capture_segment_index (0 for all original runtime restart media_epochs;
+// 1..N strictly for finalized Resume Listening continuation segments).
+func SegmentsFromJoinedOriginal(rows []store.ListMeetingOriginalTranscriptSegmentsRow, clipEndMS *int64) []StoredSegment {
+	out := make([]StoredSegment, 0, len(rows))
+	for _, row := range rows {
+		endMS := row.EndOffsetMs
+		if clipEndMS != nil && *clipEndMS > row.StartOffsetMs && endMS > *clipEndMS {
+			endMS = *clipEndMS
+		}
+		if endMS <= row.StartOffsetMs {
+			continue
+		}
+		text := strings.TrimSpace(row.Text)
+		if text == "" {
+			continue
+		}
+		speakerID := ""
+		if row.SpeakerID.Valid {
+			speakerID = strings.TrimSpace(row.SpeakerID.String)
+		}
+		capSegID := strings.TrimSpace(row.CaptureSegmentID.String)
+		capSegIdx := 0
+		if capSegID != "" && row.CaptureSegmentIndex > 0 {
+			capSegIdx = int(row.CaptureSegmentIndex)
+		}
+		out = append(out, StoredSegment{
+			ID:                  row.ID,
+			SourceSegmentIDs:    []string{row.ID},
+			StartOffsetMS:       row.StartOffsetMs,
+			EndOffsetMS:         endMS,
+			SpeakerID:           speakerID,
+			Text:                text,
+			Edited:              false,
+			CaptureSegmentID:    capSegID,
+			CaptureSegmentIndex: capSegIdx,
+		})
+	}
+	return out
+}
+
+// OverlayMissingContinuationSegments merges any newly appended continuation
+// utterances from original into an owner's existing transcript revision keyed
+// by immutable source segment ID / capture_segment_id so every prior editor
+// sees continuation speech without losing their own edits.
+func OverlayMissingContinuationSegments(revision []StoredSegment, original []StoredSegment) []StoredSegment {
+	coveredSourceIDs := make(map[string]struct{}, len(revision)*2)
+	coveredCaptureSegIDs := make(map[string]struct{}, 4)
+	isRetranscribed := false
+	for _, seg := range revision {
+		if strings.HasPrefix(seg.ID, "rseg_") {
+			isRetranscribed = true
+		}
+		if seg.ID != "" {
+			coveredSourceIDs[seg.ID] = struct{}{}
+		}
+		for _, src := range seg.SourceSegmentIDs {
+			if src != "" {
+				coveredSourceIDs[src] = struct{}{}
+			}
+		}
+		if seg.CaptureSegmentID != "" {
+			coveredCaptureSegIDs[seg.CaptureSegmentID] = struct{}{}
+		}
+	}
+
+	var missing []StoredSegment
+	for _, orig := range original {
+		if orig.CaptureSegmentID == "" && orig.CaptureSegmentIndex == 0 {
+			continue
+		}
+		if _, hasSrc := coveredSourceIDs[orig.ID]; hasSrc {
+			continue
+		}
+		if isRetranscribed && orig.CaptureSegmentID != "" {
+			if _, hasCapSeg := coveredCaptureSegIDs[orig.CaptureSegmentID]; hasCapSeg {
+				continue
+			}
+		}
+		copied := orig
+		copied.SourceSegmentIDs = append([]string(nil), orig.SourceSegmentIDs...)
+		missing = append(missing, copied)
+	}
+	if len(missing) == 0 {
+		return revision
+	}
+	merged := make([]StoredSegment, 0, len(revision)+len(missing))
+	merged = append(merged, revision...)
+	merged = append(merged, missing...)
+	slices.SortStableFunc(merged, func(a, b StoredSegment) int {
+		if a.CaptureSegmentIndex != b.CaptureSegmentIndex {
+			return a.CaptureSegmentIndex - b.CaptureSegmentIndex
+		}
+		if a.StartOffsetMS != b.StartOffsetMS {
+			if a.StartOffsetMS < b.StartOffsetMS {
+				return -1
+			}
+			return 1
+		}
+		if a.EndOffsetMS < b.EndOffsetMS {
+			return -1
+		}
+		if a.EndOffsetMS > b.EndOffsetMS {
+			return 1
+		}
+		return 0
+	})
+	return merged
 }
 
 // ApplyTranscriptEdit applies one atomic edit, split, merge, speaker assignment,
@@ -186,6 +302,7 @@ func ApplyTranscriptEdit(
 			Text:                firstText,
 			Edited:              true,
 			SplitFromID:         target.ID,
+			CaptureSegmentID:    target.CaptureSegmentID,
 			CaptureSegmentIndex: target.CaptureSegmentIndex,
 		}
 		second := StoredSegment{
@@ -197,6 +314,7 @@ func ApplyTranscriptEdit(
 			Text:                secondText,
 			Edited:              true,
 			SplitFromID:         target.ID,
+			CaptureSegmentID:    target.CaptureSegmentID,
 			CaptureSegmentIndex: target.CaptureSegmentIndex,
 		}
 		next := make([]StoredSegment, 0, len(working)+1)
@@ -226,6 +344,8 @@ func ApplyTranscriptEdit(
 		firstIdx := indices[0]
 		lastIdx := indices[len(indices)-1]
 		speakerID := working[firstIdx].SpeakerID
+		captureSegID := working[firstIdx].CaptureSegmentID
+		captureSegIdx := working[firstIdx].CaptureSegmentIndex
 		var textParts []string
 		var sourceIDs []string
 		var mergedIDs []string
@@ -233,6 +353,9 @@ func ApplyTranscriptEdit(
 			seg := working[idx]
 			if seg.SpeakerID != speakerID {
 				return nil, false, fmt.Errorf("%w: cannot merge segments with different speakers (%q vs %q)", ErrInvalidTranscriptEdit, speakerID, seg.SpeakerID)
+			}
+			if seg.CaptureSegmentIndex != captureSegIdx || seg.CaptureSegmentID != captureSegID {
+				return nil, false, fmt.Errorf("%w: cannot merge utterances across different capture segments", ErrInvalidTranscriptEdit)
 			}
 			textParts = append(textParts, strings.TrimSpace(seg.Text))
 			mergedIDs = append(mergedIDs, seg.ID)
@@ -255,7 +378,8 @@ func ApplyTranscriptEdit(
 			Text:                mergedText,
 			Edited:              true,
 			MergedFromIDs:       mergedIDs,
-			CaptureSegmentIndex: working[firstIdx].CaptureSegmentIndex,
+			CaptureSegmentID:    captureSegID,
+			CaptureSegmentIndex: captureSegIdx,
 		}
 		next := make([]StoredSegment, 0, len(working)-(lastIdx-firstIdx))
 		next = append(next, working[:firstIdx]...)

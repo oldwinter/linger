@@ -754,7 +754,7 @@ func (a *App) retranscribeMeeting(c *gin.Context) {
 		RetranscribeCount:     res.RetranscribeCount,
 		RetranscribedAt:       res.RetranscribedAt,
 		SttProvider:           res.STTProvider,
-		SpokenLanguages:       res.SpokenLanguages,
+		SpokenLanguages:       nonNilStringSlice(res.SpokenLanguages),
 		CustomVocabularyCount: res.CustomVocabularyCount,
 		SegmentCount:          res.SegmentCount,
 		RevisionVersion:       res.RevisionVersion,
@@ -771,6 +771,60 @@ func (a *App) retranscribeMeeting(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, resp)
+}
+
+func (a *App) exportMeetingAudioClip(c *gin.Context) {
+	tenantID, ownerActorID, ok := a.meetingWorkspaceOwner(c)
+	if !ok {
+		return
+	}
+	var req httpapi.ExportMeetingAudioClipRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), &req, "invalid audio-export request"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting audio export request is invalid")
+		return
+	}
+	ranges := make([]meetingworkspace.AudioTrimRange, 0, len(req.Ranges))
+	for _, r := range req.Ranges {
+		item := meetingworkspace.AudioTrimRange{
+			StartOffsetMS: r.StartOffsetMs,
+			EndOffsetMS:   r.EndOffsetMs,
+		}
+		if r.Text != nil {
+			item.Text = *r.Text
+		}
+		ranges = append(ranges, item)
+	}
+	res, err := a.meetingWorkspace.ExportMeetingAudioClip(c.Request.Context(), meetingworkspace.ExportAudioClipInput{
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		MeetingID:    c.Param("meetingId"),
+		Ranges:       ranges,
+	})
+	if a.writeMeetingWorkspaceError(c, "export meeting audio clip", err) {
+		return
+	}
+	slicesOut := make([]httpapi.MeetingAudioExportSlice, 0, len(res.Slices))
+	for _, sl := range res.Slices {
+		slicesOut = append(slicesOut, httpapi.MeetingAudioExportSlice{
+			SegmentId:      sl.SegmentID,
+			SegmentIndex:   sl.SegmentIndex,
+			MeetingStartMs: sl.MeetingStartMS,
+			MeetingEndMs:   sl.MeetingEndMS,
+			LocalStartMs:   sl.LocalStartMS,
+			LocalEndMs:     sl.LocalEndMS,
+		})
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, httpapi.ExportMeetingAudioClipResult{
+		MeetingId:  res.MeetingID,
+		DurationMs: res.DurationMS,
+		SampleRate: res.SampleRate,
+		Channels:   res.Channels,
+		WavBase64:  res.WAVBase64,
+		WavSha256:  res.WAVSHA256,
+		Webvtt:     res.WebVTT,
+		Slices:     slicesOut,
+	})
 }
 
 func (a *App) resolveOptionalIdempotencyKey(c *gin.Context, headerKey, bodyKey *string, required bool) (string, bool) {
@@ -931,7 +985,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, seg := range ws.Segments {
 		item := httpapi.MeetingTranscriptSegment{
 			Id:               seg.ID,
-			SourceSegmentIds: seg.SourceSegmentIDs,
+			SourceSegmentIds: nonNilStringSlice(seg.SourceSegmentIDs),
 			StartOffsetMs:    seg.StartOffsetMS,
 			EndOffsetMs:      seg.EndOffsetMS,
 			Text:             seg.Text,
@@ -1096,7 +1150,7 @@ func meetingPreBriefResultModel(brief meetingworkspace.PreMeetingBriefResult) ht
 	for _, sec := range brief.Sections {
 		sections = append(sections, httpapi.MeetingPreBriefSection{
 			Heading: sec.Heading,
-			Bullets: append([]string(nil), sec.Bullets...),
+			Bullets: nonNilStringSlice(sec.Bullets),
 		})
 	}
 	actions := make([]httpapi.MeetingPreBriefActionItem, 0, len(brief.OpenActionItems))
@@ -1135,10 +1189,10 @@ func meetingPreBriefResultModel(brief meetingworkspace.PreMeetingBriefResult) ht
 		Headline:         brief.Headline,
 		BriefMarkdown:    brief.BriefMarkdown,
 		Sections:         sections,
-		SuggestedAgenda:  append([]string(nil), brief.SuggestedAgenda...),
+		SuggestedAgenda:  nonNilStringSlice(brief.SuggestedAgenda),
 		OpenActionItems:  actions,
 		AttendeeContext:  attendees,
-		SourceMeetingIds: append([]string(nil), brief.SourceMeetingIDs...),
+		SourceMeetingIds: nonNilStringSlice(brief.SourceMeetingIDs),
 		GenerationMode:   httpapi.MeetingPreBriefGenerationMode(brief.GenerationMode),
 		TriggerKind:      httpapi.MeetingPreBriefTriggerKind(brief.TriggerKind),
 		OfflineEnforced:  brief.OfflineEnforced,
@@ -1158,6 +1212,15 @@ func meetingPreBriefResultModel(brief meetingworkspace.PreMeetingBriefResult) ht
 		resp.SkipReason = &v
 	}
 	return resp
+}
+
+func nonNilStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 func continuationAudioFromResumeReq(req httpapi.ResumeMeetingCaptureRequest) meetingworkspace.ContinuationAudioMetadata {

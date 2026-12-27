@@ -7982,7 +7982,7 @@ export interface paths {
     put?: never;
     /**
      * Append a monotonic continuation capture segment to a completed, non-archived meeting (Resume Listening).
-     * @description Requires Idempotency-Key header or idempotency_key body field. Rejects archived, hidden, or in-progress meetings with HTTP 409. Preserves every prior audio segment immutably for
+     * @description Requires Idempotency-Key header or idempotency_key body field. Rejects archived/hidden meetings (409 MEETING_ARCHIVED), in-progress captures or meetings whose original transcript document has not yet completed (409 MEETING_CAPTURE_IN_PROGRESS), and meetings whose raw audio has been deleted (409 AUDIO_NOT_RETAINED). Preserves every prior audio segment immutably for
      */
     post: operations["resumeMeetingCapture"];
     delete?: never;
@@ -8049,6 +8049,29 @@ export interface paths {
      * @description Requires confirm_replace_transcript=true and Idempotency-Key (header or body). Returns 409 AUDIO_NOT_RETAINED when raw audio has been deleted or is missing. Respects auto_summarize_meetings to decide whether to trigger a fresh AI summary.
      */
     post: operations["retranscribeMeeting"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/audio-export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export a multi-segment transcript-trimmed WAV and aligned WebVTT clip without mutating immutable audio segments.
+     * @description Maps requested meeting-timeline ranges across disjoint immutable segments (original segment 0 plus Resume Listening continuations), returning derived PCM WAV bytes and aligned WebVTT cues. Returns 409 AUDIO_NOT_RETAINED if any overlapping segment audio was deleted.
+     */
+    post: operations["exportMeetingAudioClip"];
     delete?: never;
     options?: never;
     head?: never;
@@ -26686,6 +26709,39 @@ export interface components {
       /** @description True when auto_summarize_meetings is enabled and a fresh AI summary run was triggered. */
       summary_triggered: boolean;
       summary_status?: string;
+    };
+    MeetingAudioTrimRange: {
+      /** Format: int64 */
+      start_offset_ms: number;
+      /** Format: int64 */
+      end_offset_ms: number;
+      text?: string;
+    };
+    ExportMeetingAudioClipRequest: {
+      ranges: components["schemas"]["MeetingAudioTrimRange"][];
+    };
+    MeetingAudioExportSlice: {
+      segment_id: string;
+      segment_index: number;
+      /** Format: int64 */
+      local_start_ms: number;
+      /** Format: int64 */
+      local_end_ms: number;
+      /** Format: int64 */
+      meeting_start_ms: number;
+      /** Format: int64 */
+      meeting_end_ms: number;
+    };
+    ExportMeetingAudioClipResult: {
+      meeting_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      duration_ms: number;
+      sample_rate: number;
+      channels: number;
+      wav_base64: string;
+      wav_sha256: string;
+      webvtt: string;
+      slices: components["schemas"]["MeetingAudioExportSlice"][];
     };
     MeetingMemo: {
       capture_session_id: components["schemas"]["Id"];
@@ -47950,6 +48006,38 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportMeetingAudioClip: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExportMeetingAudioClipRequest"];
+      };
+    };
+    responses: {
+      /** @description Derived trimmed PCM WAV and aligned WebVTT clip. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExportMeetingAudioClipResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];

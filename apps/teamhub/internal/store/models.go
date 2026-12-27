@@ -635,10 +635,13 @@ type CaptureSession struct {
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
 	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
 	AudioDeletionLastError           pgtype.Text        `json:"audio_deletion_last_error"`
 	AudioDeletionFailedAt            pgtype.Timestamptz `json:"audio_deletion_failed_at"`
+	AudioDeletionNextRetryAt         pgtype.Timestamptz `json:"audio_deletion_next_retry_at"`
 	AudioDeletionAttempts            int32              `json:"audio_deletion_attempts"`
+	AudioDeletedObjectKeys           []byte             `json:"audio_deleted_object_keys"`
 	RetranscribeCount                int32              `json:"retranscribe_count"`
 	LastRetranscribedAt              pgtype.Timestamptz `json:"last_retranscribed_at"`
 }
@@ -2099,6 +2102,9 @@ type MeetingPreBrief struct {
 	GenerationMode   string             `json:"generation_mode"`
 	ModelName        string             `json:"model_name"`
 	TriggerKind      string             `json:"trigger_kind"`
+	Skipped          bool               `json:"skipped"`
+	SkipReason       string             `json:"skip_reason"`
+	RequestHash      string             `json:"request_hash"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
@@ -2395,6 +2401,10 @@ type MemorySourceMeetingSummaryInput struct {
 	SummaryAttendees                  interface{}        `json:"summary_attendees"`
 	CustomVocabulary                  []byte             `json:"custom_vocabulary"`
 	SummaryOutputLanguage             pgtype.Text        `json:"summary_output_language"`
+	TranscriptRevisionVersion         int32              `json:"transcript_revision_version"`
+	CaptureRetranscribeCount          int32              `json:"capture_retranscribe_count"`
+	ContinuationSegmentCount          int32              `json:"continuation_segment_count"`
+	EffectiveTranscriptUpdatedAt      bool               `json:"effective_transcript_updated_at"`
 }
 
 type MemorySourceMessageAttachment struct {
@@ -4018,6 +4028,7 @@ type VoiceTranscriptSegment struct {
 	SpeakerID        pgtype.Text        `json:"speaker_id"`
 	Seq              int64              `json:"seq"`
 	SupersededAt     pgtype.Timestamptz `json:"superseded_at"`
+	CaptureSegmentID pgtype.Text        `json:"capture_segment_id"`
 }
 
 type VoiceTranscriptUncertainty struct {

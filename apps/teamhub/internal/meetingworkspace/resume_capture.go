@@ -25,7 +25,19 @@ const (
 	MaxContinuationTranscriptSegments = 5_000
 )
 
-var canonicalASRSpeakerPattern = regexp.MustCompile(`^spk_[1-9][0-9]*$`)
+var (
+	canonicalASRSpeakerPattern = regexp.MustCompile(`^spk_[1-9][0-9]*$`)
+	audioObjectKeyPattern      = regexp.MustCompile(`^object_[a-f0-9]{32}$`)
+	sha256HexPattern           = regexp.MustCompile(`^[a-f0-9]{64}$`)
+)
+
+func validAudioObjectKey(key string) bool {
+	return audioObjectKeyPattern.MatchString(strings.TrimSpace(key))
+}
+
+func isAudioMediaType(mt string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mt)), "audio/")
+}
 
 // ContinuationTranscriptUtterance describes one ASR utterance captured during a
 // resumed capture segment (segment-local millisecond offsets).
@@ -37,7 +49,9 @@ type ContinuationTranscriptUtterance struct {
 }
 
 // ContinuationAudioMetadata holds immutable audio file metadata for one
-// resumed capture segment.
+// resumed capture segment. Audio object keys are ALWAYS derived server-side
+// from an authorized continuation_capture_session_id or audio_document_version_id;
+// raw unverified caller-supplied object keys are rejected fail-closed.
 type ContinuationAudioMetadata struct {
 	ObjectKey         string `json:"audio_object_key,omitempty"`
 	DocumentID        string `json:"audio_document_id,omitempty"`
@@ -116,6 +130,8 @@ type AudioSegmentTrimSlice struct {
 	SegmentIndex    int
 	AudioObjectKey  string
 	AudioDocumentID string
+	AudioFilename   string
+	AudioMediaType  string
 	LocalStartMS    int64
 	LocalEndMS      int64
 	MeetingStartMS  int64
@@ -123,8 +139,8 @@ type AudioSegmentTrimSlice struct {
 }
 
 // ResolveMultiSegmentAudioTrimRanges maps a meeting-level transcript trim range
-// [trimStartMS, trimEndMS] onto exact immutable per-segment audio slices without
-// mutating or re-encoding prior audio segments (#1937 compatibility invariant).
+// [trimStartMS, trimEndMS] onto strictly disjoint, immutable per-segment audio
+// slices without mutating or re-encoding prior audio segments (#1937 compatibility).
 func ResolveMultiSegmentAudioTrimRanges(
 	segments []CaptureSegmentSummary,
 	trimStartMS, trimEndMS int64,
@@ -147,12 +163,18 @@ func ResolveMultiSegmentAudioTrimRanges(
 	})
 
 	slicesOut := make([]AudioSegmentTrimSlice, 0, len(ordered))
+	var prevEnd int64
 	for _, seg := range ordered {
 		if seg.DurationMS <= 0 {
 			continue
 		}
 		segStart := seg.TimelineOffsetMS
 		segEnd := seg.TimelineOffsetMS + seg.DurationMS
+		if segStart < prevEnd {
+			return nil, fmt.Errorf("%w: overlapping capture segment timeline (%d < %d)", ErrInvalidInput, segStart, prevEnd)
+		}
+		prevEnd = segEnd
+
 		overlapStart := max(trimStartMS, segStart)
 		overlapEnd := min(trimEndMS, segEnd)
 		if overlapEnd <= overlapStart {
@@ -166,6 +188,7 @@ func ResolveMultiSegmentAudioTrimRanges(
 			SegmentIndex:    seg.SegmentIndex,
 			AudioObjectKey:  seg.AudioObjectKey,
 			AudioDocumentID: seg.AudioDocumentID,
+			AudioFilename:   seg.AudioFilename,
 			LocalStartMS:    overlapStart - segStart,
 			LocalEndMS:      overlapEnd - segStart,
 			MeetingStartMS:  overlapStart,
@@ -179,7 +202,8 @@ func ResolveMultiSegmentAudioTrimRanges(
 }
 
 // ResumeMeetingCapture appends a new monotonic continuation capture segment to
-// a finalized, non-archived meeting with full idempotency-key enforcement.
+// a finalized, non-archived meeting whose original transcript document has
+// completed and whose raw audio has not been deleted.
 func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureInput) (ResumeCaptureResult, error) {
 	idemKeyStr := strings.TrimSpace(input.IdempotencyKey)
 	if !idempotencyKeyRegexp.MatchString(idemKeyStr) {
@@ -215,27 +239,35 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 		TranscriptSegments:           input.TranscriptSegments,
 	})
 
+	acq, acqErr := s.acquireOrWaitIdempotency(ctx, idemKey, reqHash)
+	if acqErr != nil {
+		return ResumeCaptureResult{}, acqErr
+	}
+	if acq.Replayed {
+		var cached ResumeCaptureResult
+		if unmarshalErr := json.Unmarshal(acq.Body, &cached); unmarshalErr != nil {
+			return ResumeCaptureResult{}, fmt.Errorf("decode cached resume-capture response: %w", unmarshalErr)
+		}
+		if cached.CaptureSegments == nil {
+			cached.CaptureSegments = []CaptureSegmentSummary{}
+		}
+		return cached, nil
+	}
+
+	committedDB := false
+	defer func() {
+		if acq.Reserved && !committedDB {
+			s.releaseIdempotencyReservationDetached(ctx, idemKey)
+		}
+	}()
+
 	var result ResumeCaptureResult
-	var replayed bool
-	var finalizedNow bool
+	var willTriggerSummary bool
 
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if lockErr := idempotency.Lock(ctx, tx, idemKey); lockErr != nil {
 			return lockErr
 		}
-		if rec, found, lookErr := idempotency.Lookup(ctx, tx, idemKey, reqHash); lookErr != nil {
-			if errors.Is(lookErr, idempotency.ErrConflict) {
-				return ErrIdempotencyConflict
-			}
-			return lookErr
-		} else if found && !rec.Reserved && len(rec.Body) > 0 {
-			if unmarshalErr := json.Unmarshal(rec.Body, &result); unmarshalErr != nil {
-				return fmt.Errorf("decode cached resume-capture response: %w", unmarshalErr)
-			}
-			replayed = true
-			return nil
-		}
-
 		q := s.queries.WithTx(tx)
 		// Re-check capture state inside the transaction under row lock.
 		if _, lockCapErr := tx.Exec(ctx, "SELECT id FROM public.capture_sessions WHERE id=$1 FOR UPDATE", capture.ID); lockCapErr != nil {
@@ -256,20 +288,48 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 			return err
 		}
 
+		resolvedAudio, hasAudio, resErr := resolveAuthoritativeContinuationAudioTx(
+			ctx, q, lockedCapture, input.OwnerActorID, input.ContinuationCaptureSessionID, input.Audio,
+		)
+		if resErr != nil {
+			return resErr
+		}
+
+		priorSegments, listPriorErr := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
+			TenantID:                lockedCapture.TenantID,
+			MeetingCaptureSessionID: lockedCapture.ID,
+		})
+		if listPriorErr != nil {
+			return fmt.Errorf("list prior continuation segments: %w", listPriorErr)
+		}
+		baseOutputs, outErr := q.ListCaptureMediaOutputsForMeeting(ctx, lockedCapture.ID)
+		if outErr != nil {
+			return fmt.Errorf("list base capture media outputs: %w", outErr)
+		}
+		// Freeze immutable segment 0 duration BEFORE advancing transcript_end_offset_ms.
+		baseDurationMS := computeBaseSegmentDurationFromRows(lockedCapture, baseOutputs, priorSegments)
+		if freezeErr := q.FreezeCaptureBaseTimelineDuration(ctx, store.FreezeCaptureBaseTimelineDurationParams{
+			CaptureSessionID: lockedCapture.ID,
+			TenantID:         lockedCapture.TenantID,
+			BaseDurationMs:   baseDurationMS,
+		}); freezeErr != nil {
+			return fmt.Errorf("freeze base timeline duration: %w", freezeErr)
+		}
+		if !lockedCapture.BaseTimelineDurationMs.Valid {
+			lockedCapture.BaseTimelineDurationMs = pgtype.Int8{Int64: baseDurationMS, Valid: true}
+		}
+
 		maxIndex, maxErr := q.GetMeetingCaptureSegmentMaxIndex(ctx, lockedCapture.ID)
 		if maxErr != nil {
 			return fmt.Errorf("compute next capture segment index: %w", maxErr)
 		}
 		nextIndex := int(maxIndex) + 1
-		timelineOffsetMS, offErr := s.computeMeetingTimelineEndTx(ctx, q, lockedCapture)
-		if offErr != nil {
-			return offErr
-		}
+		timelineOffsetMS := computeMeetingTimelineEndFromRows(baseDurationMS, priorSegments)
 
 		segID := idgen.New("mcseg")
 		status := "recording"
 		var endedAt pgtype.Timestamptz
-		durationMS := max(int64(0), input.Audio.DurationMS)
+		durationMS := max(int64(0), resolvedAudio.DurationMS)
 		var storedUtterances []StoredSegment
 		if input.Complete {
 			status = "finalized"
@@ -282,8 +342,8 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 		}
 
 		var sizeParam pgtype.Int8
-		if input.Audio.SizeBytes > 0 {
-			sizeParam = pgtype.Int8{Int64: input.Audio.SizeBytes, Valid: true}
+		if resolvedAudio.SizeBytes > 0 {
+			sizeParam = pgtype.Int8{Int64: resolvedAudio.SizeBytes, Valid: true}
 		}
 
 		row, insErr := q.InsertMeetingCaptureSegment(ctx, store.InsertMeetingCaptureSegmentParams{
@@ -296,28 +356,44 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 			Status:                       status,
 			TimelineOffsetMs:             timelineOffsetMS,
 			DurationMs:                   durationMS,
-			AudioObjectKey:               optionalText(input.Audio.ObjectKey),
-			AudioDocumentID:              optionalText(input.Audio.DocumentID),
-			AudioDocumentVersionID:       optionalText(input.Audio.DocumentVersionID),
-			AudioFilename:                optionalText(input.Audio.Filename),
-			AudioMediaType:               optionalText(input.Audio.MediaType),
+			AudioObjectKey:               optionalText(resolvedAudio.ObjectKey),
+			AudioDocumentID:              optionalText(resolvedAudio.DocumentID),
+			AudioDocumentVersionID:       optionalText(resolvedAudio.DocumentVersionID),
+			AudioFilename:                optionalText(resolvedAudio.Filename),
+			AudioMediaType:               optionalText(resolvedAudio.MediaType),
 			AudioSizeBytes:               sizeParam,
-			AudioSha256:                  optionalText(strings.ToLower(strings.TrimSpace(input.Audio.SHA256))),
+			AudioSha256:                  optionalText(strings.ToLower(strings.TrimSpace(resolvedAudio.SHA256))),
 			TranscriptSegments:           transcriptJSON,
 			EndedAt:                      endedAt,
 		})
 		if insErr != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(insErr, &pgErr) && pgErr.Code == "23505" {
+				if strings.Contains(pgErr.ConstraintName, "continuation") || strings.Contains(pgErr.ConstraintName, "audio_doc_ver") {
+					return fmt.Errorf("%w: audio media source is already attached to a capture segment", ErrInvalidInput)
+				}
 				return ErrMeetingCaptureInProgress
 			}
 			return fmt.Errorf("insert meeting capture segment: %w", insErr)
 		}
 
+		// Verify zero external shared references once bound inside this transaction.
+		if hasAudio {
+			extRefs, refErr := q.CheckAudioObjectExternalReferenceCount(ctx, store.CheckAudioObjectExternalReferenceCountParams{
+				CaptureSessionID: lockedCapture.ID,
+				ObjectKey:        resolvedAudio.ObjectKey,
+			})
+			if refErr != nil {
+				return fmt.Errorf("verify continuation audio exclusive ownership: %w", refErr)
+			}
+			if extRefs > 0 {
+				return fmt.Errorf("%w: audio object is referenced by another document or capture", ErrInvalidInput)
+			}
+		}
+
 		mergedCount := 0
 		if input.Complete {
-			finalizedNow = true
-			mergedCount, err = s.mergeContinuationTranscriptTx(ctx, q, lockedCapture, input.OwnerActorID, row, storedUtterances)
+			mergedCount, err = s.mergeContinuationTranscriptTx(ctx, q, lockedCapture, row, storedUtterances)
 			if err != nil {
 				return err
 			}
@@ -336,28 +412,49 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 
 		result = ResumeCaptureResult{
 			MeetingID:                 lockedCapture.ID,
-			Segment:                   captureSegmentSummaryFromRow(row, len(storedUtterances)),
+			Segment:                   captureSegmentSummaryFromRow(row, len(storedUtterances), deletedObjectKeySet(lockedCapture.AudioDeletedObjectKeys)),
 			TotalSegmentCount:         len(allSegments),
 			MergedTranscriptSegments:  mergedCount,
 			MeetingTimelineDurationMS: timelineEnd,
 			CaptureSegments:           allSegments,
 		}
 
-		encoded, encErr := json.Marshal(result)
-		if encErr != nil {
-			return encErr
+		if input.Complete && s.triggerSummaryRefresh != nil {
+			prefs, prefErr := s.readPreferencesTx(ctx, q, input.TenantID, input.OwnerActorID)
+			if prefErr != nil {
+				return prefErr
+			}
+			willTriggerSummary = prefs.AutoSummarizeMeetings
 		}
-		return idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
-			ResourceID: row.ID,
-			Status:     http.StatusOK,
-			Body:       encoded,
-		})
+		if !willTriggerSummary {
+			encoded, encErr := json.Marshal(result)
+			if encErr != nil {
+				return encErr
+			}
+			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+				ResourceID: row.ID,
+				Status:     http.StatusOK,
+				Body:       encoded,
+			})
+		}
+		return nil
 	})
 	if err != nil {
 		return ResumeCaptureResult{}, err
 	}
-	if !replayed && finalizedNow {
+	committedDB = true
+
+	if willTriggerSummary {
 		result.SummaryRefreshTriggered = s.maybeTriggerAutoSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
+		if encoded, encErr := json.Marshal(result); encErr == nil {
+			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
+				ResourceID: result.Segment.SegmentID,
+				Status:     http.StatusOK,
+				Body:       encoded,
+			}); compErr != nil && s.logger != nil {
+				s.logger.Warn("meeting_resume_capture.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
+			}
+		}
 	}
 	return result, nil
 }
@@ -406,34 +503,64 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 		TranscriptSegments:           input.TranscriptSegments,
 	})
 
+	acq, acqErr := s.acquireOrWaitIdempotency(ctx, idemKey, reqHash)
+	if acqErr != nil {
+		return ResumeCaptureResult{}, acqErr
+	}
+	if acq.Replayed {
+		var cached ResumeCaptureResult
+		if unmarshalErr := json.Unmarshal(acq.Body, &cached); unmarshalErr != nil {
+			return ResumeCaptureResult{}, fmt.Errorf("decode cached complete-segment response: %w", unmarshalErr)
+		}
+		if cached.CaptureSegments == nil {
+			cached.CaptureSegments = []CaptureSegmentSummary{}
+		}
+		return cached, nil
+	}
+
+	committedDB := false
+	defer func() {
+		if acq.Reserved && !committedDB {
+			s.releaseIdempotencyReservationDetached(ctx, idemKey)
+		}
+	}()
+
 	var result ResumeCaptureResult
-	var replayed bool
+	var willTriggerSummary bool
 
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if lockErr := idempotency.Lock(ctx, tx, idemKey); lockErr != nil {
 			return lockErr
 		}
-		if rec, found, lookErr := idempotency.Lookup(ctx, tx, idemKey, reqHash); lookErr != nil {
-			if errors.Is(lookErr, idempotency.ErrConflict) {
-				return ErrIdempotencyConflict
-			}
-			return lookErr
-		} else if found && !rec.Reserved && len(rec.Body) > 0 {
-			if unmarshalErr := json.Unmarshal(rec.Body, &result); unmarshalErr != nil {
-				return fmt.Errorf("decode cached complete-segment response: %w", unmarshalErr)
-			}
-			replayed = true
-			return nil
-		}
-
 		q := s.queries.WithTx(tx)
 		if _, lockCapErr := tx.Exec(ctx, "SELECT id FROM public.capture_sessions WHERE id=$1 FOR UPDATE", capture.ID); lockCapErr != nil {
 			return lockCapErr
 		}
+		lockedCapture, authErr := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
+			TenantID:         input.TenantID,
+			OwnerActorID:     input.OwnerActorID,
+			CaptureSessionID: capture.ID,
+		})
+		if errors.Is(authErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if authErr != nil {
+			return authErr
+		}
+		if lockedCapture.IsHidden || lockedCapture.HiddenAt.Valid {
+			return ErrMeetingArchived
+		}
+		if lockedCapture.AudioDeletedAt.Valid {
+			return ErrAudioNotRetained
+		}
+		if !lockedCapture.TranscriptDocumentID.Valid || !lockedCapture.TranscriptDocumentVersionID.Valid {
+			return ErrMeetingCaptureInProgress
+		}
+
 		existing, getErr := q.GetMeetingCaptureSegment(ctx, store.GetMeetingCaptureSegmentParams{
 			ID:                      input.SegmentID,
 			TenantID:                input.TenantID,
-			MeetingCaptureSessionID: capture.ID,
+			MeetingCaptureSessionID: lockedCapture.ID,
 		})
 		if errors.Is(getErr, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -445,11 +572,46 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 			return ErrMeetingNotEligible
 		}
 
+		effectiveContID := strings.TrimSpace(input.ContinuationCaptureSessionID)
+		if effectiveContID == "" && existing.ContinuationCaptureSessionID.Valid {
+			effectiveContID = strings.TrimSpace(existing.ContinuationCaptureSessionID.String)
+		}
+		resolvedAudio, hasAudio, resErr := resolveAuthoritativeContinuationAudioTx(
+			ctx, q, lockedCapture, input.OwnerActorID, effectiveContID, input.Audio,
+		)
+		if resErr != nil {
+			return resErr
+		}
+
+		// Ensure segment 0 base duration is frozen immutably before advancing end offset.
+		priorSegments, listPriorErr := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
+			TenantID:                lockedCapture.TenantID,
+			MeetingCaptureSessionID: lockedCapture.ID,
+		})
+		if listPriorErr != nil {
+			return fmt.Errorf("list continuation segments before complete: %w", listPriorErr)
+		}
+		baseOutputs, outErr := q.ListCaptureMediaOutputsForMeeting(ctx, lockedCapture.ID)
+		if outErr != nil {
+			return fmt.Errorf("list base outputs before complete: %w", outErr)
+		}
+		baseDurationMS := computeBaseSegmentDurationFromRows(lockedCapture, baseOutputs, priorSegments)
+		if freezeErr := q.FreezeCaptureBaseTimelineDuration(ctx, store.FreezeCaptureBaseTimelineDurationParams{
+			CaptureSessionID: lockedCapture.ID,
+			TenantID:         lockedCapture.TenantID,
+			BaseDurationMs:   baseDurationMS,
+		}); freezeErr != nil {
+			return fmt.Errorf("freeze base timeline duration: %w", freezeErr)
+		}
+		if !lockedCapture.BaseTimelineDurationMs.Valid {
+			lockedCapture.BaseTimelineDurationMs = pgtype.Int8{Int64: baseDurationMS, Valid: true}
+		}
+
 		durationMS, storedUtterances := normalizeContinuationUtterances(
 			existing.ID,
 			int(existing.SegmentIndex),
 			existing.TimelineOffsetMs,
-			max(int64(0), input.Audio.DurationMS),
+			max(int64(0), resolvedAudio.DurationMS),
 			input.TranscriptSegments,
 		)
 		transcriptJSON, err := json.Marshal(nonNilStoredSegments(storedUtterances))
@@ -457,37 +619,54 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 			return err
 		}
 		var sizeParam pgtype.Int8
-		if input.Audio.SizeBytes > 0 {
-			sizeParam = pgtype.Int8{Int64: input.Audio.SizeBytes, Valid: true}
+		if resolvedAudio.SizeBytes > 0 {
+			sizeParam = pgtype.Int8{Int64: resolvedAudio.SizeBytes, Valid: true}
 		}
 
 		completed, compErr := q.CompleteMeetingCaptureSegment(ctx, store.CompleteMeetingCaptureSegmentParams{
 			ID:                           existing.ID,
 			TenantID:                     input.TenantID,
-			MeetingCaptureSessionID:      capture.ID,
-			ContinuationCaptureSessionID: optionalText(input.ContinuationCaptureSessionID),
+			MeetingCaptureSessionID:      lockedCapture.ID,
+			ContinuationCaptureSessionID: optionalText(effectiveContID),
 			DurationMs:                   durationMS,
-			AudioObjectKey:               optionalText(input.Audio.ObjectKey),
-			AudioDocumentID:              optionalText(input.Audio.DocumentID),
-			AudioDocumentVersionID:       optionalText(input.Audio.DocumentVersionID),
-			AudioFilename:                optionalText(input.Audio.Filename),
-			AudioMediaType:               optionalText(input.Audio.MediaType),
+			AudioObjectKey:               optionalText(resolvedAudio.ObjectKey),
+			AudioDocumentID:              optionalText(resolvedAudio.DocumentID),
+			AudioDocumentVersionID:       optionalText(resolvedAudio.DocumentVersionID),
+			AudioFilename:                optionalText(resolvedAudio.Filename),
+			AudioMediaType:               optionalText(resolvedAudio.MediaType),
 			AudioSizeBytes:               sizeParam,
-			AudioSha256:                  optionalText(strings.ToLower(strings.TrimSpace(input.Audio.SHA256))),
+			AudioSha256:                  optionalText(strings.ToLower(strings.TrimSpace(resolvedAudio.SHA256))),
 			TranscriptSegments:           transcriptJSON,
 		})
 		if errors.Is(compErr, pgx.ErrNoRows) {
 			return ErrMeetingNotEligible
 		}
 		if compErr != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(compErr, &pgErr) && pgErr.Code == "23505" {
+				return fmt.Errorf("%w: audio media source is already attached to a capture segment", ErrInvalidInput)
+			}
 			return fmt.Errorf("complete meeting capture segment: %w", compErr)
 		}
 
-		mergedCount, mergeErr := s.mergeContinuationTranscriptTx(ctx, q, capture, input.OwnerActorID, completed, storedUtterances)
+		if hasAudio {
+			extRefs, refErr := q.CheckAudioObjectExternalReferenceCount(ctx, store.CheckAudioObjectExternalReferenceCountParams{
+				CaptureSessionID: lockedCapture.ID,
+				ObjectKey:        resolvedAudio.ObjectKey,
+			})
+			if refErr != nil {
+				return fmt.Errorf("verify continuation audio exclusive ownership: %w", refErr)
+			}
+			if extRefs > 0 {
+				return fmt.Errorf("%w: audio object is referenced by another document or capture", ErrInvalidInput)
+			}
+		}
+
+		mergedCount, mergeErr := s.mergeContinuationTranscriptTx(ctx, q, lockedCapture, completed, storedUtterances)
 		if mergeErr != nil {
 			return mergeErr
 		}
-		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, capture)
+		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, lockedCapture)
 		if listErr != nil {
 			return listErr
 		}
@@ -499,43 +678,192 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 		}
 
 		result = ResumeCaptureResult{
-			MeetingID:                 capture.ID,
-			Segment:                   captureSegmentSummaryFromRow(completed, len(storedUtterances)),
+			MeetingID:                 lockedCapture.ID,
+			Segment:                   captureSegmentSummaryFromRow(completed, len(storedUtterances), deletedObjectKeySet(lockedCapture.AudioDeletedObjectKeys)),
 			TotalSegmentCount:         len(allSegments),
 			MergedTranscriptSegments:  mergedCount,
 			MeetingTimelineDurationMS: timelineEnd,
 			CaptureSegments:           allSegments,
 		}
-		encoded, encErr := json.Marshal(result)
-		if encErr != nil {
-			return encErr
+
+		if s.triggerSummaryRefresh != nil {
+			prefs, prefErr := s.readPreferencesTx(ctx, q, input.TenantID, input.OwnerActorID)
+			if prefErr != nil {
+				return prefErr
+			}
+			willTriggerSummary = prefs.AutoSummarizeMeetings
 		}
-		return idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
-			ResourceID: completed.ID,
-			Status:     http.StatusOK,
-			Body:       encoded,
-		})
+		if !willTriggerSummary {
+			encoded, encErr := json.Marshal(result)
+			if encErr != nil {
+				return encErr
+			}
+			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+				ResourceID: completed.ID,
+				Status:     http.StatusOK,
+				Body:       encoded,
+			})
+		}
+		return nil
 	})
 	if err != nil {
 		return ResumeCaptureResult{}, err
 	}
-	if !replayed {
+	committedDB = true
+
+	if willTriggerSummary {
 		result.SummaryRefreshTriggered = s.maybeTriggerAutoSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
+		if encoded, encErr := json.Marshal(result); encErr == nil {
+			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
+				ResourceID: result.Segment.SegmentID,
+				Status:     http.StatusOK,
+				Body:       encoded,
+			}); compErr != nil && s.logger != nil {
+				s.logger.Warn("meeting_complete_resumed_capture.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
+			}
+		}
 	}
 	return result, nil
+}
+
+// resolveAuthoritativeContinuationAudioTx derives continuation audio metadata
+// strictly from server-owned, authorized capture_sessions or audio/*
+// document_versions rows. Bare caller-supplied audio_object_key values without
+// a verified server media record are rejected fail-closed.
+func resolveAuthoritativeContinuationAudioTx(
+	ctx context.Context,
+	q *store.Queries,
+	meeting store.AuthorizeMeetingWorkspaceCaptureRow,
+	ownerActorID string,
+	continuationCaptureID string,
+	claimed ContinuationAudioMetadata,
+) (ContinuationAudioMetadata, bool, error) {
+	contID := strings.TrimSpace(continuationCaptureID)
+	claimedObjKey := strings.TrimSpace(claimed.ObjectKey)
+	claimedDocID := strings.TrimSpace(claimed.DocumentID)
+	claimedVerID := strings.TrimSpace(claimed.DocumentVersionID)
+	claimedSHA := strings.ToLower(strings.TrimSpace(claimed.SHA256))
+	claimedMediaType := strings.ToLower(strings.TrimSpace(claimed.MediaType))
+
+	// No audio reference provided (e.g., starting a recording or transcript-only).
+	if contID == "" && claimedObjKey == "" && claimedDocID == "" && claimedVerID == "" {
+		return ContinuationAudioMetadata{DurationMS: max(int64(0), claimed.DurationMS)}, false, nil
+	}
+
+	if claimedMediaType != "" && !isAudioMediaType(claimedMediaType) {
+		return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: continuation audio_media_type must be audio/*", ErrInvalidInput)
+	}
+
+	if contID != "" {
+		resolved, err := q.ResolveAuthorizedContinuationCaptureAudio(ctx, store.ResolveAuthorizedContinuationCaptureAudioParams{
+			ContinuationCaptureSessionID: contID,
+			TenantID:                     meeting.TenantID,
+			RoomID:                       meeting.RoomID,
+			MeetingCaptureSessionID:      meeting.ID,
+			OwnerActorID:                 ownerActorID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: continuation_capture_session_id has no authorized retained audio", ErrInvalidInput)
+		}
+		if err != nil {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("resolve continuation capture audio: %w", err)
+		}
+		if !validAudioObjectKey(resolved.AudioObjectKey) || !isAudioMediaType(resolved.AudioMediaType) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: continuation capture does not hold valid raw audio", ErrInvalidInput)
+		}
+		if claimedObjKey != "" && claimedObjKey != resolved.AudioObjectKey {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_object_key does not match continuation capture", ErrInvalidInput)
+		}
+		if claimedDocID != "" && resolved.AudioDocumentID != "" && claimedDocID != resolved.AudioDocumentID {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_document_id does not match continuation capture", ErrInvalidInput)
+		}
+		if claimedVerID != "" && resolved.AudioDocumentVersionID != "" && claimedVerID != resolved.AudioDocumentVersionID {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_document_version_id does not match continuation capture", ErrInvalidInput)
+		}
+		if claimedSHA != "" && resolved.AudioSha256 != "" && claimedSHA != strings.ToLower(resolved.AudioSha256) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_sha256 does not match continuation capture", ErrInvalidInput)
+		}
+		durMS := resolved.DurationMs
+		if durMS <= 0 {
+			durMS = max(int64(0), claimed.DurationMS)
+		}
+		return ContinuationAudioMetadata{
+			ObjectKey:         resolved.AudioObjectKey,
+			DocumentID:        resolved.AudioDocumentID,
+			DocumentVersionID: resolved.AudioDocumentVersionID,
+			Filename:          resolved.AudioFilename,
+			MediaType:         resolved.AudioMediaType,
+			SizeBytes:         resolved.AudioSizeBytes,
+			SHA256:            strings.ToLower(resolved.AudioSha256),
+			DurationMS:        durMS,
+		}, true, nil
+	}
+
+	if claimedVerID != "" {
+		resolved, err := q.ResolveAuthorizedAudioDocumentVersion(ctx, store.ResolveAuthorizedAudioDocumentVersionParams{
+			DocumentVersionID:       claimedVerID,
+			TenantID:                meeting.TenantID,
+			OwnerActorID:            ownerActorID,
+			RoomID:                  meeting.RoomID,
+			MeetingCaptureSessionID: meeting.ID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_document_version_id is not an authorized capture-bound audio version", ErrInvalidInput)
+		}
+		if err != nil {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("resolve continuation audio document version: %w", err)
+		}
+		if !validAudioObjectKey(resolved.AudioObjectKey) || !isAudioMediaType(resolved.AudioMediaType) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_document_version_id does not hold valid raw audio", ErrInvalidInput)
+		}
+		if claimedObjKey != "" && claimedObjKey != resolved.AudioObjectKey {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_object_key does not match audio_document_version_id", ErrInvalidInput)
+		}
+		if claimedDocID != "" && claimedDocID != resolved.AudioDocumentID {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_document_id does not match audio_document_version_id", ErrInvalidInput)
+		}
+		if claimedSHA != "" && claimedSHA != strings.ToLower(resolved.AudioSha256) {
+			return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: audio_sha256 does not match audio_document_version_id", ErrInvalidInput)
+		}
+		return ContinuationAudioMetadata{
+			ObjectKey:         resolved.AudioObjectKey,
+			DocumentID:        resolved.AudioDocumentID,
+			DocumentVersionID: resolved.AudioDocumentVersionID,
+			Filename:          resolved.AudioFilename,
+			MediaType:         resolved.AudioMediaType,
+			SizeBytes:         resolved.AudioSizeBytes,
+			SHA256:            strings.ToLower(resolved.AudioSha256),
+			DurationMS:        max(int64(0), claimed.DurationMS),
+		}, true, nil
+	}
+
+	// Reject bare caller-supplied audio_object_key or audio_document_id without
+	// an authorized server media record.
+	return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: continuation audio requires an authorized continuation_capture_session_id or audio_document_version_id", ErrInvalidInput)
 }
 
 func ensureCaptureResumable(ctx context.Context, q *store.Queries, capture store.AuthorizeMeetingWorkspaceCaptureRow) error {
 	if capture.IsHidden || capture.HiddenAt.Valid {
 		return ErrMeetingArchived
 	}
+	if capture.AudioDeletedAt.Valid {
+		return ErrAudioNotRetained
+	}
 	switch capture.Status {
 	case "starting", "recording", "finalizing", "recovering":
 		return ErrMeetingCaptureInProgress
 	case "finalized":
-		// Allowed unless a continuation segment is already active.
+		// Allowed only once original transcript document delivery completed
+		// and no archive recovery or continuation segment is active.
 	default:
 		return ErrMeetingNotEligible
+	}
+	if !capture.TranscriptDocumentID.Valid || !capture.TranscriptDocumentVersionID.Valid {
+		return ErrMeetingCaptureInProgress
+	}
+	if capture.TranscriptRecoveryStatus.Valid &&
+		(capture.TranscriptRecoveryStatus.String == "pending" || capture.TranscriptRecoveryStatus.String == "running") {
+		return ErrMeetingCaptureInProgress
 	}
 	active, err := q.HasActiveMeetingCaptureSegment(ctx, capture.ID)
 	if err != nil {
@@ -547,41 +875,57 @@ func ensureCaptureResumable(ctx context.Context, q *store.Queries, capture store
 	return nil
 }
 
-func (s *Service) computeMeetingTimelineEndTx(
-	ctx context.Context,
-	q *store.Queries,
+// computeBaseSegmentDurationFromRows resolves segment 0's immutable duration
+// without letting continuation-extended transcript_end_offset_ms cause drift.
+func computeBaseSegmentDurationFromRows(
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
-) (int64, error) {
+	outputs []store.CaptureMediaOutput,
+	continuations []store.MeetingCaptureSegment,
+) int64 {
+	if capture.BaseTimelineDurationMs.Valid && capture.BaseTimelineDurationMs.Int64 > 0 {
+		return capture.BaseTimelineDurationMs.Int64
+	}
+	var outputDur int64
+	for _, out := range outputs {
+		if out.DurationMs > outputDur {
+			outputDur = out.DurationMs
+		}
+	}
+	if outputDur > 0 {
+		return outputDur
+	}
+	if len(continuations) > 0 {
+		minOffset := continuations[0].TimelineOffsetMs
+		for _, seg := range continuations[1:] {
+			if seg.TimelineOffsetMs < minOffset {
+				minOffset = seg.TimelineOffsetMs
+			}
+		}
+		if minOffset > 0 {
+			return minOffset
+		}
+	}
 	baseOffset := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
 		baseOffset = capture.TranscriptStartOffsetMs.Int64
 	}
-	endMS := int64(0)
 	if capture.TranscriptEndOffsetMs.Valid && capture.TranscriptEndOffsetMs.Int64 > baseOffset {
-		endMS = capture.TranscriptEndOffsetMs.Int64 - baseOffset
+		return capture.TranscriptEndOffsetMs.Int64 - baseOffset
 	}
-	outputs, err := q.ListCaptureMediaOutputsForMeeting(ctx, capture.ID)
-	if err != nil {
-		return 0, fmt.Errorf("list base audio outputs: %w", err)
-	}
-	for _, out := range outputs {
-		if out.DurationMs > endMS {
-			endMS = out.DurationMs
-		}
-	}
-	segments, err := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
-		TenantID:                capture.TenantID,
-		MeetingCaptureSessionID: capture.ID,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("list continuation segments: %w", err)
-	}
+	return 0
+}
+
+func computeMeetingTimelineEndFromRows(baseDurationMS int64, segments []store.MeetingCaptureSegment) int64 {
+	endMS := max(int64(0), baseDurationMS)
 	for _, seg := range segments {
+		if seg.Status == "failed" {
+			continue
+		}
 		if segEnd := seg.TimelineOffsetMs + seg.DurationMs; segEnd > endMS {
 			endMS = segEnd
 		}
 	}
-	return endMS, nil
+	return endMS
 }
 
 func (s *Service) listCaptureSegmentsSummaryTx(
@@ -589,14 +933,19 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 	q *store.Queries,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
 ) ([]CaptureSegmentSummary, error) {
-	baseOffset := capture.RequestedTranscriptStartOffsetMs
-	if capture.TranscriptStartOffsetMs.Valid {
-		baseOffset = capture.TranscriptStartOffsetMs.Int64
+	rows, err := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
+		TenantID:                capture.TenantID,
+		MeetingCaptureSessionID: capture.ID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list meeting capture segments: %w", err)
 	}
-	baseDuration := int64(0)
-	if capture.TranscriptEndOffsetMs.Valid && capture.TranscriptEndOffsetMs.Int64 > baseOffset {
-		baseDuration = capture.TranscriptEndOffsetMs.Int64 - baseOffset
+	outputs, outErr := q.ListCaptureMediaOutputsForMeeting(ctx, capture.ID)
+	if outErr != nil {
+		return nil, fmt.Errorf("list base capture media outputs: %w", outErr)
 	}
+
+	baseDuration := computeBaseSegmentDurationFromRows(capture, outputs, rows)
 	baseObjectKey := ""
 	baseDocID := capture.DocumentID.String
 	baseVerID := capture.DocumentVersionID.String
@@ -605,31 +954,39 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 		baseDocID = capture.SourceAudioDocumentID.String
 		baseVerID = capture.SourceAudioDocumentVersionID.String
 	}
-	if outputs, err := q.ListCaptureMediaOutputsForMeeting(ctx, capture.ID); err == nil && len(outputs) > 0 {
-		for _, out := range outputs {
-			if out.DurationMs > baseDuration {
-				baseDuration = out.DurationMs
-			}
-			if baseObjectKey == "" && strings.TrimSpace(out.ObjectKey) != "" {
+	for _, out := range outputs {
+		if isVerifiedAudioOutput(out) {
+			if baseObjectKey == "" || out.Purpose == "source" {
 				baseObjectKey = out.ObjectKey
 				baseFilename = out.Filename
-				if baseDocID == "" && out.DocumentID.Valid {
+				if out.DocumentID.Valid {
 					baseDocID = out.DocumentID.String
 				}
-				if baseVerID == "" && out.DocumentVersionID.Valid {
+				if out.DocumentVersionID.Valid {
 					baseVerID = out.DocumentVersionID.String
 				}
 			}
 		}
 	}
+	if baseObjectKey == "" && baseVerID != "" && baseVerID != capture.TranscriptDocumentVersionID.String {
+		if dv, dvErr := q.GetVerifiedAudioDocumentVersion(ctx, store.GetVerifiedAudioDocumentVersionParams{
+			DocumentVersionID: baseVerID,
+			TenantID:          capture.TenantID,
+		}); dvErr == nil {
+			baseObjectKey = dv.ContentObjectID
+			baseFilename = dv.Filename
+		}
+	}
 
+	deletedKeys := deletedObjectKeySet(capture.AudioDeletedObjectKeys)
 	var baseDeletedAt *time.Time
 	if capture.AudioDeletedAt.Valid {
 		ts := capture.AudioDeletedAt.Time.UTC()
 		baseDeletedAt = &ts
 	}
 	baseEnded := capture.UpdatedAt.Time.UTC()
-	baseRetained := baseDeletedAt == nil && (baseObjectKey != "" || baseDocID != "")
+	_, baseKeyAlreadyDeleted := deletedKeys[baseObjectKey]
+	baseRetained := baseDeletedAt == nil && !baseKeyAlreadyDeleted && (baseObjectKey != "" || baseDocID != "")
 
 	summary := []CaptureSegmentSummary{
 		{
@@ -649,30 +1006,29 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 		},
 	}
 
-	rows, err := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
-		TenantID:                capture.TenantID,
-		MeetingCaptureSessionID: capture.ID,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list meeting capture segments: %w", err)
-	}
 	for _, row := range rows {
 		var segEntries []StoredSegment
 		_ = json.Unmarshal(row.TranscriptSegments, &segEntries)
-		summary = append(summary, captureSegmentSummaryFromRow(row, len(segEntries)))
+		summary = append(summary, captureSegmentSummaryFromRow(row, len(segEntries), deletedKeys))
 	}
 	return summary, nil
 }
 
-func captureSegmentSummaryFromRow(row store.MeetingCaptureSegment, transcriptEntries int) CaptureSegmentSummary {
+func captureSegmentSummaryFromRow(
+	row store.MeetingCaptureSegment,
+	transcriptEntries int,
+	deletedKeys map[string]struct{},
+) CaptureSegmentSummary {
+	objKey := strings.TrimSpace(row.AudioObjectKey.String)
+	_, keyDeleted := deletedKeys[objKey]
 	item := CaptureSegmentSummary{
 		SegmentID:         row.ID,
 		SegmentIndex:      int(row.SegmentIndex),
 		Status:            row.Status,
 		TimelineOffsetMS:  row.TimelineOffsetMs,
 		DurationMS:        row.DurationMs,
-		AudioRetained:     !row.AudioDeletedAt.Valid && (row.AudioObjectKey.Valid || row.AudioDocumentID.Valid),
-		AudioObjectKey:    row.AudioObjectKey.String,
+		AudioRetained:     !row.AudioDeletedAt.Valid && !keyDeleted && (objKey != "" || row.AudioDocumentID.Valid),
+		AudioObjectKey:    objKey,
 		AudioDocumentID:   row.AudioDocumentID.String,
 		AudioVersionID:    row.AudioDocumentVersionID.String,
 		AudioFilename:     row.AudioFilename.String,
@@ -694,7 +1050,6 @@ func (s *Service) mergeContinuationTranscriptTx(
 	ctx context.Context,
 	q *store.Queries,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
-	ownerActorID string,
 	segment store.MeetingCaptureSegment,
 	utterances []StoredSegment,
 ) (int, error) {
@@ -704,8 +1059,17 @@ func (s *Service) mergeContinuationTranscriptTx(
 	}
 	maxAbsoluteEnd := baseOffset + segment.TimelineOffsetMs + segment.DurationMs
 
+	var baseEpoch int32
+	if capture.VoiceSessionID.Valid {
+		maxEp, epErr := q.GetVoiceSessionMaxMediaEpoch(ctx, capture.VoiceSessionID.String)
+		if epErr != nil {
+			return 0, fmt.Errorf("read voice session max media_epoch: %w", epErr)
+		}
+		baseEpoch = maxEp + 1
+	}
+	windowEpochOffset := make(map[[2]int64]int32, len(utterances))
+
 	insertedCount := 0
-	appendedForRevision := make([]StoredSegment, 0, len(utterances))
 	for i, utt := range utterances {
 		absStart := baseOffset + utt.StartOffsetMS
 		absEnd := baseOffset + utt.EndOffsetMS
@@ -720,30 +1084,28 @@ func (s *Service) mergeContinuationTranscriptTx(
 			speakerParam = pgtype.Text{String: utt.SpeakerID, Valid: true}
 		}
 		if capture.VoiceSessionID.Valid {
-			row, insErr := q.InsertMergedVoiceTranscriptSegment(ctx, store.InsertMergedVoiceTranscriptSegmentParams{
+			winKey := [2]int64{absStart, absEnd}
+			epoch := baseEpoch + windowEpochOffset[winKey]
+			windowEpochOffset[winKey]++
+
+			_, insErr := q.InsertMergedVoiceTranscriptSegment(ctx, store.InsertMergedVoiceTranscriptSegmentParams{
 				ID:               utt.ID,
 				EventID:          fmt.Sprintf("ev_%s_%d", segment.ID, i),
 				VoiceSessionID:   capture.VoiceSessionID.String,
 				CaptureSessionID: capture.ID,
-				MediaEpoch:       segment.SegmentIndex,
+				CaptureSegmentID: segment.ID,
+				MediaEpoch:       epoch,
 				StartOffsetMs:    absStart,
 				EndOffsetMs:      absEnd,
 				Text:             utt.Text,
 				NormalizedText:   strings.ToLower(strings.TrimSpace(utt.Text)),
 				SpeakerID:        speakerParam,
 			})
-			if insErr != nil && !errors.Is(insErr, pgx.ErrNoRows) {
+			if insErr != nil {
 				return 0, fmt.Errorf("insert merged voice transcript segment: %w", insErr)
 			}
-			if insErr == nil {
-				insertedCount++
-				utt.ID = row.ID
-				utt.SourceSegmentIDs = []string{row.ID}
-			}
+			insertedCount++
 		}
-		utt.StartOffsetMS = absStart
-		utt.EndOffsetMS = absEnd
-		appendedForRevision = append(appendedForRevision, utt)
 	}
 
 	if err := q.AdvanceCaptureTranscriptEndOffset(ctx, store.AdvanceCaptureTranscriptEndOffsetParams{
@@ -753,40 +1115,6 @@ func (s *Service) mergeContinuationTranscriptTx(
 	}); err != nil {
 		return 0, fmt.Errorf("advance capture transcript end offset: %w", err)
 	}
-
-	// If the owner already had non-destructive transcript edits, append the new
-	// continuation utterances chronologically while preserving every prior edit.
-	if len(appendedForRevision) > 0 {
-		revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
-			TenantID:         capture.TenantID,
-			OwnerActorID:     ownerActorID,
-			CaptureSessionID: capture.ID,
-		})
-		if revErr == nil {
-			var existing []StoredSegment
-			if decErr := json.Unmarshal(revRow.Segments, &existing); decErr != nil {
-				return 0, fmt.Errorf("decode transcript revision for merge: %w", decErr)
-			}
-			existing = append(existing, appendedForRevision...)
-			encoded, encErr := json.Marshal(existing)
-			if encErr != nil {
-				return 0, encErr
-			}
-			if _, upErr := q.UpdateMeetingTranscriptRevisionCAS(ctx, store.UpdateMeetingTranscriptRevisionCASParams{
-				TenantID:         capture.TenantID,
-				OwnerActorID:     ownerActorID,
-				CaptureSessionID: capture.ID,
-				Segments:         encoded,
-				HasEdits:         revRow.HasEdits,
-				ExpectedVersion:  revRow.Version,
-			}); upErr != nil {
-				return 0, fmt.Errorf("append merged utterances to transcript revision: %w", upErr)
-			}
-		} else if !errors.Is(revErr, pgx.ErrNoRows) {
-			return 0, fmt.Errorf("read transcript revision for merge: %w", revErr)
-		}
-	}
-
 	return insertedCount, nil
 }
 
@@ -800,6 +1128,9 @@ func validateContinuationPayload(
 	}
 	if audio.DurationMS < 0 || audio.SizeBytes < 0 {
 		return fmt.Errorf("%w: audio duration_ms and size_bytes must be >= 0", ErrInvalidInput)
+	}
+	if objKey := strings.TrimSpace(audio.ObjectKey); objKey != "" && !validAudioObjectKey(objKey) {
+		return fmt.Errorf("%w: invalid audio_object_key", ErrInvalidInput)
 	}
 	if sha := strings.TrimSpace(strings.ToLower(audio.SHA256)); sha != "" && !sha256HexPattern.MatchString(sha) {
 		return fmt.Errorf("%w: invalid audio_sha256", ErrInvalidInput)
@@ -828,8 +1159,9 @@ func validateContinuationPayload(
 	return nil
 }
 
-var sha256HexPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
-
+// normalizeContinuationUtterances places segment-local utterances onto the
+// meeting timeline without mutating playback timestamps. Identical windows keep
+// their exact timestamps and receive distinct media_epoch rows on insert.
 func normalizeContinuationUtterances(
 	segID string,
 	segmentIndex int,
@@ -838,7 +1170,7 @@ func normalizeContinuationUtterances(
 	utterances []ContinuationTranscriptUtterance,
 ) (int64, []StoredSegment) {
 	sorted := slices.Clone(utterances)
-	slices.SortFunc(sorted, func(a, b ContinuationTranscriptUtterance) int {
+	slices.SortStableFunc(sorted, func(a, b ContinuationTranscriptUtterance) int {
 		if a.StartOffsetMS != b.StartOffsetMS {
 			if a.StartOffsetMS < b.StartOffsetMS {
 				return -1
@@ -856,7 +1188,6 @@ func normalizeContinuationUtterances(
 
 	durationMS := declaredDurationMS
 	out := make([]StoredSegment, 0, len(sorted))
-	var lastStart, lastEnd int64 = -1, -1
 	for i, u := range sorted {
 		localStart := u.StartOffsetMS
 		localEnd := u.EndOffsetMS
@@ -865,12 +1196,6 @@ func normalizeContinuationUtterances(
 		}
 		startMS := timelineOffsetMS + localStart
 		endMS := timelineOffsetMS + localEnd
-		// Prevent duplicate (start_offset_ms, end_offset_ms) collisions on the
-		// unique speech window index within the same media_epoch.
-		if startMS == lastStart && endMS == lastEnd {
-			endMS++
-		}
-		lastStart, lastEnd = startMS, endMS
 		id := fmt.Sprintf("vseg_%s_%d", segID, i)
 		out = append(out, StoredSegment{
 			ID:                  id,
@@ -880,6 +1205,7 @@ func normalizeContinuationUtterances(
 			SpeakerID:           strings.TrimSpace(u.SpeakerID),
 			Text:                strings.TrimSpace(u.Text),
 			Edited:              false,
+			CaptureSegmentID:    segID,
 			CaptureSegmentIndex: segmentIndex,
 		})
 	}

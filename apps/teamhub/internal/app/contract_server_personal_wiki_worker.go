@@ -120,6 +120,35 @@ func (a *App) fetchSession(c *gin.Context) {
 	}
 }
 
+func (a *App) fetchEffectiveMeetingTranscript(c *gin.Context) {
+	if a.meetingWorkspace == nil {
+		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Meeting workspace service is unavailable")
+		return
+	}
+	tenantID := c.Param("tenantId")
+	captureSessionID := c.Param("captureSessionId")
+	params := contractParams[teamhubinternal.FetchEffectiveMeetingTranscriptParams](c)
+	ownerActorID := strings.TrimSpace(params.OwnerActorId)
+	if ownerActorID == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "owner_actor_id is required")
+		return
+	}
+	ws, err := a.meetingWorkspace.GetTranscript(c.Request.Context(), tenantID, ownerActorID, captureSessionID)
+	if a.writeMeetingWorkspaceError(c, "fetch effective meeting transcript", err) {
+		return
+	}
+	payload := []byte(ws.RenderedMarkdown)
+	digest := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(digest[:])
+	sendAsStored(c)
+	c.Header("ETag", `"`+hexDigest+`"`)
+	c.Header("X-Content-SHA256", hexDigest)
+	c.Header("Content-Type", "text/markdown; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="effective-transcript.md"`)
+	c.Header("Content-Length", fmt.Sprintf("%d", len(payload)))
+	c.Data(http.StatusOK, "text/markdown; charset=utf-8", payload)
+}
+
 // requestMemoryWikiRefresh admits Memory's nightly refresh of the Human's
 // Wiki, or with a capture ID the refresh of one meeting; TeamHub reads the
 // Sessions from the index.

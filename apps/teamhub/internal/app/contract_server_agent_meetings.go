@@ -139,24 +139,15 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 			return
 		}
-		var snapErr error
-		snapshot, snapErr = a.meetingWorkspace.SnapshotSummaryConfig(
-			c.Request.Context(),
-			auth.TenantID,
-			auth.UserArtifactOwnerActorID,
-			input.CaptureId,
-		)
-		if snapErr != nil {
-			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
-			return
-		}
-		if commitErr := a.meetingWorkspace.CommitManualSummaryConfig(
+		var commitErr error
+		snapshot, commitErr = a.meetingWorkspace.SnapshotAndCommitManualSummaryConfig(
 			c.Request.Context(),
 			auth.TenantID,
 			auth.UserArtifactOwnerActorID,
 			input.CaptureId,
 			prepared,
-		); commitErr != nil {
+		)
+		if commitErr != nil {
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 			return
 		}

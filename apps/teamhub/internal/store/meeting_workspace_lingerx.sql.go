@@ -35,11 +35,14 @@ SELECT
     capture.quick_notes,
     capture.quick_notes_memo_fused,
     capture.calendar_series_id,
+    capture.base_timeline_duration_ms,
     capture.hidden_at,
     capture.audio_deleted_at,
     capture.audio_deletion_last_error,
     capture.audio_deletion_failed_at,
+    capture.audio_deletion_next_retry_at,
     capture.audio_deletion_attempts,
+    capture.audio_deleted_object_keys,
     capture.retranscribe_count,
     capture.last_retranscribed_at,
     capture.created_at,
@@ -107,11 +110,14 @@ type AuthorizeMeetingWorkspaceCaptureRow struct {
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
 	HiddenAt                         pgtype.Timestamptz `json:"hidden_at"`
 	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
 	AudioDeletionLastError           pgtype.Text        `json:"audio_deletion_last_error"`
 	AudioDeletionFailedAt            pgtype.Timestamptz `json:"audio_deletion_failed_at"`
+	AudioDeletionNextRetryAt         pgtype.Timestamptz `json:"audio_deletion_next_retry_at"`
 	AudioDeletionAttempts            int32              `json:"audio_deletion_attempts"`
+	AudioDeletedObjectKeys           []byte             `json:"audio_deleted_object_keys"`
 	RetranscribeCount                int32              `json:"retranscribe_count"`
 	LastRetranscribedAt              pgtype.Timestamptz `json:"last_retranscribed_at"`
 	CreatedAt                        pgtype.Timestamptz `json:"created_at"`
@@ -147,11 +153,14 @@ func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg Auth
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.BaseTimelineDurationMs,
 		&i.HiddenAt,
 		&i.AudioDeletedAt,
 		&i.AudioDeletionLastError,
 		&i.AudioDeletionFailedAt,
+		&i.AudioDeletionNextRetryAt,
 		&i.AudioDeletionAttempts,
+		&i.AudioDeletedObjectKeys,
 		&i.RetranscribeCount,
 		&i.LastRetranscribedAt,
 		&i.CreatedAt,
@@ -764,10 +773,30 @@ func (q *Queries) InsertMeetingTranscriptRevisionInitial(ctx context.Context, ar
 }
 
 const listMeetingOriginalTranscriptSegments = `-- name: ListMeetingOriginalTranscriptSegments :many
-SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at
+SELECT
+    segment.id,
+    segment.event_id,
+    segment.voice_session_id,
+    segment.capture_session_id,
+    segment.media_epoch,
+    segment.lane,
+    segment.start_offset_ms,
+    segment.end_offset_ms,
+    segment.text,
+    segment.normalized_text,
+    segment.kind,
+    segment.accepted_at,
+    segment.speaker_id,
+    segment.seq,
+    segment.superseded_at,
+    segment.capture_segment_id,
+    COALESCE(mcs.segment_index, 0)::integer AS capture_segment_index
 FROM public.voice_transcript_segments segment
 JOIN public.capture_sessions session
   ON session.id = segment.capture_session_id
+LEFT JOIN public.meeting_capture_segments mcs
+  ON mcs.id = segment.capture_segment_id
+ AND mcs.meeting_capture_session_id = session.id
 WHERE session.id = $1::text
   AND segment.superseded_at IS NULL
   AND segment.start_offset_ms >= session.requested_transcript_start_offset_ms
@@ -778,17 +807,39 @@ WHERE session.id = $1::text
 ORDER BY segment.start_offset_ms, segment.end_offset_ms, segment.id
 `
 
-// Reads the immutable raw ASR segments for a capture session without mutating
-// voice_transcript_segments.
-func (q *Queries) ListMeetingOriginalTranscriptSegments(ctx context.Context, captureSessionID string) ([]VoiceTranscriptSegment, error) {
+type ListMeetingOriginalTranscriptSegmentsRow struct {
+	ID                  string             `json:"id"`
+	EventID             string             `json:"event_id"`
+	VoiceSessionID      string             `json:"voice_session_id"`
+	CaptureSessionID    pgtype.Text        `json:"capture_session_id"`
+	MediaEpoch          int32              `json:"media_epoch"`
+	Lane                string             `json:"lane"`
+	StartOffsetMs       int64              `json:"start_offset_ms"`
+	EndOffsetMs         int64              `json:"end_offset_ms"`
+	Text                string             `json:"text"`
+	NormalizedText      string             `json:"normalized_text"`
+	Kind                string             `json:"kind"`
+	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
+	SpeakerID           pgtype.Text        `json:"speaker_id"`
+	Seq                 int64              `json:"seq"`
+	SupersededAt        pgtype.Timestamptz `json:"superseded_at"`
+	CaptureSegmentID    pgtype.Text        `json:"capture_segment_id"`
+	CaptureSegmentIndex int32              `json:"capture_segment_index"`
+}
+
+// Reads the immutable raw ASR segments for a capture session along with each
+// utterance's explicit capture_segment_index (0 for the original recording
+// across all runtime restart media_epochs; 1..N strictly for resumed capture
+// segments linked via capture_segment_id).
+func (q *Queries) ListMeetingOriginalTranscriptSegments(ctx context.Context, captureSessionID string) ([]ListMeetingOriginalTranscriptSegmentsRow, error) {
 	rows, err := q.db.Query(ctx, listMeetingOriginalTranscriptSegments, captureSessionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []VoiceTranscriptSegment{}
+	items := []ListMeetingOriginalTranscriptSegmentsRow{}
 	for rows.Next() {
-		var i VoiceTranscriptSegment
+		var i ListMeetingOriginalTranscriptSegmentsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.EventID,
@@ -805,6 +856,8 @@ func (q *Queries) ListMeetingOriginalTranscriptSegments(ctx context.Context, cap
 			&i.SpeakerID,
 			&i.Seq,
 			&i.SupersededAt,
+			&i.CaptureSegmentID,
+			&i.CaptureSegmentIndex,
 		); err != nil {
 			return nil, err
 		}

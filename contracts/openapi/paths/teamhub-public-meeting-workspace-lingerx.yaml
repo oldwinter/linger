@@ -639,7 +639,7 @@ meetingResumeCapture:
     tags: [Personal Wiki]
     operationId: resumeMeetingCapture
     summary: Append a monotonic continuation capture segment to a completed, non-archived meeting (Resume Listening).
-    description: Requires Idempotency-Key header or idempotency_key body field. Rejects archived, hidden, or in-progress meetings with HTTP 409. Preserves every prior audio segment immutably for #1937 WAV+VTT trim compatibility.
+    description: Requires Idempotency-Key header or idempotency_key body field. Rejects archived/hidden meetings (409 MEETING_ARCHIVED), in-progress captures or meetings whose original transcript document has not yet completed (409 MEETING_CAPTURE_IN_PROGRESS), and meetings whose raw audio has been deleted (409 AUDIO_NOT_RETAINED). Preserves every prior audio segment immutably for #1937 WAV+VTT trim compatibility.
     parameters:
       - name: Idempotency-Key
         in: header
@@ -803,6 +803,51 @@ meetingRetranscribe:
         }
       "403":
         { $ref: "../components/common.yaml#/components/responses/Forbidden" }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }
+      "503":
+        {
+          $ref: "../components/common.yaml#/components/responses/ServiceUnavailable",
+        }
+
+meetingAudioExport:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Wiki]
+    operationId: exportMeetingAudioClip
+    summary: Export a multi-segment transcript-trimmed WAV and aligned WebVTT clip without mutating immutable audio segments.
+    description: Maps requested meeting-timeline ranges across disjoint immutable segments (original segment 0 plus Resume Listening continuations), returning derived PCM WAV bytes and aligned WebVTT cues. Returns 409 AUDIO_NOT_RETAINED if any overlapping segment audio was deleted.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ExportMeetingAudioClipRequest"
+    responses:
+      "200":
+        description: Derived trimmed PCM WAV and aligned WebVTT clip.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/ExportMeetingAudioClipResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
       "404":
         { $ref: "../components/common.yaml#/components/responses/NotFound" }
       "409":

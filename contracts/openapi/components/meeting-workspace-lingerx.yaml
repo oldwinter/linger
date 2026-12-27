@@ -1240,3 +1240,106 @@ components:
           description: True when auto_summarize_meetings is enabled and a fresh AI summary run was triggered.
         summary_status:
           type: string
+
+    MeetingAudioTrimRange:
+      type: object
+      additionalProperties: false
+      required: [start_offset_ms, end_offset_ms]
+      properties:
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        text:
+          type: string
+          maxLength: 20000
+
+    ExportMeetingAudioClipRequest:
+      type: object
+      additionalProperties: false
+      required: [ranges]
+      properties:
+        ranges:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAudioTrimRange"
+
+    MeetingAudioExportSlice:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          segment_id,
+          segment_index,
+          local_start_ms,
+          local_end_ms,
+          meeting_start_ms,
+          meeting_end_ms,
+        ]
+      properties:
+        segment_id:
+          type: string
+        segment_index:
+          type: integer
+          minimum: 0
+        local_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        local_end_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        meeting_start_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        meeting_end_ms:
+          type: integer
+          format: int64
+          minimum: 1
+
+    ExportMeetingAudioClipResult:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          duration_ms,
+          sample_rate,
+          channels,
+          wav_base64,
+          wav_sha256,
+          webvtt,
+          slices,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 1
+        sample_rate:
+          type: integer
+          minimum: 8000
+        channels:
+          type: integer
+          minimum: 1
+        wav_base64:
+          type: string
+        wav_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        webvtt:
+          type: string
+        slices:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingAudioExportSlice"

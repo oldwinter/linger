@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,6 +21,7 @@ import (
 // RetainedAudioSegmentRef names one immutable audio object retained for a
 // meeting capture segment (0 for original, 1..N for resumed captures).
 type RetainedAudioSegmentRef struct {
+	SegmentID        string
 	SegmentIndex     int
 	TimelineOffsetMS int64
 	DurationMS       int64
@@ -52,6 +54,7 @@ type RetranscribedUtterance struct {
 	EndOffsetMS         int64
 	SpeakerID           string
 	Text                string
+	CaptureSegmentID    string
 	CaptureSegmentIndex int
 }
 
@@ -94,15 +97,26 @@ type RetranscribeMeetingResult struct {
 	SummaryStatus         string    `json:"summary_status,omitempty"`
 }
 
+type retranscribePreSnapshot struct {
+	RevisionVersion    int32
+	RetranscribeCount  int32
+	SegmentFingerprint string
+	TranscriptEndMS    int64
+	HasTranscriptEndMS bool
+}
+
 // RetranscribeMeeting re-transcribes a meeting's retained audio with explicit
-// confirmation and idempotency-key protection.
+// confirmation, atomic Postgres idempotency reservation (preventing concurrent
+// double provider invocation), full segment coverage verification, and CAS
+// conflict protection against concurrent transcript edits or continuations.
 //
 // Invariants:
 //   - Unconfirmed calls (ConfirmReplaceTranscript != true) return ErrConfirmationRequired (400).
-//   - Missing or deleted audio (audio_deleted_at != nil or missing objects) returns ErrAudioNotRetained (409 AUDIO_NOT_RETAINED).
+//   - Missing, partial, or deleted audio for ANY required segment returns ErrAudioNotRetained (409 AUDIO_NOT_RETAINED).
+//   - Concurrent transcript edits or continuations committed during STT return ErrTranscriptConflict (409).
 //   - Passes the user's current STT settings + PR #2756 custom_vocabulary and spoken_languages.
 //   - 100% preserves public.meeting_memos (memo_markdown) untouched.
-//   - Respects auto_summarize_meetings to decide whether to trigger a fresh AI summary.
+//   - Respects auto_summarize_meetings and persists complete final summary flags in idempotent replay.
 func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMeetingInput) (RetranscribeMeetingResult, error) {
 	if !input.ConfirmReplaceTranscript {
 		return RetranscribeMeetingResult{}, ErrConfirmationRequired
@@ -132,49 +146,94 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		ConfirmReplaceTranscript: input.ConfirmReplaceTranscript,
 	})
 
-	if rec, found, lookErr := idempotency.Lookup(ctx, s.pool, idemKey, reqHash); lookErr != nil {
-		if errors.Is(lookErr, idempotency.ErrConflict) {
-			return RetranscribeMeetingResult{}, ErrIdempotencyConflict
-		}
-		return RetranscribeMeetingResult{}, fmt.Errorf("lookup retranscribe idempotency: %w", lookErr)
-	} else if found && !rec.Reserved && len(rec.Body) > 0 {
+	// Atomically reserve the idempotency key BEFORE calling STT so concurrent
+	// retries with the same key invoke the STT provider strictly ONCE.
+	acq, acqErr := s.acquireOrWaitIdempotency(ctx, idemKey, reqHash)
+	if acqErr != nil {
+		return RetranscribeMeetingResult{}, acqErr
+	}
+	if acq.Replayed {
 		var cached RetranscribeMeetingResult
-		if unmarshalErr := json.Unmarshal(rec.Body, &cached); unmarshalErr == nil {
-			return cached, nil
+		if unmarshalErr := json.Unmarshal(acq.Body, &cached); unmarshalErr != nil {
+			return RetranscribeMeetingResult{}, fmt.Errorf("decode cached retranscribe response: %w", unmarshalErr)
 		}
+		cached.SpokenLanguages = nonNilStrings(cached.SpokenLanguages)
+		return cached, nil
 	}
 
-	if capture.IsHidden || capture.HiddenAt.Valid {
-		return RetranscribeMeetingResult{}, ErrMeetingArchived
-	}
-	switch capture.Status {
-	case "starting", "recording", "finalizing", "recovering":
-		return RetranscribeMeetingResult{}, ErrMeetingCaptureInProgress
-	case "finalized":
-		// Eligible.
-	default:
-		return RetranscribeMeetingResult{}, ErrMeetingNotEligible
-	}
-	activeSeg, err := s.queries.HasActiveMeetingCaptureSegment(ctx, capture.ID)
-	if err != nil {
-		return RetranscribeMeetingResult{}, fmt.Errorf("check active continuation segment: %w", err)
-	}
-	if activeSeg {
-		return RetranscribeMeetingResult{}, ErrMeetingCaptureInProgress
-	}
+	committedDB := false
+	defer func() {
+		if acq.Reserved && !committedDB {
+			s.releaseIdempotencyReservationDetached(ctx, idemKey)
+		}
+	}()
 
-	// Hard check: if raw audio has already been deleted or no audio object is
-	// retained, return explicit 409 AUDIO_NOT_RETAINED.
-	if capture.AudioDeletedAt.Valid {
-		return RetranscribeMeetingResult{}, ErrAudioNotRetained
-	}
-	retainedRefs, err := s.collectRetainedAudioSegments(ctx, capture)
+	// Re-read consistent capture, segments, and transcript revision snapshot
+	// inside a read transaction before invoking STT.
+	var (
+		snapshot     retranscribePreSnapshot
+		retainedRefs []RetainedAudioSegmentRef
+	)
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		freshCapture, authErr := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
+			TenantID:         input.TenantID,
+			OwnerActorID:     input.OwnerActorID,
+			CaptureSessionID: capture.ID,
+		})
+		if errors.Is(authErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if authErr != nil {
+			return authErr
+		}
+		capture = freshCapture
+		if err := validateRetranscribeCaptureState(capture); err != nil {
+			return err
+		}
+		segRows, segErr := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
+			TenantID:                capture.TenantID,
+			MeetingCaptureSessionID: capture.ID,
+		})
+		if segErr != nil {
+			return fmt.Errorf("list capture segments for retranscribe: %w", segErr)
+		}
+		for _, seg := range segRows {
+			if seg.Status == "recording" || seg.Status == "finalizing" {
+				return ErrMeetingCaptureInProgress
+			}
+		}
+
+		refs, refErr := s.collectStrictRetainedAudioSegmentsTx(ctx, q, capture, segRows)
+		if refErr != nil {
+			return refErr
+		}
+		retainedRefs = refs
+
+		var revVersion int32
+		if revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
+			TenantID:         input.TenantID,
+			OwnerActorID:     input.OwnerActorID,
+			CaptureSessionID: capture.ID,
+		}); revErr == nil {
+			revVersion = revRow.Version
+		} else if !errors.Is(revErr, pgx.ErrNoRows) {
+			return fmt.Errorf("snapshot transcript revision before retranscribe: %w", revErr)
+		}
+
+		snapshot = retranscribePreSnapshot{
+			RevisionVersion:    revVersion,
+			RetranscribeCount:  capture.RetranscribeCount,
+			SegmentFingerprint: captureSegmentsFingerprint(segRows),
+			TranscriptEndMS:    capture.TranscriptEndOffsetMs.Int64,
+			HasTranscriptEndMS: capture.TranscriptEndOffsetMs.Valid,
+		}
+		return nil
+	})
 	if err != nil {
 		return RetranscribeMeetingResult{}, err
 	}
-	if len(retainedRefs) == 0 {
-		return RetranscribeMeetingResult{}, ErrAudioNotRetained
-	}
+
 	if s.audioObjectExists != nil {
 		for _, ref := range retainedRefs {
 			exists, checkErr := s.audioObjectExists(ctx, ref.ObjectKey)
@@ -234,41 +293,107 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		return RetranscribeMeetingResult{}, err
 	}
 
+	segIDByIndex := make(map[int]string, len(retainedRefs))
+	for _, ref := range retainedRefs {
+		if ref.SegmentIndex > 0 {
+			segIDByIndex[ref.SegmentIndex] = ref.SegmentID
+		}
+	}
 	baseOffset := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
 		baseOffset = capture.TranscriptStartOffsetMs.Int64
 	}
-	storedSegments := normalizeRetranscribedSegments(baseOffset, transcribed.Utterances)
+	storedSegments := normalizeRetranscribedSegments(baseOffset, transcribed.Utterances, segIDByIndex)
 	encodedSegments, err := json.Marshal(storedSegments)
 	if err != nil {
 		return RetranscribeMeetingResult{}, err
 	}
 
 	var result RetranscribeMeetingResult
-	var replayed bool
+	var willTriggerSummary bool
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if lockErr := idempotency.Lock(ctx, tx, idemKey); lockErr != nil {
 			return lockErr
 		}
-		if rec, found, lookErr := idempotency.Lookup(ctx, tx, idemKey, reqHash); lookErr != nil {
-			if errors.Is(lookErr, idempotency.ErrConflict) {
-				return ErrIdempotencyConflict
-			}
-			return lookErr
-		} else if found && !rec.Reserved && len(rec.Body) > 0 {
-			if unmarshalErr := json.Unmarshal(rec.Body, &result); unmarshalErr != nil {
-				return fmt.Errorf("decode cached retranscribe response: %w", unmarshalErr)
-			}
-			replayed = true
-			return nil
-		}
-
 		q := s.queries.WithTx(tx)
-		// Re-verify capture row under lock so a concurrent audio deletion sweep
-		// cannot race with re-transcription persistence.
+		// Lock capture and segments so neither concurrent edits, continuations,
+		// nor audio retention deletion can race with commit.
 		if _, lockCapErr := tx.Exec(ctx, "SELECT id FROM public.capture_sessions WHERE id=$1 FOR UPDATE", capture.ID); lockCapErr != nil {
 			return lockCapErr
 		}
+		lockedCapture, authErr := q.AuthorizeMeetingWorkspaceCapture(ctx, store.AuthorizeMeetingWorkspaceCaptureParams{
+			TenantID:         input.TenantID,
+			OwnerActorID:     input.OwnerActorID,
+			CaptureSessionID: capture.ID,
+		})
+		if errors.Is(authErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if authErr != nil {
+			return authErr
+		}
+		if err := validateRetranscribeCaptureState(lockedCapture); err != nil {
+			return err
+		}
+		lockedSegs, segErr := q.ListMeetingCaptureSegmentsForUpdate(ctx, store.ListMeetingCaptureSegmentsForUpdateParams{
+			TenantID:                lockedCapture.TenantID,
+			MeetingCaptureSessionID: lockedCapture.ID,
+		})
+		if segErr != nil {
+			return fmt.Errorf("recheck capture segments under lock: %w", segErr)
+		}
+		for _, seg := range lockedSegs {
+			if seg.Status == "recording" || seg.Status == "finalizing" {
+				return ErrMeetingCaptureInProgress
+			}
+		}
+
+		// Verify neither continuations, timeline end, nor prior retranscription
+		// changed while STT was running.
+		if lockedCapture.RetranscribeCount != snapshot.RetranscribeCount ||
+			captureSegmentsFingerprint(lockedSegs) != snapshot.SegmentFingerprint ||
+			lockedCapture.TranscriptEndOffsetMs.Valid != snapshot.HasTranscriptEndMS ||
+			(snapshot.HasTranscriptEndMS && lockedCapture.TranscriptEndOffsetMs.Int64 != snapshot.TranscriptEndMS) {
+			return ErrTranscriptConflict
+		}
+
+		// CAS-update transcript revision so any user edit committed during STT
+		// returns 409 ErrTranscriptConflict instead of being silently clobbered.
+		// NEVER touches public.meeting_memos.
+		var revRow store.MeetingTranscriptRevision
+		if snapshot.RevisionVersion == 0 {
+			var insErr error
+			revRow, insErr = q.InsertMeetingTranscriptRevisionInitial(ctx, store.InsertMeetingTranscriptRevisionInitialParams{
+				TenantID:         input.TenantID,
+				OwnerActorID:     input.OwnerActorID,
+				CaptureSessionID: capture.ID,
+				Segments:         encodedSegments,
+				HasEdits:         false,
+			})
+			if errors.Is(insErr, pgx.ErrNoRows) {
+				return ErrTranscriptConflict
+			}
+			if insErr != nil {
+				return fmt.Errorf("insert retranscribed transcript revision: %w", insErr)
+			}
+		} else {
+			var upErr error
+			revRow, upErr = q.UpdateMeetingTranscriptRevisionCAS(ctx, store.UpdateMeetingTranscriptRevisionCASParams{
+				TenantID:         input.TenantID,
+				OwnerActorID:     input.OwnerActorID,
+				CaptureSessionID: capture.ID,
+				Segments:         encodedSegments,
+				HasEdits:         false,
+				ExpectedVersion:  snapshot.RevisionVersion,
+			})
+			if errors.Is(upErr, pgx.ErrNoRows) {
+				return ErrTranscriptConflict
+			}
+			if upErr != nil {
+				return fmt.Errorf("update retranscribed transcript revision CAS: %w", upErr)
+			}
+		}
+
 		recRow, recErr := q.RecordCaptureRetranscribed(ctx, store.RecordCaptureRetranscribedParams{
 			CaptureSessionID: capture.ID,
 			TenantID:         input.TenantID,
@@ -278,17 +403,6 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		}
 		if recErr != nil {
 			return fmt.Errorf("record capture retranscribe metadata: %w", recErr)
-		}
-
-		// Persist the fresh transcript revision without EVER touching public.meeting_memos.
-		revRow, revErr := q.UpsertMeetingTranscriptRevisionRetranscribed(ctx, store.UpsertMeetingTranscriptRevisionRetranscribedParams{
-			TenantID:         input.TenantID,
-			OwnerActorID:     input.OwnerActorID,
-			CaptureSessionID: capture.ID,
-			Segments:         encodedSegments,
-		})
-		if revErr != nil {
-			return fmt.Errorf("save retranscribed transcript revision: %w", revErr)
 		}
 
 		retranscribedAt := time.Now().UTC()
@@ -307,128 +421,362 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 			RevisionVersion:       int(revRow.Version),
 			MemoPreserved:         true,
 		}
-		encodedResp, encErr := json.Marshal(result)
-		if encErr != nil {
-			return encErr
+
+		prefs, prefErr := s.readPreferencesTx(ctx, q, input.TenantID, input.OwnerActorID)
+		if prefErr != nil {
+			return prefErr
 		}
-		return idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
-			ResourceID: capture.ID,
-			Status:     http.StatusOK,
-			Body:       encodedResp,
-		})
+		willTriggerSummary = prefs.AutoSummarizeMeetings && s.triggerSummaryRefresh != nil
+		if !willTriggerSummary {
+			encodedResp, encErr := json.Marshal(result)
+			if encErr != nil {
+				return encErr
+			}
+			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+				ResourceID: capture.ID,
+				Status:     http.StatusOK,
+				Body:       encodedResp,
+			})
+		}
+		return nil
 	})
 	if err != nil {
 		return RetranscribeMeetingResult{}, err
 	}
+	committedDB = true
 
-	if !replayed {
-		autoSummarize, prefErr := s.ShouldAutoSummarize(ctx, input.TenantID, input.OwnerActorID)
-		if prefErr == nil && autoSummarize && s.triggerSummaryRefresh != nil {
-			summaryStatus, trigErr := s.triggerSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
-			if trigErr != nil {
-				if s.logger != nil {
-					s.logger.Warn("meeting_retranscribe.summary_refresh_failed", "capture_session_id", capture.ID, "error", trigErr)
-				}
-			} else {
-				result.SummaryTriggered = true
-				result.SummaryStatus = strings.TrimSpace(summaryStatus)
+	if willTriggerSummary {
+		summaryStatus, trigErr := s.triggerSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
+		if trigErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("meeting_retranscribe.summary_refresh_failed", "capture_session_id", capture.ID, "error", trigErr)
+			}
+		} else {
+			result.SummaryTriggered = true
+			result.SummaryStatus = strings.TrimSpace(summaryStatus)
+		}
+		encodedResp, encErr := json.Marshal(result)
+		if encErr == nil {
+			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
+				ResourceID: capture.ID,
+				Status:     http.StatusOK,
+				Body:       encodedResp,
+			}); compErr != nil && s.logger != nil {
+				s.logger.Warn("meeting_retranscribe.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
 			}
 		}
 	}
 	return result, nil
 }
 
-func (s *Service) collectRetainedAudioSegments(
-	ctx context.Context,
-	capture store.AuthorizeMeetingWorkspaceCaptureRow,
-) ([]RetainedAudioSegmentRef, error) {
-	refs := make([]RetainedAudioSegmentRef, 0, 4)
-	seenKeys := make(map[string]struct{})
+func validateRetranscribeCaptureState(capture store.AuthorizeMeetingWorkspaceCaptureRow) error {
+	if capture.IsHidden || capture.HiddenAt.Valid {
+		return ErrMeetingArchived
+	}
+	switch capture.Status {
+	case "starting", "recording", "finalizing", "recovering":
+		return ErrMeetingCaptureInProgress
+	case "finalized":
+		// Eligible.
+	default:
+		return ErrMeetingNotEligible
+	}
+	if capture.AudioDeletedAt.Valid {
+		return ErrAudioNotRetained
+	}
+	return nil
+}
 
-	// Segment 0: prefer source audio output, falling back to final output or
-	// capture document version object keys.
-	outputs, err := s.queries.ListCaptureMediaOutputsForMeeting(ctx, capture.ID)
+// collectStrictRetainedAudioSegmentsTx resolves strictly ONE authoritative,
+// server-verified immutable audio object per expected segment in deterministic
+// chronological order (segment 0 followed by every finalized continuation
+// segment 1..N). Requires 100% coverage: if ANY required segment's raw audio is
+// missing, deleted, non-audio, or unverified, fails closed with ErrAudioNotRetained.
+func (s *Service) collectStrictRetainedAudioSegmentsTx(
+	ctx context.Context,
+	q *store.Queries,
+	capture store.AuthorizeMeetingWorkspaceCaptureRow,
+	resumedRows []store.MeetingCaptureSegment,
+) ([]RetainedAudioSegmentRef, error) {
+	if capture.AudioDeletedAt.Valid {
+		return nil, ErrAudioNotRetained
+	}
+	deletedKeys := deletedObjectKeySet(capture.AudioDeletedObjectKeys)
+
+	// Resolve Segment 0 strictly from capture_media_outputs (prefer source, then
+	// final) or capture's own audio/* document_version (excluding transcript).
+	seg0, ok, err := s.resolveSingleCaptureAudioRefTx(
+		ctx, q, capture.TenantID, capture.ID,
+		pgTextAdapter{s: capture.SourceAudioDocumentVersionID.String, valid: capture.SourceAudioDocumentVersionID.Valid},
+		pgTextAdapter{s: capture.DocumentVersionID.String, valid: capture.DocumentVersionID.Valid},
+		pgTextAdapter{s: capture.TranscriptDocumentVersionID.String, valid: capture.TranscriptDocumentVersionID.Valid},
+		deletedKeys,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("list capture media outputs: %w", err)
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrAudioNotRetained
+	}
+	if extRefs, refErr := q.CheckAudioObjectExternalReferenceCount(ctx, store.CheckAudioObjectExternalReferenceCountParams{
+		CaptureSessionID: capture.ID,
+		ObjectKey:        seg0.ObjectKey,
+	}); refErr != nil {
+		return nil, fmt.Errorf("verify exclusive audio ownership for segment 0: %w", refErr)
+	} else if extRefs > 0 {
+		return nil, ErrAudioNotRetained
+	}
+	seg0.SegmentID = capture.ID + ":segment-0"
+	seg0.SegmentIndex = 0
+	seg0.TimelineOffsetMS = 0
+	if seg0.DurationMS <= 0 {
+		seg0.DurationMS = computeBaseSegmentDurationFromRows(capture, nil, resumedRows)
+	}
+
+	refs := make([]RetainedAudioSegmentRef, 0, 1+len(resumedRows))
+	refs = append(refs, seg0)
+	seenKeys := map[string]struct{}{seg0.ObjectKey: {}}
+
+	// Resolve every finalized continuation segment in strict segment_index ASC order.
+	orderedSegs := slices.Clone(resumedRows)
+	slices.SortFunc(orderedSegs, func(a, b store.MeetingCaptureSegment) int {
+		return int(a.SegmentIndex - b.SegmentIndex)
+	})
+
+	for _, seg := range orderedSegs {
+		if seg.Status == "failed" {
+			continue
+		}
+		if seg.Status != "finalized" {
+			return nil, ErrMeetingCaptureInProgress
+		}
+		if seg.AudioDeletedAt.Valid {
+			return nil, ErrAudioNotRetained
+		}
+
+		ref, segOK, segErr := s.resolveContinuationSegmentAudioRefTx(ctx, q, capture, seg, deletedKeys)
+		if segErr != nil {
+			return nil, segErr
+		}
+		if !segOK {
+			return nil, ErrAudioNotRetained
+		}
+		if extRefs, refErr := q.CheckAudioObjectExternalReferenceCount(ctx, store.CheckAudioObjectExternalReferenceCountParams{
+			CaptureSessionID: capture.ID,
+			ObjectKey:        ref.ObjectKey,
+		}); refErr != nil {
+			return nil, fmt.Errorf("verify exclusive audio ownership for segment %d: %w", seg.SegmentIndex, refErr)
+		} else if extRefs > 0 {
+			return nil, ErrAudioNotRetained
+		}
+		if _, dup := seenKeys[ref.ObjectKey]; dup {
+			return nil, ErrAudioNotRetained
+		}
+		seenKeys[ref.ObjectKey] = struct{}{}
+		ref.SegmentID = seg.ID
+		ref.SegmentIndex = int(seg.SegmentIndex)
+		ref.TimelineOffsetMS = seg.TimelineOffsetMs
+		if seg.DurationMs > 0 {
+			ref.DurationMS = seg.DurationMs
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+func (s *Service) resolveSingleCaptureAudioRefTx(
+	ctx context.Context,
+	q *store.Queries,
+	tenantID, captureID string,
+	sourceVerID, finalVerID, transcriptVerID interface{ ValidValue() (string, bool) },
+	deletedKeys map[string]struct{},
+) (RetainedAudioSegmentRef, bool, error) {
+	outputs, err := q.ListCaptureMediaOutputsForMeeting(ctx, captureID)
+	if err != nil {
+		return RetainedAudioSegmentRef{}, false, fmt.Errorf("list capture media outputs: %w", err)
 	}
 	var preferred *store.CaptureMediaOutput
 	for i := range outputs {
-		if outputs[i].Purpose == "source" && strings.TrimSpace(outputs[i].ObjectKey) != "" {
+		if outputs[i].Purpose == "source" && isVerifiedAudioOutput(outputs[i]) {
 			preferred = &outputs[i]
 			break
 		}
 	}
 	if preferred == nil {
 		for i := range outputs {
-			if strings.TrimSpace(outputs[i].ObjectKey) != "" {
+			if isVerifiedAudioOutput(outputs[i]) {
 				preferred = &outputs[i]
 				break
 			}
 		}
 	}
 	if preferred != nil {
-		refs = append(refs, RetainedAudioSegmentRef{
-			SegmentIndex:     0,
-			TimelineOffsetMS: 0,
-			DurationMS:       preferred.DurationMs,
-			ObjectKey:        preferred.ObjectKey,
-			Filename:         preferred.Filename,
-			MediaType:        preferred.MediaType,
-		})
-		seenKeys[preferred.ObjectKey] = struct{}{}
+		if _, gone := deletedKeys[preferred.ObjectKey]; gone {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		return RetainedAudioSegmentRef{
+			DurationMS: preferred.DurationMs,
+			ObjectKey:  preferred.ObjectKey,
+			Filename:   preferred.Filename,
+			MediaType:  preferred.MediaType,
+		}, true, nil
 	}
 
-	// Resumed capture segments (1..N) in chronological segment_index order.
-	resumedRows, err := s.queries.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
-		TenantID:                capture.TenantID,
-		MeetingCaptureSessionID: capture.ID,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list resumed segments for retranscribe: %w", err)
-	}
-	for _, seg := range resumedRows {
-		if seg.Status != "finalized" || seg.AudioDeletedAt.Valid {
+	transcriptID, _ := transcriptVerID.ValidValue()
+	for _, ver := range []interface{ ValidValue() (string, bool) }{sourceVerID, finalVerID} {
+		verID, valid := ver.ValidValue()
+		if !valid || verID == "" || (transcriptID != "" && verID == transcriptID) {
 			continue
 		}
-		key := strings.TrimSpace(seg.AudioObjectKey.String)
-		if key == "" {
-			continue
-		}
-		if _, dup := seenKeys[key]; dup {
-			continue
-		}
-		seenKeys[key] = struct{}{}
-		refs = append(refs, RetainedAudioSegmentRef{
-			SegmentIndex:     int(seg.SegmentIndex),
-			TimelineOffsetMS: seg.TimelineOffsetMs,
-			DurationMS:       seg.DurationMs,
-			ObjectKey:        key,
-			Filename:         seg.AudioFilename.String,
-			MediaType:        seg.AudioMediaType.String,
+		dv, dvErr := q.GetVerifiedAudioDocumentVersion(ctx, store.GetVerifiedAudioDocumentVersionParams{
+			DocumentVersionID: verID,
+			TenantID:          tenantID,
 		})
-	}
-
-	// Fallback to any remaining audio document version object keys when a capture
-	// has document versions without capture_media_outputs rows.
-	if len(refs) == 0 {
-		keys, keyErr := s.queries.ListCaptureRetainedAudioObjectKeys(ctx, capture.ID)
-		if keyErr != nil {
-			return nil, fmt.Errorf("list retained audio object keys: %w", keyErr)
+		if errors.Is(dvErr, pgx.ErrNoRows) {
+			continue
 		}
-		for idx, key := range keys {
-			refs = append(refs, RetainedAudioSegmentRef{
-				SegmentIndex: idx,
-				ObjectKey:    key,
-				MediaType:    "audio/mp4",
-			})
+		if dvErr != nil {
+			return RetainedAudioSegmentRef{}, false, fmt.Errorf("read verified audio document version: %w", dvErr)
 		}
+		if _, gone := deletedKeys[dv.ContentObjectID]; gone {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		return RetainedAudioSegmentRef{
+			ObjectKey: dv.ContentObjectID,
+			Filename:  dv.Filename,
+			MediaType: dv.MediaType,
+		}, true, nil
 	}
-	return refs, nil
+	return RetainedAudioSegmentRef{}, false, nil
 }
 
-func normalizeRetranscribedSegments(baseOffsetMS int64, utterances []RetranscribedUtterance) []StoredSegment {
+func (s *Service) resolveContinuationSegmentAudioRefTx(
+	ctx context.Context,
+	q *store.Queries,
+	capture store.AuthorizeMeetingWorkspaceCaptureRow,
+	seg store.MeetingCaptureSegment,
+	deletedKeys map[string]struct{},
+) (RetainedAudioSegmentRef, bool, error) {
+	if seg.AudioDeletedAt.Valid {
+		return RetainedAudioSegmentRef{}, false, nil
+	}
+	// Path 1: authoritative continuation capture session.
+	if seg.ContinuationCaptureSessionID.Valid && strings.TrimSpace(seg.ContinuationCaptureSessionID.String) != "" {
+		resolved, err := q.ResolveAuthorizedContinuationCaptureAudio(ctx, store.ResolveAuthorizedContinuationCaptureAudioParams{
+			ContinuationCaptureSessionID: seg.ContinuationCaptureSessionID.String,
+			TenantID:                     capture.TenantID,
+			RoomID:                       capture.RoomID,
+			MeetingCaptureSessionID:      capture.ID,
+			OwnerActorID:                 seg.OwnerActorID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		if err != nil {
+			return RetainedAudioSegmentRef{}, false, fmt.Errorf("resolve continuation capture audio: %w", err)
+		}
+		if !validAudioObjectKey(resolved.AudioObjectKey) || !isAudioMediaType(resolved.AudioMediaType) {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		if _, gone := deletedKeys[resolved.AudioObjectKey]; gone {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		return RetainedAudioSegmentRef{
+			DurationMS: resolved.DurationMs,
+			ObjectKey:  resolved.AudioObjectKey,
+			Filename:   resolved.AudioFilename,
+			MediaType:  resolved.AudioMediaType,
+		}, true, nil
+	}
+
+	// Path 2: authoritative capture-bound audio/* document version.
+	if seg.AudioDocumentVersionID.Valid && strings.TrimSpace(seg.AudioDocumentVersionID.String) != "" {
+		resolved, err := q.ResolveAuthorizedAudioDocumentVersion(ctx, store.ResolveAuthorizedAudioDocumentVersionParams{
+			DocumentVersionID:       seg.AudioDocumentVersionID.String,
+			TenantID:                capture.TenantID,
+			OwnerActorID:            seg.OwnerActorID,
+			RoomID:                  capture.RoomID,
+			MeetingCaptureSessionID: capture.ID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		if err != nil {
+			return RetainedAudioSegmentRef{}, false, fmt.Errorf("resolve continuation audio document version: %w", err)
+		}
+		if !validAudioObjectKey(resolved.AudioObjectKey) || !isAudioMediaType(resolved.AudioMediaType) {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		if seg.AudioObjectKey.Valid && strings.TrimSpace(seg.AudioObjectKey.String) != "" &&
+			strings.TrimSpace(seg.AudioObjectKey.String) != resolved.AudioObjectKey {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		if _, gone := deletedKeys[resolved.AudioObjectKey]; gone {
+			return RetainedAudioSegmentRef{}, false, nil
+		}
+		return RetainedAudioSegmentRef{
+			ObjectKey: resolved.AudioObjectKey,
+			Filename:  resolved.AudioFilename,
+			MediaType: resolved.AudioMediaType,
+		}, true, nil
+	}
+
+	// Unverified raw audio_object_key without a backing server media record is
+	// NEVER trusted for reading or deletion.
+	return RetainedAudioSegmentRef{}, false, nil
+}
+
+type pgTextAdapter struct {
+	s     string
+	valid bool
+}
+
+func (p pgTextAdapter) ValidValue() (string, bool) {
+	return strings.TrimSpace(p.s), p.valid && strings.TrimSpace(p.s) != ""
+}
+
+func isVerifiedAudioOutput(out store.CaptureMediaOutput) bool {
+	return validAudioObjectKey(out.ObjectKey) && isAudioMediaType(out.MediaType)
+}
+
+func captureSegmentsFingerprint(rows []store.MeetingCaptureSegment) string {
+	var sb strings.Builder
+	sb.WriteString(strconv.Itoa(len(rows)))
+	for _, r := range rows {
+		sb.WriteByte('|')
+		sb.WriteString(r.ID)
+		sb.WriteByte(':')
+		sb.WriteString(strconv.Itoa(int(r.SegmentIndex)))
+		sb.WriteByte(':')
+		sb.WriteString(r.Status)
+		sb.WriteByte(':')
+		sb.WriteString(strconv.FormatInt(r.TimelineOffsetMs, 10))
+		sb.WriteByte(':')
+		sb.WriteString(strconv.FormatInt(r.DurationMs, 10))
+		sb.WriteByte(':')
+		if r.AudioDeletedAt.Valid {
+			sb.WriteString("del")
+		} else {
+			sb.WriteString("ret")
+		}
+		if r.UpdatedAt.Valid {
+			sb.WriteByte(':')
+			sb.WriteString(strconv.FormatInt(r.UpdatedAt.Time.UTC().UnixNano(), 10))
+		}
+	}
+	return sb.String()
+}
+
+func normalizeRetranscribedSegments(
+	baseOffsetMS int64,
+	utterances []RetranscribedUtterance,
+	segIDByIndex map[int]string,
+) []StoredSegment {
 	sorted := slices.Clone(utterances)
 	slices.SortFunc(sorted, func(a, b RetranscribedUtterance) int {
+		if a.CaptureSegmentIndex != b.CaptureSegmentIndex {
+			return a.CaptureSegmentIndex - b.CaptureSegmentIndex
+		}
 		if a.StartOffsetMS != b.StartOffsetMS {
 			if a.StartOffsetMS < b.StartOffsetMS {
 				return -1
@@ -456,6 +804,11 @@ func normalizeRetranscribedSegments(baseOffsetMS int64, utterances []Retranscrib
 		localEnd := max(localStart+1, u.EndOffsetMS)
 		startMS := baseOffsetMS + localStart
 		endMS := baseOffsetMS + localEnd
+		segIdx := max(0, u.CaptureSegmentIndex)
+		capSegID := strings.TrimSpace(u.CaptureSegmentID)
+		if capSegID == "" && segIdx > 0 {
+			capSegID = segIDByIndex[segIdx]
+		}
 		id := idgen.New("rseg")
 		out = append(out, StoredSegment{
 			ID:                  id,
@@ -465,7 +818,8 @@ func normalizeRetranscribedSegments(baseOffsetMS int64, utterances []Retranscrib
 			SpeakerID:           strings.TrimSpace(u.SpeakerID),
 			Text:                text,
 			Edited:              false,
-			CaptureSegmentIndex: max(0, u.CaptureSegmentIndex),
+			CaptureSegmentID:    capSegID,
+			CaptureSegmentIndex: segIdx,
 		})
 	}
 	return out

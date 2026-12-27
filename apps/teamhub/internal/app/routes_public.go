@@ -421,6 +421,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/meetings/:meetingId/resume-capture", httpapi.ResumeMeetingCaptureParams{}, a.rejectJSONNUL(4<<20), session, a.resumeMeetingCapture),
 		route(http.MethodPost, "/v0/tenants/:tenantId/meetings/:meetingId/resume-capture/:segmentId/complete", httpapi.CompleteResumedMeetingCaptureParams{}, a.rejectJSONNUL(4<<20), session, a.completeResumedMeetingCapture),
 		route(http.MethodGet, "/v0/tenants/:tenantId/meetings/:meetingId/audio-retention", nil, session, a.getMeetingAudioRetentionStatus),
+		route(http.MethodPost, "/v0/tenants/:tenantId/meetings/:meetingId/audio-export", nil, a.rejectJSONNUL(1<<20), session, a.exportMeetingAudioClip),
 		route(http.MethodPost, "/v0/tenants/:tenantId/meetings/:meetingId/retranscribe", httpapi.RetranscribeMeetingParams{}, a.rejectJSONNUL(1<<20), session, a.retranscribeMeeting),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/meetings/:captureSessionId", nil, session, a.hideMeeting),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/meetings/:captureSessionId/memo", nil, session, a.getMeetingMemo),

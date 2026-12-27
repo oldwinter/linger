@@ -129,6 +129,7 @@ type Service struct {
 	deleteAudioObject          AudioObjectDeleter
 	audioObjectExists          AudioObjectChecker
 	retranscribeAudio          AudioRetranscriber
+	decodeAudioSegmentSlice    AudioSegmentSliceDecoder
 	triggerSummaryRefresh      SummaryRefreshTrigger
 	loadVoiceSettings          VoiceSettingsLoader
 }
@@ -146,6 +147,7 @@ type Config struct {
 	DeleteAudioObject          AudioObjectDeleter
 	AudioObjectExists          AudioObjectChecker
 	RetranscribeAudio          AudioRetranscriber
+	DecodeAudioSegmentSlice    AudioSegmentSliceDecoder
 	TriggerSummaryRefresh      SummaryRefreshTrigger
 	LoadVoiceSettings          VoiceSettingsLoader
 }
@@ -173,6 +175,7 @@ func New(cfg Config) *Service {
 		deleteAudioObject:          cfg.DeleteAudioObject,
 		audioObjectExists:          cfg.AudioObjectExists,
 		retranscribeAudio:          cfg.RetranscribeAudio,
+		decodeAudioSegmentSlice:    cfg.DecodeAudioSegmentSlice,
 		triggerSummaryRefresh:      cfg.TriggerSummaryRefresh,
 		loadVoiceSettings:          cfg.LoadVoiceSettings,
 	}
@@ -649,7 +652,7 @@ func (s *Service) ApplyTranscriptEdit(
 			v := capture.TranscriptEndOffsetMs.Int64
 			clipEnd = &v
 		}
-		original := SegmentsFromOriginal(origRows, clipEnd)
+		original := SegmentsFromJoinedOriginal(origRows, clipEnd)
 
 		revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
 			TenantID:         tenantID,
@@ -668,7 +671,7 @@ func (s *Service) ApplyTranscriptEdit(
 			if err := json.Unmarshal(revRow.Segments, &decoded); err != nil {
 				return fmt.Errorf("decode transcript revision: %w", err)
 			}
-			currentSegments = decoded
+			currentSegments = OverlayMissingContinuationSegments(decoded, original)
 		}
 		if currentVersion != input.ExpectedVersion {
 			return ErrTranscriptConflict
@@ -1360,10 +1363,14 @@ type PrepareManualSummaryResult struct {
 }
 
 // SummaryConfigSnapshot captures the pre-commit state of a capture's summary
-// config so a handler can roll back cleanly if an upstream enqueue fails.
+// config and capture calendar_series_id so a handler can roll back BOTH rows
+// atomically if an upstream enqueue fails.
 type SummaryConfigSnapshot struct {
-	Existed bool
-	Row     store.MeetingSummaryConfig
+	Existed                 bool
+	Row                     store.MeetingSummaryConfig
+	CaptureCalendarSeriesID pgtype.Text
+	AppliedCalendarSeriesID pgtype.Text
+	CaptureSeriesUpdated    bool
 }
 
 // ValidateManualSummaryGeneration performs read-only authorization, finalized &
@@ -1402,11 +1409,15 @@ func (s *Service) ValidateManualSummaryGeneration(
 		return PrepareManualSummaryResult{}, fmt.Errorf("%w: calendar_series_id exceeds max length", ErrInvalidInput)
 	}
 
-	if seriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
+	effectiveSeriesID := seriesID
+	if effectiveSeriesID == "" && capture.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(capture.CalendarSeriesID.String)
+	}
+	if effectiveSeriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
 		seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
-			CalendarSeriesID: seriesID,
+			CalendarSeriesID: effectiveSeriesID,
 		})
 		if sErr == nil {
 			if resolvedTemplateID == "" {
@@ -1467,37 +1478,104 @@ func (s *Service) ValidateManualSummaryGeneration(
 	}, nil
 }
 
-// SnapshotSummaryConfig reads the current summary config row (if any) so a
-// caller can commit before enqueueing async work and roll back cleanly if
+// SnapshotSummaryConfig reads the current summary config row and capture
+// calendar_series_id atomically so a caller can roll back cleanly if an
 // upstream enqueue fails.
 func (s *Service) SnapshotSummaryConfig(
 	ctx context.Context,
 	tenantID, ownerActorID, captureID string,
 ) (SummaryConfigSnapshot, error) {
-	row, err := s.queries.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
+	var snap SummaryConfigSnapshot
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		return snapshotSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, &snap)
+	})
+	if err != nil {
+		return SummaryConfigSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func snapshotSummaryConfigTx(
+	ctx context.Context,
+	q *store.Queries,
+	tenantID, ownerActorID, captureID string,
+	snap *SummaryConfigSnapshot,
+) error {
+	capSeries, capErr := q.GetCaptureCalendarSeriesIDForUpdate(ctx, store.GetCaptureCalendarSeriesIDForUpdateParams{
+		CaptureSessionID: captureID,
+		TenantID:         tenantID,
+	})
+	if capErr != nil && !errors.Is(capErr, pgx.ErrNoRows) {
+		return fmt.Errorf("snapshot capture calendar_series_id: %w", capErr)
+	}
+	if capErr == nil {
+		snap.CaptureCalendarSeriesID = capSeries
+	}
+
+	row, err := q.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
 		TenantID:         tenantID,
 		OwnerActorID:     ownerActorID,
 		CaptureSessionID: captureID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return SummaryConfigSnapshot{Existed: false}, nil
+		snap.Existed = false
+		return nil
 	}
 	if err != nil {
-		return SummaryConfigSnapshot{}, fmt.Errorf("snapshot meeting summary config: %w", err)
+		return fmt.Errorf("snapshot meeting summary config: %w", err)
 	}
-	return SummaryConfigSnapshot{Existed: true, Row: row}, nil
+	snap.Existed = true
+	snap.Row = row
+	return nil
+}
+
+// SnapshotAndCommitManualSummaryConfig snapshots both meeting_summary_configs
+// and capture_sessions.calendar_series_id and commits the validated manual
+// summary options inside ONE database transaction so rollback on failed enqueue
+// restores both rows cleanly and guardedly.
+func (s *Service) SnapshotAndCommitManualSummaryConfig(
+	ctx context.Context,
+	tenantID, ownerActorID, captureID string,
+	prepared PrepareManualSummaryResult,
+) (SummaryConfigSnapshot, error) {
+	var snap SummaryConfigSnapshot
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := snapshotSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, &snap); err != nil {
+			return err
+		}
+		return commitManualSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, prepared, &snap)
+	})
+	if err != nil {
+		return SummaryConfigSnapshot{}, err
+	}
+	return snap, nil
 }
 
 // CommitManualSummaryConfig persists the validated manual summary options and
-// manual_requested_at timestamp before enqueueing async generation so workers
-// never read stale template/length preferences.
+// optional capture calendar_series_id atomically inside one transaction before
+// enqueueing async generation so workers never read stale preferences.
 func (s *Service) CommitManualSummaryConfig(
 	ctx context.Context,
 	tenantID, ownerActorID, captureID string,
 	prepared PrepareManualSummaryResult,
 ) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		return commitManualSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, prepared, nil)
+	})
+}
+
+func commitManualSummaryConfigTx(
+	ctx context.Context,
+	q *store.Queries,
+	tenantID, ownerActorID, captureID string,
+	prepared PrepareManualSummaryResult,
+	snap *SummaryConfigSnapshot,
+) error {
 	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
-	_, err := s.queries.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
+	_, err := q.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
 		TenantID:             tenantID,
 		OwnerActorID:         ownerActorID,
 		CaptureSessionID:     captureID,
@@ -1511,54 +1589,75 @@ func (s *Service) CommitManualSummaryConfig(
 		return fmt.Errorf("persist meeting summary config: %w", err)
 	}
 	if prepared.CalendarSeriesID != "" {
-		if _, err := s.queries.SetCaptureCalendarSeriesID(ctx, store.SetCaptureCalendarSeriesIDParams{
-			CalendarSeriesID: optionalText(prepared.CalendarSeriesID),
+		applied := optionalText(prepared.CalendarSeriesID)
+		if _, err := q.SetCaptureCalendarSeriesID(ctx, store.SetCaptureCalendarSeriesIDParams{
+			CalendarSeriesID: applied,
 			CaptureSessionID: captureID,
 			TenantID:         tenantID,
 		}); err != nil {
 			return fmt.Errorf("sync capture calendar_series_id: %w", err)
 		}
+		if snap != nil {
+			snap.AppliedCalendarSeriesID = applied
+			snap.CaptureSeriesUpdated = true
+		}
 	}
 	return nil
 }
 
-// without ever clearing a concurrent memo-fusion taint flag.
+// RestoreSummaryConfig transactionally rolls back both meeting_summary_configs
+// and any guarded capture_sessions.calendar_series_id update after a failed
+// summary enqueue, without ever clearing a concurrent memo-fusion taint flag or
+// clobbering a concurrent SetMeetingSeries mutation.
 func (s *Service) RestoreSummaryConfig(
 	ctx context.Context,
 	tenantID, ownerActorID, captureID string,
 	snap SummaryConfigSnapshot,
 ) error {
-	if !snap.Existed {
-		if err := s.queries.DeleteUntaintedMeetingSummaryConfig(ctx, store.DeleteUntaintedMeetingSummaryConfigParams{
-			TenantID:         tenantID,
-			OwnerActorID:     ownerActorID,
-			CaptureSessionID: captureID,
-		}); err != nil {
-			return fmt.Errorf("rollback inserted summary config: %w", err)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if snap.CaptureSeriesUpdated && snap.AppliedCalendarSeriesID.Valid {
+			if err := q.RestoreCaptureCalendarSeriesIDGuarded(ctx, store.RestoreCaptureCalendarSeriesIDGuardedParams{
+				PreviousCalendarSeriesID:        snap.CaptureCalendarSeriesID,
+				CaptureSessionID:                captureID,
+				TenantID:                        tenantID,
+				ExpectedCurrentCalendarSeriesID: snap.AppliedCalendarSeriesID,
+			}); err != nil {
+				return fmt.Errorf("restore capture calendar_series_id: %w", err)
+			}
 		}
-		if err := s.queries.ClearUncommittedMeetingSummaryConfig(ctx, store.ClearUncommittedMeetingSummaryConfigParams{
-			TenantID:         tenantID,
-			OwnerActorID:     ownerActorID,
-			CaptureSessionID: captureID,
+		if !snap.Existed {
+			if err := q.DeleteUntaintedMeetingSummaryConfig(ctx, store.DeleteUntaintedMeetingSummaryConfigParams{
+				TenantID:         tenantID,
+				OwnerActorID:     ownerActorID,
+				CaptureSessionID: captureID,
+			}); err != nil {
+				return fmt.Errorf("rollback inserted summary config: %w", err)
+			}
+			if err := q.ClearUncommittedMeetingSummaryConfig(ctx, store.ClearUncommittedMeetingSummaryConfigParams{
+				TenantID:         tenantID,
+				OwnerActorID:     ownerActorID,
+				CaptureSessionID: captureID,
+			}); err != nil {
+				return fmt.Errorf("clear tainted uncommitted summary config: %w", err)
+			}
+			return nil
+		}
+		if err := q.RestoreMeetingSummaryConfig(ctx, store.RestoreMeetingSummaryConfigParams{
+			TenantID:             tenantID,
+			OwnerActorID:         ownerActorID,
+			CaptureSessionID:     captureID,
+			TemplateID:           snap.Row.TemplateID,
+			LengthMode:           snap.Row.LengthMode,
+			CalendarSeriesID:     snap.Row.CalendarSeriesID,
+			ManualRequestedAt:    snap.Row.ManualRequestedAt,
+			LastSummaryMemoFused: snap.Row.LastSummaryMemoFused,
+			UpdatedAt:            snap.Row.UpdatedAt,
 		}); err != nil {
-			return fmt.Errorf("clear tainted uncommitted summary config: %w", err)
+			return fmt.Errorf("restore meeting summary config: %w", err)
 		}
 		return nil
-	}
-	if err := s.queries.RestoreMeetingSummaryConfig(ctx, store.RestoreMeetingSummaryConfigParams{
-		TenantID:             tenantID,
-		OwnerActorID:         ownerActorID,
-		CaptureSessionID:     captureID,
-		TemplateID:           snap.Row.TemplateID,
-		LengthMode:           snap.Row.LengthMode,
-		CalendarSeriesID:     snap.Row.CalendarSeriesID,
-		ManualRequestedAt:    snap.Row.ManualRequestedAt,
-		LastSummaryMemoFused: snap.Row.LastSummaryMemoFused,
-		UpdatedAt:            snap.Row.UpdatedAt,
-	}); err != nil {
-		return fmt.Errorf("restore meeting summary config: %w", err)
-	}
-	return nil
+	})
 }
 
 // PrepareManualSummaryGeneration validates and persists manual summary options
@@ -1601,6 +1700,8 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 	if err != nil {
 		return SummaryGenerationContext{}, err
 	}
+	capture, authErr := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
+
 	templateID := prefs.DefaultTemplateID
 	lengthMode := prefs.DefaultLengthMode
 	cfgRow, cfgErr := s.queries.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
@@ -1608,29 +1709,38 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 		OwnerActorID:     ownerActorID,
 		CaptureSessionID: captureID,
 	})
-	if cfgErr == nil {
-		if cfgRow.CalendarSeriesID.Valid && strings.TrimSpace(cfgRow.CalendarSeriesID.String) != "" {
-			if seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
-				TenantID:         tenantID,
-				OwnerActorID:     ownerActorID,
-				CalendarSeriesID: strings.TrimSpace(cfgRow.CalendarSeriesID.String),
-			}); sErr == nil {
-				if seriesRow.TemplateID != "" {
-					templateID = seriesRow.TemplateID
-				}
-				if ValidLengthMode(seriesRow.LengthMode) {
-					lengthMode = LengthMode(seriesRow.LengthMode)
-				}
+	if cfgErr != nil && !errors.Is(cfgErr, pgx.ErrNoRows) {
+		return SummaryGenerationContext{}, cfgErr
+	}
+
+	effectiveSeriesID := ""
+	if cfgErr == nil && cfgRow.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(cfgRow.CalendarSeriesID.String)
+	}
+	if effectiveSeriesID == "" && authErr == nil && capture.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(capture.CalendarSeriesID.String)
+	}
+	if effectiveSeriesID != "" {
+		if seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CalendarSeriesID: effectiveSeriesID,
+		}); sErr == nil {
+			if seriesRow.TemplateID != "" {
+				templateID = seriesRow.TemplateID
+			}
+			if ValidLengthMode(seriesRow.LengthMode) {
+				lengthMode = LengthMode(seriesRow.LengthMode)
 			}
 		}
+	}
+	if cfgErr == nil {
 		if cfgRow.TemplateID.Valid && strings.TrimSpace(cfgRow.TemplateID.String) != "" {
 			templateID = strings.TrimSpace(cfgRow.TemplateID.String)
 		}
 		if cfgRow.LengthMode.Valid && ValidLengthMode(cfgRow.LengthMode.String) {
 			lengthMode = LengthMode(cfgRow.LengthMode.String)
 		}
-	} else if !errors.Is(cfgErr, pgx.ErrNoRows) {
-		return SummaryGenerationContext{}, cfgErr
 	}
 
 	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
@@ -1651,7 +1761,7 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 	meetingTitle := ""
 	durationLabel := ""
 	var attendees []string
-	if capture, authErr := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); authErr == nil {
+	if authErr == nil {
 		if qnTitle, _ := quickNotesFallbackSummary(capture.QuickNotes); qnTitle != "" {
 			meetingTitle = qnTitle
 		} else if rn := strings.TrimSpace(capture.RoomName); rn != "" {
@@ -1770,7 +1880,7 @@ func (s *Service) buildTranscriptWorkspace(
 		v := capture.TranscriptEndOffsetMs.Int64
 		clipEnd = &v
 	}
-	original := SegmentsFromOriginal(origRows, clipEnd)
+	original := SegmentsFromJoinedOriginal(origRows, clipEnd)
 
 	effective := original
 	revVersion := 0
@@ -1792,7 +1902,7 @@ func (s *Service) buildTranscriptWorkspace(
 		if err := json.Unmarshal(revRow.Segments, &decoded); err != nil {
 			return TranscriptWorkspace{}, fmt.Errorf("decode transcript revision: %w", err)
 		}
-		effective = decoded
+		effective = OverlayMissingContinuationSegments(decoded, original)
 	} else if !errors.Is(revErr, pgx.ErrNoRows) {
 		return TranscriptWorkspace{}, fmt.Errorf("read transcript revision: %w", revErr)
 	}

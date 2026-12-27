@@ -510,10 +510,45 @@ func (s *Service) VoiceSettings(ctx context.Context, accountID, tenantID string)
 }
 
 // UpdateVoiceSettings validates and saves the caller's voice settings in tenantID.
+// When backed by PostgreSQL, the read-modify-upsert runs inside a transaction
+// holding the per-(tenant, account) audio_retention_policy advisory lock so
+// policy switches (such as changing to "forever") serialize cleanly with the
+// background meeting audio retention sweeper.
 func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
-	current, err := s.VoiceSettings(ctx, accountID, tenantID)
+	if s.pool == nil {
+		return s.updateVoiceSettingsWithQueries(ctx, s.queries, accountID, tenantID, update)
+	}
+	var updated Settings
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, "voice_audio_retention_policy:"+tenantID+":"+accountID); err != nil {
+			return err
+		}
+		res, err := s.updateVoiceSettingsWithQueries(ctx, q, accountID, tenantID, update)
+		if err != nil {
+			return err
+		}
+		updated = res
+		return nil
+	})
 	if err != nil {
 		return Settings{}, err
+	}
+	return updated, nil
+}
+
+func (s *Service) updateVoiceSettingsWithQueries(ctx context.Context, q *store.Queries, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
+	row, err := q.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
+		AccountID: accountID,
+		TenantID:  tenantID,
+	})
+	var current Settings
+	if errors.Is(err, pgx.ErrNoRows) {
+		current = defaultVoiceSettings()
+	} else if err != nil {
+		return Settings{}, err
+	} else {
+		current = settingsFromRow(row)
 	}
 	if update.SpeechProvider != nil {
 		provider := strings.TrimSpace(*update.SpeechProvider)
@@ -695,7 +730,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	if err != nil {
 		return Settings{}, err
 	}
-	row, err := s.queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
+	savedRow, err := q.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
 		AccountID:             accountID,
 		TenantID:              tenantID,
 		SpeechProvider:        current.SpeechProvider,
@@ -721,7 +756,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	if err != nil {
 		return Settings{}, err
 	}
-	return settingsFromRow(row), nil
+	return settingsFromRow(savedRow), nil
 }
 
 // ResolveSpeechState computes whether local speech is available/ready and which

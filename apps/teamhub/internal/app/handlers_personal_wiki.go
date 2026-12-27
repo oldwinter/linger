@@ -260,17 +260,8 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		committed bool
 	)
 	if a.meetingWorkspace != nil && hasPrepared {
-		var snapErr error
-		snapshot, snapErr = a.meetingWorkspace.SnapshotSummaryConfig(
-			c.Request.Context(),
-			wiki.TenantID,
-			wiki.OwnerActorID,
-			captureSessionID,
-		)
-		if a.writeMeetingWorkspaceError(c, "snapshot meeting summary config", snapErr) {
-			return
-		}
-		commitErr := a.meetingWorkspace.CommitManualSummaryConfig(
+		var commitErr error
+		snapshot, commitErr = a.meetingWorkspace.SnapshotAndCommitManualSummaryConfig(
 			c.Request.Context(),
 			wiki.TenantID,
 			wiki.OwnerActorID,

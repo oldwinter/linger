@@ -342,6 +342,7 @@ func TestAudioRetentionSixTiersHonestFailureAndDontSaveGuardPostgres(t *testing.
 		{"30d expired deletes", "acc_30d", "act_30d", "room_30d", "cap_30d", "30d", now.Add(-721 * time.Hour), true, "", true},
 		{"dont_save settled deletes", "acc_ds_ok", "act_ds_ok", "room_ds_ok", "cap_ds_ok", "dont_save", now.Add(-5 * time.Minute), true, "succeeded", true},
 		{"dont_save recovery running keeps", "acc_ds_run", "act_ds_run", "room_ds_run", "cap_ds_run", "dont_save", now.Add(-5 * time.Minute), true, "running", false},
+		{"dont_save recovery failed keeps", "acc_ds_fail", "act_ds_fail", "room_ds_fail", "cap_ds_fail", "dont_save", now.Add(-5 * time.Minute), true, "failed", false},
 		{"dont_save unsettled transcription keeps", "acc_ds_wait", "act_ds_wait", "room_ds_wait", "cap_ds_wait", "dont_save", now.Add(-5 * time.Minute), false, "", false},
 	}
 
@@ -363,11 +364,15 @@ func TestAudioRetentionSixTiersHonestFailureAndDontSaveGuardPostgres(t *testing.
 		}
 		seedFinalizedCapture(t, pool, tenantID, tc.roomID, tc.actorID, tc.captureID, "vs_"+tc.captureID, objKey, "", qn, tc.createdAt, tc.withTranscriptDoc)
 		if tc.recoveryStatus != "" {
+			var recAt any
+			if tc.recoveryStatus == "succeeded" {
+				recAt = tc.createdAt
+			}
 			if _, err := pool.Exec(ctx, `
 				UPDATE capture_sessions
-				SET transcript_recovery_status=$2, transcript_recovery_total_ms=60000
+				SET transcript_recovery_status=$2, transcript_recovery_total_ms=60000, transcript_recovered_at=$3
 				WHERE id=$1
-			`, tc.captureID, tc.recoveryStatus); err != nil {
+			`, tc.captureID, tc.recoveryStatus, recAt); err != nil {
 				t.Fatalf("set recovery status: %v", err)
 			}
 		}
@@ -454,11 +459,11 @@ func TestAudioRetentionSixTiersHonestFailureAndDontSaveGuardPostgres(t *testing.
 		t.Fatalf("honest failure guardrail violated: %+v", status)
 	}
 
-	// Clear transient I/O failure and run next sweep -> retries cleanly, sets audio_deleted_at, clears error!
+	// Clear transient I/O failure and run next sweep after first retry backoff -> retries cleanly without expiring cap_1d_new!
 	mu.Lock()
 	failOnce = false
 	mu.Unlock()
-	report2, sweepErr2 := svc.SweepAudioRetentionAt(ctx, now.Add(15*time.Minute))
+	report2, sweepErr2 := svc.SweepAudioRetentionAt(ctx, now.Add(20*time.Minute))
 	if sweepErr2 != nil || report2.Deleted != 1 || report2.Failed != 0 {
 		t.Fatalf("retry sweep failed: report=%+v err=%v", report2, sweepErr2)
 	}
@@ -584,6 +589,25 @@ func TestResumeCaptureIdempotencyMergeAndRetranscribePostgres(t *testing.T) {
 		t.Fatalf("expected ErrMeetingCaptureInProgress while segment 1 recording, got %v", err)
 	}
 
+	// Seed authorized continuation audio document version for segment 1 (P0 server-derived audio invariant).
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
+		VALUES ('doc_aud_resume_seg1', $1, 'Continuation 1 Audio', 'file', $2, 'human', $2, 'human', 'active')
+	`, tenantID, actorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO document_versions(
+			id, tenant_id, document_id, version_number, filename, representation_format,
+			media_type, size_bytes, sha256, content_object_id, source, created_by_actor_id
+		) VALUES (
+			'dver_aud_resume_seg1', $1, 'doc_aud_resume_seg1', 1, 'continuation-1.m4a', 'file',
+			'audio/mp4', 2048, $2, $3, 'ordinary_upload', $4
+		)
+	`, tenantID, strings.Repeat("d", 64), seg1Obj, actorID); err != nil {
+		t.Fatal(err)
+	}
+
 	// 2. Complete segment 1 and merge chronologically into the SAME meeting.
 	completed, err := svc.CompleteResumedCaptureSegment(ctx, meetingworkspace.CompleteResumedSegmentInput{
 		AccountID:      accountID,
@@ -593,12 +617,8 @@ func TestResumeCaptureIdempotencyMergeAndRetranscribePostgres(t *testing.T) {
 		SegmentID:      res1.Segment.SegmentID,
 		IdempotencyKey: "complete-key-0001",
 		Audio: meetingworkspace.ContinuationAudioMetadata{
-			ObjectKey:  seg1Obj,
-			Filename:   "continuation-1.m4a",
-			MediaType:  "audio/mp4",
-			SizeBytes:  2048,
-			SHA256:     strings.Repeat("d", 64),
-			DurationMS: 45_000,
+			DocumentVersionID: "dver_aud_resume_seg1",
+			DurationMS:        45_000,
 		},
 		TranscriptSegments: []meetingworkspace.ContinuationTranscriptUtterance{
 			{StartOffsetMS: 2_000, EndOffsetMS: 12_000, SpeakerID: "spk_2", Text: "Added follow-up decision after resuming."},
@@ -752,7 +772,7 @@ func TestPreBriefAirGapIsolationSeriesHistoryAndZeroMemoLeakPostgres(t *testing.
 	base := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 	for i := 1; i <= 4; i++ {
 		cid := "cap_series_a_" + string(rune('0'+i))
-		qn := `{"title":"Product Weekly #` + string(rune('0'+i)) + `","sections":[{"heading":"Decisions","bullets":["Ship milestone ` + string(rune('0'+i)) + `"]},{"heading":"Action Items","bullets":["Follow up on benchmark ` + string(rune('0'+i)) + `"]}]}`
+		qn := `{"title":"Product Weekly #` + string(rune('0'+i)) + `","sections":[{"key":"decisions","heading":"Decisions","bullets":["Ship milestone ` + string(rune('0'+i)) + `"]},{"key":"action_items","heading":"Action Items","bullets":["Follow up on benchmark ` + string(rune('0'+i)) + `"]}]}`
 		seedFinalizedCapture(t, pool, tenantA, "room_shared_a", "act_alice", cid, "vs_"+cid, "", seriesID, qn, base.Add(time.Duration(i)*24*time.Hour), true)
 	}
 	// Seed private memos for Alice and Bob on cap_series_a_4 — NEITHER must ever leak into pre-brief!

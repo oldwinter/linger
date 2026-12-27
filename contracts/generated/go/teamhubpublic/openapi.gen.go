@@ -25408,6 +25408,25 @@ type ExportEnterpriseAuditReportRequest struct {
 	ToSeq     *int64 `json:"to_seq,omitempty"`
 }
 
+// ExportMeetingAudioClipRequest defines model for ExportMeetingAudioClipRequest.
+type ExportMeetingAudioClipRequest struct {
+	Ranges []MeetingAudioTrimRange `json:"ranges"`
+}
+
+// ExportMeetingAudioClipResult defines model for ExportMeetingAudioClipResult.
+type ExportMeetingAudioClipResult struct {
+	Channels   int   `json:"channels"`
+	DurationMs int64 `json:"duration_ms"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId  Id                        `json:"meeting_id"`
+	SampleRate int                       `json:"sample_rate"`
+	Slices     []MeetingAudioExportSlice `json:"slices"`
+	WavBase64  string                    `json:"wav_base64"`
+	WavSha256  string                    `json:"wav_sha256"`
+	Webvtt     string                    `json:"webvtt"`
+}
+
 // ExternalAccessRequestDecisionView An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
 type ExternalAccessRequestDecisionView struct {
 	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -31944,6 +31963,16 @@ type MarkPersonalMomentsSeenResponse struct {
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
 
+// MeetingAudioExportSlice defines model for MeetingAudioExportSlice.
+type MeetingAudioExportSlice struct {
+	LocalEndMs     int64  `json:"local_end_ms"`
+	LocalStartMs   int64  `json:"local_start_ms"`
+	MeetingEndMs   int64  `json:"meeting_end_ms"`
+	MeetingStartMs int64  `json:"meeting_start_ms"`
+	SegmentId      string `json:"segment_id"`
+	SegmentIndex   int    `json:"segment_index"`
+}
+
 // MeetingAudioRetentionStatus defines model for MeetingAudioRetentionStatus.
 type MeetingAudioRetentionStatus struct {
 	// AudioDeletedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -31962,6 +31991,13 @@ type MeetingAudioRetentionStatus struct {
 	Policy               VoiceAudioRetentionPolicy `json:"policy"`
 	RetainedSegmentCount int                       `json:"retained_segment_count"`
 	SegmentCount         int                       `json:"segment_count"`
+}
+
+// MeetingAudioTrimRange defines model for MeetingAudioTrimRange.
+type MeetingAudioTrimRange struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          *string `json:"text,omitempty"`
 }
 
 // MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
@@ -44774,6 +44810,9 @@ type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 
 // GenerateMeetingPreBriefJSONRequestBody defines body for GenerateMeetingPreBrief for application/json ContentType.
 type GenerateMeetingPreBriefJSONRequestBody = GenerateMeetingPreBriefRequest
+
+// ExportMeetingAudioClipJSONRequestBody defines body for ExportMeetingAudioClip for application/json ContentType.
+type ExportMeetingAudioClipJSONRequestBody = ExportMeetingAudioClipRequest
 
 // ResumeMeetingCaptureJSONRequestBody defines body for ResumeMeetingCapture for application/json ContentType.
 type ResumeMeetingCaptureJSONRequestBody = ResumeMeetingCaptureRequest

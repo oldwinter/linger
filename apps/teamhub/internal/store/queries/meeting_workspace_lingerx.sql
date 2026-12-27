@@ -24,11 +24,14 @@ SELECT
     capture.quick_notes,
     capture.quick_notes_memo_fused,
     capture.calendar_series_id,
+    capture.base_timeline_duration_ms,
     capture.hidden_at,
     capture.audio_deleted_at,
     capture.audio_deletion_last_error,
     capture.audio_deletion_failed_at,
+    capture.audio_deletion_next_retry_at,
     capture.audio_deletion_attempts,
+    capture.audio_deleted_object_keys,
     capture.retranscribe_count,
     capture.last_retranscribed_at,
     capture.created_at,
@@ -149,12 +152,34 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 RETURNING *;
 
 -- name: ListMeetingOriginalTranscriptSegments :many
--- Reads the immutable raw ASR segments for a capture session without mutating
--- voice_transcript_segments.
-SELECT segment.*
+-- Reads the immutable raw ASR segments for a capture session along with each
+-- utterance's explicit capture_segment_index (0 for the original recording
+-- across all runtime restart media_epochs; 1..N strictly for resumed capture
+-- segments linked via capture_segment_id).
+SELECT
+    segment.id,
+    segment.event_id,
+    segment.voice_session_id,
+    segment.capture_session_id,
+    segment.media_epoch,
+    segment.lane,
+    segment.start_offset_ms,
+    segment.end_offset_ms,
+    segment.text,
+    segment.normalized_text,
+    segment.kind,
+    segment.accepted_at,
+    segment.speaker_id,
+    segment.seq,
+    segment.superseded_at,
+    segment.capture_segment_id,
+    COALESCE(mcs.segment_index, 0)::integer AS capture_segment_index
 FROM public.voice_transcript_segments segment
 JOIN public.capture_sessions session
   ON session.id = segment.capture_session_id
+LEFT JOIN public.meeting_capture_segments mcs
+  ON mcs.id = segment.capture_segment_id
+ AND mcs.meeting_capture_session_id = session.id
 WHERE session.id = sqlc.arg(capture_session_id)::text
   AND segment.superseded_at IS NULL
   AND segment.start_offset_ms >= session.requested_transcript_start_offset_ms

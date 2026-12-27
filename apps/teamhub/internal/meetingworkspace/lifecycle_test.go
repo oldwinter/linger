@@ -194,14 +194,55 @@ func TestIsAudioRetentionCandidateDueDontSaveAndWindowBoundaries(t *testing.T) {
 		t.Fatal("dont_save must wait until transcription/completion settles")
 	}
 
-	settled := store.ListAudioRetentionCandidatesRow{
+	// [P1-5] Failed recovery MUST NOT delete raw audio under dont_save even when
+	// transcript_document_id is populated.
+	failedRecovery := store.ListAudioRetentionCandidatesRow{
+		Status:                      "finalized",
+		AudioRetentionPolicy:        AudioRetentionPolicyDontSave,
+		TranscriptDocumentID:        pgtype.Text{String: "doc_t", Valid: true},
+		TranscriptDocumentVersionID: pgtype.Text{String: "dver_t", Valid: true},
+		TranscriptRecoveryStatus:    pgtype.Text{String: "failed", Valid: true},
+		AudioCompletedAt:            pgtype.Timestamptz{Time: base, Valid: true},
+	}
+	if isAudioRetentionCandidateDue(failedRecovery, base.Add(time.Hour)) {
+		t.Fatal("dont_save must NEVER delete raw audio when transcript recovery failed")
+	}
+
+	// [P1-5] Recovery succeeded without recovered_at timestamp MUST NOT delete.
+	missingRecoveredAt := store.ListAudioRetentionCandidatesRow{
+		Status:                      "finalized",
+		AudioRetentionPolicy:        AudioRetentionPolicyDontSave,
+		TranscriptDocumentID:        pgtype.Text{String: "doc_t", Valid: true},
+		TranscriptDocumentVersionID: pgtype.Text{String: "dver_t", Valid: true},
+		TranscriptRecoveryStatus:    pgtype.Text{String: "succeeded", Valid: true},
+		AudioCompletedAt:            pgtype.Timestamptz{Time: base, Valid: true},
+	}
+	if isAudioRetentionCandidateDue(missingRecoveredAt, base.Add(time.Hour)) {
+		t.Fatal("dont_save must wait for transcript_recovered_at when recovery succeeded")
+	}
+
+	// [P1-5] Missing transcript_document_version_id (early/notes-only) MUST NOT delete.
+	missingTranscriptVersion := store.ListAudioRetentionCandidatesRow{
 		Status:               "finalized",
 		AudioRetentionPolicy: AudioRetentionPolicyDontSave,
 		TranscriptDocumentID: pgtype.Text{String: "doc_t", Valid: true},
 		AudioCompletedAt:     pgtype.Timestamptz{Time: base, Valid: true},
 	}
+	if isAudioRetentionCandidateDue(missingTranscriptVersion, base.Add(time.Hour)) {
+		t.Fatal("dont_save must require both transcript_document_id and transcript_document_version_id")
+	}
+
+	settled := store.ListAudioRetentionCandidatesRow{
+		Status:                      "finalized",
+		AudioRetentionPolicy:        AudioRetentionPolicyDontSave,
+		TranscriptDocumentID:        pgtype.Text{String: "doc_t", Valid: true},
+		TranscriptDocumentVersionID: pgtype.Text{String: "dver_t", Valid: true},
+		TranscriptRecoveryStatus:    pgtype.Text{String: "succeeded", Valid: true},
+		TranscriptRecoveredAt:       pgtype.Timestamptz{Time: base, Valid: true},
+		AudioCompletedAt:            pgtype.Timestamptz{Time: base, Valid: true},
+	}
 	if !isAudioRetentionCandidateDue(settled, base) {
-		t.Fatal("dont_save should be due once finalized and transcription settled")
+		t.Fatal("dont_save should be due once finalized and transcription completed cleanly")
 	}
 
 	// Verify exact age boundaries for 1d, 3d, 7d, 30d and forever.
@@ -318,5 +359,122 @@ func TestResolveMultiSegmentAudioTrimRangesAndMarkdownDividers(t *testing.T) {
 		!strings.Contains(md, "--- Resumed Capture Segment 1 ---") ||
 		!strings.Contains(md, "[00:01:05 - 00:01:15] Bob: Resumed session confirmed launch.") {
 		t.Fatalf("unexpected multi-segment rendered markdown:\n%s", md)
+	}
+
+	// [P1-8] Overlapping/corrupted segment timelines fail closed instead of yielding wrong duration.
+	driftedSegments := []CaptureSegmentSummary{
+		{
+			SegmentID:        "cap_1:segment-0",
+			SegmentIndex:     0,
+			Status:           "finalized",
+			TimelineOffsetMS: 0,
+			DurationMS:       105_000, // corrupted overlap with segment 1 at 60_000
+			AudioRetained:    true,
+			AudioObjectKey:   "object_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		},
+		{
+			SegmentID:        "mcseg_1",
+			SegmentIndex:     1,
+			Status:           "finalized",
+			TimelineOffsetMS: 60_000,
+			DurationMS:       45_000,
+			AudioRetained:    true,
+			AudioObjectKey:   "object_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+	}
+	if _, err := ResolveMultiSegmentAudioTrimRanges(driftedSegments, 50_000, 75_000); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on overlapping segment timelines, got %v", err)
+	}
+}
+
+func TestRuntimeRestartEpochsAndCrossSegmentMergeRejection(t *testing.T) {
+	t.Parallel()
+
+	// [P2-2] Original recording runtime restart epochs (media_epoch 0, 1, 2) with
+	// NULL capture_segment_id MUST stay CaptureSegmentIndex=0 (never treated as resumed segments).
+	joined := []store.ListMeetingOriginalTranscriptSegmentsRow{
+		{
+			ID:                  "u0",
+			StartOffsetMs:       1_000,
+			EndOffsetMs:         5_000,
+			Text:                "First epoch speech.",
+			SpeakerID:           pgtype.Text{String: "spk_1", Valid: true},
+			MediaEpoch:          0,
+			CaptureSegmentID:    pgtype.Text{Valid: false},
+			CaptureSegmentIndex: 0,
+		},
+		{
+			ID:                  "u1",
+			StartOffsetMs:       6_000,
+			EndOffsetMs:         12_000,
+			Text:                "After worker restart epoch 2.",
+			SpeakerID:           pgtype.Text{String: "spk_1", Valid: true},
+			MediaEpoch:          2,
+			CaptureSegmentID:    pgtype.Text{Valid: false},
+			CaptureSegmentIndex: 0,
+		},
+		{
+			ID:                  "u2",
+			StartOffsetMs:       65_000,
+			EndOffsetMs:         75_000,
+			Text:                "Continued capture segment 1.",
+			SpeakerID:           pgtype.Text{String: "spk_1", Valid: true},
+			MediaEpoch:          3,
+			CaptureSegmentID:    pgtype.Text{String: "mcseg_1", Valid: true},
+			CaptureSegmentIndex: 1,
+		},
+	}
+	segs := SegmentsFromJoinedOriginal(joined, nil)
+	if len(segs) != 3 || segs[0].CaptureSegmentIndex != 0 || segs[1].CaptureSegmentIndex != 0 || segs[2].CaptureSegmentIndex != 1 || segs[2].CaptureSegmentID != "mcseg_1" {
+		t.Fatalf("runtime restart epochs misclassified: %+v", segs)
+	}
+
+	// Same-segment merge (u0 + u1, both segment 0) succeeds.
+	merged, hasEdits, err := ApplyTranscriptEdit(segs, segs, TranscriptEditInput{
+		Operation:  "merge_segments",
+		SegmentIDs: []string{"u0", "u1"},
+	})
+	if err != nil || !hasEdits || len(merged) != 2 {
+		t.Fatalf("same-segment merge failed: len=%d hasEdits=%t err=%v", len(merged), hasEdits, err)
+	}
+
+	// [P2-2] Cross-segment merge (u1 in segment 0 + u2 in segment 1, even with SAME speaker spk_1) MUST fail!
+	if _, _, err := ApplyTranscriptEdit(segs, segs, TranscriptEditInput{
+		Operation:  "merge_segments",
+		SegmentIDs: []string{"u1", "u2"},
+	}); !errors.Is(err, ErrInvalidTranscriptEdit) {
+		t.Fatalf("expected ErrInvalidTranscriptEdit on cross-segment merge, got %v", err)
+	}
+}
+
+func TestExtractQuickNotesActionItemsStructuredLocalized(t *testing.T) {
+	t.Parallel()
+
+	// [P2-10] Extract open actions from structured keys/fields regardless of localized
+	// heading language (escaped Chinese "\u884c\u52a8\u9879"), and NEVER pull in
+	// unrelated sections merely because an English heading contains "Follow-up".
+	payload := []byte(`{
+		"title": "Localized Weekly",
+		"sections": [
+			{"key": "context", "heading": "Follow-up Background", "bullets": ["Historical context bullet that is NOT an action item"]},
+			{"key": "action_items", "heading": "\u884c\u52a8\u9879", "bullets": ["Ship release candidate before Friday", "Verify localized digest"]}
+		],
+		"action_items": [
+			{"content": "Close audio retention audit", "status": "open", "due_text": "Monday"},
+			{"content": "Already completed item", "status": "completed"}
+		]
+	}`)
+	items := extractStructuredActionItemsFromQuickNotes("cap_loc_1", payload)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 open structured action items, got %+v", items)
+	}
+	joined := items[0].Content + "|" + items[1].Content + "|" + items[2].Content
+	if !strings.Contains(joined, "Close audio retention audit") ||
+		!strings.Contains(joined, "Ship release candidate before Friday") ||
+		!strings.Contains(joined, "Verify localized digest") {
+		t.Fatalf("missing expected structured action items: %+v", items)
+	}
+	if strings.Contains(joined, "Historical context bullet") || strings.Contains(joined, "Already completed item") {
+		t.Fatalf("extracted non-action or completed item unexpectedly: %+v", items)
 	}
 }

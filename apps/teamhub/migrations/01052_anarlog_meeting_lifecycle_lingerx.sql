@@ -4,7 +4,8 @@
 -- pre-meeting briefs and auto_prepare_meeting_briefs preference,
 -- multi-segment Resume Listening capture continuation preserving immutable
 -- prior audio segments, 6-tier audio retention policy defaulting strictly to
--- 'forever' with honest failure tracking, and re-transcription metadata.
+-- 'forever' with honest failure/retry/partial-deletion tracking, explicit
+-- capture_segment_id transcript linkage, and re-transcription metadata.
 
 ALTER TABLE public.voice_settings
     ADD COLUMN audio_retention_policy text NOT NULL DEFAULT 'forever',
@@ -21,18 +22,25 @@ ALTER TABLE public.meeting_series_template_defaults
 
 ALTER TABLE public.capture_sessions
     ADD COLUMN calendar_series_id text NULL,
+    ADD COLUMN base_timeline_duration_ms bigint NULL,
     ADD COLUMN audio_deleted_at timestamp with time zone NULL,
     ADD COLUMN audio_deletion_last_error text NULL,
     ADD COLUMN audio_deletion_failed_at timestamp with time zone NULL,
+    ADD COLUMN audio_deletion_next_retry_at timestamp with time zone NULL,
     ADD COLUMN audio_deletion_attempts integer NOT NULL DEFAULT 0,
+    ADD COLUMN audio_deleted_object_keys jsonb NOT NULL DEFAULT '[]'::jsonb,
     ADD COLUMN retranscribe_count integer NOT NULL DEFAULT 0,
     ADD COLUMN last_retranscribed_at timestamp with time zone NULL,
     ADD CONSTRAINT capture_sessions_calendar_series_id_check
         CHECK (calendar_series_id IS NULL OR (length(btrim(calendar_series_id)) > 0 AND length(calendar_series_id) <= 256)),
+    ADD CONSTRAINT capture_sessions_base_timeline_duration_check
+        CHECK (base_timeline_duration_ms IS NULL OR base_timeline_duration_ms >= 0),
     ADD CONSTRAINT capture_sessions_audio_deletion_attempts_check
         CHECK (audio_deletion_attempts >= 0),
+    ADD CONSTRAINT capture_sessions_audio_deleted_object_keys_check
+        CHECK (jsonb_typeof(audio_deleted_object_keys) = 'array'),
     ADD CONSTRAINT capture_sessions_audio_deleted_no_error_check
-        CHECK (audio_deleted_at IS NULL OR (audio_deletion_last_error IS NULL AND audio_deletion_failed_at IS NULL)),
+        CHECK (audio_deleted_at IS NULL OR (audio_deletion_last_error IS NULL AND audio_deletion_failed_at IS NULL AND audio_deletion_next_retry_at IS NULL)),
     ADD CONSTRAINT capture_sessions_retranscribe_count_check
         CHECK (retranscribe_count >= 0);
 
@@ -41,7 +49,7 @@ CREATE INDEX capture_sessions_tenant_series_created_idx
     WHERE (calendar_series_id IS NOT NULL);
 
 CREATE INDEX capture_sessions_audio_retention_pending_idx
-    ON public.capture_sessions USING btree (tenant_id, created_by_actor_id, updated_at, id)
+    ON public.capture_sessions USING btree (tenant_id, created_by_actor_id, audio_deletion_next_retry_at, updated_at, id)
     WHERE (status = 'finalized'::text AND audio_deleted_at IS NULL);
 
 CREATE TABLE public.meeting_pre_briefs (
@@ -61,6 +69,9 @@ CREATE TABLE public.meeting_pre_briefs (
     generation_mode text NOT NULL DEFAULT 'deterministic',
     model_name text NOT NULL DEFAULT '',
     trigger_kind text NOT NULL DEFAULT 'on_demand',
+    skipped boolean NOT NULL DEFAULT false,
+    skip_reason text NOT NULL DEFAULT '',
+    request_hash text NOT NULL DEFAULT '',
     created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
     CONSTRAINT meeting_pre_briefs_series_check
@@ -82,6 +93,10 @@ CREATE TABLE public.meeting_pre_briefs (
 
 CREATE INDEX meeting_pre_briefs_owner_series_idx
     ON public.meeting_pre_briefs USING btree (tenant_id, owner_actor_id, calendar_series_id, created_at DESC, id DESC);
+
+CREATE INDEX meeting_pre_briefs_owner_series_hash_idx
+    ON public.meeting_pre_briefs USING btree (tenant_id, owner_actor_id, calendar_series_id, request_hash, created_at DESC, id DESC)
+    WHERE (request_hash <> ''::text);
 
 CREATE TABLE public.meeting_capture_segments (
     id text PRIMARY KEY,
@@ -134,9 +149,26 @@ CREATE UNIQUE INDEX meeting_capture_segments_one_active_idx
     ON public.meeting_capture_segments (meeting_capture_session_id)
     WHERE (status IN ('recording', 'finalizing'));
 
+CREATE UNIQUE INDEX meeting_capture_segments_continuation_uniq_idx
+    ON public.meeting_capture_segments (continuation_capture_session_id)
+    WHERE (continuation_capture_session_id IS NOT NULL);
+
+CREATE UNIQUE INDEX meeting_capture_segments_audio_doc_ver_uniq_idx
+    ON public.meeting_capture_segments (audio_document_version_id)
+    WHERE (audio_document_version_id IS NOT NULL);
+
+ALTER TABLE public.voice_transcript_segments
+    ADD COLUMN capture_segment_id text NULL,
+    ADD CONSTRAINT voice_transcript_segments_capture_segment_fkey
+        FOREIGN KEY (capture_segment_id) REFERENCES public.meeting_capture_segments(id) ON DELETE SET NULL;
+
+CREATE INDEX voice_transcript_segments_capture_segment_idx
+    ON public.voice_transcript_segments USING btree (capture_session_id, capture_segment_id)
+    WHERE (capture_segment_id IS NOT NULL);
+
 -- Preserve exact column list and order of memory_source.meeting_summary_inputs
 -- while allowing series template inheritance from capture_sessions.calendar_series_id
--- even when no per-meeting summary config override exists yet.
+-- and exposing effective transcript version metadata for Memory refresh.
 CREATE OR REPLACE VIEW memory_source.meeting_summary_inputs AS
 SELECT
     recording.*,
@@ -172,7 +204,44 @@ SELECT
         END
     ) AS summary_attendees,
     COALESCE(vs.custom_vocabulary, '[]'::jsonb) AS custom_vocabulary,
-    vs.summary_output_language AS summary_output_language
+    vs.summary_output_language AS summary_output_language,
+    COALESCE(rev.version, 0)::integer AS transcript_revision_version,
+    capture.retranscribe_count AS capture_retranscribe_count,
+    COALESCE(
+        (
+            SELECT COUNT(*)::integer
+            FROM public.meeting_capture_segments seg
+            WHERE seg.meeting_capture_session_id = capture.id
+              AND seg.status = 'finalized'
+        ),
+        0
+    )::integer AS continuation_segment_count,
+    NULLIF(
+        GREATEST(
+            COALESCE(rev.updated_at, 'epoch'::timestamptz),
+            COALESCE(capture.last_retranscribed_at, 'epoch'::timestamptz),
+            COALESCE(
+                (
+                    SELECT MAX(COALESCE(seg.ended_at, seg.updated_at))
+                    FROM public.meeting_capture_segments seg
+                    WHERE seg.meeting_capture_session_id = capture.id
+                      AND seg.status = 'finalized'
+                ),
+                'epoch'::timestamptz
+            ),
+            COALESCE(
+                (
+                    SELECT MAX(b.updated_at)
+                    FROM public.meeting_speaker_bindings b
+                    WHERE b.tenant_id = recording.tenant_id
+                      AND b.owner_actor_id = subject.represented_human_actor_id
+                      AND b.capture_session_id = recording.capture_id
+                ),
+                'epoch'::timestamptz
+            )
+        ),
+        'epoch'::timestamptz
+    ) AS effective_transcript_updated_at
 FROM memory_source.subject_recordings recording
 JOIN public.capture_sessions capture
   ON capture.id = recording.capture_id AND capture.tenant_id = recording.tenant_id
@@ -210,7 +279,8 @@ WHERE capture.quick_notes_state IS DISTINCT FROM 'pending'
    OR recording.ready_at <= now() - interval '12 minutes';
 
 -- +goose Down
-CREATE OR REPLACE VIEW memory_source.meeting_summary_inputs AS
+DROP VIEW memory_source.meeting_summary_inputs;
+CREATE VIEW memory_source.meeting_summary_inputs AS
 SELECT
     recording.*,
     account.generation_language AS output_language,
@@ -282,6 +352,11 @@ LEFT JOIN public.meeting_transcript_revisions rev
 WHERE capture.quick_notes_state IS DISTINCT FROM 'pending'
    OR recording.ready_at <= now() - interval '12 minutes';
 
+DROP INDEX IF EXISTS public.voice_transcript_segments_capture_segment_idx;
+ALTER TABLE public.voice_transcript_segments
+    DROP CONSTRAINT IF EXISTS voice_transcript_segments_capture_segment_fkey,
+    DROP COLUMN IF EXISTS capture_segment_id;
+
 DROP TABLE IF EXISTS public.meeting_capture_segments;
 DROP TABLE IF EXISTS public.meeting_pre_briefs;
 
@@ -291,14 +366,19 @@ DROP INDEX IF EXISTS public.capture_sessions_tenant_series_created_idx;
 ALTER TABLE public.capture_sessions
     DROP CONSTRAINT IF EXISTS capture_sessions_retranscribe_count_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_audio_deleted_no_error_check,
+    DROP CONSTRAINT IF EXISTS capture_sessions_audio_deleted_object_keys_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_audio_deletion_attempts_check,
+    DROP CONSTRAINT IF EXISTS capture_sessions_base_timeline_duration_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_calendar_series_id_check,
     DROP COLUMN IF EXISTS last_retranscribed_at,
     DROP COLUMN IF EXISTS retranscribe_count,
+    DROP COLUMN IF EXISTS audio_deleted_object_keys,
     DROP COLUMN IF EXISTS audio_deletion_attempts,
+    DROP COLUMN IF EXISTS audio_deletion_next_retry_at,
     DROP COLUMN IF EXISTS audio_deletion_failed_at,
     DROP COLUMN IF EXISTS audio_deletion_last_error,
     DROP COLUMN IF EXISTS audio_deleted_at,
+    DROP COLUMN IF EXISTS base_timeline_duration_ms,
     DROP COLUMN IF EXISTS calendar_series_id;
 
 ALTER TABLE public.meeting_series_template_defaults

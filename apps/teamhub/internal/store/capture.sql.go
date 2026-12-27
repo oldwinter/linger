@@ -74,7 +74,7 @@ UPDATE capture_sessions
 SET transcript_document_id=$2,transcript_document_version_id=$3,updated_at=clock_timestamp()
 WHERE id=$1 AND status='finalized'
   AND transcript_document_id IS NULL AND transcript_document_version_id IS NULL
-RETURNING id, tenant_id, room_id, created_by_actor_id, status, created_at, updated_at, transcript_start_offset_ms, transcript_end_offset_ms, document_id, document_version_id, transcript_document_id, transcript_document_version_id, voice_session_id, transcript_integrity_lost, source_audio_document_id, source_audio_document_version_id, transcript_recovered_at, requested_transcript_start_offset_ms, voice_completion_attempts, voice_completion_failed_at, voice_completion_failure_code, staging_deleted_at, stop_requested_at, materialize_requested_at, materialize_attempts, materialize_retry_at, transcript_recovery_status, transcript_recovery_progress_ms, transcript_recovery_total_ms, transcript_recovery_failures, transcript_recovery_failure_code, transcript_recovery_retry_at, hidden_at, quick_notes_state, quick_notes, quick_notes_memo_fused, calendar_series_id, audio_deleted_at, audio_deletion_last_error, audio_deletion_failed_at, audio_deletion_attempts, retranscribe_count, last_retranscribed_at
+RETURNING id, tenant_id, room_id, created_by_actor_id, status, created_at, updated_at, transcript_start_offset_ms, transcript_end_offset_ms, document_id, document_version_id, transcript_document_id, transcript_document_version_id, voice_session_id, transcript_integrity_lost, source_audio_document_id, source_audio_document_version_id, transcript_recovered_at, requested_transcript_start_offset_ms, voice_completion_attempts, voice_completion_failed_at, voice_completion_failure_code, staging_deleted_at, stop_requested_at, materialize_requested_at, materialize_attempts, materialize_retry_at, transcript_recovery_status, transcript_recovery_progress_ms, transcript_recovery_total_ms, transcript_recovery_failures, transcript_recovery_failure_code, transcript_recovery_retry_at, hidden_at, quick_notes_state, quick_notes, quick_notes_memo_fused, calendar_series_id, base_timeline_duration_ms, audio_deleted_at, audio_deletion_last_error, audio_deletion_failed_at, audio_deletion_next_retry_at, audio_deletion_attempts, audio_deleted_object_keys, retranscribe_count, last_retranscribed_at
 `
 
 type AttachCaptureTranscriptDocumentParams struct {
@@ -125,10 +125,13 @@ func (q *Queries) AttachCaptureTranscriptDocument(ctx context.Context, arg Attac
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.BaseTimelineDurationMs,
 		&i.AudioDeletedAt,
 		&i.AudioDeletionLastError,
 		&i.AudioDeletionFailedAt,
+		&i.AudioDeletionNextRetryAt,
 		&i.AudioDeletionAttempts,
+		&i.AudioDeletedObjectKeys,
 		&i.RetranscribeCount,
 		&i.LastRetranscribedAt,
 	)
@@ -136,7 +139,7 @@ func (q *Queries) AttachCaptureTranscriptDocument(ctx context.Context, arg Attac
 }
 
 const getCaptureSessionForAccount = `-- name: GetCaptureSessionForAccount :one
-SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_attempts, session.retranscribe_count, session.last_retranscribed_at
+SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at
 FROM capture_sessions session
 JOIN actors caller
   ON caller.tenant_id=session.tenant_id AND caller.account_id=$2 AND caller.kind='human'
@@ -195,10 +198,13 @@ func (q *Queries) GetCaptureSessionForAccount(ctx context.Context, arg GetCaptur
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.BaseTimelineDurationMs,
 		&i.AudioDeletedAt,
 		&i.AudioDeletionLastError,
 		&i.AudioDeletionFailedAt,
+		&i.AudioDeletionNextRetryAt,
 		&i.AudioDeletionAttempts,
+		&i.AudioDeletedObjectKeys,
 		&i.RetranscribeCount,
 		&i.LastRetranscribedAt,
 	)
@@ -242,7 +248,7 @@ func (q *Queries) GetCaptureTranscriptAcceptedOffset(ctx context.Context, id str
 }
 
 const getPendingCaptureQuickNotes = `-- name: GetPendingCaptureQuickNotes :one
-SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_attempts, session.retranscribe_count, session.last_retranscribed_at,
+SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at,
        coalesce(a.generation_language, '')::text AS output_language,
        coalesce(vs.custom_vocabulary, '[]'::jsonb)::jsonb AS custom_vocabulary,
        vs.summary_output_language AS summary_output_language
@@ -302,10 +308,13 @@ func (q *Queries) GetPendingCaptureQuickNotes(ctx context.Context, id string) (G
 		&i.CaptureSession.QuickNotes,
 		&i.CaptureSession.QuickNotesMemoFused,
 		&i.CaptureSession.CalendarSeriesID,
+		&i.CaptureSession.BaseTimelineDurationMs,
 		&i.CaptureSession.AudioDeletedAt,
 		&i.CaptureSession.AudioDeletionLastError,
 		&i.CaptureSession.AudioDeletionFailedAt,
+		&i.CaptureSession.AudioDeletionNextRetryAt,
 		&i.CaptureSession.AudioDeletionAttempts,
+		&i.CaptureSession.AudioDeletedObjectKeys,
 		&i.CaptureSession.RetranscribeCount,
 		&i.CaptureSession.LastRetranscribedAt,
 		&i.OutputLanguage,
@@ -363,7 +372,7 @@ func (q *Queries) LabelCaptureMeetingNotesMessage(ctx context.Context, arg Label
 }
 
 const listCaptureQuickNotesSpeech = `-- name: ListCaptureQuickNotesSpeech :many
-SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at FROM voice_transcript_segments segment
+SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at, segment.capture_segment_id FROM voice_transcript_segments segment
 JOIN capture_sessions capture ON capture.id=segment.capture_session_id
 WHERE capture.id=$1 AND segment.lane='live'
   AND segment.start_offset_ms >= capture.requested_transcript_start_offset_ms
@@ -400,6 +409,7 @@ func (q *Queries) ListCaptureQuickNotesSpeech(ctx context.Context, id string) ([
 			&i.SpeakerID,
 			&i.Seq,
 			&i.SupersededAt,
+			&i.CaptureSegmentID,
 		); err != nil {
 			return nil, err
 		}
@@ -412,7 +422,7 @@ func (q *Queries) ListCaptureQuickNotesSpeech(ctx context.Context, id string) ([
 }
 
 const listCaptureTranscriptSegments = `-- name: ListCaptureTranscriptSegments :many
-SELECT id, event_id, voice_session_id, capture_session_id, media_epoch, lane, start_offset_ms, end_offset_ms, text, normalized_text, kind, accepted_at, speaker_id, seq, superseded_at FROM voice_transcript_segments
+SELECT id, event_id, voice_session_id, capture_session_id, media_epoch, lane, start_offset_ms, end_offset_ms, text, normalized_text, kind, accepted_at, speaker_id, seq, superseded_at, capture_segment_id FROM voice_transcript_segments
 WHERE capture_session_id=$1::text AND superseded_at IS NULL
   AND start_offset_ms >= $2::bigint AND end_offset_ms <= $3::bigint
 ORDER BY start_offset_ms,end_offset_ms,id
@@ -451,6 +461,7 @@ func (q *Queries) ListCaptureTranscriptSegments(ctx context.Context, arg ListCap
 			&i.SpeakerID,
 			&i.Seq,
 			&i.SupersededAt,
+			&i.CaptureSegmentID,
 		); err != nil {
 			return nil, err
 		}
@@ -463,7 +474,7 @@ func (q *Queries) ListCaptureTranscriptSegments(ctx context.Context, arg ListCap
 }
 
 const listLiveKitCaptureCompletionSegments = `-- name: ListLiveKitCaptureCompletionSegments :many
-SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at FROM voice_transcript_segments segment
+SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at, segment.capture_segment_id FROM voice_transcript_segments segment
 JOIN capture_sessions session ON session.id=segment.capture_session_id
 WHERE session.id=$1 AND segment.superseded_at IS NULL
   AND segment.start_offset_ms >= session.requested_transcript_start_offset_ms
@@ -500,6 +511,7 @@ func (q *Queries) ListLiveKitCaptureCompletionSegments(ctx context.Context, id s
 			&i.SpeakerID,
 			&i.Seq,
 			&i.SupersededAt,
+			&i.CaptureSegmentID,
 		); err != nil {
 			return nil, err
 		}
