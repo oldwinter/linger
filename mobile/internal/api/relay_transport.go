@@ -326,6 +326,13 @@ func (c *Client) RouteDiagnostics() relaytransport.RouteDiagnostics {
 // Tailscale or Relay in Auto mode, upgrading seamlessly without disturbing the
 // active session if LAN is still unreachable.
 func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteDiagnostics, error) {
+	return c.TryLANUpgradeIf(ctx, nil)
+}
+
+// TryLANUpgradeIf probes Tier-1 LAN like TryLANUpgrade while fencing route
+// installation atomically under c.mu (and relayTransport.mu) against ctx
+// cancellation, client suspension, and an optional lock-free caller fence.
+func (c *Client) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (bool, relaytransport.RouteDiagnostics, error) {
 	c.mu.RLock()
 	primary := c.primaryURL
 	mode := c.mode
@@ -333,10 +340,17 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 	via := c.activeVia
 	prevEp := c.activeEndpoint
 	relayTr := c.relayTransport
+	suspended := c.suspended
 	onRouteChanged := c.onRouteChanged
 	onRouteEvent := c.onRouteEvent
 	c.mu.RUnlock()
 
+	if ctx.Err() != nil {
+		return false, c.RouteDiagnostics(), context.Cause(ctx)
+	}
+	if suspended || (canInstall != nil && !canInstall()) {
+		return false, c.RouteDiagnostics(), context.Canceled
+	}
 	if pref != relaytransport.RouteAuto {
 		return false, c.RouteDiagnostics(), nil
 	}
@@ -344,9 +358,13 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 		if relayTr == nil {
 			return false, c.RouteDiagnostics(), errors.New("api: relay transport is not configured")
 		}
-		upgraded, diag, err := relayTr.TryLANUpgrade(ctx)
+		upgraded, diag, err := relayTr.TryLANUpgradeIf(ctx, canInstall)
 		if upgraded {
 			c.mu.Lock()
+			if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
+				c.mu.Unlock()
+				return false, c.RouteDiagnostics(), context.Canceled
+			}
 			c.activeVia = "relay"
 			c.activeEndpoint = diag.ActiveEndpoint
 			if diag.RTTMs > 0 {
@@ -394,6 +412,10 @@ func (c *Client) TryLANUpgrade(ctx context.Context) (bool, relaytransport.RouteD
 		Timestamp:    now,
 	}
 	c.mu.Lock()
+	if ctx.Err() != nil || c.suspended || (canInstall != nil && !canInstall()) {
+		c.mu.Unlock()
+		return false, c.RouteDiagnostics(), context.Canceled
+	}
 	c.baseURL = primary
 	c.activeVia = "primary"
 	c.activeEndpoint = primary

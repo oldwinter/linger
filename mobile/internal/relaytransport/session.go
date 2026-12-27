@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	defaultHandshakeTimeout  = 10 * time.Second
-	defaultWriteTimeout      = 30 * time.Second
-	defaultKeepaliveInterval = 25 * time.Second
-	sendQueueDepth           = 256
+	defaultHandshakeTimeout   = 10 * time.Second
+	defaultWriteTimeout       = 30 * time.Second
+	keepalivePingWriteTimeout = 2 * time.Second
+	defaultKeepaliveInterval  = 25 * time.Second
+	sendQueueDepth            = 256
 )
 
 // HelloPayload is sent encrypted inside Noise_XK message 3 to either pair a
@@ -227,6 +228,10 @@ type Session struct {
 	urgent      chan []byte
 	keepaliveCh chan uint64
 	suspendCh   chan struct{}
+
+	// pingWriteMu fences bounded keepalive ping wire writes against SetSuspended(true).
+	// Strict acyclic lock order: Transport.mu -> Session.pingWriteMu -> Session.mu.
+	pingWriteMu sync.Mutex
 
 	mu               sync.Mutex
 	nextStreamID     uint32
@@ -502,6 +507,13 @@ func (s *Session) SetSuspended(suspended bool) {
 		}
 	}
 	s.mu.Unlock()
+	if suspended {
+		// Fence any in-flight bounded keepalive ping write that passed the
+		// (suspended, suspendGen) check just before SetSuspended(true) ran.
+		// s.mu is NOT held here, preserving strict lock order pingWriteMu -> s.mu.
+		s.pingWriteMu.Lock()
+		s.pingWriteMu.Unlock()
+	}
 	if !changed {
 		return
 	}
@@ -793,16 +805,32 @@ func (s *Session) writeLoop() {
 			}
 		}
 		if isPing {
+			s.pingWriteMu.Lock()
 			s.mu.Lock()
 			if s.closing || s.suspended || s.suspendGen != pingGen {
 				s.mu.Unlock()
+				s.pingWriteMu.Unlock()
 				continue
 			}
 			if s.pendingPingAt.IsZero() {
 				s.pendingPingAt = time.Now()
 			}
 			s.mu.Unlock()
-			plaintext = pingFrame
+			ciphertext, err := s.send.Encrypt(nil, nil, pingFrame)
+			if err != nil {
+				s.pingWriteMu.Unlock()
+				s.shutdown(fmt.Errorf("encrypt frame: %w", err))
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, keepalivePingWriteTimeout)
+			err = s.wire.Write(ctx, ciphertext)
+			cancel()
+			s.pingWriteMu.Unlock()
+			if err != nil {
+				s.shutdown(fmt.Errorf("write frame: %w", err))
+				return
+			}
+			continue
 		}
 		ciphertext, err := s.send.Encrypt(nil, nil, plaintext)
 		if err != nil {

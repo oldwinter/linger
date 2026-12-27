@@ -166,7 +166,9 @@ internal inline fun dispatchContent(
 }
 
 internal fun LingerUiState.canRefreshVoiceVisit(visit: WorkspaceVisit, activeRuntime: Long): Boolean {
-    if (!nativeCoreActive || workspaceBlocked || activeRuntime != visit.runtime) return false
+    if (!nativeCoreActive || restricted || workspaceBlocked || core.pairingEnded || activeRuntime != visit.runtime) {
+        return false
+    }
     val current = identityKey()
     val origin = visit.owner
     if (origin.demoMode || current.demoMode) return false
@@ -199,7 +201,7 @@ internal inline fun dispatchVoiceRefresh(
 ): ActionResponseDto {
     if (visit == null || !isLockedVoiceRefreshAction(type) || !canRefresh(visit)) return staleAction(id)
     val result = send(visit.request(type, payload, id))
-    return if (result.code != "WORKSPACE_CHANGED") result else staleAction(id)
+    return if (canRefresh(visit) && result.code != "WORKSPACE_CHANGED") result else staleAction(id)
 }
 
 internal inline fun dispatchTeardown(

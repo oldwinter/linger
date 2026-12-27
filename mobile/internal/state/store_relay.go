@@ -876,6 +876,10 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 // mode. It leaves the active session untouched if LAN is still unreachable and
 // reports whether an upgrade occurred.
 func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
+	return s.tryLANUpgrade(ctx, 0)
+}
+
+func (s *AppStore) tryLANUpgrade(ctx context.Context, expectedEpoch uint64) bool {
 	s.mu.RLock()
 	awaitingApproval := s.relayPendingCode != ""
 	locked := s.biometricLocked
@@ -883,6 +887,7 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	expired := s.phase == PhaseExpired
 	connGen := s.connGen
 	hostID := s.identityHostID
+	curEpoch := s.resumeEpoch
 	// Transport selection must remain available for identity revalidation.
 	client := s.client
 	ah, ok := s.cfg.ActiveHost()
@@ -890,6 +895,13 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 		ok = false
 	}
 	s.mu.RUnlock()
+	if expectedEpoch != 0 && curEpoch != expectedEpoch {
+		return false
+	}
+	targetEpoch := expectedEpoch
+	if targetEpoch == 0 {
+		targetEpoch = curEpoch
+	}
 	if awaitingApproval || locked || suspended || expired {
 		return false
 	}
@@ -904,7 +916,12 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	upgraded, diag, err := client.TryLANUpgrade(probeCtx)
+	canInstall := func() bool {
+		return probeCtx.Err() == nil &&
+			!s.suspendedAtomic.Load() &&
+			s.resumeEpochAtomic.Load() == targetEpoch
+	}
+	upgraded, diag, err := client.TryLANUpgradeIf(probeCtx, canInstall)
 	if err != nil {
 		if relaytransport.IsPhoneRevokedError(err) {
 			s.handleRelayRevoked(ah.ID, connGen, err)
@@ -915,7 +932,9 @@ func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
 		return false
 	}
 	s.mu.Lock()
-	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired || s.biometricLocked || s.suspended {
+	if s.connGen != connGen || s.client != client || s.phase == PhaseExpired ||
+		s.biometricLocked || s.suspended || s.resumeEpoch != targetEpoch ||
+		ctx.Err() != nil || probeCtx.Err() != nil {
 		s.mu.Unlock()
 		return false
 	}

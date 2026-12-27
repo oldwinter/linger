@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,5 +309,292 @@ func TestActiveVoiceLeaseRefreshAndEndAcrossBiometricLock(t *testing.T) {
 	}
 	if raw, dErr := rt.Dispatch(endWire); dErr == nil {
 		t.Fatalf("expected second endSession after lease close to fail closed while locked, got %s", string(raw))
+	}
+}
+
+func startVoiceProxyRuntime(
+	t *testing.T,
+	intercept func(w http.ResponseWriter, r *http.Request, next http.Handler),
+) (*Runtime, *testutil.FakeServer) {
+	t.Helper()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.ConfigureVoiceMedia(func(pol *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		tVal := true
+		pol.VoiceAvailable = &tVal
+		pol.VoiceMediaSupported = true
+		pol.LiveSupported = &tVal
+		pol.LiveEnabled = &tVal
+		st.LiveKitEndpoint = "wss://livekit.example.com"
+	})
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if intercept != nil {
+			intercept(w, r, srv.Server.Config.Handler)
+			return
+		}
+		srv.Server.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cfg, _ := json.Marshal(StartConfig{DataDir: t.TempDir(), CacheDir: t.TempDir(), Platform: "android"})
+	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Stop() })
+
+	loginPayload, _ := json.Marshal(map[string]any{
+		"url":              proxy.URL,
+		"email":            "alex@linger.dev",
+		"password":         "linger-pass",
+		"allow_plain_http": true,
+	})
+	loginReq, _ := json.Marshal(ActionRequest{ID: "r_login", Type: "auth.loginDirect", Payload: loginPayload})
+	if raw, dErr := rt.Dispatch(loginReq); dErr != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
+	}
+	return rt, srv
+}
+
+func TestVoiceRefreshTokenMidIODisconnectAndLeaseReplacementDiscardsStaleCredential(t *testing.T) {
+	var (
+		pauseCred atomic.Bool
+		entered   = make(chan struct{}, 2)
+		release   = make(chan struct{})
+	)
+	rt, srv := startVoiceProxyRuntime(t, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if pauseCred.Load() && r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/connection-credentials") {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		next.ServeHTTP(w, r)
+	})
+	roomID := srv.Rooms[0].ID
+	session := rt.Store().OutboxSession()
+
+	prepWire, _ := json.Marshal(map[string]any{
+		"id":                   "prep_f1",
+		"type":                 "voice.prepareSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+	})
+	rawPrep, err := rt.Dispatch(prepWire)
+	if err != nil {
+		t.Fatalf("voice.prepareSession: %v (%s)", err, string(rawPrep))
+	}
+	var prepResp struct {
+		Data struct {
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rawPrep, &prepResp); err != nil || prepResp.Data.SessionID == "" {
+		t.Fatalf("decode prepareSession: %v (%s)", err, string(rawPrep))
+	}
+	sess1ID := prepResp.Data.SessionID
+
+	// Lock workspace so refresh takes the activeVoiceLease fast-path.
+	if raw, dErr := rt.Dispatch([]byte(`{"id":"lock_f","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); dErr != nil {
+		t.Fatalf("lock: %v (%s)", dErr, string(raw))
+	}
+
+	// Sub-case 1: disconnect mid-refreshToken IO -> stale credential MUST be discarded!
+	pauseCred.Store(true)
+	refreshWire, _ := json.Marshal(map[string]any{
+		"id":                   "ref_mid_disconnect",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"session_id": sess1ID},
+	})
+	type dispRes struct {
+		raw []byte
+		err error
+	}
+	resCh := make(chan dispRes, 1)
+	go func() {
+		raw, dErr := rt.Dispatch(refreshWire)
+		resCh <- dispRes{raw: raw, err: dErr}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for refreshToken HTTP request")
+	}
+
+	// Disconnect host while refreshToken HTTP response is still blocked on the server.
+	if raw, dErr := rt.Dispatch([]byte(`{"id":"disc_f","type":"host.disconnect","payload":{}}`)); dErr != nil {
+		close(release)
+		t.Fatalf("host.disconnect: %v (%s)", dErr, string(raw))
+	}
+	close(release)
+
+	res := <-resCh
+	if res.err == nil || strings.Contains(string(res.raw), `"ok":true`) {
+		t.Fatalf("expected mid-IO disconnected voice.refreshToken to fail closed, got %s (%v)", string(res.raw), res.err)
+	}
+
+	// Sub-case 2: lease replaced mid-refreshToken IO -> stale credential MUST be discarded!
+	var (
+		pauseCred2 atomic.Bool
+		entered2   = make(chan struct{}, 2)
+		release2   = make(chan struct{})
+	)
+	rt2, srv2 := startVoiceProxyRuntime(t, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if pauseCred2.Load() && r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/connection-credentials") {
+			select {
+			case entered2 <- struct{}{}:
+			default:
+			}
+			<-release2
+		}
+		next.ServeHTTP(w, r)
+	})
+	room2 := srv2.Rooms[0].ID
+	sess2 := rt2.Store().OutboxSession()
+	prep2Wire, _ := json.Marshal(map[string]any{
+		"id":                   "prep_f2",
+		"type":                 "voice.prepareSession",
+		"workspace_scope":      sess2.Scope,
+		"workspace_generation": sess2.Generation,
+		"payload":              map[string]any{"room_id": room2, "purpose": "chat_live"},
+	})
+	rawPrep2, err := rt2.Dispatch(prep2Wire)
+	if err != nil {
+		t.Fatalf("voice.prepareSession 2: %v (%s)", err, string(rawPrep2))
+	}
+	var prepResp2 struct {
+		Data struct {
+			SessionID string `json:"session_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(rawPrep2, &prepResp2)
+	oldSessID := prepResp2.Data.SessionID
+
+	pauseCred2.Store(true)
+	refresh2Wire, _ := json.Marshal(map[string]any{
+		"id":                   "ref_mid_replace",
+		"type":                 "voice.refreshToken",
+		"workspace_scope":      sess2.Scope,
+		"workspace_generation": sess2.Generation,
+		"payload":              map[string]any{"session_id": oldSessID},
+	})
+	resCh2 := make(chan dispRes, 1)
+	go func() {
+		raw, dErr := rt2.Dispatch(refresh2Wire)
+		resCh2 <- dispRes{raw: raw, err: dErr}
+	}()
+
+	select {
+	case <-entered2:
+	case <-time.After(3 * time.Second):
+		close(release2)
+		t.Fatal("timed out waiting for second refreshToken HTTP request")
+	}
+
+	// Replace activeVoiceLease with a brand-new session while old refreshToken is in flight.
+	pauseCred2.Store(false)
+	rt2.setActiveVoiceLease("vs_replacement_lease", sess2.Scope, rt2.Store().Snapshot().ActiveHost.ID, sess2.Client)
+	close(release2)
+
+	res2 := <-resCh2
+	if res2.err == nil || strings.Contains(string(res2.raw), `"ok":true`) {
+		t.Fatalf("expected replaced-lease voice.refreshToken to fail closed, got %s (%v)", string(res2.raw), res2.err)
+	}
+}
+
+func TestVoicePrepareSessionMidIOBiometricLockInstallsZeroLeaseAndClosesOrphan(t *testing.T) {
+	var (
+		pauseCred atomic.Bool
+		entered   = make(chan struct{}, 2)
+		release   = make(chan struct{})
+	)
+	rt, srv := startVoiceProxyRuntime(t, func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if pauseCred.Load() && r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/connection-credentials") {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		next.ServeHTTP(w, r)
+	})
+	roomID := srv.Rooms[0].ID
+	session := rt.Store().OutboxSession()
+
+	pauseCred.Store(true)
+	prepWire, _ := json.Marshal(map[string]any{
+		"id":                   "prep_mid_lock",
+		"type":                 "voice.prepareSession",
+		"workspace_scope":      session.Scope,
+		"workspace_generation": session.Generation,
+		"payload":              map[string]any{"room_id": roomID, "purpose": "chat_live"},
+	})
+	type dispRes struct {
+		raw []byte
+		err error
+	}
+	resCh := make(chan dispRes, 1)
+	go func() {
+		raw, dErr := rt.Dispatch(prepWire)
+		resCh <- dispRes{raw: raw, err: dErr}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for prepareSession credential HTTP call")
+	}
+
+	// Biometric lock lands right in the middle of voice.prepareSession HTTP IO!
+	if raw, dErr := rt.Dispatch([]byte(`{"id":"lock_mid_prep","type":"lifecycle.setBiometricLocked","payload":{"locked":true}}`)); dErr != nil {
+		close(release)
+		t.Fatalf("setBiometricLocked(true): %v (%s)", dErr, string(raw))
+	}
+	close(release)
+
+	res := <-resCh
+	if res.err == nil || strings.Contains(string(res.raw), `"ok":true`) {
+		t.Fatalf("expected mid-prepare biometric lock to reject prepareSession, got %s (%v)", string(res.raw), res.err)
+	}
+
+	// Verify ZERO lease was installed (no empty-scope or leaked lease!).
+	rt.mu.RLock()
+	leakedLease := rt.activeVoice
+	rt.mu.RUnlock()
+	if leakedLease != nil {
+		t.Fatalf("expected activeVoice lease to be nil after mid-prepare lock, got %+v", leakedLease)
+	}
+
+	// Verify the orphaned server-side voice session was closed best-effort.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(srv.ClosedVoiceSessionIDs()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closed := srv.ClosedVoiceSessionIDs(); len(closed) == 0 {
+		t.Fatalf("expected orphaned voice session to be closed on server after mid-prepare lock")
+	}
+
+	// Verify unstamped requests are rejected structurally even if a defensive empty-scope check is exercised.
+	rt.setActiveVoiceLease("vs_empty_scope", "", "host-1", session.Client)
+	rt.mu.RLock()
+	emptyLease := rt.activeVoice
+	rt.mu.RUnlock()
+	if emptyLease != nil {
+		t.Fatalf("setActiveVoiceLease must refuse empty scope, got %+v", emptyLease)
+	}
+	unstampedRefresh := []byte(`{"id":"unstamped","type":"voice.refreshToken","payload":{"session_id":"vs_empty_scope"}}`)
+	if raw, dErr := rt.Dispatch(unstampedRefresh); dErr == nil {
+		t.Fatalf("expected unstamped voice.refreshToken while locked to fail closed, got %s", string(raw))
 	}
 }

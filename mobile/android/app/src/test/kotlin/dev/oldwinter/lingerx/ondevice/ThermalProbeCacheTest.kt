@@ -281,4 +281,46 @@ class ThermalProbeCacheTest {
         bgThread.join(1_000L)
         assertEquals("moderate", cache.get())
     }
+
+    @Test
+    fun `atomic CAS publication prevents mid-probe invalidate from resurrecting a stale snapshot`() {
+        val probeEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseFirstProbe = java.util.concurrent.CountDownLatch(1)
+        val probeCalls = AtomicInteger(0)
+        var clockMs = 1_000L
+
+        val cache = ThermalProbeCache(
+            ttlMs = 2_500L,
+            fallbackStatus = "nominal",
+            nowMs = { clockMs },
+            isMainThread = { false },
+            probe = {
+                val n = probeCalls.incrementAndGet()
+                if (n == 1) {
+                    probeEntered.countDown()
+                    releaseFirstProbe.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                    "stale_fair"
+                } else {
+                    "fresh_serious"
+                }
+            },
+        )
+
+        var firstResult: String? = null
+        val t1 = Thread { firstResult = cache.get() }
+        t1.start()
+        assertTrue("first probe did not start", probeEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Invalidate while probe #1 is in flight -> bumps CAS epoch and clears snapshot
+        cache.invalidate()
+        releaseFirstProbe.countDown()
+        t1.join(1_000L)
+        assertEquals("stale_fair", firstResult)
+
+        // Because invalidate() bumped epoch before probe #1 published, CAS MUST have rejected
+        // publishing "stale_fair"; next get() within TTL MUST probe fresh value ("fresh_serious")!
+        clockMs = 1_100L
+        assertEquals("fresh_serious", cache.get())
+        assertEquals(2, probeCalls.get())
+    }
 }

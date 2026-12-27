@@ -31,18 +31,27 @@ object LockScreenVoicePolicy {
         isBiometricLocked: Boolean = false,
         isRestricted: Boolean = false,
         activityStopped: Boolean = false,
+        safeVoiceLockFrameCommitted: Boolean = true,
     ): LockScreenWindowFlags {
         val show = shouldShowOverLockScreen(
             hasActiveVoiceCall = hasActiveVoiceCall,
             isVoiceScreenVisible = isVoiceScreenVisible,
             isBiometricLocked = isBiometricLocked,
             isRestricted = isRestricted,
-        )
+        ) && safeVoiceLockFrameCommitted
         return LockScreenWindowFlags(
             showWhenLocked = show,
             turnScreenOn = show && !activityStopped,
         )
     }
+
+    /**
+     * Fail-closed device Keyguard lock query: returns `true` (locked / redacted) if
+     * `KeyguardManager` is unavailable, returns `null`, or throws an exception. Returns
+     * `false` ONLY on a confirmed successful `isKeyguardLocked == false` read.
+     */
+    fun resolveKeyguardLocked(readLocked: () -> Boolean?): Boolean =
+        runCatching { readLocked() }.getOrNull() ?: true
 
     /**
      * When the device Keyguard is locked and the activity is shown over the lock screen,
@@ -85,6 +94,46 @@ object AppSuspendPolicy {
         biometricLockEnabled: Boolean,
         alreadyLocked: Boolean,
     ): Boolean = appInBackground && biometricLockEnabled && !alreadyLocked
+}
+
+/**
+ * Independent native biometric-lock synchronization tracker decoupled from prompt/unlock
+ * `lockGeneration` bumps. Ensures repeated `onStop -> onStart -> onStop` cycles during an
+ * active voice call never cancel the pending Go `lifecycle.setBiometricLocked(true)` dispatch
+ * and always reconcile native lock state whenever a background lock is unconfirmed.
+ */
+internal class NativeBiometricLockSyncTracker {
+    @Volatile
+    private var desiredLocked: Boolean = false
+
+    @Volatile
+    private var latestSeq: Long = 0L
+
+    @Volatile
+    private var confirmedLockedSeq: Long = 0L
+
+    @Synchronized
+    fun beginSync(locked: Boolean): Long {
+        desiredLocked = locked
+        latestSeq += 1L
+        if (!locked) {
+            confirmedLockedSeq = 0L
+        }
+        return latestSeq
+    }
+
+    fun shouldDispatch(seq: Long, locked: Boolean, currentUiLocked: Boolean): Boolean =
+        seq == latestSeq && desiredLocked == locked && currentUiLocked == locked
+
+    @Synchronized
+    fun markDispatched(seq: Long, locked: Boolean, ok: Boolean) {
+        if (ok && locked && seq == latestSeq && desiredLocked) {
+            confirmedLockedSeq = seq
+        }
+    }
+
+    fun needsBackgroundLockReconcile(): Boolean =
+        !desiredLocked || latestSeq == 0L || confirmedLockedSeq < latestSeq
 }
 
 /**
@@ -186,13 +235,16 @@ internal object LockedVoiceContinuationPolicy {
         if (hasObservedOwnerConflict(continuation.ownerKey, next)) {
             return LockedVoiceContinuationDecision.TEARDOWN
         }
-        if (next.core.biometricLocked) {
-            return LockedVoiceContinuationDecision.KEEP_WAITING
-        }
-        // Revoked/expired or disconnected host with no active verification tears down immediately,
-        // even on metadata-only snapshots.
+        // Terminal host/session invalidation (expired, revoked, disconnected, or unpaired)
+        // MUST tear down live audio immediately EVEN WHILE biometricLocked == true.
         if (next.core.pairingEnded && next.verifyingHost == null) {
             return LockedVoiceContinuationDecision.TEARDOWN
+        }
+        if (next.core.activeHost == null && next.verifyingHost == null) {
+            return LockedVoiceContinuationDecision.TEARDOWN
+        }
+        if (next.core.biometricLocked) {
+            return LockedVoiceContinuationDecision.KEEP_WAITING
         }
         if (!next.core.hasWorkspaceOwner()) {
             // WorkspaceSnapshot.merge clears core.activeHost and populates verifyingHost while
@@ -316,7 +368,14 @@ class VoiceCallNotificationCoordinator {
         )
         when (transition) {
             VoiceCallServiceTransition.START -> {
-                val candidateToken = activeServiceToken + 1L
+                // Preserve the active call's service token across same-call retry STARTs
+                // while the foreground service is already running, so a retry notify() failure
+                // never invalidates Mute/Speaker/End buttons on the still-visible notification.
+                val candidateToken = if (serviceRunning && activeServiceToken > 0L) {
+                    activeServiceToken
+                } else {
+                    activeServiceToken + 1L
+                }
                 if (onStart(normalized, candidateToken)) {
                     activeServiceToken = candidateToken
                     serviceRunning = true

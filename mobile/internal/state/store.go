@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -208,7 +209,10 @@ type AppStore struct {
 	recheckIdentity      bool
 	rechecking           chan struct{}
 	suspended            bool
+	suspendedAtomic      atomic.Bool
 	suspendSeq           uint64
+	resumeEpoch          uint64
+	resumeEpochAtomic    atomic.Uint64
 	suspendApplyMu       sync.Mutex
 	resumeCancel         context.CancelFunc
 	biometricLocked      bool
@@ -1189,10 +1193,18 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	)
 	s.mu.Lock()
 	s.suspended = suspended
+	s.suspendedAtomic.Store(suspended)
 	s.suspendSeq++
 	seq := s.suspendSeq
+	s.resumeEpoch++
+	epoch := s.resumeEpoch
+	s.resumeEpochAtomic.Store(epoch)
 	prevResumeCancel = s.resumeCancel
 	s.resumeCancel = nil
+	if prevResumeCancel != nil {
+		prevResumeCancel()
+		prevResumeCancel = nil
+	}
 	client := s.client
 	sessCtx := s.connSessionCtx
 	if suspended {
@@ -1230,9 +1242,6 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		s.setBiometricLockedLocked(true)
 	}
 	s.mu.Unlock()
-	if prevResumeCancel != nil {
-		prevResumeCancel()
-	}
 	if cancelBrowser != nil {
 		cancelBrowser()
 	}
@@ -1247,7 +1256,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	s.syncSuspendTargets()
 	if !suspended && resumeCtx != nil {
 		s.mu.RLock()
-		stillActive := !s.suspended && s.suspendSeq == seq && s.client == client && resumeCtx.Err() == nil
+		stillActive := !s.suspended && s.suspendSeq == seq && s.resumeEpoch == epoch && s.client == client && resumeCtx.Err() == nil
 		s.mu.RUnlock()
 		if stillActive {
 			s.onRoomOrgOnlineRecovered()
@@ -1256,12 +1265,12 @@ func (s *AppStore) SetSuspended(suspended bool) {
 					return
 				}
 				s.mu.RLock()
-				ok := !s.suspended && s.suspendSeq == seq && s.client == client
+				ok := !s.suspended && s.resumeEpoch == epoch && s.client == client
 				s.mu.RUnlock()
 				if !ok {
 					return
 				}
-				s.TryLANUpgrade(resumeCtx)
+				s.tryLANUpgrade(resumeCtx, epoch)
 			}()
 		}
 	}
@@ -1782,6 +1791,8 @@ func (s *AppStore) disconnectLocked() {
 	s.connectCancel = nil
 	resumeCancel := s.resumeCancel
 	s.resumeCancel = nil
+	s.resumeEpoch++
+	s.resumeEpochAtomic.Store(s.resumeEpoch)
 	sessionCancel := s.connSessionCancel
 	s.connSessionCancel = nil
 	s.connSessionCtx = nil

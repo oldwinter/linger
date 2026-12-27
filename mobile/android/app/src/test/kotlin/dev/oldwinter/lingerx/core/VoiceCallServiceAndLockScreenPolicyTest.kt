@@ -570,7 +570,7 @@ class VoiceCallServiceAndLockScreenPolicyTest {
                 "start:ok:1",
                 "start:retry_after_async_fail:2",
                 "update:fail:2",
-                "start:after_update_fail:3",
+                "start:after_update_fail:2",
                 "stop",
             ),
             calls,
@@ -880,6 +880,8 @@ class VoiceCallServiceAndLockScreenPolicyTest {
             core = CoreScopeDto(
                 biometricLocked = true,
                 workspaceVerified = false,
+                phase = "connected",
+                activeHost = host.copy(accountId = null),
             ),
         )
         assertEquals(
@@ -1403,5 +1405,461 @@ class VoiceCallServiceAndLockScreenPolicyTest {
         )
         assertFalse(coordinator.serviceRunning)
         assertEquals(listOf("start:1", "stop:after_notify_fail"), calls)
+    }
+
+    // --- Codex R2 Audit Regressions (A, B, C, D, E, F-Kotlin, H, I) ---
+
+    @Test
+    fun `A fail-closed keyguard read and safe-frame gate block showWhenLocked until safe voice frame commits`() {
+        // Missing KeyguardManager or exception fails closed to locked (true)
+        assertTrue(LockScreenVoicePolicy.resolveKeyguardLocked { null })
+        assertTrue(LockScreenVoicePolicy.resolveKeyguardLocked { throw SecurityException("binder error") })
+        assertTrue(LockScreenVoicePolicy.resolveKeyguardLocked { true })
+        // Only a confirmed false unlocks redaction
+        assertFalse(LockScreenVoicePolicy.resolveKeyguardLocked { false })
+
+        // Before Compose commits a safe Voice frame, showWhenLocked and turnScreenOn MUST stay false
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = false, turnScreenOn = false),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = false,
+                safeVoiceLockFrameCommitted = false,
+            ),
+        )
+        // Once Compose commits the safe redacted Voice frame, showWhenLocked enables cleanly
+        assertEquals(
+            LockScreenWindowFlags(showWhenLocked = true, turnScreenOn = true),
+            LockScreenVoicePolicy.resolveWindowFlags(
+                hasActiveVoiceCall = true,
+                isVoiceScreenVisible = true,
+                isBiometricLocked = false,
+                isRestricted = false,
+                activityStopped = false,
+                safeVoiceLockFrameCommitted = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `B stale biometric prompt generation captured at launch is rejected after stop-start bounce`() = runBlocking {
+        val lockGen = AtomicLong(1L)
+        val appInBackground = AtomicBoolean(false)
+        val unlockedCallbackCount = AtomicInteger(0)
+        val dispatched = mutableListOf<String>()
+        var uiState = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = true,
+                suspended = false,
+                prefs = AppPreferencesDto(biometricLock = true),
+            ),
+        )
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val controller = SettingsController(
+                scope = scope,
+                currentState = { uiState },
+                updateState = { transform -> uiState = transform(uiState) },
+                refresh = {},
+                showMessage = { _, _ -> },
+                strings = { "" },
+                onHostSwitched = {},
+                onSignedOut = {},
+                onBiometricUnlocked = { unlockedCallbackCount.incrementAndGet() },
+                dispatch = { type, payload ->
+                    dispatched += "$type:$payload"
+                    ActionResponseDto(ok = true)
+                },
+                ioDispatcher = Dispatchers.Unconfined,
+                hostGeneration = { lockGen.get() },
+                isAppInBackground = { appInBackground.get() },
+            )
+
+            // 1. Prompt launches at generation G1
+            val launchedPromptGeneration = lockGen.get()
+            assertEquals(1L, launchedPromptGeneration)
+
+            // 2. User presses Home (onStop bumps lockGen -> G2) and immediately returns (onStart clears background)
+            appInBackground.set(true)
+            lockGen.incrementAndGet()
+            appInBackground.set(false)
+
+            // 3. Stale BiometricPrompt success callback carrying G1 arrives in foreground -> MUST BE REJECTED!
+            controller.reportBiometricUnlocked(promptGeneration = launchedPromptGeneration)
+
+            assertTrue("biometricLocked must stay true on stale prompt generation", uiState.core.biometricLocked)
+            assertEquals(0, unlockedCallbackCount.get())
+            assertTrue("stale prompt must not dispatch native unlock", dispatched.isEmpty())
+
+            // 4. Fresh prompt launched at G2 while in foreground succeeds cleanly
+            controller.reportBiometricUnlocked(promptGeneration = lockGen.get())
+            assertFalse(uiState.core.biometricLocked)
+            assertEquals(1, unlockedCallbackCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `C native biometric lock sync tracker reconciles Go lock across stop-start-stop with active voice`() {
+        val tracker = NativeBiometricLockSyncTracker()
+
+        // 1. First onStop during active voice call queues native lock seq=1 (not yet confirmed)
+        assertTrue(tracker.needsBackgroundLockReconcile())
+        val seq1 = tracker.beginSync(locked = true)
+        assertEquals(1L, seq1)
+        assertTrue(tracker.shouldDispatch(seq1, locked = true, currentUiLocked = true))
+        assertTrue(tracker.needsBackgroundLockReconcile())
+
+        // 2. Quick onStart -> onStop while still UI-locked (alreadyLocked == true) and seq1 failed/unconfirmed:
+        // Tracker STILL reports needsBackgroundLockReconcile() == true so second onStop dispatches Go lock!
+        tracker.markDispatched(seq1, locked = true, ok = false)
+        assertTrue(tracker.needsBackgroundLockReconcile())
+
+        val seq2 = tracker.beginSync(locked = true)
+        assertEquals(2L, seq2)
+        // Old seq1 is now superseded, seq2 dispatches cleanly
+        assertFalse(tracker.shouldDispatch(seq1, locked = true, currentUiLocked = true))
+        assertTrue(tracker.shouldDispatch(seq2, locked = true, currentUiLocked = true))
+
+        // 3. Once Go confirms seq2, no redundant background lock reconcile is required
+        tracker.markDispatched(seq2, locked = true, ok = true)
+        assertFalse(tracker.needsBackgroundLockReconcile())
+
+        // 4. Explicit unlock clears confirmed lock so next onStop always re-dispatches
+        val unlockSeq = tracker.beginSync(locked = false)
+        assertEquals(3L, unlockSeq)
+        assertTrue(tracker.needsBackgroundLockReconcile())
+    }
+
+    @Test
+    fun `D terminal expired or disconnected snapshot tears down active voice immediately even while biometricLocked`() {
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "sess-term-1",
+            roomId = "room-1",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-1")
+        val ownerKey = WorkIdentityScopeKey(
+            nativeCoreActive = true,
+            demoMode = false,
+            hostId = "host-1",
+            tenantId = "tenant-1",
+            accountId = "acct-1",
+            actorId = "actor-1",
+            workspaceScope = "alpha",
+            workspaceGeneration = 7uL,
+            workspaceVerified = true,
+        )
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Studio",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+            ownerKey = ownerKey,
+        )
+        val liveVoice = VoiceLiveState(sessionId = "sess-term-1", phase = VoiceSessionPhase.CONNECTED)
+
+        // Normal locked connected snapshot keeps waiting
+        val lockedConnected = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                biometricLocked = true,
+                phase = "connected",
+                activeHost = host.copy(accountId = ""),
+                workspaceVerified = false,
+            ),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, lockedConnected, liveVoice),
+        )
+
+        // Terminal expired snapshot while still biometricLocked MUST TEARDOWN immediately!
+        val lockedExpired = lockedConnected.copy(
+            core = lockedConnected.core.copy(phase = "expired"),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, lockedExpired, liveVoice),
+        )
+
+        // Terminal disconnected snapshot while still biometricLocked MUST TEARDOWN immediately!
+        val lockedDisconnected = lockedConnected.copy(
+            core = lockedConnected.core.copy(phase = "disconnected"),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, lockedDisconnected, liveVoice),
+        )
+
+        // Active host gone while still biometricLocked MUST TEARDOWN immediately!
+        val lockedNoHost = lockedConnected.copy(
+            core = lockedConnected.core.copy(activeHost = null),
+        )
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, lockedNoHost, liveVoice),
+        )
+    }
+
+    @Test
+    fun `E Go biometric-redacted metadata snapshot keeps activeHost unblocked so locked end and refresh still work`() {
+        val session = VoicePreparedSessionDto(
+            allowed = true,
+            sessionId = "sess-redacted-1",
+            roomId = "room-1",
+            endpoint = "wss://livekit.example",
+            token = "tok",
+        )
+        val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+        val aliceId = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-alice"),
+        )
+        val unlockedOrigin = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                activeHost = host,
+                tenantId = "tenant-1",
+                phase = "connected",
+                online = true,
+                identity = aliceId,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+            ),
+            activeVoiceSession = session,
+        )
+        val originVisit = WorkspaceVisit(unlockedOrigin.identityKey(), runtime = 1L)
+        val continuation = LockedVoiceCallContinuation(
+            session = session,
+            roomId = "room-1",
+            callerName = "Studio",
+            agentId = "agent-1",
+            returnChat = AppRoute.RoomChat("room-1"),
+            ownerKey = unlockedOrigin.identityKey(),
+        )
+        val liveVoice = VoiceLiveState(sessionId = "sess-redacted-1", phase = VoiceSessionPhase.CONNECTED)
+
+        // Engage Android biometric lock locally
+        val localLocked = unlockedOrigin.withBiometricWorkspaceLock().copy(activeVoiceSession = null)
+
+        // Exact Go biometric-redacted metadata snapshot (store.go:598-608):
+        // activeHost.accountId scrubbed to "", identity=null, workspaceVerified=false, workspaceScope=null, phase="connected"
+        val goRedactedCore = CoreScopeDto(
+            activeHost = host.copy(accountId = ""),
+            phase = "connected",
+            online = true,
+            biometricLocked = true,
+            identity = null,
+            workspaceVerified = false,
+            workspaceScope = null,
+            workspaceGeneration = 8uL,
+        )
+        val merged = checkNotNull(
+            WorkspaceSnapshot(
+                resp = SnapshotResponseDto(
+                    ok = true,
+                    rev = 50,
+                    data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(goRedactedCore)),
+                ),
+                requested = localLocked.identityKey(),
+            ).merge(localLocked),
+        )
+
+        // Biometric redaction MUST NOT misclassify host-1 into verifyingHost or restricted!
+        assertNull("Go biometric redaction must not populate verifyingHost", merged.verifyingHost)
+        assertFalse("Go biometric redaction must not mark workspace restricted", merged.restricted)
+        assertEquals("host-1", merged.core.activeHost?.id)
+        assertTrue(merged.core.biometricLocked)
+
+        // Locked voice teardown, release, and token refresh MUST all stay enabled!
+        assertTrue("canReleaseVoice must remain true after Go locked snapshot", merged.canReleaseVoice(unlockedOrigin))
+        assertTrue("canTeardownVisit must remain true after Go locked snapshot", merged.canTeardownVisit(originVisit, 1L))
+        assertTrue("canRefreshVoiceVisit must remain true after Go locked snapshot", merged.canRefreshVoiceVisit(originVisit, 1L))
+        assertEquals(
+            LockedVoiceContinuationDecision.KEEP_WAITING,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, merged, liveVoice, metadataOnlySnapshot = true, roomsHydrated = false),
+        )
+
+        // Real pairingEnded (phase="expired") while locked MUST STILL TEARDOWN and block token refresh!
+        val goExpiredLocked = goRedactedCore.copy(phase = "expired")
+        val mergedExpired = checkNotNull(
+            WorkspaceSnapshot(
+                resp = SnapshotResponseDto(
+                    ok = true,
+                    rev = 51,
+                    data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(goExpiredLocked)),
+                ),
+                requested = merged.identityKey(),
+            ).merge(merged),
+        )
+        assertFalse("expired locked snapshot must block voice token refresh", mergedExpired.canRefreshVoiceVisit(originVisit, 1L))
+        assertEquals(
+            LockedVoiceContinuationDecision.TEARDOWN,
+            LockedVoiceContinuationPolicy.evaluateSnapshot(continuation, mergedExpired, liveVoice, metadataOnlySnapshot = true, roomsHydrated = false),
+        )
+    }
+
+    @Test
+    fun `F kotlin dispatchVoiceRefresh discards credential if lease invalidates during IO`() {
+        val host = HostProfileDto(id = "host-1", name = "Studio", tenantId = "tenant-1", accountId = "acct-alice")
+        val aliceId = CurrentIdentityDto(
+            actors = listOf(ActorDto(id = "actor-alice", tenantId = "tenant-1", kind = "human", displayName = "Alice")),
+            account = AccountRefDto(id = "acct-alice"),
+        )
+        val live = LingerUiState(
+            nativeCoreActive = true,
+            core = CoreScopeDto(
+                activeHost = host,
+                tenantId = "tenant-1",
+                phase = "connected",
+                identity = aliceId,
+                workspaceVerified = true,
+                workspaceScope = "alpha",
+                workspaceGeneration = 7uL,
+            ),
+        )
+        val origin = WorkspaceVisit(live.identityKey(), 1L)
+        var currentState = live.withBiometricWorkspaceLock()
+
+        val resp = dispatchVoiceRefresh(
+            visit = origin,
+            type = "voice.refreshToken",
+            payload = JsonObject(mapOf("session_id" to JsonPrimitive("vs_1"))),
+            id = "ref-post-io",
+            canRefresh = { currentState.canRefreshVoiceVisit(it, 1L) },
+            send = { req ->
+                // Simulate host expiry arriving while native voice.refreshToken IO is in flight
+                currentState = currentState.copy(core = currentState.core.copy(phase = "expired"))
+                ActionResponseDto(ok = true, id = req.id, data = JsonPrimitive("leaked-token"))
+            },
+        )
+        assertFalse("credential returned after mid-IO invalidation must be discarded", resp.ok)
+        assertEquals("STALE_SCOPE", resp.code)
+        assertNull(resp.data)
+    }
+
+    @Test
+    fun `H open voice content tap URI and matcher isolate Call A from Call B without deep-link collision`() {
+        val openUriA = VoiceCallServicePolicy.buildActionUri("open", 1L, "sess_call_A")
+        val openUriB = VoiceCallServicePolicy.buildActionUri("open", 2L, "sess_call_B")
+        assertTrue(openUriA.startsWith("${VoiceCallForegroundService.VOICE_CALL_URI_SCHEME}://open/"))
+        assertNotEquals(openUriA, openUriB)
+
+        val reqA = VoiceCallServicePolicy.scopedRequestCode(4311, 1L, "sess_call_A")
+        val reqB = VoiceCallServicePolicy.scopedRequestCode(4311, 2L, "sess_call_B")
+        assertNotEquals(reqA, reqB)
+
+        // Call B active -> stale Call A content tap does NOT match, valid Call B tap matches
+        assertFalse(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = 2L,
+                activeSessionId = "sess_call_B",
+                incomingToken = 1L,
+                incomingSessionId = "sess_call_A",
+            ),
+        )
+        assertTrue(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = 2L,
+                activeSessionId = "sess_call_B",
+                incomingToken = 2L,
+                incomingSessionId = "sess_call_B",
+            ),
+        )
+    }
+
+    @Test
+    fun `I failed notify retry preserves activeServiceToken so visible token-1 controls stay live`() {
+        val coordinator = VoiceCallNotificationCoordinator()
+        val activeState = VoiceCallNotificationState(
+            active = true,
+            sessionId = "sess_retry_keep_tok",
+            callerName = "Ops Bridge",
+            muted = false,
+            speakerOn = true,
+            connected = true,
+        )
+
+        // 1. Initial START succeeds with token = 1
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(activeState, onStart = { _, _ -> true }, onUpdate = { _, _ -> true }, onStop = {}),
+        )
+        assertEquals(1L, coordinator.activeServiceToken)
+        assertTrue(coordinator.serviceRunning)
+
+        // 2. UPDATE notify() fails -> committed state cleared, serviceRunning stays true, token stays 1
+        assertEquals(
+            VoiceCallServiceTransition.UPDATE,
+            coordinator.reconcile(
+                activeState.copy(muted = true),
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> false },
+                onStop = {},
+            ),
+        )
+        assertNull(coordinator.lastCommittedState)
+        assertTrue(coordinator.serviceRunning)
+        assertEquals(1L, coordinator.activeServiceToken)
+
+        // 3. Retry START ALSO fails -> activeServiceToken MUST STAY 1 so visible notification buttons never break!
+        var seenRetryFailToken = -1L
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                activeState.copy(muted = true),
+                onStart = { _, tok -> seenRetryFailToken = tok; false },
+                onUpdate = { _, _ -> true },
+                onStop = {},
+            ),
+        )
+        assertEquals(1L, seenRetryFailToken)
+        assertEquals(1L, coordinator.activeServiceToken)
+        assertTrue(coordinator.serviceRunning)
+        assertTrue(
+            VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = coordinator.activeServiceToken,
+                activeSessionId = "sess_retry_keep_tok",
+                incomingToken = 1L,
+                incomingSessionId = "sess_retry_keep_tok",
+            ),
+        )
+
+        // 4. Subsequent retry START succeeds with same token 1, then STOP cleanly shuts down
+        var seenRetryOkToken = -1L
+        assertEquals(
+            VoiceCallServiceTransition.START,
+            coordinator.reconcile(
+                activeState.copy(muted = true),
+                onStart = { _, tok -> seenRetryOkToken = tok; true },
+                onUpdate = { _, _ -> true },
+                onStop = {},
+            ),
+        )
+        assertEquals(1L, seenRetryOkToken)
+        assertEquals(activeState.copy(muted = true), coordinator.lastCommittedState)
+
+        var stopped = false
+        assertEquals(
+            VoiceCallServiceTransition.STOP,
+            coordinator.reconcile(
+                VoiceCallNotificationState(active = false),
+                onStart = { _, _ -> true },
+                onUpdate = { _, _ -> true },
+                onStop = { stopped = true },
+            ),
+        )
+        assertTrue(stopped)
+        assertFalse(coordinator.serviceRunning)
     }
 }

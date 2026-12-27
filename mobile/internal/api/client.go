@@ -279,6 +279,7 @@ type Client struct {
 
 	transport      *http.Transport
 	relayTransport *relaytransport.Transport
+	suspended      bool
 	suspendMu      sync.Mutex
 	http           *http.Client
 	sseHTTP        *http.Client
@@ -544,10 +545,11 @@ func (c *Client) SetSuspended(suspended bool) {
 	}
 	c.suspendMu.Lock()
 	defer c.suspendMu.Unlock()
-	c.mu.RLock()
+	c.mu.Lock()
+	c.suspended = suspended
 	relayTr := c.relayTransport
 	httpTr := c.transport
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if relayTr != nil {
 		relayTr.SetSuspended(suspended)
 	}

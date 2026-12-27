@@ -1,16 +1,17 @@
 package dev.oldwinter.lingerx.ondevice
 
 import android.os.Looper
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Thread-safe monotonic TTL cache for thermal/hardware status probes invoked from
  * high-frequency per-token inference HUD callbacks.
  *
  * Prevents repeated binder IPC and `/proc`/`/sys` filesystem reads on every generated token,
- * serves cache hits and Main-thread reads completely lock-free via an immutable `@Volatile`
- * snapshot (never blocking the UI thread behind a slow background sysfs probe), and falls
- * back gracefully on I/O errors.
+ * serves cache hits and Main-thread reads completely lock-free via an immutable
+ * [AtomicReference] snapshot (never blocking the UI thread behind a slow background sysfs
+ * probe), publishes updates atomically via CAS so concurrent [invalidate] can never be
+ * overwritten by a stale probe, and falls back gracefully on I/O errors.
  */
 class ThermalProbeCache(
     private val ttlMs: Long = DEFAULT_TTL_MS,
@@ -26,16 +27,17 @@ class ThermalProbeCache(
         val probedAtMs: Long,
     )
 
+    private data class VersionedSnapshot(
+        val epoch: Long,
+        val snapshot: CachedThermalSnapshot?,
+    )
+
     private val lock = Any()
-
-    @Volatile
-    private var latestSnapshot: CachedThermalSnapshot? = null
-
-    private val invalidationEpoch = AtomicLong(0L)
+    private val state = AtomicReference(VersionedSnapshot(epoch = 0L, snapshot = null))
 
     fun get(): String {
         val safeTtl = ttlMs.coerceAtLeast(0L)
-        val snap = latestSnapshot
+        val snap = state.get().snapshot
         val now = nowMs()
         if (snap != null && (now - snap.probedAtMs) in 0L until safeTtl) {
             return snap.status
@@ -46,29 +48,36 @@ class ThermalProbeCache(
             return snap?.status ?: fallbackStatus
         }
         synchronized(lock) {
-            val current = latestSnapshot
+            val observed = state.get()
+            val current = observed.snapshot
             val refreshedNow = nowMs()
             if (current != null && (refreshedNow - current.probedAtMs) in 0L until safeTtl) {
                 return current.status
             }
-            val epochBeforeProbe = invalidationEpoch.get()
             val measured = runCatching { probe().trim() }
                 .getOrNull()
                 ?.takeIf { it.isNotEmpty() }
             val resolved = measured ?: current?.status ?: fallbackStatus
-            if (invalidationEpoch.get() == epochBeforeProbe) {
-                latestSnapshot = CachedThermalSnapshot(
+            val updated = VersionedSnapshot(
+                epoch = observed.epoch,
+                snapshot = CachedThermalSnapshot(
                     status = resolved,
                     probedAtMs = refreshedNow,
-                )
-            }
+                ),
+            )
+            // Atomic CAS ensures an invalidate() racing between probe() and publish never
+            // resurrects a stale pre-invalidation snapshot.
+            state.compareAndSet(observed, updated)
             return resolved
         }
     }
 
     fun invalidate() {
-        invalidationEpoch.incrementAndGet()
-        latestSnapshot = null
+        while (true) {
+            val cur = state.get()
+            val next = VersionedSnapshot(epoch = cur.epoch + 1L, snapshot = null)
+            if (state.compareAndSet(cur, next)) return
+        }
     }
 
     companion object {

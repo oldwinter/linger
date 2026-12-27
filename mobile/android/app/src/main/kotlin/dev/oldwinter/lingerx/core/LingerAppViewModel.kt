@@ -280,6 +280,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val _lockedVoiceContinuation = MutableStateFlow<LockedVoiceCallContinuation?>(null)
     private val _voiceNotifRetryEpoch = MutableStateFlow(0L)
     private val voiceNotifCoordinator = VoiceCallNotificationCoordinator()
+    private val nativeBiometricLockTracker = NativeBiometricLockSyncTracker()
+
+    fun currentBiometricPromptGeneration(): Long = lockGeneration.get()
+
+    fun handleOpenVoiceNotificationTap(serviceToken: Long, sessionId: String): Boolean {
+        val state = _uiState.value
+        val voice = voiceController.state.value
+        if (!isVoiceCallActive(state, voice)) return false
+        if (!VoiceCallServicePolicy.matchesActiveCallAction(
+                activeToken = voiceNotifCoordinator.activeServiceToken,
+                activeSessionId = activeCallSessionId(state, voice),
+                incomingToken = serviceToken,
+                incomingSessionId = sessionId,
+            )
+        ) return false
+        if (state.minimizedVoice != null) {
+            resumeVoice()
+        }
+        return true
+    }
 
     internal fun isVoiceCallActive(
         ui: LingerUiState = _uiState.value,
@@ -418,6 +438,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             voiceClient.endCall()
         },
         onBiometricUnlocked = {
+            nativeBiometricLockTracker.beginSync(locked = false)
             val cont = _lockedVoiceContinuation.value
             if (cont != null && _uiState.value.core.demoMode) {
                 val voice = voiceController.state.value
@@ -956,17 +977,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val activeLockedCont = _lockedVoiceContinuation.value
                 val roomsHydrated = !read.metadataOnly && "rooms" in resp.data
                 val lockedContSettled = activeLockedCont != null && (
-                    next.core.demoMode || next.workspaceBlocked ||
+                    next.core.demoMode ||
+                        next.workspaceBlocked ||
+                        (next.core.pairingEnded && next.verifyingHost == null) ||
+                        (next.core.activeHost == null && next.verifyingHost == null) ||
                         !LockedVoiceContinuationPolicy.matchesOriginalOwner(
                             activeLockedCont.ownerKey,
                             next.identityKey(),
                         ).takeIf { next.core.identity != null }.let { it ?: true } ||
                         (!next.core.biometricLocked && (
-                            (next.core.pairingEnded && next.verifyingHost == null) ||
-                                (next.core.activeHost == null && next.verifyingHost == null) ||
-                                (next.core.hasWorkspaceOwner() &&
-                                    ((roomsHydrated && next.core.identity != null) ||
-                                        (next.core.identity == null && (!next.core.online || next.core.offlineViewingCache))))
+                            next.core.hasWorkspaceOwner() &&
+                                ((roomsHydrated && next.core.identity != null) ||
+                                    (next.core.identity == null && (!next.core.online || next.core.offlineViewingCache)))
                             ))
                     )
                 if (changed || lostVoice || locking || isolating || lockedContSettled) {
@@ -3291,6 +3313,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 if (_uiState.value.nativeCoreActive) syncBiometricLocked(true)
+            } else if (appInBackground && state.core.prefs.biometricLock && _uiState.value.nativeCoreActive &&
+                (fromLifecycleEdge || nativeBiometricLockTracker.needsBackgroundLockReconcile())
+            ) {
+                // Even if UI was already biometricLocked (e.g. rapid stop -> start -> stop while
+                // voice call stays active), unconditionally reconcile native Go lock state.
+                syncBiometricLocked(true)
             }
             if (wasSuspended) {
                 _uiState.update { it.suspendForBackground(false) }
@@ -3303,11 +3331,20 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun syncBiometricLocked(locked: Boolean) {
-        val generation = lockGeneration.get()
+        val syncSeq = nativeBiometricLockTracker.beginSync(locked)
         viewModelScope.launch(Dispatchers.IO) {
             synchronized(snapshotLock) {
-                if (generation != lockGeneration.get() || _uiState.value.core.biometricLocked != locked) return@launch
-                CoreBridge.dispatch("lifecycle.setBiometricLocked", buildJsonObject { put("locked", locked) })
+                if (!nativeBiometricLockTracker.shouldDispatch(
+                        seq = syncSeq,
+                        locked = locked,
+                        currentUiLocked = _uiState.value.core.biometricLocked,
+                    )
+                ) return@launch
+                val resp = CoreBridge.dispatch(
+                    "lifecycle.setBiometricLocked",
+                    buildJsonObject { put("locked", locked) },
+                )
+                nativeBiometricLockTracker.markDispatched(syncSeq, locked, resp.ok)
             }
         }
     }

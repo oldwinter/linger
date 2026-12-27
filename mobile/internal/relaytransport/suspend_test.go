@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -505,5 +507,394 @@ func TestSessionSetSuspendedConcurrentPingIfGenerationNeverEmitsAfterSuspend(t *
 	}
 	if err := sess.Err(); err != nil {
 		t.Fatalf("session closed unexpectedly after suspend storm: %v", err)
+	}
+}
+
+type blockingPingWire struct {
+	Wire
+	armBlocking     atomic.Bool
+	suspendReturned atomic.Bool
+	postSuspendCnt  atomic.Int32
+	writeEntered    chan struct{}
+	releaseWrite    chan struct{}
+	enterOnce       sync.Once
+}
+
+func (w *blockingPingWire) Write(ctx context.Context, msg []byte) error {
+	if w.suspendReturned.Load() {
+		w.postSuspendCnt.Add(1)
+	}
+	if w.armBlocking.Load() {
+		var blocked bool
+		w.enterOnce.Do(func() {
+			blocked = true
+			close(w.writeEntered)
+		})
+		if blocked {
+			select {
+			case <-w.releaseWrite:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}
+	}
+	return w.Wire.Write(ctx, msg)
+}
+
+func TestSessionSetSuspendedFencesInFlightPingWireWrite(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawClientWire, srvWire := newInMemoryWirePair()
+	bw := &blockingPingWire{
+		Wire:         rawClientWire,
+		writeEntered: make(chan struct{}),
+		releaseWrite: make(chan struct{}),
+	}
+
+	type serverResult struct {
+		recv *noise.CipherState
+		send *noise.CipherState
+		err  error
+	}
+	resCh := make(chan serverResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hs, hErr := noise.NewHandshakeState(noise.Config{
+			CipherSuite:   CipherSuite,
+			Pattern:       noise.HandshakeXK,
+			Initiator:     false,
+			Prologue:      Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{Private: hostKey.Private, Public: hostKey.Public},
+		})
+		if hErr != nil {
+			resCh <- serverResult{err: hErr}
+			return
+		}
+		first, rErr := srvWire.Read(ctx)
+		if rErr != nil {
+			resCh <- serverResult{err: rErr}
+			return
+		}
+		if _, _, _, rErr = hs.ReadMessage(nil, first); rErr != nil {
+			resCh <- serverResult{err: rErr}
+			return
+		}
+		second, _, _, wErr := hs.WriteMessage(nil, nil)
+		if wErr != nil {
+			resCh <- serverResult{err: wErr}
+			return
+		}
+		if wErr = srvWire.Write(ctx, second); wErr != nil {
+			resCh <- serverResult{err: wErr}
+			return
+		}
+		third, rErr := srvWire.Read(ctx)
+		if rErr != nil {
+			resCh <- serverResult{err: rErr}
+			return
+		}
+		_, rCipher, sCipher, rErr := hs.ReadMessage(nil, third)
+		if rErr != nil {
+			resCh <- serverResult{err: rErr}
+			return
+		}
+		welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_fence"})
+		welcomeCT, _ := sCipher.Encrypt(nil, nil, welcomeRaw)
+		_ = srvWire.Write(ctx, welcomeCT)
+		resCh <- serverResult{recv: rCipher, send: sCipher}
+	}()
+
+	sess, err := Dial(context.Background(), DialConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Wire:              bw,
+		KeepaliveInterval: 15 * time.Millisecond,
+		KeepaliveTimeout:  500 * time.Millisecond,
+	})
+	if err != nil {
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("Dial: %v", err)
+	}
+	res := <-resCh
+	if res.err != nil {
+		_ = sess.Close()
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("server handshake: %v", res.err)
+	}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			ct, rErr := srvWire.Read(context.Background())
+			if rErr != nil {
+				return
+			}
+			if _, dErr := res.recv.Decrypt(nil, nil, ct); dErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		srvWire.Close(CloseNormal, "")
+		_ = sess.Close()
+		<-srvDone
+	}()
+
+	// Arm blocking on the next keepalive ping write and wait until writeLoop is mid-wire.Write.
+	bw.armBlocking.Store(true)
+	select {
+	case <-bw.writeEntered:
+	case <-time.After(1 * time.Second):
+		close(bw.releaseWrite)
+		t.Fatal("timed out waiting for keepalive ping wire.Write to enter")
+	}
+
+	// Call SetSuspended(true) concurrently: it MUST fence and wait until the in-flight
+	// bounded ping write finishes before returning!
+	suspendDone := make(chan struct{})
+	go func() {
+		sess.SetSuspended(true)
+		bw.suspendReturned.Store(true)
+		close(suspendDone)
+	}()
+
+	select {
+	case <-suspendDone:
+		close(bw.releaseWrite)
+		t.Fatal("SetSuspended(true) returned before in-flight keepalive ping wire.Write completed")
+	case <-time.After(40 * time.Millisecond):
+		// Expected: SetSuspended(true) is properly fenced on pingWriteMu.
+	}
+
+	// Release the in-flight ping write -> SetSuspended(true) must now return promptly.
+	close(bw.releaseWrite)
+	select {
+	case <-suspendDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("SetSuspended(true) did not return after in-flight ping write completed")
+	}
+
+	// After SetSuspended(true) returns, ZERO wire writes may occur across multiple keepalive intervals.
+	time.Sleep(80 * time.Millisecond)
+	if got := bw.postSuspendCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 post-suspend ping wire writes, got %d", got)
+	}
+}
+
+func TestSessionCloseUnblocksBlockedKeepalivePingWriteWithoutDeadlock(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawClientWire, srvWire := newInMemoryWirePair()
+	bw := &blockingPingWire{
+		Wire:         rawClientWire,
+		writeEntered: make(chan struct{}),
+		releaseWrite: make(chan struct{}),
+	}
+
+	resCh := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hs, hErr := noise.NewHandshakeState(noise.Config{
+			CipherSuite:   CipherSuite,
+			Pattern:       noise.HandshakeXK,
+			Initiator:     false,
+			Prologue:      Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{Private: hostKey.Private, Public: hostKey.Public},
+		})
+		if hErr != nil {
+			resCh <- hErr
+			return
+		}
+		first, rErr := srvWire.Read(ctx)
+		if rErr != nil {
+			resCh <- rErr
+			return
+		}
+		if _, _, _, rErr = hs.ReadMessage(nil, first); rErr != nil {
+			resCh <- rErr
+			return
+		}
+		second, _, _, wErr := hs.WriteMessage(nil, nil)
+		if wErr != nil {
+			resCh <- wErr
+			return
+		}
+		if wErr = srvWire.Write(ctx, second); wErr != nil {
+			resCh <- wErr
+			return
+		}
+		third, rErr := srvWire.Read(ctx)
+		if rErr != nil {
+			resCh <- rErr
+			return
+		}
+		_, _, sCipher, rErr := hs.ReadMessage(nil, third)
+		if rErr != nil {
+			resCh <- rErr
+			return
+		}
+		welcomeRaw, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_close_fence"})
+		welcomeCT, _ := sCipher.Encrypt(nil, nil, welcomeRaw)
+		_ = srvWire.Write(ctx, welcomeCT)
+		resCh <- nil
+	}()
+
+	sess, err := Dial(context.Background(), DialConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Wire:              bw,
+		KeepaliveInterval: 15 * time.Millisecond,
+		KeepaliveTimeout:  500 * time.Millisecond,
+	})
+	if err != nil {
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("Dial: %v", err)
+	}
+	if hErr := <-resCh; hErr != nil {
+		_ = sess.Close()
+		srvWire.Close(CloseNormal, "")
+		t.Fatalf("server handshake: %v", hErr)
+	}
+
+	bw.armBlocking.Store(true)
+	select {
+	case <-bw.writeEntered:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for blocked ping write")
+	}
+
+	// Start SetSuspended(true) (waiting on pingWriteMu) AND concurrently Close():
+	// Close cancels s.ctx, unblocking wire.Write so both Close and SetSuspended finish promptly!
+	suspendDone := make(chan struct{})
+	go func() {
+		sess.SetSuspended(true)
+		close(suspendDone)
+	}()
+	closeDone := make(chan struct{})
+	go func() {
+		srvWire.Close(CloseNormal, "")
+		_ = sess.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() deadlocked while keepalive ping write was blocked")
+	}
+	select {
+	case <-suspendDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetSuspended(true) deadlocked while Close() unblocked ping write")
+	}
+}
+
+func TestTransportTryLANUpgradeIfFencedAgainstSuspendAndEpochChange(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	relayGW := &mockGatewayServer{key: hostKey, handler: okHandler}
+	relaySrv := relayGW.start(t)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	lanGW := &mockGatewayServer{key: hostKey, handler: okHandler}
+	rawLANSrv := lanGW.start(t)
+
+	var (
+		blockLAN atomic.Bool
+		lanHit   = make(chan struct{}, 2)
+		release  = make(chan struct{})
+	)
+	lanProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockLAN.Load() {
+			select {
+			case lanHit <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		rawLANSrv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer lanProxy.Close()
+	lanWS := "ws" + strings.TrimPrefix(lanProxy.URL, "http")
+
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayWS},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	if _, err := tr.EnsureConnected(context.Background()); err != nil {
+		t.Fatalf("EnsureConnected relay: %v", err)
+	}
+	relaySessBefore := tr.Session()
+	tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+
+	var epoch atomic.Uint64
+	epoch.Store(1)
+	blockLAN.Store(true)
+
+	type upgradeRes struct {
+		upgraded bool
+		err      error
+	}
+	done := make(chan upgradeRes, 1)
+	go func() {
+		u, _, uErr := tr.TryLANUpgradeIf(context.Background(), func() bool {
+			return epoch.Load() == 1
+		})
+		done <- upgradeRes{upgraded: u, err: uErr}
+	}()
+
+	select {
+	case <-lanHit:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for LAN Noise dial")
+	}
+
+	// Simulate suspend -> resume (epoch advances 1 -> 2, Transport ends unsuspended).
+	tr.SetSuspended(true)
+	epoch.Store(2)
+	tr.SetSuspended(false)
+	close(release)
+
+	got := <-done
+	if got.upgraded {
+		t.Fatalf("expected superseded Noise_XK TryLANUpgradeIf to abort installation, got upgraded=true err=%v", got.err)
+	}
+	if tier, _ := tr.ActiveRoute(); tier != RouteRelay {
+		t.Fatalf("expected Transport to remain on Relay after aborted LAN upgrade, got %q", tier)
+	}
+	if tr.Session() != relaySessBefore {
+		t.Fatalf("expected original Relay session to remain installed after aborted LAN upgrade")
 	}
 }

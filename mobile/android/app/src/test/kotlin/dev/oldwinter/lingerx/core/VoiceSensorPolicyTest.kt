@@ -506,4 +506,62 @@ class VoiceSensorPolicyTest {
         // Teardown reports no restore needed because AudioManager was never mutated
         assertFalse(guard.onTeardown())
     }
+
+    // --- Finding J: Platform-specific complete pre-call AudioManager snapshot ---
+
+    @Test
+    fun `pre-call audio snapshot requires both mode and speakerphone on API below 31 and blocks partial capture`() {
+        // API < 31 (e.g. API 29 / 30): partial capture (mode != null, speaker == null) MUST return false!
+        assertFalse(
+            VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 29,
+                savedAudioMode = 0,
+                savedSpeakerphoneOn = null,
+            ),
+        )
+        assertFalse(
+            VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 30,
+                savedAudioMode = null,
+                savedSpeakerphoneOn = false,
+            ),
+        )
+        assertTrue(
+            VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 30,
+                savedAudioMode = 0,
+                savedSpeakerphoneOn = false,
+            ),
+        )
+
+        // API 31+: audioMode alone suffices because communication device routing does not read legacy speaker flag
+        assertTrue(
+            VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 31,
+                savedAudioMode = 0,
+                savedSpeakerphoneOn = null,
+            ),
+        )
+        assertFalse(
+            VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 31,
+                savedAudioMode = null,
+                savedSpeakerphoneOn = true,
+            ),
+        )
+
+        // Feeding partial API-29 capture result into VoiceAudioRoutingGuard blocks all AudioManager mutations
+        val guard = VoiceAudioRoutingGuard(initialSpeakerOn = true)
+        guard.onRoomAttached(
+            capturedPreCallState = VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+                sdkInt = 29,
+                savedAudioMode = 0,
+                savedSpeakerphoneOn = null,
+            ),
+        )
+        assertFalse(guard.canMutateAudioManager())
+        assertNull(guard.onRoomConnected())
+        assertNull(guard.onProximityOverrideChanged(forceEarpiece = true))
+        assertFalse(guard.audioRoutingMutated)
+    }
 }

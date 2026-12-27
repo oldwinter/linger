@@ -621,11 +621,19 @@ func (t *Transport) ProbeAndSelect(ctx context.Context) (tier, endpoint string, 
 // RouteTransitionUpgrade event; if LAN is still unreachable, the live
 // Tailscale/Relay session remains untouched.
 func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, error) {
+	return t.TryLANUpgradeIf(ctx, nil)
+}
+
+// TryLANUpgradeIf is like TryLANUpgrade but also fences route installation
+// atomically under t.mu against a lock-free caller predicate (e.g. AppStore
+// resume epoch) and against suspension or context cancellation.
+func (t *Transport) TryLANUpgradeIf(ctx context.Context, canInstall func() bool) (bool, RouteDiagnostics, error) {
 	t.dialMu.Lock()
 	defer t.dialMu.Unlock()
 
 	t.mu.RLock()
 	closed := t.closed
+	suspended := t.suspended
 	pref := t.preferredRoute
 	activeTier := t.activeTier
 	lan := append([]string(nil), t.lanEndpoints...)
@@ -643,6 +651,12 @@ func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, 
 		return false, diag, ErrSessionClosed
 	}
 	defer phoneKey.Zero()
+	if ctx.Err() != nil {
+		return false, diag, context.Cause(ctx)
+	}
+	if suspended || (canInstall != nil && !canInstall()) {
+		return false, diag, context.Canceled
+	}
 	if pref != RouteAuto || activeTier == RouteLAN || len(lan) == 0 {
 		return false, diag, nil
 	}
@@ -660,14 +674,23 @@ func (t *Transport) TryLANUpgrade(ctx context.Context) (bool, RouteDiagnostics, 
 		if ctx.Err() != nil {
 			return false, t.Diagnostics(), context.Cause(ctx)
 		}
+		if t.Suspended() || (canInstall != nil && !canInstall()) {
+			return false, t.Diagnostics(), context.Canceled
+		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		stopClose := context.AfterFunc(t.closeCtx, cancel)
 		sess, err := t.dialOne(attemptCtx, ep, RouteLAN, phoneKey, HelloPayload{Type: "resume"}, nil, timeout)
 		stopClose()
 		cancel()
 		if err == nil {
-			if !t.installSessionWithReason(sess, RouteLAN, ep, "try_lan_upgrade", false) {
-				return false, t.Diagnostics(), ErrSessionClosed
+			if !t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, canInstall) {
+				if ctx.Err() != nil {
+					return false, t.Diagnostics(), context.Cause(ctx)
+				}
+				if t.isClosed() {
+					return false, t.Diagnostics(), ErrSessionClosed
+				}
+				return false, t.Diagnostics(), context.Canceled
 			}
 			return true, t.Diagnostics(), nil
 		}
@@ -904,11 +927,27 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 }
 
 func (t *Transport) installSessionWithReason(sess *Session, tier, endpoint, reason string, hadHigherTierFailure bool) bool {
+	return t.installSessionForCtx(nil, sess, tier, endpoint, reason, hadHigherTierFailure, false, nil)
+}
+
+func (t *Transport) installSessionForCtx(
+	ctx context.Context,
+	sess *Session,
+	tier, endpoint, reason string,
+	hadHigherTierFailure bool,
+	rejectIfSuspended bool,
+	canInstall func() bool,
+) bool {
 	welcome := sess.Welcome()
 	now := time.Now().UTC()
 	t.mu.Lock()
-	// Reject a dial that completed after the user withdrew its route.
-	if t.closed || (tier == RouteRelay && !slices.Contains(t.relayEndpoints, endpoint)) {
+	// Reject a dial that completed after close, route withdrawal, suspension,
+	// caller context cancellation, or a superseded resume epoch.
+	if t.closed ||
+		(rejectIfSuspended && t.suspended) ||
+		(ctx != nil && ctx.Err() != nil) ||
+		(canInstall != nil && !canInstall()) ||
+		(tier == RouteRelay && !slices.Contains(t.relayEndpoints, endpoint)) {
 		t.mu.Unlock()
 		_ = sess.Close()
 		return false

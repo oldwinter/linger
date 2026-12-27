@@ -516,6 +516,24 @@ internal class VoiceAudioRoutingGuard(
         proximityForceEarpiece = false
         return shouldRestore
     }
+
+    companion object {
+        /**
+         * Returns `true` only when the pre-call `AudioManager` snapshot contains every field
+         * required to restore communication routing cleanly on the current Android API level:
+         * - API 31+ (`S`): `clearCommunicationDevice()` restores routing, so `savedAudioMode != null` suffices.
+         * - API < 31: restoring speakerphone requires BOTH `savedAudioMode != null` AND `savedSpeakerphoneOn != null`.
+         */
+        fun isPreCallAudioStateComplete(
+            sdkInt: Int,
+            savedAudioMode: Int?,
+            savedSpeakerphoneOn: Boolean?,
+        ): Boolean = if (sdkInt >= Build.VERSION_CODES.S) {
+            savedAudioMode != null
+        } else {
+            savedAudioMode != null && savedSpeakerphoneOn != null
+        }
+    }
 }
 
 /**
@@ -1519,15 +1537,24 @@ class LiveKitVoiceMediaController(
     }
 
     private fun captureAudioManagerState(): Boolean {
-        if (savedAudioMode != null || savedSpeakerphoneOn != null) {
+        val sdkInt = Build.VERSION.SDK_INT
+        if (VoiceAudioRoutingGuard.isPreCallAudioStateComplete(sdkInt, savedAudioMode, savedSpeakerphoneOn)) {
             audioRoutingGuard.onPreCallStateCaptured()
             return true
         }
         val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
-        savedAudioMode = runCatching { audioManager.mode }.getOrNull()
-        @Suppress("DEPRECATION")
-        savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
-        val captured = savedAudioMode != null || savedSpeakerphoneOn != null
+        if (savedAudioMode == null) {
+            savedAudioMode = runCatching { audioManager.mode }.getOrNull()
+        }
+        if (savedSpeakerphoneOn == null) {
+            @Suppress("DEPRECATION")
+            savedSpeakerphoneOn = runCatching { audioManager.isSpeakerphoneOn }.getOrNull()
+        }
+        val captured = VoiceAudioRoutingGuard.isPreCallAudioStateComplete(
+            sdkInt = sdkInt,
+            savedAudioMode = savedAudioMode,
+            savedSpeakerphoneOn = savedSpeakerphoneOn,
+        )
         if (captured) {
             audioRoutingGuard.onPreCallStateCaptured()
         }

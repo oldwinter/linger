@@ -439,7 +439,7 @@ class VoiceCallForegroundService : Service() {
         sessionId: String,
     ): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).apply {
-            data = Uri.parse(VoiceCallServicePolicy.buildActionUri("open_voice", serviceToken, sessionId))
+            data = Uri.parse(VoiceCallServicePolicy.buildActionUri("open", serviceToken, sessionId))
             setPackage(packageName)
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_VOICE, true)
@@ -454,6 +454,12 @@ class VoiceCallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
+
+    /** Verified open-voice notification tap identity extracted from an internal PendingIntent. */
+    data class ValidOpenVoiceTap(
+        val serviceToken: Long,
+        val sessionId: String,
+    )
 
     companion object {
         const val CHANNEL_ID: String = "linger_voice_call"
@@ -489,14 +495,37 @@ class VoiceCallForegroundService : Service() {
             return bytes.joinToString("") { "%02x".format(it) }
         }
 
-        fun hasValidOpenVoiceIntent(intent: Intent?): Boolean {
-            if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE, false) != true) return false
+        const val VOICE_CALL_URI_SCHEME: String = "lingerx-voice-call"
+
+        fun hasValidOpenVoiceIntent(intent: Intent?): Boolean =
+            extractValidOpenVoiceTap(intent) != null
+
+        fun isVoiceCallInternalUri(intent: Intent?): Boolean =
+            intent?.data?.scheme == VOICE_CALL_URI_SCHEME
+
+        fun extractValidOpenVoiceTap(intent: Intent?): ValidOpenVoiceTap? {
+            if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE, false) != true) return null
             val candidate = intent.getStringExtra(EXTRA_OPEN_VOICE_NONCE).orEmpty()
-            if (candidate.isEmpty()) return false
-            return MessageDigest.isEqual(
+            if (candidate.isEmpty()) return null
+            val validNonce = MessageDigest.isEqual(
                 candidate.toByteArray(Charsets.UTF_8),
                 internalContentNonce.toByteArray(Charsets.UTF_8),
             )
+            if (!validNonce) return null
+            val token = intent.getLongExtra(EXTRA_SERVICE_TOKEN, 0L)
+            if (token <= 0L) return null
+            val sessionId = intent.getStringExtra(EXTRA_CALL_SESSION_ID).orEmpty()
+            return ValidOpenVoiceTap(serviceToken = token, sessionId = sessionId)
+        }
+
+        fun clearOpenVoiceIntent(intent: Intent) {
+            intent.removeExtra(EXTRA_OPEN_VOICE)
+            intent.removeExtra(EXTRA_OPEN_VOICE_NONCE)
+            intent.removeExtra(EXTRA_SERVICE_TOKEN)
+            intent.removeExtra(EXTRA_CALL_SESSION_ID)
+            if (intent.data?.scheme == VOICE_CALL_URI_SCHEME) {
+                intent.data = null
+            }
         }
 
         fun ensureNotificationChannel(context: Context) {

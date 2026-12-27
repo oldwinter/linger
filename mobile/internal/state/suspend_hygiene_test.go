@@ -319,3 +319,134 @@ func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
 		t.Fatalf("expected 0 LAN dial attempts while suspended, got %d", attempts)
 	}
 }
+
+func TestAppStoreTryLANUpgradeCancelledDuringSuspendOrResumeCycleNeverInstallsRoute(t *testing.T) {
+	// Case 1: Companion HTTP probe racing SetSuspended(true) AND SetSuspended(true)->SetSuspended(false).
+	for _, resumeAfterSuspend := range []bool{false, true} {
+		name := "suspend_only"
+		if resumeAfterSuspend {
+			name = "suspend_then_resume"
+		}
+		t.Run("http_"+name, func(t *testing.T) {
+			var (
+				failPrimary atomic.Bool
+				pauseProbe  atomic.Bool
+				probeHit    = make(chan struct{}, 2)
+				release     = make(chan struct{})
+			)
+			failPrimary.Store(true)
+
+			lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if failPrimary.Load() {
+					// Simulate unreachable LAN (transport drop) so api.Client fails over to fallback.
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, hErr := hj.Hijack(); hErr == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if pauseProbe.Load() {
+					select {
+					case probeHit <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"host_id":"host_http_lan","host_name":"Studio","protocol_version":1}`))
+			}))
+			defer lanSrv.Close()
+
+			fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"host_id":"host_http_lan","host_name":"Studio","protocol_version":1}`))
+			}))
+			defer fallbackSrv.Close()
+
+			client, err := api.NewClient(api.ClientConfig{
+				BaseURL:        lanSrv.URL,
+				FallbackURL:    fallbackSrv.URL,
+				AllowPlainHTTP: true,
+				PreferredRoute: relaytransport.RouteAuto,
+				Mode:           api.AuthModeCompanion,
+				Token:          "tok",
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+
+			// Failover onto fallback (Tailscale tier) first.
+			if _, err := client.ProbeAndSelectEndpoint(context.Background(), 500*time.Millisecond); err != nil {
+				t.Fatalf("initial failover ProbeAndSelectEndpoint: %v", err)
+			}
+			if tier := client.ActiveRouteTier(); tier == relaytransport.RouteLAN {
+				t.Fatalf("expected client on fallback tier before probe, got %q", tier)
+			}
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			host := config.HostProfile{
+				ID:             "host_http_lan",
+				Name:           "Studio",
+				PrimaryURL:     lanSrv.URL,
+				TailscaleURL:   fallbackSrv.URL,
+				PreferredRoute: config.RoutePreferenceAuto,
+			}
+			if err := cfgStore.UpsertHost(host); err != nil {
+				t.Fatalf("UpsertHost: %v", err)
+			}
+			if err := cfgStore.SetActiveHost(host.ID); err != nil {
+				t.Fatalf("SetActiveHost: %v", err)
+			}
+
+			store := NewAppStore(Options{ConfigStore: cfgStore, DataDir: t.TempDir()})
+			defer store.Disconnect()
+
+			store.mu.Lock()
+			store.client = client
+			store.identityHostID = host.ID
+			store.phase = PhaseConnected
+			store.syncClientRouteLocked(client)
+			store.mu.Unlock()
+
+			// Bring LAN back online, paused mid-response so we can race suspend / suspend->resume.
+			failPrimary.Store(false)
+			pauseProbe.Store(true)
+
+			probeDone := make(chan bool, 1)
+			go func() {
+				probeDone <- store.TryLANUpgrade(context.Background())
+			}()
+
+			select {
+			case <-probeHit:
+			case <-time.After(2 * time.Second):
+				close(release)
+				t.Fatal("timed out waiting for LAN HTTP probe to reach server")
+			}
+
+			store.SetSuspended(true)
+			if resumeAfterSuspend {
+				// Prevent the fresh resume goroutine's probe from upgrading LAN while we verify
+				// the cancelled pre-suspend probe cannot install its route.
+				failPrimary.Store(true)
+				store.SetSuspended(false)
+			}
+			close(release)
+
+			upgraded := <-probeDone
+			if upgraded {
+				t.Fatalf("expected cancelled/superseded TryLANUpgrade to return false")
+			}
+			if client.ActiveVia() == "primary" || client.ActiveRouteTier() == relaytransport.RouteLAN {
+				t.Fatalf("cancelled LAN probe mutated client route: via=%q tier=%q", client.ActiveVia(), client.ActiveRouteTier())
+			}
+			if snap := store.Snapshot(); snap.ActiveRouteTier == relaytransport.RouteLAN {
+				t.Fatalf("cancelled LAN probe mutated store route: tier=%q", snap.ActiveRouteTier)
+			}
+		})
+	}
+}
