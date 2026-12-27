@@ -334,7 +334,7 @@ describe("MeetingCallDetectorController state machine", () => {
 
     // Stale/wrong countdownId is rejected cleanly.
     expect(h.controller.skipCurrentCall("cd-wrong").ok).toBe(false);
-    expect(h.controller.startNow("cd-wrong").ok).toBe(false);
+    expect((await h.controller.startNow("cd-wrong")).ok).toBe(false);
 
     const skipRes = h.controller.skipCurrentCall(cd1!.countdownId);
     expect(skipRes.ok).toBe(true);
@@ -373,7 +373,7 @@ describe("MeetingCallDetectorController state machine", () => {
     expect(cd2!.detected_app.id).toBe("microsoft-teams");
     expect(cd2!.sessionId).not.toBe(cd1!.sessionId);
 
-    const startRes = h.controller.startNow(cd2!.countdownId);
+    const startRes = await h.controller.startNow(cd2!.countdownId);
     expect(startRes.ok).toBe(true);
     expect(
       h.events.some(
@@ -679,5 +679,248 @@ describe("MeetingCallDetectorController state machine", () => {
     const callsBefore = h.probeFn.mock.calls.length;
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.probeFn).toHaveBeenCalledTimes(callsBefore);
+  });
+
+  it("revalidates local -> cloud mid-countdown and at completion without silently triggering under stale local consent", async () => {
+    vi.useFakeTimers();
+    let route: { destination: "local" | "cloud"; providerLabel: string } = {
+      destination: "local",
+      providerLabel: "Local ASR (SenseVoice)",
+    };
+
+    // Scenario A: local -> cloud mid-countdown (after 2 ticks) restarts full 5s cloud warning.
+    const hMid = createHarness({
+      resolveTranscriptionRoute: async () => route,
+    });
+    await hMid.host.start();
+    await hMid.controller.reportMeetingNoteContext({
+      meetingId: "note-mid-escalate",
+      isRecording: false,
+      isUnrecordedNote: true,
+    });
+    hMid.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+    hMid.setProbe({
+      micActive: true,
+      activeApps: [ZOOM],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+    await hMid.controller.pollNow();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hMid.controller.pollNow();
+
+    const localCountdown = hMid.controller.getState().countdown;
+    expect(localCountdown).not.toBeNull();
+    expect(localCountdown!.transcription_destination).toBe("local");
+
+    // Tick twice (5 -> 4 -> 3) while still local.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(hMid.controller.getState().countdown_seconds).toBe(3);
+
+    // Local sidecar drops -> switches to cloud before tick 3.
+    route = {
+      destination: "cloud",
+      providerLabel: "Cloud Transcription (Soniox)",
+    };
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // Must NOT have triggered capture; must have cancelled stale local countdown
+    // and restarted a fresh full 5s cloud warning countdown with new countdownId.
+    expect(
+      hMid.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+    const cloudCountdown = hMid.controller.getState().countdown;
+    expect(cloudCountdown).not.toBeNull();
+    expect(cloudCountdown!.countdownId).not.toBe(localCountdown!.countdownId);
+    expect(cloudCountdown!.countdown_seconds).toBe(5);
+    expect(cloudCountdown!.transcription_destination).toBe("cloud");
+
+    // Advance 4s: still warning under cloud (1s left), still zero auto_capture_triggered.
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(hMid.controller.getState().countdown_seconds).toBe(1);
+    expect(
+      hMid.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+
+    // Advance final 1s: now completes cleanly with honest "cloud" destination.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const triggersMid = hMid.events.filter(
+      (
+        e,
+      ): e is Extract<
+        MeetingCallDetectorEvent,
+        { kind: "auto_capture_triggered" }
+      > => e.kind === "auto_capture_triggered",
+    );
+    expect(triggersMid).toHaveLength(1);
+    expect(triggersMid[0]!.transcription_destination).toBe("cloud");
+    expect(triggersMid[0]!.countdownId).toBe(cloudCountdown!.countdownId);
+    await hMid.host.stop("quit");
+
+    // Scenario B: local -> cloud right at countdown completion (countdown_seconds === 1)
+    // blocks silent local trigger and forces a fresh 5s cloud re-disclosure countdown.
+    route = { destination: "local", providerLabel: "Local ASR (SenseVoice)" };
+    const hEnd = createHarness({
+      resolveTranscriptionRoute: async () => route,
+    });
+    await hEnd.host.start();
+    await hEnd.controller.reportMeetingNoteContext({
+      meetingId: "note-end-escalate",
+      isRecording: false,
+      isUnrecordedNote: true,
+    });
+    hEnd.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+    hEnd.setProbe({
+      micActive: true,
+      activeApps: [ZOOM],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+    await hEnd.controller.pollNow();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hEnd.controller.pollNow();
+
+    const localAtEnd = hEnd.controller.getState().countdown!;
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(hEnd.controller.getState().countdown_seconds).toBe(1);
+
+    // Route degrades to cloud right before completion tick (1 -> 0).
+    route = {
+      destination: "cloud",
+      providerLabel: "Cloud Transcription (Soniox)",
+    };
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(
+      hEnd.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+    const replacement = hEnd.controller.getState().countdown;
+    expect(replacement).not.toBeNull();
+    expect(replacement!.countdownId).not.toBe(localAtEnd.countdownId);
+    expect(replacement!.countdown_seconds).toBe(5);
+    expect(replacement!.transcription_destination).toBe("cloud");
+    await hEnd.host.stop("quit");
+  });
+
+  it("blocks startNow under stale local consent when route flips to cloud, and updates cloud -> local honestly", async () => {
+    vi.useFakeTimers();
+
+    // Scenario A: local -> cloud right before startNow().
+    let routeA: { destination: "local" | "cloud"; providerLabel: string } = {
+      destination: "local",
+      providerLabel: "Local ASR (SenseVoice)",
+    };
+    const hA = createHarness({
+      resolveTranscriptionRoute: async () => routeA,
+    });
+    await hA.host.start();
+    await hA.controller.reportMeetingNoteContext({
+      meetingId: "note-startnow-escalate",
+      isRecording: false,
+      isUnrecordedNote: true,
+    });
+    hA.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+    hA.setProbe({
+      micActive: true,
+      activeApps: [ZOOM],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+    await hA.controller.pollNow();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hA.controller.pollNow();
+
+    const staleLocalId = hA.controller.getState().countdown!.countdownId;
+    expect(hA.controller.getState().transcription_destination).toBe("local");
+
+    // Sidecar drops to cloud just before user clicks Start Now on the stale local banner.
+    routeA = {
+      destination: "cloud",
+      providerLabel: "Cloud Transcription (Soniox)",
+    };
+    const rejected = await hA.controller.startNow(staleLocalId);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.state.state).toBe("countdown");
+    expect(rejected.state.countdown_seconds).toBe(5);
+    expect(rejected.state.transcription_destination).toBe("cloud");
+    expect(rejected.state.countdown!.countdownId).not.toBe(staleLocalId);
+    expect(
+      hA.events.filter((e) => e.kind === "auto_capture_triggered"),
+    ).toHaveLength(0);
+
+    // After seeing the new cloud countdown, explicit startNow(newCloudId) succeeds honestly.
+    const confirmed = await hA.controller.startNow(
+      rejected.state.countdown!.countdownId,
+    );
+    expect(confirmed.ok).toBe(true);
+    const triggersA = hA.events.filter(
+      (
+        e,
+      ): e is Extract<
+        MeetingCallDetectorEvent,
+        { kind: "auto_capture_triggered" }
+      > => e.kind === "auto_capture_triggered",
+    );
+    expect(triggersA).toHaveLength(1);
+    expect(triggersA[0]!.transcription_destination).toBe("cloud");
+    expect(triggersA[0]!.reason).toBe("user_started_now");
+    await hA.host.stop("quit");
+
+    // Scenario B: cloud -> local mid-countdown updates live and triggers honestly as "local".
+    let routeB: { destination: "local" | "cloud"; providerLabel: string } = {
+      destination: "cloud",
+      providerLabel: "Cloud Transcription (Soniox)",
+    };
+    const hB = createHarness({
+      resolveTranscriptionRoute: async () => routeB,
+    });
+    await hB.host.start();
+    await hB.controller.reportMeetingNoteContext({
+      meetingId: "note-cloud-to-local",
+      isRecording: false,
+      isUnrecordedNote: true,
+    });
+    hB.controller.updateSettings({ enabled: true, detectDelaySeconds: 5 });
+    hB.setProbe({
+      micActive: true,
+      activeApps: [TEAMS],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+    await hB.controller.pollNow();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hB.controller.pollNow();
+
+    const initialCloudId = hB.controller.getState().countdown!.countdownId;
+    expect(hB.controller.getState().transcription_destination).toBe("cloud");
+
+    // Local ASR becomes ready after 2 ticks -> updates in-place without restarting countdown.
+    await vi.advanceTimersByTimeAsync(2_000);
+    routeB = {
+      destination: "local",
+      providerLabel: "Local ASR (SenseVoice)",
+    };
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(hB.controller.getState().countdown!.countdownId).toBe(
+      initialCloudId,
+    );
+    expect(hB.controller.getState().countdown_seconds).toBe(2);
+    expect(hB.controller.getState().transcription_destination).toBe("local");
+
+    // Complete remaining 2 seconds -> triggers with honest "local" attribution.
+    await vi.advanceTimersByTimeAsync(2_000);
+    const triggersB = hB.events.filter(
+      (
+        e,
+      ): e is Extract<
+        MeetingCallDetectorEvent,
+        { kind: "auto_capture_triggered" }
+      > => e.kind === "auto_capture_triggered",
+    );
+    expect(triggersB).toHaveLength(1);
+    expect(triggersB[0]!.transcription_destination).toBe("local");
+    expect(triggersB[0]!.providerLabel).toBe("Local ASR (SenseVoice)");
+    await hB.host.stop("quit");
   });
 });

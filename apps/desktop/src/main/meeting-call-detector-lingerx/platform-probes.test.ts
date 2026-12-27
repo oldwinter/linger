@@ -550,4 +550,131 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
       reason: expect.stringContaining("freebsd"),
     });
   });
+
+  it("terminates Windows probe process trees with hidden taskkill /PID /T /F on timeout, abort, and dispose", async () => {
+    vi.useFakeTimers();
+
+    // 1. Timeout spawns `taskkill /PID <pid> /T /F` with `windowsHide: true` and awaits tree-kill + exit.
+    const psChild = createFakeChild(5150);
+    const taskkillChild = createFakeChild(9901);
+    const spawnCalls: Array<{
+      readonly file: string;
+      readonly args: readonly string[];
+      readonly options: {
+        readonly stdio: ["ignore", "pipe", "pipe"];
+        readonly detached: boolean;
+        readonly windowsHide: true;
+      };
+    }> = [];
+
+    const runnerTimeout = createBoundedCommandRunner({
+      platform: "win32",
+      timeoutMs: 100,
+      sigkillGraceMs: 40,
+      exitWaitMs: 60,
+      win32TreeKillTimeoutMs: 200,
+      spawnImpl: (file, args, options) => {
+        spawnCalls.push({ file, args, options });
+        if (file === "taskkill") {
+          setTimeout(() => {
+            psChild.emitClose(null);
+            taskkillChild.emitClose(0);
+          }, 25);
+          return taskkillChild.child;
+        }
+        return psChild.child;
+      },
+    });
+
+    const timedOut = runnerTimeout.run("powershell.exe", ["-Command", "sleep"]);
+    let timeoutSettled = false;
+    const timeoutExpect = expect(
+      timedOut.finally(() => {
+        timeoutSettled = true;
+      }),
+    ).rejects.toBeInstanceOf(CallProbeTimeoutError);
+
+    await vi.advanceTimersByTimeAsync(100);
+    // taskkill has been launched with hidden process-tree flags, and teardown waits for it.
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1]).toEqual({
+      file: "taskkill",
+      args: ["/PID", "5150", "/T", "/F"],
+      options: {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: false,
+        windowsHide: true,
+      },
+    });
+    expect(timeoutSettled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(30);
+    await timeoutExpect;
+    expect(timeoutSettled).toBe(true);
+    expect(psChild.killCalls).toContain("SIGTERM");
+
+    // 2. AbortSignal invokes win32 tree kill via injectable helper and awaits bounded exit.
+    const abortChild = createFakeChild(6160);
+    const treeKills: Array<{
+      readonly pid: number;
+      readonly timeoutMs: number;
+    }> = [];
+    const runnerAbort = createBoundedCommandRunner({
+      platform: "win32",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 30,
+      exitWaitMs: 50,
+      win32TreeKillTimeoutMs: 150,
+      spawnImpl: () => abortChild.child,
+      killWindowsTree: async (pid, timeoutMs) => {
+        treeKills.push({ pid, timeoutMs });
+        await new Promise<void>((res) => setTimeout(res, 20));
+        abortChild.emitClose(null);
+      },
+    });
+
+    const ac = new AbortController();
+    const abortedRun = runnerAbort.run("powershell.exe", ["-Command", "wait"], {
+      signal: ac.signal,
+    });
+    const abortExpect = expect(abortedRun).rejects.toBeInstanceOf(
+      CallProbeAbortedError,
+    );
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(25);
+    await abortExpect;
+    expect(treeKills).toEqual([{ pid: 6160, timeoutMs: 150 }]);
+
+    // 3. dispose() awaits win32 process-tree kill before resolving.
+    const disposeChild = createFakeChild(7170);
+    let treeKillFinished = false;
+    const runnerDispose = createBoundedCommandRunner({
+      platform: "win32",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 30,
+      exitWaitMs: 50,
+      win32TreeKillTimeoutMs: 150,
+      spawnImpl: () => disposeChild.child,
+      killWindowsTree: async (pid) => {
+        expect(pid).toBe(7170);
+        await new Promise<void>((res) => setTimeout(res, 40));
+        treeKillFinished = true;
+        disposeChild.emitClose(null);
+      },
+    });
+
+    const inFlight = runnerDispose.run("powershell.exe", ["-Command", "wait"]);
+    inFlight.catch(() => undefined);
+
+    let disposeDone = false;
+    const disposePromise = runnerDispose.dispose().then(() => {
+      disposeDone = true;
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(disposeDone).toBe(false);
+    await vi.advanceTimersByTimeAsync(25);
+    await disposePromise;
+    expect(treeKillFinished).toBe(true);
+    expect(disposeDone).toBe(true);
+  });
 });

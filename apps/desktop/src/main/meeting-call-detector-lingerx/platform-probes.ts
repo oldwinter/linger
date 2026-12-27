@@ -28,6 +28,7 @@ import { matchMeetingApp, type RawActiveMicClient } from "./catalog.js";
 export const DEFAULT_PROBE_TIMEOUT_MS = 2_000;
 export const DEFAULT_PROBE_SIGKILL_GRACE_MS = 500;
 export const DEFAULT_PROBE_EXIT_WAIT_MS = 1_000;
+export const DEFAULT_WIN32_TREE_KILL_TIMEOUT_MS = 1_500;
 const MAX_PROBE_OUTPUT_BYTES = 256 * 1024;
 const MAX_DND_FILE_BYTES = 128 * 1024;
 
@@ -82,13 +83,20 @@ export type ProbeKillProcessGroupFn = (
   signal: NodeJS.Signals,
 ) => void;
 
+export type ProbeKillWindowsTreeFn = (
+  pid: number,
+  timeoutMs: number,
+) => Promise<void>;
+
 export interface BoundedCommandRunnerOptions {
   readonly platform?: NodeJS.Platform;
   readonly timeoutMs?: number;
   readonly sigkillGraceMs?: number;
   readonly exitWaitMs?: number;
+  readonly win32TreeKillTimeoutMs?: number;
   readonly spawnImpl?: ProbeSpawnFn;
   readonly killProcessGroup?: ProbeKillProcessGroupFn;
+  readonly killWindowsTree?: ProbeKillWindowsTreeFn;
 }
 
 export interface BoundedCommandRunner {
@@ -116,12 +124,61 @@ function defaultKillProcessGroup(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+function createDefaultWindowsTreeKiller(
+  spawnFn: ProbeSpawnFn,
+): ProbeKillWindowsTreeFn {
+  return (pid: number, timeoutMs: number): Promise<void> => {
+    if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        resolve();
+      };
+
+      let killer: ChildProcess;
+      try {
+        killer = spawnFn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: false,
+          windowsHide: true,
+        });
+      } catch {
+        finish();
+        return;
+      }
+
+      killer.once("error", finish);
+      killer.once("close", finish);
+      killTimer = setTimeout(
+        () => {
+          try {
+            killer.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+          finish();
+        },
+        Math.max(50, Math.round(timeoutMs)),
+      );
+      killTimer.unref?.();
+    });
+  };
+}
+
 /**
  * Creates a process-hygienic command runner shared by all platform probes:
  * - Pre-spawn AbortSignal rejection (never spawns if already aborted/disposed)
  * - Explicit `windowsHide: true` on every spawn
  * - Bounded stdout/stderr memory cap
- * - Bounded execution timeout + `SIGTERM -> SIGKILL` process-group escalation
+ * - Bounded execution timeout + POSIX `SIGTERM -> SIGKILL` process-group
+ *   escalation and Windows `taskkill /PID <pid> /T /F` process-tree teardown
  * - Tracked active children so `dispose()` aborts and awaits clean teardown
  */
 export function createBoundedCommandRunner(
@@ -140,6 +197,12 @@ export function createBoundedCommandRunner(
     20,
     Math.round(options.exitWaitMs ?? DEFAULT_PROBE_EXIT_WAIT_MS),
   );
+  const win32TreeKillTimeoutMs = Math.max(
+    50,
+    Math.round(
+      options.win32TreeKillTimeoutMs ?? DEFAULT_WIN32_TREE_KILL_TIMEOUT_MS,
+    ),
+  );
   const spawnFn: ProbeSpawnFn =
     options.spawnImpl ??
     ((file, args, spawnOpts) =>
@@ -149,6 +212,8 @@ export function createBoundedCommandRunner(
         windowsHide: true,
       }));
   const killProcessGroup = options.killProcessGroup ?? defaultKillProcessGroup;
+  const killWindowsTree =
+    options.killWindowsTree ?? createDefaultWindowsTreeKiller(spawnFn);
 
   let disposed = false;
   const activeTerminators = new Set<() => Promise<void>>();
@@ -216,36 +281,78 @@ export function createBoundedCommandRunner(
         terminating = true;
         terminatePromise = (async () => {
           if (exited) return;
-          const sendSignal = (sig: NodeJS.Signals): void => {
-            if (platform !== "win32" && typeof child.pid === "number") {
-              killProcessGroup(child.pid, sig);
-            } else {
+          try {
+            if (platform === "win32") {
+              // On Windows, `child.kill()` alone does not terminate descendant
+              // processes spawned by PowerShell. Terminate the entire process
+              // tree with bounded hidden `taskkill /PID <pid> /T /F` alongside
+              // `child.kill()` and await both tree-kill and bounded child exit.
+              const treeKillPromise =
+                typeof child.pid === "number" && child.pid > 0
+                  ? killWindowsTree(child.pid, win32TreeKillTimeoutMs)
+                  : Promise.resolve();
               try {
-                child.kill(sig);
+                child.kill("SIGTERM");
               } catch {
                 // Already exited.
               }
+              sigkillTimer = setTimeout(() => {
+                if (!exited) {
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {
+                    // Already exited.
+                  }
+                }
+              }, sigkillGraceMs);
+              sigkillTimer.unref?.();
+
+              const boundedExit = new Promise<void>((res) => {
+                exitWaitTimer = setTimeout(
+                  res,
+                  Math.max(sigkillGraceMs + exitWaitMs, win32TreeKillTimeoutMs),
+                );
+                exitWaitTimer.unref?.();
+              });
+              await Promise.allSettled([
+                treeKillPromise,
+                Promise.race([exitPromise, boundedExit]),
+              ]);
+              return;
             }
-          };
 
-          sendSignal("SIGTERM");
-          sigkillTimer = setTimeout(() => {
-            if (!exited) sendSignal("SIGKILL");
-          }, sigkillGraceMs);
-          sigkillTimer.unref?.();
+            const sendSignal = (sig: NodeJS.Signals): void => {
+              if (typeof child.pid === "number") {
+                killProcessGroup(child.pid, sig);
+              } else {
+                try {
+                  child.kill(sig);
+                } catch {
+                  // Already exited.
+                }
+              }
+            };
 
-          const boundedExit = new Promise<void>((res) => {
-            exitWaitTimer = setTimeout(res, sigkillGraceMs + exitWaitMs);
-            exitWaitTimer.unref?.();
-          });
-          await Promise.race([exitPromise, boundedExit]);
-          if (sigkillTimer) {
-            clearTimeout(sigkillTimer);
-            sigkillTimer = undefined;
-          }
-          if (exitWaitTimer) {
-            clearTimeout(exitWaitTimer);
-            exitWaitTimer = undefined;
+            sendSignal("SIGTERM");
+            sigkillTimer = setTimeout(() => {
+              if (!exited) sendSignal("SIGKILL");
+            }, sigkillGraceMs);
+            sigkillTimer.unref?.();
+
+            const boundedExit = new Promise<void>((res) => {
+              exitWaitTimer = setTimeout(res, sigkillGraceMs + exitWaitMs);
+              exitWaitTimer.unref?.();
+            });
+            await Promise.race([exitPromise, boundedExit]);
+          } finally {
+            if (sigkillTimer) {
+              clearTimeout(sigkillTimer);
+              sigkillTimer = undefined;
+            }
+            if (exitWaitTimer) {
+              clearTimeout(exitWaitTimer);
+              exitWaitTimer = undefined;
+            }
           }
         })();
         return terminatePromise;

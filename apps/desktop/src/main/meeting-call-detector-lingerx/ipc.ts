@@ -106,7 +106,7 @@ export interface MeetingCallDetectorDesktopHost {
   reportMeetingNoteContext(
     context: MeetingNoteContextInput,
   ): Promise<MeetingCallDetectorStateSnapshot>;
-  startNow(countdownId: string): MeetingCallDetectorActionResult;
+  startNow(countdownId: string): Promise<MeetingCallDetectorActionResult>;
   skipCurrentCall(countdownId: string): MeetingCallDetectorActionResult;
 }
 

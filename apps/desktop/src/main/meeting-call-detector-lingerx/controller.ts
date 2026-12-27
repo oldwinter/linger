@@ -85,8 +85,11 @@ interface MonitoredRecordingCall {
 }
 
 interface ActiveCountdown {
+  readonly attemptSeq: number;
+  readonly abortController: AbortController;
   payload: MeetingCallCountdownPayload;
-  timer: ReturnType<typeof setInterval>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  actionInFlight: boolean;
 }
 
 interface ActiveAutoStop {
@@ -535,7 +538,8 @@ export class MeetingCallDetectorController implements Module {
       }
 
       // If transcription destination escalated to "cloud" mid-countdown,
-      // propagate immediately so the warning stays honest.
+      // cancel the stale "local" disclosure and restart a full 5s "cloud"
+      // warning countdown so audio is never silently uploaded to cloud.
       if (
         next.transcriptionDestination === "cloud" &&
         this.#activeCountdown.payload.transcription_destination !== "cloud"
@@ -548,17 +552,8 @@ export class MeetingCallDetectorController implements Module {
             ? { noteProviderLabel: next.providerLabel }
             : {}),
         });
-        this.#lastAttribution = attribution;
-        this.#activeCountdown.payload = {
-          ...this.#activeCountdown.payload,
-          transcription_destination: attribution.destination,
-          providerLabel: attribution.providerLabel,
-        };
-        this.#emitEvent({
-          kind: "countdown_tick",
-          countdown: { ...this.#activeCountdown.payload },
-          timestampMs: this.#now(),
-        });
+        this.#escalateCountdownToCloud(this.#activeCountdown, attribution);
+        return this.getState();
       }
       this.#emitState();
       return this.getState();
@@ -596,7 +591,9 @@ export class MeetingCallDetectorController implements Module {
     return this.getState();
   }
 
-  startNow(countdownId: string): MeetingCallDetectorActionResult {
+  async startNow(
+    countdownId: string,
+  ): Promise<MeetingCallDetectorActionResult> {
     const active = this.#activeCountdown;
     if (!active || active.payload.countdownId !== countdownId) {
       return {
@@ -605,12 +602,69 @@ export class MeetingCallDetectorController implements Module {
         error: "No matching active countdown.",
       };
     }
+    if (active.actionInFlight) {
+      return {
+        ok: false,
+        state: this.getState(),
+        error: "Countdown action already in progress.",
+      };
+    }
+
+    // Pause ticking while revalidating live ASR destination before capture start.
+    active.actionInFlight = true;
+    if (active.timer) {
+      clearTimeout(active.timer);
+      active.timer = undefined;
+    }
+
+    const attribution = await this.#resolveAttribution(
+      active.abortController.signal,
+    );
+
+    if (
+      this.#disposed ||
+      this.#activeCountdown !== active ||
+      active.payload.countdownId !== countdownId
+    ) {
+      return {
+        ok: false,
+        state: this.getState(),
+        error: "Countdown is no longer active.",
+      };
+    }
+
+    const cancelReason = this.#checkActiveCountdownCancelReason(active);
+    if (cancelReason) {
+      this.#applyCountdownCancellation(cancelReason);
+      return {
+        ok: false,
+        state: this.getState(),
+        error: "Countdown cancelled before capture start.",
+      };
+    }
+
+    // Fail-closed privacy guard: if local ASR dropped or settings switched to
+    // cloud after a "local" countdown started, NEVER start recording under the
+    // stale "local" consent. Replace with a fresh 5s "cloud" warning countdown.
+    if (
+      active.payload.transcription_destination === "local" &&
+      attribution.destination === "cloud"
+    ) {
+      this.#escalateCountdownToCloud(active, attribution);
+      return {
+        ok: false,
+        state: this.getState(),
+        error:
+          "Transcription destination changed from local to cloud; re-confirmation required.",
+      };
+    }
 
     const payload = active.payload;
-    clearInterval(active.timer);
+    active.abortController.abort();
     this.#activeCountdown = null;
     this.#countdownAttemptSeq += 1;
     this.#triggeredSessionId = payload.sessionId;
+    this.#lastAttribution = attribution;
     this.#state = "suppressed";
     this.#reason = "user_started_now";
 
@@ -620,8 +674,8 @@ export class MeetingCallDetectorController implements Module {
       sessionId: payload.sessionId,
       meetingId: payload.meetingId,
       detected_app: { ...payload.detected_app },
-      transcription_destination: payload.transcription_destination,
-      providerLabel: payload.providerLabel,
+      transcription_destination: attribution.destination,
+      providerLabel: attribution.providerLabel,
       reason: "user_started_now",
       timestampMs: this.#now(),
     });
@@ -641,7 +695,11 @@ export class MeetingCallDetectorController implements Module {
     }
 
     const payload = active.payload;
-    clearInterval(active.timer);
+    if (active.timer) {
+      clearTimeout(active.timer);
+      active.timer = undefined;
+    }
+    active.abortController.abort();
     this.#activeCountdown = null;
     this.#countdownAttemptSeq += 1;
     this.#skippedSessionId = payload.sessionId;
@@ -1078,25 +1136,44 @@ export class MeetingCallDetectorController implements Module {
       return;
     }
 
-    this.#lastAttribution = attribution;
-    const payload = createInitialCountdownPayload({
-      countdownId: `cd-${randomUUID()}`,
+    this.#startCountdown({
+      attemptSeq,
       sessionId: expectedSessionId,
       meetingId: expectedMeetingId,
       detectedApp: { ...this.#activeCall.app },
       attribution,
+    });
+  }
+
+  #startCountdown(params: {
+    readonly attemptSeq: number;
+    readonly sessionId: string;
+    readonly meetingId: string;
+    readonly detectedApp: DetectedMeetingApp;
+    readonly attribution: ResolvedTranscriptionAttribution;
+  }): void {
+    this.#lastAttribution = params.attribution;
+    const payload = createInitialCountdownPayload({
+      countdownId: `cd-${randomUUID()}`,
+      sessionId: params.sessionId,
+      meetingId: params.meetingId,
+      detectedApp: params.detectedApp,
+      attribution: params.attribution,
       nowMs: this.#now(),
     });
 
-    const timer = setInterval(() => {
-      this.#tickCountdown();
-    }, COUNTDOWN_TICK_MS);
-    timer.unref?.();
-
-    this.#activeCountdown = { payload, timer };
+    const active: ActiveCountdown = {
+      attemptSeq: params.attemptSeq,
+      abortController: new AbortController(),
+      payload,
+      timer: undefined,
+      actionInFlight: false,
+    };
+    this.#activeCountdown = active;
     this.#state = "countdown";
     this.#reason = "active_call_detected";
 
+    this.#scheduleNextCountdownTick(active);
     this.#emitEvent({
       kind: "countdown_started",
       countdown: { ...payload },
@@ -1105,12 +1182,107 @@ export class MeetingCallDetectorController implements Module {
     this.#emitState();
   }
 
-  async #resolveAttribution(): Promise<ResolvedTranscriptionAttribution> {
+  #scheduleNextCountdownTick(active: ActiveCountdown): void {
+    if (this.#disposed || this.#activeCountdown !== active) return;
+    if (active.timer) clearTimeout(active.timer);
+    active.timer = setTimeout(() => {
+      active.timer = undefined;
+      void this.#tickCountdown(active);
+    }, COUNTDOWN_TICK_MS);
+    active.timer.unref?.();
+  }
+
+  /**
+   * Fail-closed privacy escalation (`local -> cloud`): cancels the stale
+   * `"local"` countdown and replaces it with a fresh full 5-second countdown
+   * explicitly carrying `transcription_destination: "cloud"` and a new
+   * `countdownId` so Track A renders the cloud upload warning before any
+   * capture can start.
+   */
+  #escalateCountdownToCloud(
+    stale: ActiveCountdown,
+    cloudAttribution: ResolvedTranscriptionAttribution,
+  ): void {
+    const stalePayload = stale.payload;
+    if (stale.timer) {
+      clearTimeout(stale.timer);
+      stale.timer = undefined;
+    }
+    stale.abortController.abort();
+    this.#activeCountdown = null;
+    const nextAttemptSeq = ++this.#countdownAttemptSeq;
+
+    this.#emitEvent({
+      kind: "countdown_cancelled",
+      countdownId: stalePayload.countdownId,
+      sessionId: stalePayload.sessionId,
+      meetingId: stalePayload.meetingId,
+      detected_app: { ...stalePayload.detected_app },
+      transcription_destination: cloudAttribution.destination,
+      reason: "active_call_detected",
+      timestampMs: this.#now(),
+    });
+
+    this.#startCountdown({
+      attemptSeq: nextAttemptSeq,
+      sessionId: stalePayload.sessionId,
+      meetingId: stalePayload.meetingId,
+      detectedApp: { ...stalePayload.detected_app },
+      attribution: cloudAttribution,
+    });
+  }
+
+  #checkActiveCountdownCancelReason(
+    active: ActiveCountdown,
+  ): MeetingCallDetectorReason | null {
+    if (!this.#settings.enabled) return "disabled";
+    if (this.#screenLocked) return "screen_locked";
+    if (this.#isAnyRecordingActive()) return "already_recording";
+    if (this.#settings.respectDoNotDisturb && this.#dndActive) {
+      return "dnd_active";
+    }
+    if (this.#isDictationBusy()) return "dictation_active";
+    if (
+      !this.#noteContext.isUnrecordedNote ||
+      this.#noteContext.meetingId !== active.payload.meetingId
+    ) {
+      return "note_switched";
+    }
+    if (!this.#activeCall) return "call_ended";
+    if (
+      isMeetingAppExcluded(this.#activeCall.app, this.#settings.excludedApps)
+    ) {
+      return "app_excluded";
+    }
+    return null;
+  }
+
+  #applyCountdownCancellation(reason: MeetingCallDetectorReason): void {
+    this.#countdownAttemptSeq += 1;
+    this.#cancelCountdownInternal(reason, true);
+    if (reason === "disabled") {
+      this.#state = "disabled";
+    } else if (reason === "already_recording") {
+      this.#state = "recording_monitored";
+    } else if (reason === "call_ended") {
+      this.#state = "idle";
+    } else if (reason === "note_switched") {
+      this.#state = this.#activeCall ? "suppressed" : "idle";
+    } else {
+      this.#state = "suppressed";
+    }
+    this.#reason = reason;
+    this.#emitState();
+  }
+
+  async #resolveAttribution(
+    signal?: AbortSignal,
+  ): Promise<ResolvedTranscriptionAttribution> {
     let mainRoute: ResolvedTranscriptionAttribution | null = null;
     const hasMainResolver = Boolean(this.#resolveTranscriptionRoute);
     if (this.#resolveTranscriptionRoute) {
       try {
-        mainRoute = await this.#resolveTranscriptionRoute();
+        mainRoute = await this.#resolveTranscriptionRoute(signal);
       } catch {
         // Fail closed on resolver errors.
         mainRoute = null;
@@ -1128,47 +1300,62 @@ export class MeetingCallDetectorController implements Module {
     });
   }
 
-  #tickCountdown(): void {
-    const active = this.#activeCountdown;
-    if (!active || this.#disposed) return;
-
-    // Re-check instant cancellation guardrails on every tick.
-    if (!this.#settings.enabled) {
-      this.#cancelCountdownInternal("disabled", true);
-      this.#state = "disabled";
-      this.#reason = "disabled";
-      this.#emitState();
-      return;
-    }
-    if (this.#screenLocked) {
-      this.#cancelCountdownInternal("screen_locked", true);
-      this.#state = "suppressed";
-      this.#reason = "screen_locked";
-      this.#emitState();
-      return;
-    }
-    if (this.#isAnyRecordingActive()) {
-      this.#cancelCountdownInternal("already_recording", true);
-      this.#state = "recording_monitored";
-      this.#reason = "already_recording";
-      this.#emitState();
-      return;
-    }
+  async #tickCountdown(active: ActiveCountdown): Promise<void> {
     if (
-      !this.#noteContext.isUnrecordedNote ||
-      this.#noteContext.meetingId !== active.payload.meetingId
+      this.#disposed ||
+      this.#activeCountdown !== active ||
+      active.actionInFlight
     ) {
-      this.#cancelCountdownInternal("note_switched", true);
-      this.#state = this.#activeCall ? "suppressed" : "idle";
-      this.#reason = "note_switched";
-      this.#emitState();
       return;
     }
 
+    const preCancelReason = this.#checkActiveCountdownCancelReason(active);
+    if (preCancelReason) {
+      this.#applyCountdownCancellation(preCancelReason);
+      return;
+    }
+
+    // Revalidate live transcription destination before emitting EVERY tick
+    // AND before emitting `auto_capture_triggered` at countdown completion.
+    const attribution = await this.#resolveAttribution(
+      active.abortController.signal,
+    );
+
+    if (
+      this.#disposed ||
+      this.#activeCountdown !== active ||
+      active.actionInFlight ||
+      active.abortController.signal.aborted
+    ) {
+      return;
+    }
+
+    const postCancelReason = this.#checkActiveCountdownCancelReason(active);
+    if (postCancelReason) {
+      this.#applyCountdownCancellation(postCancelReason);
+      return;
+    }
+
+    // Strict fail-closed privacy escalation: if a countdown started under
+    // "local" and revalidation now observes "cloud", NEVER emit
+    // `auto_capture_triggered` or continue ticking down under stale consent —
+    // restart a fresh full 5-second countdown explicitly warning of "cloud".
+    if (
+      active.payload.transcription_destination === "local" &&
+      attribution.destination === "cloud"
+    ) {
+      this.#escalateCountdownToCloud(active, attribution);
+      return;
+    }
+
+    // Live truth update (including safe "cloud" -> "local" transitions).
+    this.#lastAttribution = attribution;
     const nextSeconds = Math.max(0, active.payload.countdown_seconds - 1);
     active.payload = {
       ...active.payload,
       countdown_seconds: nextSeconds,
+      transcription_destination: attribution.destination,
+      providerLabel: attribution.providerLabel,
     };
 
     if (nextSeconds > 0) {
@@ -1178,13 +1365,19 @@ export class MeetingCallDetectorController implements Module {
         timestampMs: this.#now(),
       });
       this.#emitState();
+      this.#scheduleNextCountdownTick(active);
       return;
     }
 
-    // Countdown reached 0: complete cleanly and emit auto-capture trigger once.
+    // Countdown reached 0 with freshly revalidated destination: complete once.
     const completed = active.payload;
-    clearInterval(active.timer);
+    if (active.timer) {
+      clearTimeout(active.timer);
+      active.timer = undefined;
+    }
+    active.abortController.abort();
     this.#activeCountdown = null;
+    this.#countdownAttemptSeq += 1;
     this.#triggeredSessionId = completed.sessionId;
     this.#state = "suppressed";
     this.#reason = "countdown_completed";
@@ -1200,8 +1393,8 @@ export class MeetingCallDetectorController implements Module {
       sessionId: completed.sessionId,
       meetingId: completed.meetingId,
       detected_app: { ...completed.detected_app },
-      transcription_destination: completed.transcription_destination,
-      providerLabel: completed.providerLabel,
+      transcription_destination: attribution.destination,
+      providerLabel: attribution.providerLabel,
       reason: "countdown_completed",
       timestampMs: this.#now(),
     });
@@ -1214,7 +1407,11 @@ export class MeetingCallDetectorController implements Module {
   ): void {
     const active = this.#activeCountdown;
     if (!active) return;
-    clearInterval(active.timer);
+    if (active.timer) {
+      clearTimeout(active.timer);
+      active.timer = undefined;
+    }
+    active.abortController.abort();
     this.#activeCountdown = null;
 
     if (emitEvent) {

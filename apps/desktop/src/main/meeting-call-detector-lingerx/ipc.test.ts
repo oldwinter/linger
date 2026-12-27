@@ -185,9 +185,9 @@ describe("Meeting Call Detector Desktop IPC handlers", () => {
     expect(state.transcription_destination).toBe("cloud");
     expect(state.detected_app?.id).toBe("zoom");
 
-    const startedRes = startNow(
+    const startedRes = (await startNow(
       state.countdown!.countdownId,
-    ) as MeetingCallDetectorActionResult;
+    )) as MeetingCallDetectorActionResult;
     expect(startedRes.ok).toBe(true);
 
     expect(
