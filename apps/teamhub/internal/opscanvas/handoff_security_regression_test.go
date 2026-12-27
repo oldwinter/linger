@@ -549,6 +549,116 @@ func TestHandoffWireApproveRunBaitAndSwitch(t *testing.T) {
 			t.Fatalf("ApproveHandoffWireRun with revoked source dispatched %d time(s), want 0", dispatches.Load())
 		}
 	})
+
+	t.Run("legacy_v1_incomplete_snapshot_target_only_mutation_fails_closed", func(t *testing.T) {
+		reader := newFakeReader()
+		reader.setRaw("ten_bait_legacy", RawState{
+			Rooms: []RoomRecord{
+				{ID: "room-source", Name: "Source Room", UpdatedAt: now},
+				{ID: "room-safe", Name: "Safe Room", UpdatedAt: now},
+				{ID: "room-external", Name: "External Room", UpdatedAt: now},
+			},
+		})
+
+		var dispatches atomic.Int32
+		svc := New(Config{
+			Reader:   reader,
+			DataRoot: t.TempDir(),
+			HandoffDispatchCallback: func(_ context.Context, _ HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+				dispatches.Add(1)
+				return HandoffDispatchReceipt{}, nil
+			},
+			HandoffRiskAssessor: &fakeRiskAssessor{},
+			Now:                 func() time.Time { return now },
+		})
+
+		scope := Scope{AccountID: "acc_1", TenantID: "ten_bait_legacy", HumanActorID: "human_1"}
+		created, err := svc.CreateHandoffWire(ctx, scope, CreateHandoffWireInput{
+			Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-source"},
+			Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-safe"},
+			Trigger:               HandoffTriggerOnComplete,
+			HandoffPromptTemplate: "Original safe prompt",
+			RequireOwnerApproval:  boolPtr(true),
+		})
+		if err != nil {
+			t.Fatalf("CreateHandoffWire: %v", err)
+		}
+
+		// Seed a legacy v1 persisted awaiting_approval run that only populates
+		// PromptRendered (zero SnapshotSource, SnapshotTarget, SnapshotTrigger,
+		// SnapshotDigest, and WireConfigRevision), plus a target-only mutation
+		// on the wire leaving HandoffPromptTemplate unchanged.
+		const legacyOpID = "hwop_legacy_v1_run"
+		if err := svc.store.withWireLock("ten_bait_legacy", func() error {
+			state, rErr := svc.store.readHandoffStateUnlocked("ten_bait_legacy")
+			if rErr != nil {
+				return rErr
+			}
+			state.Wires[0].ConfigRevision = 0
+			state.Wires[0].Target = HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-external"}
+			state.Wires[0].Runs = append(state.Wires[0].Runs, persistedHandoffRun{
+				OperationID:       legacyOpID,
+				SourceEventID:     "evt-legacy-v1",
+				Status:            HandoffRunStatusAwaitingApproval,
+				ChainID:           "hchain_legacy_v1",
+				HopCount:          1,
+				VisitedNodeIDs:    []string{"room:room-source"},
+				ApprovalRequestID: "hwapr_legacy_v1",
+				PromptRendered:    "Original safe prompt",
+				CreatedAt:         now,
+				UpdatedAt:         now,
+			})
+			return svc.store.writeHandoffStateUnlocked("ten_bait_legacy", state)
+		}); err != nil {
+			t.Fatalf("seed legacy v1 awaiting_approval fixture: %v", err)
+		}
+
+		_, approveErr := svc.ApproveHandoffWireRun(ctx, scope, created.Wire.WireID, legacyOpID)
+		if !errors.Is(approveErr, ErrWireCut) {
+			t.Fatalf("ApproveHandoffWireRun on legacy v1 incomplete snapshot err = %v, want ErrWireCut", approveErr)
+		}
+		if dispatches.Load() != 0 {
+			t.Fatalf("legacy v1 incomplete snapshot dispatched %d time(s), want 0", dispatches.Load())
+		}
+
+		if err := svc.store.withWireLock("ten_bait_legacy", func() error {
+			state, rErr := svc.store.readHandoffStateUnlocked("ten_bait_legacy")
+			if rErr != nil {
+				return rErr
+			}
+			idx := findRunIndexByOpID(state.Wires[0].Runs, legacyOpID)
+			if idx < 0 {
+				t.Fatalf("legacy run %q missing from persisted state", legacyOpID)
+			}
+			got := state.Wires[0].Runs[idx]
+			if got.Status != HandoffRunStatusCancelled || got.ReasonCode != "approval_snapshot_mismatch" {
+				t.Fatalf("legacy run state = (status=%q, reason=%q), want (cancelled, approval_snapshot_mismatch)", got.Status, got.ReasonCode)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("read persisted state after legacy approve rejection: %v", err)
+		}
+
+		// A fresh run triggered on that legacy wire (ConfigRevision == 0) must
+		// normalize ConfigRevision to 1 and capture a complete snapshot so it
+		// can be legitimately approved afterward.
+		freshRecs, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+			TenantID:      "ten_bait_legacy",
+			Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-source"},
+			Trigger:       HandoffTriggerOnComplete,
+			SourceEventID: "evt-fresh-post-legacy",
+		})
+		if err != nil || len(freshRecs) != 1 || freshRecs[0].Status != HandoffRunStatusAwaitingApproval {
+			t.Fatalf("fresh TriggerHandoff on legacy wire = (%+v, %v), want awaiting_approval", freshRecs, err)
+		}
+		approved, err := svc.ApproveHandoffWireRun(ctx, scope, created.Wire.WireID, freshRecs[0].OperationID)
+		if err != nil {
+			t.Fatalf("ApproveHandoffWireRun on fresh post-legacy run err = %v", err)
+		}
+		if approved.Receipt.Status != HandoffRunStatusDispatched || dispatches.Load() != 1 {
+			t.Fatalf("fresh run approval = (%+v, dispatches=%d), want dispatched with 1 dispatch", approved.Receipt, dispatches.Load())
+		}
+	})
 }
 
 func TestHandoffWireCrossAccountActiveLineageHopLimitEnforcement(t *testing.T) {
@@ -901,5 +1011,141 @@ func TestHandoffWireRevokedSourceActivityOracleFailClosed(t *testing.T) {
 	})
 	if !errors.Is(updTargetErr, ErrNodeNotFound) || !strings.Contains(updTargetErr.Error(), "room:room-dm") {
 		t.Fatalf("Update omitting revoked Target err = %v, want ErrNodeNotFound(room:room-dm)", updTargetErr)
+	}
+}
+
+type actorScopedFakeReader struct {
+	mu          sync.RWMutex
+	rawByScope  map[string]RawState // key: tenantID + "\x00" + accountID + "\x00" + humanActorID
+	fallbackRaw RawState
+}
+
+func (r *actorScopedFakeReader) setRawForScope(scope Scope, raw RawState) {
+	r.mu.Lock()
+	if r.rawByScope == nil {
+		r.rawByScope = make(map[string]RawState)
+	}
+	r.rawByScope[scope.TenantID+"\x00"+scope.AccountID+"\x00"+scope.HumanActorID] = raw
+	r.mu.Unlock()
+}
+
+func (r *actorScopedFakeReader) LoadRawState(_ context.Context, scope Scope, _ time.Time) (RawState, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if raw, ok := r.rawByScope[scope.TenantID+"\x00"+scope.AccountID+"\x00"+scope.HumanActorID]; ok {
+		return raw, nil
+	}
+	return r.fallbackRaw, nil
+}
+
+func (r *actorScopedFakeReader) NodeSucceeded(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+
+func TestHandoffWireMultiHumanSameAccountPreScanIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 26, 18, 40, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	scopeA := Scope{AccountID: "acc_shared", TenantID: "ten_multi_human", HumanActorID: "human_a"}
+	scopeB := Scope{AccountID: "acc_shared", TenantID: "ten_multi_human", HumanActorID: "human_b"}
+
+	reader := &actorScopedFakeReader{}
+	// Both humans initially see room-secret and their own targets.
+	reader.setRawForScope(scopeA, RawState{
+		Rooms: []RoomRecord{
+			{ID: "room-secret", Name: "Secret Room", UpdatedAt: now},
+			{ID: "room-target-a", Name: "Target A", UpdatedAt: now},
+		},
+	})
+	reader.setRawForScope(scopeB, RawState{
+		Rooms: []RoomRecord{
+			{ID: "room-secret", Name: "Secret Room", UpdatedAt: now},
+			{ID: "room-target-b", Name: "Target B", UpdatedAt: now},
+		},
+	})
+
+	var (
+		mu         sync.Mutex
+		dispatched []HandoffDispatchEvent
+	)
+	svc := New(Config{
+		Reader:   reader,
+		DataRoot: t.TempDir(),
+		HandoffDispatchCallback: func(_ context.Context, ev HandoffDispatchEvent) (HandoffDispatchReceipt, error) {
+			mu.Lock()
+			dispatched = append(dispatched, ev)
+			mu.Unlock()
+			return HandoffDispatchReceipt{MessageID: "msg_" + ev.Target.ID, TargetRoomID: ev.Target.ID}, nil
+		},
+		HandoffRiskAssessor: &fakeRiskAssessor{},
+		Now:                 func() time.Time { return now },
+	})
+
+	if _, err := svc.CreateHandoffWire(ctx, scopeB, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-secret"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-target-b"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Notify human B",
+		RequireOwnerApproval:  boolPtr(false),
+	}); err != nil {
+		t.Fatalf("create wire B: %v", err)
+	}
+	if _, err := svc.CreateHandoffWire(ctx, scopeA, CreateHandoffWireInput{
+		Source:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-secret"},
+		Target:                HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-target-a"},
+		Trigger:               HandoffTriggerOnComplete,
+		HandoffPromptTemplate: "Notify human A",
+		RequireOwnerApproval:  boolPtr(false),
+	}); err != nil {
+		t.Fatalf("create wire A: %v", err)
+	}
+
+	// Revoke human_b's access to room-secret while keeping human_a's access intact.
+	reader.setRawForScope(scopeB, RawState{
+		Rooms: []RoomRecord{
+			{ID: "room-target-b", Name: "Target B", UpdatedAt: now},
+		},
+	})
+
+	recs, err := svc.TriggerHandoff(ctx, HandoffTriggerEvent{
+		TenantID:      "ten_multi_human",
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-secret"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "evt-multi-human-1",
+	})
+	if err != nil {
+		t.Fatalf("TriggerHandoff err: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Status != HandoffRunStatusDispatched {
+		t.Fatalf("TriggerHandoff receipts = %+v, want exactly 1 dispatched receipt for human_a", recs)
+	}
+
+	mu.Lock()
+	gotDispatches := append([]HandoffDispatchEvent(nil), dispatched...)
+	mu.Unlock()
+	if len(gotDispatches) != 1 || gotDispatches[0].HumanActorID != "human_a" || gotDispatches[0].Target.ID != "room-target-a" {
+		t.Fatalf("dispatches = %+v, want only human_a -> room-target-a", gotDispatches)
+	}
+}
+
+func TestHandoffEngineMissingVisibleNodesLoaderFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	store := newSidecarStore(t.TempDir())
+	engine := newHandoffWireEngine(store, nil, &fakeRiskAssessor{}, nil, nil, nil, nil)
+	scope := Scope{AccountID: "acc_1", TenantID: "ten_no_loader", HumanActorID: "human_1"}
+
+	if _, err := engine.ListWiresForAccountContext(ctx, scope); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ListWiresForAccountContext without loader err = %v, want ErrUnavailable", err)
+	}
+	if _, err := engine.ApproveRun(ctx, scope, "hwire_1", "hwop_1"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ApproveRun without loader err = %v, want ErrUnavailable", err)
+	}
+	if _, err := engine.TriggerHandoffEvents(ctx, []HandoffTriggerEvent{{
+		TenantID:      "ten_no_loader",
+		Source:        HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: "room-1"},
+		Trigger:       HandoffTriggerOnComplete,
+		SourceEventID: "evt-no-loader",
+	}}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("TriggerHandoffEvents without loader err = %v, want ErrUnavailable", err)
 	}
 }

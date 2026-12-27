@@ -101,6 +101,10 @@ func isEndpointAuthorized(visibleNodes map[string]Node, ep HandoffEndpoint) bool
 	return ok
 }
 
+func handoffOwnerAuthKey(accountID, humanActorID string) string {
+	return accountID + "\x00" + humanActorID
+}
+
 func computeHandoffSnapshotDigest(source, target HandoffEndpoint, trigger HandoffTrigger, promptRendered string) string {
 	src := source.Normalize()
 	dst := target.Normalize()
@@ -210,16 +214,16 @@ func (e *handoffWireEngine) ListWiresForAccount(scope Scope) ([]HandoffWire, err
 // inside scope.TenantID in deterministic order, failing closed whenever live
 // endpoint visibility cannot be verified or either endpoint is no longer visible.
 func (e *handoffWireEngine) ListWiresForAccountContext(ctx context.Context, scope Scope) ([]HandoffWire, error) {
-	var visibleNodes map[string]Node
-	if loader := e.getVisibleNodesLoader(); loader != nil {
-		var err error
-		visibleNodes, err = loader(ctx, scope)
-		if err != nil {
-			return nil, err
-		}
-		if visibleNodes == nil {
-			visibleNodes = map[string]Node{}
-		}
+	loader := e.getVisibleNodesLoader()
+	if loader == nil {
+		return nil, fmt.Errorf("%w: endpoint visibility verifier is not configured", ErrUnavailable)
+	}
+	visibleNodes, err := loader(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if visibleNodes == nil {
+		visibleNodes = map[string]Node{}
 	}
 	return e.listWiresForAccountWithVisible(scope, visibleNodes)
 }
@@ -898,46 +902,48 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 		phase1Errs        []error
 	)
 
-	// Pre-Phase-1: When endpoint visibility verification is configured, resolve
-	// live source/target visibility for matching wire owners outside withWireLock
-	// so revoked-source wires never queue runs, record receipts, or emit signals.
+	// Pre-Phase-1: Resolve live source/target visibility for matching wire owners
+	// outside withWireLock so revoked-source wires never queue runs, record
+	// receipts, or emit signals. Fail closed if no visibility verifier is wired.
 	loader := e.getVisibleNodesLoader()
+	if loader == nil {
+		return nil, fmt.Errorf("%w: endpoint visibility verifier is not configured", ErrUnavailable)
+	}
 	ownerAuth := make(map[string]endpointAuthState)
-	if loader != nil {
-		matchedOwners := make(map[string]Scope)
-		if scanErr := e.store.withWireLock(tenantID, func() error {
-			state, readErr := e.store.readHandoffStateUnlocked(tenantID)
-			if readErr != nil {
-				return readErr
-			}
-			for _, ev := range validEvents {
-				for _, w := range state.Wires {
-					if !w.Enabled || w.Source.Normalize() != ev.Source || w.Trigger != ev.Trigger {
-						continue
-					}
-					if _, exists := matchedOwners[w.AccountID]; !exists {
-						matchedOwners[w.AccountID] = Scope{
-							TenantID:     tenantID,
-							AccountID:    w.AccountID,
-							HumanActorID: w.HumanActorID,
-						}
+	matchedOwners := make(map[string]Scope)
+	if scanErr := e.store.withWireLock(tenantID, func() error {
+		state, readErr := e.store.readHandoffStateUnlocked(tenantID)
+		if readErr != nil {
+			return readErr
+		}
+		for _, ev := range validEvents {
+			for _, w := range state.Wires {
+				if !w.Enabled || w.Source.Normalize() != ev.Source || w.Trigger != ev.Trigger {
+					continue
+				}
+				ownerKey := handoffOwnerAuthKey(w.AccountID, w.HumanActorID)
+				if _, exists := matchedOwners[ownerKey]; !exists {
+					matchedOwners[ownerKey] = Scope{
+						TenantID:     tenantID,
+						AccountID:    w.AccountID,
+						HumanActorID: w.HumanActorID,
 					}
 				}
 			}
-			return nil
-		}); scanErr != nil {
-			return nil, scanErr
 		}
-		for accountID, ownerScope := range matchedOwners {
-			vis, visErr := loader(ctx, ownerScope)
-			if visErr == nil && vis == nil {
-				vis = map[string]Node{}
-			}
-			ownerAuth[accountID] = endpointAuthState{
-				checked: true,
-				visible: vis,
-				err:     visErr,
-			}
+		return nil
+	}); scanErr != nil {
+		return nil, scanErr
+	}
+	for ownerKey, ownerScope := range matchedOwners {
+		vis, visErr := loader(ctx, ownerScope)
+		if visErr == nil && vis == nil {
+			vis = map[string]Node{}
+		}
+		ownerAuth[ownerKey] = endpointAuthState{
+			checked: true,
+			visible: vis,
+			err:     visErr,
 		}
 	}
 
@@ -998,35 +1004,33 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 
 				// Enforce live owner authorization on source and target before recording
 				// any run or receipt so revoked-source rooms cannot leak activity.
-				if loader != nil {
-					if auth, ok := ownerAuth[w.AccountID]; ok && auth.checked {
-						if auth.err != nil || !isEndpointAuthorized(auth.visible, w.Source) {
+				if auth, ok := ownerAuth[handoffOwnerAuthKey(w.AccountID, w.HumanActorID)]; ok && auth.checked {
+					if auth.err != nil || !isEndpointAuthorized(auth.visible, w.Source) {
+						continue
+					}
+					if !isEndpointAuthorized(auth.visible, w.Target) {
+						opID := deriveTriggerOperationID(w.WireID, event.Trigger, event.SourceEventID, event.OperationID)
+						if hasExistingHandoffRun(w.Runs, opID, event.SourceEventID) {
 							continue
 						}
-						if !isEndpointAuthorized(auth.visible, w.Target) {
-							opID := deriveTriggerOperationID(w.WireID, event.Trigger, event.SourceEventID, event.OperationID)
-							if hasExistingHandoffRun(w.Runs, opID, event.SourceEventID) {
-								continue
-							}
-							unauthErr := fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, w.Target.CanonicalNodeID())
-							phase1Errs = append(phase1Errs, unauthErr)
-							run := persistedHandoffRun{
-								OperationID:   opID,
-								SourceEventID: event.SourceEventID,
-								Status:        HandoffRunStatusFailed,
-								ReasonCode:    "target_unauthorized",
-								Message:       SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes),
-								CreatedAt:     now,
-								UpdatedAt:     now,
-							}
-							rec := run.toReceipt()
-							w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
-							w.LastRunReceipt = &rec
-							w.UpdatedAt = now
-							immediateReceipts = append(immediateReceipts, rec)
-							mutatedInPhase1 = true
-							continue
+						unauthErr := fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, w.Target.CanonicalNodeID())
+						phase1Errs = append(phase1Errs, unauthErr)
+						run := persistedHandoffRun{
+							OperationID:   opID,
+							SourceEventID: event.SourceEventID,
+							Status:        HandoffRunStatusFailed,
+							ReasonCode:    "target_unauthorized",
+							Message:       SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes),
+							CreatedAt:     now,
+							UpdatedAt:     now,
 						}
+						rec := run.toReceipt()
+						w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+						w.LastRunReceipt = &rec
+						w.UpdatedAt = now
+						immediateReceipts = append(immediateReceipts, rec)
+						mutatedInPhase1 = true
+						continue
 					}
 				}
 
@@ -1142,6 +1146,9 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				// Persist unclaimed queued run with immutable dispatch snapshot so a
 				// concurrent Cut-to-Cancel or config mutation during unlocked Phase 2
 				// cannot bypass risk evaluation or approval bindings.
+				if w.ConfigRevision == 0 {
+					w.ConfigRevision = 1
+				}
 				renderedPrompt := SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes)
 				normSrc := w.Source.Normalize()
 				normDst := w.Target.Normalize()
@@ -1233,19 +1240,17 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			ChainID:      candidates[i].chainID,
 			HopCount:     candidates[i].hopCount,
 		})
-		if loader != nil {
-			vis, visErr := loader(ctx, Scope{
-				TenantID:     tenantID,
-				AccountID:    candidates[i].wire.AccountID,
-				HumanActorID: candidates[i].wire.HumanActorID,
-			})
-			if visErr != nil || vis == nil {
-				candidates[i].sourceAuthorized = false
-				candidates[i].targetAuthorized = false
-			} else {
-				candidates[i].sourceAuthorized = isEndpointAuthorized(vis, candidates[i].wire.Source)
-				candidates[i].targetAuthorized = isEndpointAuthorized(vis, candidates[i].wire.Target)
-			}
+		vis, visErr := loader(ctx, Scope{
+			TenantID:     tenantID,
+			AccountID:    candidates[i].wire.AccountID,
+			HumanActorID: candidates[i].wire.HumanActorID,
+		})
+		if visErr != nil || vis == nil {
+			candidates[i].sourceAuthorized = false
+			candidates[i].targetAuthorized = false
+		} else {
+			candidates[i].sourceAuthorized = isEndpointAuthorized(vis, candidates[i].wire.Source)
+			candidates[i].targetAuthorized = isEndpointAuthorized(vis, candidates[i].wire.Target)
 		}
 	}
 
@@ -1319,33 +1324,31 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 			}
 
 			// Fail closed if source or target authorization was revoked during Phase 2.
-			if loader != nil {
-				if !cand.sourceAuthorized {
-					w.Runs = append(w.Runs[:runIdx], w.Runs[runIdx+1:]...)
-					if w.LastRunReceipt != nil && w.LastRunReceipt.OperationID == cand.operationID {
-						w.LastRunReceipt = cloneHandoffRunReceipt(cand.prevReceipt)
-					}
-					w.UpdatedAt = now
-					return e.store.writeHandoffStateUnlocked(tenantID, state)
+			if !cand.sourceAuthorized {
+				w.Runs = append(w.Runs[:runIdx], w.Runs[runIdx+1:]...)
+				if w.LastRunReceipt != nil && w.LastRunReceipt.OperationID == cand.operationID {
+					w.LastRunReceipt = cloneHandoffRunReceipt(cand.prevReceipt)
 				}
-				if !cand.targetAuthorized {
-					unauthErr := fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, cand.wire.Target.CanonicalNodeID())
-					errs = append(errs, unauthErr)
-					r.Status = HandoffRunStatusFailed
-					r.ReasonCode = "target_unauthorized"
-					r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
-					r.UpdatedAt = now
-					rec := r.toReceipt()
-					w.LastRunReceipt = &rec
-					w.UpdatedAt = now
-					w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
-					if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
-						return writeErr
-					}
-					finalReceipts = append(finalReceipts, rec)
-					publishedAny = true
-					return nil
+				w.UpdatedAt = now
+				return e.store.writeHandoffStateUnlocked(tenantID, state)
+			}
+			if !cand.targetAuthorized {
+				unauthErr := fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, cand.wire.Target.CanonicalNodeID())
+				errs = append(errs, unauthErr)
+				r.Status = HandoffRunStatusFailed
+				r.ReasonCode = "target_unauthorized"
+				r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
+				r.UpdatedAt = now
+				rec := r.toReceipt()
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+					return writeErr
 				}
+				finalReceipts = append(finalReceipts, rec)
+				publishedAny = true
+				return nil
 			}
 
 			// Re-verify runtime cycle and maxHops against the verified snapshot.
@@ -1529,16 +1532,15 @@ func (e *handoffWireEngine) ApproveRun(
 
 	dispatchCB := e.getDispatchCallback()
 	loader := e.getVisibleNodesLoader()
-	var visibleNodes map[string]Node
-	if loader != nil {
-		var visErr error
-		visibleNodes, visErr = loader(ctx, scope)
-		if visErr != nil {
-			return HandoffWireDecisionResult{}, visErr
-		}
-		if visibleNodes == nil {
-			visibleNodes = map[string]Node{}
-		}
+	if loader == nil {
+		return HandoffWireDecisionResult{}, fmt.Errorf("%w: endpoint visibility verifier is not configured", ErrUnavailable)
+	}
+	visibleNodes, visErr := loader(ctx, scope)
+	if visErr != nil {
+		return HandoffWireDecisionResult{}, visErr
+	}
+	if visibleNodes == nil {
+		visibleNodes = map[string]Node{}
 	}
 	var (
 		finalResult   HandoffWireDecisionResult
@@ -1577,28 +1579,22 @@ func (e *handoffWireEngine) ApproveRun(
 		}
 		r := &w.Runs[runIdx]
 
-		approvedSource := w.Source.Normalize()
-		approvedTarget := w.Target.Normalize()
-		approvedTrigger := w.Trigger
+		currentSource := w.Source.Normalize()
+		currentTarget := w.Target.Normalize()
+		currentTrigger := w.Trigger
 		currentPrompt := SanitizeMultiline(w.HandoffPromptTemplate, MaxHandoffPromptRunes)
-		approvedPrompt := currentPrompt
-		hasSnapshot := r.SnapshotDigest != "" || r.SnapshotSource.ValidSource() || r.SnapshotTarget.ValidTarget() || r.PromptRendered != ""
-		if r.SnapshotSource.ValidSource() {
-			approvedSource = r.SnapshotSource.Normalize()
-		}
-		if r.SnapshotTarget.ValidTarget() {
-			approvedTarget = r.SnapshotTarget.Normalize()
-		}
-		if ValidHandoffTrigger(r.SnapshotTrigger) {
-			approvedTrigger = r.SnapshotTrigger
-		}
-		if r.PromptRendered != "" {
-			approvedPrompt = r.PromptRendered
-		}
 
 		switch r.Status {
 		case HandoffRunStatusDispatched:
-			if loader != nil && (!isEndpointAuthorized(visibleNodes, approvedSource) || !isEndpointAuthorized(visibleNodes, approvedTarget)) {
+			replaySource := currentSource
+			if r.SnapshotSource.ValidSource() {
+				replaySource = r.SnapshotSource.Normalize()
+			}
+			replayTarget := currentTarget
+			if r.SnapshotTarget.ValidTarget() {
+				replayTarget = r.SnapshotTarget.Normalize()
+			}
+			if !isEndpointAuthorized(visibleNodes, replaySource) || !isEndpointAuthorized(visibleNodes, replayTarget) {
 				return fmt.Errorf("%w: handoff endpoints are no longer authorized for this owner", ErrWakeUnauthorized)
 			}
 			finalResult = HandoffWireDecisionResult{
@@ -1615,18 +1611,37 @@ func (e *handoffWireEngine) ApproveRun(
 			return ErrHandoffRunNotAwaitingReview
 		}
 
-		// Fail closed if the wire's dispatch-defining parameters changed after
-		// entering awaiting_approval (target/prompt bait-and-switch defense).
-		currentDigest := computeHandoffSnapshotDigest(w.Source.Normalize(), w.Target.Normalize(), w.Trigger, currentPrompt)
-		snapshotMismatch := (r.SnapshotDigest != "" && r.SnapshotDigest != currentDigest) ||
-			(hasSnapshot && (approvedSource != w.Source.Normalize() ||
-				approvedTarget != w.Target.Normalize() ||
-				approvedTrigger != w.Trigger ||
-				approvedPrompt != currentPrompt))
+		// Fail closed if the pending run lacks a complete immutable approval
+		// snapshot (for example a legacy v1 sidecar run without snapshot bindings)
+		// or if the wire's dispatch-defining parameters changed after entering
+		// awaiting_approval (target/prompt bait-and-switch defense).
+		hasCompleteSnapshot := r.SnapshotDigest != "" &&
+			r.WireConfigRevision > 0 &&
+			r.SnapshotSource.ValidSource() &&
+			r.SnapshotTarget.ValidTarget() &&
+			ValidHandoffTrigger(r.SnapshotTrigger)
+		approvedSource := r.SnapshotSource.Normalize()
+		approvedTarget := r.SnapshotTarget.Normalize()
+		approvedTrigger := r.SnapshotTrigger
+		approvedPrompt := r.PromptRendered
+
+		snapshotDigest := computeHandoffSnapshotDigest(approvedSource, approvedTarget, approvedTrigger, approvedPrompt)
+		currentDigest := computeHandoffSnapshotDigest(currentSource, currentTarget, currentTrigger, currentPrompt)
+		snapshotMismatch := !hasCompleteSnapshot ||
+			r.SnapshotDigest != snapshotDigest ||
+			r.SnapshotDigest != currentDigest ||
+			approvedSource != currentSource ||
+			approvedTarget != currentTarget ||
+			approvedTrigger != currentTrigger ||
+			approvedPrompt != currentPrompt
 		if snapshotMismatch {
 			r.Status = HandoffRunStatusCancelled
 			r.ReasonCode = "approval_snapshot_mismatch"
-			r.Message = "Approval cancelled because handoff wire source, target, trigger, or prompt changed"
+			if !hasCompleteSnapshot {
+				r.Message = "Approval cancelled because pending run lacks a complete immutable approval snapshot"
+			} else {
+				r.Message = "Approval cancelled because handoff wire source, target, trigger, or prompt changed"
+			}
 			r.CancelledAt = &now
 			r.UpdatedAt = now
 			r.ClaimToken = ""
@@ -1645,45 +1660,43 @@ func (e *handoffWireEngine) ApproveRun(
 		}
 
 		// Re-verify live visibility on BOTH approved source and approved target.
-		if loader != nil {
-			if !isEndpointAuthorized(visibleNodes, approvedSource) {
-				r.Status = HandoffRunStatusFailed
-				r.ReasonCode = "source_unauthorized"
-				r.Message = SanitizeSingleLine("Source room, agent, or task is no longer authorized for this owner", MaxSummaryRunes)
-				r.UpdatedAt = now
-				r.ClaimToken = ""
-				r.ClaimOwner = ""
-				r.ClaimExpiresAt = nil
-				rec := r.toReceipt()
-				w.LastRunReceipt = &rec
-				w.UpdatedAt = now
-				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
-				if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-					return writeErr
-				}
-				returnedErr = fmt.Errorf("%w: source %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedSource.CanonicalNodeID())
-				shouldPublish = true
-				return nil
+		if !isEndpointAuthorized(visibleNodes, approvedSource) {
+			r.Status = HandoffRunStatusFailed
+			r.ReasonCode = "source_unauthorized"
+			r.Message = SanitizeSingleLine("Source room, agent, or task is no longer authorized for this owner", MaxSummaryRunes)
+			r.UpdatedAt = now
+			r.ClaimToken = ""
+			r.ClaimOwner = ""
+			r.ClaimExpiresAt = nil
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
 			}
-			if !isEndpointAuthorized(visibleNodes, approvedTarget) {
-				r.Status = HandoffRunStatusFailed
-				r.ReasonCode = "target_unauthorized"
-				r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
-				r.UpdatedAt = now
-				r.ClaimToken = ""
-				r.ClaimOwner = ""
-				r.ClaimExpiresAt = nil
-				rec := r.toReceipt()
-				w.LastRunReceipt = &rec
-				w.UpdatedAt = now
-				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
-				if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
-					return writeErr
-				}
-				returnedErr = fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedTarget.CanonicalNodeID())
-				shouldPublish = true
-				return nil
+			returnedErr = fmt.Errorf("%w: source %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedSource.CanonicalNodeID())
+			shouldPublish = true
+			return nil
+		}
+		if !isEndpointAuthorized(visibleNodes, approvedTarget) {
+			r.Status = HandoffRunStatusFailed
+			r.ReasonCode = "target_unauthorized"
+			r.Message = SanitizeSingleLine("Target room or agent is no longer authorized for this owner", MaxSummaryRunes)
+			r.UpdatedAt = now
+			r.ClaimToken = ""
+			r.ClaimOwner = ""
+			r.ClaimExpiresAt = nil
+			rec := r.toReceipt()
+			w.LastRunReceipt = &rec
+			w.UpdatedAt = now
+			w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+			if writeErr := e.store.writeHandoffStateUnlocked(scope.TenantID, state); writeErr != nil {
+				return writeErr
 			}
+			returnedErr = fmt.Errorf("%w: target %s is no longer authorized for this owner", ErrWakeUnauthorized, approvedTarget.CanonicalNodeID())
+			shouldPublish = true
+			return nil
 		}
 
 		// Re-check runtime cycle & hop cap in case maxHops was tightened while pending.
