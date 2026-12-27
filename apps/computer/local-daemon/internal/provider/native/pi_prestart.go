@@ -24,20 +24,21 @@ func piSettledRun(outcome Outcome) *Run {
 }
 
 // prestart spawns Pi ahead of a Room-presence run, verifies its RPC session
-// state and thinking level, and parks it for the Run to adopt. A prepare
-// carries no Run, so its MCP set starts empty and the Run attaches its own
-// servers when it adopts the process.
+// state and thinking level, and parks it for the Run to adopt. A shaped
+// prepare wires its placeholder MCP targets through a resident front so the
+// Run can rebind them without restarting Pi.
 func (p *piRuntime) prestart(ctx context.Context, root string, plan piLaunchPlan) (*Run, error) {
 	spec := plan.spec
 	if !piResidents.enabled() || (spec.AssignSessionID == "" && spec.ResumeID == "") {
 		return nil, errors.New("Pi provider prepare is not eligible")
 	}
-	mcpShape, _, eligible := residentMCPShape(spec.MCPServers)
+	mcpShape, targets, eligible := residentMCPShape(spec.MCPServers)
 	if !eligible {
 		return nil, errors.New("Pi provider prepare is not eligible")
 	}
 	var err error
 	plan.canSyncMCP = p.canSyncMCP()
+	plan.targets = targets
 	plan.shape, err = piShapeFor(plan.program, p.args(plan, piInstructionsName, plan.canSyncMCP), p.profile, spec, plan.effectiveSystemPrompt, mcpShape)
 	if err != nil {
 		return nil, err
