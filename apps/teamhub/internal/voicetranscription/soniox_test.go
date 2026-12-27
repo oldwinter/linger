@@ -49,6 +49,75 @@ func TestSonioxTranscriberSendsLanguageHintsWhenConfigured(t *testing.T) {
 	}
 }
 
+func TestSonioxTranscriberSendsCustomVocabularyContextTerms(t *testing.T) {
+	var submitted map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "file-vocab"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/transcriptions":
+			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+				t.Fatal(err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "tx-vocab", "status": "completed"})
+		case r.URL.Path == "/v1/transcriptions/tx-vocab/transcript":
+			_ = json.NewEncoder(w).Encode(map[string]any{"text": "oMLX and LingerX", "tokens": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "tx-vocab", "status": "completed"})
+		}
+	}))
+	defer server.Close()
+
+	base := NewKeyedSonioxTranscriber(func(context.Context) (string, error) {
+		return "voice-secret", nil
+	}, SonioxConfig{BaseURL: server.URL, HTTPClient: server.Client()})
+	derived := base.WithSpeechOptions([]string{"zh", "en"}, []string{"oMLX", "LingerX", "Noise_XK"})
+	if _, err := derived.TranscribeArchivePCM(context.Background(), make([]byte, 16000*2)); err != nil {
+		t.Fatal(err)
+	}
+	ctxObj, ok := submitted["context"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected context object in Soniox submit, got %#v", submitted)
+	}
+	terms, _ := ctxObj["terms"].([]any)
+	if len(terms) != 3 || terms[0] != "oMLX" || terms[1] != "LingerX" || terms[2] != "Noise_XK" {
+		t.Fatalf("unexpected Soniox context.terms: %#v", ctxObj["terms"])
+	}
+	hints, _ := submitted["language_hints"].([]any)
+	if len(hints) != 2 || hints[0] != "zh" || hints[1] != "en" {
+		t.Fatalf("unexpected Soniox language_hints: %#v", submitted["language_hints"])
+	}
+
+	// Empty vocabulary and hints explicitly clear base LanguageHints so Soniox
+	// omits language_hints for genuine auto-detect (P2-5).
+	baseWithDefaults := NewKeyedSonioxTranscriber(func(context.Context) (string, error) {
+		return "voice-secret", nil
+	}, SonioxConfig{BaseURL: server.URL, HTTPClient: server.Client(), LanguageHints: []string{"zh", "en"}})
+	submitted = nil
+	autoCleared := baseWithDefaults.WithSpeechOptions(nil, []string{"oMLX"})
+	if _, err := autoCleared.TranscribeArchivePCM(context.Background(), make([]byte, 16000*2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasHints := submitted["language_hints"]; hasHints {
+		t.Fatalf("empty per-session hints must override base defaults and omit language_hints, got %#v", submitted["language_hints"])
+	}
+	if _, hasContext := submitted["context"]; !hasContext {
+		t.Fatalf("expected custom vocabulary context even when language_hints omitted")
+	}
+
+	// Empty vocabulary and hints on clean base omit both fields cleanly.
+	submitted = nil
+	if _, err := base.TranscribeArchivePCM(context.Background(), make([]byte, 16000*2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasContext := submitted["context"]; hasContext {
+		t.Fatalf("empty vocabulary should omit context, got %#v", submitted["context"])
+	}
+	if _, hasHints := submitted["language_hints"]; hasHints {
+		t.Fatalf("empty language hints should omit language_hints, got %#v", submitted["language_hints"])
+	}
+}
+
 func TestSonioxTranscriberMapsArchiveTokens(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

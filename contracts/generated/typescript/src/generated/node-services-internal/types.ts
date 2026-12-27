@@ -4250,12 +4250,16 @@ export interface components {
     ApplyDocumentChangeResult:
       | components["schemas"]["AppliedDocumentChangeResult"]
       | components["schemas"]["ConflictedDocumentChangeResult"];
+    /** @description Strict ordered spoken-language hint for multi-language ASR (lowercase ISO-639-1/3 primary tag with optional BCP-47 subtags; never "auto"). */
+    LocalSpokenLanguage: string;
     LocalAsrTranscribeRequest: {
       tenant_id: components["schemas"]["Id"];
       owner_actor_id: components["schemas"]["Id"];
       computer_id: components["schemas"]["Id"];
       model_id?: components["schemas"]["LocalSpeechModelId"];
       language?: components["schemas"]["LocalSpeechLanguage"];
+      spoken_languages?: components["schemas"]["LocalSpokenLanguage"][];
+      custom_vocabulary?: string[];
       use_gpu?: boolean;
       keep_loaded_seconds?: number;
       audio_wav_base64: string;

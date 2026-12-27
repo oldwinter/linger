@@ -507,6 +507,12 @@ export const createLocalComputerRouteHandlers = (options: {
         computerId: body.computer_id,
         ...(body.model_id === undefined ? {} : { modelId: body.model_id }),
         ...(body.language === undefined ? {} : { language: body.language }),
+        ...(body.spoken_languages === undefined
+          ? {}
+          : { spokenLanguages: body.spoken_languages }),
+        ...(body.custom_vocabulary === undefined
+          ? {}
+          : { customVocabulary: body.custom_vocabulary }),
         ...(body.use_gpu === undefined ? {} : { useGpu: body.use_gpu }),
         ...(body.keep_loaded_seconds === undefined
           ? {}
@@ -2843,6 +2849,32 @@ const LOCAL_SPEECH_VAD_DETECTORS: ReadonlySet<unknown> = new Set([
   "unknown",
 ]);
 
+const LOCAL_SPOKEN_LANGUAGE_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/u;
+const LOCAL_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+const isLocalSpeechSpokenLanguages = (value: unknown): value is string[] => {
+  if (!Array.isArray(value) || value.length > 8) return false;
+  return value.every(
+    (item) =>
+      typeof item === "string" &&
+      item.length >= 2 &&
+      item.length <= 32 &&
+      item !== "auto" &&
+      LOCAL_SPOKEN_LANGUAGE_PATTERN.test(item),
+  );
+};
+
+const isLocalSpeechCustomVocabulary = (value: unknown): value is string[] => {
+  if (!Array.isArray(value) || value.length > 200) return false;
+  for (const item of value) {
+    if (typeof item !== "string") return false;
+    if (LOCAL_VOCAB_CONTROL_PATTERN.test(item)) return false;
+    const trimmed = item.trim();
+    if (!trimmed || [...trimmed].length > 64) return false;
+  }
+  return true;
+};
+
 const parseLocalAsrTranscribeRequest = (value: unknown) => {
   if (
     !isRecord(value) ||
@@ -2854,6 +2886,8 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
           "computer_id",
           "model_id",
           "language",
+          "spoken_languages",
+          "custom_vocabulary",
           "use_gpu",
           "keep_loaded_seconds",
           "vad_detector",
@@ -2868,6 +2902,10 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     value.audio_wav_base64.length > LOCAL_ASR_MAX_BODY_BYTES ||
     (value.model_id !== undefined && !isLocalSpeechModelId(value.model_id)) ||
     (value.language !== undefined && !isLocalSpeechLanguage(value.language)) ||
+    (value.spoken_languages !== undefined &&
+      !isLocalSpeechSpokenLanguages(value.spoken_languages)) ||
+    (value.custom_vocabulary !== undefined &&
+      !isLocalSpeechCustomVocabulary(value.custom_vocabulary)) ||
     (value.use_gpu !== undefined && typeof value.use_gpu !== "boolean") ||
     (value.keep_loaded_seconds !== undefined &&
       !isKeepLoadedSeconds(value.keep_loaded_seconds)) ||
@@ -2886,6 +2924,8 @@ const parseLocalAsrTranscribeRequest = (value: unknown) => {
     readonly computer_id: string;
     readonly model_id?: string;
     readonly language?: string;
+    readonly spoken_languages?: string[];
+    readonly custom_vocabulary?: string[];
     readonly use_gpu?: boolean;
     readonly keep_loaded_seconds?: number;
     readonly vad_detector?: "silero" | "rms_fallback" | "unknown";

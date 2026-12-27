@@ -85,6 +85,8 @@ type SpeechDispatchConfig struct {
 	ComputerID        string             `json:"computer_id,omitempty"`
 	ModelID           string             `json:"model_id,omitempty"`
 	Language          string             `json:"language,omitempty"`
+	SpokenLanguages   []string           `json:"spoken_languages,omitempty"`
+	CustomVocabulary  []string           `json:"custom_vocabulary,omitempty"`
 	UseGPU            *bool              `json:"use_gpu,omitempty"`
 	KeepLoadedSeconds *int               `json:"keep_loaded_seconds,omitempty"`
 	TenantID          string             `json:"tenant_id,omitempty"`
