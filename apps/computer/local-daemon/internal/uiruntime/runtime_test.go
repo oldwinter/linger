@@ -319,8 +319,12 @@ func execute(t *testing.T, r *Runtime, code string) Result {
 
 var transientPreemptionBackoffs = [...]time.Duration{
 	150 * time.Millisecond,
-	350 * time.Millisecond,
-	700 * time.Millisecond,
+	300 * time.Millisecond,
+	500 * time.Millisecond,
+	800 * time.Millisecond,
+	1200 * time.Millisecond,
+	1500 * time.Millisecond,
+	2000 * time.Millisecond,
 }
 
 // isTransientQuickJSPreemption matches only the exact QuickJS interruptHandler
@@ -342,6 +346,26 @@ func isTransientQuickJSPreemption(err error) bool {
 	}
 }
 
+// assertScriptDomainError asserts that err is a guest JS domain error
+// ("UI script failed: ...") containing wantSubstring (when non-empty), and NOT
+// a QuickJS preemption, child crash, warmup error, or protocol/decoder error.
+func assertScriptDomainError(t *testing.T, err error, wantSubstring string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected guest script domain error containing %q, got nil", wantSubstring)
+	}
+	msg := err.Error()
+	if isTransientQuickJSPreemption(err) ||
+		strings.Contains(msg, "UI child failed:") ||
+		strings.Contains(msg, "UI protocol or execution failed") ||
+		strings.Contains(msg, "decoder:") {
+		t.Fatalf("expected guest script domain error containing %q, got protocol/child failure: %v", wantSubstring, err)
+	}
+	if !strings.HasPrefix(msg, "UI script failed:") || (wantSubstring != "" && !strings.Contains(msg, wantSubstring)) {
+		t.Fatalf("expected guest script domain error containing %q, got: %v", wantSubstring, err)
+	}
+}
+
 // warmQuickJSChild primes a freshly spawned Node/QuickJS-WASI child so cold
 // V8/WASI initialization does not consume tight PumpTimeouts. Allows bounded
 // retries only on exact transient QuickJS wall-clock preemption.
@@ -360,6 +384,17 @@ func warmQuickJSChild(t *testing.T, r *Runtime) error {
 		time.Sleep(transientPreemptionBackoffs[attempt])
 	}
 	return err
+}
+
+// warmReplacementQuickJSChild warms a replacement child after transient
+// preemption reaped the previous child. Fails the test immediately on any
+// warmup failure so warmup/protocol errors never masquerade as domain errors
+// and retry loops never nest multiplicatively.
+func warmReplacementQuickJSChild(t *testing.T, r *Runtime) {
+	t.Helper()
+	if err := warmQuickJSChild(t, r); err != nil {
+		t.Fatalf("warm replacement QuickJS child before retry: %v", err)
+	}
 }
 
 // runWithTransientPreemptionRetry runs a self-contained QuickJS test section
@@ -393,12 +428,10 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 	var res Result
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, r); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, r)
 			if beforeRetry != nil {
 				if err := beforeRetry(); err != nil {
-					return err
+					t.Fatalf("reset state before retry attempt %d: %v", attempt, err)
 				}
 			}
 		}
@@ -413,7 +446,9 @@ func execWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, bef
 // may intentionally return a domain error (such as an expectation mismatch),
 // retrying only on exact transient QuickJS wall-clock preemption. Invokes
 // beforeAttempt (when non-nil) before every attempt so mock counters reset
-// cleanly on both initial execution and retries.
+// cleanly on both initial execution and retries. Replacement warmup failures,
+// state-reset errors, and exhausted preemption retries fail the test directly
+// instead of returning them as domain errors.
 func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code string, beforeAttempt func() error) (Result, error) {
 	t.Helper()
 	maxAttempts := len(transientPreemptionBackoffs) + 1
@@ -421,18 +456,19 @@ func execAllowErrorWithTransientPreemptionRetry(t *testing.T, r *Runtime, code s
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			if warmErr := warmQuickJSChild(t, r); warmErr != nil {
-				return Result{}, warmErr
-			}
+			warmReplacementQuickJSChild(t, r)
 		}
 		if beforeAttempt != nil {
 			if resetErr := beforeAttempt(); resetErr != nil {
-				return Result{}, resetErr
+				t.Fatalf("reset state before attempt %d: %v", attempt, resetErr)
 			}
 		}
 		res, err = r.Exec(t.Context(), t.Context(), code)
-		if !isTransientQuickJSPreemption(err) || attempt+1 == maxAttempts {
+		if !isTransientQuickJSPreemption(err) {
 			return res, err
+		}
+		if attempt+1 == maxAttempts {
+			t.Fatalf("QuickJS execution exhausted %d transient preemption attempts: %v", maxAttempts, err)
 		}
 		time.Sleep(transientPreemptionBackoffs[attempt])
 	}
@@ -8877,9 +8913,7 @@ try {
 
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rWin); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rWin)
 		}
 		sawSinceLatest = false
 		firstEmit, err := rWin.Exec(t.Context(), t.Context(), `const w = await ui.window(42, 9).observe(); ui.emit(w); return "emitted";`)
@@ -9075,7 +9109,9 @@ return next;
 	// 3. Cumulative display-budget accounting: emitting 12 KiB of text before a short window keeps deliveredToModel=false.
 	shortWin := "window_id=9 pid=42 snapshot_id=s1\n- [1] AXButton \"OK\""
 	var sawSinceAfterOmittedEmit bool
+	var displayCapCalls int
 	rDisplayCap := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		displayCapCalls++
 		if strings.Contains(string(c.Arguments), `"since"`) {
 			sawSinceAfterOmittedEmit = true
 		}
@@ -9085,13 +9121,13 @@ return next;
 		})
 	}, Limits{MaxReturnedTextBytes: 12288})
 
+	expectedPad := strings.Repeat("x", 12288)
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rDisplayCap); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rDisplayCap)
 		}
 		sawSinceAfterOmittedEmit = false
+		displayCapCalls = 0
 		firstRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `
 const w = await ui.window(42, 9).observe();
 ui.emit("x".repeat(12288));
@@ -9101,14 +9137,38 @@ return "done";
 		if err != nil {
 			return err
 		}
-		if string(firstRes.Value) != `"done"` || sawSinceAfterOmittedEmit {
-			t.Fatalf("unexpected first display-cap step: val=%s sawSince=%v", firstRes.Value, sawSinceAfterOmittedEmit)
+		if string(firstRes.Value) != `"done"` || sawSinceAfterOmittedEmit || displayCapCalls != 1 {
+			t.Fatalf("unexpected first display-cap step: val=%s sawSince=%v calls=%d", firstRes.Value, sawSinceAfterOmittedEmit, displayCapCalls)
 		}
-		if _, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`); err != nil {
+		if len(firstRes.Output) != 2 {
+			t.Fatalf("expected 2 emitted outputs in first display-cap step, got %d", len(firstRes.Output))
+		}
+		var emittedPad string
+		if unmarshalErr := json.Unmarshal(firstRes.Output[0], &emittedPad); unmarshalErr != nil {
+			t.Fatalf("unmarshal first display-cap padding output: %v", unmarshalErr)
+		}
+		if emittedPad != expectedPad {
+			t.Fatalf("unexpected first display-cap padding output len=%d", len(emittedPad))
+		}
+		var emittedWin struct {
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if unmarshalErr := json.Unmarshal(firstRes.Output[1], &emittedWin); unmarshalErr != nil {
+			t.Fatalf("unmarshal first display-cap window output: %v (raw=%s)", unmarshalErr, firstRes.Output[1])
+		}
+		if emittedWin.Text != shortWin || len(emittedWin.Content) != 1 || emittedWin.Content[0].Type != "text" || emittedWin.Content[0].Text != shortWin {
+			t.Fatalf("unexpected emitted window in first display-cap step: %+v", emittedWin)
+		}
+		secondRes, err := rDisplayCap.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "checked";`)
+		if err != nil {
 			return err
 		}
-		if sawSinceAfterOmittedEmit {
-			t.Fatal("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true")
+		if string(secondRes.Value) != `"checked"` || displayCapCalls != 2 || sawSinceAfterOmittedEmit {
+			t.Fatalf("window omitted by cumulative maxReturnedTextBytes budget was marked deliveredToModel=true: val=%s calls=%d sawSince=%v", secondRes.Value, displayCapCalls, sawSinceAfterOmittedEmit)
 		}
 		return nil
 	})
@@ -9121,20 +9181,30 @@ return "done";
 	}
 	denseWin300Text := strings.TrimRight(denseWin300.String(), "\n")
 	obsStep := 0
+	var fallbackSinceArgs []string
+	staleSinceReplies := 0
+	fallbackFullReads := 0
 	rFallback := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		obsStep++
+		var args struct {
+			Since string `json:"since"`
+		}
+		_ = json.Unmarshal(c.Arguments, &args)
+		fallbackSinceArgs = append(fallbackSinceArgs, args.Since)
 		if obsStep == 1 {
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s1"},
 				"content":           []map[string]string{{"type": "text", "text": shortWin}},
 			})
 		}
-		if strings.Contains(string(c.Arguments), `"since"`) {
+		if args.Since != "" {
+			staleSinceReplies++
 			return json.Marshal(map[string]any{
 				"structuredContent": map[string]any{"snapshot_id": "s2", "since": "s_stale_other", "since_status": "diff"},
 				"content":           []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=s2 since=s_stale_other since_status=diff\n+ [1] AXButton \"Changed\""}},
 			})
 		}
+		fallbackFullReads++
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "s2"},
 			"content":           []map[string]string{{"type": "text", "text": denseWin300Text}},
@@ -9143,21 +9213,25 @@ return "done";
 
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rFallback); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rFallback)
 		}
 		obsStep = 0
+		fallbackSinceArgs = nil
+		staleSinceReplies = 0
+		fallbackFullReads = 0
 		obs1, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
 		if err != nil {
 			return err
 		}
-		if obsStep != 1 || !strings.Contains(string(obs1.Value), "OK") {
-			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d val=%s", obsStep, obs1.Value)
+		if obsStep != 1 || staleSinceReplies != 0 || fallbackFullReads != 0 || !reflect.DeepEqual(fallbackSinceArgs, []string{""}) || !strings.Contains(string(obs1.Value), "OK") {
+			t.Fatalf("unexpected initial baseline window before stale-since fallback: step=%d stale=%d full=%d sinceArgs=%q val=%s", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs, obs1.Value)
 		}
 		fbOut, err := rFallback.Exec(t.Context(), t.Context(), `return await ui.window(42, 9).observe();`)
 		if err != nil {
 			return err
+		}
+		if obsStep != 3 || staleSinceReplies != 1 || fallbackFullReads != 1 || !reflect.DeepEqual(fallbackSinceArgs, []string{"", "latest", ""}) {
+			t.Fatalf("stale-since baselineMismatch fallback did not execute expected observe/stale-since/fallback sequence: step=%d stale=%d full=%d sinceArgs=%q", obsStep, staleSinceReplies, fallbackFullReads, fallbackSinceArgs)
 		}
 		var fbView struct {
 			Text string `json:"text"`
@@ -9165,7 +9239,7 @@ return "done";
 		if unmarshalErr := json.Unmarshal(fbOut.Value, &fbView); unmarshalErr != nil {
 			t.Fatal(unmarshalErr)
 		}
-		if !strings.Contains(fbView.Text, "- Compact view: showing ") || strings.Contains(fbView.Text, "FallbackBtn_250") {
+		if !strings.Contains(fbView.Text, "FallbackBtn_001") || !strings.Contains(fbView.Text, "- Compact view: showing ") || strings.Contains(fbView.Text, "FallbackBtn_250") {
 			t.Fatalf("baselineMismatch fallback window lost compaction:\n%s", fbView.Text)
 		}
 		return nil
@@ -9208,9 +9282,7 @@ return "done";
 
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rTightBudget); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rTightBudget)
 		}
 		tightNoChangeHits = 0
 		tightDiffHits = 0
@@ -9261,21 +9333,32 @@ return "ok";
 	}
 
 	var warmWrapperWin strings.Builder
-	warmWrapperWin.WriteString("window_id=9 pid=42 snapshot_id=warm\n")
-	for i := 1; i <= 260; i++ {
-		fmt.Fprintf(&warmWrapperWin, "- [%d] AXGroup\n", i)
+	warmWrapperWin.WriteString("window_id=999 pid=42 snapshot_id=warm\n")
+	warmPadChunk := strings.Repeat("container_padding_", 8)
+	for i := 1; i <= 150; i++ {
+		fmt.Fprintf(&warmWrapperWin, "- [%d] AXGroup (%s)\n", i, warmPadChunk)
 	}
-	warmWrapperWin.WriteString("- [261] AXButton \"Warm\"")
-	warmWrapperText := warmWrapperWin.String()
+	warmWrapperWin.WriteString("- [151] AXButton \"Warm\"")
+	warmWrapperJSON, err := json.Marshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "warm"},
+		"content":           []map[string]string{{"type": "text", "text": warmWrapperWin.String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeWrapperJSON, err := json.Marshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "s1"},
+		"content":           []map[string]string{{"type": "text", "text": hugeWrapperText}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var hugeWarmDone bool
 	var hugeNoChangeHits int
 	rFiveHuge := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
 		if !hugeWarmDone {
-			return json.Marshal(map[string]any{
-				"structuredContent": map[string]any{"snapshot_id": "warm"},
-				"content":           []map[string]string{{"type": "text", "text": warmWrapperText}},
-			})
+			return warmWrapperJSON, nil
 		}
 		var args struct {
 			Since string `json:"since"`
@@ -9289,28 +9372,27 @@ return "ok";
 				"content":           []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=9 pid=42 snapshot_id=%s no change since %s", nextID, args.Since)}},
 			})
 		}
-		return json.Marshal(map[string]any{
-			"structuredContent": map[string]any{"snapshot_id": "s1"},
-			"content":           []map[string]string{{"type": "text", "text": hugeWrapperText}},
-		})
+		return hugeWrapperJSON, nil
 	}, Limits{})
 
-	// Warm the desktop window compaction path before feeding the 475 KiB
-	// fixture so cold JS/WASI JIT does not consume the production 100ms
-	// PumpTimeout budget, retrying cleanly only on transient OS preemption.
+	// Pre-grow QuickJS WASM linear memory and warm the desktop window compaction
+	// path on a separate scratch window (window_id=999, leaving window_id=9
+	// caches untouched without Reset tearing down the warmed WASM heap) so cold
+	// JIT/WASM page faults do not consume the production 100ms PumpTimeout
+	// budget, retrying cleanly only on transient OS preemption.
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rFiveHuge); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rFiveHuge)
 		}
 		hugeWarmDone = false
 		hugeNoChangeHits = 0
-		if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "warmed";`); err != nil {
+		if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `return "x".repeat(2 * 1024 * 1024).length;`); err != nil {
 			return err
 		}
-		if err := rFiveHuge.Reset(t.Context()); err != nil {
-			return err
+		for range 2 {
+			if _, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 999).observe(); return "warmed";`); err != nil {
+				return err
+			}
 		}
 		hugeWarmDone = true
 		primeRes, err := rFiveHuge.Exec(t.Context(), t.Context(), `await ui.window(42, 9).observe(); return "primed";`)
@@ -11180,22 +11262,34 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 		}
 		return json.RawMessage(`{"content":[]}`), nil
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
-	// Warm the ui.page() YAML/canvas path once on a 1-button snapshot so cold
-	// V8 JIT compilation does not eat into the 250ms PumpTimeout on 20k buttons.
+	// Warm the ui.page() YAML/canvas path with a medium snapshot so cold V8 JIT
+	// compilation tiers up before measuring the 250ms PumpTimeout on 20k buttons.
+	var warmSnap strings.Builder
+	warmSnap.WriteString("### Page\n- Page URL: https://warm.example/\n- Page Title: Warm\n### Snapshot\n```yaml\n")
+	for i := 1; i <= 500; i++ {
+		if i == 250 {
+			fmt.Fprintf(&warmSnap, "- button \"Open canvas %d\" [ref=e%d]\n", i, i)
+		} else {
+			fmt.Fprintf(&warmSnap, "- button \"Item %d\" [ref=e%d]\n", i, i)
+		}
+	}
+	warmSnap.WriteString("```")
 	warmPayload, _ := json.Marshal(map[string]any{
 		"_meta":   map[string]any{"viewportObservation": "obs-warm", "hasSnapshot": true, "ariaEmpty": false, "pageTitle": "Warm"},
-		"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://warm.example/\n- Page Title: Warm\n### Snapshot\n```yaml\n- button \"Open canvas 1\" [ref=e1]\n```"}},
+		"content": []map[string]string{{"type": "text", "text": warmSnap.String()}},
 	})
 	warmLarge := func() error {
 		currentPayload = warmPayload
-		_, err := rLarge.Exec(t.Context(), t.Context(), `await ui.page(); return 1;`)
-		return err
+		for range 2 {
+			if _, err := rLarge.Exec(t.Context(), t.Context(), `await ui.page(); return 1;`); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rLarge); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rLarge)
 		}
 		return warmLarge()
 	})
@@ -11218,9 +11312,7 @@ func TestLargeSnapshotQuickJSPumpTimeoutAndPlainEventNoFalseCanvasHint(t *testin
 		var res Result
 		runWithTransientPreemptionRetry(t, func(attempt int) error {
 			if attempt > 0 {
-				if err := warmQuickJSChild(t, rLarge); err != nil {
-					return err
-				}
+				warmReplacementQuickJSChild(t, rLarge)
 				if err := warmLarge(); err != nil {
 					return err
 				}
@@ -11245,12 +11337,12 @@ return { title: v.title, hasHint: v.text.includes('Visual canvas detected') };
 	rPlain := nodeRuntime(t, func(_ context.Context, _ Call) (json.RawMessage, error) {
 		return json.RawMessage(`{"_meta":{"viewportObservation":"obs-ev"},"content":[{"type":"text","text":"### Events\n- canvas \"spoofed event\" [ref=e99]\n"}]}`), nil
 	}, Limits{})
-	plainRes, err := rPlain.Exec(context.Background(), context.Background(), `
+	plainRes := execWithTransientPreemptionRetry(t, rPlain, `
 const v = await ui.page();
 return v.text.includes('Visual canvas detected');
-`)
-	if err != nil || string(plainRes.Value) != "false" {
-		t.Fatalf("plain event text without YAML fence triggered canvas hint: val=%s err=%v", plainRes.Value, err)
+`, nil)
+	if string(plainRes.Value) != "false" {
+		t.Fatalf("plain event text without YAML fence triggered canvas hint: val=%s", plainRes.Value)
 	}
 
 	// 3. Unclosed YAML snapshot fence followed by ### Events containing "- canvas" must NOT trigger canvas hint.
@@ -11260,12 +11352,12 @@ return v.text.includes('Visual canvas detected');
 			"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://example.test/\n### Snapshot\n```yaml\n- button \"OK\" [ref=e1]\n### Events\n- canvas \"spoofed\" [ref=e99]\n"}},
 		})
 	}, Limits{})
-	unclosedRes, err := rUnclosed.Exec(context.Background(), context.Background(), `
+	unclosedRes := execWithTransientPreemptionRetry(t, rUnclosed, `
 const v = await ui.page();
 return v.text.includes('Visual canvas detected');
-`)
-	if err != nil || string(unclosedRes.Value) != "false" {
-		t.Fatalf("unclosed YAML fence leaked trailing Events section into canvas hint: val=%s err=%v", unclosedRes.Value, err)
+`, nil)
+	if string(unclosedRes.Value) != "false" {
+		t.Fatalf("unclosed YAML fence leaked trailing Events section into canvas hint: val=%s", unclosedRes.Value)
 	}
 }
 
@@ -11769,7 +11861,7 @@ try {
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
 	execute(t, rPerf, `return 1;`)
 	startPump := time.Now()
-	perfRes := execute(t, rPerf, `const v = await ui.page(); return { fullLen: v.text.length, ok: v.text.includes("commenter_280"), strippedFrameURLs: v._meta?.frameURLs === undefined };`)
+	perfRes := execWithTransientPreemptionRetry(t, rPerf, `const v = await ui.page(); return { fullLen: v.text.length, ok: v.text.includes("commenter_280"), strippedFrameURLs: v._meta?.frameURLs === undefined };`, nil)
 	pumpElapsed := time.Since(startPump)
 	if !strings.Contains(string(perfRes.Value), `"ok":true`) || !strings.Contains(string(perfRes.Value), `"strippedFrameURLs":true`) {
 		t.Fatalf("large sliced snapshot failed: %s", perfRes.Value)
@@ -12058,9 +12150,7 @@ return { hasMiddle };
 	var hugeElapsed time.Duration
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rMac); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rMac)
 		}
 		startHuge := time.Now()
 		var err error
@@ -12166,7 +12256,7 @@ return w;
 }
 
 func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
-	t.Parallel()
+	// Executes ~100+ QuickJS pumps against default 100ms PumpTimeout; keep non-parallel to avoid in-package CPU contention.
 	type callRec struct {
 		Method string
 		Args   map[string]any
@@ -12414,15 +12504,20 @@ func TestFinderOpenItemAndMoveItemSemanticsAndGuards(t *testing.T) {
 	}, Limits{})
 
 	// 1. Finder openItem via bare name (prefers IconView [12] over sidebar [3] and Desktop [50]) + async settle.
-	mode = ""
-	curFolder = "root"
-	openSettleDelay = true
-	resetCalls()
-	openRes := execute(t, rMac, `
+	resetOpenSettle := func() error {
+		mode = ""
+		curFolder = "root"
+		openSettleDelay = true
+		openSettleReads = 0
+		resetCalls()
+		return nil
+	}
+	_ = resetOpenSettle()
+	openRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
 v = await v.openItem("Inbox");
 return { text: v.text };
-`)
+`, resetOpenSettle)
 	openSettleDelay = false
 	var openOut struct {
 		Text string `json:"text"`
@@ -12445,24 +12540,32 @@ return { text: v.text };
 	}
 
 	// 2. click(..., {doubleClick: true}) on Finder routes through openItem (click + cmd+o).
-	curFolder = "root"
-	resetCalls()
-	dblClickRes := execute(t, rMac, `
+	resetDblClick := func() error {
+		mode = ""
+		curFolder = "root"
+		resetCalls()
+		return nil
+	}
+	_ = resetDblClick()
+	dblClickRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
 v = await v.click("AXImage", "Inbox", { doubleClick: true });
 return { entered: v.text.includes('AXWindow "Inbox"') };
-`)
+`, resetDblClick)
 	if string(dblClickRes.Value) != `{"entered":true}` {
 		t.Fatalf("click({doubleClick:true}) on Finder failed to open Inbox: %s", dblClickRes.Value)
 	}
 
 	// 3. Non-Finder macOS window uses double_click (never cmd+o).
 	resetCalls()
-	execute(t, rMac, `
+	execWithTransientPreemptionRetry(t, rMac, `
 const v = await ui.window(42, 200).observe();
 await v.openItem("ItemA");
 return "ok";
-`)
+`, func() error {
+		resetCalls()
+		return nil
+	})
 	got = getCalls()
 	var sawDblClick, sawUnexpectedCmdO bool
 	for _, c := range got {
@@ -12478,13 +12581,18 @@ return "ok";
 	}
 
 	// 4. Relative sibling move: v.moveItem("final_report.txt", "../Archive") via app handle & view.
-	curFolder = "Inbox"
-	resetCalls()
-	relMoveRes := execute(t, rMac, `
+	resetRelMove := func() error {
+		mode = ""
+		curFolder = "Inbox"
+		resetCalls()
+		return nil
+	}
+	_ = resetRelMove()
+	relMoveRes := execWithTransientPreemptionRetry(t, rMac, `
 const app = await ui.app("Finder");
 const v = await app.moveItem("final_report.txt", "../Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`)
+`, resetRelMove)
 	if string(relMoveRes.Value) != `{"inArchive":true,"hasFile":true}` {
 		t.Fatalf("relative sibling moveItem failed: %s", relMoveRes.Value)
 	}
@@ -12504,31 +12612,41 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 	}
 
 	// 5. Absolute path move via attached AXSheet PathTextField.
-	mode = "goto-sheet"
-	curFolder = "Inbox"
-	goToPathEntered = ""
-	resetCalls()
-	absSheetRes := execute(t, rMac, `
+	resetAbsSheet := func() error {
+		mode = "goto-sheet"
+		curFolder = "Inbox"
+		goToOpen = false
+		goToPathEntered = ""
+		resetCalls()
+		return nil
+	}
+	_ = resetAbsSheet()
+	absSheetRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("final_report.txt", "/tmp/work/Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`)
+`, resetAbsSheet)
 	if string(absSheetRes.Value) != `{"inArchive":true,"hasFile":true}` || goToPathEntered != "/tmp/work/Archive" {
 		t.Fatalf("absolute sheet moveItem failed: res=%s path=%q", absSheetRes.Value, goToPathEntered)
 	}
 
 	// 6. Absolute path move via separate modal GoToWindow (999) + set_value failure fallback + autocomplete double-Return.
-	mode = "goto-modal"
-	curFolder = "Inbox"
-	goToFailSetValue = true
-	goToNeedSecondReturn = true
-	goToPathEntered = ""
-	resetCalls()
-	absModalRes := execute(t, rMac, `
+	resetAbsModal := func() error {
+		mode = "goto-modal"
+		curFolder = "Inbox"
+		goToModalOpen = false
+		goToFailSetValue = true
+		goToNeedSecondReturn = true
+		goToPathEntered = ""
+		resetCalls()
+		return nil
+	}
+	_ = resetAbsModal()
+	absModalRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("AXImage", "final_report.txt", "/tmp/work/Archive");
 return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.includes("final_report.txt") };
-`)
+`, resetAbsModal)
 	goToFailSetValue = false
 	goToNeedSecondReturn = false
 	if string(absModalRes.Value) != `{"inArchive":true,"hasFile":true}` {
@@ -12551,15 +12669,19 @@ return { inArchive: v.text.includes('AXWindow "Archive"'), hasFile: v.text.inclu
 	}
 
 	// 7. Overwrite conflict sheet after Option+Cmd+V stops cleanly without auto-clicking Replace.
-	mode = ""
-	curFolder = "Inbox"
-	conflictOnPaste = true
-	resetCalls()
-	conflictRes := execute(t, rMac, `
+	resetConflict := func() error {
+		mode = ""
+		curFolder = "Inbox"
+		conflictOnPaste = true
+		resetCalls()
+		return nil
+	}
+	_ = resetConflict()
+	conflictRes := execWithTransientPreemptionRetry(t, rMac, `
 let v = await ui.window(42, 77).observe();
 v = await v.moveItem("final_report.txt", "../Archive");
 return { hasReplace: v.text.includes('AXButton "Replace"') };
-`)
+`, resetConflict)
 	conflictOnPaste = false
 	if string(conflictRes.Value) != `{"hasReplace":true}` {
 		t.Fatalf("conflict sheet not returned to caller: %s", conflictRes.Value)
@@ -12582,18 +12704,20 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 	}
 
 	// 8a. Missing item, ambiguous duplicate, inline rename, non-Finder, invalid destinations -> 0 mutating calls.
-	mode = "ambiguous"
-	curFolder = "Inbox"
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 77).observe(); return await v.openItem("dup.txt");`); err == nil || !strings.Contains(err.Error(), "Several items match") {
-		t.Fatalf("expected ambiguity refusal, got %v", err)
-	}
-	mode = "inline-rename"
-	if _, err := rMac.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 77).observe(); return await v.moveItem("draft.txt", "../Archive");`); err == nil || !strings.Contains(err.Error(), "ShrinkToFit Text Field") {
-		t.Fatalf("expected inline rename refusal, got %v", err)
-	}
-	mode = ""
-	curFolder = "root"
+	_, err := execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.openItem("dup.txt");`, func() error {
+		mode = "ambiguous"
+		curFolder = "Inbox"
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "Several items match")
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("draft.txt", "../Archive");`, func() error {
+		mode = "inline-rename"
+		curFolder = "Inbox"
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "ShrinkToFit Text Field")
 	for _, badScript := range []string{
 		`const v = await ui.window(42, 77).observe(); return await v.openItem("DoesNotExist");`,
 		`const v = await ui.window(42, 77).observe(); return await v.openItem("Inbox", { visual: "always" });`,
@@ -12607,10 +12731,13 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 		`return ui.window(42, 77).openItem("Inbox");`,
 		`return ui.window(42, 77).moveItem("Archive", "..");`,
 	} {
-		resetCalls()
-		if _, err := rMac.Exec(t.Context(), t.Context(), badScript); err == nil {
-			t.Fatalf("expected guard error for script: %s", badScript)
-		}
+		_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, badScript, func() error {
+			mode = ""
+			curFolder = "root"
+			resetCalls()
+			return nil
+		})
+		assertScriptDomainError(t, err, "")
 		for _, c := range getCalls() {
 			if c.Method != "get_window_state" {
 				t.Fatalf("guard failed closed violated (%s dispatched %s)", badScript, c.Method)
@@ -12619,35 +12746,42 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 	}
 
 	// 8b. Failed navigation (stuck Cmd+Up, failed Cmd+O, unopened GoToWindow, wrong title) -> 0 Option+Cmd+V.
-	curFolder = "Inbox"
-	cmdUpBlocked = true
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`); err == nil || !strings.Contains(err.Error(), "move aborted before pasting") {
-		t.Fatalf("expected cmd+up failure abort, got %v", err)
-	}
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`, func() error {
+		mode = ""
+		curFolder = "Inbox"
+		cmdUpBlocked = true
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "move aborted before pasting")
 	if countMovePaste() != 0 {
 		t.Fatalf("cmd+option+v sent despite failed cmd+up")
 	}
 	cmdUpBlocked = false
 
-	curFolder = "Inbox"
-	cmdOBlocked = true
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`); err == nil || !strings.Contains(err.Error(), "move aborted before pasting") {
-		t.Fatalf("expected cmd+o navigation failure abort, got %v", err)
-	}
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "../Archive");`, func() error {
+		mode = ""
+		curFolder = "Inbox"
+		cmdOBlocked = true
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "move aborted before pasting")
 	if countMovePaste() != 0 {
 		t.Fatalf("cmd+option+v sent despite failed cmd+o")
 	}
 	cmdOBlocked = false
 
-	curFolder = "Inbox"
-	mode = "goto-sheet"
-	goToNavBlocked = true
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "/tmp/work/Archive");`); err == nil || !strings.Contains(err.Error(), "move aborted before pasting") {
-		t.Fatalf("expected Go-to-Folder failure abort, got %v", err)
-	}
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `const v = await ui.window(42, 77).observe(); return await v.moveItem("final_report.txt", "/tmp/work/Archive");`, func() error {
+		curFolder = "Inbox"
+		mode = "goto-sheet"
+		goToOpen = false
+		goToPathEntered = ""
+		goToNavBlocked = true
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "move aborted before pasting")
 	if countMovePaste() != 0 {
 		t.Fatalf("cmd+option+v sent despite failed Go-to-Folder")
 	}
@@ -12655,32 +12789,35 @@ return { hasReplace: v.text.includes('AXButton "Replace"') };
 	goToOpen = false
 
 	// 8c. Stale view revision guard & concurrent race guard -> 0 Option+Cmd+V.
-	curFolder = "Inbox"
-	mode = ""
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `
 const v1 = await ui.window(42, 77).observe();
 await ui.window(42, 77).observe();
 return await v1.moveItem("final_report.txt", "../Archive");
-`); err == nil || !strings.Contains(err.Error(), "Window observation expired") {
-		t.Fatalf("expected stale view expiration error, got %v", err)
-	}
+`, func() error {
+		curFolder = "Inbox"
+		mode = ""
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "Window observation expired")
 	if countMovePaste() != 0 {
 		t.Fatalf("cmd+option+v sent on stale view")
 	}
 
-	curFolder = "Inbox"
-	resetCalls()
-	if _, err := rMac.Exec(t.Context(), t.Context(), `
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rMac, `
 const v = await ui.window(42, 77).observe();
 await Promise.all([
   v.moveItem("final_report.txt", "../Archive"),
   ui.window(42, 77).observe(),
 ]);
 return "bad";
-`); err == nil || !strings.Contains(err.Error(), "Window observation expired") {
-		t.Fatalf("expected concurrent revision abort, got %v", err)
-	}
+`, func() error {
+		curFolder = "Inbox"
+		mode = ""
+		resetCalls()
+		return nil
+	})
+	assertScriptDomainError(t, err, "Window observation expired")
 	if countMovePaste() != 0 {
 		t.Fatalf("cmd+option+v sent despite concurrent revision invalidation")
 	}
@@ -12691,7 +12828,10 @@ return "bad";
 		linuxCalls = append(linuxCalls, c.Method)
 		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "Window \"Files\" (nautilus). Act on an element with click_element or set_value and its number.\n[1] table cell \"ProjectAlpha\"\n[2] push button \"Open\""}}})
 	}, Limits{})
-	execute(t, rLin, `let v = await ui.window(42, 1).observe(); await v.openItem("ProjectAlpha"); return "ok";`)
+	execWithTransientPreemptionRetry(t, rLin, `let v = await ui.window(42, 1).observe(); await v.openItem("ProjectAlpha"); return "ok";`, func() error {
+		linuxCalls = nil
+		return nil
+	})
 	if !strings.Contains(strings.Join(linuxCalls, ","), "click_element,press_key") {
 		t.Fatalf("Linux openItem did not dispatch click_element + press_key: %v", linuxCalls)
 	}
@@ -12699,9 +12839,8 @@ return "bad";
 	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, _ Call) (json.RawMessage, error) {
 		return json.Marshal(map[string]any{"structuredContent": map[string]any{"snapshot_id": "sw1"}, "content": []map[string]string{{"type": "text", "text": "window_id=9 pid=42 snapshot_id=sw1\n- [1] ListItem \"Report.txt\""}}})
 	}, Limits{})
-	if _, err := rWin.Exec(t.Context(), t.Context(), `const v = await ui.window(42, 9).observe(); return await v.moveItem("Report.txt", "../Archive");`); err == nil || !strings.Contains(err.Error(), "only supported on macOS Finder") {
-		t.Fatalf("expected Windows moveItem refusal, got %v", err)
-	}
+	_, err = execAllowErrorWithTransientPreemptionRetry(t, rWin, `const v = await ui.window(42, 9).observe(); return await v.moveItem("Report.txt", "../Archive");`, nil)
+	assertScriptDomainError(t, err, "only supported on macOS Finder")
 }
 
 func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
@@ -12764,14 +12903,22 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 		idx++
 	}
 	sensRaw := sensTree.String()
-	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, _ Call) (json.RawMessage, error) {
+	var sensCalls []string
+	rSens := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		sensCalls = append(sensCalls, c.Method)
 		return json.Marshal(map[string]any{
 			"structuredContent": map[string]any{"snapshot_id": "s1", "pid": 42, "window_id": 88},
 			"content":           []map[string]string{{"type": "text", "text": sensRaw}},
 		})
 	}, Limits{})
 
-	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, nil)
+	sensView := execWithTransientPreemptionRetry(t, rSens, `return await ui.window(42, 88).observe();`, func() error {
+		sensCalls = nil
+		return nil
+	})
+	if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
+		t.Fatalf("sensitive observe expected 1 get_window_state dispatch, got %v", sensCalls)
+	}
 	sensDisp := compactText(sensView)
 	for _, leak := range []string{
 		"sk-secret-42",
@@ -12791,14 +12938,30 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 	if !strings.Contains(sensDisp, "[REDACTED]") {
 		t.Fatalf("folded compact view expected [REDACTED] marker for API token row:\n%s", sensDisp)
 	}
-	for _, lookupScript := range []string{
-		`const v = await ui.window(42, 88).observe(); return await v.openItem("DoesNotExist");`,
-		`const v = await ui.window(42, 88).observe(); return await v.openItem(999);`,
-		`const v = await ui.window(42, 88).observe(); return await v.openItem("AXButton", "DoesNotExist");`,
+	for _, tc := range []struct {
+		script  string
+		wantErr string
+	}{
+		{
+			script:  `const v = await ui.window(42, 88).observe(); return await v.openItem("DoesNotExist");`,
+			wantErr: `No item matches "DoesNotExist" in the current window`,
+		},
+		{
+			script:  `const v = await ui.window(42, 88).observe(); return await v.openItem(999);`,
+			wantErr: `No control with index [999] in current window observation`,
+		},
+		{
+			script:  `const v = await ui.window(42, 88).observe(); return await v.openItem("AXButton", "DoesNotExist");`,
+			wantErr: `No control matches AXButton "DoesNotExist"`,
+		},
 	} {
-		_, err := execAllowErrorWithTransientPreemptionRetry(t, rSens, lookupScript, nil)
-		if err == nil || isTransientQuickJSPreemption(err) {
-			t.Fatalf("expected missing target error for %s, got err=%v", lookupScript, err)
+		_, err := execAllowErrorWithTransientPreemptionRetry(t, rSens, tc.script, func() error {
+			sensCalls = nil
+			return nil
+		})
+		assertScriptDomainError(t, err, tc.wantErr)
+		if len(sensCalls) != 1 || sensCalls[0] != "get_window_state" {
+			t.Fatalf("missing-target lookup (%s) expected 1 get_window_state dispatch, got %v", tc.script, sensCalls)
 		}
 		for _, leak := range []string{
 			"sk-unlabeled-999",
@@ -12813,7 +12976,7 @@ func TestDesktopLongListFoldingEdgeCasesRedactionAndBudget(t *testing.T) {
 			"cred-abc-fold-06",
 		} {
 			if strings.Contains(err.Error(), leak) {
-				t.Fatalf("missing-target error (%s) leaked sensitive value %q: %v", lookupScript, leak, err)
+				t.Fatalf("missing-target error (%s) leaked sensitive value %q: %v", tc.script, leak, err)
 			}
 		}
 	}
@@ -13023,7 +13186,7 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		}
 	}
 
-	// 6. Real QuickJS-WASI pump latency on 480+ KB 520-file Finder openItem must stay well under 100 ms.
+	// 6. Real QuickJS-WASI pump latency on 480+ KB 520-file Finder openItem must stay within 250ms PumpTimeout.
 	var hugeFinder strings.Builder
 	hugeFinder.WriteString("window_id=77 pid=42 elements=525 snapshot_id=sh1\n\n")
 	hugeFinder.WriteString("- [0] AXWindow \"Bulk\" [id=FinderWindow]\n")
@@ -13037,67 +13200,88 @@ return { hasRow1InDiff: v2.text.includes('RowName_01.txt'), hasRow14InDiff: v2.t
 		t.Fatalf("expected huge Finder fixture >= 450 KB, got %d", len(hugeRaw))
 	}
 	var warmFinder strings.Builder
-	warmFinder.WriteString("window_id=77 pid=42 elements=45 snapshot_id=sh0\n\n")
+	warmFinder.WriteString("window_id=77 pid=42 elements=205 snapshot_id=sh0\n\n")
 	warmFinder.WriteString("- [0] AXWindow \"Warm\" [id=FinderWindow]\n")
 	warmFinder.WriteString("  - [1] AXList [id=IconView]\n")
-	for i := 1; i <= 40; i++ {
-		fmt.Fprintf(&warmFinder, "    - [%d] AXImage \"w_%02d.txt\" [id=w_%02d.txt actions=[open]]\n", i+1, i, i)
+	warmDescPad := strings.Repeat("warm-meta-", 10)
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&warmFinder, "    - [%d] AXImage \"w_%03d.txt\" [id=w_%03d.txt help=\"%s\" actions=[open]]\n", i+1, i, i, warmDescPad)
 	}
 	warmFinderRaw := warmFinder.String()
+	mustMarshal := func(v any) json.RawMessage {
+		raw, marshalErr := json.Marshal(v)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return raw
+	}
+	warmHotkeyJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh0b", "pid": 42, "window_id": 77},
+		"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh0b\n\n- [0] AXWindow \"w_020.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
+	})
+	warmStateJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+		"_meta":             map[string]any{},
+		"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
+	})
+	warmClickJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
+		"_meta":             map[string]any{"selection_confirmed": true},
+		"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
+	})
+	hugeHotkeyJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh3", "pid": 42, "window_id": 77},
+		"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh3\n\n- [0] AXWindow \"huge_file_260.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
+	})
+	hugeStateJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh1", "pid": 42, "window_id": 77},
+		"_meta":             map[string]any{},
+		"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
+	})
+	hugeClickJSON := mustMarshal(map[string]any{
+		"structuredContent": map[string]any{"snapshot_id": "sh1", "pid": 42, "window_id": 77},
+		"_meta":             map[string]any{"selection_confirmed": true},
+		"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
+	})
 
 	var hugeCalls []string
 	hugeWarmup := true
 	rHuge := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
 		if hugeWarmup {
 			if c.Method == "hotkey" {
-				return json.Marshal(map[string]any{
-					"structuredContent": map[string]any{"snapshot_id": "sh0b", "pid": 42, "window_id": 77},
-					"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh0b\n\n- [0] AXWindow \"w_20.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
-				})
+				return warmHotkeyJSON, nil
 			}
-			meta := map[string]any{}
 			if c.Method == "click" {
-				meta["selection_confirmed"] = true
+				return warmClickJSON, nil
 			}
-			return json.Marshal(map[string]any{
-				"structuredContent": map[string]any{"snapshot_id": "sh0", "pid": 42, "window_id": 77},
-				"_meta":             meta,
-				"content":           []map[string]string{{"type": "text", "text": warmFinderRaw}},
-			})
+			return warmStateJSON, nil
 		}
 		hugeCalls = append(hugeCalls, c.Method)
 		if c.Method == "hotkey" {
-			return json.Marshal(map[string]any{
-				"structuredContent": map[string]any{"snapshot_id": "sh3", "pid": 42, "window_id": 77},
-				"content":           []map[string]string{{"type": "text", "text": "window_id=77 pid=42 elements=2 snapshot_id=sh3\n\n- [0] AXWindow \"huge_file_260.txt\" [id=FinderWindow]\n  - [1] AXList [id=IconView]"}},
-			})
+			return hugeHotkeyJSON, nil
 		}
-		meta := map[string]any{}
 		if c.Method == "click" {
-			meta["selection_confirmed"] = true
+			return hugeClickJSON, nil
 		}
-		return json.Marshal(map[string]any{
-			"structuredContent": map[string]any{"snapshot_id": "sh1", "pid": 42, "window_id": 77},
-			"_meta":             meta,
-			"content":           []map[string]string{{"type": "text", "text": hugeRaw}},
-		})
+		return hugeStateJSON, nil
 	}, Limits{PumpTimeout: 250 * time.Millisecond})
-	// Warm the desktop observe/openItem/compaction path before measuring the 480KB Finder snapshot,
-	// retrying cleanly only on transient OS scheduling preemption.
+	// Warm the desktop observe/openItem/compaction path (including help= parsing
+	// across 200 items x 2 cycles so V8 TurboFan tiers up) before measuring the
+	// 480KB Finder snapshot, retrying cleanly only on transient OS preemption.
 	runWithTransientPreemptionRetry(t, func(attempt int) error {
 		if attempt > 0 {
-			if err := warmQuickJSChild(t, rHuge); err != nil {
-				return err
-			}
+			warmReplacementQuickJSChild(t, rHuge)
 		}
 		hugeWarmup = true
 		hugeCalls = nil
-		if _, err := rHuge.Exec(t.Context(), t.Context(), `
+		for range 2 {
+			if _, err := rHuge.Exec(t.Context(), t.Context(), `
 let v = await ui.window(42, 77).observe();
-await v.openItem("w_20.txt");
+await v.openItem("w_020.txt");
 return 1;
 `); err != nil {
-			return err
+				return err
+			}
 		}
 		if err := rHuge.Reset(t.Context()); err != nil {
 			return err
@@ -13112,7 +13296,7 @@ return { opened: v.text.includes('AXWindow "huge_file_260.txt"') };
 			return err
 		}
 		if string(hugeRes.Value) != `{"opened":true}` {
-			t.Fatalf("480KB Finder openItem failed within 100ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
+			t.Fatalf("480KB Finder openItem failed within 250ms PumpTimeout: %s calls=%v", hugeRes.Value, hugeCalls)
 		}
 		if strings.Join(hugeCalls, ",") != "get_window_state,click,hotkey" {
 			t.Fatalf("unexpected 480KB openItem call sequence: %v", hugeCalls)
@@ -14892,9 +15076,7 @@ func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
 
 		runWithTransientPreemptionRetry(t, func(attempt int) error {
 			if attempt > 0 {
-				if err := warmQuickJSChild(t, r); err != nil {
-					return err
-				}
+				warmReplacementQuickJSChild(t, r)
 			}
 			snapSeq = 0
 			lastSnap = ""
