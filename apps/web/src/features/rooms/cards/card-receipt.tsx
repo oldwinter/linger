@@ -15,7 +15,7 @@ import { useState, type ReactNode } from "react";
 import { AutoHeight } from "@/components/ui/auto-height";
 import { Icon } from "@/components/ui/icon";
 import { externalConnectionsQueryOptions } from "@/features/apps/connected-apps-queries";
-import { accountIdentityText } from "@/features/apps/connection-state";
+import { accountIdentityText } from "@/features/apps/account-identity";
 import chromeLogo from "@/features/local-computer/logos/chrome.svg";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { webSearchBackendName } from "@/features/web-search/web-search-backends";
