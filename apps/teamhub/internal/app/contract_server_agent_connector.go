@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -49,6 +51,27 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
+	var (
+		auth    agentauth.Authorization
+		hasAuth bool
+	)
+	if a.agentAuth != nil {
+		var err error
+		auth, err = a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+		if err != nil {
+			stage := "authorize"
+			if !isClientAgentAuthError(err) {
+				stage = a.resolveConnectorAccountAuthFailureStage(c)
+			}
+			a.writeConnectorAuthError(c, "resolve connector account", "resolve connector account", stage, err, time.Since(startedAt))
+			return
+		}
+		if auth.IsReadOnlySweep() {
+			a.writeReadOnlySweepForbidden(c)
+			return
+		}
+		hasAuth = true
+	}
 	var input struct {
 		AppKey  string  `json:"app_key"`
 		Account *string `json:"account,omitempty"`
@@ -72,36 +95,8 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	// is configured and active (effective_auth_mode == "direct_oauth") for the
 	// Sponsor account.
 	providerConfigured := a.externalSources.ProviderConfigured()
-	appSupported := false
 	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
-		appSupported = slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey })
-	}
-	var (
-		auth    agentauth.Authorization
-		hasAuth bool
-	)
-	if a.agentAuth != nil {
-		stage := "authorize"
-		if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey && appSupported {
-			if isDirectGoogleAppKey(input.AppKey) && a.googleDirectBridgeConfigured() {
-				stage = "direct_google_preauth"
-			} else {
-				stage = "connector_card_authorize"
-			}
-		}
-		var err error
-		auth, err = a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
-		if a.writeConnectorAuthError(c, "resolve connector account", "resolve connector account", stage, err, time.Since(startedAt)) {
-			return
-		}
-		if auth.IsReadOnlySweep() {
-			a.writeReadOnlySweepForbidden(c)
-			return
-		}
-		hasAuth = true
-	}
-	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
-		if !appSupported {
+		if !slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey }) {
 			a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Unsupported application")
 			return
 		}
@@ -269,6 +264,38 @@ func (a *App) postConnectorCardWithDiagnostics(
 	return roomID, result, true
 }
 
+func isClientAgentAuthError(err error) bool {
+	return errors.Is(err, agentauth.ErrInvalid) ||
+		errors.Is(err, agentauth.ErrCredentialInvalid) ||
+		errors.Is(err, agentauth.ErrForbidden)
+}
+
+// resolveConnectorAccountAuthFailureStage performs a bounded best-effort peek
+// of app_key only after a server/dependency authorization failure (503/500) so
+// diagnostic WARN logs retain the specific preauth/card stage without reading
+// untrusted request bodies before client auth checks.
+func (a *App) resolveConnectorAccountAuthFailureStage(c *gin.Context) string {
+	if a.externalSources == nil || a.externalSources.ProviderConfigured() || c.Request == nil || c.Request.Body == nil {
+		return "authorize"
+	}
+	var input struct {
+		AppKey string `json:"app_key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(c.Request.Body, 4096)).Decode(&input); err != nil {
+		return "authorize"
+	}
+	if input.AppKey == "" || input.AppKey == externalsource.FeishuMailAppKey {
+		return "authorize"
+	}
+	if !slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey }) {
+		return "authorize"
+	}
+	if isDirectGoogleAppKey(input.AppKey) && a.googleDirectBridgeConfigured() {
+		return "direct_google_preauth"
+	}
+	return "connector_card_authorize"
+}
+
 func (a *App) writeConnectorAuthError(
 	c *gin.Context,
 	operation, authAction, stage string,
@@ -279,9 +306,7 @@ func (a *App) writeConnectorAuthError(
 		return false
 	}
 	switch {
-	case errors.Is(err, agentauth.ErrInvalid),
-		errors.Is(err, agentauth.ErrCredentialInvalid),
-		errors.Is(err, agentauth.ErrForbidden):
+	case isClientAgentAuthError(err):
 		return a.writeAgentAuthError(c, authAction, err)
 	case databaseFailureCode(err) != "":
 		a.logConnectedAppsUnavailableWarn(

@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -981,4 +982,179 @@ func TestExecuteAppToolTimeoutLogsExplicitStageWithoutSecrets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveConnectorAccountAuthBeforeDecode(t *testing.T) {
+	t.Parallel()
+	fixedNow := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	invalidPayloads := []struct {
+		name string
+		raw  string
+	}{
+		{name: "malformed json", raw: "{not-json"},
+		{name: "invalid app_key", raw: `{"app_key":" bad key \n"}`},
+		{name: "empty app_key", raw: `{"app_key":""}`},
+	}
+
+	t.Run("invalid and unauthorized credentials reject without reading request body", func(t *testing.T) {
+		for _, authCase := range []struct {
+			name       string
+			err        error
+			wantStatus int
+			wantCode   teamhubagentapi.AgentApiErrorCode
+		}{
+			{
+				name:       "invalid credential returns 401",
+				err:        agentauth.ErrCredentialInvalid,
+				wantStatus: http.StatusUnauthorized,
+				wantCode:   teamhubagentapi.AgentApiErrorCodeAgentCredentialInvalid,
+			},
+			{
+				name:       "forbidden credential returns 403",
+				err:        agentauth.ErrForbidden,
+				wantStatus: http.StatusForbidden,
+				wantCode:   teamhubagentapi.AgentApiErrorCodeOperationForbidden,
+			},
+			{
+				name:       "invalid auth target returns 400 invalid_request",
+				err:        agentauth.ErrInvalid,
+				wantStatus: http.StatusBadRequest,
+				wantCode:   teamhubagentapi.AgentApiErrorCodeInvalidRequest,
+			},
+		} {
+			for _, payload := range invalidPayloads {
+				t.Run(authCase.name+" "+payload.name, func(t *testing.T) {
+					fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+					var logBuf bytes.Buffer
+					fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+					fixture.app.agentAuth = stubConnectorAuthorizer{err: authCase.err}
+
+					body := &countingReadCloser{r: strings.NewReader(payload.raw)}
+					req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/apps/account", body)
+					req.Header.Set("Authorization", "Bearer "+fixture.token)
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					fixture.engine.ServeHTTP(rec, req)
+
+					if rec.Code != authCase.wantStatus {
+						t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), authCase.wantStatus)
+					}
+					assertAgentAPIError(t, rec, authCase.wantCode)
+					if gotBytes := body.n.Load(); gotBytes != 0 {
+						t.Fatalf("request body read %d bytes before auth rejection, want 0", gotBytes)
+					}
+					if len(fixture.postedCards) != 0 {
+						t.Fatalf("posted %d cards on auth failure, want 0", len(fixture.postedCards))
+					}
+					if warn := findWarnEntry(parseJSONLogEntries(t, logBuf.String())); warn != nil {
+						t.Fatalf("unexpected WARN log for client auth error: %+v", warn)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("read_only_sweep rejects with 403 without reading request body", func(t *testing.T) {
+		for _, payload := range invalidPayloads {
+			t.Run(payload.name, func(t *testing.T) {
+				fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+				var logBuf bytes.Buffer
+				fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+				sweepAuth := agentauth.Authorization{
+					Principal: &agentcredential.Principal{
+						TenantID:       "tenant_zero",
+						AgentID:        "agent_zero",
+						AgentActorID:   "actor_agent_zero",
+						AgentType:      "anotherme",
+						SponsorActorID: "actor_owner",
+					},
+					RoomID:           "room_zero",
+					SponsorAccountID: "acct_owner",
+					PolicyMode:       agentcredential.PolicyModeReadOnlySweep,
+				}
+				fixture.app.agentAuth = stubConnectorAuthorizer{auth: sweepAuth}
+
+				body := &countingReadCloser{r: strings.NewReader(payload.raw)}
+				req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/apps/account", body)
+				req.Header.Set("Authorization", "Bearer "+fixture.token)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				fixture.engine.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("status=%d body=%s, want 403", rec.Code, rec.Body.String())
+				}
+				assertAgentAPIError(t, rec, teamhubagentapi.AgentApiErrorCodeOperationForbidden)
+				if gotBytes := body.n.Load(); gotBytes != 0 {
+					t.Fatalf("request body read %d bytes for read_only_sweep, want 0", gotBytes)
+				}
+				if len(fixture.postedCards) != 0 {
+					t.Fatalf("posted %d cards for read_only_sweep, want 0", len(fixture.postedCards))
+				}
+			})
+		}
+	})
+
+	t.Run("server auth failures on malformed json still return 503 or 500 with authorize stage", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			err           error
+			wantStatus    int
+			wantCode      teamhubagentapi.AgentApiErrorCode
+			wantErrorKind string
+			wantTimeout   bool
+		}{
+			{
+				name:          "pg 08006 returns 503",
+				err:           fmt.Errorf("connect: %w", &pgconn.PgError{Code: "08006", Message: "pg-secret-malformed"}),
+				wantStatus:    http.StatusServiceUnavailable,
+				wantCode:      teamhubagentapi.AgentApiErrorCodeDependencyUnavailable,
+				wantErrorKind: string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable),
+				wantTimeout:   false,
+			},
+			{
+				name:          "deadline exceeded returns 500",
+				err:           fmt.Errorf("timeout secret-malformed-token: %w", context.DeadlineExceeded),
+				wantStatus:    http.StatusInternalServerError,
+				wantCode:      teamhubagentapi.AgentApiErrorCodeInternalError,
+				wantErrorKind: "deadline_exceeded",
+				wantTimeout:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+				var logBuf bytes.Buffer
+				fixture.app.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+				fixture.app.agentAuth = delayedConnectorAuthorizer{delay: 15 * time.Millisecond, err: tc.err}
+
+				req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/apps/account", strings.NewReader("{not-json"))
+				req.Header.Set("Authorization", "Bearer "+fixture.token)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				fixture.engine.ServeHTTP(rec, req)
+
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+				}
+				assertAgentAPIError(t, rec, tc.wantCode)
+				rawLogs := logBuf.String()
+				if strings.Contains(rawLogs, "pg-secret-malformed") || strings.Contains(rawLogs, "secret-malformed-token") || strings.Contains(rawLogs, fixture.token) {
+					t.Fatalf("server auth failure WARN leaked secret: %s", rawLogs)
+				}
+				warn := findWarnEntry(parseJSONLogEntries(t, rawLogs))
+				if warn == nil {
+					t.Fatalf("expected structured WARN log, got %q", rawLogs)
+				}
+				if warn["operation"] != "resolve connector account" ||
+					warn["status"] != float64(tc.wantStatus) ||
+					warn["error_code"] != string(tc.wantCode) ||
+					warn["error_kind"] != tc.wantErrorKind ||
+					warn["stage"] != "authorize" ||
+					warn["timeout"] != tc.wantTimeout {
+					t.Fatalf("unexpected server auth failure WARN entry: %+v", warn)
+				}
+			})
+		}
+	})
 }
