@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/entitlement"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 )
 
@@ -574,4 +576,154 @@ func TestRevocationTombstoneFixedWidthTimestampOrdering(t *testing.T) {
 	if stored2 != formatSQLTimestamp(tHalf) {
 		t.Fatalf("tombstone 2 event_at=%q, want %q", stored2, formatSQLTimestamp(tHalf))
 	}
+}
+
+func TestExactHorizon400dAndGrace30dBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("horizon_400d_accepted_vs_401d_rejected", func(t *testing.T) {
+		billSvc, authSvc, entSvc, db, now := setupBillingSecurityTestEnv(t)
+		mux := http.NewServeMux()
+		billSvc.RegisterRoutes(mux, authSvc)
+
+		// Exact 400d horizon is accepted.
+		uid400, tok400 := registerFreeUser(t, authSvc, "horizon-400d@example.com")
+		end400 := now.Add(400 * 24 * time.Hour)
+		body400 := []byte(fmt.Sprintf(`{
+			"id":"evt_h400","type":"customer.subscription.created","created":%d,
+			"data":{"object":{"id":"sub_h400","status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+		}`, now.Unix(), end400.Unix(), uid400))
+		if res, err := billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, body400), body400); err != nil || !res.Processed {
+			t.Fatalf("400d horizon should be accepted: res=%+v err=%v", res, err)
+		}
+		assertUserPlan(t, authSvc, entSvc, uid400, tok400, config.PlanCompanionPro)
+		if sub := getSubscriptionViaHTTP(t, mux, tok400); sub.Plan != config.PlanCompanionPro || sub.Status != "active" {
+			t.Fatalf("400d GET /v1/billing/subscription = %+v, want companion_pro/active", sub)
+		}
+
+		// 401d exceeds horizon and is rejected with ErrInvalidWebhookPayload.
+		uid401, tok401 := registerFreeUser(t, authSvc, "horizon-401d@example.com")
+		end401 := now.Add(401 * 24 * time.Hour)
+		body401 := []byte(fmt.Sprintf(`{
+			"id":"evt_h401","type":"customer.subscription.created","created":%d,
+			"data":{"object":{"id":"sub_h401","status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+		}`, now.Unix(), end401.Unix(), uid401))
+		if _, err := billSvc.HandleWebhook(ctx, "stripe", stripeHeaders(*now, body401), body401); !errors.Is(err, ErrInvalidWebhookPayload) {
+			t.Fatalf("401d horizon expected ErrInvalidWebhookPayload, got %v", err)
+		}
+		assertNoSubscriptionRows(t, db, uid401)
+		assertUserPlan(t, authSvc, entSvc, uid401, tok401, config.PlanFree)
+
+		// Direct DB enforcement also honors 400d and fails closed at 401d.
+		if _, err := db.Exec(ctx,
+			`UPDATE subscriptions SET current_period_end = ?, updated_at = ? WHERE external_id = 'sub_h400'`,
+			formatSQLTimestamp(end401), formatSQLTimestamp(*now),
+		); err != nil {
+			t.Fatalf("tamper db row to 401d: %v", err)
+		}
+		assertUserPlan(t, authSvc, entSvc, uid400, tok400, config.PlanFree)
+		if sub := getSubscriptionViaHTTP(t, mux, tok400); sub.Plan != config.PlanFree || sub.Status != "expired" {
+			t.Fatalf("tampered 401d DB row expected free/expired, got %+v", sub)
+		}
+	})
+
+	t.Run("grace_30d_accepted_vs_31d_clamped", func(t *testing.T) {
+		if got := config.EffectiveGracePeriod(30 * 24 * time.Hour); got != 30*24*time.Hour {
+			t.Fatalf("EffectiveGracePeriod(30d) = %v, want 30d", got)
+		}
+		if got := config.EffectiveGracePeriod(31 * 24 * time.Hour); got != 30*24*time.Hour {
+			t.Fatalf("EffectiveGracePeriod(31d) = %v, want 30d", got)
+		}
+
+		newEnvWithGrace := func(grace time.Duration) (*Service, *auth.Service, *entitlement.Service, *storage.DB, *time.Time) {
+			db, err := storage.Open(ctx, "sqlite://:memory:")
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := db.Migrate(ctx); err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			cfg := config.DefaultConfig()
+			cfg.Mode = config.ModeCloud
+			cfg.GracePeriod = grace
+			cfg.Billing = config.BillingConfig{
+				DefaultProvider:     "redeem_code",
+				StripeWebhookSecret: "whsec_test_secret",
+				StripePricePlans:    map[string]string{"price_pro": config.PlanCompanionPro},
+			}
+			now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
+			authSvc := auth.NewService(db, cfg)
+			authSvc.SetClock(clock)
+			billSvc := NewService(db, cfg)
+			billSvc.SetClock(clock)
+			ring := entitlement.NewKeyRing()
+			if _, err := ring.Rotate("k1-grace-bound"); err != nil {
+				t.Fatalf("rotate keyring: %v", err)
+			}
+			entSvc := entitlement.NewService(db, cfg, ring)
+			entSvc.SetClock(clock)
+			return billSvc, authSvc, entSvc, db, &now
+		}
+
+		// 30d grace is honored up to period_end + 30d and expires immediately after.
+		bill30, auth30, ent30, _, now30 := newEnvWithGrace(30 * 24 * time.Hour)
+		uid30, tok30 := registerFreeUser(t, auth30, "grace-30d@example.com")
+		periodEnd30 := now30.Add(10 * 24 * time.Hour)
+		body30 := []byte(fmt.Sprintf(`{
+			"id":"evt_g30","type":"customer.subscription.created","created":%d,
+			"data":{"object":{"id":"sub_g30","status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+		}`, now30.Unix(), periodEnd30.Unix(), uid30))
+		res30, err := bill30.HandleWebhook(ctx, "stripe", stripeHeaders(*now30, body30), body30)
+		if err != nil || !res30.Processed {
+			t.Fatalf("create 30d grace sub: res=%+v err=%v", res30, err)
+		}
+		wantGrace30 := periodEnd30.Add(30 * 24 * time.Hour)
+		if res30.Event.GraceUntil == nil || !res30.Event.GraceUntil.Equal(wantGrace30) {
+			t.Fatalf("30d grace_until = %v, want %v", res30.Event.GraceUntil, wantGrace30)
+		}
+		*now30 = wantGrace30.Add(-time.Minute)
+		assertUserPlan(t, auth30, ent30, uid30, tok30, config.PlanCompanionPro)
+		*now30 = wantGrace30.Add(time.Minute)
+		assertUserPlan(t, auth30, ent30, uid30, tok30, config.PlanFree)
+
+		// 31d configured grace and tampered 31d DB grace_until are both clamped to 30d.
+		bill31, auth31, ent31, db31, now31 := newEnvWithGrace(31 * 24 * time.Hour)
+		uid31, tok31 := registerFreeUser(t, auth31, "grace-31d@example.com")
+		periodEnd31 := now31.Add(10 * 24 * time.Hour)
+		body31 := []byte(fmt.Sprintf(`{
+			"id":"evt_g31","type":"customer.subscription.created","created":%d,
+			"data":{"object":{"id":"sub_g31","status":"active","current_period_end":%d,"metadata":{"user_id":%q},"items":{"data":[{"price":{"id":"price_pro"}}]}}}
+		}`, now31.Unix(), periodEnd31.Unix(), uid31))
+		res31, err := bill31.HandleWebhook(ctx, "stripe", stripeHeaders(*now31, body31), body31)
+		if err != nil || !res31.Processed {
+			t.Fatalf("create 31d grace sub: res=%+v err=%v", res31, err)
+		}
+		wantClampedGrace := periodEnd31.Add(30 * 24 * time.Hour)
+		if res31.Event.GraceUntil == nil || !res31.Event.GraceUntil.Equal(wantClampedGrace) {
+			t.Fatalf("31d webhook grace_until = %v, want clamped %v", res31.Event.GraceUntil, wantClampedGrace)
+		}
+		if _, err := db31.Exec(ctx,
+			`UPDATE subscriptions SET grace_until = ?, updated_at = ? WHERE external_id = 'sub_g31'`,
+			formatSQLTimestamp(periodEnd31.Add(31*24*time.Hour)), formatSQLTimestamp(*now31),
+		); err != nil {
+			t.Fatalf("tamper 31d grace_until: %v", err)
+		}
+		issued, err := ent31.IssueForUser(ctx, uid31)
+		if err != nil {
+			t.Fatalf("issue entitlement: %v", err)
+		}
+		if issued.Claims.GraceUntil > wantClampedGrace.Unix() {
+			t.Fatalf("entitlement grace_until = %d exceeded 30d cap %d", issued.Claims.GraceUntil, wantClampedGrace.Unix())
+		}
+		*now31 = wantClampedGrace.Add(-time.Minute)
+		assertUserPlan(t, auth31, ent31, uid31, tok31, config.PlanCompanionPro)
+		*now31 = wantClampedGrace.Add(time.Minute)
+		assertUserPlan(t, auth31, ent31, uid31, tok31, config.PlanFree)
+		sub31, err := bill31.GetUserSubscription(ctx, uid31)
+		if err != nil || sub31.Plan != config.PlanFree || sub31.Status != "expired" {
+			t.Fatalf("past 30d cap expected free/expired, got %+v err=%v", sub31, err)
+		}
+	})
 }

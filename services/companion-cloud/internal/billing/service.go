@@ -163,16 +163,15 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO billing_events (id, provider, event_id, event_type, payload_sha256, processed_at)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			eventRowID, event.Provider, event.EventID, event.EventType, payloadHash, nowStr,
-		); err != nil {
-			if storage.IsUniqueViolation(err) {
-				duplicate = true
-				return nil
-			}
+		inserted, err := insertBillingEventIfAbsentTx(
+			ctx, tx, eventRowID, event.Provider, event.EventID, event.EventType, payloadHash, nowStr,
+		)
+		if err != nil {
 			return err
+		}
+		if !inserted {
+			duplicate = true
+			return nil
 		}
 
 		if event.Ignored {
@@ -295,8 +294,19 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 				// Reject stale/out-of-order events whose provider timestamp is older
 				// than the last applied event on this subscription. Always allow
 				// fail-closed refund/dispute revocations through.
-				if existing.LastEventAt != nil && event.EventTime != nil && event.EventTime.Before(*existing.LastEventAt) {
-					if event.Status != "refunded" && event.Status != "disputed" {
+				if existing.LastEventAt != nil && event.EventTime != nil {
+					if event.EventTime.Before(*existing.LastEventAt) {
+						if event.Status != "refunded" && event.Status != "disputed" {
+							ignored = true
+							event.Ignored = true
+							return nil
+						}
+					} else if event.Status == "active" &&
+						(existing.Status == "canceled" || existing.Status == "cancelled" || existing.Status == "paused") &&
+						!event.EventTime.After(*existing.LastEventAt) {
+						// Fail closed on same-timestamp reactivation of a canceled
+						// or paused subscription so out-of-order active updates
+						// sharing a provider timestamp never resurrect it.
 						ignored = true
 						event.Ignored = true
 						return nil
@@ -513,47 +523,58 @@ func (s *Service) HandleWebhook(ctx context.Context, providerName string, header
 					event.Ignored = true
 					return nil
 				}
-				// Always preserve existing.Plan on non-active events; never allow a
-				// payment failure or cancellation webhook to upgrade the plan tier.
-				effectivePlan := existing.Plan
-				effectivePeriodEnd := existing.CurrentPeriodEnd
-				if event.CurrentPeriodEnd != nil {
-					if event.CurrentPeriodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
-						return fmt.Errorf("%w: current_period_end exceeds maximum subscription horizon", ErrInvalidWebhookPayload)
-					}
-					if effectivePeriodEnd != nil && event.CurrentPeriodEnd.Before(*effectivePeriodEnd) {
-						effectivePeriodEnd = event.CurrentPeriodEnd
-					}
+				if event.CurrentPeriodEnd != nil && event.CurrentPeriodEnd.After(now.Add(config.MaxSubscriptionPeriodHorizon)) {
+					return fmt.Errorf("%w: current_period_end exceeds maximum subscription horizon", ErrInvalidWebhookPayload)
 				}
 
-				var effectiveGrace *time.Time
-				if event.Status == "canceled" {
-					if effectivePeriodEnd != nil {
-						g := *effectivePeriodEnd
-						effectiveGrace = &g
-					}
+				var (
+					effectivePlan      string
+					effectivePeriodEnd *time.Time
+					effectiveGrace     *time.Time
+				)
+				if existing.Status == "paused" {
+					// A paused subscription has no active entitlement; canceling or
+					// failing payment while paused must never resurrect paid access
+					// via a pre-pause plan, current_period_end, or grace window.
+					// Only an explicit active resume event may restore paid access.
+					effectivePlan = config.PlanFree
 				} else {
-					// Never adopt event.GraceUntil from incoming past_due webhooks
-					// (which derives from a failed renewal's future period) and never
-					// anchor past_due grace to now. Anchor strictly to effectivePeriodEnd
-					// and never extend an existing grace deadline.
-					if effectivePeriodEnd != nil {
-						g := effectivePeriodEnd.Add(maxGrace)
-						if existing.GraceUntil != nil && existing.GraceUntil.Before(g) {
-							g = existing.GraceUntil.UTC()
+					// Always preserve existing.Plan on non-active events; never allow a
+					// payment failure or cancellation webhook to upgrade the plan tier.
+					effectivePlan = existing.Plan
+					effectivePeriodEnd = existing.CurrentPeriodEnd
+					if event.CurrentPeriodEnd != nil && effectivePeriodEnd != nil && event.CurrentPeriodEnd.Before(*effectivePeriodEnd) {
+						effectivePeriodEnd = event.CurrentPeriodEnd
+					}
+
+					if event.Status == "canceled" {
+						if effectivePeriodEnd != nil {
+							g := *effectivePeriodEnd
+							effectiveGrace = &g
 						}
-						effectiveGrace = &g
-					} else if existing.GraceUntil != nil {
-						g := existing.GraceUntil.UTC()
-						if existing.UpdatedAt != nil {
-							if bound := existing.UpdatedAt.Add(maxGrace); g.After(bound) {
-								g = bound
+					} else {
+						// Never adopt event.GraceUntil from incoming past_due webhooks
+						// (which derives from a failed renewal's future period) and never
+						// anchor past_due grace to now. Anchor strictly to effectivePeriodEnd
+						// and never extend an existing grace deadline.
+						if effectivePeriodEnd != nil {
+							g := effectivePeriodEnd.Add(maxGrace)
+							if existing.GraceUntil != nil && existing.GraceUntil.Before(g) {
+								g = existing.GraceUntil.UTC()
 							}
+							effectiveGrace = &g
+						} else if existing.GraceUntil != nil {
+							g := existing.GraceUntil.UTC()
+							if existing.UpdatedAt != nil {
+								if bound := existing.UpdatedAt.Add(maxGrace); g.After(bound) {
+									g = bound
+								}
+							}
+							if nowBound := now.Add(maxGrace); g.After(nowBound) {
+								g = nowBound
+							}
+							effectiveGrace = &g
 						}
-						if nowBound := now.Add(maxGrace); g.After(nowBound) {
-							g = nowBound
-						}
-						effectiveGrace = &g
 					}
 				}
 

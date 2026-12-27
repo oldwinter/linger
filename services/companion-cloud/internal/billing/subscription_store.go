@@ -64,6 +64,26 @@ type revocationTombstone struct {
 	EventAt    time.Time
 }
 
+func insertBillingEventIfAbsentSQL() string {
+	return `INSERT INTO billing_events (id, provider, event_id, event_type, payload_sha256, processed_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(provider, event_id) DO NOTHING`
+}
+
+func insertBillingEventIfAbsentTx(ctx context.Context, tx *storage.Tx, id, provider, eventID, eventType, payloadHash, processedAt string) (bool, error) {
+	res, err := tx.Exec(ctx, insertBillingEventIfAbsentSQL(),
+		id, provider, eventID, eventType, payloadHash, processedAt,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 func insertSubscriptionIfAbsentSQL() string {
 	return `INSERT INTO subscriptions (
 			id, user_id, provider, external_id, plan, status,
