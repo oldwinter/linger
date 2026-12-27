@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/outboundguard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -75,7 +77,8 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 	}
 	searchCtx := agentauth.WithConnectedAppKey(c.Request.Context(), trimmedAppKey)
 	result, err := a.agentConnectedApps.Search(searchCtx, token, input)
-	if a.askForProviderKey(c, token, trimmedAppKey, err) || a.writeAgentConnectedAppsErrorWithDuration(c, "search_app_tools", err, time.Since(startedAt)) {
+	if a.askForProviderKeyWithDiagnostics(c, token, trimmedAppKey, "search_app_tools", startedAt, err) ||
+		a.writeAgentConnectedAppsErrorWithDuration(c, "search_app_tools", err, time.Since(startedAt)) {
 		return
 	}
 	c.JSON(http.StatusOK, agentSearchAppToolsResponse(result))
@@ -101,7 +104,7 @@ func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string,
 			return false
 		}
 	}
-	a.requestProviderKey(c, token, appKey)
+	a.requestProviderKeyWithDiagnostics(c, token, appKey, "search_app_tools", startedAt)
 	return true
 }
 
@@ -122,7 +125,7 @@ func (a *App) writeConnectedAppsPreAuthError(c *gin.Context, operation string, e
 		)
 		return a.writeAgentAuthError(c, operation, err)
 	default:
-		if errors.Is(err, context.DeadlineExceeded) {
+		if isConnectedAppsTimeoutError(err) {
 			a.logConnectedAppsUnavailableWarn(
 				c, operation, http.StatusInternalServerError,
 				teamhubagentapi.AgentApiErrorCodeInternalError,
@@ -169,7 +172,8 @@ func (a *App) executeAgentConnectedAppTool(c *gin.Context) {
 		return
 	}
 	result, err := a.agentConnectedApps.Execute(connectorCallContext(c), token, input)
-	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsErrorWithDuration(c, "execute_app_tool", err, time.Since(startedAt)) {
+	if a.askForProviderKeyWithDiagnostics(c, token, "", "execute_app_tool", startedAt, err) ||
+		a.writeAgentConnectedAppsErrorWithDuration(c, "execute_app_tool", err, time.Since(startedAt)) {
 		return
 	}
 	a.writeConnectedAppResult(c, token, input, result)
@@ -204,6 +208,10 @@ func (a *App) writeAgentConnectedAppsError(c *gin.Context, operation string, err
 }
 
 func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation string, err error, duration time.Duration) bool {
+	return a.writeAgentConnectedAppsErrorWithStage(c, operation, "", err, duration)
+}
+
+func (a *App) writeAgentConnectedAppsErrorWithStage(c *gin.Context, operation, defaultStage string, err error, duration time.Duration) bool {
 	if err == nil {
 		return false
 	}
@@ -211,7 +219,7 @@ func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation
 	code := teamhubagentapi.AgentApiErrorCodeInternalError
 	message := "Connected Apps could not complete the request"
 	var issues []teamhubagentapi.AgentApiErrorIssue
-	stage := ""
+	stage := defaultStage
 	connectionCount := 0
 	appCount := 0
 	switch {
@@ -228,7 +236,9 @@ func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation
 		if errors.As(err, &domainError) {
 			code = teamhubagentapi.AgentApiErrorCode(domainError.Code)
 			message = domainError.Message
-			stage = domainError.Stage
+			if domainError.Stage != "" {
+				stage = domainError.Stage
+			}
 			connectionCount = domainError.ConnectionCount
 			appCount = domainError.AppCount
 			for _, issue := range domainError.Issues {
@@ -271,6 +281,17 @@ func (a *App) writeAgentConnectedAppsErrorWithDuration(c *gin.Context, operation
 	return true
 }
 
+func isConnectedAppsTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, directgoogle.ErrRPCTimeout) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (a *App) logConnectedAppsUnavailableWarn(
 	c *gin.Context,
 	operation string,
@@ -282,7 +303,7 @@ func (a *App) logConnectedAppsUnavailableWarn(
 	appCount int,
 	duration time.Duration,
 ) {
-	isTimeout := errors.Is(err, context.DeadlineExceeded)
+	isTimeout := isConnectedAppsTimeoutError(err)
 	if (status != http.StatusServiceUnavailable && !isTimeout) || a.logger == nil {
 		return
 	}

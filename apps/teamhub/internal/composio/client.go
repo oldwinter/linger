@@ -815,7 +815,7 @@ func (c *Client) requestJSONWithAPIKey(ctx context.Context, apiKey, method, endp
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("Composio %s request failed", operation)
+			return sanitizedRequestError(fmt.Sprintf("Composio %s request failed", operation), err)
 		}
 		if response.StatusCode == http.StatusTooManyRequests && attempt < retryLimit {
 			retryAfter := parseRateLimitRetryAfter(time.Now(), response.Header.Get("Retry-After"), response.Header.Get("X-RateLimit-Reset"), c.maxRetryAfter)
@@ -856,7 +856,11 @@ func (c *Client) requestJSONWithAPIKey(ctx context.Context, apiKey, method, endp
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("Composio %s returned an invalid response", operation)
+			cause := err
+			if cause == nil {
+				cause = closeErr
+			}
+			return sanitizedRequestError(fmt.Sprintf("Composio %s returned an invalid response", operation), cause)
 		}
 		return nil
 	}
@@ -897,7 +901,7 @@ func (c *Client) requestJSONOnce(ctx context.Context, method, endpoint string, i
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("Composio %s request failed", operation)
+		return sanitizedRequestError(fmt.Sprintf("Composio %s request failed", operation), err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusTooManyRequests {
@@ -925,7 +929,7 @@ func (c *Client) requestJSONOnce(ctx context.Context, method, endpoint string, i
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("Composio %s returned an invalid response", operation)
+		return sanitizedRequestError(fmt.Sprintf("Composio %s returned an invalid response", operation), err)
 	}
 	return nil
 }

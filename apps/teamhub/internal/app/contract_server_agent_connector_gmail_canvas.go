@@ -33,9 +33,10 @@ func (a *App) saveConnectorGmailCanvasDraft(c *gin.Context) {
 	// The connection's mail app names the canvas target: Gmail or Feishu Mail.
 	targetStartedAt := time.Now()
 	target, err := a.agentConnectedApps.MailCanvasTargetOf(ctx, token, input.ConnectionId)
-	if a.writeAgentConnectedAppsErrorWithDuration(c, "save mail canvas draft", err, time.Since(targetStartedAt)) {
+	if a.writeAgentConnectedAppsErrorWithStage(c, "save mail canvas draft", "mail_canvas_target", err, time.Since(targetStartedAt)) {
 		return
 	}
+	readStartedAt := time.Now()
 	built, err := a.canvas.MailCanvasDraftRaw(ctx, target, auth.TenantID, auth.AgentID, input.DocumentId, input.To, input.Cc, input.Subject)
 	var invalid *agentconnectedapps.CanvasDraftError
 	if errors.As(err, &invalid) {
@@ -47,7 +48,7 @@ func (a *App) saveConnectorGmailCanvasDraft(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		a.writeCanvasDraftDocumentError(c, err)
+		a.writeCanvasDraftDocumentError(c, err, time.Since(readStartedAt))
 		return
 	}
 	draftID := ""
@@ -56,7 +57,7 @@ func (a *App) saveConnectorGmailCanvasDraft(c *gin.Context) {
 	}
 	saveStartedAt := time.Now()
 	draft, err := a.agentConnectedApps.SaveMailCanvasDraft(connectorCallContext(c), token, input.ConnectionId, target, draftID, built)
-	if a.writeAgentConnectedAppsErrorWithDuration(c, "save Gmail canvas draft", err, time.Since(saveStartedAt)) {
+	if a.writeAgentConnectedAppsErrorWithStage(c, "save Gmail canvas draft", "save_mail_canvas_draft", err, time.Since(saveStartedAt)) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -73,13 +74,18 @@ func (a *App) writeCanvasDraftInputError(c *gin.Context, path, code, message str
 		[]api.AgentApiErrorIssue{{Path: path, Code: code, Message: message}})
 }
 
-func (a *App) writeCanvasDraftDocumentError(c *gin.Context, err error) {
+func (a *App) writeCanvasDraftDocumentError(c *gin.Context, err error, duration time.Duration) {
 	switch {
 	case errors.Is(err, document.ErrNotFound):
 		a.writeAgentAPIError(c, 404, api.AgentApiErrorCodeNotFound, "Canvas Document or image was not found")
 	case errors.Is(err, document.ErrInvalidInput):
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Canvas has no body to send")
 	default:
+		a.logConnectedAppsUnavailableWarn(
+			c, "save mail canvas draft", http.StatusServiceUnavailable,
+			api.AgentApiErrorCodeDependencyUnavailable,
+			"canvas_read", err, 0, 0, duration,
+		)
 		a.writeAgentAPIError(c, 503, api.AgentApiErrorCodeDependencyUnavailable, "Canvas could not be read")
 	}
 }

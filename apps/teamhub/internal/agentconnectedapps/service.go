@@ -816,7 +816,7 @@ func (s *Service) scheduleConnectionReconcile(ctx context.Context, connection ex
 		logger.WarnContext(ctx, "schedule external connection reconcile failed",
 			"connection_id", connection.ID,
 			"revision", connection.Revision,
-			"error", err)
+			"error_class", sanitizedErrorClass(err))
 	}
 }
 
@@ -1429,7 +1429,7 @@ func mapToolErrorDetail(err error, operation string) *Error {
 			cause:      err,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isNetTimeoutError(err) {
 		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
 	}
 	if status, ok := composio.ErrorStatus(err); ok {

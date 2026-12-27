@@ -34,7 +34,7 @@ func (a *App) prepareConnectorFileUpload(c *gin.Context) {
 	}
 	startedAt := time.Now()
 	target, err := a.agentConnectedApps.PrepareFileUpload(connectorCallContext(c), token, input)
-	if a.writeAgentConnectedAppsErrorWithDuration(c, "prepare connector file upload", err, time.Since(startedAt)) {
+	if a.writeAgentConnectedAppsErrorWithStage(c, "prepare connector file upload", "files_upload_request", err, time.Since(startedAt)) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -82,12 +82,12 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 			return
 		}
 		if !directActive {
-			a.requestProviderKey(c, token, input.AppKey)
+			a.requestProviderKeyWithDiagnostics(c, token, input.AppKey, "resolve connector account", startedAt)
 			return
 		}
 	}
 	connections, err := a.listConnectorAccounts(c.Request.Context(), token)
-	if a.writeAgentConnectedAppsErrorWithDuration(c, "resolve connector account", err, time.Since(startedAt)) {
+	if a.writeAgentConnectedAppsErrorWithStage(c, "resolve connector account", "list_connected_apps", err, time.Since(startedAt)) {
 		return
 	}
 	selected, candidates := selectConnectorAccount(connections, input.AppKey, selector)
@@ -105,7 +105,7 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 		return
 	}
 	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
-		a.requestProviderKey(c, token, input.AppKey)
+		a.requestProviderKeyWithDiagnostics(c, token, input.AppKey, "resolve connector account", startedAt)
 		return
 	}
 	if !a.externalSources.SupportsAgentTools(input.AppKey) {
@@ -122,7 +122,7 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	if isConnectionIDSelector(selector) {
 		requestedAccount = ""
 	}
-	if roomID, card, ok := a.postConnectorCard(c, token, "list_connected_apps", prompt, typedcard.DecisionCommand{
+	if roomID, card, ok := a.postConnectorCardWithDiagnostics(c, token, "list_connected_apps", "resolve connector account", startedAt, prompt, typedcard.DecisionCommand{
 		ConnectionAuth: &typedcard.ConnectionAuthDecision{Prompt: prompt, AppKey: input.AppKey, Account: requestedAccount, ReusePending: true},
 	}); ok {
 		c.JSON(200, gin.H{"status": "authorization_required", "room_id": roomID, "message_id": card.MessageID, "interaction_id": card.DecisionID})
@@ -138,18 +138,18 @@ func connectorAuthorizationPrompt(displayName, selector string) string {
 	return fmt.Sprintf("Please connect and authorize the %s account %s so I can continue.", displayName, selector)
 }
 
-// requestProviderKey posts, or reuses, the card asking the Agent's Human for
-// the deployment's Composio API key, and answers provider_key_required so the
-// Agent runs the command again once the key is saved. appKey names the app
-// that needed it, when the command said.
-func (a *App) requestProviderKey(c *gin.Context, token, appKey string) {
+// requestProviderKeyWithDiagnostics posts, or reuses, the card asking the
+// Agent's Human for the deployment's Composio API key, and answers
+// provider_key_required so the Agent runs the command again once the key is
+// saved. appKey names the app that needed it, when the command said.
+func (a *App) requestProviderKeyWithDiagnostics(c *gin.Context, token, appKey, operation string, startedAt time.Time) {
 	prompt := "Please add a Composio API key so I can use connected apps."
 	if slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == appKey }) {
 		prompt = fmt.Sprintf("Please add a Composio API key so I can connect %s. Every connected app needs it.", appKey)
 	} else {
 		appKey = ""
 	}
-	if _, _, ok := a.postConnectorCard(c, token, "list_connected_apps", prompt, typedcard.DecisionCommand{
+	if _, _, ok := a.postConnectorCardWithDiagnostics(c, token, "list_connected_apps", operation, startedAt, prompt, typedcard.DecisionCommand{
 		ProviderKey: &typedcard.ProviderKeyDecision{Prompt: prompt, AppKey: appKey},
 	}); ok {
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeProviderKeyRequired,
@@ -160,10 +160,14 @@ func (a *App) requestProviderKey(c *gin.Context, token, appKey string) {
 // askForProviderKey answers a connected app command refused only because the
 // deployment has no Composio API key with the card that asks for it.
 func (a *App) askForProviderKey(c *gin.Context, token, appKey string, err error) bool {
+	return a.askForProviderKeyWithDiagnostics(c, token, appKey, "request connector authorization", time.Now(), err)
+}
+
+func (a *App) askForProviderKeyWithDiagnostics(c *gin.Context, token, appKey, operation string, startedAt time.Time, err error) bool {
 	if !errors.Is(err, agentauth.ErrProviderKeyRequired) {
 		return false
 	}
-	a.requestProviderKey(c, token, appKey)
+	a.requestProviderKeyWithDiagnostics(c, token, appKey, operation, startedAt)
 	return true
 }
 
@@ -171,9 +175,19 @@ func (a *App) askForProviderKey(c *gin.Context, token, appKey string, err error)
 // command still needs; action is the command's business action. It writes
 // the error response itself and reports whether the card was posted.
 func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, command typedcard.DecisionCommand) (string, typedcard.CreateResult, bool) {
+	return a.postConnectorCardWithDiagnostics(c, token, action, "request connector authorization", time.Now(), prompt, command)
+}
+
+func (a *App) postConnectorCardWithDiagnostics(
+	c *gin.Context,
+	token, action, operation string,
+	startedAt time.Time,
+	prompt string,
+	command typedcard.DecisionCommand,
+) (string, typedcard.CreateResult, bool) {
 	c.Header("Cache-Control", "no-store")
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
-	if a.writeAgentAuthError(c, "request connector authorization", err) {
+	if a.writeConnectorCardAuthError(c, operation, err, time.Since(startedAt)) {
 		return "", typedcard.CreateResult{}, false
 	}
 	if auth.ExternalAttribution.ExternalNonOwner {
@@ -209,11 +223,44 @@ func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, co
 		if errors.Is(err, typedcard.ErrForbidden) || errors.Is(err, typedcard.ErrNotFound) || errors.Is(err, typedcard.ErrInvalid) {
 			a.writeAgentAPIError(c, 403, api.AgentApiErrorCodeForbidden, "Connection authorization is unavailable in this chat")
 		} else {
+			a.logConnectedAppsUnavailableWarn(
+				c, operation, http.StatusServiceUnavailable,
+				api.AgentApiErrorCodeDependencyUnavailable,
+				"connector_card_create", err, 0, 0, time.Since(startedAt),
+			)
 			a.writeAgentAPIError(c, 503, api.AgentApiErrorCodeDependencyUnavailable, "Connection authorization is temporarily unavailable")
 		}
 		return "", typedcard.CreateResult{}, false
 	}
 	return roomID, result, true
+}
+
+func (a *App) writeConnectorCardAuthError(c *gin.Context, operation string, err error, duration time.Duration) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, agentauth.ErrInvalid),
+		errors.Is(err, agentauth.ErrCredentialInvalid),
+		errors.Is(err, agentauth.ErrForbidden):
+		return a.writeAgentAuthError(c, "request connector authorization", err)
+	case databaseFailureCode(err) != "":
+		a.logConnectedAppsUnavailableWarn(
+			c, operation, http.StatusServiceUnavailable,
+			api.AgentApiErrorCodeDependencyUnavailable,
+			"connector_card_authorize", err, 0, 0, duration,
+		)
+		return a.writeAgentAuthError(c, "request connector authorization", err)
+	default:
+		if isConnectedAppsTimeoutError(err) {
+			a.logConnectedAppsUnavailableWarn(
+				c, operation, http.StatusInternalServerError,
+				api.AgentApiErrorCodeInternalError,
+				"connector_card_authorize", err, 0, 0, duration,
+			)
+		}
+		return a.writeAgentAuthError(c, "request connector authorization", err)
+	}
 }
 
 func selectConnectorAccount(connections []agentconnectedapps.ConnectedApp, app, selector string) (*agentconnectedapps.ConnectedApp, []agentconnectedapps.ConnectedApp) {
@@ -294,7 +341,8 @@ func (a *App) bindConnectorTools(c *gin.Context) {
 	}
 	startedAt := time.Now()
 	result, err := a.bindConnectedAppTools(c.Request.Context(), token, input)
-	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsErrorWithDuration(c, "bind connector tools", err, time.Since(startedAt)) {
+	if a.askForProviderKeyWithDiagnostics(c, token, "", "bind connector tools", startedAt, err) ||
+		a.writeAgentConnectedAppsErrorWithStage(c, "bind connector tools", "tools_bind", err, time.Since(startedAt)) {
 		return
 	}
 	tools := make([]gin.H, 0, len(result))

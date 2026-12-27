@@ -3,15 +3,20 @@ package agentconnectedapps
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"sync"
 
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"golang.org/x/sync/errgroup"
 )
 
-// runOrderedConcurrent runs fn for indices [0, count) with bounded concurrency
-// and deterministic lowest-index error precedence. When index k fails, only
-// strictly higher indices (j > k) are canceled; lower indices (i < k) finish
-// under ctx so error selection never depends on goroutine completion order.
+// runOrderedConcurrent runs fn for indices [0, count) with bounded concurrency,
+// canceling sibling work immediately on the first error while deterministically
+// selecting the lowest-index real error (ignoring peer context.Canceled errors
+// caused solely by sibling cancellation when the parent ctx is still active).
 func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context.Context, int) error) error {
 	if count == 0 {
 		return nil
@@ -20,59 +25,51 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 		limit = count
 	}
 
-	itemCtxs := make([]context.Context, count)
-	itemCancels := make([]context.CancelFunc, count)
-	for i := range count {
-		itemCtxs[i], itemCancels[i] = context.WithCancel(ctx)
-	}
-	defer func() {
-		for _, cancel := range itemCancels {
-			cancel()
-		}
-	}()
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	var mu sync.Mutex
-	earliestFailed := count
-	errs := make([]error, count)
-
-	recordFailure := func(idx int, err error) {
-		mu.Lock()
-		errs[idx] = err
-		prevEarliest := earliestFailed
-		if idx < earliestFailed {
-			earliestFailed = idx
-		}
-		mu.Unlock()
-		for j := idx + 1; j < prevEarliest; j++ {
-			itemCancels[j]()
-		}
-	}
+	var (
+		mu              sync.Mutex
+		errs            = make([]error, count)
+		siblingCanceled = make([]bool, count)
+		firstErrIdx     = -1
+	)
 
 	var group errgroup.Group
 	group.SetLimit(limit)
+	started := 0
 	for idx := range count {
-		mu.Lock()
-		skip := idx >= earliestFailed
-		mu.Unlock()
-		if skip {
+		if groupCtx.Err() != nil {
 			break
 		}
-		itemCtx := itemCtxs[idx]
+		started++
 		group.Go(func() error {
-			mu.Lock()
-			superseded := idx >= earliestFailed
-			mu.Unlock()
-			if superseded {
-				return nil
-			}
-			if err := itemCtx.Err(); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					recordFailure(idx, ctxErr)
+			if groupCtx.Err() != nil {
+				if parentErr := ctx.Err(); parentErr != nil {
+					mu.Lock()
+					errs[idx] = parentErr
+					if firstErrIdx < 0 {
+						firstErrIdx = idx
+					}
+					mu.Unlock()
 				}
 				return nil
 			}
-			if err := fn(itemCtx, idx); err != nil {
-				recordFailure(idx, err)
+			err := fn(groupCtx, idx)
+			if err == nil {
+				return nil
+			}
+			mu.Lock()
+			wasSiblingCanceled := firstErrIdx >= 0 && errors.Is(err, context.Canceled) && ctx.Err() == nil
+			errs[idx] = err
+			siblingCanceled[idx] = wasSiblingCanceled
+			trigger := firstErrIdx < 0
+			if trigger {
+				firstErrIdx = idx
+			}
+			mu.Unlock()
+			if trigger {
+				cancel()
 			}
 			return nil
 		})
@@ -80,13 +77,64 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 	_ = group.Wait()
 
 	for idx, err := range errs {
-		if err == nil {
-			continue
-		}
-		if idx > earliestFailed && errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		if err == nil || siblingCanceled[idx] {
 			continue
 		}
 		return err
 	}
+	if firstErrIdx >= 0 {
+		return errs[firstErrIdx]
+	}
+	if started < count && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return nil
+}
+
+func isNetTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// sanitizedErrorClass returns a safe, closed diagnostic classification without
+// including raw provider or PostgreSQL error text.
+func sanitizedErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code != "" {
+		return "pg_" + pgErr.Code
+	}
+	var pgConnErr *pgconn.ConnectError
+	if errors.As(err, &pgConnErr) || errors.Is(err, pgconn.ErrConnClosed) {
+		return "pg_connect_error"
+	}
+	var domain *Error
+	if errors.As(err, &domain) && domain.Code != "" {
+		return domain.Code
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "context_canceled"
+	}
+	if errors.Is(err, directgoogle.ErrRPCTimeout) {
+		return "rpc_timeout"
+	}
+	if isNetTimeoutError(err) {
+		return "network_timeout"
+	}
+	var rateLimit *composio.RateLimitError
+	if errors.As(err, &rateLimit) {
+		return "provider_rate_limited"
+	}
+	if status, ok := composio.ErrorStatus(err); ok {
+		return fmt.Sprintf("http_%d", status)
+	}
+	return fmt.Sprintf("%T", err)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,8 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const maxSearchCandidateSlugs = 100
@@ -167,12 +166,34 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 
 	concurrency := min(c.effectiveFetchConcurrency(), len(candidates))
 	var (
-		mu            sync.Mutex
-		nextIdx       int
-		settledPrefix int
-		validCount    int
-		stop          bool
+		mu             sync.Mutex
+		cond           = sync.NewCond(&mu)
+		nextIdx        int
+		settledPrefix  int
+		validCount     int
+		inFlight       int
+		unsettledValid int
+		earliestErrIdx = len(candidates)
+		stop           bool
 	)
+	stopAfterCancel := context.AfterFunc(workCtx, func() {
+		mu.Lock()
+		stop = true
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopAfterCancel()
+
+	speculativeCaps := func() (viableCap, windowCap int) {
+		needed := input.Limit - validCount
+		if needed <= 0 {
+			return 0, 0
+		}
+		lookahead := min(needed, max(0, concurrency-1))
+		viableCap = needed + lookahead
+		windowCap = max(viableCap, needed*2+2)
+		return viableCap, windowCap
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(concurrency)
@@ -181,12 +202,22 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 			defer wg.Done()
 			for {
 				mu.Lock()
-				if stop || nextIdx >= len(candidates) || workCtx.Err() != nil {
-					mu.Unlock()
-					return
+				for {
+					if stop || workCtx.Err() != nil || nextIdx >= len(candidates) || nextIdx >= earliestErrIdx {
+						mu.Unlock()
+						return
+					}
+					viableCap, windowCap := speculativeCaps()
+					viable := inFlight + unsettledValid
+					window := nextIdx - settledPrefix
+					if viable < viableCap && window < windowCap {
+						break
+					}
+					cond.Wait()
 				}
 				idx := nextIdx
 				nextIdx++
+				inFlight++
 				mu.Unlock()
 
 				slug := candidates[idx]
@@ -207,6 +238,13 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 
 				mu.Lock()
 				results[idx] = entry
+				inFlight--
+				if entry.err != nil && idx < earliestErrIdx {
+					earliestErrIdx = idx
+				}
+				if entry.valid {
+					unsettledValid++
+				}
 				for settledPrefix < len(candidates) && results[settledPrefix].done {
 					settled := results[settledPrefix]
 					if settled.err != nil {
@@ -215,6 +253,7 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 						break
 					}
 					if settled.valid {
+						unsettledValid--
 						validCount++
 						if validCount >= input.Limit {
 							stop = true
@@ -224,6 +263,7 @@ func (c *Client) resolveSearchTools(ctx context.Context, input ToolSearchRequest
 					}
 					settledPrefix++
 				}
+				cond.Broadcast()
 				mu.Unlock()
 			}
 		}()
@@ -259,7 +299,8 @@ func (c *Client) effectiveFetchConcurrency() int {
 }
 
 // latestToolCache keeps bounded short-TTL metadata for read-only
-// GetTool(slug, "latest") lookups and deduplicates concurrent misses.
+// GetTool(slug, "latest") lookups and deduplicates concurrent misses while
+// canceling detached flights as soon as their last active waiter leaves.
 type latestToolCache struct {
 	mu         sync.Mutex
 	entries    map[string]*list.Element
@@ -267,7 +308,16 @@ type latestToolCache struct {
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
-	group      singleflight.Group
+	flightsMu  sync.Mutex
+	flights    map[string]*latestToolFlight
+}
+
+type latestToolFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int32
+	tool    Tool
+	err     error
 }
 
 type cachedLatestTool struct {
@@ -388,14 +438,42 @@ func (c *Client) setLatestToolForEpoch(slug string, epoch uint64, tool Tool) {
 	c.apiKeyMu.RUnlock()
 }
 
+func isCacheableLatestTool(requestedSlug string, tool Tool) bool {
+	return requestedSlug != "" &&
+		tool.Slug == requestedSlug &&
+		strings.TrimSpace(tool.Name) != "" &&
+		strings.TrimSpace(tool.Toolkit.Slug) != "" &&
+		!tool.IsDeprecated &&
+		searchToolVersionPattern.MatchString(tool.Version) &&
+		tool.InputParameters != nil
+}
+
+func (cache *latestToolCache) leaveFlight(flightKey string, flight *latestToolFlight) {
+	var cancel context.CancelFunc
+	cache.flightsMu.Lock()
+	flight.waiters--
+	if flight.waiters == 0 {
+		if cache.flights[flightKey] == flight {
+			delete(cache.flights, flightKey)
+		}
+		cancel = flight.cancel
+	}
+	cache.flightsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // getLatestToolCached serves "latest" tool schemas from the epoch-scoped LRU
-// cache with singleflight deduplication. Every caller (cache hit, coalesced
-// waiter, or singleflight leader) passes CheckRequestAuthorization at admission
-// so unauthorized callers fail closed before observing cached or in-flight
-// metadata. Because the leader's admission check already authorizes attempt 0,
-// the detached singleflight context skips that duplicate check and re-invokes
-// CheckRequestAuthorization before every subsequent retry attempt (such as a
-// 429 retry), matching pinned GetTool's one-check-per-attempt contract.
+// cache with waiter-counted flight deduplication. Every caller (cache hit,
+// coalesced waiter, or flight leader) passes CheckRequestAuthorization at
+// admission so unauthorized callers fail closed before observing cached or
+// in-flight metadata. Because the leader's admission check already authorizes
+// attempt 0, the detached flight context skips that duplicate check and
+// re-invokes CheckRequestAuthorization before every subsequent retry attempt
+// (such as a 429 retry), matching pinned GetTool's one-check-per-attempt
+// contract. If the last active waiter cancels or leaves, the flight context is
+// canceled immediately so no orphan retry runs after all callers are gone.
 func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool, error) {
 	if err := ctx.Err(); err != nil {
 		return Tool{}, err
@@ -414,33 +492,84 @@ func (c *Client) getLatestToolCached(ctx context.Context, toolSlug string) (Tool
 		return cachedTool, nil
 	}
 	flightKey := fmt.Sprintf("%d:%s", fetchedEpoch, toolSlug)
-	ch := c.latestTools.group.DoChan(flightKey, func() (any, error) {
-		if tool, ok := c.latestToolForEpoch(toolSlug, fetchedEpoch); ok {
-			return tool, nil
-		}
+	c.latestTools.flightsMu.Lock()
+	flight := c.latestTools.flights[flightKey]
+	if flight == nil {
 		timeout := defaultSingleflightTimeout
 		if c.httpClient != nil && c.httpClient.Timeout > 0 {
 			timeout = c.httpClient.Timeout
 		}
 		fetchCtx, cancel := context.WithTimeout(skipInitialRequestAuthorization(context.WithoutCancel(ctx)), timeout)
-		defer cancel()
-		tool, err := c.fetchToolUncachedWithAPIKey(fetchCtx, apiKey, toolSlug, "latest")
-		if err != nil {
-			return Tool{}, err
+		flight = &latestToolFlight{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
 		}
-		c.setLatestToolForEpoch(toolSlug, fetchedEpoch, tool)
-		return tool, nil
-	})
+		if c.latestTools.flights == nil {
+			c.latestTools.flights = make(map[string]*latestToolFlight)
+		}
+		c.latestTools.flights[flightKey] = flight
+		go func() {
+			defer func() {
+				cancel()
+				c.latestTools.flightsMu.Lock()
+				if c.latestTools.flights[flightKey] == flight {
+					delete(c.latestTools.flights, flightKey)
+				}
+				c.latestTools.flightsMu.Unlock()
+				close(flight.done)
+			}()
+			if tool, ok := c.latestToolForEpoch(toolSlug, fetchedEpoch); ok {
+				flight.tool = tool
+				return
+			}
+			tool, err := c.fetchToolUncachedWithAPIKey(fetchCtx, apiKey, toolSlug, "latest")
+			if err != nil {
+				flight.err = err
+				return
+			}
+			if isCacheableLatestTool(toolSlug, tool) {
+				c.setLatestToolForEpoch(toolSlug, fetchedEpoch, tool)
+			}
+			flight.tool = tool
+		}()
+	} else {
+		flight.waiters++
+	}
+	c.latestTools.flightsMu.Unlock()
+
 	select {
 	case <-ctx.Done():
+		c.latestTools.leaveFlight(flightKey, flight)
 		return Tool{}, ctx.Err()
-	case result := <-ch:
-		if result.Err != nil {
-			return Tool{}, result.Err
+	case <-flight.done:
+		c.latestTools.leaveFlight(flightKey, flight)
+		if flight.err != nil {
+			return Tool{}, flight.err
 		}
-		tool, _ := result.Val.(Tool)
-		return cloneTool(tool), nil
+		return cloneTool(flight.tool), nil
 	}
+}
+
+type sanitizedTransportError struct {
+	message string
+	cause   error
+}
+
+func (e *sanitizedTransportError) Error() string { return e.message }
+func (e *sanitizedTransportError) Unwrap() error { return e.cause }
+
+// sanitizedRequestError preserves a static, secret-free error message while
+// retaining typed timeout/cancellation causes for unwrap classification.
+func sanitizedRequestError(message string, cause error) error {
+	if cause == nil {
+		return errors.New(message)
+	}
+	var netErr net.Error
+	if errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) || (errors.As(cause, &netErr) && netErr.Timeout()) {
+		return &sanitizedTransportError{message: message, cause: cause}
+	}
+	return errors.New(message)
 }
 
 func skipInitialRequestAuthorization(ctx context.Context) context.Context {
