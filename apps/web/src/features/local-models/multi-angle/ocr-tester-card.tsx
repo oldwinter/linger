@@ -206,18 +206,24 @@ export function OcrTesterCard({
   ).find(
     (mdl) =>
       isNonNullObject(mdl) &&
+      typeof mdl.id === "string" &&
+      mdl.id.trim().length > 0 &&
       (mdl.id === PP_OCRV6_MODEL_ID || mdl.modality === "ocr"),
   );
+  const liveOcr = isNonNullObject(liveStatus?.ocr) ? liveStatus.ocr : undefined;
 
-  const engineInstalled = Boolean(
-    liveStatus?.ocr?.engine_ready ?? onnxEngine?.installed,
-  );
-  const modelInstalled = Boolean(
-    liveStatus?.ocr?.model_installed ?? ocrModel?.installed,
-  );
-  const ocrReady = Boolean(
-    liveStatus?.ocr?.installed ?? (engineInstalled && modelInstalled),
-  );
+  const engineInstalled =
+    liveOcr?.engine_ready !== undefined
+      ? liveOcr.engine_ready === true
+      : onnxEngine?.installed === true;
+  const modelInstalled =
+    liveOcr?.model_installed !== undefined
+      ? liveOcr.model_installed === true
+      : ocrModel?.installed === true;
+  const ocrReady =
+    liveOcr?.installed !== undefined
+      ? liveOcr.installed === true
+      : engineInstalled && modelInstalled;
   const engineInstalling =
     onnxEngine?.state === "installing" ||
     pendingTargetKey === `engine:${ONNX_ENGINE_ID}`;
@@ -226,8 +232,8 @@ export function OcrTesterCard({
     pendingTargetKey === `model:${ocrModel?.id ?? PP_OCRV6_MODEL_ID}`;
 
   const canManage = Boolean(
-    liveStatus?.available &&
-    liveStatus?.management_available &&
+    liveStatus?.available === true &&
+    liveStatus?.management_available === true &&
     !offline &&
     !readOnly &&
     onManageAction,
@@ -394,8 +400,13 @@ export function OcrTesterCard({
     }
   }
 
+  const liveOcrProvider =
+    typeof liveOcr?.active_provider === "string"
+      ? liveOcr.active_provider
+      : undefined;
   const probedOcrProvider =
-    result?.provider ?? liveStatus?.ocr?.active_provider;
+    (typeof result?.provider === "string" ? result.provider : undefined) ??
+    liveOcrProvider;
   const activeProviderLabel = probedOcrProvider
     ? formatOcrProviderLabel(probedOcrProvider, t)
     : hardwareAccel?.enabled === false
@@ -405,19 +416,35 @@ export function OcrTesterCard({
   if (!ocrReady) {
     const needsEngine = !engineInstalled;
     const actionPending = needsEngine ? engineInstalling : modelDownloading;
-    const engineSupported = onnxEngine?.supported ?? true;
-    const engineCanInstall = onnxEngine?.can_install ?? true;
-    const modelSupported = ocrModel?.supported ?? true;
-    const modelCanDownload = ocrModel?.can_download ?? true;
+    const engineSupported =
+      onnxEngine?.supported === undefined
+        ? true
+        : onnxEngine.supported === true;
+    const engineCanInstall =
+      onnxEngine?.can_install === undefined
+        ? true
+        : onnxEngine.can_install === true;
+    const modelSupported =
+      ocrModel?.supported === undefined ? true : ocrModel.supported === true;
+    const modelCanDownload =
+      ocrModel?.can_download === undefined
+        ? true
+        : ocrModel.can_download === true;
     const actionAllowed = needsEngine
       ? engineSupported && engineCanInstall
       : modelSupported && modelCanDownload;
+    const engineUnsupportedReason =
+      typeof onnxEngine?.unsupported_reason === "string"
+        ? onnxEngine.unsupported_reason.trim()
+        : "";
+    const modelUnsupportedReason =
+      typeof ocrModel?.unsupported_reason === "string"
+        ? ocrModel.unsupported_reason.trim()
+        : "";
     const disabledReason = !actionAllowed
       ? needsEngine
-        ? onnxEngine?.unsupported_reason?.trim() ||
-          t(m.ocrTesterActionUnavailableHint)
-        : ocrModel?.unsupported_reason?.trim() ||
-          t(m.ocrTesterActionUnavailableHint)
+        ? engineUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
+        : modelUnsupportedReason || t(m.ocrTesterActionUnavailableHint)
       : null;
 
     return (

@@ -33,6 +33,7 @@ export type LocalMultimodalActionRequest =
   Schemas["LocalMultimodalActionRequest"];
 export type LocalMultimodalActionResponse =
   Schemas["LocalMultimodalActionResponse"];
+type LocalCustomModelView = Schemas["LocalCustomModelView"];
 export type HubSearchFitGrade = Schemas["HubSearchFitGrade"];
 export type HubSearchMemoryBudget = Schemas["HubSearchMemoryBudget"];
 export type HubSearchResult = Schemas["HubSearchResult"];
@@ -113,23 +114,702 @@ export function localModelsQueryOptions(
   });
 }
 
+const VALID_ENGINE_STATES = new Set<LocalMultimodalEngineView["state"]>([
+  "absent",
+  "installing",
+  "installed",
+  "uninstalling",
+  "failed",
+]);
+const VALID_ENGINE_MODALITIES = new Set<LocalMultimodalEngineView["modality"]>([
+  "retrieval",
+  "image",
+  "video",
+  "ocr",
+  "onnx",
+  "audio",
+]);
+const VALID_MODEL_STATES = new Set<LocalMultimodalModelView["state"]>([
+  "absent",
+  "downloading",
+  "installed",
+  "removing",
+  "failed",
+]);
+const VALID_MODEL_MODALITIES = new Set<LocalMultimodalModelView["modality"]>([
+  "retrieval",
+  "image",
+  "video",
+  "ocr",
+  "audio",
+]);
+const VALID_MULTIMODAL_ORIGINS = new Set<LocalMultimodalEngineView["origin"]>([
+  "none",
+  "managed",
+  "external",
+]);
+const VALID_CUSTOM_CATEGORIES = new Set<LocalCustomModelView["category"]>([
+  "llm",
+  "vlm",
+  "embedding",
+  "reranker",
+  "asr",
+  "tts",
+  "ocr",
+  "image",
+  "video",
+  "other",
+]);
+const VALID_CUSTOM_STATES = new Set<LocalCustomModelView["state"]>([
+  "absent",
+  "downloading",
+  "installed",
+  "removing",
+  "failed",
+  "missing",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value
+    : undefined;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+function asNonEmptyStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (item): item is string =>
+          typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+}
+
+function isEngineState(
+  value: unknown,
+): value is LocalMultimodalEngineView["state"] {
+  return (
+    typeof value === "string" &&
+    VALID_ENGINE_STATES.has(value as LocalMultimodalEngineView["state"])
+  );
+}
+
+function isEngineModality(
+  value: unknown,
+): value is LocalMultimodalEngineView["modality"] {
+  return (
+    typeof value === "string" &&
+    VALID_ENGINE_MODALITIES.has(value as LocalMultimodalEngineView["modality"])
+  );
+}
+
+function isModelState(
+  value: unknown,
+): value is LocalMultimodalModelView["state"] {
+  return (
+    typeof value === "string" &&
+    VALID_MODEL_STATES.has(value as LocalMultimodalModelView["state"])
+  );
+}
+
+function isModelModality(
+  value: unknown,
+): value is LocalMultimodalModelView["modality"] {
+  return (
+    typeof value === "string" &&
+    VALID_MODEL_MODALITIES.has(value as LocalMultimodalModelView["modality"])
+  );
+}
+
+function isMultimodalOrigin(
+  value: unknown,
+): value is LocalMultimodalEngineView["origin"] {
+  return (
+    typeof value === "string" &&
+    VALID_MULTIMODAL_ORIGINS.has(value as LocalMultimodalEngineView["origin"])
+  );
+}
+
+function isCustomCategory(
+  value: unknown,
+): value is LocalCustomModelView["category"] {
+  return (
+    typeof value === "string" &&
+    VALID_CUSTOM_CATEGORIES.has(value as LocalCustomModelView["category"])
+  );
+}
+
+function isCustomState(value: unknown): value is LocalCustomModelView["state"] {
+  return (
+    typeof value === "string" &&
+    VALID_CUSTOM_STATES.has(value as LocalCustomModelView["state"])
+  );
+}
+
+function normalizeMultimodalError(
+  raw: unknown,
+): LocalMultimodalError | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const code = asString(raw.code) ?? "";
+  const message = asString(raw.message) ?? "";
+  if (!code && !message) return undefined;
+  return { code, message };
+}
+
+function normalizeMultimodalJob(
+  raw: unknown,
+): LocalMultimodalJobStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const status =
+    raw.status === "running" ||
+    raw.status === "completed" ||
+    raw.status === "failed"
+      ? raw.status
+      : undefined;
+  const id = asString(raw.id) ?? "";
+  const action = asString(raw.action) ?? "";
+  const phase = asString(raw.phase) ?? "";
+  const message = asString(raw.message);
+  const doneBytes = asFiniteNumber(raw.done_bytes);
+  const totalBytes = asFiniteNumber(raw.total_bytes);
+  const bytesPerSecond = asFiniteNumber(raw.bytes_per_second);
+  const source = asString(raw.source);
+  const startedAt = asString(raw.started_at);
+  if (
+    !status &&
+    !id &&
+    !action &&
+    !phase &&
+    message === undefined &&
+    doneBytes === undefined &&
+    totalBytes === undefined &&
+    bytesPerSecond === undefined &&
+    source === undefined &&
+    startedAt === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    id,
+    action,
+    status: status ?? "failed",
+    phase,
+    ...(message !== undefined ? { message } : {}),
+    ...(doneBytes !== undefined ? { done_bytes: doneBytes } : {}),
+    ...(totalBytes !== undefined ? { total_bytes: totalBytes } : {}),
+    ...(bytesPerSecond !== undefined
+      ? { bytes_per_second: bytesPerSecond }
+      : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(startedAt !== undefined ? { started_at: startedAt } : {}),
+  };
+}
+
+interface NormalizedMultimodalHost {
+  readonly platform?: string;
+  readonly os?: string;
+  readonly arch?: string;
+  readonly os_label?: string;
+  readonly engine_label?: string;
+  readonly ram_total_bytes?: number;
+  readonly disk_free_bytes?: number;
+  readonly models_dir?: string;
+  readonly models_dir_exists?: boolean;
+  readonly gpus?: readonly Record<string, unknown>[];
+}
+
+function normalizeMultimodalHost(
+  raw: unknown,
+): NormalizedMultimodalHost | null {
+  if (!isPlainObject(raw)) return null;
+  const platform = asString(raw.platform);
+  const os = asString(raw.os);
+  const arch = asString(raw.arch);
+  const osLabel = asString(raw.os_label);
+  const engineLabel = asString(raw.engine_label);
+  const ramTotalBytes = asFiniteNumber(raw.ram_total_bytes);
+  const diskFreeBytes = asFiniteNumber(raw.disk_free_bytes);
+  const modelsDir = asString(raw.models_dir);
+  const modelsDirExists =
+    typeof raw.models_dir_exists === "boolean"
+      ? raw.models_dir_exists
+      : undefined;
+  const gpus = Array.isArray(raw.gpus)
+    ? raw.gpus.filter(isPlainObject)
+    : undefined;
+  return {
+    ...(platform !== undefined ? { platform } : {}),
+    ...(os !== undefined ? { os } : {}),
+    ...(arch !== undefined ? { arch } : {}),
+    ...(osLabel !== undefined ? { os_label: osLabel } : {}),
+    ...(engineLabel !== undefined ? { engine_label: engineLabel } : {}),
+    ...(ramTotalBytes !== undefined ? { ram_total_bytes: ramTotalBytes } : {}),
+    ...(diskFreeBytes !== undefined ? { disk_free_bytes: diskFreeBytes } : {}),
+    ...(modelsDir !== undefined ? { models_dir: modelsDir } : {}),
+    ...(modelsDirExists !== undefined
+      ? { models_dir_exists: modelsDirExists }
+      : {}),
+    ...(gpus !== undefined ? { gpus } : {}),
+  };
+}
+
+function normalizeMultimodalImageStatus(
+  raw: unknown,
+): LocalMultimodalImageStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const activeModel = asString(raw.active_model);
+  const idleTtlSeconds = asFiniteNumber(raw.idle_ttl_seconds);
+  let presetAvailability: Record<string, boolean> | undefined;
+  if (isPlainObject(raw.preset_availability)) {
+    presetAvailability = {};
+    for (const [key, value] of Object.entries(raw.preset_availability)) {
+      presetAvailability[key] = value === true;
+    }
+  }
+  return {
+    installed: raw.installed === true,
+    running: raw.running === true,
+    attached: raw.attached === true,
+    ...(activeModel !== undefined ? { active_model: activeModel } : {}),
+    ...(idleTtlSeconds !== undefined
+      ? { idle_ttl_seconds: idleTtlSeconds }
+      : {}),
+    ...(presetAvailability !== undefined
+      ? { preset_availability: presetAvailability }
+      : {}),
+  };
+}
+
+function normalizeMultimodalVideoStatus(
+  raw: unknown,
+): LocalMultimodalVideoStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const activeModel = asString(raw.active_model);
+  return {
+    installed: raw.installed === true,
+    running: raw.running === true,
+    attached: raw.attached === true,
+    ...(activeModel !== undefined ? { active_model: activeModel } : {}),
+  };
+}
+
+function normalizeMultimodalOcrStatus(
+  raw: unknown,
+): LocalMultimodalOcrStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const activeProvider = asString(raw.active_provider);
+  const model = asString(raw.model);
+  return {
+    installed: raw.installed === true,
+    engine_ready: raw.engine_ready === true,
+    model_installed: raw.model_installed === true,
+    running: raw.running === true,
+    ...(activeProvider !== undefined
+      ? { active_provider: activeProvider }
+      : {}),
+    ...(model !== undefined ? { model } : {}),
+  };
+}
+
+function normalizeMultimodalArbiterStatus(
+  raw: unknown,
+): LocalMultimodalArbiterStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const hasExplicitPinnedResident =
+    Object.prototype.hasOwnProperty.call(raw, "pinned_resident_bytes") &&
+    raw.pinned_resident_bytes !== undefined;
+  const parsedPinnedResident = asFiniteNumber(raw.pinned_resident_bytes);
+  const validPinnedResident =
+    parsedPinnedResident !== undefined && parsedPinnedResident >= 0
+      ? parsedPinnedResident
+      : undefined;
+  let pinnedResidentBasis:
+    | LocalMultimodalArbiterStatus["pinned_resident_basis"]
+    | undefined;
+  if (raw.pinned_resident_basis !== undefined) {
+    pinnedResidentBasis =
+      raw.pinned_resident_basis === "measured" ||
+      raw.pinned_resident_basis === "estimated" ||
+      raw.pinned_resident_basis === "unavailable"
+        ? raw.pinned_resident_basis
+        : "unavailable";
+  } else if (hasExplicitPinnedResident && validPinnedResident === undefined) {
+    pinnedResidentBasis = "unavailable";
+  }
+
+  const activeModality = asString(raw.active_modality);
+  const yieldedToModality = asString(raw.yielded_to_modality);
+  const onnxResidentBytes = asFiniteNumber(raw.onnx_resident_bytes);
+  const onnxRetrievalResidentBytes = asFiniteNumber(
+    raw.onnx_retrieval_resident_bytes,
+  );
+  const audioResidentBytes = asFiniteNumber(raw.audio_resident_bytes);
+
+  return {
+    safe_budget_bytes: asFiniteNumber(raw.safe_budget_bytes) ?? 0,
+    host_total_memory_bytes: asFiniteNumber(raw.host_total_memory_bytes) ?? 0,
+    pinned_bytes: asFiniteNumber(raw.pinned_bytes) ?? 0,
+    ...(validPinnedResident !== undefined
+      ? { pinned_resident_bytes: validPinnedResident }
+      : {}),
+    ...(pinnedResidentBasis !== undefined
+      ? { pinned_resident_basis: pinnedResidentBasis }
+      : {}),
+    ...(raw.pinned_active_models !== undefined
+      ? { pinned_active_models: asStringArray(raw.pinned_active_models) }
+      : {}),
+    loaded_llm_bytes: asFiniteNumber(raw.loaded_llm_bytes) ?? 0,
+    active_multimodal_bytes: asFiniteNumber(raw.active_multimodal_bytes) ?? 0,
+    ...(activeModality !== undefined
+      ? { active_modality: activeModality }
+      : {}),
+    ...(onnxResidentBytes !== undefined
+      ? { onnx_resident_bytes: onnxResidentBytes }
+      : {}),
+    ...(onnxRetrievalResidentBytes !== undefined
+      ? { onnx_retrieval_resident_bytes: onnxRetrievalResidentBytes }
+      : {}),
+    ...(audioResidentBytes !== undefined
+      ? { audio_resident_bytes: audioResidentBytes }
+      : {}),
+    ...(raw.onnx_active_models !== undefined
+      ? { onnx_active_models: asStringArray(raw.onnx_active_models) }
+      : {}),
+    ...(raw.audio_active_models !== undefined
+      ? { audio_active_models: asStringArray(raw.audio_active_models) }
+      : {}),
+    ...(raw.resident_memory_estimated !== undefined
+      ? { resident_memory_estimated: raw.resident_memory_estimated === true }
+      : {}),
+    ...(yieldedToModality !== undefined
+      ? { yielded_to_modality: yieldedToModality }
+      : {}),
+    ...(raw.yielded_models !== undefined
+      ? { yielded_models: asStringArray(raw.yielded_models) }
+      : {}),
+    active_leases: asFiniteNumber(raw.active_leases) ?? 0,
+    exclusive_active: raw.exclusive_active === true,
+    queued_waiters: asFiniteNumber(raw.queued_waiters) ?? 0,
+  };
+}
+
+function normalizeMultimodalEngine(
+  raw: unknown,
+): LocalMultimodalEngineView | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const id = asNonEmptyString(raw.id);
+  if (!id || !isEngineState(raw.state)) return undefined;
+  if (
+    typeof raw.installed !== "boolean" ||
+    typeof raw.can_install !== "boolean"
+  ) {
+    return undefined;
+  }
+  if (
+    raw.supported !== undefined &&
+    raw.supported !== null &&
+    typeof raw.supported !== "boolean"
+  ) {
+    return undefined;
+  }
+
+  const supported =
+    typeof raw.supported === "boolean" ? raw.supported : undefined;
+  const unsupportedReason = asString(raw.unsupported_reason);
+  const supportedPlatforms =
+    raw.supported_platforms !== undefined
+      ? asNonEmptyStringArray(raw.supported_platforms)
+      : undefined;
+  const version = asString(raw.version);
+  const installHint = asString(raw.install_hint);
+  const description = asString(raw.description);
+  const job = normalizeMultimodalJob(raw.job);
+  const error = normalizeMultimodalError(raw.error);
+
+  return {
+    id: id as LocalMultimodalEngineView["id"],
+    name: asString(raw.name) ?? "",
+    modality: isEngineModality(raw.modality) ? raw.modality : "audio",
+    state: raw.state,
+    origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
+    installed: raw.installed,
+    running: raw.running === true,
+    ...(supported !== undefined ? { supported } : {}),
+    ...(unsupportedReason !== undefined
+      ? { unsupported_reason: unsupportedReason }
+      : {}),
+    ...(supportedPlatforms !== undefined
+      ? { supported_platforms: supportedPlatforms }
+      : {}),
+    can_install: raw.can_install,
+    can_uninstall: raw.can_uninstall === true,
+    supports_service_control: raw.supports_service_control === true,
+    ...(version !== undefined ? { version } : {}),
+    ...(installHint !== undefined ? { install_hint: installHint } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(job !== undefined ? { job } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+function normalizeMultimodalModel(
+  raw: unknown,
+): LocalMultimodalModelView | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const id = asNonEmptyString(raw.id);
+  const engine = asNonEmptyString(raw.engine);
+  if (!id || !engine || !isModelState(raw.state)) return undefined;
+  if (
+    typeof raw.installed !== "boolean" ||
+    typeof raw.can_download !== "boolean"
+  ) {
+    return undefined;
+  }
+  if (
+    raw.supported !== undefined &&
+    raw.supported !== null &&
+    typeof raw.supported !== "boolean"
+  ) {
+    return undefined;
+  }
+
+  const upstreamRepoId = asString(raw.upstream_repo_id);
+  const artifactRepoId = asString(raw.artifact_repo_id);
+  const artifactsCount = asFiniteNumber(raw.artifacts_count);
+  const supported =
+    typeof raw.supported === "boolean" ? raw.supported : undefined;
+  const unsupportedReason = asString(raw.unsupported_reason);
+  const supportedPlatforms =
+    raw.supported_platforms !== undefined
+      ? asNonEmptyStringArray(raw.supported_platforms)
+      : undefined;
+  const description = asString(raw.description);
+  const job = normalizeMultimodalJob(raw.job);
+  const error = normalizeMultimodalError(raw.error);
+
+  return {
+    id,
+    name: asString(raw.name) ?? "",
+    engine: engine as LocalMultimodalModelView["engine"],
+    modality: isModelModality(raw.modality) ? raw.modality : "audio",
+    role: asString(raw.role) ?? "",
+    license: asString(raw.license) ?? "",
+    quantization: asString(raw.quantization) ?? "",
+    repo_id: asString(raw.repo_id) ?? "",
+    ...(upstreamRepoId !== undefined
+      ? { upstream_repo_id: upstreamRepoId }
+      : {}),
+    ...(artifactRepoId !== undefined
+      ? { artifact_repo_id: artifactRepoId }
+      : {}),
+    ...(artifactsCount !== undefined
+      ? { artifacts_count: artifactsCount }
+      : {}),
+    ...(supported !== undefined ? { supported } : {}),
+    ...(unsupportedReason !== undefined
+      ? { unsupported_reason: unsupportedReason }
+      : {}),
+    ...(supportedPlatforms !== undefined
+      ? { supported_platforms: supportedPlatforms }
+      : {}),
+    estimated_disk_bytes: asFiniteNumber(raw.estimated_disk_bytes) ?? 0,
+    estimated_peak_bytes: asFiniteNumber(raw.estimated_peak_bytes) ?? 0,
+    disk_bytes: asFiniteNumber(raw.disk_bytes) ?? 0,
+    state: raw.state,
+    origin: isMultimodalOrigin(raw.origin) ? raw.origin : "none",
+    installed: raw.installed,
+    can_download: raw.can_download,
+    can_remove: raw.can_remove === true,
+    resident: raw.resident === true,
+    supports_edit: raw.supports_edit === true,
+    requires_exclusive_lease: raw.requires_exclusive_lease === true,
+    ...(description !== undefined ? { description } : {}),
+    ...(job !== undefined ? { job } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+function normalizeCustomModel(raw: unknown): LocalCustomModelView | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const id = asNonEmptyString(raw.id);
+  if (!id) return undefined;
+  const source = asString(raw.source);
+  const repoId = asString(raw.repo_id);
+  const localPath = asString(raw.local_path);
+  const estimatedPeakBytes = asFiniteNumber(raw.estimated_peak_bytes);
+  const fileCount = asFiniteNumber(raw.file_count);
+  const createdAt = asString(raw.created_at);
+  const job = normalizeMultimodalJob(raw.job);
+  const error = normalizeMultimodalError(raw.error);
+
+  return {
+    id,
+    name: asString(raw.name) ?? "",
+    origin: raw.origin === "local_import" ? "local_import" : "remote",
+    category: isCustomCategory(raw.category) ? raw.category : "other",
+    format: asString(raw.format) ?? "",
+    engine: asString(raw.engine) ?? "",
+    ...(source !== undefined ? { source } : {}),
+    ...(repoId !== undefined ? { repo_id: repoId } : {}),
+    ...(localPath !== undefined ? { local_path: localPath } : {}),
+    disk_bytes: asFiniteNumber(raw.disk_bytes) ?? 0,
+    estimated_disk_bytes: asFiniteNumber(raw.estimated_disk_bytes) ?? 0,
+    ...(estimatedPeakBytes !== undefined
+      ? { estimated_peak_bytes: estimatedPeakBytes }
+      : {}),
+    ...(fileCount !== undefined ? { file_count: fileCount } : {}),
+    state: isCustomState(raw.state) ? raw.state : "absent",
+    installed: raw.installed === true,
+    can_remove: raw.can_remove === true,
+    ...(raw.deletes_files_on_remove !== undefined
+      ? { deletes_files_on_remove: raw.deletes_files_on_remove === true }
+      : {}),
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+    ...(job !== undefined ? { job } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+/**
+ * Sanitizes a raw `multimodal-status` payload at the API boundary before it
+ * enters TanStack Query cache so malformed `[null]`, primitive, or non-array
+ * fields cannot crash downstream Local Models, budget, topology, or Voice UI.
+ */
+export function normalizeMultimodalStatus(
+  raw: unknown,
+): LocalMultimodalStatusView {
+  if (!isPlainObject(raw)) {
+    return {
+      computer_id: "",
+      online: false,
+      available: false,
+      engines: [],
+      models: [],
+      custom_models: [],
+    };
+  }
+
+  const image = normalizeMultimodalImageStatus(raw.image);
+  const video = normalizeMultimodalVideoStatus(raw.video);
+  const ocr = normalizeMultimodalOcrStatus(raw.ocr);
+  const arbiter = normalizeMultimodalArbiterStatus(raw.arbiter);
+  const engines = Array.isArray(raw.engines)
+    ? raw.engines
+        .map(normalizeMultimodalEngine)
+        .filter((item): item is LocalMultimodalEngineView => item !== undefined)
+    : [];
+  const models = Array.isArray(raw.models)
+    ? raw.models
+        .map(normalizeMultimodalModel)
+        .filter((item): item is LocalMultimodalModelView => item !== undefined)
+    : [];
+  const customModels = Array.isArray(raw.custom_models)
+    ? raw.custom_models
+        .map(normalizeCustomModel)
+        .filter((item): item is LocalCustomModelView => item !== undefined)
+    : [];
+
+  const normalized: LocalMultimodalStatusView & {
+    host?: NormalizedMultimodalHost | null;
+    jobs?: LocalMultimodalJobStatus[];
+  } = {
+    computer_id: asString(raw.computer_id) ?? "",
+    online: raw.online === true,
+    available: raw.available === true,
+    ...(raw.management_available !== undefined
+      ? { management_available: raw.management_available === true }
+      : {}),
+    ...(raw.platform_supported !== undefined
+      ? { platform_supported: raw.platform_supported === true }
+      : {}),
+    ...(image !== undefined ? { image } : {}),
+    ...(video !== undefined ? { video } : {}),
+    ...(ocr !== undefined ? { ocr } : {}),
+    ...(arbiter !== undefined ? { arbiter } : {}),
+    engines,
+    models,
+    custom_models: customModels,
+  };
+
+  if (Object.prototype.hasOwnProperty.call(raw, "jobs")) {
+    normalized.jobs = Array.isArray(raw.jobs)
+      ? raw.jobs
+          .map(normalizeMultimodalJob)
+          .filter(
+            (item): item is LocalMultimodalJobStatus => item !== undefined,
+          )
+      : [];
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "host")) {
+    normalized.host = normalizeMultimodalHost(raw.host);
+  }
+
+  return normalized;
+}
+
+export function normalizeMultimodalActionResponse(
+  raw: unknown,
+): LocalMultimodalActionResponse {
+  if (!isPlainObject(raw)) {
+    return {
+      accepted: false,
+      status: normalizeMultimodalStatus(undefined),
+    };
+  }
+  return {
+    accepted: raw.accepted === true,
+    status: normalizeMultimodalStatus(raw.status),
+  };
+}
+
 export function hasActiveMultimodalJob(
   status: LocalMultimodalStatusView | undefined,
 ): boolean {
-  if (!status?.available) return false;
-  const engineBusy = (status.engines ?? []).some(
+  if (!isPlainObject(status) || status.available !== true) return false;
+  const engines = Array.isArray(status.engines) ? status.engines : [];
+  const engineBusy = engines.some(
     (eng) =>
-      eng.state === "installing" ||
-      eng.state === "uninstalling" ||
-      eng.job?.status === "running",
+      isPlainObject(eng) &&
+      (eng.state === "installing" ||
+        eng.state === "uninstalling" ||
+        (isPlainObject(eng.job) && eng.job.status === "running")),
   );
   if (engineBusy) return true;
-  return (status.models ?? []).some(
+  const models = Array.isArray(status.models) ? status.models : [];
+  const modelBusy = models.some(
     (mdl) =>
-      mdl.state === "downloading" ||
-      mdl.state === "removing" ||
-      mdl.job?.status === "running",
+      isPlainObject(mdl) &&
+      (mdl.state === "downloading" ||
+        mdl.state === "removing" ||
+        (isPlainObject(mdl.job) && mdl.job.status === "running")),
   );
+  if (modelBusy) return true;
+  const rawJobs = (status as { readonly jobs?: unknown }).jobs;
+  if (Array.isArray(rawJobs)) {
+    return rawJobs.some(
+      (job) => isPlainObject(job) && job.status === "running",
+    );
+  }
+  return false;
 }
 
 /**
@@ -143,12 +823,14 @@ export function localMultimodalStatusQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localMultimodalStatusPath, {
-          params: { path: { computerId, tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeMultimodalStatus(
+        await teamHubData(
+          client.api.GET(localMultimodalStatusPath, {
+            params: { path: { computerId, tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
     refetchInterval: (query) =>
@@ -168,17 +850,19 @@ export function localMultimodalActionMutationKey(
 }
 
 /** Installs/uninstalls a non-LLM engine or downloads/removes a non-LLM model. */
-export function actOnLocalComputerMultimodal(
+export async function actOnLocalComputerMultimodal(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body: LocalMultimodalActionRequest,
-) {
-  return teamHubData(
-    client.api.POST(localMultimodalActionPath, {
-      body,
-      params: { path: { computerId, tenantId } },
-    }),
+): Promise<LocalMultimodalActionResponse> {
+  return normalizeMultimodalActionResponse(
+    await teamHubData(
+      client.api.POST(localMultimodalActionPath, {
+        body,
+        params: { path: { computerId, tenantId } },
+      }),
+    ),
   );
 }
 

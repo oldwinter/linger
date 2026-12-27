@@ -13,6 +13,7 @@ import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-me
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubUpdateVoiceSettingsRequest } from "@/features/teamhub/teamhub-types";
 import { VoiceLocalModelsSection } from "@/features/voice-settings/voice-local-models-section";
+import { voiceInventoryItems } from "@/features/voice-settings/voice-inventory";
 import {
   DEFAULT_VOICE_SETTINGS,
   localSpeechQueryOptions,
@@ -427,14 +428,14 @@ export function useVoiceModelCounts({
     enabled: localSpeechEnabled,
   });
 
-  const asrModels = speechQuery.data?.available
-    ? visibleLocalSpeechModels(speechQuery.data.models ?? [])
-    : null;
-  const ttsModels = ttsQuery.data?.available
-    ? (Array.isArray(ttsQuery.data.models) ? ttsQuery.data.models : []).filter(
-        isNonNullObject,
-      )
-    : null;
+  const asrModels =
+    speechQuery.data?.available === true
+      ? visibleLocalSpeechModels(speechQuery.data.models ?? [])
+      : null;
+  const ttsModels =
+    ttsQuery.data?.available === true
+      ? voiceInventoryItems(ttsQuery.data.models)
+      : null;
 
   return {
     asrInstalled: asrModels
@@ -472,7 +473,9 @@ function localizedEngineDescription(
     case "onnx-runtime":
       return t(m.engineDescOnnxRuntime);
     default:
-      return engine.description || null;
+      return typeof engine.description === "string" && engine.description.trim()
+        ? engine.description
+        : null;
   }
 }
 
@@ -481,16 +484,19 @@ function localizedUnsupportedReason(
   rawReason: string | undefined,
   t: Translate,
 ): string | null {
-  const normalized = (supportedPlatforms ?? [])
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
+  const normalized = Array.isArray(supportedPlatforms)
+    ? supportedPlatforms
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().toLowerCase())
+        .filter(Boolean)
+    : [];
   if (normalized.length === 1 && normalized[0] === "darwin/arm64") {
     return t(m.unsupportedRequiresAppleSilicon);
   }
   if (normalized.length > 0) {
     return t(m.unsupportedPlatformsList, { platforms: normalized.join(", ") });
   }
-  return rawReason || null;
+  return typeof rawReason === "string" && rawReason.trim() ? rawReason : null;
 }
 
 function CrossPlatformEngineRow({
@@ -508,9 +514,24 @@ function CrossPlatformEngineRow({
 }) {
   const t = useT();
   const lm = localModelsMessages;
-  const supported = engine.supported ?? true;
-  const isOnnx = engine.id === "onnx-runtime";
-  const key = `engine:${engine.id}`;
+  const supported =
+    engine.supported === undefined ? true : engine.supported === true;
+  const installed = engine.installed === true;
+  const running = engine.running === true;
+  const canInstall = engine.can_install === true;
+  const canUninstall = engine.can_uninstall === true;
+  const supportsServiceControl = engine.supports_service_control === true;
+  const engineId = typeof engine.id === "string" ? engine.id : "";
+  const engineName =
+    typeof engine.name === "string" && engine.name.trim()
+      ? engine.name
+      : engineId;
+  const engineVersion =
+    typeof engine.version === "string" && engine.version.trim()
+      ? engine.version
+      : null;
+  const isOnnx = engineId === "onnx-runtime";
+  const key = `engine:${engineId}`;
   const pending = pendingTargetKey === key;
   const busy =
     pending || engine.state === "installing" || engine.state === "uninstalling";
@@ -518,31 +539,31 @@ function CrossPlatformEngineRow({
   return (
     <div
       className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5"
-      data-cross-platform-engine={engine.id}
+      data-cross-platform-engine={engineId}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-xs font-medium text-foreground">
-            {engine.name}
+            {engineName}
           </span>
-          {engine.version ? (
+          {engineVersion ? (
             <span className="text-[11px] tabular-nums text-muted-foreground">
-              v{engine.version}
+              v{engineVersion}
             </span>
           ) : null}
           <span
             className={cn(
               "inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium",
-              engine.installed
+              installed
                 ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
                 : supported
                   ? "bg-muted text-muted-foreground"
                   : "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
             )}
           >
-            {engine.running
+            {running
               ? t(lm.multimodalEngineRunning)
-              : engine.installed
+              : installed
                 ? t(lm.multimodalEngineInstalledManaged)
                 : supported
                   ? t(lm.multimodalRuntimeNotInstalled)
@@ -566,15 +587,15 @@ function CrossPlatformEngineRow({
 
         {canMutate && onManageAction ? (
           <div className="flex shrink-0 items-center gap-1.5">
-            {!engine.installed && engine.can_install ? (
+            {!installed && canInstall ? (
               <Button
-                aria-label={t(a11y.installEngineTarget, { name: engine.name })}
+                aria-label={t(a11y.installEngineTarget, { name: engineName })}
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
                   onManageAction({
                     action: "install",
-                    target_id: engine.id,
+                    target_id: engineId,
                     target_type: "engine",
                   })
                 }
@@ -584,17 +605,17 @@ function CrossPlatformEngineRow({
                 {t(lm.multimodalActionInstallEngine)}
               </Button>
             ) : null}
-            {engine.installed && engine.supports_service_control ? (
-              engine.running ? (
+            {installed && supportsServiceControl ? (
+              running ? (
                 engine.origin === "managed" ? (
                   <Button
-                    aria-label={t(a11y.stopEngineTarget, { name: engine.name })}
+                    aria-label={t(a11y.stopEngineTarget, { name: engineName })}
                     disabled={busy}
                     loading={pending}
                     onClick={() =>
                       onManageAction({
                         action: "stop",
-                        target_id: engine.id,
+                        target_id: engineId,
                         target_type: "engine",
                       })
                     }
@@ -606,13 +627,13 @@ function CrossPlatformEngineRow({
                 ) : null
               ) : (
                 <Button
-                  aria-label={t(a11y.startEngineTarget, { name: engine.name })}
+                  aria-label={t(a11y.startEngineTarget, { name: engineName })}
                   disabled={busy}
                   loading={pending}
                   onClick={() =>
                     onManageAction({
                       action: "start",
-                      target_id: engine.id,
+                      target_id: engineId,
                       target_type: "engine",
                     })
                   }
@@ -623,10 +644,10 @@ function CrossPlatformEngineRow({
                 </Button>
               )
             ) : null}
-            {engine.installed && engine.can_uninstall ? (
+            {installed && canUninstall ? (
               <Button
                 aria-label={t(a11y.uninstallEngineTarget, {
-                  name: engine.name,
+                  name: engineName,
                 })}
                 data-voice-risk="confirm"
                 disabled={busy}
@@ -634,7 +655,7 @@ function CrossPlatformEngineRow({
                 onClick={() =>
                   onManageAction({
                     action: "uninstall",
-                    target_id: engine.id,
+                    target_id: engineId,
                     target_type: "engine",
                   })
                 }
@@ -687,49 +708,86 @@ function CrossPlatformModelRow({
 }) {
   const t = useT();
   const lm = localModelsMessages;
-  const supported = model.supported ?? true;
+  const supported =
+    model.supported === undefined ? true : model.supported === true;
+  const installed = model.installed === true;
+  const canDownload = model.can_download === true;
+  const canRemove = model.can_remove === true;
+  const modelId = typeof model.id === "string" ? model.id : "";
+  const modelName =
+    typeof model.name === "string" && model.name.trim() ? model.name : modelId;
+  const quantization =
+    typeof model.quantization === "string" ? model.quantization : "";
   const isOnnx = model.engine === "onnx-runtime";
-  const key = `model:${model.id}`;
+  const key = `model:${modelId}`;
   const pending = pendingTargetKey === key;
   const busy =
     pending || model.state === "downloading" || model.state === "removing";
-  const displayBytes =
-    model.installed && model.disk_bytes > 0
+  const diskBytes =
+    typeof model.disk_bytes === "number" && Number.isFinite(model.disk_bytes)
       ? model.disk_bytes
-      : model.estimated_disk_bytes;
-  const upstreamRepos = (model.upstream_repo_id ?? "")
-    .split("+")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const jobDone = model.job?.done_bytes ?? 0;
-  const jobTotal = model.job?.total_bytes ?? 0;
+      : 0;
+  const estimatedDiskBytes =
+    typeof model.estimated_disk_bytes === "number" &&
+    Number.isFinite(model.estimated_disk_bytes)
+      ? model.estimated_disk_bytes
+      : 0;
+  const displayBytes =
+    installed && diskBytes > 0 ? diskBytes : estimatedDiskBytes;
+  const upstreamRepos =
+    typeof model.upstream_repo_id === "string"
+      ? model.upstream_repo_id
+          .split("+")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+  const artifactsCount =
+    typeof model.artifacts_count === "number" &&
+    Number.isFinite(model.artifacts_count)
+      ? model.artifacts_count
+      : 0;
+  const job = isNonNullObject(model.job) ? model.job : undefined;
+  const jobDone =
+    typeof job?.done_bytes === "number" && Number.isFinite(job.done_bytes)
+      ? job.done_bytes
+      : 0;
+  const jobTotal =
+    typeof job?.total_bytes === "number" && Number.isFinite(job.total_bytes)
+      ? job.total_bytes
+      : 0;
   const progressPct =
     model.state === "downloading" && jobTotal > 0
       ? Math.max(2, Math.min(100, Math.round((jobDone / jobTotal) * 100)))
+      : null;
+  const errorMessage =
+    isNonNullObject(model.error) &&
+    typeof model.error.message === "string" &&
+    model.error.message.trim()
+      ? model.error.message
       : null;
 
   return (
     <li
       className="rounded-xl border border-border/60 bg-background/50 px-3 py-2.5"
-      data-cross-platform-model={model.id}
+      data-cross-platform-model={modelId}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate text-xs font-medium text-foreground">
-              {model.name}
+              {modelName}
             </span>
             <span
               className={cn(
                 "inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium",
-                model.installed
+                installed
                   ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
                   : supported
                     ? "bg-muted text-muted-foreground"
                     : "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
               )}
             >
-              {model.installed
+              {installed
                 ? t(lm.multimodalModelInstalled)
                 : supported
                   ? t(lm.multimodalModelNotInstalled)
@@ -740,14 +798,14 @@ function CrossPlatformModelRow({
                 ? t(m.modelBadgeCrossPlatformOnnx)
                 : t(m.modelBadgeAppleSiliconMlx)}
             </span>
-            {model.artifacts_count && model.artifacts_count > 1 ? (
+            {artifactsCount > 1 ? (
               <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                {t(m.modelMultiArtifactBadge, { count: model.artifacts_count })}
+                {t(m.modelMultiArtifactBadge, { count: artifactsCount })}
               </span>
             ) : null}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-muted-foreground">
-            <span>{model.quantization}</span>
+            <span>{quantization}</span>
             <span aria-hidden>·</span>
             <span>{formatGigabytes(displayBytes, t)}</span>
             {upstreamRepos.length === 1 ? (
@@ -787,9 +845,9 @@ function CrossPlatformModelRow({
               </p>
             </div>
           ) : null}
-          {model.state === "failed" && model.error?.message ? (
+          {model.state === "failed" && errorMessage ? (
             <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
-              {model.error.message}
+              {errorMessage}
             </p>
           ) : null}
         </div>
@@ -798,13 +856,13 @@ function CrossPlatformModelRow({
           <div className="flex shrink-0 items-center gap-1.5">
             {model.state === "downloading" ? (
               <Button
-                aria-label={t(a11y.cancelModelTarget, { name: model.name })}
+                aria-label={t(a11y.cancelModelTarget, { name: modelName })}
                 disabled={pending}
                 loading={pending}
                 onClick={() =>
                   onManageAction({
                     action: "cancel",
-                    target_id: model.id,
+                    target_id: modelId,
                     target_type: "model",
                   })
                 }
@@ -814,17 +872,15 @@ function CrossPlatformModelRow({
                 {t(lm.multimodalActionCancel)}
               </Button>
             ) : null}
-            {!model.installed &&
-            model.state !== "downloading" &&
-            model.can_download ? (
+            {!installed && model.state !== "downloading" && canDownload ? (
               <Button
-                aria-label={t(a11y.downloadModelTarget, { name: model.name })}
+                aria-label={t(a11y.downloadModelTarget, { name: modelName })}
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
                   onManageAction({
                     action: "download",
-                    target_id: model.id,
+                    target_id: modelId,
                     target_type: "model",
                   })
                 }
@@ -834,16 +890,16 @@ function CrossPlatformModelRow({
                 {t(lm.multimodalActionDownloadModel)}
               </Button>
             ) : null}
-            {model.installed && model.can_remove ? (
+            {installed && canRemove ? (
               <Button
-                aria-label={t(a11y.removeModelTarget, { name: model.name })}
+                aria-label={t(a11y.removeModelTarget, { name: modelName })}
                 data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() =>
                   onManageAction({
                     action: "remove",
-                    target_id: model.id,
+                    target_id: modelId,
                     target_type: "model",
                   })
                 }
@@ -903,7 +959,9 @@ export function MultiAngleMultimodalPanel({
   const engines = (
     Array.isArray(liveStatus?.engines) ? liveStatus.engines : []
   ).filter((eng) => {
-    if (!isNonNullObject(eng)) return false;
+    if (!isNonNullObject(eng) || typeof eng.id !== "string" || !eng.id.trim()) {
+      return false;
+    }
     if (focus === "all") return true;
     if (focus === "retrieval") {
       return eng.modality === "retrieval" || eng.id === "onnx-runtime";
@@ -916,26 +974,34 @@ export function MultiAngleMultimodalPanel({
   const models = (
     Array.isArray(liveStatus?.models) ? liveStatus.models : []
   ).filter((mdl) => {
-    if (!isNonNullObject(mdl)) return false;
+    if (!isNonNullObject(mdl) || typeof mdl.id !== "string" || !mdl.id.trim()) {
+      return false;
+    }
     if (focus === "all") return true;
     if (focus === "retrieval") return mdl.modality === "retrieval";
     if (focus === "ocr") return mdl.modality === "ocr";
     return mdl.modality === "image" || mdl.modality === "video";
   });
   const canMutate = Boolean(
-    liveStatus?.available &&
-    liveStatus?.management_available &&
+    liveStatus?.available === true &&
+    liveStatus?.management_available === true &&
     !offline &&
     !readOnly &&
     onManageAction,
   );
+  const ocrActiveProvider =
+    isNonNullObject(liveStatus?.ocr) &&
+    typeof liveStatus.ocr.active_provider === "string" &&
+    liveStatus.ocr.active_provider.trim()
+      ? liveStatus.ocr.active_provider
+      : undefined;
   const onnxAccelBadgeText = (() => {
     if (hardwareAccel?.enabled === false) {
       return t(m.engineBadgeOnnxAccel, { backend: t(m.backendLabelCpu) });
     }
-    if (focus === "ocr" && liveStatus?.ocr?.active_provider) {
+    if (focus === "ocr" && ocrActiveProvider) {
       return t(m.engineBadgeOnnxAccel, {
-        backend: formatOcrProviderLabel(liveStatus.ocr.active_provider, t),
+        backend: formatOcrProviderLabel(ocrActiveProvider, t),
       });
     }
     return t(m.engineBadgeFollowsHardwareAccel);
