@@ -253,6 +253,108 @@ const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
   "ocr",
 ]);
 
+/**
+ * Host-daemon inspection commands (Herdr Core) that can read arbitrary host or
+ * remote files, live terminal scrollback, running terminal processes/cwds, or
+ * machine inventories. Blocked fail-closed under `--read-only` together with a
+ * structural `computer hc` / `herdr_core_` namespace guard so newly added
+ * sibling readers cannot slip through.
+ */
+const READ_ONLY_HOST_INSPECTION_BLOCKED_COMMANDS: ReadonlySet<string> = new Set(
+  [
+    "computer hc file-read",
+    "computer hc read",
+    "computer hc get",
+    "computer hc ls",
+    "computer hc status",
+    "computer hc templates",
+    "computer hc machines",
+  ],
+);
+
+/**
+ * Commands that can read local daemon bridge config files, launch local host
+ * browsers (including signed-in browser sessions), or post interactive chat
+ * authorization/key/notice cards on fallback. Blocked fail-closed under
+ * `--read-only`.
+ */
+const READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
+  "web open",
+  "web search",
+]);
+
+// Derive blocked tool names from canonical command lists so compatibility
+// aliases sharing a blocked toolName cannot bypass `--read-only`.
+const READ_ONLY_LOCAL_IO_BLOCKED_TOOL_NAMES: ReadonlySet<string> = new Set(
+  commandDefinitions
+    .filter((def) =>
+      READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(def.command.join(" ")),
+    )
+    .map((def) => def.toolName),
+);
+
+const READ_ONLY_LOCAL_BRIDGE_BLOCKED_TOOL_NAMES: ReadonlySet<string> = new Set(
+  commandDefinitions
+    .filter((def) =>
+      READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS.has(def.command.join(" ")),
+    )
+    .map((def) => def.toolName),
+);
+
+export type McpReadOnlyBlockKind =
+  | "recursion"
+  | "streaming"
+  | "docs_get"
+  | "local_io"
+  | "host_inspection"
+  | "local_bridge"
+  | "non_read_only";
+
+export function classifyMcpReadOnlyCommandBlock(
+  def: CommandDefinition,
+): McpReadOnlyBlockKind | undefined {
+  const commandName = def.command.join(" ");
+  if (def.command[0] === "mcp") {
+    return "recursion";
+  }
+  if (def.streaming && commandName !== "events tail") {
+    return "streaming";
+  }
+  if (commandName === "docs get") {
+    return "docs_get";
+  }
+  if (
+    READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
+    READ_ONLY_LOCAL_IO_BLOCKED_TOOL_NAMES.has(def.toolName) ||
+    (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
+  ) {
+    return "local_io";
+  }
+  if (
+    READ_ONLY_HOST_INSPECTION_BLOCKED_COMMANDS.has(commandName) ||
+    (def.command[0] === "computer" && def.command[1] === "hc") ||
+    def.toolName.startsWith("herdr_core_")
+  ) {
+    return "host_inspection";
+  }
+  if (
+    READ_ONLY_LOCAL_BRIDGE_BLOCKED_COMMANDS.has(commandName) ||
+    READ_ONLY_LOCAL_BRIDGE_BLOCKED_TOOL_NAMES.has(def.toolName)
+  ) {
+    return "local_bridge";
+  }
+  const approval = resolveCommandApproval(def);
+  const tier = resolveCommandTier(def, approval);
+  if (!def.readOnly || tier !== "A" || approval !== "allow") {
+    return "non_read_only";
+  }
+  return undefined;
+}
+
+export function isMcpReadOnlyCommandAllowed(def: CommandDefinition): boolean {
+  return classifyMcpReadOnlyCommandBlock(def) === undefined;
+}
+
 const RESERVED_META_FLAGS = new Set(["--help", "-h", "--schema"]);
 const DISALLOWED_STDIN_VALUES = new Set([
   "-",
@@ -352,6 +454,7 @@ export function findExactCommand(
 
 async function handleDiscoverCapabilities(
   args: Record<string, unknown>,
+  runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
   assertAllowedKeys(
     args,
@@ -406,10 +509,14 @@ async function handleDiscoverCapabilities(
     limit = rawLimit;
   }
 
+  const availableDefinitions = runtime.readOnly
+    ? commandDefinitions.filter(isMcpReadOnlyCommandAllowed)
+    : commandDefinitions;
+
   if (query.length > 0) {
     // Dynamic import keeps `teamhub-chunks/capabilities-index-*.js` as a lazy split chunk.
     const { searchCapabilities } = await import("../capabilities-index.js");
-    const result = searchCapabilities(query, commandDefinitions, {
+    const result = searchCapabilities(query, availableDefinitions, {
       ...(domain ? { domain } : {}),
       limit,
       resolveApproval: resolveCommandApproval,
@@ -433,7 +540,7 @@ async function handleDiscoverCapabilities(
   }
 
   // Query omitted: return bounded offline catalog slice filtered by optional domain.
-  const filtered = commandDefinitions
+  const filtered = availableDefinitions
     .filter((def) => {
       const defDomain = (def.command[0] ?? "").toLowerCase();
       if (domain && defDomain !== domain) return false;
@@ -465,6 +572,7 @@ async function handleDiscoverCapabilities(
 
 async function handleDescribeCapability(
   args: Record<string, unknown>,
+  runtime: McpExecutionEnvironment,
 ): Promise<McpToolCallResult> {
   assertAllowedKeys(args, new Set(["command"]), "describe_capability");
   const rawCommand = args.command;
@@ -497,6 +605,9 @@ async function handleDescribeCapability(
     tier,
     read_only: def.readOnly,
     approval,
+    ...(runtime.readOnly
+      ? { allowed_in_read_only: isMcpReadOnlyCommandAllowed(def) }
+      : {}),
     supports_dry_run: DRY_RUN_SUPPORTED_COMMANDS.has(commandName),
     input_schema: schemaDoc.input_schema,
     cli: schemaDoc.cli,
@@ -1364,18 +1475,25 @@ async function handleInvokeCapability(
 
   // 6. Local `--read-only` fail-closed enforcement (before ANY filesystem I/O or network call).
   if (runtime.readOnly) {
-    const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
+    const commandBlock = classifyMcpReadOnlyCommandBlock(def);
     if (
-      READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS.has(commandName) ||
-      (def.fileRoute !== undefined && def.fileRoute !== "docs/ls")
+      commandBlock === "docs_get" ||
+      commandBlock === "local_io" ||
+      commandBlock === "host_inspection" ||
+      commandBlock === "local_bridge"
     ) {
+      const message =
+        commandBlock === "docs_get"
+          ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
+          : commandBlock === "host_inspection"
+            ? `MCP server is running in --read-only mode; host inspection command "${commandName}" is blocked locally.`
+            : commandBlock === "local_bridge"
+              ? `MCP server is running in --read-only mode; command "${commandName}" can invoke local browser bridges or post chat cards and is blocked locally.`
+              : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`;
       return toolErrorWithReceipt(
         {
           code: "operation_forbidden",
-          message:
-            commandName === "docs get"
-              ? 'MCP server is running in --read-only mode; "docs get" writes local files/working copies and is blocked. Read documents via the linger://docs/{docId} MCP resource instead.'
-              : `MCP server is running in --read-only mode; command "${commandName}" performs local filesystem I/O and is blocked locally.`,
+          message,
           command: commandName,
           next_action: "check_capabilities",
           retryable: false,
@@ -1396,7 +1514,13 @@ async function handleInvokeCapability(
         makeReceipt("denied", 4),
       );
     }
-    if (!def.readOnly || tier !== "A" || effectiveApproval !== "allow") {
+    const effectiveApproval = resolveCommandApprovalForArgs(def, cliArgs);
+    if (
+      commandBlock !== undefined ||
+      !def.readOnly ||
+      tier !== "A" ||
+      effectiveApproval !== "allow"
+    ) {
       return toolErrorWithReceipt(
         {
           code: "operation_forbidden",
@@ -1496,9 +1620,9 @@ export async function dispatchMcpToolCall(
   }
   switch (name) {
     case "discover_capabilities":
-      return await handleDiscoverCapabilities(args);
+      return await handleDiscoverCapabilities(args, runtime);
     case "describe_capability":
-      return await handleDescribeCapability(args);
+      return await handleDescribeCapability(args, runtime);
     case "invoke_capability":
       return await handleInvokeCapability(args, runtime);
     default:
