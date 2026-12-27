@@ -447,7 +447,7 @@ func TestEndToEndRealRelayDirectAPNsAndFCMPushDelivery(t *testing.T) {
 		"RELAY_TEST_FCM_ENDPOINT="+fakeFCM.URL,
 		"RELAY_TEST_FCM_TOKEN_URL="+fakeOAuth.URL,
 	)
-	var relayLogs bytes.Buffer
+	var relayLogs syncBuffer
 	relayCmd.Stdout = &relayLogs
 	relayCmd.Stderr = &relayLogs
 	if err := relayCmd.Start(); err != nil {
@@ -478,7 +478,7 @@ func TestEndToEndRealRelayDirectAPNsAndFCMPushDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gw stdout pipe: %v", err)
 	}
-	var gwStderr bytes.Buffer
+	var gwStderr syncBuffer
 	gwCmd.Stderr = &gwStderr
 	if err := gwCmd.Start(); err != nil {
 		t.Fatalf("start mobilegateway testserver: %v", err)
@@ -513,7 +513,7 @@ func TestEndToEndRealRelayDirectAPNsAndFCMPushDelivery(t *testing.T) {
 		PushProvider:   osProvider,
 		PushHTTPClient: tlsPushProxy.Client(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
 		Version: 1,
@@ -535,8 +535,13 @@ func TestEndToEndRealRelayDirectAPNsAndFCMPushDelivery(t *testing.T) {
 	}
 	waitCondition(t, 5*time.Second, func() bool {
 		snap := store.Snapshot()
-		return snap.Phase == state.PhaseConnected && snap.RelayEncrypted && snap.RelayPendingCode == ""
-	}, "AppStore Noise_XK Relay connection")
+		return snap.Phase == state.PhaseConnected &&
+			snap.RelayEncrypted &&
+			snap.RelayPendingCode == "" &&
+			snap.WorkspaceVerified &&
+			store.Client() != nil &&
+			store.Cache() != nil
+	}, "AppStore Noise_XK Relay connection and workspace hydration")
 
 	// === Phase 1: One-tap iOS Direct APNs grant sealing -> PUT /v0/me/phone/push-grant -> real HTTP/2 APNs alerts ===
 	apnsStatus, err := store.ConfigureHostPush(ctx, profile.ID, true, true, true, false, tlsPushProxy.URL, "")
