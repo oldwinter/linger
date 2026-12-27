@@ -69,7 +69,7 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 				return nil
 			}
 			mu.Lock()
-			wasSiblingCanceled := siblingCancelTriggered && errors.Is(err, context.Canceled) && ctx.Err() == nil
+			wasSiblingCanceled := siblingCancelTriggered && isPureContextCanceled(err) && ctx.Err() == nil
 			errs[idx] = err
 			siblingCanceled[idx] = wasSiblingCanceled
 			if !wasSiblingCanceled && idx < earliestRealErrIdx {
@@ -104,6 +104,44 @@ func runOrderedConcurrent(ctx context.Context, count, limit int, fn func(context
 		return ctx.Err()
 	}
 	return nil
+}
+
+func isPureContextCanceled(err error) bool {
+	if err == nil {
+		return false
+	}
+	var domain *Error
+	if errors.As(err, &domain) {
+		return false
+	}
+	var rateLimit *composio.RateLimitError
+	if errors.As(err, &rateLimit) {
+		return false
+	}
+	if _, ok := composio.ErrorStatus(err); ok {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		hasChild := false
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			hasChild = true
+			if !isPureContextCanceled(child) {
+				return false
+			}
+		}
+		return hasChild
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		return isPureContextCanceled(single.Unwrap())
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 func isNetTimeoutError(err error) bool {
