@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import {
   mkdir,
@@ -15,8 +14,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WINDOWS_PRIVATE_SCRIPT,
   windowsPowerShellArguments,
-  windowsPowerShellEnv,
-  windowsPowerShellPath,
 } from "@linger/service-kit/windows-private";
 import {
   createHostFileExclusive,
@@ -27,6 +24,7 @@ import {
   type WindowsHelperExecResult,
 } from "./host-file-system.js";
 import { TeamHubFileError } from "./teamhub-working-copies.js";
+import { createWindowsFileLockRegistry } from "./windows-file-lock.test-helper.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -39,9 +37,7 @@ const rename = vi.mocked(fs.rename);
 const link = vi.mocked(fs.link);
 const platform = process.platform;
 const roots: string[] = [];
-const activeLocks = new Set<{
-  close(force?: boolean): Promise<number | null>;
-}>();
+const lockRegistry = createWindowsFileLockRegistry();
 
 function stubPlatform(value: NodeJS.Platform) {
   Object.defineProperty(process, "platform", { value, configurable: true });
@@ -62,10 +58,7 @@ afterEach(async () => {
   vi.useRealTimers();
   rename.mockReset().mockImplementation(actual.rename);
   link.mockReset().mockImplementation(actual.link);
-  await Promise.all(
-    [...activeLocks].map((lock) => lock.close(true).catch(() => null)),
-  );
-  activeLocks.clear();
+  await lockRegistry.releaseAll({ force: true });
   await Promise.all(
     roots.splice(0).map((value) =>
       rm(value, {
@@ -366,110 +359,124 @@ describe("createHostFileExclusive", () => {
   );
 });
 
-describe("replaceHostFile on Windows", () => {
-  interface WindowsFileLock {
-    release(): void;
-    close(force?: boolean): Promise<number | null>;
-  }
-
-  // Holds the file open without delete sharing, as Office does, using pure
-  // mscorlib calls (avoiding PowerShell cmdlet/module autoload) and an explicit
-  // stdin handshake so handle release never races CI startup jitter.
-  async function holdOpen(file: string): Promise<WindowsFileLock> {
-    const script =
-      "$ErrorActionPreference = 'Stop'; " +
-      "$f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); " +
-      "try { [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [void][Console]::In.ReadLine() } " +
-      "finally { $f.Close() }";
-    const child = spawn(
-      windowsPowerShellPath(process.env),
-      windowsPowerShellArguments(script),
-      {
-        env: {
-          ...windowsPowerShellEnv(process.env),
-          HOLD_PATH: file,
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-    child.stdin.on("error", () => {
-      // The exit handler settles the helper lifecycle.
-    });
-
-    let stderr = "";
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-
-    const closed = new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", (code) => resolve(code));
-    });
-    closed.catch(() => {});
-
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      child.stdin.end("\n");
-    };
-
-    const lock: WindowsFileLock = {
-      release,
-      async close(force = false) {
-        activeLocks.delete(lock);
-        release();
-        if (force) child.kill();
-        return closed;
-      },
-    };
-    activeLocks.add(lock);
-
+describe("Windows file lock test helper lifecycle", () => {
+  it("tracks a lock until exit and shares one idempotent release promise on graceful exit", async () => {
+    const registry = createWindowsFileLockRegistry();
     try {
-      await new Promise<void>((resolve, reject) => {
-        let stdout = "";
-        const cleanup = () => {
-          child.stdout.off("data", onData);
-          child.off("error", onError);
-          child.off("close", onClose);
-        };
-        const onData = (chunk: string) => {
-          stdout += chunk;
-          if (
-            stdout.includes("\n") &&
-            stdout.split(/\r?\n/u).some((line) => line.trim() === "held")
-          ) {
-            cleanup();
-            resolve();
-          }
-        };
-        const onError = (error: Error) => {
-          cleanup();
-          reject(error);
-        };
-        const onClose = (code: number | null) => {
-          cleanup();
-          reject(
-            new Error(
-              `Windows lock helper exited with code ${String(code)} before locking ${file}: ${stderr.trim()}`,
-            ),
-          );
-        };
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", onData);
-        child.once("error", onError);
-        child.once("close", onClose);
+      const lock = await registry.acquireLockProcess({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdin.once('data', () => process.exit(0)); process.stdin.once('end', () => process.exit(0)); process.stdout.write('held\\n');",
+        ],
+        label: "graceful-exit-fixture",
       });
-    } catch (error) {
-      await lock.close(true).catch(() => null);
-      throw error;
+
+      const pid = lock.pid!;
+      expect(pid).toBeTypeOf("number");
+      expect(registry.size).toBe(1);
+      expect(registry.has(lock)).toBe(true);
+
+      const first = lock.release();
+      const second = lock.release();
+      expect(second).toBe(first);
+      expect(await first).toBe(0);
+      expect(registry.size).toBe(0);
+      expect(registry.has(lock)).toBe(false);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      await registry.releaseAll({ force: true });
     }
+  });
 
-    return lock;
-  }
+  it("keeps a stuck child registered until exit and escalates release to force-kill after grace timeout", async () => {
+    const registry = createWindowsFileLockRegistry();
+    try {
+      const lock = await registry.acquireLockProcess(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+          ],
+          label: "stuck-eof-fixture",
+        },
+        { gracefulExitMs: 120, forceKillMs: 2_000 },
+      );
 
+      const pid = lock.pid!;
+      expect(pid).toBeTypeOf("number");
+      expect(registry.size).toBe(1);
+      expect(registry.has(lock)).toBe(true);
+
+      const releasing = lock.release();
+      const concurrent = lock.release();
+      expect(concurrent).toBe(releasing);
+      // Must stay tracked after stdin EOF until the child actually terminates.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(registry.size).toBe(1);
+      expect(registry.has(lock)).toBe(true);
+
+      await releasing;
+
+      expect(registry.size).toBe(0);
+      expect(registry.has(lock)).toBe(false);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      await registry.releaseAll({ force: true });
+    }
+  });
+
+  it("force-kills a lock still in graceful release when teardown runs after an interruption", async () => {
+    const registry = createWindowsFileLockRegistry();
+    try {
+      const lock = await registry.acquireLockProcess(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdin.resume(); process.stdout.write('held\\n'); setInterval(() => {}, 60000);",
+          ],
+          label: "interrupted-release-fixture",
+        },
+        { gracefulExitMs: 30_000, forceKillMs: 2_000 },
+      );
+
+      const pid = lock.pid!;
+      const graceful = lock.release();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(registry.size).toBe(1);
+      expect(registry.has(lock)).toBe(true);
+
+      await registry.releaseAll({ force: true });
+      await graceful;
+
+      expect(registry.size).toBe(0);
+      expect(registry.has(lock)).toBe(false);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      await registry.releaseAll({ force: true });
+    }
+  });
+
+  it("unregisters and rejects with stderr when the child exits before emitting held", async () => {
+    const registry = createWindowsFileLockRegistry();
+    try {
+      await expect(
+        registry.acquireLockProcess({
+          command: process.execPath,
+          args: ["-e", "process.stderr.write('boom'); process.exit(7);"],
+          label: "early-exit-fixture",
+        }),
+      ).rejects.toThrow(/code 7.*boom/u);
+      expect(registry.size).toBe(0);
+    } finally {
+      await registry.releaseAll({ force: true });
+    }
+  });
+});
+
+describe("replaceHostFile on Windows", () => {
   it.runIf(process.platform === "win32")(
     "waits for a short-lived open handle to close",
     async () => {
@@ -480,16 +487,16 @@ describe("replaceHostFile on Windows", () => {
       await writeFile(source, "new");
       let retries = 0;
       let exitCode: number | null;
-      const lock = await holdOpen(target);
+      const lock = await lockRegistry.holdWindowsFile(target);
       try {
         await replaceHostFile(source, target, undefined, {
           onRetry: () => {
             retries += 1;
-            if (retries === 1) lock.release();
+            if (retries === 1) void lock.release();
           },
         });
       } finally {
-        exitCode = await lock.close();
+        exitCode = await lock.release();
       }
       expect(retries).toBeGreaterThanOrEqual(1);
       expect(exitCode).toBe(0);
@@ -509,7 +516,7 @@ describe("replaceHostFile on Windows", () => {
       await writeFile(source, "new");
       let retries = 0;
       let exitCode: number | null;
-      const lock = await holdOpen(target);
+      const lock = await lockRegistry.holdWindowsFile(target);
       try {
         const error = await replaceHostFile(source, target, undefined, {
           onRetry: () => {
@@ -522,7 +529,7 @@ describe("replaceHostFile on Windows", () => {
         expect(["EPERM", "EACCES", "EBUSY"]).toContain(error?.code);
         expect(retries).toBeGreaterThan(2);
       } finally {
-        exitCode = await lock.close();
+        exitCode = await lock.release();
       }
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("old");

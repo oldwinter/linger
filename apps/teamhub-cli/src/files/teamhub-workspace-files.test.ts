@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import {
@@ -15,16 +14,12 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  windowsPowerShellArguments,
-  windowsPowerShellEnv,
-  windowsPowerShellPath,
-} from "@linger/service-kit/windows-private";
 import { replaceHostFile } from "./host-file-system.js";
 import {
   createHostTeamHubWorkingCopyStateFiles,
   createHostTeamHubWorkspaceFiles,
 } from "./teamhub-workspace-files.js";
+import { createWindowsFileLockRegistry } from "./windows-file-lock.test-helper.js";
 
 const RECORD = `${"b".repeat(64)}.json`;
 
@@ -44,9 +39,7 @@ const actualFS =
   await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 const platform = process.platform;
 const roots: string[] = [];
-const activeLocks = new Set<{
-  close(force?: boolean): Promise<number | null>;
-}>();
+const lockRegistry = createWindowsFileLockRegistry();
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 afterEach(async () => {
   Object.defineProperty(process, "platform", { value: platform });
@@ -56,10 +49,7 @@ afterEach(async () => {
     .mockImplementation(actualHostFS.replaceHostFile);
   vi.mocked(fs.open).mockReset().mockImplementation(actualFS.open);
   vi.mocked(fs.rename).mockReset().mockImplementation(actualFS.rename);
-  await Promise.all(
-    [...activeLocks].map((lock) => lock.close(true).catch(() => null)),
-  );
-  activeLocks.clear();
+  await lockRegistry.releaseAll({ force: true });
   await Promise.all(
     roots.splice(0).map((root) =>
       rm(root, {
@@ -313,20 +303,20 @@ describe("native TeamHub workspace paths", () => {
       await writeFile(target, "first");
       let retries = 0;
       let exitCode: number | null;
-      const lock = await holdExclusiveWindowsFile(target);
+      const lock = await lockRegistry.holdWindowsFile(target);
       vi.mocked(replaceHostFile).mockImplementationOnce(
         (source, destination, beforeReplace) =>
           actualHostFS.replaceHostFile(source, destination, beforeReplace, {
             onRetry: () => {
               retries += 1;
-              if (retries === 1) lock.release();
+              if (retries === 1) void lock.release();
             },
           }),
       );
       try {
         await f.files.install("book.xlsx", Buffer.from("second"), sha("first"));
       } finally {
-        exitCode = await lock.close();
+        exitCode = await lock.release();
       }
       expect(retries).toBeGreaterThanOrEqual(1);
       expect(exitCode).toBe(0);
@@ -343,7 +333,7 @@ describe("native TeamHub workspace paths", () => {
       const target = path.join(f.workspace, "book.xlsx");
       await writeFile(target, "first");
       let exitCode: number | null;
-      const lock = await holdExclusiveWindowsFile(target);
+      const lock = await lockRegistry.holdWindowsFile(target);
       try {
         await expect(
           f.files.install("book.xlsx", Buffer.from("second"), sha("first")),
@@ -351,7 +341,7 @@ describe("native TeamHub workspace paths", () => {
           code: "file_in_use",
         });
       } finally {
-        exitCode = await lock.close();
+        exitCode = await lock.release();
       }
       expect(exitCode).toBe(0);
       expect(await readFile(target, "utf8")).toBe("first");
@@ -384,92 +374,3 @@ describe("native TeamHub workspace paths", () => {
     );
   });
 });
-
-async function holdExclusiveWindowsFile(target: string) {
-  const script =
-    "$ErrorActionPreference = 'Stop'; " +
-    "$f = [IO.File]::Open($env:HOLD_PATH, 'Open', 'Read', 'None'); " +
-    "try { [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); [void][Console]::In.ReadLine() } " +
-    "finally { $f.Close() }";
-  const child = spawn(
-    windowsPowerShellPath(process.env),
-    windowsPowerShellArguments(script),
-    {
-      env: { ...windowsPowerShellEnv(process.env), HOLD_PATH: target },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    },
-  );
-  child.stdin.on("error", () => {
-    // The exit handler settles the helper lifecycle.
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  const closed = new Promise<number | null>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve(code));
-  });
-  closed.catch(() => {});
-
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    child.stdin.end("\n");
-  };
-  const lock = {
-    release,
-    async close(force = false) {
-      activeLocks.delete(lock);
-      release();
-      if (force) child.kill();
-      return closed;
-    },
-  };
-  activeLocks.add(lock);
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      let stdout = "";
-      const cleanup = () => {
-        child.stdout.off("data", onData);
-        child.off("error", onError);
-        child.off("close", onClose);
-      };
-      const onData = (chunk: string) => {
-        stdout += chunk;
-        if (
-          stdout.includes("\n") &&
-          stdout.split(/\r?\n/u).some((line) => line.trim() === "held")
-        ) {
-          cleanup();
-          resolve();
-        }
-      };
-      const onError = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-      const onClose = (code: number | null) => {
-        cleanup();
-        reject(
-          new Error(
-            `Lock holder exited with code ${String(code)} before acquiring ${target}: ${stderr.trim()}`,
-          ),
-        );
-      };
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", onData);
-      child.once("error", onError);
-      child.once("close", onClose);
-    });
-  } catch (error) {
-    await lock.close(true).catch(() => null);
-    throw error;
-  }
-
-  return lock;
-}
