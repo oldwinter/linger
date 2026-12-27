@@ -9,6 +9,7 @@ import {
 } from "./environment";
 import { rise, type Plan, type Suite, type State, type Slot } from "./plan";
 import { Screens } from "./screens";
+import { Cabinet } from "./pocket/scene/cabinet";
 
 const ivory = "#fff1d9",
   ink = "#243247",
@@ -163,9 +164,15 @@ function desk(b: Batch, s: Slot, p: Palette, screens: Screens, index: number) {
   lamp.position.set(x - 0.82, 1.66, z + 0.97);
   b.parent.add(lamp);
   b.glow(x - 0.8, 1.35, z + 0.94, 1.32);
-  b.tube(x - 0.53, 1.18, z + 0.82, 0.107, 0.22, ivory);
-  b.tube(x - 0.53, 1.3, z + 0.82, 0.088, 0.015, "#704333");
+  const cup = new T.Group();
+  cup.position.set(x, 0, z);
+  b.parent.add(cup);
+  const ceramic = new Batch(cup);
+  ceramic.tube(-0.53, 1.18, 0.82, 0.107, 0.22, ivory);
+  ceramic.tube(-0.53, 1.3, 0.82, 0.088, 0.015, "#704333");
+  ceramic.finish();
   return {
+    cup,
     lamp,
     chair: chair(b.parent as T.Group, x, z, p),
     monitor,
@@ -308,10 +315,6 @@ function commons(b: Batch, w: number, d: number, p: Palette, screens: Screens) {
     b.box(x, 2.88, z, 1.79, 0.36, 1.46, warm, 0.08, "light");
   }
   sofa(b, 0, d - 2.48, p);
-  b.box(-w * 0.62, 0.56, d - 1.26, 3.39, 1.12, 1.3, p.oak, 0.1);
-  b.box(-w * 0.62, 1.17, d - 1.26, 1.57, 0.17, 0.96, p.trim, 0.07);
-  b.tube(-w * 0.62, 1.28, d - 1.26, 0.44, 0.055, ink);
-  b.tube(-w * 0.62, 1.31, d - 1.26, 0.13, 0.019, "#ff8f50");
   b.box(w * 0.62, 0.62, d - 1.26, 3.49, 1.23, 1.3, p.cloth, 0.12);
   b.box(w * 0.62, 1.29, d - 1.26, 3.65, 0.14, 1.39, ivory, 0.06);
   plant(b, w * 0.72, d - 1.32, p, 1.36, 0.67);
@@ -401,6 +404,7 @@ export function buildTower(
   theme: Theme,
   simple: boolean,
   screens: Screens,
+  invalidate: () => void = () => {},
 ) {
   const p = themes[theme],
     w = plan.width / 2,
@@ -472,5 +476,16 @@ export function buildTower(
   cabin.box(0, 2.97, 0, 2.22, 0.12, 2.54, warm, 0, "light");
   cabin.box(0, 1.5, 0, 2.15, 2.9, 2.5, "#90e9ff", 0, "glass");
   cabin.finish();
-  return { floors, signs, desks, lift, energy };
+  const cabinet = new Cabinet(floors[1]!, w, d, p, invalidate);
+  // Each floor batch emits a single transparent glass mesh. Keep it out of
+  // the close-up sightline, especially the angled doors in the cafe.
+  const glazing = floors.flatMap((f) =>
+    f.children.filter(
+      (o) =>
+        o instanceof T.Mesh &&
+        o.material instanceof T.MeshStandardMaterial &&
+        o.material.transparent,
+    ),
+  );
+  return { floors, signs, desks, lift, energy, cabinet, glazing };
 }

@@ -276,7 +276,7 @@ func TestAntigravityReadOnlySweepRealOSSandbox(t *testing.T) {
 	}
 	rt := newAntigravityRuntime(Profile{
 		Program:       exe,
-		Env:           envVars,
+		Env:           withFakeGoRace(envVars),
 		SandboxPolicy: policy,
 		SandboxApplyOptions: sandbox.ApplyOptions{
 			HelperExecutable:  exe,
@@ -871,6 +871,7 @@ func TestAntigravitySweepStagingRejectsBootstrapSymlink(t *testing.T) {
 }
 
 func TestAntigravityEarlyExitBeforeHandshakeAttributionAndRedaction(t *testing.T) {
+	t.Parallel()
 	leakedStderr := strings.Join([]string{
 		"Please visit the URL to log in: https://accounts.google.com/o/oauth2/auth?client_id=12345.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&state=superSecretStateValue98765&code_challenge=pkceChallengeValue999",
 		"Authorization: Bearer sk-1234567890abcdefghijklmnop",
@@ -921,7 +922,9 @@ func TestAntigravityEarlyExitBeforeHandshakeAttributionAndRedaction(t *testing.T
 }
 
 func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
+	t.Parallel()
 	t.Run("unsupported_protocol_version", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-bad-version", nil)
 		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
 		if err != nil {
@@ -934,6 +937,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 	})
 
 	t.Run("jsonrpc_method_not_found", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32601",
 			agyFakeInitErrMsgEnv:  "Method not found",
@@ -949,6 +953,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 	})
 
 	t.Run("jsonrpc_invalid_params", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32602",
 			agyFakeInitErrMsgEnv:  "unsupported protocolVersion",
@@ -964,6 +969,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 	})
 
 	t.Run("jsonrpc_internal_permission_error_not_protocol_incompatible", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32603",
 			agyFakeInitErrMsgEnv:  "open /tmp/installation_id: operation not permitted",
@@ -982,6 +988,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 	})
 
 	t.Run("jsonrpc_loopback_bind_eperm_not_misclassified_as_runtime_files", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32603",
 			agyFakeInitErrMsgEnv:  "Failed to start Antigravity: language server failed to start: listen tcp 127.0.0.1:0: bind: operation not permitted",
@@ -1004,6 +1011,7 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 	})
 
 	t.Run("jsonrpc_auth_required", func(t *testing.T) {
+		t.Parallel()
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32000",
 			agyFakeInitErrMsgEnv:  "Authentication required",

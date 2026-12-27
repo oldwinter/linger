@@ -3080,6 +3080,12 @@ type RoomMemberState struct {
 	ThreadOpenedAt       pgtype.Timestamptz `json:"thread_opened_at"`
 }
 
+type RoomMembershipEventFloor struct {
+	MembershipEpochID string `json:"membership_epoch_id"`
+	RoomID            string `json:"room_id"`
+	FloorRoomSeq      int64  `json:"floor_room_seq"`
+}
+
 type RoomReminder struct {
 	ID                          string             `json:"id"`
 	TenantID                    string             `json:"tenant_id"`

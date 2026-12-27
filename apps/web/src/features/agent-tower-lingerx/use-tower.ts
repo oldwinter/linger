@@ -1,10 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useT } from "@/i18n/use-translation";
 import { useTeamHubRuntime } from "../teamhub/teamhub-runtime";
 import {
   useLiveStudioSnapshot,
   useDocumentVisibility,
+  liveStudioSnapshotQueryKey,
 } from "../live-studio/queries";
 import { useRoomActivity } from "../rooms/use-room-activity";
 import {
@@ -12,7 +13,11 @@ import {
   tenantRoomsQueryOptions,
   tenantAgentsQueryOptions,
 } from "../rooms/bootstrap-queries";
-import { useNeedsYouInbox } from "../rooms/action-center/use-needs-you-inbox";
+import { tenantRoomActivityQueryKey } from "../rooms/room-queries";
+import {
+  needsYouInboxQueryKey,
+  useNeedsYouInbox,
+} from "../rooms/action-center/use-needs-you-inbox";
 import { localModelsQueryOptions } from "../local-models/local-models-queries";
 import { tenantRoutinesQueryOptions } from "../routines/routines-queries";
 import { useSystemTelemetryStream } from "../system-monitor/system-monitor-queries";
@@ -20,6 +25,10 @@ import { adapt } from "./tower-data-adapter";
 import { plan, type Layout } from "./plan";
 import type { Clothes } from "./preferences";
 import { m } from "./tower.messages";
+import { deskRefresh } from "./pocket/desk-refresh";
+
+const subscribe = (notify: () => void) => onlineManager.subscribe(notify);
+const connected = () => onlineManager.isOnline() && navigator.onLine !== false;
 
 export function useTower(
   tenantId: string,
@@ -28,13 +37,29 @@ export function useTower(
   simple: boolean,
 ) {
   const { client } = useTeamHubRuntime(),
+    cache = useQueryClient(),
     visible = useDocumentVisibility(),
     t = useT();
-  const { data: agents } = useQuery(tenantAgentsQueryOptions(client, tenantId));
+  const available = useSyncExternalStore(subscribe, connected);
+  const [review, setReview] = useState<ReturnType<typeof deskRefresh>>();
+  const inboxKey = needsYouInboxQueryKey(tenantId);
+  const agentOptions = tenantAgentsQueryOptions(client, tenantId);
+  const roomOptions = tenantRoomsQueryOptions(client, tenantId);
+  const deskKeys = [
+    roomOptions.queryKey,
+    agentOptions.queryKey,
+    tenantRoomActivityQueryKey(tenantId),
+    inboxKey,
+    liveStudioSnapshotQueryKey(tenantId),
+  ];
+  const { data: agents, isError: agentError } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
-  const { data: rooms } = useQuery(tenantRoomsQueryOptions(client, tenantId));
+  const { data: rooms, isError: roomError } = useQuery(roomOptions);
   const { data: snapshot } = useLiveStudioSnapshot(tenantId, visible);
-  const { data: inbox } = useNeedsYouInbox(tenantId, visible);
+  const { data: inbox, error: inboxError } = useNeedsYouInbox(
+    tenantId,
+    visible,
+  );
   const { runningRoomIds, runningTasks, failedRooms, failedRoomIds } =
     useRoomActivity(tenantId, visible);
   const { data: routines } = useQuery(
@@ -97,6 +122,23 @@ export function useTower(
   return {
     building,
     inbox,
+    visible,
+    inboxReady: cache.getQueryState(inboxKey)?.status === "success",
+    canReview:
+      available &&
+      !agentError &&
+      !roomError &&
+      !inboxError &&
+      visible &&
+      (!review || review.current()),
+    // On return the directory and the snapshot may have different ages. Use
+    // the original queries, including their scope checks, without a new poll.
+    async refreshDesks() {
+      const check = deskRefresh(cache, deskKeys);
+      setReview(check);
+      if (!visible || !connected()) return false;
+      return (await check.refresh()) && connected();
+    },
     quota: snapshot?.studio_lighting === "night_quota_wait",
     online: view?.online ?? models?.available ?? false,
     metrics: view?.telemetry,

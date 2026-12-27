@@ -23,6 +23,8 @@ import { useTranslation } from "@/i18n/use-translation";
 import { formatMeetingWorkspaceError } from "./meeting-workspace-api";
 import {
   buildTemplateMap,
+  filterWorkspaceObjects,
+  resolveLocalizedWorkspaceText,
   type MeetingSummaryLengthMode,
   type MeetingSummaryTemplate,
 } from "./meeting-workspace-contract";
@@ -58,10 +60,11 @@ function localizedTemplateName(
   template: MeetingSummaryTemplate,
   language: string,
 ): string {
-  if (language.startsWith("zh") && template.name.zh_cn.trim()) {
-    return template.name.zh_cn;
-  }
-  return template.name.en;
+  return resolveLocalizedWorkspaceText(
+    template?.name,
+    language,
+    typeof template?.id === "string" ? template.id : "",
+  );
 }
 
 /**
@@ -108,6 +111,27 @@ export function MeetingSummaryControls({
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const lengthRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const mountedRef = useRef(true);
+  const scopeKeyRef = useRef(scopeKey);
+  const regenerateInFlightTokenRef = useRef<number | null>(null);
+  const regenerateLockSeqRef = useRef(0);
+  const autoSummarizeInFlightRef = useRef(false);
+  const favoriteInFlightRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const favoriteLocks = favoriteInFlightRef.current;
+    mountedRef.current = true;
+    scopeKeyRef.current = scopeKey;
+    regenerateInFlightTokenRef.current = null;
+    autoSummarizeInFlightRef.current = false;
+    favoriteLocks.clear();
+    return () => {
+      mountedRef.current = false;
+      regenerateInFlightTokenRef.current = null;
+      autoSummarizeInFlightRef.current = false;
+      favoriteLocks.clear();
+    };
+  }, [scopeKey]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -135,7 +159,10 @@ export function MeetingSummaryControls({
   }, [menuOpen]);
 
   const templates = useMemo(
-    () => templatesQuery.data?.items ?? [],
+    () =>
+      filterWorkspaceObjects<MeetingSummaryTemplate>(
+        templatesQuery.data?.items,
+      ),
     [templatesQuery.data?.items],
   );
   const templateMap = useMemo(() => buildTemplateMap(templates), [templates]);
@@ -221,35 +248,72 @@ export function MeetingSummaryControls({
   }
 
   async function triggerRegenerate() {
+    if (regenerateInFlightTokenRef.current !== null) return;
+    const token = ++regenerateLockSeqRef.current;
+    regenerateInFlightTokenRef.current = token;
+    const boundScope = scopeKey;
+    const boundTenantId = tenantId;
+    const boundCaptureId = captureId;
+    const boundEntryId = entryId;
     setErrorMessage(null);
     setMemoFusedNotice(false);
     try {
       const result = await regenerateMutation.mutateAsync({
-        tenantId,
-        captureId,
-        entryId,
+        tenantId: boundTenantId,
+        captureId: boundCaptureId,
+        entryId: boundEntryId,
         body: {
           template_id: activeTemplateId,
           length_mode: activeLength,
           force: true,
         },
       });
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       if (result.memo_fused) {
         setMemoFusedNotice(true);
       }
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorMessage(formatMeetingWorkspaceError(error, t));
+    } finally {
+      if (regenerateInFlightTokenRef.current === token) {
+        regenerateInFlightTokenRef.current = null;
+      }
     }
   }
 
   async function handleTurnOnAutoSummarize() {
+    if (autoSummarizeInFlightRef.current) return;
+    autoSummarizeInFlightRef.current = true;
+    const boundScope = scopeKey;
     setErrorMessage(null);
     try {
       await updatePreferencesMutation.mutateAsync({
         auto_summarize_meetings: true,
       });
     } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
       setErrorMessage(formatMeetingWorkspaceError(error, t));
+    } finally {
+      autoSummarizeInFlightRef.current = false;
+    }
+  }
+
+  async function handleToggleFavorite(item: MeetingSummaryTemplate) {
+    if (favoriteInFlightRef.current.has(item.id)) return;
+    favoriteInFlightRef.current.add(item.id);
+    const boundScope = scopeKey;
+    setErrorMessage(null);
+    try {
+      await favoriteMutation.mutateAsync({
+        templateId: item.id,
+        body: { is_favorite: !item.is_favorite },
+      });
+    } catch (error) {
+      if (!mountedRef.current || scopeKeyRef.current !== boundScope) return;
+      setErrorMessage(formatMeetingWorkspaceError(error, t));
+    } finally {
+      favoriteInFlightRef.current.delete(item.id);
     }
   }
 
@@ -306,15 +370,7 @@ export function MeetingSummaryControls({
                 }`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  setErrorMessage(null);
-                  void favoriteMutation
-                    .mutateAsync({
-                      templateId: item.id,
-                      body: { is_favorite: !item.is_favorite },
-                    })
-                    .catch((error: unknown) => {
-                      setErrorMessage(formatMeetingWorkspaceError(error, t));
-                    });
+                  void handleToggleFavorite(item);
                 }}
                 type="button"
               >

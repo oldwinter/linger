@@ -75,6 +75,7 @@ type hardeningFakeTx struct {
 	actors          map[string]store.Actor
 	anotherMeByUser map[string]string
 	boundDocs       []string
+	childThreads    []string
 	deletionMembers []store.ListRoomMembersForDeletionRow
 	pendingDecision map[string]bool
 	registrationErr error
@@ -98,6 +99,10 @@ func (tx *hardeningFakeTx) Exec(_ context.Context, sql string, args ...any) (pgc
 	case strings.Contains(sql, "-- name: LockMetaContextsForRoomMemberships "):
 		agents := args[0].([]string)
 		tx.record("lock_contexts:" + strings.Join(agents, ","))
+		return pgconn.NewCommandTag("SELECT 0"), nil
+	case strings.Contains(sql, "-- name: LockTenantDeliveryRooms "):
+		rooms := args[1].([]string)
+		tx.record("lock_rooms:" + strings.Join(rooms, ","))
 		return pgconn.NewCommandTag("SELECT 0"), nil
 	case strings.Contains(sql, "lock_document_event_scopes"):
 		docs := args[0].([]string)
@@ -265,6 +270,12 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		return &fakeRows{}, nil
 	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListActiveChildThreadIDsByParentRooms "):
+		rows := make([][]any, 0, len(tx.childThreads))
+		for _, id := range tx.childThreads {
+			rows = append(rows, []any{id})
+		}
+		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListLiveChildSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
 	default:
@@ -336,7 +347,8 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			anotherMeByUser: map[string]string{
 				"human_b": "agent_a",
 			},
-			boundDocs: []string{"doc_1", "doc_2"},
+			childThreads: []string{"thread_1"},
+			boundDocs:    []string{"doc_1", "doc_2"},
 		}
 		if err := lockRoomAdmissions(t.Context(), tx, store.New(tx), "account_owner", "room_1", []string{"agent_c", "human_b"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -350,6 +362,7 @@ func TestLockRoomAdmissionsAuthorizesEmptyIDsAndLocksInCanonicalOrder(t *testing
 			"lock_member:room_1:agent_c",
 			"lock_member:room_1:human_b",
 			"lock_contexts:agent_a,agent_c,human_b",
+			"lock_rooms:room_1,thread_1",
 			"lock_docs:doc_1,doc_2",
 		}
 		if !slices.Equal(tx.events, want) {

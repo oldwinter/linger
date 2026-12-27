@@ -24,6 +24,7 @@ func closeSweepResource(t *testing.T, resource io.Closer) {
 }
 
 func TestP0CodexSweepOperationLifetime(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

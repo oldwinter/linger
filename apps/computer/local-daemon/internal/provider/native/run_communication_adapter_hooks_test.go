@@ -87,6 +87,7 @@ func claudeRunCommunicationHookCase(t *testing.T, active bool, tool string, verd
 }
 
 func TestClaudeTurnRunCommunicationHookReviewOwnership(t *testing.T) {
+	t.Parallel()
 	for _, qualified := range runCommunicationQualifiedNames() {
 		if got := claudeRunCommunicationHookCase(t, true, qualified, permission.Allow); got != 0 {
 			t.Fatalf("active qualified tool requester calls=%d, want 0", got)
@@ -104,6 +105,7 @@ func TestClaudeTurnRunCommunicationHookReviewOwnership(t *testing.T) {
 }
 
 func TestActiveQualifiedAdapterBypassStillUsesBridgeReview(t *testing.T) {
+	t.Parallel()
 	requester := &recordingRequester{verdict: permission.Verdict{Decision: permission.Deny}}
 	audits := make(chan runcommunication.BridgeAuditEvent, 1)
 	bridge, _, enabled, err := StartRunCommunicationBridgeForSpec("claude", Profile{}, RunSpec{
@@ -164,6 +166,7 @@ func antigravityRunCommunicationHookCase(t *testing.T, active bool, tool string,
 }
 
 func TestAntigravityTurnRunCommunicationHookReviewOwnership(t *testing.T) {
+	t.Parallel()
 	for _, qualified := range runCommunicationQualifiedNames() {
 		if got := antigravityRunCommunicationHookCase(t, true, qualified, permission.Allow); got != 0 {
 			t.Fatalf("active qualified tool requester calls=%d, want 0", got)
@@ -219,6 +222,7 @@ func byorRunCommunicationHookCase(t *testing.T, active bool, tool, kind string, 
 }
 
 func TestBYORTurnRunCommunicationHookReviewOwnership(t *testing.T) {
+	t.Parallel()
 	for _, qualified := range runCommunicationQualifiedNames() {
 		if got := byorRunCommunicationHookCase(t, true, qualified, "gemini", false); got != 0 {
 			t.Fatalf("active qualified tool requester calls=%d, want 0", got)
@@ -236,6 +240,7 @@ func TestBYORTurnRunCommunicationHookReviewOwnership(t *testing.T) {
 }
 
 func TestBYORDshRunCommunicationTitleFallback(t *testing.T) {
+	t.Parallel()
 	for _, qualified := range runCommunicationQualifiedNames() {
 		if got := byorRunCommunicationHookCase(t, true, qualified, "dsh", true); got != 0 {
 			t.Fatalf("active qualified dsh title-fallback tool %q requester calls=%d, want 0", qualified, got)
@@ -280,6 +285,7 @@ func piRunCommunicationHookCase(t *testing.T, active bool, tool string, decision
 }
 
 func TestPiTurnRunCommunicationHookReviewOwnership(t *testing.T) {
+	t.Parallel()
 	for _, qualified := range runCommunicationQualifiedNames() {
 		if got := piRunCommunicationHookCase(t, true, qualified, permission.Allow); got != 0 {
 			t.Fatalf("active qualified tool requester calls=%d, want 0", got)

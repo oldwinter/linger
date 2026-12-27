@@ -47,6 +47,7 @@ export function clearLocalAuthenticatedStorage() {
   removePreferenceKeys([
     SUNDAY_ZINE_MOMENTS_STORAGE_PREFIX,
     "lingerx:tower:outfits:",
+    "lingerx:tower:stowed:",
   ]);
   invalidateDocumentCopyChecks();
   clearRoomDrafts();
