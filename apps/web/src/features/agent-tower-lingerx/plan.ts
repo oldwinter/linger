@@ -7,6 +7,8 @@ export interface Person {
   id: string;
   name: string;
   outfit: Outfit;
+  avatarKey?: string;
+  figure?: string;
   lead?: boolean;
   direct?: string;
   engine?: string;
@@ -39,6 +41,7 @@ export type Slot = Person & {
   label: string;
   state: State;
   decision?: string;
+  task?: string;
   work?: string;
   siblings: string[];
   floor: number;
@@ -102,7 +105,7 @@ function instances(signals: Signal[]): Signal[] {
     const card = pending.find(
       (s) =>
         !assigned.has(s.decision!) &&
-        ((s.task && s.task === job.task) || (s.work && s.work === job.work)),
+        (s.task ? s.task === job.task : s.work && s.work === job.work),
     );
     if (!card) return job;
     assigned.add(card.decision!);
@@ -177,6 +180,7 @@ export function plan(input: Input, layout: Layout): Plan {
             : signal.state,
         target: signal.room ?? person.direct,
         decision: signal.decision,
+        task: signal.task,
         work: signal.work,
         siblings: keys,
         x: 0,

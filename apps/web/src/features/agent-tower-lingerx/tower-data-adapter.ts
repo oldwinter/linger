@@ -5,6 +5,10 @@ import type {
   TeamHubNeedsYouInbox,
 } from "../teamhub/teamhub-types";
 import type { useRoomActivity } from "../rooms/use-room-activity";
+import {
+  agentAvatarAppearance,
+  resolveAgentAvatarKey,
+} from "../rooms/members/agent-avatar";
 import { uniform } from "./wardrobe";
 import type { Clothes } from "./preferences";
 import type { Signal, Room, Input, Person } from "./plan";
@@ -48,11 +52,30 @@ export function adapt(src: Source): Input {
       .map((a) => a.actor.id),
   );
   const management = new Map<string, string>();
-  function person(id: string, name: string, engine = "", direct?: string) {
+  const snapshotKeys = new Map<string, string>();
+  for (const a of src.snapshot?.agents ?? []) {
+    if (a?.actor_id && a.avatar_key) snapshotKeys.set(a.actor_id, a.avatar_key);
+  }
+  function person(
+    id: string,
+    name: string,
+    engine = "",
+    direct?: string,
+    rosterKey?: string,
+  ) {
     if (!id || people.has(id) || removed.has(id)) return;
     const lead = id === src.lead;
+    const avatarKey = resolveAgentAvatarKey({
+      actorId: id,
+      name,
+      avatarKey: rosterKey,
+      storedKey: snapshotKeys.get(id),
+    });
+    const appearance = agentAvatarAppearance(avatarKey);
     people.set(id, {
       id,
+      avatarKey,
+      figure: appearance.kind === "figure" ? appearance.figure : undefined,
       name: safeTitle(name || "", src.fallback, src.simple),
       engine,
       direct: lead ? src.leadRoom : direct,
@@ -70,6 +93,7 @@ export function adapt(src: Source): Input {
         a.actor.display_name,
         a.runtime?.placement?.runtime_type,
         a.direct_room_id,
+        a.avatar_key,
       );
     }
   for (const a of src.snapshot?.agents ?? [])
