@@ -9,6 +9,7 @@ import (
 )
 
 func TestRound11ParseLinuxTrackedEnvRejectsWhitespaceSpoofAndFlagsTagConflicts(t *testing.T) {
+	t.Parallel()
 	t.Run("leading_space_key_never_overwrites_opB", func(t *testing.T) {
 		env, envOK, conflict := parseLinuxTrackedEnv([]byte("LINGERX_OP_ID=B\x00BROKEN\x00 LINGERX_OP_ID=A\x00"))
 		if envOK {

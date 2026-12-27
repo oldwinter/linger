@@ -19,6 +19,7 @@ import (
 // settlement completes immediately, ownership releases, and NO new
 // request on ANY route reaches the server after Close.
 func TestR14CloseDuringStatusStopsEverything(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"load", "unload"} {
 		t.Run(action, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -122,6 +123,7 @@ func TestR14CloseDuringStatusStopsEverything(t *testing.T) {
 // (status GET, legacy GET, admin unload POST), Close() must produce
 // zero post-Close GETs and POSTs on every route.
 func TestR14CancelPostGuardAllRoutes(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"status", "legacy", "admin-unload"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -206,6 +208,7 @@ func TestR14CancelPostGuardAllRoutes(t *testing.T) {
 // recover to loaded with zero unload POSTs; explicit legacy idle
 // settles ONLY a standalone 202 unload with zero load admissions.
 func TestR14LegacyClassification(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"unload_idle", "load_legacy_404", "load_legacy_405", "load_transport", "load_decode", "load_503"} {
 		t.Run(mode, func(t *testing.T) {
 			var posts, unloads, reads atomic.Int32

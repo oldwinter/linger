@@ -9,6 +9,20 @@ export interface TeachTaskSideChatPromptResult {
   readonly replyText: string | null;
 }
 
+let teachTaskPollIntervalMsForTest: number | null = null;
+
+export function setTeachTaskPollIntervalMsForTest(ms: number | null) {
+  teachTaskPollIntervalMsForTest = ms;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    teachTaskPollIntervalMsForTest = null;
+  });
+}
+
 export async function runTeachTaskSideChatPrompt(input: {
   readonly client: TeamHubClient;
   readonly roomId: string;
@@ -19,7 +33,11 @@ export async function runTeachTaskSideChatPrompt(input: {
 }): Promise<TeachTaskSideChatPromptResult | null> {
   const { client, roomId, prompt, targetAgentActorId } = input;
   const timeoutMs = input.pollTimeoutMs ?? 10_000;
-  const intervalMs = input.pollIntervalMs ?? 800;
+  const intervalMs =
+    input.pollIntervalMs ??
+    (import.meta.env.MODE === "test" && teachTaskPollIntervalMsForTest !== null
+      ? teachTaskPollIntervalMsForTest
+      : 800);
 
   try {
     const created = await createRoomSideChat(client, roomId, {

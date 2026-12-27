@@ -889,7 +889,6 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     ).not.toHaveAttribute("aria-current");
     expect(screen.getAllByText("Local-first · Private desk")).toHaveLength(1);
   });
-
   it("logs quiet Dreaming clues on snooze by default, promotes a permanent rule only on explicit opt-in, and marks edition read", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;

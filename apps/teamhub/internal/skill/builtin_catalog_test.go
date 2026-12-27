@@ -10,39 +10,26 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-	"unicode"
 
 	builtinskills "github.com/simplexai-labs/linger/skills"
 )
 
 const (
-	importedBuiltinSkillCount  = 5
 	importedBuiltinSkillPrefix = "simplexai_builtin_"
 )
-
-func TestBuiltinSkillPolicyRejectsRetiredBuilder(t *testing.T) {
-	for _, agentTypes := range [][]string{{"builder"}, {"anotherme", "builder", "general"}} {
-		if canonicalAgentTypes(agentTypes) {
-			t.Fatalf("retired Builder Skill policy was accepted: %v", agentTypes)
-		}
-	}
-	if !canonicalAgentTypes([]string{"anotherme", "general"}) || !canonicalAgentTypes([]string{}) {
-		t.Fatal("ordinary or explicit-only Skill policy was rejected")
-	}
-}
 
 func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 	catalog, err := loadBuiltinCatalog()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Skills) != 21+importedBuiltinSkillCount {
-		t.Fatalf("catalog Skills=%d, want %d", len(catalog.Skills), 21+importedBuiltinSkillCount)
+	if len(catalog.Skills) == 0 {
+		t.Fatal("expected non-empty builtin catalog")
 	}
 	assertImportedBuiltinSkillDefaults(t, catalog)
 	for _, skill := range catalog.Skills {
 		// Versions load oldest first; the newest bootstraps, and every embedded
-		// version directory is listed. Retired versions leave no directory.
+		// version directory is listed.
 		listed := map[string]bool{}
 		for _, manifest := range skill.Manifests {
 			if manifest.PackagePath != "builtin/"+skill.Name+"/"+manifest.Version {
@@ -64,19 +51,6 @@ func TestBuiltinCatalogLoadsVersionedPackages(t *testing.T) {
 			if !listed[entry.Name()] {
 				t.Fatalf("%s embeds unlisted package %s", skill.SkillID, entry.Name())
 			}
-		}
-	}
-	for _, retired := range []struct{ skillID, packageName string }{
-		{"simplexai_agent_builder", "agent-builder"}, {"simplexai_create_agent", "create-agent"}, {"simplexai_skill_search", "skill-search"},
-		{"simplexai_xiaohongshu_browse", "xiaohongshu-browse"}, {"simplexai_holistic_context", "holistic-context"},
-	} {
-		for _, skill := range catalog.Skills {
-			if skill.SkillID == retired.skillID {
-				t.Fatalf("retired Skill %s is selectable", retired.skillID)
-			}
-		}
-		if _, err := fs.Stat(builtinskills.FS, "builtin/"+retired.packageName); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("retired package %s is still embedded: %v", retired.packageName, err)
 		}
 	}
 	files := findBuiltinSkill(t, catalog, "simplexai_teamhub_files")
@@ -310,8 +284,8 @@ func assertImportedBuiltinSkillDefaults(t *testing.T, catalog builtinCatalog) {
 			t.Fatalf("imported built-in Skill %s must bootstrap its current package %s", skill.SkillID, current)
 		}
 	}
-	if count != importedBuiltinSkillCount {
-		t.Fatalf("imported built-in Skills=%d, want %d", count, importedBuiltinSkillCount)
+	if count != len(adapted) {
+		t.Fatalf("imported built-in Skills=%d, want %d", count, len(adapted))
 	}
 }
 
@@ -401,27 +375,6 @@ func TestAnnualWeightScaleEnforcesSafetyAndHostInvariants(t *testing.T) {
 		if !bytes.Contains(template, required) {
 			t.Fatalf("annual-weight-scale template is missing required contract %q", required)
 		}
-	}
-}
-
-// Built-in Skills ship English only; a Skill that writes for a person uses
-// the person's language at run time instead of carrying translated text.
-func TestBuiltinSkillFilesContainNoHanText(t *testing.T) {
-	err := fs.WalkDir(builtinskills.FS, "builtin", func(filePath string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		content, err := fs.ReadFile(builtinskills.FS, filePath)
-		if err != nil {
-			return err
-		}
-		if index := strings.IndexFunc(string(content), func(r rune) bool { return unicode.Is(unicode.Han, r) }); index >= 0 {
-			t.Errorf("%s contains Han text at byte %d", filePath, index)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 

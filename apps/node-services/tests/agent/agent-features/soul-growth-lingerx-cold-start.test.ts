@@ -1588,4 +1588,110 @@ describe("soul-growth-lingerx cold-start authorization and persistence", () => {
       await service.stop();
     }
   });
+
+  it("invalidates cross-instance ownership checks immediately when a sibling tenant updates files in place", async () => {
+    const storageDir = await makeTempDir();
+    const storeA = new SoulGrowthStore(storageDir);
+    const storeB = new SoulGrowthStore(storageDir);
+    const serviceA = new SoulGrowthService({
+      storageDir,
+      logger: silentLogger,
+    });
+
+    try {
+      // Create an existing sibling tenant directory before warming storeA/serviceA caches.
+      storeB.upsertRegisteredAgentSync("tenant-b", "agent-b1", {
+        agentType: "general",
+        agentInstructions: "",
+      });
+
+      // Warm both storeA and serviceA's internal store ownership caches while
+      // only agent-b1 exists under tenants/tenant-b/.
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b1")).toBe(
+        true,
+      );
+      expect(serviceA.authorizeTenantAgent("tenant-a", "agent-b2")).toEqual(
+        expect.objectContaining({
+          authorized: false,
+          status: 404,
+          code: "agent_not_found",
+        }),
+      );
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b2")).toBe(
+        false,
+      );
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b3")).toBe(
+        false,
+      );
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b4")).toBe(
+        false,
+      );
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b5")).toBe(
+        false,
+      );
+
+      // 1. Cross-instance registry.json update inside existing tenants/tenant-b/
+      // must be observed immediately (no 5s cache window).
+      storeB.upsertRegisteredAgentSync("tenant-b", "agent-b2", {
+        agentType: "general",
+        agentInstructions: "",
+      });
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b2")).toBe(
+        true,
+      );
+      expect(serviceA.authorizeTenantAgent("tenant-a", "agent-b2")).toEqual(
+        expect.objectContaining({
+          authorized: false,
+          status: 403,
+          code: "forbidden",
+        }),
+      );
+
+      // 2. Cross-instance state.json update inside existing tenants/tenant-b/.
+      await storeB.updateAgentState("tenant-b", "agent-b3", {
+        outcome: "unchanged",
+        lastRunAt: "2026-12-26T10:00:00.000Z",
+      });
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b3")).toBe(
+        true,
+      );
+
+      // 3. Cross-instance <agentId>.md write inside existing tenants/tenant-b/.
+      await storeB.applyReflectionTrait("tenant-b", "agent-b4", {
+        trait: "Prefers concise replies",
+        date: "2026-12-26",
+        replaces: 0,
+      });
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b4")).toBe(
+        true,
+      );
+
+      // 4. Cross-instance <agentId>.messages.json write inside existing tenants/tenant-b/.
+      await storeB.appendDirectUserMessage("tenant-b", "agent-b5", {
+        id: "msg-1",
+        text: "Please keep updates brief",
+        at: "2026-12-26T10:05:00.000Z",
+      });
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b5")).toBe(
+        true,
+      );
+
+      // 5. Cross-instance ownership removal (file deletion & tenant directory removal)
+      // must also take effect immediately.
+      await rm(path.join(storageDir, "tenants", "tenant-b", "agent-b4.md"));
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b4")).toBe(
+        false,
+      );
+
+      await rm(path.join(storageDir, "tenants", "tenant-b"), {
+        recursive: true,
+        force: true,
+      });
+      expect(storeA.isAgentOwnedByOtherTenantSync("tenant-a", "agent-b2")).toBe(
+        false,
+      );
+    } finally {
+      await serviceA.stop();
+    }
+  });
 });

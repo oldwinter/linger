@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeriveBackgroundTaskLiveStatus(t *testing.T) {
+	t.Parallel()
 	event := func(ordinal int64, eventType, payload string) store.ListBackgroundTaskRunLiveEventsRow {
 		return store.ListBackgroundTaskRunLiveEventsRow{
 			LocalRunID:   "run-1",

@@ -110,6 +110,7 @@ func assertNoProviderStart(t *testing.T, started <-chan struct{}) {
 // Accepted is sent and other Contexts keep admitting while one Operation's MCP
 // preparation is still blocked.
 func TestOperationStartAdmissionIsNotBlockedBySlowMCPPreparation(t *testing.T) {
+	t.Parallel()
 	bindRelease, providerRelease := make(chan struct{}), make(chan struct{})
 	started := make(chan struct{}, 8)
 	binder := newBlockingBinder("operation-slow", bindRelease)
@@ -158,6 +159,7 @@ func TestOperationStartAdmissionIsNotBlockedBySlowMCPPreparation(t *testing.T) {
 // A failure after accepted ends the Operation through its terminal, closes the
 // MCP proxies, releases the slot, and never starts the Provider.
 func TestOperationStartMCPFailureAfterAcceptedFailsWithoutStart(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	bindRelease := make(chan struct{})
@@ -211,6 +213,7 @@ func TestOperationStartMCPFailureAfterAcceptedFailsWithoutStart(t *testing.T) {
 // Stopping the Agent Runner while MCP preparation is blocked cancels the
 // Operation before any Provider starts.
 func TestAgentRunnerStopDuringMCPPreparationCancelsWithoutStart(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	binder := newBlockingBinder("operation-stop-prep", make(chan struct{}))
@@ -238,6 +241,7 @@ func TestAgentRunnerStopDuringMCPPreparationCancelsWithoutStart(t *testing.T) {
 // Drain during MCP preparation reports the Operation as busy, then cancels it
 // into a cancelled terminal without starting the Provider.
 func TestDaemonDrainDuringMCPPreparationCancelsWithoutStart(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	binder := newBlockingBinder("operation-drain-prep", make(chan struct{}))
@@ -262,6 +266,7 @@ func TestDaemonDrainDuringMCPPreparationCancelsWithoutStart(t *testing.T) {
 // A provider prepare admitted for the same Context during MCP preparation must
 // finish before the accepted Operation starts its Provider.
 func TestOperationStartJoinsProviderPrepareAdmittedDuringMCPPreparation(t *testing.T) {
+	t.Parallel()
 	backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
 	d, stream := providerPrepareFixture(t, backend)
 	if _, err := d.assignments.Apply(t.Context(), assignment.Command{
@@ -302,6 +307,7 @@ func TestOperationStartJoinsProviderPrepareAdmittedDuringMCPPreparation(t *testi
 // A duplicate operation.start while the first is still preparing replays the
 // retained frames and never admits a second Operation.
 func TestDuplicateOperationStartDuringMCPPreparationReplays(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	bindRelease := make(chan struct{})
@@ -341,6 +347,7 @@ func (r *countingResolver) Resolve(ctx context.Context, command protocol.Command
 // An accepted start resolves again after its MCP preparation only when a
 // command that can change its authority ran meanwhile.
 func TestAcceptedStartResolvesAgainOnlyAfterAuthorityChange(t *testing.T) {
+	t.Parallel()
 	for _, changed := range []bool{false, true} {
 		bindRelease, providerRelease := make(chan struct{}), make(chan struct{})
 		started := make(chan struct{}, 1)
@@ -390,6 +397,7 @@ func (s *acceptedSendFailingStream) Send(ctx context.Context, event protocol.Eve
 // A failed acceptance send keeps the admitted Operation running, so the
 // reconnect reports it active and the re-sent start replays its acceptance.
 func TestOperationStartAcceptanceSendFailureKeepsOperationAdmitted(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	d, stream := acceptedStartDaemon(t, newBlockingBinder("unused", nil), started, providerRelease)
@@ -436,6 +444,7 @@ func TestOperationStartAcceptanceSendFailureKeepsOperationAdmitted(t *testing.T)
 // epoch-1 operation.start must emit DAEMON_RESTARTED and never run native
 // execution a second time.
 func TestRestartedDaemonRejectsUnacceptedOperationFromEarlierEpochWithoutDuplicateExecution(t *testing.T) {
+	t.Parallel()
 	providerRelease1 := make(chan struct{})
 	providerRelease2 := make(chan struct{})
 	started1 := make(chan struct{}, 8)
@@ -490,6 +499,7 @@ func TestRestartedDaemonRejectsUnacceptedOperationFromEarlierEpochWithoutDuplica
 // When the same Daemon process reconnects at epoch 2 after never receiving an
 // epoch-1 operation.start, the unrebased start returns retryable EXECUTION_NOT_ADMITTED.
 func TestSameDaemonRejectsUnreceivedStartFromEarlierEpochAsRetryableNotAdmitted(t *testing.T) {
+	t.Parallel()
 	providerRelease := make(chan struct{})
 	started := make(chan struct{}, 8)
 	d, stream := acceptedStartDaemon(t, newBlockingBinder("unused", nil), started, providerRelease)

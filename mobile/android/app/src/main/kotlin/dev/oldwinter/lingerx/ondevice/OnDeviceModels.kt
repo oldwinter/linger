@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ondevice
 
+import dev.oldwinter.lingerx.core.NativePackPhase
 import dev.oldwinter.lingerx.core.NativePackSpec
 import dev.oldwinter.lingerx.core.NativePackUiState
 import kotlinx.serialization.SerialName
@@ -593,11 +594,13 @@ object OnDeviceModelCatalog {
             supportedVisionResolutions = listOf(256, 512, 1024),
             minRecommendedRamGb = 6,
         ),
-        // Phase 2 active MoE models (v0.2.0; strict Q4 primary, optional manual Q3_K, NEVER silent Q2).
+        // Active MoE models (v0.3.0+; strict Q4 primary, optional manual Q3_K, NEVER silent Q2).
         // Note: MiniCPM5-15B-A2.5B is a single GGUF file (GGUF_SINGLE), and Unsloth's Qwen4-35B-A3B
-        // bundles are 2-file split GGUFs (split-2 holds IQ4_NL ggml_type=20 per_layer_token_embd.weight
-        // loaded natively by llama.cpp as a sibling SHARD, NOT passed to v0.2.0 engram_ple_path which
-        // accepts only F32/F16/Q4_0/Q8_0/BF16).
+        // bundles are 2-file split GGUFs where split-2 holds IQ4_NL (ggml_type=20)
+        // per_layer_token_embd.weight. On ABI v3 (v0.3.0+), LingerFastEngineManager activates native
+        // IQ4_NL Engram UFS offload directly on split-2 while keeping existing downloaded SHARD
+        // bundles compatible on disk; on legacy ABI v2 (v0.2.0), it falls back cleanly to sibling
+        // SHARD loading without failing loadModelV2.
         OnDeviceModelSpec(
             id = "minicpm5-15b-a2.5b-q4",
             displayName = "MiniCPM5-15B-A2.5B Q4",
@@ -729,6 +732,37 @@ object OnDeviceModelCatalog {
         ),
     )
 
+    /**
+     * Reserved metadata slots for official MediaTek NeuroPilot AOT-compiled `.litertlm` models
+     * (e.g. Spark-X2.6-4B and MiniCPM-V 4.7 1B) targeting [LiteRtLmEngineManager] `Backend.NPU`.
+     *
+     * Policy: LingerX NEVER ships or downloads unverified/black-box third-party `.litertlm`
+     * binaries. Once official upstream MediaTek NeuroPilot AOT `.litertlm` artifacts are publicly
+     * published with verifiable SHA-256 digests, register their concrete [OnDeviceModelSpec] entries
+     * in [curatedLiteRtModels] referencing these canonical slot IDs.
+     */
+    data class NeuroPilotAotCatalogSlot(
+        val slotId: String,
+        val targetModelId: String,
+        val targetSocTiers: List<String>,
+        val expectedFormat: ModelArtifactFormat = ModelArtifactFormat.LITERTLM,
+        val engineFamily: OnDeviceEngineFamily = OnDeviceEngineFamily.LITERT_LM,
+        val requiresVerifiedSha256: Boolean = true,
+    )
+
+    val reservedMediaTekNeuroPilotSlots: List<NeuroPilotAotCatalogSlot> = listOf(
+        NeuroPilotAotCatalogSlot(
+            slotId = "spark-x2.6-4b-neuropilot-aot",
+            targetModelId = SPARK_X2_6_4B_ID,
+            targetSocTiers = listOf("9300", "9400", "9500"),
+        ),
+        NeuroPilotAotCatalogSlot(
+            slotId = "minicpm-v-4.7-1b-neuropilot-aot",
+            targetModelId = "minicpm-v-4.7-1b-q4km",
+            targetSocTiers = listOf("9300", "9400", "9500"),
+        ),
+    )
+
     const val SPARK_X2_6_4B_ID: String = "spark-x2.6-4b-q4km"
     const val MINICPM5_15B_Q4_ID: String = "minicpm5-15b-a2.5b-q4"
     const val QWEN4_35B_Q4_ID: String = "qwen4-35b-a3b-q4"
@@ -806,7 +840,18 @@ data class DeviceHardwareProfile(
     val optimalCpuThreads: Int = 4,
     val androidApiLevel: Int = 0,
     val supportsFastGgmlEngine: Boolean = false,
+    // v3 Snapdragon Hexagon HTP telemetry (defaulted for backward JSON compatibility)
+    val htpAvailable: Boolean = false,
+    val htpSafeModeTripped: Boolean = false,
+    val htpArchDetected: String = "",
+    val htpSocName: String = "",
+    val htpVtcmMb: Int = 0,
+    val htpHvxCount: Int = 0,
+    val htpDma64Supported: Boolean = false,
+    val htpMultiSessionSupported: Boolean = false,
 ) {
+    val hexagonPackRecommended: Boolean
+        get() = isQualcomm && supportsFastGgmlEngine
     val totalRamGb: Double
         get() = if (totalRamBytes > 0L) totalRamBytes.toDouble() / (1024.0 * 1024.0 * 1024.0) else 0.0
 
@@ -983,6 +1028,31 @@ data class ShareServerStatus(
     val error: String? = null,
 )
 
+/**
+ * High-level lifecycle state for the Snapdragon-only `infer_pack_hexagon_arm64` Split APK,
+ * projected cleanly for Track A Phase 3 UI consumption.
+ */
+@Serializable
+enum class HexagonPackState {
+    @SerialName("not_applicable")
+    NOT_APPLICABLE,
+
+    @SerialName("available")
+    AVAILABLE,
+
+    @SerialName("downloading")
+    DOWNLOADING,
+
+    @SerialName("installing")
+    INSTALLING,
+
+    @SerialName("installed")
+    INSTALLED,
+
+    @SerialName("failed")
+    FAILED,
+}
+
 data class OnDeviceUiState(
     val hardware: DeviceHardwareProfile = DeviceHardwareProfile(),
     val config: OnDeviceSettingsConfig = OnDeviceSettingsConfig(),
@@ -1008,6 +1078,61 @@ data class OnDeviceUiState(
     val importingModel: Boolean = false,
     val statusNotice: String? = null,
 ) {
+    val htpAvailable: Boolean
+        get() = hardware.htpAvailable
+
+    val htpSafeModeTripped: Boolean
+        get() = hardware.htpSafeModeTripped
+
+    val htpArchDetected: String
+        get() = hardware.htpArchDetected
+
+    val htpSocName: String
+        get() = hardware.htpSocName
+
+    val htpVtcmMb: Int
+        get() = hardware.htpVtcmMb
+
+    val htpHvxCount: Int
+        get() = hardware.htpHvxCount
+
+    val htpDma64Supported: Boolean
+        get() = hardware.htpDma64Supported
+
+    val htpMultiSessionSupported: Boolean
+        get() = hardware.htpMultiSessionSupported
+
+    val hexagonPackInstalled: Boolean
+        get() = hexagonPack.isReady
+
+    val hexagonPackRecommended: Boolean
+        get() = hardware.hexagonPackRecommended
+
+    val hexagonPackState: HexagonPackState
+        get() {
+            if (!hardware.isQualcomm || !hardware.supportsFastGgmlEngine ||
+                hexagonPack.phase == NativePackPhase.UNSUPPORTED_DEVICE
+            ) {
+                return HexagonPackState.NOT_APPLICABLE
+            }
+            return when (hexagonPack.phase) {
+                NativePackPhase.READY -> HexagonPackState.INSTALLED
+                NativePackPhase.RESOLVING,
+                NativePackPhase.DOWNLOADING,
+                NativePackPhase.VERIFYING,
+                -> HexagonPackState.DOWNLOADING
+                NativePackPhase.PERMISSION_REQUIRED,
+                NativePackPhase.READY_TO_INSTALL,
+                NativePackPhase.INSTALLING,
+                NativePackPhase.REMOVING,
+                -> HexagonPackState.INSTALLING
+                NativePackPhase.ERROR -> HexagonPackState.FAILED
+                NativePackPhase.NOT_INSTALLED,
+                NativePackPhase.COMING_SOON,
+                -> HexagonPackState.AVAILABLE
+                NativePackPhase.UNSUPPORTED_DEVICE -> HexagonPackState.NOT_APPLICABLE
+            }
+        }
     val allModels: List<OnDeviceModelSpec>
         get() = catalog + importedModels
 

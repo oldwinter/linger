@@ -1556,11 +1556,17 @@ export class RunLoop {
             return session;
           }));
 
+    const humanApprovalWaitRelay = createHumanApprovalWaitRelay();
     const sessionBeforeStart = runtimeSessionIdentity(
       activeRunSession(execution, this.#runtimeSession),
     );
     const providerStartAt = performance.now();
-    const run = await this.#startProviderRun(execution, input);
+    const run = await this.#startProviderRun(
+      execution,
+      input,
+      false,
+      humanApprovalWaitRelay.onWaitChange,
+    );
     execution.providerStarted = true;
     execution.run = run;
     const providerReadyAt = performance.now();
@@ -1640,6 +1646,7 @@ export class RunLoop {
           execution.runtimeDirectives,
           this.#runtimeType,
         ),
+        humanApprovalWaitRelay,
         signal: AbortSignal.any([controller.signal, watchdogStop.signal]),
         onTimeout: (snapshot) => {
           if (controller.signal.aborted) return;
@@ -1956,6 +1963,10 @@ export class RunLoop {
     execution: LocalRunExecution,
     input: AgentInput,
     toolFreeContinuation = false,
+    onHumanApprovalWaitChange?: (change: {
+      readonly token: string;
+      readonly waiting: boolean;
+    }) => void,
   ): Promise<AgentRun> {
     const { controller } = execution;
     const stopHookCallback = isSilentResultsMode(execution.resultsToMode)
@@ -2003,6 +2014,7 @@ export class RunLoop {
               this.#publishPreStartStatus(execution, event);
             },
             ...(positions ? { onQueueWait: positions.report } : {}),
+            ...(onHumanApprovalWaitChange ? { onHumanApprovalWaitChange } : {}),
             ...(execution.reasoningEffortOverride
               ? { reasoningEffortOverride: execution.reasoningEffortOverride }
               : {}),
@@ -2812,6 +2824,7 @@ export class RunLoop {
     onProgressEvent?: (event: RunEvent) => void,
     waitingBackgroundWatchdog?: {
       readonly idleTimeoutMs: number;
+      readonly humanApprovalWaitRelay?: HumanApprovalWaitRelay;
       readonly signal: AbortSignal;
       readonly onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
     },
@@ -2974,6 +2987,10 @@ export class RunLoop {
         })
       : null;
     const disposeWatchdogOnAbort = () => watchdog?.dispose();
+    const detachHumanApprovalRelay =
+      watchdog && waitingBackgroundWatchdog?.humanApprovalWaitRelay
+        ? waitingBackgroundWatchdog.humanApprovalWaitRelay.attach(watchdog)
+        : undefined;
     if (watchdog && waitingBackgroundWatchdog) {
       if (waitingBackgroundWatchdog.signal.aborted) {
         watchdog.dispose();
@@ -3050,6 +3067,7 @@ export class RunLoop {
         error,
       });
     } finally {
+      detachHumanApprovalRelay?.();
       watchdog?.dispose();
       if (waitingBackgroundWatchdog) {
         waitingBackgroundWatchdog.signal.removeEventListener(
@@ -3787,4 +3805,40 @@ class LocalRunLoopRetryableError extends Error {
     });
     this.name = "LocalRunLoopRetryableError";
   }
+}
+
+interface HumanApprovalWaitRelay {
+  readonly onWaitChange: (change: {
+    readonly token: string;
+    readonly waiting: boolean;
+  }) => void;
+  readonly attach: (watchdog: WaitingBackgroundWatchdog) => () => void;
+}
+
+function createHumanApprovalWaitRelay(): HumanApprovalWaitRelay {
+  const activeTokens = new Set<string>();
+  let attached: WaitingBackgroundWatchdog | null = null;
+  return {
+    onWaitChange: ({ token, waiting }) => {
+      if (!token) return;
+      if (waiting) {
+        activeTokens.add(token);
+        attached?.pauseForHumanApproval(token);
+      } else {
+        activeTokens.delete(token);
+        attached?.resumeFromHumanApproval(token);
+      }
+    },
+    attach: (watchdog) => {
+      attached = watchdog;
+      for (const token of activeTokens) {
+        watchdog.pauseForHumanApproval(token);
+      }
+      return () => {
+        if (attached === watchdog) {
+          attached = null;
+        }
+      };
+    },
+  };
 }

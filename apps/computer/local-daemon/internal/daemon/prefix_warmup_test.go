@@ -30,6 +30,7 @@ func seedPinnedSkills(cache *native.PinnedMinimalSkillsCache, model string, entr
 }
 
 func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
+	t.Parallel()
 	var fetches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token-a/static-prefixes/v1" {
@@ -96,6 +97,7 @@ func TestPrefixWarmupRunnerPrerequisitesAndUnsupported(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		payload map[string]any
@@ -167,6 +169,7 @@ func TestPrefixWarmupRunnerRejectsInvalidV1Bundle(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
+	t.Parallel()
 	var fetchesA atomic.Int32
 	var fetchesB atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +322,7 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -388,6 +392,7 @@ func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T) {
+	t.Parallel()
 	includeMinimal := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -469,6 +474,7 @@ func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T
 }
 
 func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T) {
+	t.Parallel()
 	includeLocalThreshold := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -584,6 +590,7 @@ func TestPrefixWarmupRunnerSelectsLocalMinimalThresholdWithFallback(t *testing.T
 }
 
 func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -649,6 +656,7 @@ func TestPrefixWarmupRunnerOpensAndClosesMCPServersOnce(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testing.T) {
+	t.Parallel()
 	var seenQueries []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
@@ -709,6 +717,7 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 }
 
 func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *testing.T) {
+	t.Parallel()
 	contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -982,6 +991,7 @@ func TestPrefixWarmupRunnerMultiEffortStartPositionDiskPinsAndPreemption(t *test
 }
 
 func TestResolvePrefixWarmupEffortsEdgeCases(t *testing.T) {
+	t.Parallel()
 	// Disjoint model and server capabilities: avoid unsupported explicit efforts.
 	ram, disk := resolvePrefixWarmupEfforts(
 		localmodels.PrefixWarmupTarget{Efforts: []string{"low", "xhigh"}, DefaultEffort: "low"},
@@ -1020,6 +1030,7 @@ func TestResolvePrefixWarmupEffortsEdgeCases(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerRequireTransactionalLayerSeparation(t *testing.T) {
+	t.Parallel()
 	contentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1137,6 +1148,7 @@ func writeWarmupSkillFixture(t *testing.T, workspaceDir, name, description strin
 }
 
 func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1330,6 +1342,7 @@ func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/conn/static-prefixes/v1" {
 			http.NotFound(w, r)
@@ -1488,6 +1501,7 @@ func (m *pinnedSkillsLocalModels) ManagedPiDirFor(piModel string) string {
 }
 
 func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
+	t.Parallel()
 	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
 	const (
 		toolGuide   = "StaticToolGuide"
@@ -1806,6 +1820,7 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEfforts(t *testing.T) {
+	t.Parallel()
 	const model = "localmodels-lib-qwen4/Qwen4-24K"
 
 	t.Run("transient HTTP 500 preserves persisted pin while 404 invalidates it", func(t *testing.T) {
@@ -1950,6 +1965,7 @@ func TestPrefixWarmupPreservesPersistedPinOnFetchErrorAndCommitsBeforeDiskEffort
 }
 
 func TestPinnedMinimalSkillsSurvivesCleanCloseAndEvictsWhenUnavailable(t *testing.T) {
+	t.Parallel()
 	persistPath := filepath.Join(t.TempDir(), "state", "pinned-minimal-skills.json")
 
 	const localPiModel = "localmodels-lib-qwen4/Qwen4-24K"
@@ -1999,6 +2015,7 @@ func TestPinnedMinimalSkillsSurvivesCleanCloseAndEvictsWhenUnavailable(t *testin
 }
 
 func TestPrepareRoomPrefixWarmupTargetAlignsPinnedMinimalSkills(t *testing.T) {
+	t.Parallel()
 	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
 	const (
 		toolGuide  = "StaticToolGuide"
@@ -2157,6 +2174,7 @@ func TestPrepareRoomPrefixWarmupTargetAlignsPinnedMinimalSkills(t *testing.T) {
 }
 
 func TestPrefixWarmupCancelBeforeClearIfGenAndSuperseded404(t *testing.T) {
+	t.Parallel()
 	const model = "localmodels-lib-qwen4/Qwen4-24K"
 
 	t.Run("canceling ctx before ClearIfGen preserves persisted pin without calling RunWarmup", func(t *testing.T) {

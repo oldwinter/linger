@@ -2,7 +2,10 @@ import { useCallback, useEffect } from "react";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { waitForVoiceDelay as delay } from "@/features/teamhub/voice-request-scope";
+import {
+  resolveVoiceDelayMs,
+  waitForVoiceDelay as delay,
+} from "@/features/teamhub/voice-request-scope";
 
 import { isVoiceAbortError } from "./microphone-devices";
 import { describeError, isActiveCapture } from "./voice-control-helpers";
@@ -113,7 +116,7 @@ export function useVoiceCapturePolling(
         if (active)
           timer = window.setTimeout(() => {
             void poll();
-          }, 1_000);
+          }, resolveVoiceDelayMs(1_000));
         return;
       }
       try {
@@ -142,7 +145,7 @@ export function useVoiceCapturePolling(
       if (active)
         timer = window.setTimeout(() => {
           void poll();
-        }, 1_000);
+        }, resolveVoiceDelayMs(1_000));
     };
     void poll();
     return () => {

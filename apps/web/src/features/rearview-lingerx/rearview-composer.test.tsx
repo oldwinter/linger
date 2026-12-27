@@ -137,9 +137,15 @@ it("returns focus to the inline editor and preserves a multiline draft on remova
 });
 
 it("shows the only attached trail in focus writing and disables empty sending after removal", async () => {
-  const { onSend, attach } = composer();
+  const { editor: inlineEditor, onSend, attach } = composer();
   await attach();
-  fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+  expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
+  inlineEditor.focus();
+  fireEvent.keyDown(inlineEditor, {
+    key: "E",
+    metaKey: true,
+    shiftKey: true,
+  });
   const sheet = within(await screen.findByTestId("composer-focus-sheet"));
   const editor = sheet.getByTestId("composer-focus-sheet-textarea");
   const send = sheet.getByTestId("composer-focus-sheet-send");

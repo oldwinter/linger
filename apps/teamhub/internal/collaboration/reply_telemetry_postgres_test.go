@@ -64,6 +64,7 @@ func setupIsolatedReplyTelemetryPool(t *testing.T) *pgxpool.Pool {
 }
 
 func TestReplyTelemetryPostgreSQLHydrationAndInvariants(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	pool := setupIsolatedReplyTelemetryPool(t)
 

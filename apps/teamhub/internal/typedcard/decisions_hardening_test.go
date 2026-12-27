@@ -388,6 +388,7 @@ type fakeDecisionState struct {
 	deciderID        string
 	deciderAccountID string
 	agentMgmtID      string
+	alterEgoTaskID   string
 	status           string
 	cardVersion      int64
 	request          []byte
@@ -664,7 +665,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			"", st.request, st.view, st.status, open, "private",
 		}}
 
-	case strings.Contains(sql, "SELECT decision.kind, decision.request, decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())"):
+	case strings.Contains(sql, "SELECT decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())"):
 		if err := tx.acquireRank(rankDecisionCard, "ExpireDecision FOR UPDATE OF decision, card"); err != nil {
 			return fakeRow{err: err}
 		}
@@ -673,7 +674,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			return fakeRow{err: pgx.ErrNoRows}
 		}
 		remaining := time.Until(st.expiresAt.Time).Seconds()
-		return fakeRow{vals: []any{st.kind, st.request, st.status, remaining, false}}
+		return fakeRow{vals: []any{st.status, remaining, st.kind, st.request, st.requestedByID, st.deciderID, st.alterEgoTaskID}}
 
 	case strings.Contains(sql, "SELECT kind, tenant_id, room_id, requested_by_actor_id, decider_actor_id, request, status"):
 		// claimDecision takes a row lock on decisions without room-membership lock (executor claim tx).
@@ -1043,6 +1044,58 @@ func TestDecideAndExpireCanonicalLockOrderAndConcurrency(t *testing.T) {
 		if final.handoffPublishes > 1 {
 			t.Fatalf("round %d: duplicate handoff publishes = %d", round, final.handoffPublishes)
 		}
+	}
+}
+
+func TestExpireDecisionNotifiesOnDecisionSettled(t *testing.T) {
+	t.Parallel()
+	permView, _ := json.Marshal(RuntimePermissionCard{Kind: "code", Title: "Run tests", Tool: "Bash", Input: "{}"})
+	sealedPermReq, _, err := sealDecisionRequestEnvelope(DecisionKindRuntimePermission, permView, []byte(`{"context_key":"ctx","action_digest":"dig","runtime":{}}`), TriggerSourceBackground)
+	if err != nil {
+		t.Fatalf("seal perm request: %v", err)
+	}
+	initial := &fakeDecisionState{
+		id:               "decision_expire_notify_1",
+		tenantID:         "tenant_1",
+		roomID:           "room_1",
+		messageID:        "msg_card_1",
+		kind:             DecisionKindRuntimePermission,
+		requestedByID:    "actor_nova",
+		deciderID:        "actor_alice",
+		deciderAccountID: "account_alice",
+		agentMgmtID:      "agent_nova",
+		status:           "pending",
+		cardVersion:      1,
+		request:          sealedPermReq,
+		view:             permView,
+		expiresAt:        pgtype.Timestamptz{Time: time.Now().Add(-time.Second), Valid: true},
+		roomLive:         true,
+	}
+	db := newLockOrderFakeDB(t, initial)
+	svc := New(nil)
+	svc.txBeginner = db.begin
+
+	var settled []DecisionSettledEvent
+	svc.OnDecisionSettled(func(_ context.Context, event DecisionSettledEvent) error {
+		settled = append(settled, event)
+		return nil
+	})
+
+	expired, retryAfter, err := svc.ExpireDecision(t.Context(), initial.id)
+	if err != nil {
+		t.Fatalf("ExpireDecision err = %v", err)
+	}
+	if !expired || retryAfter != 0 {
+		t.Fatalf("ExpireDecision = (expired=%v, retryAfter=%v), want (true, 0)", expired, retryAfter)
+	}
+	if len(settled) != 1 {
+		t.Fatalf("settled callbacks = %d, want 1", len(settled))
+	}
+	got := settled[0]
+	if got.DecisionID != initial.id || got.TenantID != "tenant_1" || got.RoomID != "room_1" ||
+		got.Kind != DecisionKindRuntimePermission || got.RequestedByActorID != "actor_nova" ||
+		got.DeciderActorID != "actor_alice" || got.Decision != "expired" || got.Status != "expired" {
+		t.Fatalf("unexpected settled event: %+v", got)
 	}
 }
 

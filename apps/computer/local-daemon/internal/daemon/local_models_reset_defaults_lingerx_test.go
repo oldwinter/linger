@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -17,11 +18,17 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+var daemonTestCleanups []func()
+
 func TestMain(m *testing.M) {
 	if os.Getenv("LINGER_DAEMON_RESET_FAKE_LOCALMODELS") == "1" {
 		os.Exit(runResetFakeLocalModelsTool(os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	for _, fn := range daemonTestCleanups {
+		fn()
+	}
+	os.Exit(code)
 }
 
 func runResetFakeLocalModelsTool(args []string) int {
@@ -592,9 +599,63 @@ func makeFakeLibraryStatusJSON(modelID, state string, loadErr map[string]any) []
 }
 
 func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadLoaded(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+	// On Unix use a lightweight POSIX shell fixture instead of re-executing the
+	// -race-instrumented Go test binary (~1.5s/exec across 6 subtests).
+	toolExe := ""
+	if runtime.GOOS != "windows" {
+		scriptPath := filepath.Join(t.TempDir(), "fake-localmodels.sh")
+		script := `#!/bin/sh
+state="$LOCALMODELS_STATE"
+verb="$6"
+case "$verb" in
+  status)
+    [ -f "$state/status.json" ] || exit 1
+    cat "$state/status.json"
+    exit 0
+    ;;
+  load)
+    model="$7"
+    printf '%s' "$model" > "$state/load-started"
+    printf '{"schema":"localmodels.library-event/v1","event":"progress","model":"%s","phase":"load","done":0,"total":2,"bytes_per_second":1048576}\n' "$model"
+    i=0
+    while [ -f "$state/load-gate" ] && [ "$i" -lt 1500 ]; do
+      sleep 0.01
+      i=$((i + 1))
+    done
+    if [ -f "$state/status-after.json" ]; then
+      cp "$state/status-after.json" "$state/status.json"
+    fi
+    case "$LINGER_DAEMON_RESET_FAKE_LOAD_OUTCOME" in
+      loaded)
+        printf '{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":"%s"}}\n' "$model"
+        exit 0 ;;
+      failed_exit_no_event_unchanged_loaded)
+        exit 1 ;;
+      result_ok_false_unchanged_loaded)
+        printf '{"schema":"localmodels.library-event/v1","event":"result","ok":false,"code":"ENGINE_START_FAILED","model":{"id":"%s"}}\n' "$model"
+        exit 0 ;;
+      result_wrong_model_unchanged_loaded)
+        printf '{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":"another-model"}}\n'
+        exit 0 ;;
+      *)
+        printf '{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"ENGINE_START_FAILED","detail":"async reload crashed","model":"%s"}\n' "$model"
+        exit 1 ;;
+    esac
+    ;;
+  *)
+    exit 2 ;;
+esac
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		toolExe = scriptPath
+	} else {
+		var err error
+		toolExe, err = os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
 	}
 	const modelID = "qwen3-4b:Q4_K_M"
 
@@ -637,7 +698,7 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 
 		lib := localmodels.New(localmodels.Options{
 			Tool: &localmodels.Tool{
-				Python:          exe,
+				Python:          toolExe,
 				ModuleDirectory: modDir,
 				StateDirectory:  stateDir,
 				BaseDirectory:   baseDir,
@@ -741,7 +802,7 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 		select {
 		case got := <-done:
 			t.Fatalf("ResetLocalModelDefaults returned early (%+v) on stale pre-reload loaded state", got)
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(60 * time.Millisecond):
 		}
 
 		// Release gate so the reload subprocess finishes asynchronously.
@@ -790,26 +851,32 @@ func TestDaemonResetLocalModelDefaultsWithRealLibraryNeverAcceptsStalePreReloadL
 	}
 
 	t.Run("starts loaded then async reload fails -> returns error, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "failed")
 	})
 
 	t.Run("starts loaded then progress -> ENGINE_START_FAILED (exit 1) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "failed_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then progress -> non-zero exit without error event and unchanged loaded status -> fails closed, keeps override 1->1", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "failed_exit_no_event_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then progress -> result ok:false ENGINE_START_FAILED (exit 0) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "result_ok_false_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then progress -> result ok:true for another model (exit 0) with unchanged loaded status -> fails closed, keeps override 1->1, does NOT mark rolled_back", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "result_wrong_model_unchanged_loaded")
 	})
 
 	t.Run("starts loaded then async reload succeeds -> waits for job settle and commits atomically", func(t *testing.T) {
+		t.Parallel()
 		runCase(t, "loaded")
 	})
 }

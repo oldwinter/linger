@@ -77,7 +77,9 @@ class OnDevicePhase2B4IntegrationTest {
         return file
     }
 
-    private class FakeV2NativeBridge : LingerInferNativeBridge {
+    private open class FakeV2NativeBridge(
+        private val reportedAbiVersion: Int = LingerInferNative.EXPECTED_ABI_VERSION,
+    ) : LingerInferNativeBridge {
         var lastModel: String = ""
         var lastMmproj: String? = null
         var lastEngramPle: String? = null
@@ -114,7 +116,7 @@ class OnDevicePhase2B4IntegrationTest {
         override fun ensureAvailable(): NativeLibraryLoadResult =
             NativeLibraryLoadResult(loaded = true, apiSupported = true)
 
-        override fun abiVersion(): Int = LingerInferNative.EXPECTED_ABI_VERSION
+        override fun abiVersion(): Int = reportedAbiVersion
         override fun engineVersion(): String = INFER_PACK_BASE_PINNED_ENGINE_VERSION
         override fun probeHardware(blacklistPath: String?): String =
             """{"cpu_isa":"sme2 i8mm asimddp bf16","vulkan_device":"Immortalis-G925","vulkan_available":1,"vulkan_blacklisted":0,"recommended_cpu_threads":6}"""
@@ -214,77 +216,84 @@ class OnDevicePhase2B4IntegrationTest {
     }
 
     @Test
-    fun `v0_2_0 infer pack pin locks exact release URL, size, ABI v2, and SHA-256`() {
-        assertEquals("0.2.0", INFER_PACK_BASE_PINNED_ENGINE_VERSION)
+    fun `v0_3_0 infer pack pin locks exact release URL, size, ABI v3, and SHA-256`() {
+        assertEquals("0.3.0", INFER_PACK_BASE_PINNED_ENGINE_VERSION)
         assertEquals(
-            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.2.0/linger-infer-android-0.2.0-arm64-v8a.tar.gz",
+            "https://github.com/oldwinter/linger-infer-android/releases/download/v0.3.0/linger-infer-android-0.3.0-arm64-v8a.tar.gz",
             INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_URL,
         )
         assertEquals(
-            "b024bd7b28e134c764518b9eaac5b632c1cba1657cef8c140280f62bee53576e",
+            "9c791807fa4018ce7237871467650d55e2bab86b27d9a7a6c4bf4bca830b0c5a",
             INFER_PACK_BASE_PINNED_UPSTREAM_ARCHIVE_SHA256,
         )
-        assertEquals(69_128_726L, NativePackSpec.INFER_PACK_BASE_ARM64.estimatedBytes)
-        assertEquals(2, LingerInferNative.EXPECTED_ABI_VERSION)
+        assertEquals(65_194_896L, NativePackSpec.INFER_PACK_BASE_ARM64.estimatedBytes)
+        assertEquals(3, LingerInferNative.EXPECTED_ABI_VERSION)
         assertEquals(1, LingerInferNative.MIN_SUPPORTED_ABI_VERSION)
     }
 
     @Test
-    fun `GgufEngramHeaderGuard mirrors v0_2_0 engram_store ggml_type allowlist and blocks IQ4_NL crash`() = runBlocking {
+    fun `GgufEngramHeaderGuard enforces ABI v2 rejection and ABI v3 activation for IQ4_NL`() = runBlocking {
         val dir = Files.createTempDirectory("linger-b4-engram-guard").toFile()
         try {
-            // Supported v0.2.0 Engram types: F32(0), F16(1), Q4_0(2), Q8_0(8), BF16(30).
+            // Supported Engram types on both ABI v2 and ABI v3: F32(0), F16(1), Q4_0(2), Q8_0(8), BF16(30).
             for (t in listOf(0, 1, 2, 8, 30)) {
                 val f = writeSyntheticGguf(File(dir, "engram_t$t.gguf"), "per_layer_token_embd.weight", t)
-                val res = GgufEngramHeaderGuard.inspect(f)
-                assertTrue("ggml_type=$t must be supported", res.supported)
-                assertEquals(t, res.ggmlType)
-                assertEquals("per_layer_token_embd.weight", res.tensorName)
+                val resV2 = GgufEngramHeaderGuard.inspect(f, engineAbiVersion = LingerInferNative.ABI_VERSION_V2)
+                assertTrue("ggml_type=$t must be supported on ABI v2", resV2.supported)
+                assertEquals(t, resV2.ggmlType)
+                assertEquals("per_layer_token_embd.weight", resV2.tensorName)
+                val resV3 = GgufEngramHeaderGuard.inspect(f, engineAbiVersion = LingerInferNative.ABI_VERSION_V3)
+                assertTrue("ggml_type=$t must be supported on ABI v3", resV3.supported)
             }
 
-            // Unsupported types: IQ4_NL(20) and Q5_1(7) MUST be rejected before touching native loadModelV2!
+            // IQ4_NL(20): rejected on ABI v2 (v0.2.0 fallback), allowed on ABI v3 (v0.3.0 native Engram).
             val iq4nl = writeSyntheticGguf(File(dir, "engram_iq4nl.gguf"), "per_layer_token_embd.weight", 20)
-            val iq4Res = GgufEngramHeaderGuard.inspect(iq4nl)
-            assertFalse("IQ4_NL (ggml_type=20) must be rejected for v0.2.0 engram_ple_path", iq4Res.supported)
-            assertEquals(20, iq4Res.ggmlType)
+            val iq4ResV2 = GgufEngramHeaderGuard.inspect(iq4nl, engineAbiVersion = LingerInferNative.ABI_VERSION_V2)
+            assertFalse("IQ4_NL (ggml_type=20) must be rejected for ABI v2 engram_ple_path", iq4ResV2.supported)
+            assertEquals(20, iq4ResV2.ggmlType)
+            val iq4ResV3 = GgufEngramHeaderGuard.inspect(iq4nl, engineAbiVersion = LingerInferNative.ABI_VERSION_V3)
+            assertTrue("IQ4_NL (ggml_type=20) must be allowed for ABI v3 engram_ple_path", iq4ResV3.supported)
+            assertEquals(20, iq4ResV3.ggmlType)
 
+            // Unknown / unsupported types (e.g. Q5_1=7) remain rejected on both ABI v2 and ABI v3.
             val q51 = writeSyntheticGguf(File(dir, "engram_q51.gguf"), "per_layer_token_embd.weight", 7)
-            assertFalse("Q5_1 (ggml_type=7) must be rejected", GgufEngramHeaderGuard.inspect(q51).supported)
+            assertFalse("Q5_1 (ggml_type=7) must be rejected on ABI v2", GgufEngramHeaderGuard.inspect(q51, LingerInferNative.ABI_VERSION_V2).supported)
+            assertFalse("Q5_1 (ggml_type=7) must be rejected on ABI v3", GgufEngramHeaderGuard.inspect(q51, LingerInferNative.ABI_VERSION_V3).supported)
 
-            // Standalone LENGRAM1 v1 with Q4_0 passes; unsupported type or version fails.
+            // Standalone LENGRAM1 v1 with Q4_0 passes; IQ4_NL passes on v3 and fails on v2.
             val lengramOk = writeSyntheticLengram1(File(dir, "engram.legm"), version = 1, ggmlType = 2)
-            assertTrue(GgufEngramHeaderGuard.inspect(lengramOk).supported)
-            val lengramBadType = writeSyntheticLengram1(File(dir, "engram_bad.legm"), version = 1, ggmlType = 20)
-            assertFalse(GgufEngramHeaderGuard.inspect(lengramBadType).supported)
+            assertTrue(GgufEngramHeaderGuard.inspect(lengramOk, LingerInferNative.ABI_VERSION_V2).supported)
+            val lengramIq4 = writeSyntheticLengram1(File(dir, "engram_iq4.legm"), version = 1, ggmlType = 20)
+            assertFalse(GgufEngramHeaderGuard.inspect(lengramIq4, LingerInferNative.ABI_VERSION_V2).supported)
+            assertTrue(GgufEngramHeaderGuard.inspect(lengramIq4, LingerInferNative.ABI_VERSION_V3).supported)
 
-            // Engine integration: passing an IQ4_NL file as engramPleFile is omitted safely (null),
-            // whereas a Q4_0 Engram GGUF is forwarded to loadModelV2 and activates elastic offload.
+            // Engine integration on ABI v2: IQ4_NL is omitted safely (null), while Q4_0 is forwarded.
             val primary = File(dir, "qwen4-1.gguf").apply { writeBytes(ByteArray(256) { 1 }) }
             val q40Engram = writeSyntheticGguf(File(dir, "engram_q40.gguf"), "per_layer_token_embd.weight", 2)
-            val bridge = FakeV2NativeBridge()
-            val mgr = LingerFastEngineManager(
+            val bridgeV2 = FakeV2NativeBridge(reportedAbiVersion = LingerInferNative.ABI_VERSION_V2)
+            val mgrV2 = LingerFastEngineManager(
                 kvCacheDir = File(dir, "kv"),
                 blacklistSentinelFile = File(dir, "blacklist.sentinel"),
                 hardwareProvider = { DeviceHardwareProfile(totalRamBytes = gib(12)) },
-                bridge = bridge,
+                bridge = bridgeV2,
                 sdkIntProvider = { 35 },
             )
             val qwen4 = OnDeviceModelCatalog.findById(OnDeviceModelCatalog.QWEN4_35B_Q4_ID)!!
 
-            mgr.loadBundle(
+            mgrV2.loadBundle(
                 bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = iq4nl),
                 options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
-            assertNull("IQ4_NL file MUST NOT be passed to v0.2.0 engram_ple_path", bridge.lastEngramPle)
-            assertFalse("IQ4_NL split must not falsely enable elastic Engram flag", mgr.isElasticMoeLoaded())
+            assertNull("IQ4_NL file MUST NOT be passed to ABI v2 engram_ple_path", bridgeV2.lastEngramPle)
+            assertFalse("IQ4_NL split must not falsely enable elastic Engram flag on ABI v2", mgrV2.isElasticMoeLoaded())
 
-            mgr.loadBundle(
+            mgrV2.loadBundle(
                 bundle = EngineModelBundle(spec = qwen4, primaryFile = primary, engramPleFile = q40Engram),
                 options = EngineLoadOptions(maxContextTokens = 32768, cpuThreads = 6),
             )
-            assertEquals(q40Engram.absolutePath, bridge.lastEngramPle)
-            assertTrue("Verified Q4_0 Engram activates elastic offload", mgr.isElasticMoeLoaded())
-            mgr.close()
+            assertEquals(q40Engram.absolutePath, bridgeV2.lastEngramPle)
+            assertTrue("Verified Q4_0 Engram activates elastic offload", mgrV2.isElasticMoeLoaded())
+            mgrV2.close()
         } finally {
             dir.deleteRecursively()
         }

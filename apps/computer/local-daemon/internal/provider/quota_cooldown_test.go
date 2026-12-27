@@ -22,6 +22,7 @@ func (f fakeFailoverRuntime) Start(ctx context.Context, prompt string, spec nati
 }
 
 func TestAntigravityLoginQuotaAcrossRefresh(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	q := NewQuotaCooldownTracker(func() time.Time { return now })
 	event := QuotaLimitEvent{Runtime: "antigravity", ModelBucket: "gemini", ResetsAt: now.Add(time.Hour)}
@@ -47,6 +48,7 @@ func TestAntigravityLoginQuotaAcrossRefresh(t *testing.T) {
 }
 
 func TestAntigravityLoginQuotaSurvivesConcurrentSuccess(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	q := NewQuotaCooldownTracker(func() time.Time { return now })
 	spec := OperationSpec{Provider: "antigravity", OperationKind: "run.start", Model: "gemini-flash",
@@ -61,6 +63,7 @@ func TestAntigravityLoginQuotaSurvivesConcurrentSuccess(t *testing.T) {
 }
 
 func TestQuotaCooldownTrackerLifecycleAndAutoRecovery(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	now := time.Date(2026, 12, 8, 3, 1, 26, 0, time.UTC)
 	clock := func() time.Time {
@@ -119,6 +122,7 @@ func TestQuotaCooldownTrackerLifecycleAndAutoRecovery(t *testing.T) {
 }
 
 func TestExecutorSingleAccountQuotaCooldownPreventsBurstStormAndAutoRecovers(t *testing.T) {
+	t.Parallel()
 	var clockMu sync.Mutex
 	now := time.Date(2026, 12, 8, 3, 1, 26, 0, time.UTC)
 	clock := func() time.Time {

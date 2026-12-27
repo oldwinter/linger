@@ -1,6 +1,7 @@
 package voicemedia
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -23,6 +24,7 @@ const (
 )
 
 func TestWindowsConsoleSpawnsAreHidden(t *testing.T) {
+	t.Parallel()
 	violations, err := checkTeamHubWindowsConsoleSpawns(os.DirFS("../.."))
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +35,7 @@ func TestWindowsConsoleSpawnsAreHidden(t *testing.T) {
 }
 
 func TestWindowsConsoleGuardCatchesViolations(t *testing.T) {
+	t.Parallel()
 	baseFiles := func() fstest.MapFS {
 		return fstest.MapFS{
 			allowedTeamHubCommandFile: &fstest.MapFile{Data: []byte(`package voicemedia
@@ -207,6 +210,14 @@ func checkTeamHubWindowsConsoleSpawns(root fs.FS) ([]string, error) {
 		src, err := fs.ReadFile(root, rel)
 		if err != nil {
 			return err
+		}
+		if rel != allowedTeamHubCommandFile && rel != allowedTeamHubClearFile &&
+			!bytes.Contains(src, []byte("os/exec")) &&
+			!bytes.Contains(src, []byte("StartProcess")) &&
+			!bytes.Contains(src, []byte("ForkExec")) &&
+			!bytes.Contains(src, []byte("CREATE_NEW_CONSOLE")) &&
+			!bytes.Contains(src, []byte("DETACHED_PROCESS")) {
+			return nil
 		}
 		file, err := parser.ParseFile(fset, rel, src, 0)
 		if err != nil {

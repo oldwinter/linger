@@ -27,6 +27,7 @@ func (f fakeAgentDocumentSemanticService) Apply(ctx context.Context, token strin
 }
 
 func TestAgentDocumentSemanticMutationMapsCanonicalReplay(t *testing.T) {
+	t.Parallel()
 	service := fakeAgentDocumentSemanticService{apply: func(_ context.Context, token string, input agentdocument.SemanticInput) (agentdocument.SemanticResult, error) {
 		if token != "th_agent_"+strings.Repeat("A", 43) ||
 			input.DocumentID != "document_private" ||
@@ -61,6 +62,7 @@ func TestAgentDocumentSemanticMutationMapsCanonicalReplay(t *testing.T) {
 }
 
 func TestAgentDocumentSemanticMutationRejectsUnknownFieldBeforeService(t *testing.T) {
+	t.Parallel()
 	called := false
 	service := fakeAgentDocumentSemanticService{apply: func(context.Context, string, agentdocument.SemanticInput) (agentdocument.SemanticResult, error) {
 		called = true
@@ -75,6 +77,7 @@ func TestAgentDocumentSemanticMutationRejectsUnknownFieldBeforeService(t *testin
 }
 
 func TestAgentDocumentSemanticMutationMapsFailClosedErrors(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		err    error

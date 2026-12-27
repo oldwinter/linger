@@ -20,21 +20,13 @@ import {
   withRoomCapabilities,
 } from "../room-queries";
 import { roomSurfaceMessages } from "../room-surface.messages";
+import { notifyRoomActivitySummariesReady } from "./activity-group/summary-lingerx/activity-summary-store";
 import { createRoomProjection } from "./room-projection";
 
 /** How long joining or catching up may take before the header says so. */
 const STATUS_GRACE_MS = 1_500;
 
-export function RoomRealtimeSync({
-  currentActorId,
-  initialRoomSeq = 0,
-  onAppliedRoomSeq,
-  onMessageCreated,
-  onStatusChange,
-  onTeamMdPublished,
-  roomId,
-  tenantId,
-}: {
+export interface RoomRealtimeSyncProps {
   currentActorId?: string;
   initialRoomSeq?: number;
   onAppliedRoomSeq?: (roomSeq: number) => void;
@@ -43,7 +35,43 @@ export function RoomRealtimeSync({
   onTeamMdPublished?: () => void;
   roomId: string;
   tenantId: string;
-}) {
+}
+
+let roomRealtimeSyncForTest:
+  | ((props: RoomRealtimeSyncProps) => React.ReactNode)
+  | null = null;
+
+export function setRoomRealtimeSyncForTest(
+  override: ((props: RoomRealtimeSyncProps) => React.ReactNode) | null,
+) {
+  roomRealtimeSyncForTest = override;
+}
+
+if (import.meta.env.MODE === "test") {
+  const key = Symbol.for("linger.test.resetRegistry");
+  const g = globalThis as Record<symbol, Set<() => void> | undefined>;
+  (g[key] ??= new Set()).add(() => {
+    roomRealtimeSyncForTest = null;
+  });
+}
+
+export function RoomRealtimeSync(props: RoomRealtimeSyncProps) {
+  if (import.meta.env.MODE === "test" && roomRealtimeSyncForTest !== null) {
+    return roomRealtimeSyncForTest(props);
+  }
+  return <RoomRealtimeSyncInner {...props} />;
+}
+
+function RoomRealtimeSyncInner({
+  currentActorId,
+  initialRoomSeq = 0,
+  onAppliedRoomSeq,
+  onMessageCreated,
+  onStatusChange,
+  onTeamMdPublished,
+  roomId,
+  tenantId,
+}: RoomRealtimeSyncProps) {
   const { client, events } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -166,6 +194,21 @@ export function RoomRealtimeSync({
       revalidateCurrentRoomAccess,
       roomId,
     ],
+  );
+
+  useEffect(
+    () =>
+      events.subscribeSignals((signal) => {
+        if (
+          signal.type === "stream.resync" ||
+          (signal.type === "resource.invalidated" &&
+            signal.hint.resource === "room-activity-summaries" &&
+            signal.hint.id === roomId)
+        ) {
+          notifyRoomActivitySummariesReady(roomId);
+        }
+      }),
+    [events, roomId],
   );
 
   // Joining or catching up after a load usually settles within a moment; only

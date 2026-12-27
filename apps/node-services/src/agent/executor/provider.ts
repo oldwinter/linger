@@ -227,6 +227,11 @@ export interface ExecutionSpec {
   onPreStartStatus?: (event: PreStartStatus) => void;
   /** Called while waiting behind active/queued work before provider readiness. */
   onQueueWait?: (queueAhead: number) => void;
+  /** Called when a human-blocking interaction begins or ends so execution watchdogs pause active timers. */
+  onHumanApprovalWaitChange?: (change: {
+    readonly token: string;
+    readonly waiting: boolean;
+  }) => void;
   /** Optional per-Run reasoning effort override (same harness and model). */
   reasoningEffortOverride?: string;
   /** Optional per-Run model override (same harness, e.g. Routine model_override). */

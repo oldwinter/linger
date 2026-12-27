@@ -1111,14 +1111,17 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
 		return false, 0, err
 	}
-	var kind, status string
-	var request json.RawMessage
+	var status string
 	var remaining float64
-	var alterEgo bool
-	err = tx.QueryRow(ctx, `SELECT decision.kind, decision.request, decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())::float8, decision.alter_ego_task_id IS NOT NULL
+	var kind, requestedByActorID, deciderActorID, alterEgoTaskID string
+	var request json.RawMessage
+	err = tx.QueryRow(ctx, `SELECT decision.status, extract(epoch FROM decision.expires_at-clock_timestamp())::float8,
+ decision.kind, decision.request, decision.requested_by_actor_id, decision.decider_actor_id, coalesce(decision.alter_ego_task_id,'')::text
  FROM decisions decision
  JOIN message_cards card ON card.message_id=decision.message_id
- WHERE decision.id=$1 AND decision.expires_at IS NOT NULL FOR UPDATE OF decision, card`, decisionID).Scan(&kind, &request, &status, &remaining, &alterEgo)
+ WHERE decision.id=$1 AND decision.expires_at IS NOT NULL FOR UPDATE OF decision, card`, decisionID).Scan(
+		&status, &remaining, &kind, &request, &requestedByActorID, &deciderActorID, &alterEgoTaskID,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, 0, nil
 	}
@@ -1144,6 +1147,7 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if tag.RowsAffected() == 0 {
 		return false, 0, nil
 	}
+	alterEgo := alterEgoTaskID != ""
 	if err := endSettledDecision(ctx, tx, decisionID, alterEgo); err != nil {
 		return false, 0, err
 	}
@@ -1151,6 +1155,17 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 		return false, 0, err
 	}
 	s.runDecisionCleanup(ctx, kind, decisionID, "expired", request)
+	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
+		TenantID:           location.TenantID,
+		DecisionID:         decisionID,
+		Kind:               kind,
+		RoomID:             location.RoomID,
+		RequestedByActorID: requestedByActorID,
+		DeciderActorID:     deciderActorID,
+		AlterEgoTaskID:     alterEgoTaskID,
+		Decision:           "expired",
+		Status:             "expired",
+	})
 	return true, 0, nil
 }
 
