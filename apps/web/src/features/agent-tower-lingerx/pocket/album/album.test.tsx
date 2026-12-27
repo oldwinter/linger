@@ -240,6 +240,38 @@ it("does not impersonate an unknown owner or let an arbitrary ID reach the theat
   expect(onPlay).toHaveBeenCalledExactlyOnceWith("beat_12");
 });
 
+it("labels only the matching desk figure, independently of the guest and the current view", () => {
+  const album = (figure?: string) => (
+    <PocketAlbum
+      figure={figure}
+      guest="beat_12"
+      onPlay={vi.fn()}
+      onClose={vi.fn()}
+    />
+  );
+  const { rerender } = render(album("beat_12"));
+  const mine = () => screen.queryByText("My figure");
+  const button = (name: string) => screen.getByRole("button", { name });
+  expect(mine()).toBeVisible();
+  fireEvent.click(button("Enlarge figure"));
+  expect(mine()).toBeVisible();
+  fireEvent.click(button("Previous player"));
+  expect(mine()).toBeNull();
+  fireEvent.click(button("Show group portrait"));
+  fireEvent.click(button("Find me"));
+  expect(mine()).toBeVisible();
+  rerender(album("note_01"));
+  expect(mine()).toBeNull();
+  expect(button("Find me")).toBeVisible();
+  for (const figure of ["image:upload", undefined]) {
+    rerender(album(figure));
+    expect(mine()).toBeNull();
+    expect(screen.queryByRole("button", { name: "Find me" })).toBeNull();
+  }
+  rerender(album("beat_12"));
+  expect(mine()).toBeVisible();
+});
+
 it("offers every portrait from one keyboard stop, leaving Escape to the parent dialog", () => {
   const { photo, onClose } = openAlbum("note_02");
   photo.focus();
