@@ -14,8 +14,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
@@ -139,6 +142,7 @@ object PairUriPreviewParser {
         }
         if (authority == "rooms") {
             if (path.isNotEmpty()) return false
+            if (trimmed.toByteArray(StandardCharsets.UTF_8).size > MAX_URI_LENGTH) return false
             val rawQuery = afterScheme.substringAfter('?', "")
             return rawQuery.isEmpty() || isValidRoomsQuery(rawQuery)
         }
@@ -150,16 +154,77 @@ object PairUriPreviewParser {
     }
 
     private fun isValidRoomsQuery(rawQuery: String): Boolean {
-        if (rawQuery.contains('&') || rawQuery.contains(';')) return false
-        val eqIdx = rawQuery.indexOf('=')
-        if (eqIdx <= 0) return false
-        val key = decodeQueryComponent(rawQuery.substring(0, eqIdx)) ?: return false
-        val value = decodeQueryComponent(rawQuery.substring(eqIdx + 1)) ?: return false
-        if (key != "host_id" || value.length > MAX_QUERY_VALUE_LENGTH || containsUnsafeChars(value)) {
-            return false
+        var seenHostId = false
+        for (segment in rawQuery.split('&')) {
+            if (segment.contains(';')) return false
+            if (segment.isEmpty()) continue
+            if (seenHostId) return false
+            val eqIdx = segment.indexOf('=')
+            if (eqIdx <= 0) return false
+            val key = decodeStrictQueryComponent(segment.substring(0, eqIdx))?.first ?: return false
+            if (key != "host_id") return false
+            val (value, valueByteLen) = decodeStrictQueryComponent(segment.substring(eqIdx + 1)) ?: return false
+            if (valueByteLen > MAX_QUERY_VALUE_LENGTH || containsUnsafeChars(value)) return false
+            if (!ID_SEGMENT_RE.matches(value.trim(::isGoSpace))) return false
+            seenHostId = true
         }
-        return ID_SEGMENT_RE.matches(value.trim())
+        return true
     }
+
+    private fun decodeStrictQueryComponent(raw: String): Pair<String, Int>? {
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                ch == '+' -> {
+                    out.write(' '.code)
+                    i++
+                }
+                ch == '%' -> {
+                    if (i + 2 >= raw.length) return null
+                    val hi = hexNibble(raw[i + 1])
+                    val lo = hexNibble(raw[i + 2])
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                }
+                ch.code < 0x80 -> {
+                    out.write(ch.code)
+                    i++
+                }
+                else -> {
+                    if (ch.isLowSurrogate()) return null
+                    val chunk = if (ch.isHighSurrogate()) {
+                        if (i + 1 >= raw.length || !raw[i + 1].isLowSurrogate()) return null
+                        raw.substring(i, i + 2).also { i += 2 }
+                    } else {
+                        raw.substring(i, i + 1).also { i += 1 }
+                    }
+                    out.write(chunk.toByteArray(StandardCharsets.UTF_8))
+                }
+            }
+        }
+        val bytes = out.toByteArray()
+        val decoded = runCatching {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        }.getOrNull() ?: return null
+        return decoded to bytes.size
+    }
+
+    private fun hexNibble(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> -1
+    }
+
+    private fun isGoSpace(ch: Char): Boolean =
+        ch == ' ' || ch in '\t'..'\r' || ch == '\u0085' || Character.isSpaceChar(ch)
 
     internal fun targetsCurrentHost(link: String, host: HostProfileDto?): Boolean {
         val raw = link.substringAfter('?', "")

@@ -716,7 +716,14 @@ class DeepLinkSecurityControllerTest {
 
     @Test
     fun `rooms deep links defer while locked and deliver exactly once after unlock`() {
-        for (roomsUri in listOf("lingerx://rooms", "lingerx://rooms?host_id=host_existing")) {
+        val deferredRoomsUris = listOf(
+            "lingerx://rooms",
+            "lingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&",
+            "lingerx://rooms?&host_id=host_existing",
+            "lingerx://rooms?&",
+        )
+        for (roomsUri in deferredRoomsUris) {
             assertTrue(PairUriPreviewParser.isAcceptableDeepLink(roomsUri))
             val h = Harness(
                 LingerUiState(
@@ -759,9 +766,18 @@ class DeepLinkSecurityControllerTest {
             "lingerx://rooms",
             "lingerx://rooms/",
             "lingerx://rooms?",
+            "lingerx://rooms?&",
             "lingerx://rooms?host_id=host_existing",
+            "lingerx://rooms?host_id=host_existing&",
+            "lingerx://rooms?&host_id=host_existing",
+            "lingerx://rooms?&&host_id=host_existing&&",
             "linger://rooms?host_id=host_mac-1",
             "lingerx://rooms/?host_id=${"a".repeat(128)}",
+            "lingerx://rooms?host_id=" + "+".repeat(2044) + "%E3%80%80a",
+            "lingerx://rooms?host_id=" + "\u3000".repeat(682) + "a" + "&".repeat(2025),
+            "lingerx://rooms?host_id=%C2%A0host_1%C2%A0",
+            "lingerx://rooms?host_id=%E2%80%AFhost_1%E2%80%AF",
+            "lingerx://rooms?%68ost_id=host_existing",
         )
         for (valid in validRoomsUris) {
             assertTrue("Expected valid rooms URI to be accepted: $valid", PairUriPreviewParser.isAcceptableDeepLink(valid))
@@ -776,6 +792,9 @@ class DeepLinkSecurityControllerTest {
             "lingerx://rooms?host_id=",
             "lingerx://rooms?host_id",
             "lingerx://rooms?host_id=%20%20",
+            "lingerx://rooms?host_id=%E3%80%80",
+            "lingerx://rooms?=foo",
+            "lingerx://rooms?host_id=host_1&=foo",
             "lingerx://rooms?host_id=host_1&host_id=host_2",
             "lingerx://rooms?host_id=host_1&HOST_ID=host_2",
             "lingerx://rooms?host_id=host_1&room_id=room_1",
@@ -783,11 +802,20 @@ class DeepLinkSecurityControllerTest {
             "lingerx://rooms?host_id=_bad",
             "lingerx://rooms?host_id=bad.host",
             "lingerx://rooms?host_id=a+b",
+            "lingerx://rooms?host_id=%ZZ",
             "lingerx://rooms?host_id=host_1%ZZ",
+            "lingerx://rooms?host_id=a%",
+            "lingerx://rooms?host_id=%FFa",
             "lingerx://rooms?host_id=%09host_1",
             "lingerx://rooms?host_id=host_1%0A",
+            "lingerx://rooms?host_id=%C2%85host_1",
+            "lingerx://rooms?host_id=%E2%80%A8host_1",
+            "lingerx://rooms?host_id=a;b=c",
+            "lingerx://rooms?host_id=a&;b=c",
             "lingerx://rooms?host_id=host_1;foo=bar",
             "lingerx://rooms?host_id=${"a".repeat(129)}",
+            "lingerx://rooms?host_id=" + "+".repeat(2046) + "%E3%80%80a",
+            "lingerx://rooms?host_id=" + "\u3000".repeat(682) + "a" + "&".repeat(2026),
         )
         for (bad in malformedRoomsUris) {
             assertFalse("Expected malformed rooms URI to be rejected: $bad", PairUriPreviewParser.isAcceptableDeepLink(bad))
