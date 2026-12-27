@@ -50,8 +50,74 @@ func CodexPatchAllowed(patch, cwd, workspace string, taskLinks ...CodexTaskLink)
 	return paths > 0
 }
 
+var windowsReservedDeviceNames = map[string]bool{
+	"con":       true,
+	"prn":       true,
+	"aux":       true,
+	"nul":       true,
+	"conin$":    true,
+	"conout$":   true,
+	"com0":      true,
+	"com1":      true,
+	"com2":      true,
+	"com3":      true,
+	"com4":      true,
+	"com5":      true,
+	"com6":      true,
+	"com7":      true,
+	"com8":      true,
+	"com9":      true,
+	"com\u00b9": true,
+	"com\u00b2": true,
+	"com\u00b3": true,
+	"lpt0":      true,
+	"lpt1":      true,
+	"lpt2":      true,
+	"lpt3":      true,
+	"lpt4":      true,
+	"lpt5":      true,
+	"lpt6":      true,
+	"lpt7":      true,
+	"lpt8":      true,
+	"lpt9":      true,
+	"lpt\u00b9": true,
+	"lpt\u00b2": true,
+	"lpt\u00b3": true,
+}
+
 func isWindowsUNCOrDevicePath(p string) bool {
 	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
+// isWindowsReservedDeviceSegment reports whether a single path segment maps to
+// a Windows kernel DOS device name (or consists solely of trailing dots/spaces
+// other than "." / "..").
+func isWindowsReservedDeviceSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	trimmed := strings.TrimRight(seg, ". ")
+	if trimmed == "" {
+		return true
+	}
+	stem := trimmed
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	stem = strings.TrimRight(stem, ". ")
+	if stem == "" {
+		return false
+	}
+	return windowsReservedDeviceNames[strings.ToLower(stem)]
+}
+
+func hasWindowsReservedDeviceSegment(slashed string) bool {
+	for _, seg := range strings.Split(slashed, "/") {
+		if isWindowsReservedDeviceSegment(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLink) bool {
@@ -80,7 +146,7 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 			return false
 		}
 		rawSlash := strings.ReplaceAll(path, `\`, "/")
-		if hasProtectedSegment(rawSlash, false) {
+		if hasProtectedSegment(rawSlash, false) || hasWindowsReservedDeviceSegment(rawSlash) {
 			return false
 		}
 		resolved = filepath.Join(cwd, filepath.FromSlash(rawSlash))
@@ -100,6 +166,9 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 		return false
 	}
 	if filepath.Separator == '/' && strings.ContainsRune(relative, '\\') {
+		return false
+	}
+	if hasWindowsReservedDeviceSegment(slashRel) || hasWindowsReservedDeviceSegment(cleanSlashRel) {
 		return false
 	}
 	if IsProtectedWorkspacePath(relative) {
