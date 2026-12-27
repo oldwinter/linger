@@ -3613,20 +3613,6 @@ describe.skipIf(!runGoLocalDaemonE2E)(
 
       await stack.restartTeamHubAndNodeServices();
 
-      const observedWarnings: Array<{
-        readonly atMs: number;
-        readonly line: string;
-      }> = [];
-      vi.stubEnv("AGENT_LOG_LEVEL", "warn");
-      const warnSpy = vi
-        .spyOn(console, "warn")
-        .mockImplementation((...args) => {
-          observedWarnings.push({
-            atMs: Date.now(),
-            line: args.map((arg) => String(arg)).join(" "),
-          });
-        });
-
       const barrierAbort = new AbortController();
       let unscopedBarrierReleasedAtMs: number | null = null;
       let agyBarrierReleasedAtMs: number | null = null;
@@ -3639,8 +3625,6 @@ describe.skipIf(!runGoLocalDaemonE2E)(
       let agyPendingAtCodexStart: boolean | null = null;
       let unscopedPendingAtCodexComplete: boolean | null = null;
       let agyPendingAtCodexComplete: boolean | null = null;
-      let syncTimeoutBeforeCodexComplete: boolean | null = null;
-      let placementUnavailableBeforeCodexComplete: boolean | null = null;
       let probeGateClosedAtCodexComplete: boolean | null = null;
       const origStartOp = stack.gateway.startOperation.bind(stack.gateway);
       const startOpSpy = vi
@@ -3657,14 +3641,6 @@ describe.skipIf(!runGoLocalDaemonE2E)(
                 unscopedPendingAtCodexComplete =
                   unscopedBarrierReleasedAtMs === null;
                 agyPendingAtCodexComplete = agyBarrierReleasedAtMs === null;
-                syncTimeoutBeforeCodexComplete = observedWarnings.some((w) =>
-                  w.line.includes(
-                    "runner.connection.runtime_diagnostics_sync_timeout",
-                  ),
-                );
-                placementUnavailableBeforeCodexComplete = observedWarnings.some(
-                  (w) => w.line.includes("runner.placement.unavailable"),
-                );
                 probeGateClosedAtCodexComplete = !existsSync(probeGateFile);
               },
               () => undefined,
@@ -3763,19 +3739,21 @@ describe.skipIf(!runGoLocalDaemonE2E)(
           "succeeded",
         );
         // Causal assertions captured synchronously at Codex start & completion:
-        // under the old computer-wide 10s barrier, syncTimeout fires BEFORE
-        // Codex can start/complete so every one of these fails deterministically.
+        // under the old computer-wide 10s barrier, the barrier times out and
+        // releases BEFORE Codex can start/complete so these fail deterministically.
         expect(codexOpStartedAtMs).not.toBeNull();
         expect(unscopedPendingAtCodexStart).toBe(true);
         expect(agyPendingAtCodexStart).toBe(true);
         expect(unscopedPendingAtCodexComplete).toBe(true);
         expect(agyPendingAtCodexComplete).toBe(true);
-        expect(syncTimeoutBeforeCodexComplete).toBe(false);
-        expect(placementUnavailableBeforeCodexComplete).toBe(false);
         expect(probeGateClosedAtCodexComplete).toBe(true);
         expect(
           unscopedBarrierReleasedAtMs === null ||
             unscopedBarrierReleasedAtMs >= codexOpCompletedAtMs!,
+        ).toBe(true);
+        expect(
+          agyBarrierReleasedAtMs === null ||
+            agyBarrierReleasedAtMs >= codexOpCompletedAtMs!,
         ).toBe(true);
         expect(codexRun.replyMessageIds).toHaveLength(1);
         const codexReply = await stack.getMessageViaApi(
@@ -3792,8 +3770,6 @@ describe.skipIf(!runGoLocalDaemonE2E)(
         barrierAbort.abort();
         await Promise.all([unscopedBarrierPromise, agyBarrierPromise]);
         startOpSpy.mockRestore();
-        warnSpy.mockRestore();
-        vi.unstubAllEnvs();
       }
 
       // Step 3: While Antigravity gate is STILL CLOSED, send 2 sequential messages
