@@ -121,6 +121,7 @@ type OMLXActivitySnapshot struct {
 	prefillOverflowCount        int
 	prefillOverflowSetDigest    uint64
 	prefillOverflowProcessedSum uint64
+	prefillOverflowEntries      []omlxPrefillOverflowItem
 }
 
 // FindPrefill returns the sanitized per-request prefill entry matching
@@ -200,6 +201,11 @@ type omlxPrefillOverflowKey struct {
 	digest uint64
 }
 
+type omlxPrefillOverflowItem struct {
+	requestID string
+	processed int64
+}
+
 type omlxPrefillOverflowEntry struct {
 	maxSum      uint64
 	lastSeenSeq uint64
@@ -216,6 +222,7 @@ type OMLXStallDetector struct {
 	lastObserved                  time.Time
 	lastCompletedRequests         uint64
 	lastGeneratedTokens           uint64
+	lastAdjustedGeneratedTokens   uint64
 	lastOldestActiveSeconds       float64
 	highestPhaseStage             int
 	hasProgressWatermark          bool
@@ -315,6 +322,11 @@ func cloneOMLXActivitySnapshot(src *OMLXActivitySnapshot) *OMLXActivitySnapshot 
 	} else if src.prefillExtraEntries != nil {
 		copied.prefillExtraEntries = []OMLXPrefillEntry{}
 	}
+	if len(src.prefillOverflowEntries) > 0 {
+		copied.prefillOverflowEntries = append([]omlxPrefillOverflowItem(nil), src.prefillOverflowEntries...)
+	} else if src.prefillOverflowEntries != nil {
+		copied.prefillOverflowEntries = []omlxPrefillOverflowItem{}
+	}
 	return &copied
 }
 
@@ -373,6 +385,13 @@ func addClampedUint64(a, b uint64) uint64 {
 		return math.MaxUint64
 	}
 	return a + b
+}
+
+func adjustOMLXGeneratedTokens(total, regressedRecovery uint64) uint64 {
+	if total > regressedRecovery {
+		return total - regressedRecovery
+	}
+	return 0
 }
 
 func sanitizeOMLXTokenCount(raw *float64) (uint64, bool) {
@@ -462,11 +481,12 @@ func summarizeOMLXPrefillEntries(entries []OMLXPrefillEntry) (count int, digest,
 	return summarizeOMLXPrefillMap(seen)
 }
 
-func summarizeOMLXPrefillTailEntries(entries []OMLXPrefillEntry, tracked map[string]int64) (count int, digest, sum uint64) {
+func summarizeOMLXPrefillTailEntries(entries []OMLXPrefillEntry, tracked map[string]int64) (count int, digest, sum uint64, overflow []omlxPrefillOverflowItem) {
 	if len(entries) == 0 || len(entries) <= len(tracked) {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	var tail map[string]int64
+	var order []string
 	for _, entry := range entries {
 		reqID := strings.TrimSpace(entry.RequestID)
 		if reqID == "" || entry.Processed < 0 || entry.Total < 0 {
@@ -481,12 +501,26 @@ func summarizeOMLXPrefillTailEntries(entries []OMLXPrefillEntry, tracked map[str
 		}
 		if tail == nil {
 			tail = make(map[string]int64, len(entries)-len(tracked))
+			order = make([]string, 0, len(entries)-len(tracked))
 		}
-		if prev, ok := tail[reqID]; !ok || processed > prev {
+		if prev, ok := tail[reqID]; !ok {
+			tail[reqID] = processed
+			order = append(order, reqID)
+		} else if processed > prev {
 			tail[reqID] = processed
 		}
 	}
-	return summarizeOMLXPrefillMap(tail)
+	if len(order) > 0 {
+		overflow = make([]omlxPrefillOverflowItem, 0, len(order))
+		for _, reqID := range order {
+			overflow = append(overflow, omlxPrefillOverflowItem{
+				requestID: reqID,
+				processed: tail[reqID],
+			})
+		}
+	}
+	count, digest, sum = summarizeOMLXPrefillMap(tail)
+	return count, digest, sum, overflow
 }
 
 func collectOMLXPrefillProcessed(primary, extra []OMLXPrefillEntry) map[string]int64 {
@@ -551,34 +585,70 @@ func collectOMLXGeneratingTokens(entries []omlxGeneratingEntry) map[string]uint6
 	return current
 }
 
-func selectOMLXPrefillEvictionVictim(tracked map[string]omlxPrefillTrackEntry, activeSeq uint64) string {
+func selectOMLXPrefillEvictionVictim(
+	tracked map[string]omlxPrefillTrackEntry,
+	activeSeq uint64,
+	tailTracked map[string]struct{},
+	candidateProcessed int64,
+) string {
 	tier1ID := ""
 	var tier1Seq uint64
 	tier2ID := ""
 	var tier2Seq uint64
+	tier3ID := ""
+	var tier3Max int64
+	var tier3InTail bool
+	var tier3Seq uint64
 	for trackedID, entry := range tracked {
-		if entry.lastSeenSeq == activeSeq {
-			continue
-		}
 		protected := entry.advanced || entry.regressed || entry.handedOff
-		if !protected {
-			if tier1ID == "" || entry.lastSeenSeq < tier1Seq ||
-				(entry.lastSeenSeq == tier1Seq && trackedID < tier1ID) {
-				tier1ID = trackedID
-				tier1Seq = entry.lastSeenSeq
+		if entry.lastSeenSeq != activeSeq {
+			if !protected {
+				if tier1ID == "" || entry.lastSeenSeq < tier1Seq ||
+					(entry.lastSeenSeq == tier1Seq && trackedID < tier1ID) {
+					tier1ID = trackedID
+					tier1Seq = entry.lastSeenSeq
+				}
+				continue
+			}
+			if tier2ID == "" || entry.lastSeenSeq < tier2Seq ||
+				(entry.lastSeenSeq == tier2Seq && trackedID < tier2ID) {
+				tier2ID = trackedID
+				tier2Seq = entry.lastSeenSeq
 			}
 			continue
 		}
-		if tier2ID == "" || entry.lastSeenSeq < tier2Seq ||
-			(entry.lastSeenSeq == tier2Seq && trackedID < tier2ID) {
-			tier2ID = trackedID
-			tier2Seq = entry.lastSeenSeq
+		if protected || len(tailTracked) == 0 {
+			continue
+		}
+		_, inTail := tailTracked[trackedID]
+		// When overflow tail tracking occupies slots, prefer displacing the
+		// lowest-watermark unprotected active entry (preferring tail over head
+		// on equal watermarks, and requiring strictly lower watermark for head
+		// displacement) so higher-peak tail IDs keep their remembered peak.
+		eligible := (inTail && entry.maxProcessed <= candidateProcessed) ||
+			(!inTail && entry.maxProcessed < candidateProcessed)
+		if !eligible {
+			continue
+		}
+		better := tier3ID == "" ||
+			entry.maxProcessed < tier3Max ||
+			(entry.maxProcessed == tier3Max && inTail && !tier3InTail) ||
+			(entry.maxProcessed == tier3Max && inTail == tier3InTail &&
+				(entry.lastSeenSeq < tier3Seq || (entry.lastSeenSeq == tier3Seq && trackedID < tier3ID)))
+		if better {
+			tier3ID = trackedID
+			tier3Max = entry.maxProcessed
+			tier3InTail = inTail
+			tier3Seq = entry.lastSeenSeq
 		}
 	}
 	if tier1ID != "" {
 		return tier1ID
 	}
-	return tier2ID
+	if tier2ID != "" {
+		return tier2ID
+	}
+	return tier3ID
 }
 
 func selectOMLXGeneratingEvictionVictim(tracked map[string]omlxGeneratingTrackEntry, activeSeq uint64) string {
@@ -648,16 +718,21 @@ func selectOMLXOverflowEvictionVictim(tracked map[omlxPrefillOverflowKey]omlxPre
 	return tier2Key, hasTier2
 }
 
-func (d *OMLXStallDetector) observePrefillProgressLocked(current map[string]int64, seq uint64, allowProgress bool) (advanced, hasRegressed bool) {
-	if len(current) == 0 {
-		return false, false
+func (d *OMLXStallDetector) observePrefillProgressLocked(
+	current map[string]int64,
+	overflow []omlxPrefillOverflowItem,
+	seq uint64,
+	allowProgress bool,
+) (advanced, hasRegressed bool, headDeficit, tailDeficit uint64) {
+	if len(current) == 0 && len(overflow) == 0 {
+		return false, false, 0, 0
 	}
 	if d.lastPrefillProcessed == nil {
 		d.lastPrefillProcessed = make(map[string]omlxPrefillTrackEntry, len(current))
 	}
 
-	// Pass 1: refresh recency and high-water marks for already-tracked active IDs
-	// before admission so Pass 2 never evicts an entry present in this snapshot.
+	// Pass 1a: refresh recency and high-water marks for already-tracked head IDs
+	// before admission so Pass 2 never evicts a protected active entry.
 	for reqID, processed := range current {
 		entry, existed := d.lastPrefillProcessed[reqID]
 		if !existed {
@@ -675,6 +750,7 @@ func (d *OMLXStallDetector) observePrefillProgressLocked(current map[string]int6
 		case processed < entry.maxProcessed:
 			entry.regressed = true
 			hasRegressed = true
+			headDeficit = addClampedUint64(headDeficit, uint64(entry.maxProcessed-processed))
 		default:
 			if entry.regressed {
 				hasRegressed = true
@@ -683,25 +759,60 @@ func (d *OMLXStallDetector) observePrefillProgressLocked(current map[string]int6
 		d.lastPrefillProcessed[reqID] = entry
 	}
 
-	// Pass 2: admit newly active prefill IDs while keeping the map bounded via
-	// protected tiered eviction (unadvanced absent entries before protected ones).
+	// Pass 1b: refresh already-tracked IDs that moved into the overflow tail so
+	// their remembered peak is preserved across head-to-tail moves and any
+	// below-peak tail replay is clamped before overflow summary comparison.
+	var tailTracked map[string]struct{}
+	for _, item := range overflow {
+		if _, inHead := current[item.requestID]; inHead {
+			continue
+		}
+		entry, existed := d.lastPrefillProcessed[item.requestID]
+		if !existed {
+			continue
+		}
+		if tailTracked == nil {
+			tailTracked = make(map[string]struct{}, 4)
+		}
+		tailTracked[item.requestID] = struct{}{}
+		entry.lastSeenSeq = seq
+		switch {
+		case item.processed > entry.maxProcessed:
+			entry.maxProcessed = item.processed
+			entry.advanced = true
+			entry.regressed = false
+		case item.processed < entry.maxProcessed:
+			entry.regressed = true
+			hasRegressed = true
+			tailDeficit = addClampedUint64(tailDeficit, uint64(entry.maxProcessed-item.processed))
+		default:
+			if entry.regressed {
+				hasRegressed = true
+			}
+		}
+		d.lastPrefillProcessed[item.requestID] = entry
+	}
+
+	// Pass 2: admit newly active head prefill IDs while keeping the map bounded
+	// via protected tiered eviction.
 	for reqID, processed := range current {
 		if _, existed := d.lastPrefillProcessed[reqID]; existed {
 			continue
 		}
 		if len(d.lastPrefillProcessed) >= maxOMLXTrackedPrefillEntries {
-			evictID := selectOMLXPrefillEvictionVictim(d.lastPrefillProcessed, seq)
+			evictID := selectOMLXPrefillEvictionVictim(d.lastPrefillProcessed, seq, tailTracked, processed)
 			if evictID == "" {
-				break
+				continue
 			}
 			delete(d.lastPrefillProcessed, evictID)
+			delete(tailTracked, evictID)
 		}
 		d.lastPrefillProcessed[reqID] = omlxPrefillTrackEntry{
 			maxProcessed: processed,
 			lastSeenSeq:  seq,
 		}
 	}
-	return advanced, hasRegressed
+	return advanced, hasRegressed, headDeficit, tailDeficit
 }
 
 func observeOMLXPrefillSummaryMapLocked(
@@ -773,6 +884,12 @@ func (d *OMLXStallDetector) observeOverflowPrefillProgressLocked(
 			seq,
 			allowProgress,
 		)
+		// Clamp any regressed overflow tail deficit against its remembered
+		// tail peak before evaluating the full-set sum so replacing a head ID
+		// cannot manufacture a spurious full-set advance while the tail replays.
+		if entry, ok := d.overflowPrefillTailPeaks[tailKey]; ok && entry.maxSum > tailSum {
+			allSum = addClampedUint64(allSum, entry.maxSum-tailSum)
+		}
 	}
 	var allAdv, allHasReg bool
 	if allCount > maxOMLXTrackedPrefillEntries {
@@ -920,6 +1037,7 @@ func (d *OMLXStallDetector) resetLocked() {
 	d.lastObserved = time.Time{}
 	d.lastCompletedRequests = 0
 	d.lastGeneratedTokens = 0
+	d.lastAdjustedGeneratedTokens = 0
 	d.lastOldestActiveSeconds = 0
 	d.highestPhaseStage = 0
 	d.hasProgressWatermark = false
@@ -974,9 +1092,10 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	tailOverflowCount := activity.prefillOverflowCount
 	tailOverflowDigest := activity.prefillOverflowSetDigest
 	tailOverflowSum := activity.prefillOverflowProcessedSum
+	overflowTailEntries := activity.prefillOverflowEntries
 	if allOverflowCount == 0 && tailOverflowCount == 0 && len(activity.PrefillEntries) > maxOMLXTrackedPrefillEntries {
 		allOverflowCount, allOverflowDigest, allOverflowSum = summarizeOMLXPrefillEntries(activity.PrefillEntries)
-		tailOverflowCount, tailOverflowDigest, tailOverflowSum = summarizeOMLXPrefillTailEntries(activity.PrefillEntries, currentPrefill)
+		tailOverflowCount, tailOverflowDigest, tailOverflowSum, overflowTailEntries = summarizeOMLXPrefillTailEntries(activity.PrefillEntries, currentPrefill)
 	}
 	overflowTruncated := allOverflowCount > maxOMLXTrackedPrefillEntries || tailOverflowCount > 0
 
@@ -989,6 +1108,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.postRolloverMonotoneIncreases = 0
 		d.lastCompletedRequests = activity.CompletedRequests
 		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastAdjustedGeneratedTokens = activity.TotalGeneratedTokens
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		d.lastObserved = now
@@ -1002,7 +1122,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.prevOverflowTailKey = omlxPrefillOverflowKey{}
 		d.overflowTailReentryBlocked = false
 		if !waitingOnly {
-			d.observePrefillProgressLocked(currentPrefill, d.observeSeq, false)
+			d.observePrefillProgressLocked(currentPrefill, overflowTailEntries, d.observeSeq, false)
 			d.observeOverflowPrefillProgressLocked(
 				tailOverflowCount, tailOverflowDigest, tailOverflowSum,
 				allOverflowCount, allOverflowDigest, allOverflowSum,
@@ -1037,14 +1157,18 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	//   accepted at most once while rolloverArmed is true.
 	var (
 		prefillIDAdvanced, prefillIDHasRegressed      bool
+		prefillHeadDeficit, prefillTailDeficit        uint64
 		overflowPrefillAdvanced, overflowHasRegressed bool
 		genObs                                        omlxGeneratingObservation
 	)
 	if !waitingOnly {
-		prefillIDAdvanced, prefillIDHasRegressed = d.observePrefillProgressLocked(currentPrefill, seq, true)
+		prefillIDAdvanced, prefillIDHasRegressed, prefillHeadDeficit, prefillTailDeficit =
+			d.observePrefillProgressLocked(currentPrefill, overflowTailEntries, seq, true)
+		effectiveTailSum := addClampedUint64(tailOverflowSum, prefillTailDeficit)
+		effectiveAllSum := addClampedUint64(allOverflowSum, addClampedUint64(prefillHeadDeficit, prefillTailDeficit))
 		overflowPrefillAdvanced, overflowHasRegressed = d.observeOverflowPrefillProgressLocked(
-			tailOverflowCount, tailOverflowDigest, tailOverflowSum,
-			allOverflowCount, allOverflowDigest, allOverflowSum,
+			tailOverflowCount, tailOverflowDigest, effectiveTailSum,
+			allOverflowCount, allOverflowDigest, effectiveAllSum,
 			seq, true,
 		)
 		genObs = d.observeGeneratingProgressLocked(currentGenerating, seq, true)
@@ -1057,20 +1181,21 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 
 	prefillAdvanced := prefillIDAdvanced || overflowPrefillAdvanced
 	prefillHasRegressed := prefillIDHasRegressed || overflowHasRegressed
+	adjustedGeneratedTokens := adjustOMLXGeneratedTokens(activity.TotalGeneratedTokens, genObs.regressedRecovery)
 
 	completedIncreased := activity.CompletedRequests > d.lastCompletedRequests
 	var tokensIncreased bool
 	if !waitingOnly {
 		if activity.generatingIDsComplete {
 			// Scope generating turnover regression checks strictly to departing
-			// and incoming turnover IDs (plus excluding any regressed-ID climb
-			// back from the net total rise) so an unrelated regressed prefill
-			// or generating sibling cannot suppress genuine fresh turnover.
+			// and incoming turnover IDs while comparing both raw and recovery-
+			// adjusted totals against matching watermarks so a sibling drop and
+			// recovery neither masks a stall nor falsely stalls fresh turnover.
 			genTurnover := genObs.exitedPrevNonRegressed &&
 				genObs.newPositive &&
 				genObs.freshTokens > genObs.exitedNonRegressedTokens &&
-				activity.TotalGeneratedTokens > genObs.regressedRecovery &&
-				activity.TotalGeneratedTokens-genObs.regressedRecovery > d.lastGeneratedTokens
+				activity.TotalGeneratedTokens > d.lastGeneratedTokens &&
+				adjustedGeneratedTokens > d.lastAdjustedGeneratedTokens
 			tokensIncreased = genObs.advanced || genTurnover
 		} else {
 			tokensIncreased = genObs.advanced || activity.TotalGeneratedTokens > d.lastGeneratedTokens
@@ -1089,6 +1214,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 	case completedIncreased:
 		d.lastCompletedRequests = activity.CompletedRequests
 		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		d.rolloverArmed = true
@@ -1110,13 +1236,18 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 				if d.lastGeneratedTokens > d.preRolloverTokens {
 					d.preRolloverTokens = d.lastGeneratedTokens
 				}
+				if !overflowTruncated {
+					_ = d.consumePrefillHandoffLocked(prevSeq, currentPrefill)
+				}
 				d.handoffRearmBlocked = true
 			}
 			d.postRolloverMonotoneIncreases = 0
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
+			d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 		} else {
 			prevTokens := d.lastGeneratedTokens
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
+			d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 			if !d.rolloverArmed {
 				if activity.TotalGeneratedTokens > d.preRolloverTokens {
 					d.rolloverArmed = true
@@ -1124,16 +1255,18 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 					d.handoffRearmBlocked = false
 					d.preRolloverTokens = 0
 					d.postRolloverMonotoneIncreases = 0
-				} else if !prefillHasRegressed && !genObs.hasRegressed {
-					if prevTokens == 0 && !overflowTruncated && d.consumePrefillHandoffLocked(prevSeq, currentPrefill) {
+				} else {
+					if prevTokens == 0 && d.preRolloverTokens > 0 && !overflowTruncated && d.consumePrefillHandoffLocked(prevSeq, currentPrefill) {
 						d.handoffRearmBlocked = true
 					}
-					d.postRolloverMonotoneIncreases++
-					if !d.handoffRearmBlocked && d.postRolloverMonotoneIncreases >= 2 && activity.TotalGeneratedTokens < d.preRolloverTokens {
-						d.rolloverArmed = true
-						d.handoffRebaseUsed = false
-						d.preRolloverTokens = 0
-						d.postRolloverMonotoneIncreases = 0
+					if !prefillHasRegressed && !genObs.hasRegressed {
+						d.postRolloverMonotoneIncreases++
+						if !d.handoffRearmBlocked && d.postRolloverMonotoneIncreases >= 2 && activity.TotalGeneratedTokens < d.preRolloverTokens {
+							d.rolloverArmed = true
+							d.handoffRebaseUsed = false
+							d.preRolloverTokens = 0
+							d.postRolloverMonotoneIncreases = 0
+						}
 					}
 				}
 			}
@@ -1160,6 +1293,9 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 				if d.lastGeneratedTokens > d.preRolloverTokens {
 					d.preRolloverTokens = d.lastGeneratedTokens
 				}
+				if !overflowTruncated {
+					_ = d.consumePrefillHandoffLocked(prevSeq, currentPrefill)
+				}
 				d.handoffRearmBlocked = true
 			}
 			// Never carry a prior monotone increase streak across a token drop,
@@ -1168,6 +1304,14 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 			// generation after consecutive sibling exits is tracked cleanly.
 			d.postRolloverMonotoneIncreases = 0
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
+			d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
+		} else if !d.rolloverArmed &&
+			d.lastGeneratedTokens == 0 && d.preRolloverTokens > 0 &&
+			!overflowTruncated &&
+			d.consumePrefillHandoffLocked(prevSeq, currentPrefill) {
+			// Consume a disarmed zero-token prefill handoff even when an
+			// unrelated sibling prefill entry advances on the same poll.
+			d.handoffRearmBlocked = true
 		}
 		if d.rolloverArmed && curExecOldest > 0 {
 			d.lastOldestActiveSeconds = curExecOldest
@@ -1182,6 +1326,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 		d.preRolloverTokens = d.lastGeneratedTokens
 		d.postRolloverMonotoneIncreases = 0
 		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 		d.lastOldestActiveSeconds = curExecOldest
 		d.highestPhaseStage = stage
 		if d.preRolloverTokens > 0 && !overflowTruncated && d.consumePrefillHandoffLocked(prevSeq, currentPrefill) {
@@ -1210,6 +1355,7 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 			d.handoffRebaseUsed = true
 			d.handoffRearmBlocked = true
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
+			d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 			d.postRolloverMonotoneIncreases = 0
 			d.highestPhaseStage = stage
 			progressReset = true
@@ -1230,11 +1376,10 @@ func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time
 			d.handoffRebaseUsed = true
 			d.handoffRearmBlocked = true
 			d.lastGeneratedTokens = activity.TotalGeneratedTokens
+			d.lastAdjustedGeneratedTokens = adjustedGeneratedTokens
 			d.postRolloverMonotoneIncreases = 0
-		} else if !waitingOnly && !d.rolloverArmed &&
-			!prefillHasRegressed && !genObs.hasRegressed &&
+		} else if !d.rolloverArmed &&
 			d.lastGeneratedTokens == 0 && d.preRolloverTokens > 0 &&
-			(activity.GeneratingRequests > 0 || activity.TotalGeneratedTokens > 0) &&
 			!overflowTruncated &&
 			d.consumePrefillHandoffLocked(prevSeq, currentPrefill) {
 			d.handoffRearmBlocked = true
@@ -2173,6 +2318,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 		hasItemOldestAge       bool
 		publicPrefillMax       map[string]int64
 		allPrefillProcessed    map[string]int64
+		allPrefillOrder        []string
 		extraPrefillOrder      []string
 		seenGenerating         map[string]uint64
 		generatingOrder        []string
@@ -2265,6 +2411,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			}
 		} else {
 			allPrefillProcessed[reqID] = processed
+			allPrefillOrder = append(allPrefillOrder, reqID)
 			if _, inPublic := publicPrefillMax[reqID]; !inPublic && len(extraPrefillOrder) < maxOMLXTrackedPrefillEntries {
 				extraPrefillOrder = append(extraPrefillOrder, reqID)
 			}
@@ -2516,6 +2663,19 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			}
 			for _, entry := range snap.prefillExtraEntries {
 				trackedPrefillIDs[entry.RequestID] = struct{}{}
+			}
+			tailCount := len(allPrefillProcessed) - len(trackedPrefillIDs)
+			if tailCount > 0 {
+				snap.prefillOverflowEntries = make([]omlxPrefillOverflowItem, 0, tailCount)
+				for _, reqID := range allPrefillOrder {
+					if _, tracked := trackedPrefillIDs[reqID]; tracked {
+						continue
+					}
+					snap.prefillOverflowEntries = append(snap.prefillOverflowEntries, omlxPrefillOverflowItem{
+						requestID: reqID,
+						processed: allPrefillProcessed[reqID],
+					})
+				}
 			}
 			snap.prefillOverflowCount, snap.prefillOverflowSetDigest, snap.prefillOverflowProcessedSum =
 				summarizeOMLXPrefillTailMap(allPrefillProcessed, trackedPrefillIDs)

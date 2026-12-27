@@ -3540,6 +3540,7 @@ func TestOMLXStallDetectorOffPagePrefillProgressAt65And257(t *testing.T) {
 			prefillOverflowCount:        1,
 			prefillOverflowSetDigest:    0xcafebabe,
 			prefillOverflowProcessedSum: 4321,
+			prefillOverflowEntries:      []omlxPrefillOverflowItem{{requestID: "p256", processed: 4321}},
 		}
 		cloned := cloneOMLXActivitySnapshot(src)
 		if cloned == nil {
@@ -3549,13 +3550,14 @@ func TestOMLXStallDetectorOffPagePrefillProgressAt65And257(t *testing.T) {
 			cloned.prefillOverflowCount != 1 || cloned.prefillOverflowSetDigest != 0xcafebabe || cloned.prefillOverflowProcessedSum != 4321 {
 			t.Fatalf("clone did not copy internal scalar fields: %+v", cloned)
 		}
-		if len(cloned.generatingEntries) != 1 || len(cloned.prefillExtraEntries) != 1 {
-			t.Fatalf("clone did not copy internal slices: gen=%+v extra=%+v", cloned.generatingEntries, cloned.prefillExtraEntries)
+		if len(cloned.generatingEntries) != 1 || len(cloned.prefillExtraEntries) != 1 || len(cloned.prefillOverflowEntries) != 1 {
+			t.Fatalf("clone did not copy internal slices: gen=%+v extra=%+v overflow=%+v", cloned.generatingEntries, cloned.prefillExtraEntries, cloned.prefillOverflowEntries)
 		}
 		cloned.generatingEntries[0].generated = 999
 		cloned.prefillExtraEntries[0].Processed = 888
-		if src.generatingEntries[0].generated != 42 || src.prefillExtraEntries[0].Processed != 200 {
-			t.Fatalf("mutating cloned internal slices mutated source: gen=%+v extra=%+v", src.generatingEntries, src.prefillExtraEntries)
+		cloned.prefillOverflowEntries[0].processed = 777
+		if src.generatingEntries[0].generated != 42 || src.prefillExtraEntries[0].Processed != 200 || src.prefillOverflowEntries[0].processed != 4321 {
+			t.Fatalf("mutating cloned internal slices mutated source: gen=%+v extra=%+v overflow=%+v", src.generatingEntries, src.prefillExtraEntries, src.prefillOverflowEntries)
 		}
 	})
 }
@@ -4648,4 +4650,613 @@ func TestOMLXStallDetectorHeadOnlyRegressionDoesNotSuppressAdvancing257Tail(t *t
 			}
 		})
 	}
+}
+
+func newLoopbackOMLXTestClient(t *testing.T, timeout time.Duration, start time.Time) (*OMLXTelemetryClient, *time.Time, func([]byte)) {
+	t.Helper()
+	var (
+		mu      sync.Mutex
+		payload = []byte(`{"active_requests":0}`)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/activity":
+			mu.Lock()
+			body := append([]byte(nil), payload...)
+			mu.Unlock()
+			_, _ = w.Write(body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	curNow := start
+	client, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
+		BaseURL:      srv.URL,
+		StallTimeout: timeout,
+		Now:          func() time.Time { return curNow },
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXTelemetryClient: %v", err)
+	}
+	setPayload := func(next []byte) {
+		mu.Lock()
+		payload = append([]byte(nil), next...)
+		mu.Unlock()
+	}
+	return client, &curNow, setPayload
+}
+
+func TestOMLXStallDetectorTurnoverWithSiblingDropAndRecovery(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+
+	buildBody := func(sibTok uint64, freshID string, freshTok uint64) []byte {
+		return []byte(fmt.Sprintf(
+			`{"active_models":{"models":[{"id":"m","generating":[{"request_id":"sib-g","generated_tokens":%d,"elapsed_seconds":3},{"request_id":%q,"generated_tokens":%d,"elapsed_seconds":3}]}]}}`,
+			sibTok, freshID, freshTok,
+		))
+	}
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		t.Run(fmt.Sprintf("fresh_turnover_with_sibling_135_100_135_flat_stays_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+
+			// Fresh generating IDs turn over (5 -> 45 -> 50 -> 55 -> ...) alongside
+			// a sibling that drops 135 -> 100, recovers 100 -> 135, then stays flat.
+			for step := 0; step <= 12; step++ {
+				*curNow = now.Add(time.Duration(step*10) * time.Second)
+				sibTok := uint64(135)
+				if step == 1 {
+					sibTok = 100
+				}
+				freshTok := uint64(5)
+				if step >= 1 {
+					freshTok = uint64(45 + (step-1)*5)
+				}
+				setPayload(buildBody(sibTok, fmt.Sprintf("fresh-%d", step), freshTok))
+				assessment := client.AssessHealth(context.Background())
+				if !assessment.Healthy || assessment.Stalled || assessment.StallDuration != 0 {
+					t.Fatalf("step %d (+%v, sib=%d, fresh=%d) false-stalled: healthy=%v stalled=%v dur=%v reason=%s",
+						step, time.Duration(step*10)*time.Second, sibTok, freshTok,
+						assessment.Healthy, assessment.Stalled, assessment.StallDuration, assessment.Reason)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("fresh_turnover_with_gradual_sibling_recovery_stays_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+			sibSeq := []uint64{135, 100, 115, 125, 135}
+			for step := 0; step <= 12; step++ {
+				*curNow = now.Add(time.Duration(step*10) * time.Second)
+				sibTok := sibSeq[len(sibSeq)-1]
+				if step < len(sibSeq) {
+					sibTok = sibSeq[step]
+				}
+				freshTok := uint64(5)
+				if step >= 1 {
+					freshTok = uint64(45 + (step-1)*5)
+				}
+				setPayload(buildBody(sibTok, fmt.Sprintf("grad-%d", step), freshTok))
+				assessment := client.AssessHealth(context.Background())
+				if !assessment.Healthy || assessment.Stalled || assessment.StallDuration != 0 {
+					t.Fatalf("gradual step %d (+%v, sib=%d, fresh=%d) false-stalled: %+v",
+						step, time.Duration(step*10)*time.Second, sibTok, freshTok, assessment)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("negative_controls_still_stall_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+
+			// Pure sibling recovery (135 -> 100 -> 115 -> 125 -> 135 -> flat) paired
+			// with oscillating fresh IDs (5 -> 45 -> 44 -> 45 -> 44 -> ...) must stall.
+			recClient, recNow, setRecPayload := newLoopbackOMLXTestClient(t, timeout, now)
+			sibSeq := []uint64{135, 100, 115, 125, 135}
+			recFirstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				*recNow = now.Add(elapsed)
+				sibTok := uint64(135)
+				if step < len(sibSeq) {
+					sibTok = sibSeq[step]
+				}
+				freshTok := uint64(5)
+				if step == 1 {
+					freshTok = 45
+				} else if step >= 2 {
+					if step%2 == 0 {
+						freshTok = 44
+					} else {
+						freshTok = 45
+					}
+				}
+				setRecPayload(buildBody(sibTok, fmt.Sprintf("osc-%d", step), freshTok))
+				a := recClient.AssessHealth(context.Background())
+				if a.Stalled && recFirstStall < 0 {
+					recFirstStall = elapsed
+				}
+				if recFirstStall >= 0 && !a.Stalled {
+					t.Fatalf("pure sibling recovery step %d (+%v) cleared stall after %v", step, elapsed, recFirstStall)
+				}
+			}
+			wantRecStall := 10*time.Second + timeout
+			if recFirstStall != wantRecStall {
+				t.Fatalf("pure sibling recovery first stalled at %v, want %v", recFirstStall, wantRecStall)
+			}
+
+			// Same-ID 400 -> 100 -> 200 -> 400 bounce still stalls cleanly at timeout.
+			sameClient, sameNow, setSamePayload := newLoopbackOMLXTestClient(t, timeout, now)
+			sameCycle := []uint64{400, 100, 200}
+			sameFirstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				*sameNow = now.Add(elapsed)
+				setSamePayload([]byte(fmt.Sprintf(
+					`{"active_models":{"models":[{"id":"m","generating":[{"request_id":"same-g","generated_tokens":%d,"elapsed_seconds":3}]}]}}`,
+					sameCycle[step%len(sameCycle)],
+				)))
+				a := sameClient.AssessHealth(context.Background())
+				if a.Stalled && sameFirstStall < 0 {
+					sameFirstStall = elapsed
+				}
+				if sameFirstStall >= 0 && !a.Stalled {
+					t.Fatalf("same-ID bounce step %d (+%v) cleared stall after %v", step, elapsed, sameFirstStall)
+				}
+			}
+			if sameFirstStall != timeout {
+				t.Fatalf("same-ID bounce first stalled at %v, want %v", sameFirstStall, timeout)
+			}
+
+			// Non-rising fresh IDs alongside sibling 135 -> 100 -> 135 -> flat still stall at timeout.
+			flatClient, flatNow, setFlatPayload := newLoopbackOMLXTestClient(t, timeout, now)
+			flatFirstStall := time.Duration(-1)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				*flatNow = now.Add(elapsed)
+				sibTok := uint64(135)
+				if step == 1 {
+					sibTok = 100
+				}
+				setFlatPayload(buildBody(sibTok, fmt.Sprintf("flat-%d", step), 5))
+				a := flatClient.AssessHealth(context.Background())
+				if a.Stalled && flatFirstStall < 0 {
+					flatFirstStall = elapsed
+				}
+				if flatFirstStall >= 0 && !a.Stalled {
+					t.Fatalf("non-rising fresh IDs step %d (+%v) cleared stall after %v", step, elapsed, flatFirstStall)
+				}
+			}
+			if flatFirstStall != timeout {
+				t.Fatalf("non-rising fresh IDs first stalled at %v, want %v", flatFirstStall, timeout)
+			}
+		})
+	}
+}
+
+func TestOMLXStallDetectorZeroTokenHandoffNotMaskedBySiblingPrefillAdvance(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 1, 15, 0, 0, time.UTC)
+
+	buildActivityJSON := func(genCount int, genTokens uint64, prefill []OMLXPrefillEntry) []byte {
+		model := map[string]any{
+			"id": "Qwen3.5-9B-MLX-4bit",
+		}
+		if genCount > 0 {
+			genItems := make([]map[string]any, genCount)
+			for i := range genCount {
+				tok := uint64(0)
+				if i == 0 {
+					tok = genTokens
+				}
+				genItems[i] = map[string]any{"generated_tokens": tok}
+			}
+			model["generating"] = genItems
+		}
+		if len(prefill) > 0 {
+			pfItems := make([]map[string]any, len(prefill))
+			for i, entry := range prefill {
+				pfItems[i] = map[string]any{
+					"request_id": entry.RequestID,
+					"processed":  entry.Processed,
+					"total":      entry.Total,
+					"phase":      "prefill",
+				}
+			}
+			model["prefilling"] = pfItems
+		}
+		raw, err := json.Marshal(map[string]any{
+			"active_models": map[string]any{
+				"models":                []map[string]any{model},
+				"total_active_requests": genCount + len(prefill),
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal activity JSON: %v", err)
+		}
+		return raw
+	}
+
+	setupLoopbackHandoff := func(t *testing.T, client *OMLXTelemetryClient, curNow *time.Time, setPayload func([]byte), variant string) int {
+		t.Helper()
+		pfC := OMLXPrefillEntry{RequestID: "req-c", Processed: 1000, Total: 16384}
+		pfD := OMLXPrefillEntry{RequestID: "req-d", Processed: 500, Total: 16384}
+		pfDAdv := OMLXPrefillEntry{RequestID: "req-d", Processed: 501, Total: 16384}
+
+		seq := [][]byte{
+			buildActivityJSON(2, 1000, []OMLXPrefillEntry{pfC, pfD}),
+			buildActivityJSON(1, 100, []OMLXPrefillEntry{pfC, pfD}),
+			buildActivityJSON(1, 105, []OMLXPrefillEntry{pfC, pfD}),
+			buildActivityJSON(1, 110, []OMLXPrefillEntry{pfC, pfD}),
+		}
+		switch variant {
+		case "cExitOnSecondZeroGenPollWithDAdvanceAndGen1":
+			seq = append(seq,
+				buildActivityJSON(0, 0, []OMLXPrefillEntry{pfC, pfD}),
+				buildActivityJSON(1, 0, []OMLXPrefillEntry{pfDAdv}),
+			)
+		case "cExitOnSecondZeroGenPollWithDAdvanceAndGen0":
+			seq = append(seq,
+				buildActivityJSON(0, 0, []OMLXPrefillEntry{pfC, pfD}),
+				buildActivityJSON(0, 0, []OMLXPrefillEntry{pfDAdv}),
+			)
+		case "cExitOnDropPollWithDAdvance":
+			seq = append(seq,
+				buildActivityJSON(1, 0, []OMLXPrefillEntry{pfDAdv}),
+			)
+		case "cAdvanceOnDropThenCExitWithDAdvance":
+			pfCAdv := OMLXPrefillEntry{RequestID: "req-c", Processed: 2000, Total: 16384}
+			seq = append(seq,
+				buildActivityJSON(0, 0, []OMLXPrefillEntry{pfCAdv, pfD}),
+				buildActivityJSON(1, 0, []OMLXPrefillEntry{pfDAdv}),
+			)
+		default:
+			t.Fatalf("unknown variant %q", variant)
+		}
+
+		for step, body := range seq {
+			*curNow = now.Add(time.Duration(step*10) * time.Second)
+			setPayload(body)
+			a := client.AssessHealth(context.Background())
+			if !a.Healthy || a.Stalled {
+				t.Fatalf("variant %s setup step %d false-stalled: %+v", variant, step, a)
+			}
+		}
+
+		client.detector.mu.Lock()
+		armed := client.detector.rolloverArmed
+		blocked := client.detector.handoffRearmBlocked
+		preRollover := client.detector.preRolloverTokens
+		cEntry := client.detector.lastPrefillProcessed["req-c"]
+		client.detector.mu.Unlock()
+		if armed || !blocked || preRollover != 110 || !cEntry.handedOff {
+			t.Fatalf("variant %s post-handoff state = (armed=%v blocked=%v preRollover=%d cHandedOff=%v), want (false, true, 110, true)",
+				variant, armed, blocked, preRollover, cEntry.handedOff)
+		}
+		return len(seq)
+	}
+
+	variants := []string{
+		"cExitOnSecondZeroGenPollWithDAdvanceAndGen1",
+		"cExitOnSecondZeroGenPollWithDAdvanceAndGen0",
+		"cExitOnDropPollWithDAdvance",
+		"cAdvanceOnDropThenCExitWithDAdvance",
+	}
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		for _, variant := range variants {
+			t.Run(fmt.Sprintf("id_less_1_11_21_31_replay_zero_rearms_4000s_%s_%s", variant, timeout), func(t *testing.T) {
+				t.Parallel()
+				client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+				startStep := setupLoopbackHandoff(t, client, curNow, setPayload, variant)
+
+				replayCycle := []uint64{1, 11, 21, 31}
+				rearms := 0
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 400; step++ {
+					elapsed := time.Duration((startStep+step)*10) * time.Second
+					*curNow = now.Add(elapsed)
+					tokens := replayCycle[step%len(replayCycle)]
+					setPayload(buildActivityJSON(1, tokens, nil))
+					a := client.AssessHealth(context.Background())
+					client.detector.mu.Lock()
+					if client.detector.rolloverArmed {
+						rearms++
+					}
+					client.detector.mu.Unlock()
+					if a.Stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !a.Stalled {
+						t.Fatalf("variant %s replay step %d (+%v, tokens=%d) cleared stall after %v", variant, step, elapsed, tokens, firstStall)
+					}
+				}
+				if rearms != 0 {
+					t.Fatalf("variant %s ID-less 1/11/21/31 replay had %d re-arms over 4000s, want 0", variant, rearms)
+				}
+				wantFirstStall := time.Duration((startStep+3)*10)*time.Second + timeout
+				if firstStall != wantFirstStall {
+					t.Fatalf("variant %s ID-less replay first stalled at %v, want %v", variant, firstStall, wantFirstStall)
+				}
+			})
+
+			t.Run(fmt.Sprintf("healthy_c_stays_healthy_and_clears_above_peak_%s_%s", variant, timeout), func(t *testing.T) {
+				t.Parallel()
+				client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+				startStep := setupLoopbackHandoff(t, client, curNow, setPayload, variant)
+
+				for i := range 12 {
+					elapsed := time.Duration((startStep+i)*10) * time.Second
+					*curNow = now.Add(elapsed)
+					tokens := uint64(1 + i*10)
+					setPayload(buildActivityJSON(1, tokens, nil))
+					a := client.AssessHealth(context.Background())
+					if !a.Healthy || a.Stalled || a.StallDuration != 0 {
+						t.Fatalf("variant %s healthy step %d (+%v, tokens=%d) false-stalled: %+v", variant, i, elapsed, tokens, a)
+					}
+				}
+				client.detector.mu.Lock()
+				armed := client.detector.rolloverArmed
+				blocked := client.detector.handoffRearmBlocked
+				client.detector.mu.Unlock()
+				if !armed || blocked {
+					t.Fatalf("variant %s after 111 > 110: (armed=%v blocked=%v), want (true, false)", variant, armed, blocked)
+				}
+			})
+		}
+	}
+}
+
+func TestOMLXStallDetectorHeadToTailMovePreservesPerIDPeak(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 1, 30, 0, 0, time.UTC)
+
+	build257JSON := func(headFirstID string, headFirstProc int64, p257InHead bool, p257Proc int64, tailZeroProc int64) []byte {
+		items := make([]map[string]any, 257)
+		if p257InHead {
+			items[0] = map[string]any{
+				"request_id": "pf-257",
+				"processed":  p257Proc,
+				"total":      8192,
+				"phase":      "prefill",
+			}
+			for i := 1; i < 256; i++ {
+				items[i] = map[string]any{
+					"request_id": fmt.Sprintf("pf-%03d", i+1),
+					"processed":  int64(100),
+					"total":      8192,
+					"phase":      "prefill",
+				}
+			}
+			items[256] = map[string]any{
+				"request_id": headFirstID,
+				"processed":  tailZeroProc,
+				"total":      8192,
+				"phase":      "prefill",
+			}
+		} else {
+			items[0] = map[string]any{
+				"request_id": headFirstID,
+				"processed":  headFirstProc,
+				"total":      8192,
+				"phase":      "prefill",
+			}
+			for i := 1; i < 256; i++ {
+				items[i] = map[string]any{
+					"request_id": fmt.Sprintf("pf-%03d", i+1),
+					"processed":  int64(100),
+					"total":      8192,
+					"phase":      "prefill",
+				}
+			}
+			items[256] = map[string]any{
+				"request_id": "pf-257",
+				"processed":  p257Proc,
+				"total":      8192,
+				"phase":      "prefill",
+			}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"active_models": map[string]any{
+				"models": []map[string]any{{
+					"id":         "Qwen3.5-9B-MLX-4bit",
+					"prefilling": items,
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal 257 prefill JSON: %v", err)
+		}
+		return raw
+	}
+
+	for _, timeout := range []time.Duration{30 * time.Second, defaultOMLXStallTimeout} {
+		for _, tc := range []struct {
+			name            string
+			tailDip         int64
+			headReentryProc int64
+		}{
+			{name: "standard_reentry", tailDip: 100, headReentryProc: 100},
+			{name: "tail_dip_99_reentry", tailDip: 99, headReentryProc: 100},
+			{name: "high_head_2000_reentry", tailDip: 100, headReentryProc: 2000},
+		} {
+			t.Run(fmt.Sprintf("loopback_head_1000_to_tail_crawl_stalls_%s_%s", tc.name, timeout), func(t *testing.T) {
+				t.Parallel()
+				client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+
+				// Step 0: #257 starts in tail at 100.
+				// Step 1: #257 moves into head at 1000 (recording peak 1000).
+				// Step 2: #257 returns to tail at 100 with #1 replaced ONLY on re-entry.
+				// Steps 3..18 (through 180s): #257 creeps 101 -> 102 -> ... -> 116 (< 1000).
+				firstStall := time.Duration(-1)
+				for step := 0; step <= 18; step++ {
+					elapsed := time.Duration(step*10) * time.Second
+					*curNow = now.Add(elapsed)
+					switch step {
+					case 0:
+						setPayload(build257JSON("pf-001", 100, false, 100, 100))
+					case 1:
+						setPayload(build257JSON("pf-001", 100, true, 1000, tc.tailDip))
+					default:
+						setPayload(build257JSON("pf-new", tc.headReentryProc, false, int64(100+step-2), 100))
+					}
+					a := client.AssessHealth(context.Background())
+					if a.Activity == nil || len(a.Activity.PrefillEntries) != maxOMLXPrefillEntries {
+						t.Fatalf("step %d exported PrefillEntries len mismatch: act=%v", step, a.Activity)
+					}
+					client.detector.mu.Lock()
+					trackedLen := len(client.detector.lastPrefillProcessed)
+					p257Entry, hasP257 := client.detector.lastPrefillProcessed["pf-257"]
+					client.detector.mu.Unlock()
+					if trackedLen > maxOMLXTrackedPrefillEntries {
+						t.Fatalf("step %d trackedPrefill len = %d, want <= %d", step, trackedLen, maxOMLXTrackedPrefillEntries)
+					}
+					if step >= 1 && (!hasP257 || p257Entry.maxProcessed != 1000) {
+						t.Fatalf("step %d pf-257 peak lost: has=%v entry=%+v", step, hasP257, p257Entry)
+					}
+					if a.Stalled && firstStall < 0 {
+						firstStall = elapsed
+					}
+					if firstStall >= 0 && !a.Stalled {
+						t.Fatalf("step %d (+%v) below-peak tail crawl cleared stall after %v", step, elapsed, firstStall)
+					}
+				}
+				wantStall := 10*time.Second + timeout
+				if firstStall != wantStall {
+					t.Fatalf("head-to-tail below-peak crawl (%s) first stalled at %v, want %v", tc.name, firstStall, wantStall)
+				}
+			})
+		}
+
+		t.Run(fmt.Sprintf("direct_go_head_1000_to_tail_crawl_stalls_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			detector := NewOMLXStallDetector(timeout)
+			buildDirect := func(headFirstID string, p257InHead bool, p257Proc int64) OMLXActivitySnapshot {
+				entries := make([]OMLXPrefillEntry, 257)
+				if p257InHead {
+					entries[0] = OMLXPrefillEntry{RequestID: "pf-257", Processed: p257Proc, Total: 8192, Phase: "prefill"}
+					for i := 1; i < 256; i++ {
+						entries[i] = OMLXPrefillEntry{RequestID: fmt.Sprintf("pf-%03d", i+1), Processed: 100, Total: 8192, Phase: "prefill"}
+					}
+					entries[256] = OMLXPrefillEntry{RequestID: headFirstID, Processed: 100, Total: 8192, Phase: "prefill"}
+				} else {
+					entries[0] = OMLXPrefillEntry{RequestID: headFirstID, Processed: 100, Total: 8192, Phase: "prefill"}
+					for i := 1; i < 256; i++ {
+						entries[i] = OMLXPrefillEntry{RequestID: fmt.Sprintf("pf-%03d", i+1), Processed: 100, Total: 8192, Phase: "prefill"}
+					}
+					entries[256] = OMLXPrefillEntry{RequestID: "pf-257", Processed: p257Proc, Total: 8192, Phase: "prefill"}
+				}
+				return OMLXActivitySnapshot{
+					ActiveRequests:     257,
+					PrefillingRequests: 257,
+					PrefillEntries:     entries,
+				}
+			}
+
+			firstStall := time.Duration(-1)
+			for step := 0; step <= 18; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				var snap OMLXActivitySnapshot
+				switch step {
+				case 0:
+					snap = buildDirect("pf-001", false, 100)
+				case 1:
+					snap = buildDirect("pf-001", true, 1000)
+				default:
+					snap = buildDirect("pf-new", false, int64(100+step-2))
+				}
+				stalled, _ := detector.Observe(snap, now.Add(elapsed))
+				if stalled && firstStall < 0 {
+					firstStall = elapsed
+				}
+				if firstStall >= 0 && !stalled {
+					t.Fatalf("direct step %d (+%v) cleared stall after %v", step, elapsed, firstStall)
+				}
+			}
+			wantStall := 10*time.Second + timeout
+			if firstStall != wantStall {
+				t.Fatalf("direct head-to-tail crawl first stalled at %v, want %v", firstStall, wantStall)
+			}
+		})
+
+		t.Run(fmt.Sprintf("genuinely_exceeding_1000_in_tail_stays_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				*curNow = now.Add(elapsed)
+				switch step {
+				case 0:
+					setPayload(build257JSON("pf-001", 100, false, 100, 100))
+				case 1:
+					setPayload(build257JSON("pf-001", 100, true, 1000, 100))
+				case 2:
+					setPayload(build257JSON("pf-new", 100, false, 1000, 100))
+				default:
+					setPayload(build257JSON("pf-new", 100, false, int64(1000+step-2), 100))
+				}
+				a := client.AssessHealth(context.Background())
+				if !a.Healthy || a.Stalled {
+					t.Fatalf("exceeding-1000 step %d (+%v) false-stalled: %+v", step, elapsed, a)
+				}
+			}
+		})
+
+		t.Run(fmt.Sprintf("normal_rotating_head_1000_to_10_advancing_257_stays_healthy_%s", timeout), func(t *testing.T) {
+			t.Parallel()
+			client, curNow, setPayload := newLoopbackOMLXTestClient(t, timeout, now)
+			for step := 0; step <= 12; step++ {
+				elapsed := time.Duration(step*10) * time.Second
+				*curNow = now.Add(elapsed)
+				headID := fmt.Sprintf("r%d", (step%3)+1)
+				headProc := int64(1000)
+				if step >= 3 {
+					headProc = 10
+				}
+				setPayload(build257JSON(headID, headProc, false, int64(100+step), 100))
+				a := client.AssessHealth(context.Background())
+				if !a.Healthy || a.Stalled || a.StallDuration != 0 {
+					t.Fatalf("rotating-head step %d (+%v) false-stalled: %+v", step, elapsed, a)
+				}
+			}
+		})
+	}
+
+	t.Run("bounded_detector_state_for_10000_ids", func(t *testing.T) {
+		t.Parallel()
+		detector := NewOMLXStallDetector(30 * time.Second)
+		entries := make([]OMLXPrefillEntry, 10000)
+		for i := range entries {
+			entries[i] = OMLXPrefillEntry{
+				RequestID: fmt.Sprintf("bulk-%05d", i),
+				Processed: 100,
+				Total:     8192,
+				Phase:     "prefill",
+			}
+		}
+		for step := 0; step <= 4; step++ {
+			entries[9999].Processed = int64(100 + step*10)
+			stalled, dur := detector.Observe(OMLXActivitySnapshot{
+				ActiveRequests:     len(entries),
+				PrefillingRequests: len(entries),
+				PrefillEntries:     entries,
+			}, now.Add(time.Duration(step*10)*time.Second))
+			if stalled || dur != 0 {
+				t.Fatalf("10k step %d false-stalled: (%v, %v)", step, stalled, dur)
+			}
+			if len(detector.lastPrefillProcessed) > maxOMLXTrackedPrefillEntries {
+				t.Fatalf("10k step %d trackedPrefill = %d, want <= %d", step, len(detector.lastPrefillProcessed), maxOMLXTrackedPrefillEntries)
+			}
+			if len(detector.overflowPrefillPeaks) > maxOMLXOverflowPrefillSets || len(detector.overflowPrefillTailPeaks) > maxOMLXOverflowPrefillSets {
+				t.Fatalf("10k step %d overflow maps exceeded cap %d: all=%d tail=%d",
+					step, maxOMLXOverflowPrefillSets, len(detector.overflowPrefillPeaks), len(detector.overflowPrefillTailPeaks))
+			}
+		}
+	})
 }
