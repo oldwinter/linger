@@ -17,6 +17,7 @@ import { EventBus, ModuleHost } from "./modules.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import {
   buildV2HealthProbes,
+  createApplyLocalmodelsHook,
   resolveActiveDaemonExecutable,
   resolveColdStartDaemonLaunch,
   resolveEffectiveAppVersion,
@@ -876,5 +877,150 @@ describe("effective bundle release & daemon fallback (WHI-1913)", () => {
         readBundledDaemonExecutable: async () => "/home/store/backend/daemon",
       }),
     ).toBe(path.resolve("/override/daemon"));
+  });
+});
+
+describe("createApplyLocalmodelsHook", () => {
+  const makeLocalmodelsRelease = (version: string): LocalReleaseDescriptor => {
+    const base = mkRelease(version, "abc123");
+    return {
+      ...base,
+      modules: {
+        ...base.modules,
+        localmodels: {
+          artifactId: "lm-kit-2",
+          originAppVersion: version,
+          sha256: "b".repeat(64),
+          path: "store/localmodels/lm-kit-2",
+          version: "0.1.2",
+        },
+      },
+    };
+  };
+
+  it("cancels before dispatching applyUnifiedLocalmodels when aborted during waitUntilReady", async () => {
+    let waitStarted!: () => void;
+    const waitStartedPromise = new Promise<void>((resolve) => {
+      waitStarted = resolve;
+    });
+    const waitUntilReady = vi.fn(
+      (_timeoutMs?: number, signal?: AbortSignal) =>
+        new Promise<boolean>((resolve) => {
+          waitStarted();
+          if (signal?.aborted) {
+            resolve(false);
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(false), {
+            once: true,
+          });
+        }),
+    );
+    const applyUnifiedLocalmodels = vi.fn(async () => ({
+      ok: true,
+      version: "0.1.2",
+    }));
+    const hook = createApplyLocalmodelsHook({
+      bundleStore: {
+        readSignedManifestSnapshot: vi.fn(async () => ({
+          rawBytes: Buffer.from('{"schema":3}'),
+          signature: "sig-v2",
+        })),
+        localmodelsArchivePath: (_mod, id) => `/archives/${id}.tar.gz`,
+      },
+      daemon: {
+        waitUntilReady,
+        applyUnifiedLocalmodels,
+      },
+      target: "darwin-arm64",
+    });
+
+    const controller = new AbortController();
+    let canceled = false;
+    const pending = hook(makeLocalmodelsRelease("2.0.0"), {
+      shouldCancel: () => canceled,
+      signal: controller.signal,
+    });
+    await waitStartedPromise;
+
+    canceled = true;
+    controller.abort();
+
+    expect(await pending).toEqual({
+      ok: false,
+      canceled: true,
+      errorCode: "canceled",
+    });
+    expect(waitUntilReady).toHaveBeenCalledOnce();
+    expect(applyUnifiedLocalmodels).not.toHaveBeenCalled();
+  });
+
+  it("cancels before dispatching applyUnifiedLocalmodels when shouldCancel turns true right after waitUntilReady resolves", async () => {
+    let canceled = false;
+    const applyUnifiedLocalmodels = vi.fn(async () => ({
+      ok: true,
+      version: "0.1.2",
+    }));
+    const hook = createApplyLocalmodelsHook({
+      bundleStore: {
+        readSignedManifestSnapshot: vi.fn(async () => ({
+          rawBytes: Buffer.from('{"schema":3}'),
+          signature: "sig-v2",
+        })),
+        localmodelsArchivePath: (_mod, id) => `/archives/${id}.tar.gz`,
+      },
+      daemon: {
+        waitUntilReady: vi.fn(async () => {
+          canceled = true;
+          return true;
+        }),
+        applyUnifiedLocalmodels,
+      },
+      target: "darwin-arm64",
+    });
+
+    expect(
+      await hook(makeLocalmodelsRelease("2.0.0"), {
+        shouldCancel: () => canceled,
+      }),
+    ).toEqual({
+      ok: false,
+      canceled: true,
+      errorCode: "canceled",
+    });
+    expect(applyUnifiedLocalmodels).not.toHaveBeenCalled();
+  });
+
+  it("dispatches applyUnifiedLocalmodels when not canceled", async () => {
+    const applyUnifiedLocalmodels = vi.fn(async () => ({
+      ok: true,
+      version: "0.1.2",
+    }));
+    const hook = createApplyLocalmodelsHook({
+      bundleStore: {
+        readSignedManifestSnapshot: vi.fn(async () => ({
+          rawBytes: Buffer.from('{"schema":3}'),
+          signature: "sig-v2",
+        })),
+        localmodelsArchivePath: (_mod, id) => `/archives/${id}.tar.gz`,
+      },
+      daemon: {
+        waitUntilReady: vi.fn(async () => true),
+        applyUnifiedLocalmodels,
+      },
+      target: "darwin-arm64",
+    });
+
+    expect(
+      await hook(makeLocalmodelsRelease("2.0.0"), {
+        shouldCancel: () => false,
+      }),
+    ).toEqual({ ok: true, version: "0.1.2" });
+    expect(applyUnifiedLocalmodels).toHaveBeenCalledWith({
+      appManifestRaw: '{"schema":3}',
+      appManifestSignature: "sig-v2",
+      target: "darwin-arm64",
+      kitArchivePath: "/archives/lm-kit-2.tar.gz",
+    });
   });
 });

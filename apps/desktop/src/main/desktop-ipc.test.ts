@@ -214,6 +214,7 @@ const fixture = async (
       completedUpdate = undefined;
     }),
     waitForStaging: vi.fn(async () => {}),
+    waitForPureLocalmodelsApply: vi.fn(async () => {}),
   };
   const diagnostics = {
     ...stubModule("Diagnostics"),
@@ -3110,6 +3111,56 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       expect.objectContaining({ kind: "failed" }),
     );
     expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    await f.host.stop("quit");
+  });
+
+  it("serializes post-source-switch recheck behind an in-flight pure-localmodels apply so bundleUpdater observes post-commit current.json", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let currentAppVersion = "1.0.0";
+    let releasePureLocalmodelsApply!: () => void;
+    const pureLocalmodelsGate = new Promise<void>((resolve) => {
+      releasePureLocalmodelsApply = resolve;
+    });
+    f.orchestrator.waitForPureLocalmodelsApply.mockImplementation(
+      () => pureLocalmodelsGate,
+    );
+
+    const observedAtCheck: Array<{ channel: string; appVersion: string }> = [];
+    f.bundleUpdater.check.mockImplementation(async () => {
+      observedAtCheck.push({
+        channel: f.host.ctx.config.get().updateChannel ?? "stable",
+        appVersion: currentAppVersion,
+      });
+    });
+
+    // Switch source while pure-localmodels apply is finishing its commit.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(1);
+    expect(f.orchestrator.waitForPureLocalmodelsApply).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    // A second source switch supersedes the first while still waiting.
+    await f.invoke(IPC.updateSetChannel, SERVER, "latest");
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(2);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    // Pure-localmodels commits 2.0.0 and settles -> only the final channel checks, observing 2.0.0.
+    currentAppVersion = "2.0.0";
+    releasePureLocalmodelsApply();
+
+    await vi.waitFor(() => expect(observedAtCheck.length).toBe(1));
+    expect(observedAtCheck).toEqual([
+      { channel: "latest", appVersion: "2.0.0" },
+    ]);
+    expect(f.updater.check).not.toHaveBeenCalled();
 
     await f.host.stop("quit");
   });

@@ -1050,11 +1050,18 @@ export class DesktopIpcModule implements Module {
       const isCurrent = (): boolean =>
         !stopped && seq === sourceChangeSeq && checkSeq === updateCheckSeq;
       if (!isCurrent()) return;
-      void checkDesktopUpdates({
-        updater,
-        ...(localMode ? { bundleUpdater } : {}),
-        shouldContinue: isCurrent,
-      }).catch((error) => {
+      const runRecheck = async (): Promise<void> => {
+        if (localMode && orchestrator?.waitForPureLocalmodelsApply) {
+          await orchestrator.waitForPureLocalmodelsApply();
+          if (!isCurrent()) return;
+        }
+        await checkDesktopUpdates({
+          updater,
+          ...(localMode ? { bundleUpdater } : {}),
+          shouldContinue: isCurrent,
+        });
+      };
+      void runRecheck().catch((error) => {
         if (!isCurrent()) return;
         const sanitized = sanitizeErrorForRenderer(error);
         ctx.log.warn("ipc.update_source_recheck_failed", {

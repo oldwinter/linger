@@ -21,6 +21,7 @@ import {
 import { mergeDesktopUpdateState } from "./update-state.js";
 import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { readRollbackHistory } from "./v2-rollback-history.js";
+import { createApplyLocalmodelsHook } from "./v2-runtime-helpers.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 
 const tempDirs: string[] = [];
@@ -6262,6 +6263,450 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       expect(await autoApplyPromise).toBe(false);
       expect(orch.state()).toMatchObject({ kind: "ready", version: "2.1.0" });
       expect(restartedVersions).toEqual(["2.0.0"]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("cancels pure-localmodels hot-swap before RPC dispatch when source switches while waiting for daemon readiness", async () => {
+    const home = await makeTempDir("linger-orch-lm-prerpc-switch-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let liveDaemonVersion = "1.0.0";
+    let waitEntered!: () => void;
+    const waitEnteredPromise = new Promise<void>((resolve) => {
+      waitEntered = resolve;
+    });
+    const waitUntilReady = vi.fn(
+      (_timeoutMs?: number, signal?: AbortSignal) =>
+        new Promise<boolean>((resolve) => {
+          waitEntered();
+          if (signal?.aborted) {
+            resolve(false);
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(false), {
+            once: true,
+          });
+        }),
+    );
+    const applyUnifiedLocalmodels = vi.fn(async () => {
+      liveDaemonVersion = "2.0.0";
+      return { ok: true, version: "0.1.2" };
+    });
+    const failedEvents: Array<{ version: string; reason: string }> = [];
+    bus.on("release.localmodels_failed", (version, reason) => {
+      failedEvents.push({ version, reason });
+    });
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      applyLocalmodels: createApplyLocalmodelsHook({
+        bundleStore: store,
+        daemon: { waitUntilReady, applyUnifiedLocalmodels },
+        target: "darwin-arm64",
+      }),
+      restartServices: async () => {},
+      buildHealthProbes: () => [],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeLmRelease = (
+        version: string,
+        lmChar: string,
+      ): LocalReleaseDescriptor => {
+        const base = makeRelease(version, { web: "1", backend: "1" });
+        return {
+          ...base,
+          modules: {
+            ...base.modules,
+            localmodels: {
+              artifactId: `localmodels-${lmChar}`,
+              originAppVersion: version,
+              sha256: lmChar.repeat(64),
+              path: `store/localmodels/localmodels-${lmChar}`,
+              version: `0.1.${lmChar}`,
+            },
+          },
+        };
+      };
+
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(makeLmRelease("2.0.0", "2"));
+      await store.writeSignedManifestSnapshot(
+        "2.0.0",
+        Buffer.from('{"schema":3}'),
+        "sig-2.0.0",
+      );
+
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let applyPromise!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise = origApplyStaged(opts);
+        return applyPromise;
+      });
+
+      await orch.onBundleStaged("2.0.0");
+      await waitEnteredPromise;
+
+      const updateEventsAfterSwitch: string[] = [];
+      bus.on("update.changed", (kind) => updateEventsAfterSwitch.push(kind));
+
+      // Source switches while waiting for daemon readiness before RPC dispatch.
+      orch.resetPendingUpdates();
+
+      expect(await applyPromise).toBe(false);
+      await orch.waitForPureLocalmodelsApply();
+
+      expect(applyUnifiedLocalmodels).not.toHaveBeenCalled();
+      expect(liveDaemonVersion).toBe("1.0.0");
+      expect((await store.readCurrent())?.appVersion).toBe("1.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(failedEvents).toEqual([]);
+      expect(updateEventsAfterSwitch).toEqual([]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("commits current.json without split-brain when source switches mid-RPC during pure-localmodels hot-swap, while aborting no-op switches", async () => {
+    const home = await makeTempDir("linger-orch-lm-midrpc-switch-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let liveDaemonVersion = "1.0.0";
+    let rpcEntered!: () => void;
+    let waitRpcEntered = new Promise<void>((resolve) => {
+      rpcEntered = resolve;
+    });
+    let resolveRpc!: (outcome: {
+      readonly ok: boolean;
+      readonly version?: string;
+      readonly noOp?: boolean;
+    }) => void;
+
+    const applyLocalmodels = vi.fn(async (rel: LocalReleaseDescriptor) => {
+      rpcEntered();
+      const outcome = await new Promise<{
+        readonly ok: boolean;
+        readonly version?: string;
+        readonly noOp?: boolean;
+      }>((resolve) => {
+        resolveRpc = resolve;
+      });
+      if (outcome.ok && !outcome.noOp) {
+        liveDaemonVersion = rel.appVersion;
+      }
+      return outcome;
+    });
+
+    const committedVersions: string[] = [];
+    bus.on("release.committed", (version) => committedVersions.push(version));
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      applyLocalmodels,
+      restartServices: async () => {},
+      buildHealthProbes: () => [],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeLmRelease = (
+        version: string,
+        lmChar: string,
+      ): LocalReleaseDescriptor => {
+        const base = makeRelease(version, { web: "1", backend: "1" });
+        return {
+          ...base,
+          modules: {
+            ...base.modules,
+            localmodels: {
+              artifactId: `localmodels-${lmChar}`,
+              originAppVersion: version,
+              sha256: lmChar.repeat(64),
+              path: `store/localmodels/localmodels-${lmChar}`,
+              version: `0.1.${lmChar}`,
+            },
+          },
+        };
+      };
+
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      // Case 1: Live hot-swap RPC succeeds after source switch -> current.json commits 2.0.0.
+      await store.writeReleaseDescriptor(makeLmRelease("2.0.0", "2"));
+      const origApplyStaged = orch.applyStaged.bind(orch);
+      let applyPromise1!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise1 = origApplyStaged(opts);
+        return applyPromise1;
+      });
+
+      await orch.onBundleStaged("2.0.0");
+      await waitRpcEntered;
+
+      const updateEventsAfterSwitch: string[] = [];
+      bus.on("update.changed", (kind) => updateEventsAfterSwitch.push(kind));
+
+      // Switch update source while RPC is in flight.
+      orch.resetPendingUpdates();
+
+      let postSwitchCurrentVersion: string | undefined;
+      const waitPostCommit = orch
+        .waitForPureLocalmodelsApply()
+        .then(async () => {
+          postSwitchCurrentVersion = (await store.readCurrent())?.appVersion;
+        });
+
+      resolveRpc({ ok: true, version: "0.1.2" });
+
+      expect(await applyPromise1).toBe(true);
+      await waitPostCommit;
+
+      expect(liveDaemonVersion).toBe("2.0.0");
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+      expect(postSwitchCurrentVersion).toBe("2.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(committedVersions).toEqual(["2.0.0"]);
+      expect(updateEventsAfterSwitch).toEqual([]);
+
+      // Case 2: No-op RPC after source switch (daemon unchanged) -> aborts without advancing current.json.
+      waitRpcEntered = new Promise<void>((resolve) => {
+        rpcEntered = resolve;
+      });
+      await store.writeReleaseDescriptor(makeLmRelease("2.1.0", "3"));
+      let applyPromise2!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyPromise2 = origApplyStaged(opts);
+        return applyPromise2;
+      });
+
+      await orch.onBundleStaged("2.1.0");
+      await waitRpcEntered;
+
+      orch.resetPendingUpdates();
+      resolveRpc({ ok: true, version: "0.1.3", noOp: true });
+
+      expect(await applyPromise2).toBe(false);
+      await orch.waitForPureLocalmodelsApply();
+
+      expect(liveDaemonVersion).toBe("2.0.0");
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+      expect(committedVersions).toEqual(["2.0.0"]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("commits current.json when source switches post-RPC/pre-commit, while preserving unresolved manual-recovery pending.json", async () => {
+    const home = await makeTempDir("linger-orch-lm-postrpc-switch-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const bus = new EventBus();
+
+    let liveDaemonVersion = "1.0.0";
+    const applyLocalmodels = vi.fn(async (rel: LocalReleaseDescriptor) => {
+      liveDaemonVersion = rel.appVersion;
+      return {
+        ok: true,
+        version: rel.modules.localmodels?.version ?? rel.appVersion,
+      };
+    });
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      applyLocalmodels,
+      restartServices: async () => {},
+      buildHealthProbes: () => [],
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json"), {
+          autoInstallUpdatesWhenIdle: false,
+        }),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      const makeLmRelease = (
+        version: string,
+        lmChar: string,
+      ): LocalReleaseDescriptor => {
+        const base = makeRelease(version, { web: "1", backend: "1" });
+        return {
+          ...base,
+          modules: {
+            ...base.modules,
+            localmodels: {
+              artifactId: `localmodels-${lmChar}`,
+              originAppVersion: version,
+              sha256: lmChar.repeat(64),
+              path: `store/localmodels/localmodels-${lmChar}`,
+              version: `0.1.${lmChar}`,
+            },
+          },
+        };
+      };
+
+      await store.writeReleaseDescriptor(makeLmRelease("1.0.0", "1"));
+      await store.beginPending({
+        appVersion: "1.0.0",
+        releaseFile: "releases/1.0.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      const origApplyStaged = orch.applyStaged.bind(orch);
+
+      // Subcase A: Source switches during the await right before beginPending.
+      await store.writeReleaseDescriptor(makeLmRelease("2.0.0", "2"));
+      let applyA!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyA = origApplyStaged(opts);
+        return applyA;
+      });
+      const origBeginPending = store.beginPending.bind(store);
+      vi.spyOn(store, "beginPending").mockImplementationOnce(async (ptr) => {
+        orch.resetPendingUpdates();
+        return origBeginPending(ptr);
+      });
+
+      await orch.onBundleStaged("2.0.0");
+      expect(await applyA).toBe(true);
+      expect(liveDaemonVersion).toBe("2.0.0");
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.0");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      // Subcase B: Source switches right after beginPending, right before commitPending.
+      await store.writeReleaseDescriptor(makeLmRelease("2.0.1", "3"));
+      let applyB!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyB = origApplyStaged(opts);
+        return applyB;
+      });
+      vi.spyOn(store, "beginPending").mockImplementationOnce(async (ptr) => {
+        await origBeginPending(ptr);
+        orch.resetPendingUpdates();
+      });
+
+      await orch.onBundleStaged("2.0.1");
+      expect(await applyB).toBe(true);
+      expect(liveDaemonVersion).toBe("2.0.1");
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.1");
+      expect(await store.readPending()).toBeUndefined();
+      expect(orch.state()).toEqual({ kind: "idle" });
+
+      // Subcase C: Source switches post-RPC while an unresolved manual-recovery
+      // pending.json exists on disk -> must refuse to overwrite pending.json.
+      await store.writeReleaseDescriptor(makeLmRelease("2.0.2", "4"));
+      let applyC!: Promise<boolean>;
+      vi.spyOn(orch, "applyStaged").mockImplementationOnce((opts) => {
+        applyC = origApplyStaged(opts);
+        return applyC;
+      });
+      const origClearLmFailure = store.clearLocalmodelsFailure.bind(store);
+      vi.spyOn(store, "clearLocalmodelsFailure").mockImplementationOnce(
+        async (v, s) => {
+          await origClearLmFailure(v, s);
+          await store.enableUpgradeWriteFence("9.9.9");
+          await origBeginPending({
+            appVersion: "9.9.9",
+            releaseFile: "releases/9.9.9/release.json",
+            updatedAt: new Date().toISOString(),
+            dbBackupFile: "backups/pre-9.9.9.dump",
+          });
+          orch.resetPendingUpdates();
+        },
+      );
+
+      await orch.onBundleStaged("2.0.2");
+      expect(await applyC).toBe(false);
+      expect((await store.readCurrent())?.appVersion).toBe("2.0.1");
+      expect(await store.readPending()).toMatchObject({
+        appVersion: "9.9.9",
+        dbBackupFile: "backups/pre-9.9.9.dump",
+      });
+      expect(orch.state()).toEqual({ kind: "idle" });
     } finally {
       await host.stop("quit");
     }

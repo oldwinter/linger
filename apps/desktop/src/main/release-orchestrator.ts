@@ -38,9 +38,17 @@ export interface LocalmodelsApplyOutcome {
   readonly version?: string;
   readonly previousVersion?: string;
   readonly noOp?: boolean;
+  readonly canceled?: boolean;
   readonly rolledBack?: boolean;
   readonly errorCode?: string;
   readonly error?: string;
+}
+
+export interface LocalmodelsApplyOptions {
+  /** Returns true when this apply is superseded or shutting down before RPC dispatch. */
+  readonly shouldCancel?: () => boolean;
+  /** Aborted when this apply is superseded or shutting down before RPC dispatch. */
+  readonly signal?: AbortSignal;
 }
 
 export interface RollbackNotice {
@@ -135,6 +143,7 @@ export interface ReleaseOrchestratorHooks {
   /** Delegates localmodels kit hot-swapping to the Go computer daemon. */
   readonly applyLocalmodels?: (
     release: LocalReleaseDescriptor,
+    options?: LocalmodelsApplyOptions,
   ) => Promise<LocalmodelsApplyOutcome>;
   readonly buildHealthProbes: (
     release: LocalReleaseDescriptor | undefined,
@@ -353,6 +362,8 @@ export class ReleaseOrchestratorModule implements Module {
   #deferredPromotePromise: Promise<void> | undefined;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
+  #pureLocalmodelsApplyingPromise: Promise<void> | undefined;
+  #localmodelsPreRpcAbort: AbortController | undefined;
   #localmodelsPostCommitPromise: Promise<void> | undefined;
   #recoveryPromise: Promise<boolean> | undefined;
   #recoveryCommitted = false;
@@ -455,6 +466,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#waitApplyEpoch += 1;
     this.#stagingSeq += 1;
     this.#deferredStagedVersion = undefined;
+    this.#localmodelsPreRpcAbort?.abort();
     if (this.#isIrrevocableTransition()) return;
     this.#clearCooldownTimer();
     this.#clearIdleDebounceTimer();
@@ -473,6 +485,18 @@ export class ReleaseOrchestratorModule implements Module {
       const pending = this.#deferredPromotePromise ?? this.#stagingPromise;
       await pending?.catch(() => undefined);
     }
+  }
+
+  /**
+   * Waits for an in-flight pure-`localmodels` apply to either cancel before
+   * RPC dispatch or finish committing `current.json` after a live hot-swap so
+   * subsequent update checks observe consistent on-disk state.
+   */
+  waitForPureLocalmodelsApply(): Promise<void> {
+    return (
+      this.#pureLocalmodelsApplyingPromise?.catch(() => undefined) ??
+      Promise.resolve()
+    );
   }
 
   #discardStagedCandidate(appVersion: string, reason: string): void {
@@ -659,6 +683,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
     }
     this.#shutdownController.abort();
+    this.#localmodelsPreRpcAbort?.abort();
     const active: Promise<unknown>[] = [
       this.#applyingPromise,
       this.#recoveryPromise,
@@ -2294,7 +2319,38 @@ export class ReleaseOrchestratorModule implements Module {
     }
   }
 
-  async #applyPureLocalmodelsRelease(
+  #applyPureLocalmodelsRelease(
+    store: BundleStoreModule,
+    next: LocalReleaseDescriptor,
+    sourceEpoch: number,
+    onEnteredApplying: () => void,
+    preAcquired?: {
+      readonly release: LocalReleaseDescriptor;
+      readonly releaseApplying: () => void;
+    },
+  ): Promise<boolean> {
+    const run = this.#applyPureLocalmodelsReleaseInner(
+      store,
+      next,
+      sourceEpoch,
+      onEnteredApplying,
+      preAcquired,
+    );
+    const tracked = run
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.#pureLocalmodelsApplyingPromise === tracked) {
+          this.#pureLocalmodelsApplyingPromise = undefined;
+        }
+      });
+    this.#pureLocalmodelsApplyingPromise = tracked;
+    return run;
+  }
+
+  async #applyPureLocalmodelsReleaseInner(
     store: BundleStoreModule,
     next: LocalReleaseDescriptor,
     sourceEpoch: number,
@@ -2312,6 +2368,7 @@ export class ReleaseOrchestratorModule implements Module {
     let releaseApplying: (() => void) | undefined =
       preAcquired?.releaseApplying;
     let enteredApplying = false;
+    let preRpcAbort: AbortController | undefined;
 
     try {
       if (isStale()) return false;
@@ -2397,26 +2454,36 @@ export class ReleaseOrchestratorModule implements Module {
       const lmVersion = lmEntry?.version ?? version;
       const lmSha = lmEntry?.sha256 ?? "";
 
+      if (isStale()) return false;
+
       onEnteredApplying();
       enteredApplying = true;
       this.#setState({ kind: "applying", version, diff: freshDiff });
+      preRpcAbort = new AbortController();
+      this.#localmodelsPreRpcAbort = preRpcAbort;
       let outcome: LocalmodelsApplyOutcome;
       let pendingWritten = false;
       try {
-        outcome = await this.#hooks.applyLocalmodels(activeRelease);
+        outcome = await this.#hooks.applyLocalmodels(activeRelease, {
+          shouldCancel: isStale,
+          signal: preRpcAbort.signal,
+        });
       } catch (error) {
         outcome = {
           ok: false,
           errorCode: "apply_exception",
           error: error instanceof Error ? error.message : String(error),
         };
-      }
-
-      if (isStale()) {
-        return false;
+      } finally {
+        if (this.#localmodelsPreRpcAbort === preRpcAbort) {
+          this.#localmodelsPreRpcAbort = undefined;
+        }
       }
 
       if (!outcome.ok) {
+        if (isStale()) {
+          return false;
+        }
         const reason =
           outcome.error ?? outcome.errorCode ?? "localmodels swap failed";
         ctx.log.warn("release_orchestrator.localmodels_hot_swap_failed", {
@@ -2426,7 +2493,11 @@ export class ReleaseOrchestratorModule implements Module {
           rolledBack: Boolean(outcome.rolledBack),
           error: reason,
         });
-        if (lmSha && !isNonPenalizedLocalmodelsError(outcome.errorCode)) {
+        if (
+          lmSha &&
+          !outcome.canceled &&
+          !isNonPenalizedLocalmodelsError(outcome.errorCode)
+        ) {
           await store
             .recordLocalmodelsFailure({
               version: lmVersion,
@@ -2443,20 +2514,34 @@ export class ReleaseOrchestratorModule implements Module {
         return false;
       }
 
+      // Once the daemon hot-swap RPC mutates the live runtime (`noOp !== true`),
+      // commit `current.json` even across a source switch so disk state stays
+      // aligned with the running kit while still honoring shutdown and manual
+      // recovery guards.
+      const liveMutated = outcome.noOp !== true;
+      const shouldAbortCommit = (): boolean =>
+        liveMutated ? this.#shuttingDown : isStale();
+
+      if (shouldAbortCommit()) {
+        return false;
+      }
+
       if (lmSha) {
         await store
           .clearLocalmodelsFailure(lmVersion, lmSha)
           .catch(() => undefined);
       }
-      if (isStale()) return false;
+      if (shouldAbortCommit()) return false;
 
       try {
         const postApplyManualRecovery =
           await this.#hasUnresolvedManualRecovery(store);
-        if (isStale()) return false;
+        if (shouldAbortCommit()) return false;
         if (postApplyManualRecovery) {
-          this.#clearCandidateState(version);
-          this.#discardStagedCandidate(version, "manual_recovery_required");
+          if (!isStale()) {
+            this.#clearCandidateState(version);
+            this.#discardStagedCandidate(version, "manual_recovery_required");
+          }
           return false;
         }
 
@@ -2466,7 +2551,7 @@ export class ReleaseOrchestratorModule implements Module {
           updatedAt: new Date().toISOString(),
         });
         pendingWritten = true;
-        if (isStale()) {
+        if (shouldAbortCommit()) {
           await this.#clearLocalmodelsPendingIfSafe(store, version);
           pendingWritten = false;
           return false;
@@ -2495,20 +2580,33 @@ export class ReleaseOrchestratorModule implements Module {
         return false;
       }
 
-      this.#stagedVersion = undefined;
-      this.#rollbackNotice = undefined;
-      this.#state = { kind: "idle" };
+      const sourceSwitched = sourceEpoch !== this.#sourceEpoch;
+      if (this.#stagedVersion === version) {
+        this.#stagedVersion = undefined;
+      }
+      if (!sourceSwitched) {
+        this.#rollbackNotice = undefined;
+      }
+      if (this.#state.kind === "applying" && this.#state.version === version) {
+        this.#state = { kind: "idle" };
+      }
       ctx.log.info("release_orchestrator.localmodels_committed", {
         appVersion: version,
         localmodelsVersion: outcome.version ?? lmVersion,
         previousAppVersion: latestCurrent?.appVersion,
         noOp: Boolean(outcome.noOp),
+        ...(sourceSwitched ? { reconciledAfterSourceSwitch: true } : {}),
       });
       ctx.bus.emit("release.committed", version);
-      ctx.bus.emit("update.changed", "idle");
+      if (!sourceSwitched) {
+        ctx.bus.emit("update.changed", "idle");
+      }
       void store.gc().catch(() => undefined);
       return true;
     } finally {
+      if (preRpcAbort && this.#localmodelsPreRpcAbort === preRpcAbort) {
+        this.#localmodelsPreRpcAbort = undefined;
+      }
       if (
         enteredApplying &&
         this.#state.kind === "applying" &&
@@ -2517,7 +2615,11 @@ export class ReleaseOrchestratorModule implements Module {
         if (this.#stagedVersion === version) {
           this.#stagedVersion = undefined;
         }
-        this.#setState({ kind: "idle" });
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#setState({ kind: "idle" });
+        } else {
+          this.#state = { kind: "idle" };
+        }
       }
       releaseApplying?.();
     }
@@ -2537,7 +2639,10 @@ export class ReleaseOrchestratorModule implements Module {
 
     let outcome: LocalmodelsApplyOutcome;
     try {
-      outcome = await applyLocalmodels(committed);
+      outcome = await applyLocalmodels(committed, {
+        shouldCancel: () => this.#shuttingDown,
+        signal: this.#shutdownController.signal,
+      });
     } catch (error) {
       outcome = {
         ok: false,
