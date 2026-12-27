@@ -23,7 +23,6 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { wikiMessages as m } from "./wiki.messages";
 import { profileReviewCardsMessages } from "../review-cards/profile-review-cards.messages";
-import { reviewSelectionStorageKey } from "../review-cards/profile-review-cards";
 
 const markdown = "# Casey example\n\nA paragraph.\n";
 
@@ -242,11 +241,8 @@ describe("WikiPageActionsMenu", () => {
     expect(onExport).not.toHaveBeenCalled();
   });
 
-  it("stores a selected Wiki passage before opening review cards", () => {
+  it("omits the retired review-cards menu item while keeping Wiki page actions available", () => {
     const runtime = createDocumentTestRuntime();
-    vi.spyOn(window, "getSelection").mockReturnValue({
-      toString: () => "selected passage",
-    } as Selection);
     render(
       <MemoryRouter>
         <TeamHubRuntimeProvider runtime={runtime}>
@@ -262,24 +258,20 @@ describe("WikiPageActionsMenu", () => {
       </MemoryRouter>,
     );
     openMenu();
-    fireEvent.click(
-      screen.getByRole("menuitem", {
+    expect(
+      screen.queryByRole("menuitem", {
         name: translate(profileReviewCardsMessages.createFromSelection),
       }),
-    );
-
+    ).toBeNull();
     expect(
-      JSON.parse(
-        window.sessionStorage.getItem(
-          reviewSelectionStorageKey("tenant-northstar"),
-        ) ?? "null",
-      ),
-    ).toEqual({
-      documentId: "document-wiki",
-      excerpt: "selected passage",
-      revision: "revision-7",
-      title: "Casey Wiki",
-    });
-    expect(screen.queryByRole("menu")).toBeNull();
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    ).toBeVisible();
   });
 });

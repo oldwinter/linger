@@ -1,4 +1,5 @@
-import type { ComponentType } from "react";
+import { createElement, type ComponentType } from "react";
+import { Navigate, useParams } from "react-router";
 
 import { createCoreModuleRouteComponent } from "@/features/core-modules/route";
 import { createExperimentalRouteComponent } from "@/features/labs/route";
@@ -27,6 +28,14 @@ export type LibraryRouteKey =
   | "pinned-cards"
   | "review-cards"
   | "week";
+
+function RetiredReviewCardsRedirect() {
+  const { tenantId } = useParams();
+  const target = tenantId
+    ? `/t/${encodeURIComponent(tenantId)}/library/wiki`
+    : "/";
+  return createElement(Navigate, { replace: true, to: target });
+}
 
 export async function loadLibraryRoute(
   key: LibraryRouteKey,
@@ -154,9 +163,7 @@ export async function loadLibraryRoute(
       };
     case "review-cards":
       return {
-        Component: (
-          await import("@/features/review-cards/profile-review-cards-page")
-        ).ProfileReviewCardsPage,
+        Component: RetiredReviewCardsRedirect,
       };
     case "week":
       return {
