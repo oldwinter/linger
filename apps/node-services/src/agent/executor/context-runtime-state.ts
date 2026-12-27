@@ -7,15 +7,13 @@ import {
 } from "../prompt/accepted-notification.js";
 import type { RecentContextMessages } from "../prompt/inbox-notification.js";
 import {
-  isSupportedLocalRuntimeType,
-  LOCAL_RUNTIME_TRAITS,
-} from "../runner-gateway/local-computer-management.js";
-import {
   encodeExecutionContextRef,
   type ExecutionContextRef,
 } from "./context-ref.js";
 import { materializeGhostResources, type SkillDescriptor } from "./ghost.js";
 import {
+  isSupportedLocalRuntimeType,
+  LOCAL_RUNTIME_TRAITS,
   runtimeSessionStartsFresh,
   type PreviousRuntimeSession,
   type RuntimeExecutionFailure,
