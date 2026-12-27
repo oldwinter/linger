@@ -74,6 +74,7 @@ import { ChangePasswordDialog } from "./change-password-dialog";
 import { DesktopDockVisibilitySettingsLingerx } from "./desktop-dock-visibility-settings-lingerx";
 import { DesktopHapticsSettingsLingerx } from "./desktop-haptics-settings-lingerx";
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
+import { PowerSavingSettingRow } from "./power-saving-setting-row";
 import { RestartRecoverySettings } from "./restart-recovery-settings";
 import { settingsMessages } from "./settings.messages";
 import {
@@ -217,6 +218,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         ) : null}
         <AppearanceSettingRow />
         <LiveAtmosphereSettingRow />
+        <PowerSavingSettingRow />
         {layoutPolicy.showSettingsEngineeringTelemetry ? (
           <ReplyTelemetrySettingsRow />
         ) : null}
@@ -568,7 +570,7 @@ function LiveAtmosphereSettingRow() {
         <div
           aria-label={t(liveAtmosphereMessages.previewLabel)}
           className={cn(
-            "relative mt-3 overflow-hidden rounded-xl border transition-[border-color,background-color] duration-300 motion-reduce:transition-none",
+            "relative mt-3 overflow-hidden rounded-xl border transition-colors duration-300 motion-reduce:transition-none",
             previewState === "active"
               ? "border-border/85 bg-card"
               : "border-border/65 bg-muted/45",

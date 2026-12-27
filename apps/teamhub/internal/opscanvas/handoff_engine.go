@@ -15,16 +15,19 @@ import (
 	"unicode/utf8"
 )
 
+type handoffZonePauseChecker func(tenantID, accountID string, source, target HandoffEndpoint) (bool, string)
+
 type handoffWireEngine struct {
-	store       *sidecarStore
-	lineageTTL  time.Duration
-	cbMu        sync.RWMutex
-	dispatchCB  HandoffDispatchCallback
-	riskAssess  HandoffRiskAssessor
-	lockChecker EnterpriseAutoReviewLockChecker
-	publisher   EventPublisher
-	logger      *slog.Logger
-	now         func() time.Time
+	store            *sidecarStore
+	lineageTTL       time.Duration
+	cbMu             sync.RWMutex
+	dispatchCB       HandoffDispatchCallback
+	riskAssess       HandoffRiskAssessor
+	lockChecker      EnterpriseAutoReviewLockChecker
+	zonePauseChecker handoffZonePauseChecker
+	publisher        EventPublisher
+	logger           *slog.Logger
+	now              func() time.Time
 }
 
 func newHandoffWireEngine(
@@ -76,6 +79,18 @@ func (e *handoffWireEngine) getRiskDependencies() (HandoffRiskAssessor, Enterpri
 	e.cbMu.RLock()
 	defer e.cbMu.RUnlock()
 	return e.riskAssess, e.lockChecker
+}
+
+func (e *handoffWireEngine) SetZonePauseChecker(fn handoffZonePauseChecker) {
+	e.cbMu.Lock()
+	e.zonePauseChecker = fn
+	e.cbMu.Unlock()
+}
+
+func (e *handoffWireEngine) getZonePauseChecker() handoffZonePauseChecker {
+	e.cbMu.RLock()
+	defer e.cbMu.RUnlock()
+	return e.zonePauseChecker
 }
 
 func validateHandoffPrompt(raw string) (string, error) {
@@ -824,6 +839,33 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 					continue
 				}
 
+				// Honor paused Project Context Zones cleanly: halt new dispatches
+				// originating from or targeting any paused zone without firing.
+				if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+					if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, w.Source, w.Target); zonePaused {
+						msg := fmt.Sprintf("Handoff paused because project zone %s is paused", pausedZoneID)
+						cancelledAt := now
+						run := persistedHandoffRun{
+							OperationID:   opID,
+							SourceEventID: event.SourceEventID,
+							Status:        HandoffRunStatusCancelled,
+							HopCount:      0,
+							ReasonCode:    "zone_paused",
+							Message:       SanitizeSingleLine(msg, MaxSummaryRunes),
+							CreatedAt:     now,
+							UpdatedAt:     now,
+							CancelledAt:   &cancelledAt,
+						}
+						rec := run.toReceipt()
+						w.Runs = trimPersistedHandoffRuns(append(w.Runs, run), MaxTerminalHandoffRunsRetained)
+						w.LastRunReceipt = &rec
+						w.UpdatedAt = now
+						immediateReceipts = append(immediateReceipts, rec)
+						mutatedInPhase1 = true
+						continue
+					}
+				}
+
 				// Resolve incoming lineage:
 				// - explicit event.Lineage (direct API/test caller) takes priority;
 				// - StrictMessageLineage uses ONLY trusted sidecar DispatchedMessages
@@ -1049,6 +1091,25 @@ func (e *handoffWireEngine) TriggerHandoffEvents(ctx context.Context, events []H
 				publishedAny = true
 				return nil
 			}
+			if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+				if zonePaused, pausedZoneID := pauseChecker(tenantID, w.AccountID, w.Source, w.Target); zonePaused {
+					r.Status = HandoffRunStatusCancelled
+					r.ReasonCode = "zone_paused"
+					r.Message = SanitizeSingleLine(fmt.Sprintf("Cancelled because project zone %s is paused", pausedZoneID), MaxSummaryRunes)
+					r.CancelledAt = &now
+					r.UpdatedAt = now
+					rec := r.toReceipt()
+					w.LastRunReceipt = &rec
+					w.UpdatedAt = now
+					w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+					if writeErr := e.store.writeHandoffStateUnlocked(tenantID, state); writeErr != nil {
+						return writeErr
+					}
+					finalReceipts = append(finalReceipts, rec)
+					publishedAny = true
+					return nil
+				}
+			}
 
 			// Re-verify runtime cycle and maxHops in case wire settings changed during Phase 2.
 			effectiveMax := clampHandoffHops(w.MaxHops)
@@ -1257,14 +1318,23 @@ func (e *handoffWireEngine) ApproveRun(
 		}
 		r := &w.Runs[runIdx]
 
-		switch r.Status {
-		case HandoffRunStatusDispatched:
+		// Return idempotent replay for already-dispatched runs BEFORE checking
+		// zone pause state so replaying /approve on a completed run stays 200 OK.
+		if r.Status == HandoffRunStatusDispatched {
 			finalResult = HandoffWireDecisionResult{
 				Wire:             w.toDomain(scope.TenantID),
 				Receipt:          r.toReceipt(),
 				IdempotentReplay: true,
 			}
 			return nil
+		}
+		if pauseChecker := e.getZonePauseChecker(); pauseChecker != nil {
+			if zonePaused, pausedZoneID := pauseChecker(scope.TenantID, scope.AccountID, w.Source, w.Target); zonePaused {
+				return fmt.Errorf("%w: project zone %s is paused", ErrZonePaused, pausedZoneID)
+			}
+		}
+
+		switch r.Status {
 		case HandoffRunStatusCancelled:
 			return ErrWireCut
 		case HandoffRunStatusAwaitingApproval:
@@ -2024,4 +2094,129 @@ func sortHandoffWires(wires []HandoffWire) {
 		}
 		return wires[i].WireID < wires[j].WireID
 	})
+}
+
+func wireTouchesZone(w persistedHandoffWire, roomIDs, agentIDs []string) bool {
+	checkEndpoint := func(ep HandoffEndpoint) bool {
+		norm := ep.Normalize()
+		switch norm.Kind {
+		case HandoffEndpointKindRoom:
+			return containsString(roomIDs, norm.ID)
+		case HandoffEndpointKindAgent:
+			return containsString(agentIDs, norm.ID)
+		default:
+			return false
+		}
+	}
+	return checkEndpoint(w.Source) || checkEndpoint(w.Target)
+}
+
+// CountWiresForZone counts enabled handoff wires owned by scope.AccountID that
+// originate from or target any member of the specified zone.
+func (e *handoffWireEngine) CountWiresForZone(scope Scope, roomIDs, agentIDs []string) (int, error) {
+	if e == nil || e.store == nil {
+		return 0, nil
+	}
+	count := 0
+	err := e.store.withWireLock(scope.TenantID, func() error {
+		state, err := e.store.readHandoffStateUnlocked(scope.TenantID)
+		if err != nil {
+			return err
+		}
+		for _, w := range state.Wires {
+			if w.AccountID == scope.AccountID && w.Enabled && wireTouchesZone(w, roomIDs, agentIDs) {
+				count++
+			}
+		}
+		return nil
+	})
+	return count, err
+}
+
+// CancelPendingForZone transitions all pending queued and awaiting_approval
+// handoff runs on wires owned by scope.AccountID touching the zone to cancelled
+// with reasonCode "zone_paused" while leaving currently running executions
+// untouched and truthfully counted.
+func (e *handoffWireEngine) CancelPendingForZone(
+	ctx context.Context,
+	scope Scope,
+	zoneID string,
+	roomIDs, agentIDs []string,
+	refreshLiveRunning func(ctx context.Context, target HandoffEndpoint) (int, error),
+) (matchedWires int, cancelledPending int, untouchedRunning int, err error) {
+	if e == nil || e.store == nil {
+		return 0, 0, 0, nil
+	}
+	mutated := false
+	err = e.store.withWireLock(scope.TenantID, func() error {
+		state, readErr := e.store.readHandoffStateUnlocked(scope.TenantID)
+		if readErr != nil {
+			return readErr
+		}
+		now := e.now().UTC()
+		countedTargets := make(map[string]struct{})
+		for i := range state.Wires {
+			w := &state.Wires[i]
+			if w.AccountID != scope.AccountID || !w.Enabled || !wireTouchesZone(*w, roomIDs, agentIDs) {
+				continue
+			}
+			matchedWires++
+			wireCancelled := 0
+			var lastOpID, lastChainID string
+			var lastHop int
+			for j := range w.Runs {
+				r := &w.Runs[j]
+				if r.Status == HandoffRunStatusQueued || r.Status == HandoffRunStatusAwaitingApproval {
+					r.Status = HandoffRunStatusCancelled
+					r.ReasonCode = "zone_paused"
+					r.Message = SanitizeSingleLine(fmt.Sprintf("Cancelled because project zone %s was paused", zoneID), MaxSummaryRunes)
+					r.CancelledAt = &now
+					r.UpdatedAt = now
+					r.ClaimToken = ""
+					r.ClaimOwner = ""
+					r.ClaimExpiresAt = nil
+					wireCancelled++
+					cancelledPending++
+					lastOpID = r.OperationID
+					lastHop = r.HopCount
+					lastChainID = r.ChainID
+				}
+			}
+			if wireCancelled > 0 {
+				rec := HandoffRunReceipt{
+					OperationID: lastOpID,
+					Status:      HandoffRunStatusCancelled,
+					HopCount:    lastHop,
+					ChainID:     lastChainID,
+					ReasonCode:  "zone_paused",
+					Message:     SanitizeSingleLine(fmt.Sprintf("Zone %s paused: cancelled %d pending handoff(s)", zoneID, wireCancelled), MaxSummaryRunes),
+					UpdatedAt:   now,
+				}
+				w.LastRunReceipt = &rec
+				w.UpdatedAt = now
+				w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
+				mutated = true
+			}
+			if refreshLiveRunning != nil {
+				targetKey := w.Target.CanonicalNodeID()
+				if _, seen := countedTargets[targetKey]; !seen {
+					countedTargets[targetKey] = struct{}{}
+					if liveCount, countErr := refreshLiveRunning(ctx, w.Target); countErr == nil && liveCount > 0 {
+						untouchedRunning += liveCount
+					}
+				}
+			}
+		}
+		if mutated {
+			return e.store.writeHandoffStateUnlocked(scope.TenantID, state)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if mutated {
+		e.publishUpdate(ctx, scope.TenantID)
+	}
+	return matchedWires, cancelledPending, untouchedRunning, nil
 }

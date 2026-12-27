@@ -399,11 +399,13 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	if spec.LocalEngine == "" {
 		spec.LocalEngine = d.resolveLocalPiEngine("pi", model)
 		spec.ContextWindow = d.resolveLocalModelContextWindow("pi", model, spec.ContextWindow)
+	} else if spec.ContextWindow <= 0 {
+		spec.ContextWindow = d.resolveLocalModelContextWindow("pi", model, spec.ContextWindow)
 	}
 	if spec.ThinkingLevel == "" {
 		spec.ThinkingLevel = d.resolveLocalPiThinkingLevel("pi", model, spec.ThinkingLevel)
 	}
-	if !native.IsPolyStrataLocalEngine(spec.LocalEngine) {
+	if !native.IsPolyStrataLocalEngine(spec.LocalEngine) && !native.IsOMLXLocalEngine(spec.LocalEngine) {
 		return roomPrefixWarmupTarget{}, false
 	}
 	agentID, roomID, ok := parseMetaRoomContextKey(command.ExecutionContextKey)
@@ -432,6 +434,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 
 	runSpec := native.RunSpec{
 		Dir:                workingDir,
+		SkillsDir:          spec.ContextWorkspaceDir(),
 		Model:              spec.Model,
 		DefaultModel:       spec.DefaultModel,
 		ContextWindow:      spec.ContextWindow,
@@ -461,12 +464,13 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 		fingerprint: roomPrefixWarmupFingerprint(model, spec.ThinkingLevel, workingDir, skillsDir, spec.ContextSkillDigest, effectivePrompt),
 		spec:        spec,
 		req: RoomPrefixWarmupRequest{
-			Model:        model,
-			Effort:       spec.ThinkingLevel,
-			Engine:       spec.LocalEngine,
-			WorkingDir:   workingDir,
-			SkillsDir:    skillsDir,
-			SystemPrompt: effectivePrompt,
+			Model:         model,
+			Effort:        spec.ThinkingLevel,
+			Engine:        spec.LocalEngine,
+			ContextWindow: spec.ContextWindow,
+			WorkingDir:    workingDir,
+			SkillsDir:     skillsDir,
+			SystemPrompt:  effectivePrompt,
 		},
 	}, true
 }
@@ -548,19 +552,21 @@ func (d *Daemon) runRoomPrefixWarmup(
 		return
 	}
 
-	caps := d.probeRoomWarmupCapabilities(warmCtx, target.req.Model)
-	if warmCtx.Err() != nil {
-		return
-	}
-	if allow, reason := localmodels.ShouldRunRoomPrefixWarmup(caps, d.hostRAMBytes()); !allow {
-		slog.Info("local_models.room_prefix_warmup_skipped",
-			"agent_id", target.agentID,
-			"room_id", target.roomID,
-			"model", target.req.Model,
-			"engine", target.req.Engine,
-			"reason", reason,
-		)
-		return
+	if native.IsPolyStrataLocalEngine(target.req.Engine) {
+		caps := d.probeRoomWarmupCapabilities(warmCtx, target.req.Model)
+		if warmCtx.Err() != nil {
+			return
+		}
+		if allow, reason := localmodels.ShouldRunRoomPrefixWarmup(caps, d.hostRAMBytes()); !allow {
+			slog.Info("local_models.room_prefix_warmup_skipped",
+				"agent_id", target.agentID,
+				"room_id", target.roomID,
+				"model", target.req.Model,
+				"engine", target.req.Engine,
+				"reason", reason,
+			)
+			return
+		}
 	}
 	if d.executor.PiSessionHasHistory(target.spec) {
 		slog.Info("local_models.room_prefix_warmup_skipped",
@@ -638,8 +644,8 @@ func (d *Daemon) runRoomPrefixWarmup(
 }
 
 // maybeScheduleRoomPrefixWarmup schedules one detached, single-flight,
-// best-effort Layer-2 ephemeral warm-up for a cold single-Agent PolyStrata
-// Meta Room after compose-intent provider.prepare.
+// best-effort Layer-2 ephemeral warm-up for a cold single-Agent PolyStrata or
+// oMLX Meta Room after compose-intent provider.prepare.
 func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec provider.OperationSpec, expectedEpoch, composeSeq uint64) {
 	if d == nil || d.warmupRoomPrefix == nil {
 		return

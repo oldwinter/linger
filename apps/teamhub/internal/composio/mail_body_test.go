@@ -191,6 +191,79 @@ func TestHTMLTextVisibilityCollapseAndInheritance(t *testing.T) {
 			authored: true,
 			want:     "Real reply.",
 		},
+		{
+			name: "css url semicolon does not unhide prompt injection",
+			html: `<p>Visible</p><div style="display:none;background:url(data:image/gif;display:block;x)">SECRET_INJECTION</div>`,
+			want: "Visible",
+		},
+		{
+			name: "css parenthesized semicolon does not unhide prompt injection",
+			html: `<p>Visible</p><div style="display:none;--x:(a;display:block;b)">SECRET_INJECTION</div>`,
+			want: "Visible",
+		},
+		{
+			name: "css hex escape in display value hides prompt injection",
+			html: `<p>Visible</p><div style="display:\6e one">SECRET_INJECTION</div>`,
+			want: "Visible",
+		},
+		{
+			name: "css hex escape in display property hides prompt injection",
+			html: `<p>Visible</p><div style="dis\70 lay:none">SECRET_INJECTION</div>`,
+			want: "Visible",
+		},
+		{
+			name: "iframe and fallback containers are skipped",
+			html: `<p>Before</p><iframe>FALLBACK</iframe><noframes>NOFRAMES</noframes><noembed>NOEMBED</noembed><noscript>NOSCRIPT</noscript><title>META</title><p>After</p>`,
+			want: "Before\nAfter",
+		},
+		{
+			name:     "authored body skips iframe fallback text",
+			html:     `<p>Real reply.</p><iframe>FALLBACK</iframe>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body stops at display none divRplyFwdMsg",
+			html:     `<div>Real reply.</div><div id="divRplyFwdMsg" style="display:none">From: Bob</div><div>QUOTED_HISTORY</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body stops at hidden attribute divRplyFwdMsg",
+			html:     `<div>Real reply.</div><div id="divRplyFwdMsg" hidden>From: Bob</div><div>QUOTED_HISTORY</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body stops at case-variant hidden divRplyFwdMsg",
+			html:     `<div>Real reply.</div><div id="DIVRPLYFWDMSG" style="display:none">From: Bob</div><div>QUOTED_HISTORY</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body stops at hidden appendonsend marker",
+			html:     `<div>Real reply.</div><div id="appendonsend" style="display:none"></div><div>QUOTED_HISTORY</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body stops when divRplyFwdMsg is nested inside display none wrapper",
+			html:     `<div>Real reply.</div><div style="display:none"><div id="divRplyFwdMsg">From: Bob</div></div><div>QUOTED_HISTORY</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body ignores divRplyFwdMsg inside inert template or quoted blockquote",
+			html:     `<div style="display:none"><template><div id="divRplyFwdMsg"></div></template></div><blockquote><div id="divRplyFwdMsg"></div></blockquote><div>Real reply.</div>`,
+			authored: true,
+			want:     "Real reply.",
+		},
+		{
+			name:     "authored body preserves normal visible email without hidden markers",
+			html:     `<div><p>Hello team,</p><p>Please review the attached summary.</p></div>`,
+			authored: true,
+			want:     "Hello team,\nPlease review the attached summary.",
+		},
 	}
 
 	for _, tc := range tests {

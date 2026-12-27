@@ -47,11 +47,11 @@ import kotlin.math.roundToInt
  * Module 1: Automatic Device Hardware Health Card for [dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen].
  *
  * - `InterfaceMode.SIMPLE`: 1 restrained health badge + 2 plain-language summary lines +
- *   single one-tap acceleration engine CTA when API >= 29 and `infer_pack_base_arm64` is not installed.
- *   Strictly zero technical jargon.
+ *   single one-tap acceleration engine CTA or v0.2.0 upgrade prompt (zero raw pack ID, ELF, or version jargon).
  * - `InterfaceMode.EXPERT`: Expandable crisp 4-tile telemetry grid (SoC & ISA/Vulkan/HTP badges,
  *   RAM bar with `TownTelemetryColors`, Storage & UFS sequential read speed + re-test trigger,
- *   `infer_pack_base_arm64` Split APK lifecycle + Vulkan fallback / API < 29 notices).
+ *   `infer_pack_base_arm64` Split APK lifecycle with `v0.1.0 -> v0.2.0` diff, 16 KB alignment &
+ *   signature verification status + Vulkan fallback / API < 29 notices).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -59,6 +59,7 @@ fun OnDeviceHardwareHealthCard(
     state: OnDeviceUiState,
     interfaceMode: InterfaceMode,
     onInstallInferPack: () -> Unit,
+    onUpgradeInferPack: () -> Unit = onInstallInferPack,
     onInstallStagedInferPack: () -> Unit,
     onCancelInferPack: () -> Unit,
     onRemoveInferPack: () -> Unit,
@@ -67,6 +68,7 @@ fun OnDeviceHardwareHealthCard(
     onOpenLocalChat: () -> Unit,
     onUnloadModel: () -> Unit,
     modifier: Modifier = Modifier,
+    upgradeInFlight: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val telemetry = TownTheme.telemetry
@@ -88,253 +90,346 @@ fun OnDeviceHardwareHealthCard(
     }
 
     Box(modifier = modifier) {
-    SettingsDepthCard(
-        title = stringResource(R.string.ondevice_hw_card_title),
-        trailingHeader = {
-            TownBadge(label = tierBadgeLabel, dotColor = tierDotColor)
-        },
-    ) {
-        if (interfaceMode == InterfaceMode.SIMPLE) {
-            SimpleHardwareHealthBody(
-                state = state,
-                projection = projection,
-                onInstallInferPack = onInstallInferPack,
-                onInstallStagedInferPack = onInstallStagedInferPack,
-                onCancelInferPack = onCancelInferPack,
-                onOpenInstallPermission = onOpenInstallPermission,
-            )
-        } else {
-            // Expert mode: concise top line + expandable 4-tile hardware telemetry grid
-            val thermalLabel = when (projection.thermalTone) {
-                OnDeviceUiProjections.ThermalHealthTone.NOMINAL -> stringResource(R.string.ondevice_hw_thermal_nominal)
-                OnDeviceUiProjections.ThermalHealthTone.WARM -> stringResource(R.string.ondevice_hw_thermal_warm)
-                OnDeviceUiProjections.ThermalHealthTone.THROTTLED -> stringResource(R.string.ondevice_hw_thermal_throttled)
-            }
-            val thermalDot = when (projection.thermalTone) {
-                OnDeviceUiProjections.ThermalHealthTone.NOMINAL -> telemetry.ok
-                OnDeviceUiProjections.ThermalHealthTone.WARM -> telemetry.warn
-                OnDeviceUiProjections.ThermalHealthTone.THROTTLED -> telemetry.bad
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) { telemetryExpanded = !telemetryExpanded }
-                    .padding(vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.ondevice_hw_expert_expand),
-                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-                    color = colors.inkSecondary,
-                    modifier = Modifier.weight(1f),
+        SettingsDepthCard(
+            title = stringResource(R.string.ondevice_hw_card_title),
+            trailingHeader = {
+                TownBadge(label = tierBadgeLabel, dotColor = tierDotColor)
+            },
+        ) {
+            if (interfaceMode == InterfaceMode.SIMPLE) {
+                SimpleHardwareHealthBody(
+                    state = state,
+                    projection = projection,
+                    upgradeInFlight = upgradeInFlight,
+                    onInstallInferPack = onInstallInferPack,
+                    onUpgradeInferPack = onUpgradeInferPack,
+                    onInstallStagedInferPack = onInstallStagedInferPack,
+                    onCancelInferPack = onCancelInferPack,
+                    onOpenInstallPermission = onOpenInstallPermission,
                 )
-                TownBadge(label = thermalLabel, dotColor = thermalDot)
-                TownIcon(
-                    resId = if (telemetryExpanded) R.drawable.ic_town_chevron_up else R.drawable.ic_town_chevron_down,
-                    contentDescription = null,
-                    size = 16.dp,
-                    tint = colors.inkMuted,
+            } else {
+                val guidance = projection.inferPackGuidance
+                val showTopUpgradeBanner = OnDeviceUiProjections.shouldShowHardwareUpgradeBanner(
+                    guidance = guidance,
+                    upgradeInFlight = upgradeInFlight,
                 )
-            }
+                if (showTopUpgradeBanner) {
+                    InferPackUpgradeBanner(
+                        guidance = guidance,
+                        pack = state.inferPack,
+                        interfaceMode = InterfaceMode.EXPERT,
+                        onUpgrade = onUpgradeInferPack,
+                        onCancel = onCancelInferPack,
+                        onInstallStaged = onInstallStagedInferPack,
+                        onOpenPermission = onOpenInstallPermission,
+                    )
+                }
 
-            AnimatedVisibility(visible = telemetryExpanded) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                // Expert mode: concise top line + expandable 4-tile hardware telemetry grid
+                val thermalLabel = when (projection.thermalTone) {
+                    OnDeviceUiProjections.ThermalHealthTone.NOMINAL -> stringResource(R.string.ondevice_hw_thermal_nominal)
+                    OnDeviceUiProjections.ThermalHealthTone.WARM -> stringResource(R.string.ondevice_hw_thermal_warm)
+                    OnDeviceUiProjections.ThermalHealthTone.THROTTLED -> stringResource(R.string.ondevice_hw_thermal_throttled)
+                }
+                val thermalDot = when (projection.thermalTone) {
+                    OnDeviceUiProjections.ThermalHealthTone.NOMINAL -> telemetry.ok
+                    OnDeviceUiProjections.ThermalHealthTone.WARM -> telemetry.warn
+                    OnDeviceUiProjections.ThermalHealthTone.THROTTLED -> telemetry.bad
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) { telemetryExpanded = !telemetryExpanded }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // Row 1: Tile 1 (SoC + ISA/Vulkan/HTP) & Tile 2 (RAM availability bar)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TelemetryTileBox(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.ondevice_hw_tile_soc),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = projection.socDisplayLabel,
-                                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (projection.isaBadges.isNotEmpty()) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    projection.isaBadges.forEach { badge ->
-                                        MiniHardwareChip(label = badge)
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    text = stringResource(R.string.ondevice_hw_tile_soc_cpu_only),
-                                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                    color = colors.inkSubtle,
-                                )
-                            }
-                        }
+                    Text(
+                        text = stringResource(R.string.ondevice_hw_expert_expand),
+                        style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                        color = colors.inkSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TownBadge(label = thermalLabel, dotColor = thermalDot)
+                    TownIcon(
+                        resId = if (telemetryExpanded) R.drawable.ic_town_chevron_up else R.drawable.ic_town_chevron_down,
+                        contentDescription = null,
+                        size = 16.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
 
-                        TelemetryTileBox(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.ondevice_hw_tile_ram),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = stringResource(
-                                    R.string.ondevice_hw_tile_ram_val,
-                                    formatByteSize(state.hardware.availableRamBytes),
-                                    formatByteSize(state.hardware.totalRamBytes),
-                                ),
-                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val ramBarColor = when {
-                                projection.usedRamFraction >= 0.85f -> telemetry.bad
-                                projection.usedRamFraction >= 0.68f -> telemetry.warn
-                                else -> telemetry.weights
+                AnimatedVisibility(visible = telemetryExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        // Row 1: Tile 1 (SoC + ISA/Vulkan/HTP) & Tile 2 (RAM availability bar)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TelemetryTileBox(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.ondevice_hw_tile_soc),
+                                    style = TownTheme.typography.eyebrow,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = projection.socDisplayLabel,
+                                    style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (projection.isaBadges.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        projection.isaBadges.forEach { badge ->
+                                            MiniHardwareChip(label = badge)
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = stringResource(R.string.ondevice_hw_tile_soc_cpu_only),
+                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                        color = colors.inkSubtle,
+                                    )
+                                }
                             }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(telemetry.ringTrack),
-                            ) {
+
+                            TelemetryTileBox(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.ondevice_hw_tile_ram),
+                                    style = TownTheme.typography.eyebrow,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.ondevice_hw_tile_ram_val,
+                                        formatByteSize(state.hardware.availableRamBytes),
+                                        formatByteSize(state.hardware.totalRamBytes),
+                                    ),
+                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val ramBarColor = when {
+                                    projection.usedRamFraction >= 0.85f -> telemetry.bad
+                                    projection.usedRamFraction >= 0.68f -> telemetry.warn
+                                    else -> telemetry.weights
+                                }
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth(projection.usedRamFraction.coerceIn(0.05f, 1f))
+                                        .fillMaxWidth()
                                         .height(6.dp)
                                         .clip(RoundedCornerShape(3.dp))
-                                        .background(ramBarColor),
+                                        .background(telemetry.ringTrack),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(projection.usedRamFraction.coerceIn(0.05f, 1f))
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(ramBarColor),
+                                    )
+                                }
+                                Text(
+                                    text = "${(projection.usedRamFraction * 100f).roundToInt()}% · ctx ${state.hardware.recommendedMaxContext}",
+                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                    color = colors.inkSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                text = "${(projection.usedRamFraction * 100f).roundToInt()}% · ctx ${state.hardware.recommendedMaxContext}",
-                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                color = colors.inkSubtle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
-                    }
 
-                    // Row 2: Tile 3 (Storage & UFS speed + Re-test) & Tile 4 (infer_pack_base_arm64)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TelemetryTileBox(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.ondevice_hw_tile_storage),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = stringResource(
-                                    R.string.ondevice_hw_tile_storage_free,
-                                    formatByteSize(state.hardware.availableStorageBytes),
-                                ),
-                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val ufsText = if (projection.ufsReadMbPerSec > 0.0) {
-                                stringResource(
-                                    R.string.ondevice_hw_ufs_speed_fmt,
-                                    projection.ufsReadMbPerSec.roundToInt(),
+                        // Row 2: Tile 3 (Storage & UFS speed + Re-test) & Tile 4 (infer_pack_base_arm64)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TelemetryTileBox(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.ondevice_hw_tile_storage),
+                                    style = TownTheme.typography.eyebrow,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                            } else {
-                                stringResource(R.string.ondevice_hw_ufs_untested)
+                                Text(
+                                    text = stringResource(
+                                        R.string.ondevice_hw_tile_storage_free,
+                                        formatByteSize(state.hardware.availableStorageBytes),
+                                    ),
+                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val ufsText = if (projection.ufsReadMbPerSec > 0.0) {
+                                    stringResource(
+                                        R.string.ondevice_hw_ufs_speed_fmt,
+                                        projection.ufsReadMbPerSec.roundToInt(),
+                                    )
+                                } else {
+                                    stringResource(R.string.ondevice_hw_ufs_untested)
+                                }
+                                Text(
+                                    text = ufsText,
+                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                    color = colors.inkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TownCompactButton(
+                                    label = stringResource(
+                                        if (state.ufsBenchmarkRunning) R.string.ondevice_hw_ufs_testing
+                                        else R.string.ondevice_hw_ufs_retest,
+                                    ),
+                                    loading = state.ufsBenchmarkRunning,
+                                    enabled = !state.ufsBenchmarkRunning,
+                                    fillWidth = true,
+                                    onClick = onRunUfsBenchmark,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
-                            Text(
-                                text = ufsText,
-                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                color = colors.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            TownCompactButton(
-                                label = stringResource(
-                                    if (state.ufsBenchmarkRunning) R.string.ondevice_hw_ufs_testing
-                                    else R.string.ondevice_hw_ufs_retest,
-                                ),
-                                loading = state.ufsBenchmarkRunning,
-                                enabled = !state.ufsBenchmarkRunning,
-                                fillWidth = true,
-                                onClick = onRunUfsBenchmark,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+
+                            TelemetryTileBox(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.ondevice_hw_tile_pack),
+                                    style = TownTheme.typography.eyebrow,
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                ExpertInferPackTileContent(
+                                    pack = state.inferPack,
+                                    guidance = guidance,
+                                    suppressPrimaryUpgradeButton = showTopUpgradeBanner,
+                                    onInstall = onInstallInferPack,
+                                    onUpgrade = onUpgradeInferPack,
+                                    onInstallStaged = onInstallStagedInferPack,
+                                    onCancel = onCancelInferPack,
+                                    onRemove = onRemoveInferPack,
+                                    onOpenPermission = onOpenInstallPermission,
+                                )
+                            }
                         }
 
-                        TelemetryTileBox(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.ondevice_hw_tile_pack),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            ExpertInferPackTileContent(
-                                pack = state.inferPack,
-                                onInstall = onInstallInferPack,
-                                onInstallStaged = onInstallStagedInferPack,
-                                onCancel = onCancelInferPack,
-                                onRemove = onRemoveInferPack,
-                                onOpenPermission = onOpenInstallPermission,
+                        if (projection.vulkanSafeFallbackNotice) {
+                            TownNoticeBanner(
+                                message = stringResource(R.string.ondevice_hw_vulkan_fallback_notice),
+                                isError = false,
                             )
                         }
-                    }
-
-                    if (projection.vulkanSafeFallbackNotice) {
-                        TownNoticeBanner(
-                            message = stringResource(R.string.ondevice_hw_vulkan_fallback_notice),
-                            isError = false,
-                        )
-                    }
-                    if (projection.apiBelowMinNotice) {
-                        TownNoticeBanner(
-                            message = stringResource(R.string.ondevice_hw_api_below_notice),
-                            isError = false,
-                        )
+                        if (projection.apiBelowMinNotice) {
+                            TownNoticeBanner(
+                                message = stringResource(R.string.ondevice_hw_api_below_notice),
+                                isError = false,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // Loaded model line + action buttons (shared cleanly, sanitized in Simple mode)
-        val loadedModel = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
-        val runtimeLine = when {
-            state.enginePhase == EngineRuntimePhase.LOADING ->
-                stringResource(R.string.ondevice_hw_loading_status)
-            loadedModel != null && interfaceMode == InterfaceMode.SIMPLE ->
-                OnDeviceUiProjections.sanitizeSimpleModelName(loadedModel.displayName)
-            loadedModel != null ->
-                stringResource(
-                    R.string.ondevice_hw_loaded_status,
-                    loadedModel.displayName,
-                    state.activeBackendLabel.ifBlank { "CPU" },
+            // Loaded model line + action buttons (shared cleanly, sanitized in Simple mode)
+            val loadedModel = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
+            val runtimeLine = when {
+                state.enginePhase == EngineRuntimePhase.LOADING ->
+                    stringResource(R.string.ondevice_hw_loading_status)
+                loadedModel != null && interfaceMode == InterfaceMode.SIMPLE ->
+                    OnDeviceUiProjections.sanitizeSimpleModelName(loadedModel.displayName)
+                loadedModel != null ->
+                    stringResource(
+                        R.string.ondevice_hw_loaded_status,
+                        loadedModel.displayName,
+                        state.activeBackendLabel.ifBlank { "CPU" },
+                    )
+                else ->
+                    stringResource(R.string.ondevice_hw_unloaded_status)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (loadedModel != null) colors.successDot else colors.inkSubtle),
                 )
-            else ->
-                stringResource(R.string.ondevice_hw_unloaded_status)
+                Text(
+                    text = runtimeLine,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                    color = if (loadedModel != null) colors.successText else colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TownPrimaryButton(
+                    label = stringResource(R.string.ondevice_hw_open_chat_btn),
+                    onClick = onOpenLocalChat,
+                    modifier = Modifier.weight(1f),
+                )
+                if (loadedModel != null) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.ondevice_hw_unload_btn),
+                        onClick = onUnloadModel,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
+    }
+}
+
+/**
+ * Shared engine acceleration pack `v0.1.0 -> v0.2.0` upgrade / install guidance strip
+ * used across Hardware Health Card, Phase 2 MoE cards, and Download/Launch Preflight sheets.
+ */
+@Composable
+fun InferPackUpgradeBanner(
+    guidance: OnDeviceUiProjections.InferPackGuidanceProjection,
+    pack: NativePackUiState,
+    interfaceMode: InterfaceMode,
+    onUpgrade: () -> Unit,
+    onCancel: () -> Unit,
+    onInstallStaged: () -> Unit,
+    onOpenPermission: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val shape = RoundedCornerShape(10.dp)
+    val isUpgrade = guidance.needsUpgrade
+    val isBusy = pack.isBusy
+    val isBundledBlocked = guidance.requiresAppPackageUpdate
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.warnSoft)
+            .border(0.5.dp, colors.borderHairline, shape)
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -342,35 +437,188 @@ fun OnDeviceHardwareHealthCard(
                 modifier = Modifier
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(if (loadedModel != null) colors.successDot else colors.inkSubtle),
+                    .background(if (pack.phase == NativePackPhase.ERROR) colors.dangerDot else colors.warn),
             )
             Text(
-                text = runtimeLine,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                color = if (loadedModel != null) colors.successText else colors.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TownPrimaryButton(
-                label = stringResource(R.string.ondevice_hw_open_chat_btn),
-                onClick = onOpenLocalChat,
+                text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(
+                        if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_title
+                        else R.string.ondevice_hw_simple_pack_cta,
+                    )
+                } else {
+                    stringResource(R.string.ondevice_pack_upgrade_expert_title)
+                },
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
                 modifier = Modifier.weight(1f),
             )
-            if (loadedModel != null) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.ondevice_hw_unload_btn),
-                    onClick = onUnloadModel,
-                    modifier = Modifier.weight(1f),
+            if (interfaceMode == InterfaceMode.EXPERT && isUpgrade) {
+                Text(
+                    text = "v${guidance.installedEngineVersion} → v${guidance.targetEngineVersion}",
+                    style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.warnText,
                 )
             }
         }
-    }
+
+        val bodyText = when {
+            isBundledBlocked && interfaceMode == InterfaceMode.SIMPLE ->
+                stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
+            isBundledBlocked ->
+                stringResource(
+                    R.string.ondevice_pack_upgrade_bundled_expert_body,
+                    guidance.splitName,
+                    guidance.installedEngineVersion,
+                    guidance.targetEngineVersion,
+                )
+            interfaceMode == InterfaceMode.SIMPLE ->
+                stringResource(
+                    if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_body
+                    else R.string.ondevice_pack_missing_moe_simple,
+                )
+            isUpgrade ->
+                stringResource(
+                    R.string.ondevice_pack_upgrade_expert_body,
+                    guidance.splitName,
+                    guidance.installedEngineVersion,
+                    guidance.targetEngineVersion,
+                    guidance.pageAlignKb,
+                )
+            else ->
+                stringResource(
+                    R.string.ondevice_pack_missing_moe_expert,
+                    guidance.splitName,
+                    guidance.targetEngineVersion,
+                    guidance.pageAlignKb,
+                )
+        }
+        Text(
+            text = bodyText,
+            style = TownTheme.typography.meta.tabular(),
+            color = colors.inkSecondary,
+        )
+
+        if (interfaceMode == InterfaceMode.EXPERT) {
+            Text(
+                text = if (guidance.signatureVerified) {
+                    stringResource(R.string.ondevice_pack_sig_verified_fmt, guidance.pageAlignKb)
+                } else {
+                    stringResource(R.string.ondevice_pack_sig_pending_fmt, guidance.pageAlignKb)
+                },
+                style = TownTheme.typography.navLabel.tabular(),
+                color = if (guidance.signatureVerified) colors.successText else colors.inkMuted,
+            )
+        }
+
+        if (isBusy) {
+            val frac = pack.downloadFraction
+            if (frac != null) {
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.ink,
+                    trackColor = colors.muted,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.ink,
+                    trackColor = colors.muted,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (interfaceMode == InterfaceMode.SIMPLE) {
+                        stringResource(R.string.ondevice_pack_upgrade_simple_busy)
+                    } else {
+                        stringResource(R.string.ondevice_pack_upgrade_expert_busy, guidance.targetEngineVersion)
+                    },
+                    style = TownTheme.typography.badge.tabular(),
+                    color = colors.inkSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (pack.phase == NativePackPhase.DOWNLOADING || pack.phase == NativePackPhase.RESOLVING) {
+                    TownCompactButton(
+                        label = stringResource(R.string.ondevice_hw_pack_cancel_btn),
+                        fillWidth = false,
+                        onClick = onCancel,
+                    )
+                }
+            }
+        } else if (isBundledBlocked) {
+            // Honest guidance only: bundled engine pack cannot be replaced via Split APK uninstall/install.
+        } else {
+            when (pack.phase) {
+                NativePackPhase.PERMISSION_REQUIRED -> {
+                    TownCompactButton(
+                        label = stringResource(
+                            if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_hw_simple_pack_permission
+                            else R.string.ondevice_hw_pack_allow_btn,
+                        ),
+                        primary = true,
+                        fillWidth = true,
+                        onClick = onOpenPermission,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                NativePackPhase.READY_TO_INSTALL -> {
+                    TownCompactButton(
+                        label = stringResource(
+                            if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_hw_simple_pack_install_ready
+                            else R.string.ondevice_hw_pack_finish_btn,
+                        ),
+                        primary = true,
+                        fillWidth = true,
+                        onClick = onInstallStaged,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                NativePackPhase.ERROR -> {
+                    if (interfaceMode == InterfaceMode.EXPERT && !pack.errorDetail.isNullOrBlank()) {
+                        Text(
+                            text = pack.errorDetail,
+                            style = TownTheme.typography.badge,
+                            color = colors.danger,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TownCompactButton(
+                        label = stringResource(
+                            if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_hw_simple_pack_retry
+                            else R.string.ondevice_hw_pack_retry_btn,
+                        ),
+                        primary = true,
+                        fillWidth = true,
+                        onClick = onUpgrade,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                else -> {
+                    TownCompactButton(
+                        label = if (interfaceMode == InterfaceMode.SIMPLE) {
+                            stringResource(
+                                if (isUpgrade) R.string.ondevice_pack_upgrade_simple_btn
+                                else R.string.ondevice_hw_simple_pack_cta,
+                            )
+                        } else if (isUpgrade) {
+                            stringResource(R.string.ondevice_pack_upgrade_expert_btn, guidance.targetEngineVersion)
+                        } else {
+                            stringResource(R.string.ondevice_hw_pack_install_btn)
+                        },
+                        primary = true,
+                        leadingIconRes = R.drawable.ic_town_flash,
+                        fillWidth = true,
+                        onClick = onUpgrade,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -378,7 +626,9 @@ fun OnDeviceHardwareHealthCard(
 private fun SimpleHardwareHealthBody(
     state: OnDeviceUiState,
     projection: OnDeviceUiProjections.HardwareHealthProjection,
+    upgradeInFlight: Boolean,
     onInstallInferPack: () -> Unit,
+    onUpgradeInferPack: () -> Unit,
     onInstallStagedInferPack: () -> Unit,
     onCancelInferPack: () -> Unit,
     onOpenInstallPermission: () -> Unit,
@@ -412,7 +662,24 @@ private fun SimpleHardwareHealthBody(
         color = colors.inkMuted,
     )
 
-    if (projection.inferPackReady) {
+    val showSimpleUpgradeBanner = projection.showInferPackUpgradeInSimple ||
+        (
+            upgradeInFlight &&
+                !projection.apiBelowMinNotice &&
+                state.hardware.supportsFastGgmlEngine &&
+                projection.inferPackGuidance.status != OnDeviceUiProjections.InferPackUpgradeStatus.UP_TO_DATE
+            )
+    if (showSimpleUpgradeBanner) {
+        InferPackUpgradeBanner(
+            guidance = projection.inferPackGuidance,
+            pack = state.inferPack,
+            interfaceMode = InterfaceMode.SIMPLE,
+            onUpgrade = onUpgradeInferPack,
+            onCancel = onCancelInferPack,
+            onInstallStaged = onInstallStagedInferPack,
+            onOpenPermission = onOpenInstallPermission,
+        )
+    } else if (projection.inferPackReady) {
         TownBadge(
             label = stringResource(R.string.ondevice_hw_simple_pack_ready),
             dotColor = colors.successDot,
@@ -428,6 +695,7 @@ private fun SimpleHardwareHealthBody(
                 NativePackPhase.RESOLVING,
                 NativePackPhase.VERIFYING,
                 NativePackPhase.INSTALLING,
+                NativePackPhase.REMOVING,
                 -> {
                     val frac = pack.downloadFraction
                     if (frac != null) {
@@ -501,32 +769,36 @@ private fun SimpleHardwareHealthBody(
 @Composable
 private fun ExpertInferPackTileContent(
     pack: NativePackUiState,
+    guidance: OnDeviceUiProjections.InferPackGuidanceProjection,
+    suppressPrimaryUpgradeButton: Boolean,
     onInstall: () -> Unit,
+    onUpgrade: () -> Unit,
     onInstallStaged: () -> Unit,
     onCancel: () -> Unit,
     onRemove: () -> Unit,
     onOpenPermission: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val statusText = when (pack.phase) {
-        NativePackPhase.READY -> stringResource(
+    val statusText = when {
+        guidance.needsUpgrade -> "v${guidance.installedEngineVersion} → v${guidance.targetEngineVersion}"
+        pack.phase == NativePackPhase.READY -> stringResource(
             R.string.ondevice_hw_pack_ready_ver,
-            pack.engineVersion.ifBlank { "0.1.0" },
+            pack.engineVersion.ifBlank { guidance.targetEngineVersion },
         )
-        NativePackPhase.RESOLVING -> stringResource(R.string.ondevice_hw_pack_resolving)
-        NativePackPhase.DOWNLOADING -> stringResource(
+        pack.phase == NativePackPhase.RESOLVING -> stringResource(R.string.ondevice_hw_pack_resolving)
+        pack.phase == NativePackPhase.DOWNLOADING -> stringResource(
             R.string.ondevice_hw_pack_downloading,
             ((pack.downloadFraction ?: 0f) * 100f).roundToInt().coerceIn(0, 100),
         )
-        NativePackPhase.VERIFYING -> stringResource(R.string.ondevice_hw_pack_verifying)
-        NativePackPhase.INSTALLING -> stringResource(R.string.ondevice_hw_pack_installing)
-        NativePackPhase.REMOVING -> stringResource(R.string.ondevice_hw_pack_removing)
-        NativePackPhase.PERMISSION_REQUIRED -> stringResource(R.string.ondevice_hw_pack_allow_btn)
-        NativePackPhase.READY_TO_INSTALL -> stringResource(R.string.ondevice_hw_pack_finish_btn)
-        NativePackPhase.UNSUPPORTED_DEVICE -> "API < ${pack.minAndroidApi}"
-        NativePackPhase.COMING_SOON -> stringResource(R.string.ondevice_model_phase2_badge)
-        NativePackPhase.ERROR -> pack.errorDetail?.take(42) ?: stringResource(R.string.ondevice_hw_pack_retry_btn)
-        NativePackPhase.NOT_INSTALLED -> stringResource(
+        pack.phase == NativePackPhase.VERIFYING -> stringResource(R.string.ondevice_hw_pack_verifying)
+        pack.phase == NativePackPhase.INSTALLING -> stringResource(R.string.ondevice_hw_pack_installing)
+        pack.phase == NativePackPhase.REMOVING -> stringResource(R.string.ondevice_hw_pack_removing)
+        pack.phase == NativePackPhase.PERMISSION_REQUIRED -> stringResource(R.string.ondevice_hw_pack_allow_btn)
+        pack.phase == NativePackPhase.READY_TO_INSTALL -> stringResource(R.string.ondevice_hw_pack_finish_btn)
+        pack.phase == NativePackPhase.UNSUPPORTED_DEVICE -> "API < ${pack.minAndroidApi}"
+        pack.phase == NativePackPhase.COMING_SOON -> stringResource(R.string.ondevice_model_phase2_badge)
+        pack.phase == NativePackPhase.ERROR -> pack.errorDetail?.take(42) ?: stringResource(R.string.ondevice_hw_pack_retry_btn)
+        else -> stringResource(
             R.string.ondevice_hw_pack_not_installed,
             formatByteSize(pack.estimatedBytes),
         )
@@ -542,18 +814,30 @@ private fun ExpertInferPackTileContent(
     Text(
         text = statusText,
         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-        color = when (pack.phase) {
-            NativePackPhase.READY -> colors.successText
-            NativePackPhase.ERROR -> colors.danger
+        color = when {
+            guidance.needsUpgrade -> colors.warnText
+            pack.phase == NativePackPhase.READY -> colors.successText
+            pack.phase == NativePackPhase.ERROR -> colors.danger
             else -> colors.inkSecondary
         },
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
+    if (pack.phase == NativePackPhase.READY) {
+        Text(
+            text = if (guidance.signatureVerified) {
+                stringResource(R.string.ondevice_pack_sig_verified_fmt, guidance.pageAlignKb)
+            } else {
+                stringResource(R.string.ondevice_pack_sig_pending_fmt, guidance.pageAlignKb)
+            },
+            style = TownTheme.typography.navLabel.tabular(),
+            color = colors.inkSubtle,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 
-    if (pack.phase == NativePackPhase.DOWNLOADING || pack.phase == NativePackPhase.RESOLVING ||
-        pack.phase == NativePackPhase.VERIFYING || pack.phase == NativePackPhase.INSTALLING
-    ) {
+    if (pack.isBusy) {
         val frac = pack.downloadFraction
         if (frac != null) {
             LinearProgressIndicator(
@@ -571,8 +855,28 @@ private fun ExpertInferPackTileContent(
         }
     }
 
-    when (pack.phase) {
-        NativePackPhase.READY -> {
+    when {
+        guidance.requiresAppPackageUpdate -> {
+            Text(
+                text = stringResource(R.string.ondevice_pack_upgrade_bundled_tile_note),
+                style = TownTheme.typography.navLabel.copy(fontWeight = FontWeight.Medium),
+                color = colors.warnText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        guidance.needsUpgrade -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_pack_upgrade_expert_btn, guidance.targetEngineVersion),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onUpgrade,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        pack.phase == NativePackPhase.READY -> {
             TownCompactButton(
                 label = stringResource(R.string.ondevice_hw_pack_remove_btn),
                 fillWidth = true,
@@ -580,43 +884,51 @@ private fun ExpertInferPackTileContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        NativePackPhase.DOWNLOADING, NativePackPhase.RESOLVING -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_cancel_btn),
-                fillWidth = true,
-                onClick = onCancel,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        pack.phase == NativePackPhase.DOWNLOADING || pack.phase == NativePackPhase.RESOLVING -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_cancel_btn),
+                    fillWidth = true,
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
-        NativePackPhase.PERMISSION_REQUIRED -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_allow_btn),
-                primary = true,
-                fillWidth = true,
-                onClick = onOpenPermission,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        pack.phase == NativePackPhase.PERMISSION_REQUIRED -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_allow_btn),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onOpenPermission,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
-        NativePackPhase.READY_TO_INSTALL -> {
-            TownCompactButton(
-                label = stringResource(R.string.ondevice_hw_pack_finish_btn),
-                primary = true,
-                fillWidth = true,
-                onClick = onInstallStaged,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        pack.phase == NativePackPhase.READY_TO_INSTALL -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_hw_pack_finish_btn),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onInstallStaged,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
-        NativePackPhase.NOT_INSTALLED, NativePackPhase.ERROR -> {
-            TownCompactButton(
-                label = stringResource(
-                    if (pack.phase == NativePackPhase.ERROR) R.string.ondevice_hw_pack_retry_btn
-                    else R.string.ondevice_hw_pack_install_btn,
-                ),
-                primary = true,
-                fillWidth = true,
-                onClick = onInstall,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        pack.phase == NativePackPhase.NOT_INSTALLED || pack.phase == NativePackPhase.ERROR -> {
+            if (!suppressPrimaryUpgradeButton) {
+                TownCompactButton(
+                    label = stringResource(
+                        if (pack.phase == NativePackPhase.ERROR) R.string.ondevice_hw_pack_retry_btn
+                        else R.string.ondevice_hw_pack_install_btn,
+                    ),
+                    primary = true,
+                    fillWidth = true,
+                    onClick = onInstall,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         else -> Unit
     }

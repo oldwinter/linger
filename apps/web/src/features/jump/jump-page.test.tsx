@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { JumpPage } from "@/features/jump/jump-page";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -406,5 +407,61 @@ describe("JumpPage", () => {
     const optionsB = within(listB).getAllByRole("option");
     expect(optionsB[0]).toHaveAttribute("aria-selected", "true");
     expect(optionsB[1]).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("filters Engineering-only destinations out of /jump in Everyday Mode (S1-06)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [],
+    }));
+    const router = createMemoryRouter(
+      [{ element: <JumpPage />, path: "/t/:tenantId/jump" }],
+      { initialEntries: ["/t/tenant-northstar/jump"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext
+            value={
+              { simple: true } as Parameters<
+                typeof InterfaceContext.Provider
+              >[0]["value"]
+            }
+          >
+            <RouterProvider router={router} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const list = await screen.findByRole("listbox", { name: "Places" });
+    expect(within(list).getByRole("option", { name: /Library/ })).toBeVisible();
+    expect(
+      within(list).getByRole("option", { name: /Automations/ }),
+    ).toBeVisible();
+    expect(
+      within(list).getByRole("option", { name: /^Settings/ }),
+    ).toBeVisible();
+    expect(within(list).getByRole("option", { name: /Models/ })).toBeVisible();
+
+    for (const engineeringOnly of [
+      /Connectors/,
+      /Computers/,
+      /Data & Migration/,
+      /Resources & Processes/,
+      /Local Mirror & Recovery/,
+      /Ideas/,
+      /Goals/,
+      /ADRs/,
+      /Runbooks/,
+    ]) {
+      expect(
+        within(list).queryByRole("option", { name: engineeringOnly }),
+      ).toBeNull();
+    }
   });
 });

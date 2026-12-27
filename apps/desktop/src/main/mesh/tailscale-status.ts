@@ -9,10 +9,12 @@ import type {
 } from "../../shared/tailscale-mesh.js";
 import {
   discoverAddresses,
+  isHostCompatibleWithListenerFamily,
   isTailscaleDnsName,
   isTailscaleIpv4,
   isTailscaleIpv6,
   type DiscoveredAddresses,
+  type ListenerAddressFamily,
 } from "../companion/network.js";
 
 const DEFAULT_CLI_TIMEOUT_MS = 2_000;
@@ -273,6 +275,7 @@ export function buildHubReachableEndpoints(input: {
   readonly lanAddresses?: readonly string[];
   readonly allowLan?: boolean;
   readonly customHost?: string;
+  readonly listenerFamily?: ListenerAddressFamily;
 }): readonly TailscaleMeshEndpoint[] {
   const endpoints: TailscaleMeshEndpoint[] = [];
   const seen = new Set<string>();
@@ -283,6 +286,12 @@ export function buildHubReachableEndpoints(input: {
     if (!host) return;
     const trimmed = host.trim();
     if (!trimmed) return;
+    if (
+      input.listenerFamily &&
+      !isHostCompatibleWithListenerFamily(trimmed, input.listenerFamily)
+    ) {
+      return;
+    }
     const url = formatMeshUrl(trimmed, input.port, "http");
     if (!seen.has(url)) {
       seen.add(url);
@@ -312,6 +321,7 @@ export function buildHubReachableUrls(input: {
   readonly lanAddresses?: readonly string[];
   readonly allowLan?: boolean;
   readonly customHost?: string;
+  readonly listenerFamily?: ListenerAddressFamily;
 }): readonly string[] {
   return buildHubReachableEndpoints(input).map((endpoint) => endpoint.url);
 }

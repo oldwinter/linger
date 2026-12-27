@@ -86,7 +86,13 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
         sourceMessageId: "source",
       });
     });
-    fireEvent.click(screen.getByTestId("composer-expand-writing-button"));
+    const inlineTextarea = screen.getByLabelText("Message Room");
+    inlineTextarea.focus();
+    fireEvent.keyDown(inlineTextarea, {
+      key: "E",
+      metaKey: true,
+      shiftKey: true,
+    });
     const sheet = await screen.findByTestId<HTMLTextAreaElement>(
       "composer-focus-sheet-textarea",
     );
@@ -129,10 +135,7 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
 
     const textarea = screen.getByRole("textbox", { name: "Message Room" });
     const sendButton = screen.getByTestId("composer-send-button");
-    const toggle = screen.getByTestId("composer-send-shortcut-toggle");
-
-    expect(toggle).toHaveAttribute("data-send-shortcut", "enter");
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("composer-send-shortcut-toggle")).toBeNull();
     expect(sendButton).toHaveAttribute("title", "Send (Enter)");
     expect(sendButton).toHaveAttribute("aria-keyshortcuts", "Enter");
 
@@ -147,7 +150,7 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0]![0]).toMatchObject({ body: "Line 1" });
 
-    // Switch to mod-enter via Settings row; toolbar toggle and send button sync immediately.
+    // Switch to mod-enter via Settings row; send button tooltip & shortcut sync immediately.
     const select = screen.getByRole("combobox", { name: "Send shortcut" });
     fireEvent.click(select);
     fireEvent.click(
@@ -157,8 +160,6 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
     expect(readSendShortcutMode()).toBe("mod-enter");
     expect(hasSendShortcutPreference()).toBe(true);
     expect(localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY)).toBe("mod-enter");
-    expect(toggle).toHaveAttribute("data-send-shortcut", "mod-enter");
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(sendButton.getAttribute("title")).toMatch(
       /^Send \((⌘↵|Ctrl\+Enter)\)$/u,
     );
@@ -191,13 +192,37 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
     // Persists across remount.
     firstRender.unmount();
     renderWithQuery(<MessageComposer onSend={onSend} />);
-    expect(screen.getByTestId("composer-send-shortcut-toggle")).toHaveAttribute(
-      "data-send-shortcut",
-      "mod-enter",
-    );
+    expect(screen.queryByTestId("composer-send-shortcut-toggle")).toBeNull();
     expect(
       screen.getByTestId("composer-send-button").getAttribute("title"),
     ).toMatch(/^Send \((⌘↵|Ctrl\+Enter)\)$/u);
+  });
+
+  it("progressively discloses Focus Writing expand button only for multiline or >=120-char drafts while keeping Cmd+Shift+E available", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    renderWithQuery(<MessageComposer onSend={onSend} />);
+
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+
+    // Empty and short single-line drafts keep the resting toolbar serene.
+    expect(screen.queryByTestId("composer-send-shortcut-toggle")).toBeNull();
+    expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "Quick question" } });
+    expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
+
+    // Reaching 120 characters reveals the Focus Writing button.
+    fireEvent.change(textarea, { target: { value: "a".repeat(120) } });
+    expect(screen.getByTestId("composer-expand-writing-button")).toBeVisible();
+
+    // Dropping back below 120 chars hides it again; a newline reveals it.
+    fireEvent.change(textarea, { target: { value: "Line 1" } });
+    expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "Line 1\nLine 2" } });
+    expect(screen.getByTestId("composer-expand-writing-button")).toBeVisible();
   });
 
   it("degrades cleanly in memory when localStorage throws SecurityError including clear fallback", () => {
@@ -316,7 +341,7 @@ describe("N1 send shortcut preference and composer keyboard semantics", () => {
     renderWithQuery(
       <div>
         <ChatUxSettingsRow />
-        <MessageComposer onSend={onSend} />
+        <MessageComposer initialValue={"Line 1\nLine 2"} onSend={onSend} />
       </div>,
     );
 
@@ -638,9 +663,8 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     );
 
     const expandButton = screen.getByTestId("composer-expand-writing-button");
-    const shortcutToggle = screen.getByTestId("composer-send-shortcut-toggle");
     expect(expandButton).not.toHaveAttribute("data-voice-risk");
-    expect(shortcutToggle).not.toHaveAttribute("data-voice-risk");
+    expect(screen.queryByTestId("composer-send-shortcut-toggle")).toBeNull();
 
     const lengthStatus = screen.getByRole("status");
     expect(lengthStatus).toHaveClass("tabular-nums");
@@ -662,7 +686,9 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     );
 
     // Switch to "mod-enter" mode: keycap hidden and shortcut-free aria-label/title used.
-    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle"));
+    act(() => {
+      writeSendShortcutMode("mod-enter");
+    });
     expect(deliveryToggle.querySelector("kbd")).toBeNull();
     expect(deliveryToggle).toHaveAttribute("aria-label", "Switch to Queue");
     expect(deliveryToggle).toHaveAttribute("title", "Switch to Queue");
@@ -677,13 +703,17 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     );
 
     // Switching back to "enter" mode restores the ↵ keycap in Queue state.
-    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle"));
+    act(() => {
+      writeSendShortcutMode("enter");
+    });
     expect(deliveryToggle.querySelector("kbd")).toHaveTextContent("↵");
 
     // Localized zh-CN shortcut-free label in mod-enter mode.
     await setLanguage("zh-CN");
     fireEvent.click(deliveryToggle); // back to steer
-    fireEvent.click(screen.getByTestId("composer-send-shortcut-toggle")); // mod-enter
+    act(() => {
+      writeSendShortcutMode("mod-enter");
+    });
     expect(deliveryToggle.querySelector("kbd")).toBeNull();
     expect(deliveryToggle).toHaveAttribute(
       "aria-label",
@@ -699,7 +729,11 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     });
     const { rerender } = render(
       <QueryClientProvider client={client}>
-        <MessageComposer disabled={false} onSend={onSend} />
+        <MessageComposer
+          disabled={false}
+          initialValue={"Line 1\nLine 2"}
+          onSend={onSend}
+        />
       </QueryClientProvider>,
     );
 
@@ -709,7 +743,11 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     // Brief disconnect / read-only transition closes and resets focusSheetState.
     rerender(
       <QueryClientProvider client={client}>
-        <MessageComposer disabled onSend={onSend} />
+        <MessageComposer
+          disabled
+          initialValue={"Line 1\nLine 2"}
+          onSend={onSend}
+        />
       </QueryClientProvider>,
     );
     expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
@@ -717,7 +755,11 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     // Re-enabling composer must NOT auto-resurrect the writing sheet.
     rerender(
       <QueryClientProvider client={client}>
-        <MessageComposer disabled={false} onSend={onSend} />
+        <MessageComposer
+          disabled={false}
+          initialValue={"Line 1\nLine 2"}
+          onSend={onSend}
+        />
       </QueryClientProvider>,
     );
     expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
@@ -727,13 +769,22 @@ describe("N1 Focus Writing Sheet lossless sync, modal A11y, and voice-risk compl
     expect(await screen.findByTestId("composer-focus-sheet")).toBeVisible();
     rerender(
       <QueryClientProvider client={client}>
-        <MessageComposer disabled={false} onSend={onSend} submitLabel="Save" />
+        <MessageComposer
+          disabled={false}
+          initialValue={"Line 1\nLine 2"}
+          onSend={onSend}
+          submitLabel="Save"
+        />
       </QueryClientProvider>,
     );
     expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();
     rerender(
       <QueryClientProvider client={client}>
-        <MessageComposer disabled={false} onSend={onSend} />
+        <MessageComposer
+          disabled={false}
+          initialValue={"Line 1\nLine 2"}
+          onSend={onSend}
+        />
       </QueryClientProvider>,
     );
     expect(screen.queryByTestId("composer-focus-sheet")).toBeNull();

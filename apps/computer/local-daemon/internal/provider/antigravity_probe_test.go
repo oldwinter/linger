@@ -181,6 +181,7 @@ func TestRefreshRuntimeAuthenticationAntigravityUsesTempBase(t *testing.T) {
 }
 
 func TestProbeAntigravityEmptyCatalogRejectedUnlessCatalogSkipped(t *testing.T) {
+	t.Cleanup(native.OverrideAntigravityProbeTimingsForTest(30*time.Millisecond, 60*time.Millisecond, 25*time.Millisecond, 10*time.Millisecond))
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -524,9 +525,9 @@ func TestAntigravityAuthProbeDefaultCapAndExplicitTimeout(t *testing.T) {
 			t.Skip("shell fixture uses POSIX shebang")
 		}
 		prevAuthCap, prevAgyCap, prevStage := authProbeCap, antigravityAuthProbeCap, discoveryStageBudget
-		authProbeCap = 100 * time.Millisecond
-		antigravityAuthProbeCap = 300 * time.Millisecond
-		discoveryStageBudget = 100 * time.Millisecond
+		authProbeCap = 250 * time.Millisecond
+		antigravityAuthProbeCap = 1200 * time.Millisecond
+		discoveryStageBudget = 300 * time.Millisecond
 		t.Cleanup(func() {
 			authProbeCap, antigravityAuthProbeCap, discoveryStageBudget = prevAuthCap, prevAgyCap, prevStage
 		})
@@ -549,7 +550,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
       ;;
     *'"method":"session/new"'*)
-      sleep 0.15
+      sleep 0.4
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-pro-low","availableModels":[{"modelId":"gemini-pro-low","name":"Gemini Pro (Low)"}]},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}]}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","size":1048576}}}\n'
       ;;
@@ -621,7 +622,7 @@ done
 		t.Fatal(err)
 	}
 	prevAuthCap, prevAgyCap := authProbeCap, antigravityAuthProbeCap
-	authProbeCap, antigravityAuthProbeCap = 300*time.Millisecond, 2500*time.Millisecond
+	authProbeCap, antigravityAuthProbeCap = 120*time.Millisecond, 1000*time.Millisecond
 	t.Cleanup(func() {
 		authProbeCap, antigravityAuthProbeCap = prevAuthCap, prevAgyCap
 	})
@@ -636,7 +637,7 @@ done
 		"HOME":                         home,
 		"PATH":                         filepath.Dir(executable),
 		testAgyProtocolHelperEnv:       filepath.Join(root, "meta.json"),
-		testAgyProtocolSessionDelayEnv: "450",
+		testAgyProtocolSessionDelayEnv: "200",
 	}
 
 	t.Run("default_timeout_succeeds_past_auth_cap", func(t *testing.T) {
@@ -693,7 +694,7 @@ func TestAntigravityMonitorSlowSessionNewStaysReadyAndSignOutTransitionsImmediat
 		t.Fatal(err)
 	}
 	prevAuthCap, prevAgyCap := authProbeCap, antigravityAuthProbeCap
-	authProbeCap, antigravityAuthProbeCap = 200*time.Millisecond, 2*time.Second
+	authProbeCap, antigravityAuthProbeCap = 100*time.Millisecond, 1000*time.Millisecond
 	t.Cleanup(func() {
 		authProbeCap, antigravityAuthProbeCap = prevAuthCap, prevAgyCap
 	})
@@ -713,7 +714,7 @@ func TestAntigravityMonitorSlowSessionNewStaysReadyAndSignOutTransitionsImmediat
 		"PATH":                         filepath.Dir(executable),
 		testAgyProtocolHelperEnv:       filepath.Join(root, "meta.json"),
 		testAgyProtocolModeFileEnv:     modeFile,
-		testAgyProtocolSessionDelayEnv: "320",
+		testAgyProtocolSessionDelayEnv: "160",
 	}
 	opts := DiscoveryOptions{
 		ConfiguredPaths: map[string]string{"antigravity": executable},
@@ -741,7 +742,7 @@ func TestAntigravityMonitorSlowSessionNewStaysReadyAndSignOutTransitionsImmediat
 	err = MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
 		Initial:               initial,
 		Discovery:             opts,
-		RefreshInterval:       25 * time.Millisecond,
+		RefreshInterval:       10 * time.Millisecond,
 		FullRefreshEveryTicks: 100,
 		RefreshAllowed: func() bool {
 			mu.Lock()

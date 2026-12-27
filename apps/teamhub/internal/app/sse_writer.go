@@ -87,6 +87,10 @@ func (w *sseWriter) Close() {
 }
 
 func (w *sseWriter) prepareWrite() bool {
+	return w.prepareWriteUntil(time.Time{})
+}
+
+func (w *sseWriter) prepareWriteUntil(hardDeadline time.Time) bool {
 	if w == nil || w.failed {
 		return false
 	}
@@ -98,11 +102,33 @@ func (w *sseWriter) prepareWrite() bool {
 		w.failed = true
 		return false
 	}
-	if err := w.controller.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	now := time.Now()
+	deadline := now.Add(w.writeTimeout)
+	if !hardDeadline.IsZero() {
+		if !hardDeadline.After(now) {
+			w.failed = true
+			return false
+		}
+		if hardDeadline.Before(deadline) {
+			deadline = hardDeadline
+		}
+	}
+	if err := w.controller.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.failed = true
 		return false
 	}
 	return true
+}
+
+func (w *sseWriter) writeLineUntil(line []byte, hardDeadline time.Time) bool {
+	if !w.prepareWriteUntil(hardDeadline) {
+		return false
+	}
+	if _, err := w.c.Writer.Write(line); err != nil {
+		w.failed = true
+		return false
+	}
+	return w.flushAfterWrite()
 }
 
 func (w *sseWriter) writeRaw(text string) bool {

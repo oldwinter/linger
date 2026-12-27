@@ -122,7 +122,8 @@ export type ServiceFeature =
   | "dsh_extensions"
   | "model_response_truncation"
   | "system_telemetry_pinned_source"
-  | "runtime_catalog_diagnostic_codes";
+  | "runtime_catalog_diagnostic_codes"
+  | "runtime_diagnostics_pending";
 export type JsonValue =
   | null
   | boolean
@@ -3325,6 +3326,10 @@ export interface RunnerRuntimeDiagnostics {
   sent_at: Timestamp;
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Sent only when runner.welcome service_features advertises runtime_diagnostics_pending.
+   */
+  runtime_diagnostics_pending?: boolean;
   /**
    * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
    */

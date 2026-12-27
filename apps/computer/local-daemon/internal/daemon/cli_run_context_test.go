@@ -187,6 +187,7 @@ func cliWorkspace(t *testing.T, withConfig bool) (string, *runContextProbe) {
 }
 
 func TestRunStartWritesRunContextBeforeProviderStart(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, true)
 	first := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"},"cli_run_context":{"run_id":"run_one","scope":{"kind":"room","id":"room-1"}}}`
 	if got := startOperation(t, root, first, probe); got != protocol.EventOperationCompleted {
@@ -204,6 +205,7 @@ func TestRunStartWritesRunContextBeforeProviderStart(t *testing.T) {
 }
 
 func TestRunStartWithoutScopeWritesNoCLIFiles(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	startOperation(t, root, `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one"}}`, probe)
 	if probe.started != 1 {
@@ -215,6 +217,7 @@ func TestRunStartWithoutScopeWritesNoCLIFiles(t *testing.T) {
 }
 
 func TestRunStartWithoutScopeRemovesStaleCLIFiles(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, true)
 	if err := os.WriteFile(probe.path, []byte(`{"run_id":"stale"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -231,6 +234,7 @@ func TestRunStartWithoutScopeRemovesStaleCLIFiles(t *testing.T) {
 }
 
 func TestRunStartWritesConfigPointingAtIsolatedRunToken(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
 	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one","scope":{"kind":"task","id":"task-1"}}}`
@@ -275,6 +279,7 @@ func TestRunStartWritesConfigPointingAtIsolatedRunToken(t *testing.T) {
 }
 
 func TestRunStartLookAroundReadOnlySweepWritesIsolatedRunToken(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
 	payload := `{"kind":"run.start","runtime":{"type":"codex"},"run_context":{"execution_run_ref":"la_run_7","policy_mode":"read_only_sweep"}}`
@@ -291,6 +296,7 @@ func TestRunStartLookAroundReadOnlySweepWritesIsolatedRunToken(t *testing.T) {
 }
 
 func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	empty, err := clicredential.Open(filepath.Join(t.TempDir(), "agent-cli-credentials"))
 	if err != nil {
@@ -312,6 +318,7 @@ func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T
 }
 
 func TestRunStartExchangeFailureFailsClosedBeforeProviderStart(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
 	store.SetRunTokenExchanger(func(context.Context, clicredential.Profile, string, clicredential.RunTokenRequest) (clicredential.IssuedRunToken, error) {
@@ -332,6 +339,7 @@ func TestRunStartExchangeFailureFailsClosedBeforeProviderStart(t *testing.T) {
 }
 
 func TestRunStartRotationKeepsIsolatedTokenFileAndExchangesWithNewBootstrap(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, false)
 	store, err := clicredential.Open(filepath.Join(t.TempDir(), "agent-cli-credentials"))
 	if err != nil {
@@ -372,6 +380,7 @@ func TestRunStartRotationKeepsIsolatedTokenFileAndExchangesWithNewBootstrap(t *t
 }
 
 func TestRunStartRejectsInvalidRunContextBeforeProviderStart(t *testing.T) {
+	t.Parallel()
 	for name, payload := range map[string]string{
 		"non-object": `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":[1]}`,
 		"oversized":  `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"pad":"` + strings.Repeat("x", 16*1024) + `"}}`,
@@ -392,6 +401,7 @@ func TestRunStartRejectsInvalidRunContextBeforeProviderStart(t *testing.T) {
 }
 
 func TestSessionResumeDoesNotTouchRunContext(t *testing.T) {
+	t.Parallel()
 	root, probe := cliWorkspace(t, true)
 	if err := os.WriteFile(probe.path, []byte(`{"run_id":"keep"}`), 0o600); err != nil {
 		t.Fatal(err)

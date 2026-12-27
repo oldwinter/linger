@@ -1,6 +1,6 @@
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { type CSSProperties, type ReactNode, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -81,7 +81,7 @@ export function LocalComputerGate({
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const [platform, setPlatform] = useState(browserComputerPlatform);
-  const [cliStepsOpen, setCliStepsOpen] = useState(true);
+  const [cliStepsOpen, setCliStepsOpen] = useState(false);
   // The desktop preloads this page hidden so "Open Linger" can reveal a
   // rendered Room, and the realtime stream is closed while hidden, so the gate
   // keeps polling in the background or it never sees Another Me arrive.
@@ -124,7 +124,17 @@ export function LocalComputerGate({
           {t(computersMessages.gateIntro)}
         </p>
         {desktop || !showCliSteps ? null : (
-          <ComputerPlatformSelector onChange={setPlatform} value={platform} />
+          <div
+            data-testid="gate-platform-selector"
+            style={
+              {
+                "--app-field-focus": "hsl(var(--town-foreground))",
+                "--app-ring": "hsl(var(--town-foreground) / 0.35)",
+              } as CSSProperties
+            }
+          >
+            <ComputerPlatformSelector onChange={setPlatform} value={platform} />
+          </div>
         )}
       </header>
 

@@ -8,7 +8,7 @@ import {
   Settings02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useId, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, useId, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -25,51 +25,18 @@ import { ActionHomeCard } from "./action-home-card";
 import type { ActionHomeController } from "./action-home-queries";
 import type { ActionHomeVariant } from "./types";
 
-const NARROW_VIEWPORT_QUERY = "(max-width: 639.98px)";
-
-function readIsNarrowViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  if (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia(NARROW_VIEWPORT_QUERY).matches
-  ) {
-    return true;
-  }
-  return (
-    typeof window.innerWidth === "number" &&
-    window.innerWidth > 0 &&
-    window.innerWidth < 640
-  );
-}
-
-function subscribeNarrowViewport(onChange: () => void): () => void {
-  if (typeof window === "undefined") return () => {};
-  const mediaQuery =
-    typeof window.matchMedia === "function"
-      ? window.matchMedia(NARROW_VIEWPORT_QUERY)
-      : undefined;
-  mediaQuery?.addEventListener?.("change", onChange);
-  window.addEventListener("resize", onChange);
-  return () => {
-    mediaQuery?.removeEventListener?.("change", onChange);
-    window.removeEventListener("resize", onChange);
-  };
-}
-
-function useIsNarrowViewport(): boolean {
-  return useSyncExternalStore(
-    subscribeNarrowViewport,
-    readIsNarrowViewport,
-    () => false,
-  );
-}
-
 const DEFAULT_VISIBLE_LIMIT: Record<ActionHomeVariant, number> = {
   briefing: 4,
   "chat-strip": 2,
   home: 4,
   "live-center": 3,
 };
+
+const LIVE_CENTER_CALM_CTA_STYLE = {
+  "--town-primary": "var(--town-secondary)",
+  "--town-primary-foreground": "var(--town-foreground)",
+  "--town-shadow-button": "var(--town-shadow-outline)",
+} as CSSProperties;
 
 const ACTION_HOME_RECEIPT_DANGER = [
   "border-(--app-status-danger-border)",
@@ -103,8 +70,7 @@ export function ActionHomeFeed({
   const inRouter = useInRouterContext();
   const [expanded, setExpanded] = useState(false);
   const [stripCollapsedPreference, setStripCollapsed] = useState<boolean>();
-  const isNarrowViewport = useIsNarrowViewport();
-  const collapseOnNarrowScreen = variant === "chat-strip" && isNarrowViewport;
+  const isCollapsibleStrip = variant === "chat-strip" || variant === "briefing";
 
   const isCompact = variant === "live-center" || variant === "chat-strip";
   const visibleLimit = DEFAULT_VISIBLE_LIMIT[variant];
@@ -122,8 +88,10 @@ export function ActionHomeFeed({
             item.priority === "urgent",
         )
       : controller.items;
+  // Default chat-strip and briefing surfaces to a slim 1-line collapsible pill
+  // so conversation messages and briefing playback always own the viewport.
   const stripCollapsed =
-    stripCollapsedPreference ?? (collapseOnNarrowScreen && !controller.error);
+    stripCollapsedPreference ?? (isCollapsibleStrip && !controller.error);
   const previewSource = urgent.length > 0 ? urgent : controller.items;
   const preview = previewSource.slice(0, visibleLimit);
   const visibleItems = expanded ? controller.items : preview;
@@ -131,18 +99,9 @@ export function ActionHomeFeed({
   const mutedCount = controller.mutedRules.length;
   const settingsMutesPath = `/t/${encodeURIComponent(tenantId)}/settings/general#action-home-mutes`;
 
-  // In live-center, active chat-strip, or simple home desk, stay quiet when
-  // loading with zero items or when empty and no receipt/error is active so we
-  // never add noise, contradict active Live Center attention items, or stack
-  // duplicate empty states.
-  if (
-    (variant === "live-center" ||
-      variant === "chat-strip" ||
-      variant === "home") &&
-    totalItems === 0 &&
-    !controller.receipt &&
-    !controller.error
-  ) {
+  // Stay quiet when empty and no receipt/error is active so chat, briefing,
+  // live-center, and simple home never stack duplicate empty chrome.
+  if (totalItems === 0 && !controller.receipt && !controller.error) {
     if (
       variant === "live-center" &&
       !controller.isLoading &&
@@ -259,15 +218,16 @@ export function ActionHomeFeed({
             />
           </button>
 
-          {variant === "chat-strip" ? (
+          {isCollapsibleStrip ? (
             <button
               aria-expanded={!stripCollapsed}
               aria-label={t(stripCollapsed ? m.expandStrip : m.collapseStrip)}
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="action-home-strip-toggle"
               onClick={() => setStripCollapsed(!stripCollapsed)}
               type="button"
             >
+              <span>{t(stripCollapsed ? m.expandStrip : m.collapseStrip)}</span>
               <Icon
                 icon={stripCollapsed ? ArrowDown01Icon : ArrowUp01Icon}
                 size={14}
@@ -417,7 +377,15 @@ export function ActionHomeFeed({
                   ? "grid-cols-1 sm:grid-cols-2"
                   : "grid-cols-1",
               )}
+              data-action-home-cta-tone={
+                variant === "live-center" ? "secondary" : undefined
+              }
               data-testid="action-home-card-list"
+              style={
+                variant === "live-center"
+                  ? LIVE_CENTER_CALM_CTA_STYLE
+                  : undefined
+              }
             >
               {visibleItems.map((item) => (
                 <ActionHomeCard

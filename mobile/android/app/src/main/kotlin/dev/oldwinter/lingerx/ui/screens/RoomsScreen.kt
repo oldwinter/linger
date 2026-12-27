@@ -91,6 +91,7 @@ import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.SimpleActivityRow
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
+import dev.oldwinter.lingerx.ui.components.PullToRefreshThresholdHaptic
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyState
@@ -304,6 +305,7 @@ fun RoomsScreen(
         }
 
     val pullRefreshState = rememberPullToRefreshState()
+    PullToRefreshThresholdHaptic(pullRefreshState)
     val roomList = rememberLazyListState()
     val showVoice = !simple && onOpenQuickTalk != null && !adaptive.useNavRail && !searchOpen
     val safeHeight = with(LocalDensity.current) { 78.dp.roundToPx() }

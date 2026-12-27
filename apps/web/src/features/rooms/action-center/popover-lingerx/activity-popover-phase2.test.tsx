@@ -21,10 +21,16 @@ import type {
 import { setLanguage } from "@/i18n/language";
 import zhPopover from "@/i18n/locales/lingerx/activity-popover.zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import { resetComposerAttachmentDraftsForTest } from "../../chat/composer-attachment-drafts";
 import type { VoiceModeEvent } from "../../chat/voice-mode/voice-mode-controller";
 import { VoiceModeFailureError } from "../../chat/voice-mode/voice-mode-errors";
+import {
+  setVoiceModeSessionForTest,
+  type VoiceModeSession,
+} from "../../chat/voice-mode/voice-mode-session";
+import { setOpenVoiceModeForTest } from "../../chat/voice-mode/voice-mode-transport";
 import { TeamHubEventSync } from "../../event-sync";
 import { InterfaceContext } from "../../interface-mode/workspace-context";
 import {
@@ -66,32 +72,14 @@ interface MockVoiceConnectionHandle {
   readonly stopSignal?: AbortSignal;
 }
 
-const voiceTransportMock = vi.hoisted(() => ({
+const voiceTransportMock = {
   connections: [] as MockVoiceConnectionHandle[],
   openVoiceMode: vi.fn(),
-}));
+};
 
-const voiceModeSessionMock = vi.hoisted(() => ({
+const voiceModeSessionMock = {
   session: undefined as { readonly sourceId: string } | undefined,
-}));
-
-vi.mock("../../chat/voice-mode/voice-mode-transport", () => ({
-  openVoiceMode: voiceTransportMock.openVoiceMode,
-}));
-
-vi.mock("../../chat/voice-mode/voice-mode-session", async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import("../../chat/voice-mode/voice-mode-session")
-    >();
-  return {
-    ...actual,
-    useOptionalVoiceModeSession: () =>
-      voiceModeSessionMock.session
-        ? { session: voiceModeSessionMock.session }
-        : undefined,
-  };
-});
+};
 
 function makeQueryClient() {
   return new QueryClient({
@@ -264,13 +252,19 @@ describe("Activity Popover Phase 2 — SSE comments, inline tracking revision, a
     resetActivityPopoverDraftsForTest();
     resetComposerAttachmentDraftsForTest();
     voiceModeSessionMock.session = undefined;
+    setOpenVoiceModeForTest(voiceTransportMock.openVoiceMode);
+    setVoiceModeSessionForTest(() =>
+      voiceModeSessionMock.session
+        ? { session: voiceModeSessionMock.session as VoiceModeSession }
+        : undefined,
+    );
     setupDefaultVoiceTransportMock();
-    Object.defineProperty(window, "innerWidth", {
+    defineGlobalProperty(window, "innerWidth", {
       configurable: true,
       value: 1280,
       writable: true,
     });
-    Object.defineProperty(navigator, "onLine", {
+    defineGlobalProperty(navigator, "onLine", {
       configurable: true,
       value: true,
     });

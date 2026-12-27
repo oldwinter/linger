@@ -231,7 +231,7 @@ func canonicalAgentTypes(agentTypes []string) bool {
 	canonical := []string{"anotherme", "general"}
 	index := 0
 	for _, known := range canonical {
-		if index < len(agentTypes) && agentTypes[index] == known { //nolint:gosec // index is bounds-checked by the preceding condition
+		if index < len(agentTypes) && agentTypes[index] == known {
 			index++
 		}
 	}

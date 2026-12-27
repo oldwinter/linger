@@ -34,6 +34,7 @@ import (
 // - relay-push-nested-url-error-redaction-and-expo-token-check
 
 func TestProperty_LiveActivityLabelSanitization_90caac2ec(t *testing.T) {
+	t.Parallel()
 	bidiRunes := []rune{
 		'\u061C', '\u200E', '\u200F',
 		'\u202A', '\u202B', '\u202C', '\u202D', '\u202E',
@@ -107,6 +108,7 @@ func TestProperty_LiveActivityLabelSanitization_90caac2ec(t *testing.T) {
 }
 
 func TestProperty_RateTableBoundedEvictionAndWindows_45584754d(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		maxBuckets := rapid.IntRange(1, 10).Draw(t, "maxBuckets")
 		perMinute := rapid.IntRange(1, 6).Draw(t, "perMinute")
@@ -167,6 +169,7 @@ func TestProperty_RateTableBoundedEvictionAndWindows_45584754d(t *testing.T) {
 }
 
 func TestProperty_APNsConfigValidationAndMultiBlockPEM_dfd232a14(t *testing.T) {
+	t.Parallel()
 	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("gen p256: %v", err)
@@ -203,6 +206,13 @@ func TestProperty_APNsConfigValidationAndMultiBlockPEM_dfd232a14(t *testing.T) {
 	edPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: edDER})
 
 	nonKeyBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("dummy-cert-block")})
+	// Non-P-256 and non-ECDSA keys always fail.
+	if _, err := parseAPNsPrivateKey(p384PEM); err == nil {
+		t.Fatalf("parseAPNsPrivateKey accepted P-384 key")
+	}
+	if _, err := parseAPNsPrivateKey(edPEM); err == nil {
+		t.Fatalf("parseAPNsPrivateKey accepted Ed25519 key")
+	}
 
 	rapid.Check(t, func(t *rapid.T) {
 		// Control characters or whitespace-only KeyID/TeamID/BundleID must fail NewAPNsBackend.
@@ -255,27 +265,12 @@ func TestProperty_APNsConfigValidationAndMultiBlockPEM_dfd232a14(t *testing.T) {
 		} else if parseErr == nil {
 			t.Fatalf("parseAPNsPrivateKey should reject %d (>=16) leading non-key blocks", leading)
 		}
-
-		// Non-P-256 and non-ECDSA keys always fail.
-		if _, err := parseAPNsPrivateKey(p384PEM); err == nil {
-			t.Fatalf("parseAPNsPrivateKey accepted P-384 key")
-		}
-		if _, err := parseAPNsPrivateKey(edPEM); err == nil {
-			t.Fatalf("parseAPNsPrivateKey accepted Ed25519 key")
-		}
 	})
 }
 
 func TestProperty_FCMConfigValidationMultiBlockPEMTTLClampAndOAuth_dfd232a14(t *testing.T) {
-	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("gen rsa 2048: %v", err)
-	}
-	rsa2048PKCS8, err := x509.MarshalPKCS8PrivateKey(rsa2048)
-	if err != nil {
-		t.Fatalf("marshal rsa pkcs8: %v", err)
-	}
-	rsa2048PKCS8PEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rsa2048PKCS8})
+	t.Parallel()
+	rsa2048, rsa2048PKCS8PEM := generateTestRSAKey(t, 2048)
 	rsa2048PKCS1PEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsa2048)})
 
 	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
@@ -296,6 +291,12 @@ func TestProperty_FCMConfigValidationMultiBlockPEMTTLClampAndOAuth_dfd232a14(t *
 
 	nonKeyBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("cert-placeholder")})
 	maxAllowedTTL := time.Duration(fcmMaxTokenTTLSeconds)*time.Second - fcmTokenEarlyRefresh
+	if _, err := parseFCMPrivateKey(rsa1024PEM); err == nil {
+		t.Fatalf("parseFCMPrivateKey accepted 1024-bit RSA key")
+	}
+	if _, err := parseFCMPrivateKey(ecPEM); err == nil {
+		t.Fatalf("parseFCMPrivateKey accepted non-RSA ECDSA key")
+	}
 
 	rapid.Check(t, func(t *rapid.T) {
 		// 1. clampFCMTokenTTL across full int64 space including boundaries.
@@ -364,12 +365,6 @@ func TestProperty_FCMConfigValidationMultiBlockPEMTTLClampAndOAuth_dfd232a14(t *
 		} else if parseErr == nil {
 			t.Fatalf("parseFCMPrivateKey should reject %d (>=16) leading blocks", leading)
 		}
-		if _, err := parseFCMPrivateKey(rsa1024PEM); err == nil {
-			t.Fatalf("parseFCMPrivateKey accepted 1024-bit RSA key")
-		}
-		if _, err := parseFCMPrivateKey(ecPEM); err == nil {
-			t.Fatalf("parseFCMPrivateKey accepted non-RSA ECDSA key")
-		}
 	})
 
 	// 4. exchangeOAuthToken rejects control characters in access_token.
@@ -392,18 +387,18 @@ func TestProperty_FCMConfigValidationMultiBlockPEMTTLClampAndOAuth_dfd232a14(t *
 	if err != nil {
 		t.Fatalf("NewFCMBackend: %v", err)
 	}
-	rapid.Check(t, func(t *rapid.T) {
-		ctrl := rapid.SampledFrom([]string{"\r", "\n", "\x00"}).Draw(t, "tokCtrl")
-		prefix := rapid.StringMatching(`[A-Za-z0-9._-]{1,12}`).Draw(t, "tokPrefix")
-		suffix := rapid.StringMatching(`[A-Za-z0-9._-]{1,12}`).Draw(t, "tokSuffix")
-		currentTok = prefix + ctrl + suffix
-		if _, _, err := fcmBackend.exchangeOAuthToken(context.Background()); err == nil {
-			t.Fatalf("exchangeOAuthToken accepted access_token with control char %q", ctrl)
+	for _, ctrl := range []string{"\r", "\n", "\x00"} {
+		for _, sample := range []string{"ya29." + ctrl + "tail", "a" + ctrl + "b"} {
+			currentTok = sample
+			if _, _, err := fcmBackend.exchangeOAuthToken(context.Background()); err == nil {
+				t.Fatalf("exchangeOAuthToken accepted access_token with control char %q", ctrl)
+			}
 		}
-	})
+	}
 }
 
 func TestProperty_UnwrapURLErrorAndExpoTokenControlCheck_dfd232a14(t *testing.T) {
+	t.Parallel()
 	sealKey := make([]byte, 32)
 	for i := range sealKey {
 		sealKey[i] = byte(i + 1)

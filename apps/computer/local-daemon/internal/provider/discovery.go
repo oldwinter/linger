@@ -120,6 +120,8 @@ type DiagnosticError struct {
 	Message string `json:"message"`
 }
 
+// Structured runtime diagnostic error codes emitted across the Runner Gateway
+// and OpenAPI contracts.
 const (
 	RuntimeErrorCodeDiagnosticFailed      = "RUNTIME_DIAGNOSTIC_FAILED"
 	RuntimeErrorCodeProxyUnreachable      = "RUNTIME_PROXY_UNREACHABLE"

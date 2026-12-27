@@ -16,6 +16,7 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  type BigIntStats,
   type Dirent,
 } from "node:fs";
 import {
@@ -65,8 +66,19 @@ const REGISTRY_FILENAME = "registry.json";
 const MAX_RENAME_RACE_RETRIES = 3;
 const OWNERSHIP_CACHE_TTL_MS = 5_000;
 const MAX_OWNERSHIP_SCAN_TENANTS = 256;
+const EMPTY_OWNED_AGENTS: ReadonlySet<string> = new Set();
 const NOFOLLOW_FLAG =
   typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+
+interface CachedTenantOwnership {
+  readonly cachedAtMs: number;
+  readonly signature: string;
+  readonly ownedAgents: ReadonlySet<string>;
+}
+
+function formatBigIntStatSignature(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
 
 export class SoulGrowthSymlinkError extends Error {
   constructor(message: string) {
@@ -477,11 +489,7 @@ export class SoulGrowthStore {
   readonly #rootDir: string;
   readonly #beforeAtomicRenameForTest?: (targetPath: string) => Promise<void>;
   #writeQueue: Promise<void> = Promise.resolve();
-  #ownershipCache?: {
-    readonly cachedAtMs: number;
-    readonly tenantsDirMtimeMs: number;
-    readonly ownersByAgent: ReadonlyMap<string, ReadonlySet<string>>;
-  };
+  readonly #ownershipCache = new Map<string, CachedTenantOwnership>();
 
   constructor(rootDir: string, options: SoulGrowthStoreOptions = {}) {
     if (!rootDir || !rootDir.trim()) {
@@ -492,7 +500,7 @@ export class SoulGrowthStore {
   }
 
   #invalidateOwnershipCache(): void {
-    this.#ownershipCache = undefined;
+    this.#ownershipCache.clear();
   }
 
   #findExactDirEntrySync(
@@ -1308,110 +1316,176 @@ export class SoulGrowthStore {
     return false;
   }
 
-  #buildOwnershipIndexSync(
+  #statRegularFileSignatureSync(filePath: string): string {
+    try {
+      const info = lstatSync(filePath, { bigint: true });
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return "non-regular";
+      }
+      return formatBigIntStatSignature(info);
+    } catch (error) {
+      if (isEnoent(error)) return "missing";
+      throw error;
+    }
+  }
+
+  #inspectTenantOwnershipMetadataSync(otherTenantDir: string):
+    | {
+        readonly signature: string;
+        readonly childEntries: readonly Dirent[];
+      }
+    | undefined {
+    const dirInfo = lstatSync(otherTenantDir, { bigint: true });
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+      return undefined;
+    }
+
+    const childEntries = readdirSync(otherTenantDir, { withFileTypes: true });
+    let hasRegistry = false;
+    let hasState = false;
+    const mdNames: string[] = [];
+    const messageFilenames: string[] = [];
+
+    for (const child of childEntries) {
+      if (child.isSymbolicLink() || !child.isFile()) continue;
+      if (!isSafeFilename(child.name)) continue;
+      if (child.name === REGISTRY_FILENAME) {
+        hasRegistry = true;
+      } else if (child.name === "state.json") {
+        hasState = true;
+      } else if (child.name.endsWith(".md")) {
+        const base = child.name.slice(0, -3);
+        if (isValidSoulGrowthAgentId(base)) {
+          mdNames.push(child.name);
+        }
+      } else if (child.name.endsWith(".messages.json")) {
+        const base = child.name.slice(0, -".messages.json".length);
+        if (isValidSoulGrowthAgentId(base)) {
+          messageFilenames.push(child.name);
+        }
+      }
+    }
+
+    mdNames.sort();
+    messageFilenames.sort();
+
+    const registrySig = hasRegistry
+      ? this.#statRegularFileSignatureSync(
+          path.join(otherTenantDir, REGISTRY_FILENAME),
+        )
+      : "missing";
+    const stateSig = hasState
+      ? this.#statRegularFileSignatureSync(
+          path.join(otherTenantDir, "state.json"),
+        )
+      : "missing";
+    const messageSigs = messageFilenames.map(
+      (name) =>
+        `${name}=${this.#statRegularFileSignatureSync(path.join(otherTenantDir, name))}`,
+    );
+
+    const signature = [
+      formatBigIntStatSignature(dirInfo),
+      registrySig,
+      stateSig,
+      mdNames.join(","),
+      messageSigs.join(","),
+    ].join("|");
+
+    return { signature, childEntries };
+  }
+
+  #getTenantOwnedAgentsSync(
     tenantsDir: string,
-    tenantsDirMtimeMs: number,
-  ): ReadonlyMap<string, ReadonlySet<string>> {
-    const nowMs = Date.now();
-    if (
-      this.#ownershipCache &&
-      this.#ownershipCache.tenantsDirMtimeMs === tenantsDirMtimeMs &&
-      nowMs - this.#ownershipCache.cachedAtMs < OWNERSHIP_CACHE_TTL_MS
-    ) {
-      return this.#ownershipCache.ownersByAgent;
-    }
-
-    const ownersByAgent = new Map<string, Set<string>>();
-    const recordOwner = (agentKey: string, ownerTenantId: string): void => {
-      let owners = ownersByAgent.get(agentKey);
-      if (!owners) {
-        owners = new Set<string>();
-        ownersByAgent.set(agentKey, owners);
+    otherTenantId: string,
+    nowMs: number,
+  ): ReadonlySet<string> {
+    const otherTenantDir = path.join(tenantsDir, otherTenantId);
+    try {
+      const metadata = this.#inspectTenantOwnershipMetadataSync(otherTenantDir);
+      if (!metadata) {
+        this.#ownershipCache.delete(otherTenantId);
+        return EMPTY_OWNED_AGENTS;
       }
-      owners.add(ownerTenantId);
-    };
 
-    const entries = readdirSync(tenantsDir, { withFileTypes: true });
-    let scannedTenants = 0;
-    for (const entry of entries) {
-      if (scannedTenants >= MAX_OWNERSHIP_SCAN_TENANTS) break;
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      if (!isValidSoulGrowthTenantId(entry.name)) continue;
-      scannedTenants += 1;
-      const otherTenantId = entry.name;
-      try {
-        const registry = this.readRegistrySync(otherTenantId);
-        if (registry.valid) {
-          for (const [otherAgentId, meta] of Object.entries(
-            registry.file.agents,
-          )) {
-            recordOwner(otherAgentId, otherTenantId);
-            if (meta.rawAgentId) {
-              recordOwner(meta.rawAgentId, otherTenantId);
-            }
-          }
-        }
-
-        const rawState = this.readTextIfExistsSync(otherTenantId, "state.json");
-        if (rawState !== undefined) {
-          const parsedState = parseStateFileWithValidity(rawState);
-          if (parsedState.valid) {
-            for (const stateAgentId of Object.keys(parsedState.file.agents)) {
-              recordOwner(stateAgentId, otherTenantId);
-            }
-          }
-        }
-
-        const otherTenantDir = path.join(tenantsDir, otherTenantId);
-        const childEntries = readdirSync(otherTenantDir, {
-          withFileTypes: true,
-        });
-        for (const child of childEntries) {
-          if (child.isSymbolicLink() || !child.isFile()) continue;
-          if (!isSafeFilename(child.name)) continue;
-          if (child.name.endsWith(".md")) {
-            const base = child.name.slice(0, -3);
-            if (
-              isValidSoulGrowthAgentId(base) &&
-              this.readTextIfExistsSync(otherTenantId, child.name) !== undefined
-            ) {
-              recordOwner(base, otherTenantId);
-            }
-          } else if (child.name.endsWith(".messages.json")) {
-            const base = child.name.slice(0, -".messages.json".length);
-            if (isValidSoulGrowthAgentId(base)) {
-              const rawMessages = this.readTextIfExistsSync(
-                otherTenantId,
-                child.name,
-              );
-              if (
-                rawMessages !== undefined &&
-                isValidMessagesFile(rawMessages)
-              ) {
-                recordOwner(base, otherTenantId);
-              }
-            }
-          }
-        }
-      } catch {
-        // Ignore corrupted or symlinked sibling tenant entries.
+      const cached = this.#ownershipCache.get(otherTenantId);
+      if (
+        cached &&
+        cached.signature === metadata.signature &&
+        nowMs - cached.cachedAtMs < OWNERSHIP_CACHE_TTL_MS
+      ) {
+        return cached.ownedAgents;
       }
-    }
 
-    this.#ownershipCache = {
-      cachedAtMs: nowMs,
-      tenantsDirMtimeMs,
-      ownersByAgent,
-    };
-    return ownersByAgent;
+      const ownedAgents = new Set<string>();
+      const registry = this.readRegistrySync(otherTenantId);
+      if (registry.valid) {
+        for (const [otherAgentId, meta] of Object.entries(
+          registry.file.agents,
+        )) {
+          ownedAgents.add(otherAgentId);
+          if (meta.rawAgentId) {
+            ownedAgents.add(meta.rawAgentId);
+          }
+        }
+      }
+
+      const rawState = this.readTextIfExistsSync(otherTenantId, "state.json");
+      if (rawState !== undefined) {
+        const parsedState = parseStateFileWithValidity(rawState);
+        if (parsedState.valid) {
+          for (const stateAgentId of Object.keys(parsedState.file.agents)) {
+            ownedAgents.add(stateAgentId);
+          }
+        }
+      }
+
+      for (const child of metadata.childEntries) {
+        if (child.isSymbolicLink() || !child.isFile()) continue;
+        if (!isSafeFilename(child.name)) continue;
+        if (child.name.endsWith(".md")) {
+          const base = child.name.slice(0, -3);
+          if (
+            isValidSoulGrowthAgentId(base) &&
+            this.readTextIfExistsSync(otherTenantId, child.name) !== undefined
+          ) {
+            ownedAgents.add(base);
+          }
+        } else if (child.name.endsWith(".messages.json")) {
+          const base = child.name.slice(0, -".messages.json".length);
+          if (isValidSoulGrowthAgentId(base)) {
+            const rawMessages = this.readTextIfExistsSync(
+              otherTenantId,
+              child.name,
+            );
+            if (rawMessages !== undefined && isValidMessagesFile(rawMessages)) {
+              ownedAgents.add(base);
+            }
+          }
+        }
+      }
+
+      this.#ownershipCache.set(otherTenantId, {
+        cachedAtMs: nowMs,
+        signature: metadata.signature,
+        ownedAgents,
+      });
+      return ownedAgents;
+    } catch {
+      // Ignore corrupted or symlinked sibling tenant entries.
+      this.#ownershipCache.delete(otherTenantId);
+      return EMPTY_OWNED_AGENTS;
+    }
   }
 
   /**
    * Checks whether `agentId` (or any persisted `rawAgentId`) is already owned
    * by a different valid tenant on disk so cross-tenant requests fail closed
    * with 403 instead of silently leaking or claiming ownership. Uses a bounded
-   * short-lived ownership index invalidated on every store write so repeated
-   * unauthorized requests do not walk all tenant directories synchronously.
+   * per-tenant ownership cache keyed by directory and file metadata signatures
+   * (inode, size, and nanosecond timestamps) so cross-instance writes under an
+   * existing tenant directory invalidate immediately without re-parsing
+   * unchanged tenants on repeated unauthorized requests.
    */
   isAgentOwnedByOtherTenantSync(
     rawTenantId: string,
@@ -1423,31 +1497,55 @@ export class SoulGrowthStore {
     try {
       this.#assertNonSymlinkDirSync(this.#rootDir);
     } catch (error) {
-      if (isEnoent(error)) return false;
+      if (isEnoent(error)) {
+        this.#invalidateOwnershipCache();
+        return false;
+      }
       throw error;
     }
     const realRoot = realpathSync(this.#rootDir);
     const tenantsDir = path.join(realRoot, TENANTS_DIRNAME);
-    let tenantsDirInfo;
     try {
-      tenantsDirInfo = lstatSync(tenantsDir);
+      const tenantsDirInfo = lstatSync(tenantsDir);
       if (tenantsDirInfo.isSymbolicLink() || !tenantsDirInfo.isDirectory()) {
         throw new SoulGrowthSymlinkError(
           "Refusing to traverse symlink or non-directory in soul-growth dir",
         );
       }
     } catch (error) {
-      if (isEnoent(error)) return false;
+      if (isEnoent(error)) {
+        this.#invalidateOwnershipCache();
+        return false;
+      }
       throw error;
     }
 
-    const owners = this.#buildOwnershipIndexSync(
-      tenantsDir,
-      tenantsDirInfo.mtimeMs,
-    ).get(agentId);
-    if (!owners) return false;
-    for (const ownerTenantId of owners) {
-      if (ownerTenantId !== tenantId) {
+    const entries = readdirSync(tenantsDir, { withFileTypes: true });
+    const activeTenants: string[] = [];
+    const activeTenantSet = new Set<string>();
+    for (const entry of entries) {
+      if (activeTenants.length >= MAX_OWNERSHIP_SCAN_TENANTS) break;
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      if (!isValidSoulGrowthTenantId(entry.name)) continue;
+      activeTenants.push(entry.name);
+      activeTenantSet.add(entry.name);
+    }
+
+    for (const cachedTenantId of this.#ownershipCache.keys()) {
+      if (!activeTenantSet.has(cachedTenantId)) {
+        this.#ownershipCache.delete(cachedTenantId);
+      }
+    }
+
+    const nowMs = Date.now();
+    for (const otherTenantId of activeTenants) {
+      if (otherTenantId === tenantId) continue;
+      const ownedAgents = this.#getTenantOwnedAgentsSync(
+        tenantsDir,
+        otherTenantId,
+        nowMs,
+      );
+      if (ownedAgents.has(agentId)) {
         return true;
       }
     }

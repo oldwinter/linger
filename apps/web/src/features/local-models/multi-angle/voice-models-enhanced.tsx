@@ -121,7 +121,7 @@ export function phase3VoiceModelDisplayName(
   return meta ? t(meta.name) : undefined;
 }
 
-function appleSiliconSupport(
+export function appleSiliconSupport(
   host: VoiceHostPlatform | null | undefined,
 ): boolean | undefined {
   // TeamHub projects LocalModelHost.platform. The audio probe calls it os.
@@ -177,12 +177,14 @@ export function VoiceModelEngineMetadataStrip({
   onRecheck,
   host,
   modelId,
+  showEngineDetails = true,
 }: {
   readonly hint?: string;
   readonly hintId: string;
   readonly onRecheck?: () => void;
   readonly host?: VoiceHostPlatform | null;
   readonly modelId: string;
+  readonly showEngineDetails?: boolean;
 }) {
   const t = useT();
   const meta = getPhase3VoiceModelMeta(modelId);
@@ -200,7 +202,28 @@ export function VoiceModelEngineMetadataStrip({
       {message}
     </p>
   ) : null;
-  if (!meta) return description;
+  const recheckButton = onRecheck ? (
+    <Button
+      aria-label={meta ? `${t(m.checkAgain)} ${t(meta.name)}` : t(m.checkAgain)}
+      aria-describedby={description ? hintId : undefined}
+      size="compact"
+      tone="secondary"
+      onClick={onRecheck}
+      type="button"
+    >
+      {t(m.checkAgain)}
+    </Button>
+  ) : null;
+  if (!meta || !showEngineDetails) {
+    if (!description && !recheckButton) return null;
+    if (!recheckButton) return description;
+    return (
+      <div className="mt-1 space-y-1" data-voice-engine-guidance={modelId}>
+        {description}
+        {recheckButton}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -241,18 +264,7 @@ export function VoiceModelEngineMetadataStrip({
         </span>
       </div>
       {description}
-      {onRecheck ? (
-        <Button
-          aria-label={`${t(m.checkAgain)} ${t(meta.name)}`}
-          aria-describedby={hintId}
-          size="compact"
-          tone="secondary"
-          onClick={onRecheck}
-          type="button"
-        >
-          {t(m.checkAgain)}
-        </Button>
-      ) : null}
+      {recheckButton}
     </div>
   );
 }

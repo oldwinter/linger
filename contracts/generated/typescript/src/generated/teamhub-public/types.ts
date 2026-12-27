@@ -3991,6 +3991,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/activity-group-summaries/batch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Read cached one-line human summaries for collapsed Room activity groups and queue misses asynchronously.
+     * @description Non-blocking batch lookup scoped to the authenticated Room member. Returns persisted summaries immediately and queues up to 12 cache misses (newest first) for asynchronous background generation unless read_only is true or Air-Gapped mode has no loaded local model.
+     */
+    post: operations["batchActivityGroupSummaries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/runtime-presentation-runs": {
     parameters: {
       query?: never;
@@ -11009,6 +11031,220 @@ export interface paths {
      * @description Human-owner-only rejection gate. Transitions the specified pending run to cancelled with reasonCode owner_rejected and emits an ops-canvas realtime invalidation event.
      */
     post: operations["rejectOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List Project Context Zones owned by the signed-in Human in this Tenant.
+     * @description Returns Project Context Zones owned by the authenticated Human inside the Tenant. By default returns active (non-archived) zones; pass includeArchived=true to include archived zones whose shared context slots have been revoked.
+     */
+    get: operations["listOpsCanvasZones"];
+    put?: never;
+    /**
+     * Create a Project Context Zone with validated read-only shared Wiki references and members.
+     * @description Validates caller visibility of all memberRoomIds and memberAgentIds and verifies same-tenant read/ownership authorization for every sharedWikiRefs entry before persisting the zone locally and dynamically mounting its read-only context slots onto initial members.
+     */
+    post: operations["createOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Delete a Project Context Zone and immediately revoke all mounted context slots.
+     * @description Deletes the zone owned by the caller and immediately revokes all shared Wiki context slots mounted from this zone while preserving underlying rooms, conversations, agents, and memory records.
+     */
+    delete: operations["deleteOpsCanvasZone"];
+    options?: never;
+    head?: never;
+    /**
+     * Update an active Project Context Zone's metadata, shared Wiki references, or membership.
+     * @description Atomically updates title, color, sharedWikiRefs, memberRoomIds, or memberAgentIds for an active non-archived zone owned by the caller. Any removed member or removed reference loses its mounted context immediately with zero residue.
+     */
+    patch: operations["updateOpsCanvasZone"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Drag a Room or Agent into a Project Context Zone and dynamically mount shared Wiki context.
+     * @description Verifies caller visibility of the target Room or Agent, adds it to an active non-archived zone, and dynamically mounts the zone's read-only sharedWikiRefs for subsequent context assembly.
+     */
+    post: operations["addOpsCanvasZoneMember"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+        memberKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Drag a Room or Agent out of a Project Context Zone and immediately revoke shared context.
+     * @description Removes the Room or Agent from the zone and immediately unmounts all context slots contributed by this zone with zero residue while preserving context slots mounted from any other active zones.
+     */
+    delete: operations["removeOpsCanvasZoneMember"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Pause all pending handoff wires and scheduled routines inside a Project Context Zone.
+     * @description Marks the zone paused, cancels pending queued and awaiting_approval handoff wire runs touching the zone with reasonCode zone_paused, halts future handoff wire dispatches and scheduled routines inside the zone, and leaves currently running executions untouched and truthfully counted.
+     */
+    post: operations["pauseOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/resume": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Resume handoff wires and scheduled routines inside a paused Project Context Zone.
+     * @description Clears paused state on an active non-archived zone so eligible handoff wires and scheduled routines inside the zone can execute again.
+     */
+    post: operations["resumeOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Archive a Project Context Zone, revoking shared context while preserving all underlying history.
+     * @description Sets archivedAt and clears active pause state (paused=false) so archived zones never trap routines or handoff wires in an unresumable paused state, immediately revokes 100% of mounted shared context slots and cancels pending zone handoff runs, while preserving 100% of underlying rooms, messages, agents, work items, and memory records without destructive deletion.
+     */
+    post: operations["archiveOpsCanvasZone"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/context": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Inspect live read-only Project Context Zone slots currently mounted on a visible Room or Agent.
+     * @description Dynamically resolves read-only shared Wiki context slots currently mounted on the specified visible Room or Agent from active non-archived zones. Returns an empty slots array and zero-byte renderedContextBlock once the entity is removed from zones or its zones are archived or deleted.
+     */
+    get: operations["getOpsCanvasMountedContext"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/mobile-outline": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read a lightweight, read-only, priority-ordered grouped Ops Canvas outline for mobile cards.
+     * @description Returns a strictly bounded, credential-and-path redacted mobile outline ordered strictly as: (1) needsYouApprovals (red-light pending approvals and blocked alerts first), (2) active Project Context Zones with member and red-light counts, and (3) ungrouped active rooms, tasks, and agents.
+     */
+    get: operations["getOpsCanvasMobileOutline"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -22208,6 +22444,47 @@ export interface components {
     RoomRunStatusList: {
       items: components["schemas"]["RoomRunStatus"][];
     };
+    /** @enum {string} */
+    ActivityGroupSummaryEntryKind:
+      | "agent_comm"
+      | "agent_dispatch"
+      | "agent_progress"
+      | "room_notice"
+      | "settled_card"
+      | "background_task"
+      | "work_item"
+      | "memory_update";
+    /** @description Minimal-disclosure metadata for one collapsed activity entry. Never carries full tool stdout, file bodies, or stack traces. */
+    ActivityGroupSummaryEntry: {
+      id: string;
+      kind: components["schemas"]["ActivityGroupSummaryEntryKind"];
+      actor?: string;
+      action?: string;
+      subject?: string;
+      status?: string;
+      target?: string;
+    };
+    ActivityGroupSummaryItem: {
+      segment_key: string;
+      entry_signature?: string;
+      entries: components["schemas"]["ActivityGroupSummaryEntry"][];
+    };
+    ActivityGroupSummaryBatchRequest: {
+      /** @description When true, return cached summaries only without enqueueing background generation. */
+      read_only?: boolean;
+      items: components["schemas"]["ActivityGroupSummaryItem"][];
+    };
+    ActivityGroupSummaryValue: {
+      zh: string;
+      en: string;
+      model?: string;
+    };
+    ActivityGroupSummaryBatchResponse: {
+      summaries: {
+        [key: string]: components["schemas"]["ActivityGroupSummaryValue"];
+      };
+      pending: string[];
+    };
     AgentRuntimePositiveInt64: string;
     AgentRuntimeWorkingStatusChangedEvent: {
       /** @constant */
@@ -29635,6 +29912,38 @@ export interface components {
       updatedAt: string;
     };
     /**
+     * @description Kind of authorized read-only knowledge reference shared inside a Project Context Zone.
+     * @enum {string}
+     */
+    OpsCanvasZoneWikiRefKind: "document" | "wiki_page";
+    OpsCanvasZoneWikiRef: {
+      refId: string;
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+      title: string;
+      readOnly: boolean;
+    };
+    OpsCanvasProjectZone: {
+      zoneId: string;
+      operationId?: string;
+      title: string;
+      color?: string;
+      sharedWikiRefs: components["schemas"]["OpsCanvasZoneWikiRef"][];
+      memberRoomIds: string[];
+      memberAgentIds: string[];
+      paused: boolean;
+      /** Format: date-time */
+      pausedAt?: string;
+      /** Format: date-time */
+      archivedAt?: string;
+      mountedSlotCount: number;
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    /**
      * @description Persisted canvas view mode preference.
      * @enum {string}
      */
@@ -29691,6 +30000,7 @@ export interface components {
       conflicts: components["schemas"]["OpsCanvasConflict"][];
       queueRules: components["schemas"]["OpsCanvasQueueRule"][];
       handoffWires?: components["schemas"]["OpsCanvasHandoffWire"][];
+      zones?: components["schemas"]["OpsCanvasProjectZone"][];
       layout: components["schemas"]["OpsCanvasLayout"];
     };
     CreateOpsCanvasQueueAfterRequest: {
@@ -29801,6 +30111,170 @@ export interface components {
       wire: components["schemas"]["OpsCanvasHandoffWire"];
       receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
       idempotentReplay: boolean;
+    };
+    OpsCanvasProjectZoneListResponse: {
+      zones: components["schemas"]["OpsCanvasProjectZone"][];
+    };
+    OpsCanvasZoneWikiRefInput: {
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+    };
+    CreateOpsCanvasProjectZoneRequest: {
+      operationId?: string;
+      title: string;
+      color?: string;
+      sharedWikiRefs?: components["schemas"]["OpsCanvasZoneWikiRefInput"][];
+      memberRoomIds?: string[];
+      memberAgentIds?: string[];
+    };
+    OpsCanvasProjectZoneMutationResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      idempotentReplay: boolean;
+    };
+    DeleteOpsCanvasProjectZoneResponse: {
+      zoneId: string;
+      deleted: boolean;
+      revokedMemberCount: number;
+      revokedSlotCount: number;
+    };
+    UpdateOpsCanvasProjectZoneRequest: {
+      title?: string;
+      color?: string;
+      sharedWikiRefs?: components["schemas"]["OpsCanvasZoneWikiRefInput"][];
+      memberRoomIds?: string[];
+      memberAgentIds?: string[];
+    };
+    OpsCanvasProjectZoneResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+    };
+    /**
+     * @description Entity kind eligible for dynamic membership in a Project Context Zone.
+     * @enum {string}
+     */
+    OpsCanvasZoneMemberKind: "room" | "agent";
+    OpsCanvasZoneMemberMutationRequest: {
+      kind: components["schemas"]["OpsCanvasZoneMemberKind"];
+      id: string;
+    };
+    OpsCanvasZoneMemberMutationResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      changed: boolean;
+      mountedRefCount: number;
+      revokedRefCount: number;
+    };
+    OpsCanvasProjectZonePauseResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      pausedHandoffWireCount: number;
+      cancelledPendingHandoffCount: number;
+      pausedRoutineCount: number;
+      untouchedRunningCount: number;
+    };
+    OpsCanvasProjectZoneResumeResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      resumedHandoffWireCount: number;
+      resumedRoutineCount: number;
+    };
+    OpsCanvasProjectZoneArchiveResponse: {
+      zone: components["schemas"]["OpsCanvasProjectZone"];
+      archived: boolean;
+      revokedMemberCount: number;
+      revokedSlotCount: number;
+      preservedRoomCount: number;
+      preservedAgentCount: number;
+    };
+    OpsCanvasMountedContextSlot: {
+      slotId: string;
+      zoneId: string;
+      zoneTitle: string;
+      refId: string;
+      kind: components["schemas"]["OpsCanvasZoneWikiRefKind"];
+      documentId?: string;
+      wikiPageKey?: string;
+      title: string;
+      provenanceLabel: string;
+      excerpt?: string;
+      readOnly: boolean;
+    };
+    OpsCanvasMountedContextResponse: {
+      targetKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+      targetId: string;
+      activeZoneIds: string[];
+      mountedSlots: components["schemas"]["OpsCanvasMountedContextSlot"][];
+      renderedContextBlock: string;
+      renderedByteCount: number;
+    };
+    /**
+     * @description Fixed priority section order for mobile outline rendering.
+     * @enum {string}
+     */
+    OpsCanvasMobileOutlineSectionKey:
+      | "needs_you_approvals"
+      | "zones"
+      | "active_items";
+    OpsCanvasMobileOutlineCounts: {
+      needsYouCount: number;
+      zoneCount: number;
+      pausedZoneCount: number;
+      activeItemCount: number;
+      truncated: boolean;
+    };
+    /**
+     * @description Category of red-light Needs-You item prioritized at the top of the mobile outline.
+     * @enum {string}
+     */
+    OpsCanvasMobileOutlineApprovalKind:
+      | "approval"
+      | "handoff_approval"
+      | "terminal_alert";
+    OpsCanvasMobileOutlineApprovalItem: {
+      nodeId: string;
+      kind: components["schemas"]["OpsCanvasMobileOutlineApprovalKind"];
+      title: string;
+      summary: string;
+      approvalId?: string;
+      wireId?: string;
+      operationId?: string;
+      roomId?: string;
+      taskId?: string;
+      agentId?: string;
+      zoneId?: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasMobileOutlineItem: {
+      nodeId: string;
+      kind: components["schemas"]["OpsCanvasNodeKind"];
+      title: string;
+      status: components["schemas"]["OpsCanvasNodeStatus"];
+      summary: string;
+      roomId?: string;
+      taskId?: string;
+      agentId?: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    OpsCanvasMobileOutlineZoneGroup: {
+      zoneId: string;
+      title: string;
+      color?: string;
+      paused: boolean;
+      sharedWikiRefCount: number;
+      memberRoomCount: number;
+      memberAgentCount: number;
+      redLightCount: number;
+      activeMemberCount: number;
+      items: components["schemas"]["OpsCanvasMobileOutlineItem"][];
+    };
+    OpsCanvasMobileOutlineResponse: {
+      /** Format: date-time */
+      generatedAt: string;
+      revision: string;
+      sectionOrder: components["schemas"]["OpsCanvasMobileOutlineSectionKey"][];
+      counts: components["schemas"]["OpsCanvasMobileOutlineCounts"];
+      needsYouApprovals: components["schemas"]["OpsCanvasMobileOutlineApprovalItem"][];
+      zones: components["schemas"]["OpsCanvasMobileOutlineZoneGroup"][];
+      activeItems: components["schemas"]["OpsCanvasMobileOutlineItem"][];
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -39523,6 +39997,36 @@ export interface operations {
           "application/json": components["schemas"]["RoomRunStatusList"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  batchActivityGroupSummaries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ActivityGroupSummaryBatchRequest"];
+      };
+    };
+    responses: {
+      /** @description Cached summaries and pending segment keys. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ActivityGroupSummaryBatchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       500: components["responses"]["InternalError"];
@@ -52356,6 +52860,335 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listOpsCanvasZones: {
+    parameters: {
+      query?: {
+        includeArchived?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped list of Project Context Zones. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  createOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateOpsCanvasProjectZoneRequest"];
+      };
+    };
+    responses: {
+      /** @description Idempotent replay of an already created Project Context Zone. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneMutationResponse"];
+        };
+      };
+      /** @description Newly created Project Context Zone. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted Project Context Zone confirmation and revocation counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DeleteOpsCanvasProjectZoneResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateOpsCanvasProjectZoneRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Project Context Zone. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  addOpsCanvasZoneMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasZoneMemberMutationRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Project Context Zone with mounted reference count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasZoneMemberMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  removeOpsCanvasZoneMember: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+        memberKind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        memberId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated Project Context Zone with revoked reference count. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasZoneMemberMutationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  pauseOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paused Project Context Zone state and honest pause counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZonePauseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  resumeOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Resumed Project Context Zone state and eligible counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneResumeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  archiveOpsCanvasZone: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        zoneId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Archived Project Context Zone confirmation and preservation counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasProjectZoneArchiveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getOpsCanvasMountedContext: {
+    parameters: {
+      query: {
+        kind: components["schemas"]["OpsCanvasZoneMemberKind"];
+        id: components["schemas"]["Id"];
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live assembled read-only mounted context slots for the target entity. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasMountedContextResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getOpsCanvasMobileOutline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Lightweight mobile-friendly grouped Ops Canvas outline payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasMobileOutlineResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

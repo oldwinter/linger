@@ -854,7 +854,7 @@ function ComposerContextPopover({
   return (
     <div
       aria-label={headline}
-      className="absolute bottom-full left-0 z-40 mb-2 max-h-[min(65dvh,560px)] w-[332px] overflow-y-auto max-w-[min(332px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
+      className="absolute bottom-full left-0 z-40 mb-2 max-h-[min(65dvh,560px)] w-[332px] overflow-y-auto max-w-[min(332px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-lg"
       data-testid="composer-context-popover"
       id={id}
       role="dialog"

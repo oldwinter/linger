@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "module": "RunnerOperationLifecycle",
+  "mutations": [
+    {
+      "id": "sync-resume-overflow",
+      "description": "Revert DeliverBgResumed to synchronous active increment without capacity check, overflowing qActiveNonBg past 1 on protected lanes",
+      "expectedViolation": "LeaseCountersConsistent",
+      "replacements": [
+        {
+          "find": "       ELSE IF admitted = \"live\"\n       THEN\n         /\\ opLeaseState' = \"resuming\"\n         /\\ qSuspended' = qSuspended\n         /\\ qActive' = qActive + 1\n         /\\ qActiveNonBg' = qActiveNonBg + 1\n         /\\ liveWaiter' = \"admitted\"\n         /\\ gateHalfOpen' = IF gateState = \"half_open\" THEN \"live\" ELSE gateHalfOpen\n       ELSE\n         /\\ opLeaseState' = \"resuming\"\n         /\\ qSuspended' = qSuspended\n         /\\ qActive' = qActive\n         /\\ qActiveNonBg' = qActiveNonBg\n         /\\ liveWaiter' = liveWaiter\n         /\\ gateHalfOpen' = gateHalfOpen\n",
+          "replace": "       ELSE IF admitted = \"live\"\n       THEN\n         /\\ opLeaseState' = \"resuming\"\n         /\\ qSuspended' = qSuspended\n         /\\ qActive' = qActive + 1\n         /\\ qActiveNonBg' = qActiveNonBg + 1\n         /\\ liveWaiter' = \"admitted\"\n         /\\ gateHalfOpen' = IF gateState = \"half_open\" THEN \"live\" ELSE gateHalfOpen\n       ELSE\n         /\\ opLeaseState' = \"active\"\n         /\\ qSuspended' = qSuspended - 1\n         /\\ qActive' = qActive + 1\n         /\\ qActiveNonBg' = qActiveNonBg + 1\n         /\\ liveWaiter' = liveWaiter\n         /\\ gateHalfOpen' = gateHalfOpen\n"
+        }
+      ]
+    },
+    {
+      "id": "reset-epoch-on-fresh",
+      "description": "Reset nextEpoch to 1 in ConnectFresh instead of incrementing gwLastEpoch, allowing a restarted Daemon to re-execute an accepted operation",
+      "expectedViolation": "NoExecutionAfterAcceptance",
+      "defaultCounterexample": true,
+      "expectedTraceActions": [
+        "ConnectFresh",
+        "GatewayStartOp",
+        "DaemonHandleStart",
+        "DeliverAccepted",
+        "DaemonCrashRestart"
+      ],
+      "replacements": [
+        {
+          "find": "ConnectFresh ==\n  /\\ connPhase = \"offline\"\n  /\\ connectCount < MaxEpoch\n  /\\ LET nextEpoch == gwLastEpoch + 1 IN\n",
+          "replace": "ConnectFresh ==\n  /\\ connPhase = \"offline\"\n  /\\ connectCount < MaxEpoch\n  /\\ LET nextEpoch == 1 IN\n"
+        }
+      ]
+    },
+    {
+      "id": "drop-daemon-stale-epoch-guard",
+      "description": "Drop stale-epoch rejection in DaemonHandleStart so a replayed start from an earlier connection epoch launches a second native execution",
+      "expectedViolation": "AtMostOneNativeExecution",
+      "replacements": [
+        {
+          "find": "       ELSE IF wireStartEpoch /= daemonConnEpoch\n",
+          "replace": "       ELSE IF FALSE\n"
+        }
+      ]
+    },
+    {
+      "id": "leak-lease-on-terminal",
+      "description": "Omit clearing opLeaseState in DeliverTerminal so a retired Operation leaks its ModelQueue lease",
+      "expectedViolation": "TerminalOperationReleasesLease",
+      "replacements": [
+        {
+          "find": "         /\\ gwOpState' = \"retired\"\n         /\\ opLeaseState' = \"none\"\n         /\\ qSuspended' = afterSusp\n         /\\ gateState' = nextGateState\n",
+          "replace": "         /\\ gwOpState' = \"retired\"\n         /\\ opLeaseState' = opLeaseState\n         /\\ qSuspended' = afterSusp\n         /\\ gateState' = nextGateState\n"
+        }
+      ]
+    },
+    {
+      "id": "stale-disconnect-wipes-replacement",
+      "description": "Drop the current-connection guard in StaleDisconnectFires so closing a superseded WebSocket kills live work on the replacement connection",
+      "expectedViolation": "ReplacementConnectionIsolated",
+      "replacements": [
+        {
+          "find": "StaleDisconnectFires ==\n  /\\ staleConnClosing\n  /\\ staleConnClosing' = FALSE\n  /\\ UNCHANGED <<\n       connectCount, gwLastEpoch, connEpoch, connPhase, helloReportedActive,\n       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,\n       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,\n       daemonExecCount, execAfterAccept, wireStartEpoch,\n       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,\n       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,\n       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,\n       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,\n       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch\n     >>\n",
+          "replace": "StaleDisconnectFires ==\n  /\\ staleConnClosing\n  /\\ staleConnClosing' = FALSE\n  /\\ liveWorkKilledByStaleDisconnect' = (liveWorkKilledByStaleDisconnect \\/ (connPhase \\in {\"reconciling\", \"ready\"} /\\ (liveWaiter /= \"none\" \\/ bgProbeActive > 0)))\n  /\\ UNCHANGED <<\n       connectCount, gwLastEpoch, connEpoch, connPhase, helloReportedActive,\n       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,\n       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,\n       daemonExecCount, execAfterAccept, wireStartEpoch,\n       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,\n       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,\n       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,\n       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,\n       liveWaiter, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch\n     >>\n"
+        }
+      ]
+    },
+    {
+      "id": "drop-fg-quiet-probe-guard",
+      "description": "Drop ~fgQuiet guard in StartBackgroundProbe so silent background probing starts during a constrained local foreground quiet window",
+      "expectedViolation": "ProbeIsolation",
+      "replacements": [
+        {
+          "find": "StartBackgroundProbe ==\n  /\\ qStrategy = \"latency\"\n  /\\ connPhase = \"ready\"\n  /\\ ~fgQuiet\n",
+          "replace": "StartBackgroundProbe ==\n  /\\ qStrategy = \"latency\"\n  /\\ connPhase = \"ready\"\n"
+        }
+      ]
+    },
+    {
+      "id": "drop-wave-drained-clear",
+      "description": "Disable waveDrained clearing in FinishBackgroundProbe so a filled probeWave lingers with zero active wave leases",
+      "expectedViolation": "ProbeWaveConsistent",
+      "replacements": [
+        {
+          "find": "         waveDrained == (probeWave = \"filled\" /\\ afterWaveLeases = 0)\n",
+          "replace": "         waveDrained == FALSE\n"
+        }
+      ]
+    },
+    {
+      "id": "allow-second-antigravity-recovery",
+      "description": "Remove opRecoveryCount = 0 guard in GatewayStartOpRecover so one Run can perform a second Antigravity catalog recovery wait",
+      "expectedViolation": "BoundedAntigravityRecovery",
+      "replacements": [
+        {
+          "find": "GatewayStartOpRecover ==\n  /\\ connPhase = \"ready\"\n  /\\ gwOpState = \"none\"\n  /\\ opRecoveryPhase = \"idle\"\n  /\\ opRecoveryCount = 0\n",
+          "replace": "GatewayStartOpRecover ==\n  /\\ connPhase = \"ready\"\n  /\\ gwOpState = \"none\"\n  /\\ opRecoveryPhase = \"idle\"\n"
+        }
+      ]
+    },
+    {
+      "id": "omit-fg-quiet-expire",
+      "description": "Disable FgQuietExpire so a constrained local foreground quiet window never expires and blocks quiescent settlement",
+      "expectedViolation": "NoDeadlock",
+      "replacements": [
+        {
+          "find": "FgQuietExpire ==\n  /\\ fgQuiet\n  /\\ fgQuiet' = FALSE\n",
+          "replace": "FgQuietExpire ==\n  /\\ FALSE\n  /\\ fgQuiet\n  /\\ fgQuiet' = FALSE\n"
+        }
+      ]
+    }
+  ]
+}

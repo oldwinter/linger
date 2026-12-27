@@ -71,6 +71,7 @@ func registerRouteHTTP(t *testing.T, baseURL, hostID, token string, routes []Rou
 }
 
 func TestSlackChallengeAndVerifiedIngressPollAck(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:           clock.Now,
@@ -207,6 +208,7 @@ func TestSlackChallengeAndVerifiedIngressPollAck(t *testing.T) {
 }
 
 func TestOfflineQueue24HourRetentionAndBodyCaps(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:              clock.Now,
@@ -274,6 +276,7 @@ func TestOfflineQueue24HourRetentionAndBodyCaps(t *testing.T) {
 }
 
 func TestOutboundWebSocketDeliveryAndHostIsolation(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:           clock.Now,
@@ -371,6 +374,7 @@ func TestOutboundWebSocketDeliveryAndHostIsolation(t *testing.T) {
 }
 
 func TestSignedPayloadDeduplicationBlocksUnsignedDeliveryHeaderSpoofing(t *testing.T) {
+	t.Parallel()
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
 	svc, ts, key := newTestServer(t, Options{
 		Now:              clock.Now,

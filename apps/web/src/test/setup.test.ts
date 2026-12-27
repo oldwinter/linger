@@ -309,3 +309,205 @@ describe("shared jsdom clipboard and execCommand descriptor isolation", () => {
     ).toBeUndefined();
   });
 });
+
+describe("getComputedStyle cache parity against raw jsdom getComputedStyle", () => {
+  const RAW_GET_COMPUTED_STYLE = Symbol.for("linger.test.rawGetComputedStyle");
+  const PARITY_PROPERTIES = [
+    "display",
+    "visibility",
+    "opacity",
+    "color",
+    "cursor",
+    "pointerEvents",
+    "whiteSpace",
+    "fontWeight",
+    "textDecoration",
+    "direction",
+  ] as const;
+
+  function getRawStyle(element: Element): CSSStyleDeclaration {
+    const wrapped =
+      window.getComputedStyle as typeof window.getComputedStyle & {
+        [RAW_GET_COMPUTED_STYLE]?: (
+          el: Element,
+          pseudoElt?: string | null,
+        ) => CSSStyleDeclaration;
+      };
+    const raw = wrapped[RAW_GET_COMPUTED_STYLE];
+    expect(raw).toBeTypeOf("function");
+    return raw!(element);
+  }
+
+  function expectComputedStyleParity(element: Element): void {
+    const cached = window.getComputedStyle(element);
+    const raw = getRawStyle(element);
+    for (const prop of PARITY_PROPERTIES) {
+      expect(cached[prop], `${element.tagName}.${prop}`).toBe(raw[prop]);
+    }
+  }
+
+  it("matches raw jsdom styles across plain tags, inline mutations, hidden/visibility toggles, and inheritance", () => {
+    const container = document.createElement("div");
+    const span = document.createElement("span");
+    const btn = document.createElement("button");
+    const linkWithHref = document.createElement("a");
+    linkWithHref.setAttribute("href", "https://example.test");
+    const linkNoHref = document.createElement("a");
+    const textInput = document.createElement("input");
+    textInput.setAttribute("type", "text");
+    const hiddenInput = document.createElement("input");
+    hiddenInput.setAttribute("type", "hidden");
+    const closedDialog = document.createElement("dialog");
+    const openDialog = document.createElement("dialog");
+    openDialog.setAttribute("open", "");
+    const dialogChild = document.createElement("span");
+    openDialog.append(dialogChild);
+    const pre = document.createElement("pre");
+    const preSpan = document.createElement("span");
+    pre.append(preSpan);
+
+    container.append(
+      span,
+      btn,
+      linkWithHref,
+      linkNoHref,
+      textInput,
+      hiddenInput,
+      closedDialog,
+      openDialog,
+      pre,
+    );
+    document.body.append(container);
+
+    // 1. Plain elements match raw jsdom computed styles identically.
+    for (const el of [
+      container,
+      span,
+      btn,
+      linkWithHref,
+      linkNoHref,
+      textInput,
+      hiddenInput,
+      closedDialog,
+      openDialog,
+      dialogChild,
+      preSpan,
+    ]) {
+      expectComputedStyleParity(el);
+    }
+
+    // 2. Inline style changes bypass cache and immediately reflect mutations.
+    span.style.display = "none";
+    expectComputedStyleParity(span);
+    expect(window.getComputedStyle(span).display).toBe("none");
+    span.style.display = "";
+    expectComputedStyleParity(span);
+
+    // 3. Attribute mutations (hidden, dir, open, href) preserve exact parity.
+    span.setAttribute("hidden", "");
+    expectComputedStyleParity(span);
+    expect(window.getComputedStyle(span).display).toBe("none");
+    span.removeAttribute("hidden");
+    expectComputedStyleParity(span);
+
+    closedDialog.setAttribute("open", "");
+    expectComputedStyleParity(closedDialog);
+    closedDialog.removeAttribute("open");
+    expectComputedStyleParity(closedDialog);
+
+    // 4. Inherited ancestor styles (visibility, color, hidden) invalidate properly.
+    container.style.visibility = "hidden";
+    expectComputedStyleParity(span);
+    expect(window.getComputedStyle(span).visibility).toBe("hidden");
+    container.style.visibility = "";
+    expectComputedStyleParity(span);
+
+    container.setAttribute("hidden", "");
+    expectComputedStyleParity(span);
+    container.removeAttribute("hidden");
+    expectComputedStyleParity(span);
+
+    // 5. Class mutations with an active stylesheet bypass the plain cache.
+    const styleEl = document.createElement("style");
+    styleEl.textContent = ".hidden-by-class { display: none; }";
+    document.head.append(styleEl);
+    span.className = "hidden-by-class";
+    expectComputedStyleParity(span);
+    expect(window.getComputedStyle(span).display).toBe("none");
+    styleEl.remove();
+    span.className = "";
+    expectComputedStyleParity(span);
+  });
+
+  it("isolates cached styles per Document instance", () => {
+    const primaryDiv = document.createElement("div");
+    document.body.append(primaryDiv);
+    const otherDoc = document.implementation.createHTMLDocument("other");
+    const otherDiv = otherDoc.createElement("div");
+    otherDoc.body.append(otherDiv);
+
+    const primaryStyle = window.getComputedStyle(primaryDiv);
+    const otherStyle = window.getComputedStyle(otherDiv);
+    expect(primaryStyle).not.toBe(otherStyle);
+    expectComputedStyleParity(primaryDiv);
+    expectComputedStyleParity(otherDiv);
+  });
+});
+
+describe("shared jsdom window.matchMedia descriptor isolation", () => {
+  it("leaks a vi.fn() onto window.matchMedia via raw Object.defineProperty without restoring", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches: true,
+        media: query,
+        onchange: null,
+        removeEventListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    });
+    expect(vi.isMockFunction(window.matchMedia)).toBe(true);
+  });
+
+  it("restores the pristine non-mock window.matchMedia before the next test", () => {
+    expect(vi.isMockFunction(window.matchMedia)).toBe(false);
+    const list = window.matchMedia("(width < 40rem)");
+    expect(list.matches).toBe(false);
+    expect(list.media).toBe("(width < 40rem)");
+  });
+
+  it("leaks a raw Object.defineProperty window.matchMedia combined with vi.spyOn", () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        addEventListener: () => undefined,
+        addListener: () => undefined,
+        dispatchEvent: () => false,
+        matches: true,
+        media: query,
+        onchange: null,
+        removeEventListener: () => undefined,
+        removeListener: () => undefined,
+      }),
+    });
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      addEventListener: () => undefined,
+      addListener: () => undefined,
+      dispatchEvent: () => false,
+      matches: true,
+      media: query,
+      onchange: null,
+      removeEventListener: () => undefined,
+      removeListener: () => undefined,
+    }));
+    expect(window.matchMedia("(width < 40rem)").matches).toBe(true);
+  });
+
+  it("restores the pristine window.matchMedia even after raw override plus vi.spyOn", () => {
+    expect(vi.isMockFunction(window.matchMedia)).toBe(false);
+    expect(window.matchMedia("(width < 40rem)").matches).toBe(false);
+  });
+});

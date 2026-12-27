@@ -250,6 +250,9 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/briefing/transcribe", nil, a.transcribeAgentBriefingAudio),
 		route(http.MethodPost, "/api/agent/v1/briefing/dj/speak", teamhubagentapi.SpeakAgentBriefingDjDropParams{}, a.speakAgentBriefingDjDrop),
 		route(http.MethodPost, "/api/agent/v1/computer/local-ocr", nil, a.runAgentLocalOcr),
+		route(http.MethodGet, "/api/agent/v1/whoami/capabilities", nil, a.getAgentWhoamiCapabilities),
+		route(http.MethodGet, "/api/agent/v1/confirmations/:requestId", nil, a.getAgentConfirmationStatus),
+		route(http.MethodGet, "/api/agent/v1/events/stream", teamhubagentapi.StreamAgentEventsParams{}, a.streamAgentEvents),
 	}
 }
 
