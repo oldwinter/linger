@@ -1,25 +1,24 @@
-import type {
-  TeamHubProactiveAction,
-  TeamHubProactiveRuleBook,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubProactiveRuleBook } from "@/features/teamhub/teamhub-types";
 import { translate, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
 import { myRulesMessages as m } from "./my-rules.messages";
 
-const actionMessage: Record<TeamHubProactiveAction, Message<string>> = {
+const actionMessage: Readonly<Record<string, Message<string>>> = {
   notify: m.actionNotify,
+  remind_directly: m.actionNotify,
   track: m.actionTrack,
+  track_for_follow_up: m.actionTrack,
   silent: m.actionSilent,
+  stay_silent: m.actionSilent,
 };
 
-/** Translates a known enum key with `Object.hasOwn`, falling back safely for unknown values. */
-export function resolveRuleEnumLabel(
+function resolveKnownOrTrimmedAction(
   labels: Readonly<Record<string, Message<string>>>,
   value: unknown,
   t: Translate,
   options?: { readonly lowercase?: boolean },
-): string {
+): string | null {
   if (typeof value === "string" && Object.hasOwn(labels, value)) {
     const resolved = t(labels[value]!);
     return options?.lowercase ? resolved.toLowerCase() : resolved;
@@ -28,7 +27,19 @@ export function resolveRuleEnumLabel(
     const trimmed = value.trim();
     if (trimmed) return trimmed;
   }
-  return t(m.actionUnknown);
+  return null;
+}
+
+/** Translates a known enum key with `Object.hasOwn`, falling back safely for unknown values. */
+export function resolveRuleEnumLabel(
+  labels: Readonly<Record<string, Message<string>>>,
+  value: unknown,
+  t: Translate,
+  options?: { readonly lowercase?: boolean },
+): string {
+  return (
+    resolveKnownOrTrimmedAction(labels, value, t, options) ?? t(m.actionUnknown)
+  );
 }
 
 export type ShadowDivergence = TeamHubProactiveRuleBook["divergences"][number];
@@ -54,14 +65,25 @@ export function shadowDivergenceLine(
   divergence: ShadowDivergence,
   t: Translate = translate,
 ): string {
+  const shadow = resolveKnownOrTrimmedAction(
+    actionMessage,
+    divergence.shadow_action,
+    t,
+    { lowercase: true },
+  );
+  const taken = resolveKnownOrTrimmedAction(
+    actionMessage,
+    divergence.taken_action,
+    t,
+    { lowercase: true },
+  );
+  if (!shadow || !taken) {
+    return divergence.matter;
+  }
   return t(m.divergenceLine, {
     matter: divergence.matter,
-    shadow: resolveRuleEnumLabel(actionMessage, divergence.shadow_action, t, {
-      lowercase: true,
-    }),
-    taken: resolveRuleEnumLabel(actionMessage, divergence.taken_action, t, {
-      lowercase: true,
-    }),
+    shadow,
+    taken,
   });
 }
 
