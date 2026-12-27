@@ -21,8 +21,8 @@ export function findDesk(plan: Plan, origin: Desk) {
   const match = matches.length === 1 ? matches[0] : undefined;
   if (
     !origin.decision &&
-    match?.work &&
-    plan.multiDecisionWorkIds?.has(match.work)
+    ((match?.work && plan.multiDecisionWorkIds?.has(match.work)) ||
+      (match?.decision && plan.unverifiedDecisionIds?.has(match.decision)))
   )
     return;
   return match;
