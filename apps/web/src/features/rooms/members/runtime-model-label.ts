@@ -257,8 +257,10 @@ export function formatRuntimeModel(
   model: RuntimeModelInput,
   t: Translate,
 ): FormattedRuntimeModel {
-  const app = Object.hasOwn(hostDefaults, model.id)
-    ? hostDefaults[model.id]
+  const rawId = typeof model?.id === "string" ? model.id : "";
+  const rawLabel = typeof model?.label === "string" ? model.label : "";
+  const app = Object.hasOwn(hostDefaults, rawId)
+    ? hostDefaults[rawId]
     : undefined;
   if (app) {
     return {
@@ -266,34 +268,46 @@ export function formatRuntimeModel(
       isHostDefault: true,
       isLocalSlug: false,
       name:
-        getLanguage() === SOURCE_LANGUAGE
-          ? model.label
-          : t(runtimeModelMessages.hostDefault, { app }),
-      rawId: model.id,
+        (getLanguage() === SOURCE_LANGUAGE && rawLabel.trim()) ||
+        t(runtimeModelMessages.hostDefault, { app }),
+      rawId,
     };
   }
 
-  const modelId = model.id.trim();
-  const trimmedLabel = model.label.trim() || modelId;
+  const modelId = rawId.trim();
+  const trimmedLabel = rawLabel.trim() || modelId;
+  const parsedResult = (
+    parsed: ParsedSlug,
+    isDefault: boolean,
+    name: string,
+    rawModelId: string,
+    fallbackSubtitle: string,
+  ): FormattedRuntimeModel => ({
+    isDefault,
+    isHostDefault: false,
+    isLocalSlug: parsed.isLocalSlug,
+    name,
+    quant: parsed.quant,
+    quantBadge: parsed.quantBadge,
+    rawId: rawModelId,
+    subtitle:
+      parsed.isLocalSlug && parsed.quant
+        ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
+        : fallbackSubtitle,
+  });
 
   // Case 1: "Default (recommended) · <slug>" -> clean name + Default badge + slug subtitle.
   const defaultMatch = DEFAULT_PREFIX_RE.exec(trimmedLabel);
   if (defaultMatch) {
     const slug = defaultMatch[1]!.trim();
     const parsed = parseModelSlug(slug);
-    return {
-      isDefault: true,
-      isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
-      name: parsed.name,
-      quant: parsed.quant,
-      quantBadge: parsed.quantBadge,
-      rawId: modelId || slug,
-      subtitle:
-        parsed.isLocalSlug && parsed.quant
-          ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-          : parsed.rawIdentifier,
-    };
+    return parsedResult(
+      parsed,
+      true,
+      parsed.name,
+      modelId || slug,
+      parsed.rawIdentifier,
+    );
   }
 
   // Case 2: "<Alias> · <slug>" (for example "Opus · claude-opus-5-5").
@@ -311,51 +325,36 @@ export function formatRuntimeModel(
     const name = parsed.name.toLowerCase().includes(alias.toLowerCase())
       ? parsed.name
       : alias;
-    const subtitle =
-      parsed.isLocalSlug && parsed.quant
-        ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-        : modelId && modelId !== slug && modelId !== "default"
-          ? `${modelId} · ${parsed.rawIdentifier}`
-          : parsed.rawIdentifier;
-    return {
-      isDefault: Boolean(model.is_default),
-      isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
+    return parsedResult(
+      parsed,
+      Boolean(model?.is_default),
       name,
-      quant: parsed.quant,
-      quantBadge: parsed.quantBadge,
-      rawId: modelId || slug,
-      subtitle,
-    };
+      modelId || slug,
+      modelId && modelId !== slug && modelId !== "default"
+        ? `${modelId} · ${parsed.rawIdentifier}`
+        : parsed.rawIdentifier,
+    );
   }
 
   // Case 3: Raw provider-prefixed or machine slug with no friendly display_name.
   if (isRawModelSlug(trimmedLabel)) {
     const parsed = parseModelSlug(trimmedLabel);
-    const rawId = modelId || trimmedLabel;
-    const rawIdForSub = modelId
-      ? modelId.replace(/^localmodels-byok\//i, "")
-      : parsed.rawIdentifier;
-    return {
-      isDefault: Boolean(model.is_default),
-      isHostDefault: false,
-      isLocalSlug: parsed.isLocalSlug,
-      name: parsed.name,
-      quant: parsed.quant,
-      quantBadge: parsed.quantBadge,
-      rawId,
-      subtitle:
-        parsed.isLocalSlug && parsed.quant
-          ? `${t(agentRuntimeMessages.localModelSource)} · ${parsed.quant}`
-          : rawIdForSub,
-    };
+    return parsedResult(
+      parsed,
+      Boolean(model?.is_default),
+      parsed.name,
+      modelId || trimmedLabel,
+      modelId
+        ? modelId.replace(/^localmodels-byok\//i, "")
+        : parsed.rawIdentifier,
+    );
   }
 
   // Case 4: Friendly display label already supplied by Runtime.
   const idParsed = modelId ? parseModelSlug(modelId) : undefined;
   const labelSaysDefault = /^default\b/i.test(trimmedLabel);
   return {
-    isDefault: Boolean(model.is_default) && !labelSaysDefault,
+    isDefault: Boolean(model?.is_default) && !labelSaysDefault,
     isHostDefault: false,
     isLocalSlug: Boolean(idParsed?.isLocalSlug),
     name: trimmedLabel,
